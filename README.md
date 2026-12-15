@@ -1,6 +1,6 @@
 # B-nix OS 2.0
 
-Експериментальна незалежна ОС на власному 64-бітному Rust-ядрі. Поточна збірка запускається в QEMU/OVMF, перевіряє пам’ять, надану Limine, друкує COM1-діагностику й тестує IRQ та винятки CPU. Можливості рівня userspace і desktop описані в дорожній карті.
+B-nix OS is an experimental operating system with its own 64-bit Rust kernel. The current development image boots through UEFI in QEMU, validates the Limine memory map, initializes a physical frame allocator, and reports boot and exception diagnostics over COM1.
 
 ```bash
 cargo xtask fetch
@@ -8,8 +8,9 @@ cargo xtask doctor
 cargo xtask image
 cargo xtask run --memory 1024 --cpus 2
 cargo xtask test
+cargo xtask test --suite memory-high
 ```
 
-[Підготовка Linux / WSL](docs/TESTING.md) · [Поточний стан](docs/STATUS.md) · [Архітектура](docs/ARCHITECTURE.md) · [Технічне завдання](docs/SPEC.md) · [Дорожня карта](ROADMAP.md)
+[Linux and WSL setup](docs/TESTING.md) · [Development status](docs/STATUS.md) · [Architecture](docs/ARCHITECTURE.md) · [Specification](docs/SPEC.md) · [Roadmap](ROADMAP.md)
 
-32-бітний прототип і відтворення його збірки описані в [аудиті legacy](docs/LEGACY_AUDIT.md). Рішення про [ліцензію B-nix](docs/LICENSING.md) очікується.
+The [legacy audit](docs/LEGACY_AUDIT.md) documents the original 32-bit prototype and how to reproduce its build. The project [license](docs/LICENSING.md) is pending the owner's decision.

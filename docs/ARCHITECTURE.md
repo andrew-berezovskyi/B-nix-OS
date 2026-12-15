@@ -1,22 +1,23 @@
-# Архітектура B-nix OS 2.0
+# B-nix OS 2.0 architecture
 
 ```text
 OVMF UEFI
-  → Limine v10.6.6, UEFI ISO
-    → ELF64 _start (Ring 0, BSP)
-      → COM1
-      → GDT / TSS (IST для NMI, #DF, #MC) → IDT
-      → CPUID і перевірка Limine handoff
-      → PIC / PIT → два IRQ0 → маскування
-      → boot-indicator у framebuffer, якщо доступний → BNIX_BOOT_OK
+  -> Limine v10.6.6
+    -> ELF64 _start (Ring 0, BSP)
+      -> COM1
+      -> GDT, TSS with fault stacks, IDT
+      -> CPUID and Limine handoff validation
+      -> Physical frame allocator initialization
+      -> PIC/PIT probe, two IRQ0 deliveries, PIC masked again
+      -> Optional framebuffer indicator and BNIX_BOOT_OK
 ```
 
-`kernel/src/boot.rs` ізолює C layout Limine і передає підсумок перевірених даних до `main.rs`. Перевіряються negotiated revision, UEFI64, virtual/physical bounds, memory map, HHDM, reserved kernel range і фізична адреса RSDP. Перевірені форми pointers обґрунтовано ABI довіреного завантажувача. Вони не замінюють перевірку активних page tables. Дані ACPI поки не розбираються.
+`kernel/src/boot.rs` owns the Limine ABI. It checks the negotiated revision, EFI64, virtual and physical bounds, the memory map, the higher-half direct map (HHDM), the kernel reservation, and the physical RSDP address. The trusted bootloader supplies the active page tables and immutable response pages. ACPI table parsing remains future work.
 
-`kernel/src/arch/` містить єдиний x86-64 HAL. Ассемблер використано для інструкцій CPU, дескрипторів, початкових стеків та ISR. Критичні fault stacks мають окрему пам’ять. Boot вмикає maskable IRQ лише на час контрольованого PIT probe. Після цього штатне ядро залишається в HLT. Framebuffer підтримує ранній короткий індикатор на 32-бітних RGB mask/pitch. COM1 працює і без VGA.
+`crates/bnix-memory` plans allocator storage and manages frame ownership without heap allocation or unsafe code. It accepts only aligned usable ranges, rejects any overlap involving usable RAM, and excludes page zero and its own metadata. Its compact bitmap spans usable ranges without indexing physical holes. `kernel/src/memory.rs` initializes this metadata through the Limine HHDM. The allocator currently has a single BSP owner. The caller must retire mappings and references before freeing a frame.
 
-`kernel/linker.ld` виділяє окремі завантажувані RW, RX, R і RW сегменти. Ядро використовує тимчасові mappings Limine та його bootstrap stack. Контроль усіх mappings, захист від HHDM aliases, guard pages і allocator починаються в M2. BSP виконує весь M1, навіть коли QEMU надає два vCPU.
+`kernel/src/arch/` contains the x86-64 HAL. Assembly handles CPU transitions and interrupt entry. NMI, double fault, and machine check use dedicated stacks. The BSP enables maskable interrupts for the PIT probe and halts after bootstrap.
 
-Хостовий `xtask` будується для Linux, працює з окремими каталогами профілів і перевіряє результат VM через serial та код завершення. Лише тестові kernel profiles використовують QEMU debug-exit.
+`kernel/linker.ld` separates RW, RX, R, and RW ELF load segments. Kernel-owned page tables, direct-map alias permissions, stack guard pages, and the heap are the remaining M2 work. Ring 3 will be introduced in M3. The desktop compositor, authentication, package service, and complex parsers are planned as isolated userspace components.
 
-Майбутній privilege boundary після M2/M3 проходитиме між монолітним kernel і native userspace через versioned syscall/IPC. Compositor, auth, package service й складні парсери житимуть у Ring 3. Повна схема та деталі в [SPEC.md](SPEC.md).
+The Linux `xtask` validates the kernel ELF and QEMU's serial and exit status. The QEMU debug-exit device is confined to VM test profiles.

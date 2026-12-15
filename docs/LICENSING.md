@@ -1,5 +1,5 @@
-# Ліцензія B-nix
+# B-nix licensing
 
-Рішення власника щодо власного коду очікується. Публічність GitHub не надає дозволу на повторне використання. Власник може обрати дозвільну ліцензію, copyleft або власні умови. Кожен варіант має окремі вимоги до поширення і співпраці.
+The owner has yet to choose a license for original B-nix code. Public GitHub access does not grant reuse rights. The owner may adopt a permissive license, a copyleft license, or custom terms with their corresponding distribution and collaboration obligations.
 
-Для сторонніх компонентів зберігати оригінальні notices і умови незалежно від цього рішення. Походження зафіксовано в [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). Legacy font, ілюстрації й stb не використовуються в v2. Запозичення конкретної реалізації чи ресурсу потребує окремої перевірки джерела, ліцензії й меж використання.
+Retain third-party notices and terms regardless of the project license. Provenance is recorded in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). The v2 build does not include the legacy fonts, artwork, or stb components. Review the source, license, and scope before reusing a specific implementation or asset.

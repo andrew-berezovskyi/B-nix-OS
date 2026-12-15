@@ -1,3 +1,3 @@
-# Стан релізу
+# Release status
 
-`2.0.0-dev` — kernel development. Образ для QEMU створюється командою `cargo xtask image`. Зафіксований Limine LICENSE входить до ISO. Перед будь-яким релізом потрібні явний дозвіл власника, перевірені checksums, acceptance evidence та актуальні notices. Поточні обмеження наведено в [STATUS.md](STATUS.md).
+`2.0.0-dev` is a kernel development build. Create a QEMU image with `cargo xtask image`. The ISO contains the pinned Limine license. A release requires approval from the owner, verified checksums, acceptance evidence, and current notices. See [STATUS.md](STATUS.md).

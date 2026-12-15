@@ -1,3 +1,3 @@
-# Графічне середовище
+# Desktop design
 
-B-nix Desktop матиме власний дизайн, українську й англійську локалізації, semantic color tokens, доступність через клавіатуру, темну та світлу теми. Перед перенесенням legacy-ресурсів потрібна перевірка походження й прав. Початкові вимоги описані в [SPEC.md](SPEC.md). M1 має лише індикатор завантаження через framebuffer.
+B-nix Desktop will use original visual assets, semantic color tokens, keyboard access, light and dark themes, and English and Ukrainian localization. Legacy assets require provenance and license review before reuse. See [SPEC.md](SPEC.md) for the approved design direction. The current image displays a bootstrap indicator through the boot framebuffer.

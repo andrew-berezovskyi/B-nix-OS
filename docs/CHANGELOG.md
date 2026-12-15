@@ -1,7 +1,8 @@
-# Журнал змін
+# Changelog
 
 ## 2.0.0-dev
 
-- Збережено C baseline, відтворено clean-build і QEMU login screen, зафіксовано дефекти та ризики міграції.
-- Створено незалежний Rust workspace, x86-64 UEFI kernel, boot validation, timer probe, exception diagnostics та VM test runner.
-- Додано документовані критерії етапів і автоматизовану перевірку.
+- Preserved the C baseline and reproduced clean builds and QEMU login screens.
+- Added an independent Rust workspace, x86-64 UEFI kernel, boot validation, timer probe, and exception diagnostics.
+- Added physical range reservations and a sparse physical frame allocator. Added host and QEMU coverage for exhaustion, duplicate frees, and memory above 4 GiB.
+- Added CI, documented milestone gates, and standardized active repository content on English.

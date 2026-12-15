@@ -1,5 +1,5 @@
-# Сторонні компоненти
+# Third-party notices
 
-UEFI boot image Limine v10.6.6, binary commit `e0e61c946933696453f591da525ab1f8a66a553d`, супровідна ліцензія BSD-2-Clause. SHA-256 кожного завантаженого файла наведено у `boot/limine.sha256`. При складанні копіюється оригінальний `LICENSE` з бінарного релізу. [Limine v10.6.6](https://github.com/limine-bootloader/limine/tree/v10.6.6)
+The UEFI image includes Limine v10.6.6 from binary commit `e0e61c946933696453f591da525ab1f8a66a553d`, licensed under BSD-2-Clause. The downloaded file hashes are in `boot/limine.sha256`. The image includes the original `LICENSE` from the binary release. [Limine v10.6.6](https://github.com/limine-bootloader/limine/tree/v10.6.6)
 
-Rust toolchain надає `core` і compiler builtins з офіційного target distribution. Ліцензії Rust та LLVM exception супроводжують upstream toolchain. QEMU, OVMF, binutils і Xorriso встановлюються в середовищі тестування. Їхні виконувані файли не входять у B-nix ISO. [Rust license](https://github.com/rust-lang/rust/blob/1.88.0/COPYRIGHT)
+The official Rust target distribution supplies `core` and compiler builtins. Upstream toolchain materials include the applicable Rust licenses and LLVM exception. QEMU, OVMF, binutils, and Xorriso are host test dependencies. Their executables are outside the B-nix ISO. [Rust licensing information](https://github.com/rust-lang/rust/blob/1.88.0/COPYRIGHT)

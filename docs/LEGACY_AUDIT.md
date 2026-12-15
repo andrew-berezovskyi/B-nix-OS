@@ -1,36 +1,35 @@
-# Аудит B-nix OS v1
+# B-nix OS v1 audit
 
-Базовий `main` — `e58de374a9f38bbf6c6c1bcb6809d12dd45279ba`, той самий SHA, що у SPEC. Початкова папка мала тільки порожній Git, без remote і незбережених файлів. Після fetch цей SHA збережено в `legacy/v1-x86` та `legacy-v1-baseline`. Окремий `origin/codex/stabilize-b-nix` був на `3cb87eafaaa2ffd82efa49e4426403d76eb0bb23`. Він містить C-стабілізацію (винятки, serial, пам’ять, ATA, GUI і CI) та альтернативний Buildroot/Linux-проєкт. Обидва SHA залишаються доступними. GitHub-гілка стабілізації не є основою Rust-міграції.
+The audited `main` commit is `e58de374a9f38bbf6c6c1bcb6809d12dd45279ba`, matching the specification. The initial workspace contained only an empty Git repository, with no remote or uncommitted files. The fetched baseline was preserved as `legacy/v1-x86` and `legacy-v1-baseline`. The separate stabilization branch pointed to `3cb87eafaaa2ffd82efa49e4426403d76eb0bb23`. It included exception, serial, memory, ATA, GUI, and CI changes and an alternative Buildroot/Linux project. Both commits remain in Git history. Rust development started from the default branch baseline.
 
-Аудит охопив дерево вихідних кодів та конфігурацій, Multiboot/GRUB, linker scripts, Rust-міграційне ТЗ, GUI, драйвери, пам’ять, FS та ELF. Рядки нижче належать базовому SHA. Згенеровані бінарники й копії ресурсів виявлено через `git ls-tree -lr`.
+The audit covered source and configuration, Multiboot and GRUB, linker scripts, GUI, drivers, memory, filesystem, and ELF loading. The following locations refer to the baseline commit. Tracked build output and duplicate assets were identified using `git ls-tree -lr`.
 
-| ID | Фактичний стан `main` |
+| ID | Observation in the baseline |
 |---|---|
-| L01 | `core/gdt.c:24`, `drivers/timer.c:33` — три сегменти GDT, стеки задач і CS Ring 0, без TSS. |
-| L02 | `mm/vmm.c:15,50,70` — 1024 identity PDE по 4 MiB; каталоги задач копіюють усі PDE. |
-| L03 | `core/kernel.c:185–189` — фіксований 16 MiB heap на фізичній 16 MiB. `init_pmm` відсутній у boot path. |
-| L04 | `mm/pmm.c:41–56` — bitmap розраховується з розміру RAM у 32 бітах і резервує тільки початковий діапазон без карти GRUB. |
-| L05 | `core/idt.c:25–46` — PIC і чотири активні gates. STI перед heap, I/O і timer init. |
-| L06 | `grub.cfg:6–8` — три модулі, тоді як `core/kernel.c:198–204` індексує до шести. Calculator та іконки folder/file відсутні у boot handoff. |
-| L07 | `fs/fs.c:8–16,232–262` — 4 KiB/файл, 128 inode і 1024 блоки. `calc.bin` у Git має 9752 B. `core/kernel.c:220` ігнорує результат запису. |
-| L08 | `fs/fs.c:20,27,103,183–209` — ім’я в масиві 28 B, копіювання без ліміту, глобальні FD, lookup від кореня. |
-| L09 | `core/syscall.c:9–20`, `fs/shell.c:277–299` — прямі pointers і розміри, blocking HLT та копіювання рядка без ємності цілі. |
-| L10 | `include/timer.h:37`, `core/kernel.c:230–232` — 4 slots, 3 зайняті під час запуску. |
-| L11 | `drivers/timer.c:56–80,96–103` — перемикання стеків/CR3 без FPU/SIMD state, звільнення каталогу пропущене. |
-| L12 | `fs/shell.c:49–97` — після читання 52-byte ELF32 header loader додає абсолютний `e_phoff` до вже просунутої позиції. Для `e_phoff=52` таблиця читається з 104. `fs/shell.c:131–188` також має overflow/cleanup прогалини. |
-| L13 | `gui/login.c:26–39` — hardcoded demo account й некриптографічний hash. |
-| L14 | `drivers/vbe.c:36–95`, `drivers/mouse.c:78` — PNG/TTF в ядровому контексті, fixed 1280×720 buffers і bounds курсора. `gui/wm.c` містить корисні ідеї кешування вікон. |
-| L15 | `drivers/ata.c:20–26,30–82` — polling без deadline, ATA error/timeout API відсутній. |
-| L16 | `build/`, `iso/`, `*.o`, `myos.bin`, `calc.bin`, `b-nix.iso`, `c_drive.img` відстежуються в `main`. CI та project license відсутні в цьому дереві. |
+| L01 | `core/gdt.c:24` and `drivers/timer.c:33` define three GDT segments and Ring 0 task stacks/CS. There is no TSS. |
+| L02 | `mm/vmm.c:15,50,70` defines 1024 identity PDEs of 4 MiB. Task directories copy all PDEs. |
+| L03 | `core/kernel.c:185–189` uses a fixed 16 MiB heap at physical 16 MiB. The boot path omits `init_pmm`. |
+| L04 | `mm/pmm.c:41–56` uses a 32-bit RAM size to calculate its bitmap and reserves only the initial range without consulting the GRUB map. |
+| L05 | `core/idt.c:25–46` sets up the PIC and four gates. It enables IRQs before heap, I/O, and timer setup. |
+| L06 | `grub.cfg:6–8` supplies three modules while `core/kernel.c:198–204` indexes up to six. The calculator and folder/file icons are absent from the handoff. |
+| L07 | `fs/fs.c:8–16,232–262` caps files at 4 KiB with 128 inodes and 1024 blocks. Tracked `calc.bin` is 9752 bytes. `core/kernel.c:220` ignores the write result. |
+| L08 | `fs/fs.c:20,27,103,183–209` uses a 28-byte filename buffer, unchecked copies, global descriptors, and root lookup. |
+| L09 | `core/syscall.c:9–20` and `fs/shell.c:277–299` use raw pointers and sizes, blocking HLT, and line copies without destination capacity. |
+| L10 | `include/timer.h:37` and `core/kernel.c:230–232` define four slots, three occupied at startup. |
+| L11 | `drivers/timer.c:56–80,96–103` switches stack and CR3 without FPU/SIMD state and omits directory release. |
+| L12 | `fs/shell.c:49–97` adds absolute `e_phoff` after reading the 52-byte ELF32 header. With `e_phoff=52`, it reads the table at byte 104. Lines 131–188 have additional overflow and cleanup gaps. |
+| L13 | `gui/login.c:26–39` has a hardcoded demo account and non-cryptographic password hash. |
+| L14 | `drivers/vbe.c:36–95` and `drivers/mouse.c:78` decode images and fonts in kernel context and assume 1280×720 buffers and cursor bounds. `gui/wm.c` contains window caching ideas. |
+| L15 | `drivers/ata.c:20–26,30–82` polls without a deadline or an ATA error/timeout interface. |
+| L16 | `build/`, `iso/`, `*.o`, `myos.bin`, `calc.bin`, `b-nix.iso`, and `c_drive.img` are tracked. This tree lacked CI and a project license. |
 
-Гілка стабілізації вже має serial, explicit exceptions, шість GRUB-модулів і `make check`. Її C-ядро також лишає задачі в Ring 0. Статичні спостереження про `main` не переносяться автоматично на цю гілку. Linux-варіант оцінено за деревом, ADR, Buildroot-конфігурацією та CI, окрему збірку Buildroot не виконували.
+The stabilization branch adds serial output, explicit exceptions, six GRUB modules, and `make check`. Its C kernel still runs tasks in Ring 0. The baseline findings do not automatically apply to it. The Buildroot direction was inspected through its tree, ADR, configuration, and CI. The Buildroot image was not rebuilt.
 
-## Відтворення
+## Reproduction
 
-Ubuntu 24.04.4 під WSL2, GCC 13, binutils 2.42, Xorriso 1.5.6, QEMU 8.2.2 TCG. В архів брали лише джерела й потрібні для legacy ресурси. Кожний тест отримав свій порожній 10 MiB диск. Відстежуваний образ не під’єднували до QEMU.
+The host ran Ubuntu 24.04.4 on WSL2 with GCC 13, binutils 2.42, Xorriso 1.5.6, and QEMU 8.2.2 TCG. Tests used only the required source and legacy assets, with a fresh 10 MiB disposable disk each time. QEMU never attached the tracked disk image.
 
 ```bash
-repo=$PWD
 scratch=$(mktemp -d)
 git archive legacy-v1-baseline Makefile linker.ld grub.cfg core drivers fs gui include mm assets apps/app.ld apps/calc.c apps/libc.c apps/libc.h | tar -x -C "$scratch"
 cd "$scratch"
@@ -43,6 +42,6 @@ truncate -s 10M scratch.img
     -serial file:serial.log -monitor stdio -no-reboot -nic none
 ```
 
-- `main`: `make` 0, `readelf` ELF32/Intel 80386. Компілятор повідомив про unchecked/misleading indentation, signedness і неоднозначний `else`. Linker попередив про відсутність `.note.GNU-stack`. Перший headless запуск завершився за лімітом 12 с (124), COM1 порожній. Повтор із monitor показав екран входу 1280×720 і завершився за `quit` (0). Це доказ досягнення login screen. Вхід, виконання програм і збереження даних окремо не перевіряли.
-- `3cb87ea`: `make all check` 0, GRUB перевірив Multiboot. QEMU monitor зафіксував екран входу і завершився за `quit` (0). Serial містить послідовність init і `[BNIX] BNIX_BOOT_OK`.
-- Локальні докази в `target/legacy/`: обидва build logs, serial logs, monitor logs та PPM/PNG. SHA-256 PPM — `3fad46aed460ccca96115eb8a40e633331552de1831272cc8368a477869345f5` для main і `cf46900db705b6530ba5cd076e5e9109d3161d781994f0397a673324727bc65a` для гілки стабілізації. Історичні ресурси не включено до v2. Права на шрифти й ілюстрації окремо не підтверджено.
+- **Baseline `main`.** `make` exited 0 and `readelf` identified ELF32/Intel 80386. The compiler reported misleading indentation, signedness, and a dangling `else`. The linker warned about missing `.note.GNU-stack`. The first headless run reached its 12 s timeout (124) with no COM1 output. A monitor run showed a 1280×720 login screen and exited 0 after `quit`. Authentication, application execution, and persistence were outside this smoke test.
+- **Stabilization `3cb87ea`.** `make all check` exited 0, GRUB validated Multiboot, and QEMU showed a login screen and exited 0 after `quit`. Serial recorded the init sequence and `[BNIX] BNIX_BOOT_OK`.
+- **Local evidence.** `target/legacy/` contains both build, serial, and monitor logs and PPM/PNG images. PPM SHA-256 was `3fad46aed460ccca96115eb8a40e633331552de1831272cc8368a477869345f5` for the baseline and `cf46900db705b6530ba5cd076e5e9109d3161d781994f0397a673324727bc65a` for stabilization. The v2 image excludes legacy assets. The fonts and artwork still require a provenance review before reuse.

@@ -1,5 +1,5 @@
-# Продуктивність
+# Performance
 
-Десять звичайних запусків M1 у q35/TCG на WSL2 з 1024 MiB, по п’ять із 1 та 2 vCPU, тривали 4.61–5.62 с від створення процесу QEMU до зафіксованого виходу. Медіана 4.78 с, p95 5.62 с за nearest rank. Значення включають OVMF і опитування xtask. Сирі дані зберігаються в `target/bnix/boot/*.result.txt`.
+The original M1 evidence recorded ten ordinary q35/TCG runs on WSL2 with 1024 MiB, five with one vCPU and five with two vCPUs. Measured process-to-exit time was 4.61–5.62 s, with a 4.78 s median and 5.62 s p95 by nearest rank. These values include OVMF and runner polling. The original per-case logs were written under `target/bnix/boot/`.
 
-Бюджет у SPEC від kernel entry до boot-ready потребує окремого вимірювання. Пропускну здатність, idle CPU, latency і показники фізичного ПК поки не вимірювали.
+The kernel-entry-to-ready budget in the specification requires separate instrumentation. Throughput, idle CPU use, latency, and physical hardware performance remain unmeasured.

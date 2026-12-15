@@ -1,6 +1,6 @@
-# Збірка та тести
+# Build and test
 
-Хост Linux або Ubuntu 24.04 у WSL2. Для WSL працюють Linux-команди з каталогу репозиторію. Встановити `rustup` з офіційного джерела та пакунки:
+Use Linux or Ubuntu 24.04 under WSL2. Run the Linux commands from the repository root. Install Rustup from its official distribution and prepare the host packages.
 
 ```bash
 sudo apt-get install build-essential binutils ca-certificates curl ovmf qemu-system-x86 xorriso
@@ -9,24 +9,28 @@ cargo xtask fetch
 cargo xtask doctor
 ```
 
-`fetch` завантажує pinned Limine й перевіряє SHA-256. Інші команди не завантажують Limine. `BNIX_OVMF_DIR` можна вказати для каталогу з `OVMF_CODE_4M.fd` та `OVMF_VARS_4M.fd`.
+`fetch` verifies the pinned Limine downloads by SHA-256. Other commands use the verified local files. `BNIX_OVMF_DIR` can point to a directory containing `OVMF_CODE_4M.fd` and `OVMF_VARS_4M.fd`.
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --locked -p xtask --all-targets -- -D warnings
+cargo clippy --locked -p bnix-memory -p xtask --all-targets -- -D warnings
 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none -- -D warnings
 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features vm-test -- -D warnings
-cargo test --locked -p xtask
+cargo test --locked -p bnix-memory -p xtask
 cargo xtask build
 cargo xtask image
 cargo xtask run --memory 1024 --cpus 2
 cargo xtask test
 cargo xtask test --suite boot
 cargo xtask test --suite exceptions
+cargo xtask test --suite memory
+cargo xtask test --suite memory-high
 ```
 
-Штатне ядро виводить serial, пише короткий framebuffer indicator за наявності GOP і зупиняється в HLT. Інтерактивний `run` завершується Ctrl+C. Образ `target/bnix/normal/bnix.iso` і `readelf.txt` створює xtask.
+The normal kernel initializes the frame allocator, emits serial diagnostics, draws a short indicator when a suitable framebuffer exists, and stays in HLT. Stop interactive `run` with Ctrl+C. The normal ISO and ELF report are in `target/bnix/normal/`.
 
-Тестувальник запускає q35/TCG, CPU qemu64, 1024 MiB, 25 секунд на кожну VM. `boot` виконує 5 послідовних запусків з 1 vCPU, 5 з 2 vCPU, і додатковий без VGA. `exceptions` перевіряє #UD, #DE, #DF та фактичний перехід на IST1 для останнього. Кожен case використовує нову копію OVMF VARS. Для PASS потрібні serial identity, metadata, два реальні IRQ0, стан framebuffer, `BNIX_BOOT_OK`, очікувана fault діагностика для fault cases і QEMU exit 33. Exit 35 означає явну помилку ядра в тестовому профілі. Таймаут, несподіваний перезапуск чи неправильний marker спричиняють ненульовий exit xtask.
+The VM runner uses q35/TCG, qemu64, private OVMF VARS, a 25-second timeout per case, and no network. The boot suite runs five cases with one vCPU, five with two vCPUs, and one without VGA, all at 1024 MiB. The exception suite confirms #UD, #DE, and #DF with the double fault on IST1. Passing cases require observed kernel identity, boot metadata, two timer interrupts, the expected framebuffer and fault state, `BNIX_BOOT_OK`, and QEMU exit 33. Exit 35 indicates a kernel test failure.
 
-У `target/bnix/<profile>/` залишаються `*.serial.log`, `*.qemu.log`, `*.result.txt`, `readelf.txt` та ISO. Для legacy див. [LEGACY_AUDIT.md](LEGACY_AUDIT.md). `debug`, `bench`, `clean` і `--suite security` ще не реалізовано. Див. [поточні докази](STATUS.md).
+The default VM suite adds physical memory cases at 256 MiB and 1024 MiB. The memory suite runs these plus 6144 MiB. `memory-high` runs only the 6144 MiB case and needs enough RAM for the VM. Each memory case checks frame reservations, unaligned and double-free rejection, 10,000 deterministic allocation/free cycles with restored counts, complete exhaustion, and recovery after freeing one frame. For 6144 MiB, the runner also requires an aligned address above 4 GiB and a verified readback after writing that frame through the HHDM.
+
+Each profile writes serial, QEMU, and result logs under `target/bnix/<profile>/`, alongside its ELF report and ISO. See [LEGACY_AUDIT.md](LEGACY_AUDIT.md) for v1 reproduction and [STATUS.md](STATUS.md) for results. Debug, bench, clean, and the security suite remain unimplemented.

@@ -1,3 +1,3 @@
-# Сумісність застосунків
+# Application compatibility
 
-Поки що немає native userspace, ABI Linux, Win32 layer і підтверджених програм. Матриця сумісності почнеться з конкретних native ELF64 fixtures у M3. Див. послідовність C0–C4 у [SPEC.md](SPEC.md).
+Native userspace, the Linux ABI, and the Win32 layer are pending. The compatibility matrix starts with concrete native ELF64 fixtures in M3. See levels C0–C4 in [SPEC.md](SPEC.md).

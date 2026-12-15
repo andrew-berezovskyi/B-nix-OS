@@ -1,8 +1,9 @@
 # B-nix OS
 
-- Перед роботою прочитай `docs/SPEC.md`, `docs/STATUS.md`, чинні ADR і релевантні джерела. Перевір HEAD, гілку й локальні зміни.
-- Починай з найранішого непідтвердженого milestone. Оновлюй статус після фактичної збірки й тестів. Фіксуй команду, exit code, профіль VM і шлях до журналів.
-- Бережи legacy refs і дані користувача. Для запусків використовуй чисту одноразову VM. Не змінюй спільну історію та публікуй зміни лише за дозволом власника.
-- Реалізуй незалежне x86-64 ядро на Rust. Assembly обмежуй переходами й інструкціями HAL. Документуй інваріанти кожного `unsafe`. Спочатку ініціалізуй обробники, потім дозволяй IRQ.
-- Використовуй pinned toolchain, `Cargo.lock` і перевірені контрольні суми boot assets. Зберігай сторонні notices. Ліцензія B-nix очікує рішення власника.
-- Працюй із Linux або WSL2. Основні команди наведені в `docs/TESTING.md`. Успіх VM визначає тест зі справжньою діагностикою ядра.
+- Write all repository content in English, including README files, documentation, source comments, test fixtures, and developer-facing messages.
+- Before making changes, read `docs/SPEC.md`, `docs/STATUS.md`, the current ADRs, and the relevant source and tests. Check the branch, HEAD, and local changes.
+- Start with the earliest unverified milestone. Update status after running the build and tests. Record commands, exit codes, VM profiles, and log paths.
+- Preserve legacy refs and user data. Use disposable VMs and disk images. Integrate verified development changes into `main` using ordinary Git merges or fast-forwards. Preserve shared history.
+- Build an independent x86-64 Rust kernel. Limit assembly to machine instructions and HAL transitions. Document each unsafe invariant. Install interrupt handlers before enabling IRQs.
+- Use the pinned toolchain, `Cargo.lock`, and verified boot asset hashes. Retain third-party notices. The project license is pending the owner's decision.
+- Work on Linux or WSL2. Follow `docs/TESTING.md`. Verify VM outcomes using diagnostics emitted by the kernel.

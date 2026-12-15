@@ -1,5 +1,7 @@
-# Міграція з v1
+# Migration from v1
 
-Legacy `main` закріплено через `legacy/v1-x86` та `legacy-v1-baseline`. Повторна збірка за [аудитом](LEGACY_AUDIT.md) виконується з архіву джерел в одноразовому каталозі. Існуючий `c_drive.img` не під’єднується до v2. Він виключений зі staging tree міграції та ігнорується локально. Його вміст у Git baseline доступний з історії. Дані користувача не мігрувалися.
+`legacy/v1-x86` and `legacy-v1-baseline` preserve the original `main` SHA. Rebuild it from a source archive in a disposable directory using the [legacy audit](LEGACY_AUDIT.md). The existing `c_drive.img` remains in Git history and the migration checkout preserves the local file as ignored data. v2 never attaches it to QEMU. User data has not been migrated.
 
-v2 використовує новий Rust workspace, ELF64, UEFI, Limine і xtask. Legacy C, Makefile, generated binaries, ISO і ресурси збережено в legacy history. Стабілізаційна гілка та її Linux-конфігурація також лишаються доступними.
+v2 uses a new Rust workspace, ELF64, UEFI, Limine, and `xtask`. The C code, Makefile, historical build products, ISO, and assets are available through the legacy refs. The stabilization branch and its Linux prototype remain available separately.
+
+Verified development changes are integrated into `main` without rewriting shared history.

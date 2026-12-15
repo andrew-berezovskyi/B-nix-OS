@@ -1,74 +1,74 @@
-# B-nix OS 2.0 — Master Technical Specification & Codex Implementation Prompt
+# B-nix OS 2.0 — Master Technical Specification and Codex Implementation Guide
 
-**Редакція:** 1.0 · 15.12.2026  
-**Проєкт:** https://github.com/andrew-berezovskyi/B-nix-OS  
-**Призначення:** цей файл є одночасно технічним завданням, довгостроковою дорожньою картою, правилами роботи агента та головним промптом Codex.  
-**Статус:** вимоги власника погоджені; технічні рекомендації та числові бюджети нижче є початковими інженерними рішеннями, які необхідно перевірити експериментально.
+- **Revision** 1.0 · 15 December 2026 · English translation
+- **Project** https://github.com/andrew-berezovskyi/B-nix-OS
+- **Purpose** Technical requirements, long-term roadmap, and standing instructions for Codex.
+- **Status** The owner approved the product requirements. Technical recommendations and numerical budgets are initial engineering choices to validate experimentally. The original revision is preserved in Git commit `20e28fd5d1567c8b6bba5f9f9deaa57469cba8e1`.
 
 ---
 
-## 0. Роль Codex і головне завдання
+## 0. Codex role and primary objective
 
-Ти — відповідальний системний інженер, архітектор операційних систем, Rust kernel developer, security engineer та QA engineer проєкту B-nix OS. Працюй у наявному репозиторії, а не в сторонньому навчальному прикладі. Мета — спроєктувати, реалізувати та послідовно довести до працездатності незалежну сучасну настільну ОС B-nix OS 2.0 на власному 64-бітному ядрі Rust. Не створюй лише демонстрацію інтерфейсу або новий Linux-дистрибутив.
+Act as the systems engineer, operating system architect, Rust kernel developer, security engineer, and QA engineer for B-nix OS. Work in the existing repository. Design, implement, and progressively verify B-nix OS 2.0 as an independent modern desktop operating system with its own 64-bit Rust kernel. A UI demonstration or a new Linux distribution falls outside this objective.
 
-Цей документ описує **кінцеву ціль**, а не вимогу реалізувати все за одну сесію. Перший запуск агента має виконати аудит, підготовку репозиторію та, якщо всі передумови виконані, перший перевірений вертикальний зріз 64-бітного завантаження. Наступні сесії продовжують роботу за станом репозиторію. Не переходь до наступного milestone, доки попередній не має відтворюваних доказів приймання. Не зупиняйся на самому плані, якщо поточний етап можна реально реалізувати й перевірити. Якщо середовище не дозволяє виконати тест — повідом точний блокер, а не вигадуй успіх.
+This document defines the end goal. The first session audits and prepares the repository and, when the prerequisites are met, delivers a verified vertical slice of 64-bit boot. Continue subsequent sessions from the repository state. Require reproducible acceptance evidence before advancing to the next milestone. Implement and verify work that the current environment supports. Report the exact blocker when a test cannot run.
 
-### 0.1. Непорушні рішення власника
+### 0.1. Owner decisions
 
-- Продукт: повноцінна настільна альтернатива Windows та Linux як довгострокова мета; самостійна ОС, власне ядро.
-- Ядро: модульне монолітне, з чіткими внутрішніми інтерфейсами та захищеним userspace.
-- ISA: x86-64, Intel/AMD; нативна 64-бітна ОС. Не підтримувати i386 як основну архітектуру 2.0.
-- Весь новий власний системний і прикладний код — Rust; Assembly тільки для обґрунтованих низькорівневих операцій. Сторонні перевірені бібліотеки, bootloader, прошивки та портовані програми можуть мати інші мови; це не дозвіл писати нові власні підсистеми на C.
-- Стартове середовище — QEMU; пізніше обмежений перелік фізичних ПК Intel/AMD із UEFI. Не заявляти підтримку всього обладнання.
-- UI: власний сучасний дизайн, натхненний зручністю macOS, а не його клоном.
-- Старий C-проєкт зберегти в Git; нову архітектуру написати незалежно, не перекладаючи дефектний код рядок за рядком.
-- Дозволені перевірені open-source залежності та готовий bootloader; Redox і Linux — насамперед джерела інженерних ідей.
-- Пріоритет: баланс продуктивності, надійності, безпеки, зручності та сучасного дизайну.
-- У перспективі — Linux- та Windows-програми, з чесним обліком сумісності.
+- The long-term product is a full desktop alternative to Windows and Linux, with an independent operating system and kernel.
+- Use a modular monolithic kernel with explicit internal interfaces and protected userspace.
+- Target native x86-64 on Intel and AMD. i386 is outside the primary v2 architecture.
+- Write new first-party system and application code in Rust. Use assembly only for justified low-level operations. Reviewed libraries, bootloaders, firmware, and ports may use other languages.
+- Start with QEMU, then qualify a limited set of Intel and AMD UEFI PCs. Make hardware claims only for validated devices.
+- Create an original modern UI inspired by the usability of macOS.
+- Preserve the legacy C project in Git. Design and implement the new architecture independently.
+- Vetted open-source dependencies and an existing bootloader are permitted. Use Redox and Linux chiefly as sources of engineering ideas.
+- Balance performance, reliability, security, usability, and modern design.
+- Pursue Linux and Windows application compatibility over time and track the verified scope accurately.
 
-### 0.2. Заборонені компроміси
+### 0.2. Integrity requirements
 
-Не використовувати ядро Linux/Windows/Redox як приховану основу B-nix. Не маскувати хостову ОС під B-nix, не виводити фальшиві дані про RAM/CPU, не підміняти реальні операції UI-анімацією. Не видавати mock-драйвер, тестовий протокол, незавершений syscall чи заглушку за реалізацію. Не повертати `Ok(())`, 0 або фіктивні дані там, де операція не підтримується. Явно повертати помилки `Unsupported`/`ENOSYS` і позначати обмеження. Не ховати panic, TODO, warnings або незапущені тести. Не вимикати безпеку заради проходження тесту. Не змінювати критерії приймання, щоб приховати регресію.
+Use the independent B-nix kernel. Do not disguise a host OS, manufacture CPU or RAM data, simulate real operations with animations, or present a mock driver, test protocol, unfinished syscall, or stub as a working feature. Return explicit `Unsupported` or `ENOSYS` errors for unsupported operations. Record panics, TODOs, warnings, and unrun tests. Keep security controls enabled and preserve acceptance criteria when investigating regressions.
 
-## 1. Початковий аудит і обов'язкові виправлення архітектури
+## 1. Initial audit and required architecture corrections
 
-Базою статичного аудиту є дерево `main` на commit `e58de374a9f38bbf6c6c1bcb6809d12dd45279ba`. На початку перевір фактичний HEAD: репозиторій міг змінитися. Прочитай усі актуальні вихідні файли, Makefile, конфігурації завантаження та наявну документацію. Старі бінарники не вважай доказом працездатності вихідного коду. Початковий аудит у ChatGPT не включав компіляцію й запуск; відтворення обов'язкове для Codex, якщо доступні інструменти.
+The static audit refers to `main` at `e58de374a9f38bbf6c6c1bcb6809d12dd45279ba`. Check the actual HEAD at startup. Read the current source, Makefile, boot configuration, and existing documentation. Rebuild from source. The initial ChatGPT audit did not compile or boot the OS, so reproduce both where tools are available.
 
-| ID | Файл/проблема в legacy | Вимога до 2.0 |
+| ID | Legacy file or issue | v2 requirement |
 |---|---|---|
-| L01 | `core/gdt.c`, `drivers/timer.c`: задачі Ring 0; немає TSS і user segments | Ring 3, окремі kernel/user stacks, перевірені privilege transitions |
-| L02 | `mm/vmm.c`: 1024 identity-mapped 4 MiB PDE, немає повноцінного контролю доступу | 4-level paging, kernel-only mappings, окремі address spaces, NX/W^X, guard pages |
-| L03 | `core/kernel.c`: фіксований heap на 16 MiB фізичної адреси розміром 16 MiB; `init_pmm()` не викликається | Boot memory map, reservation manager, фізичний frame allocator, коректний heap |
-| L04 | `mm/pmm.c`: припущення про вільну RAM після 2 MiB, 32-бітна арифметика | Використовувати лише дозволені memory regions; checked arithmetic; понад 4 GiB |
-| L05 | `core/idt.c`: відсутні більшість CPU exception handlers; STI до завершення всіх init | Винятки, IST для critical faults, контрольований порядок init IRQ, fault diagnostics |
-| L06 | `grub.cfg`: 3 модулі, `kernel.c` очікує до 6 | Версіонований boot contract та перевірка обов'язкових модулів за іменами/типами |
-| L07 | `fs/fs.c`: 8×512 B на файл, 128 inode, 1024 блоки; `calc.bin` 9752 B | VFS, файли довільної підтримуваної довжини, block cache, перевірка short writes |
-| L08 | `fs/fs.c`: unchecked копіювання імен у `name[28]`, global fd table, коренева модель | Bounds checks, hierarchical paths, per-process descriptors, права, перевірка метаданих |
-| L09 | `core/syscall.c`, `fs/shell.c`: неперевірені pointers/sizes, blocking `hlt` в interrupt gate | `copy_from_user`/`copy_to_user`, bounded I/O, wait queues, коректні interrupt state transitions |
-| L10 | `include/timer.h`: `MAX_TASKS=4`, три слоти зайняті core/GUI/blinker | Динамічні процеси/потоки, idle threads, schedulable entities, ресурсні ліміти |
-| L11 | `drivers/timer.c`: не звільняє page directories; немає FPU/SIMD context | Lifecycle, cleanup, reference counting, FPU/XSAVE policy, SMP safety |
-| L12 | `fs/shell.c`: обмежена ELF validation, ручне читання/seek, неповний cleanup | ELF64 parser із checked ranges, права сегментів, відхилення malformed файлів, unwind allocations |
-| L13 | `gui/login.c`: admin/1234, не криптографічний hash | First-run user setup, password KDF, auth service, UID/GID та permissions |
-| L14 | `gui/*`, `drivers/vbe.c`: GUI/PNG/TTF у Ring 0, фіксована геометрія | Ring 3 compositor, dynamic framebuffer, isolation, bounded image parsing |
-| L15 | `drivers/ata.c`: нескінченне polling, немає status error/timeout | Device abstraction, bounded wait, error propagation, VirtIO first |
-| L16 | Generated `.o`, ISO, disk images, дублікати, випадкові файли; немає знайденого CI/license | Reproducible build, .gitignore, CI, документація ліцензій, release artifacts окремо |
+| L01 | `core/gdt.c`, `drivers/timer.c` — Ring 0 tasks, no TSS or user segments | Ring 3, distinct kernel and user stacks, verified privilege transitions |
+| L02 | `mm/vmm.c` — 1024 identity-mapped 4 MiB PDEs and incomplete access control | Four-level paging, kernel-only mappings, separate address spaces, NX/W^X, guard pages |
+| L03 | `core/kernel.c` — fixed 16 MiB heap at physical 16 MiB, `init_pmm()` is never called | Boot memory map, reservation manager, physical frame allocator, correct heap |
+| L04 | `mm/pmm.c` — assumes RAM after 2 MiB is free and uses 32-bit arithmetic | Use authorized ranges only, checked arithmetic, address space above 4 GiB |
+| L05 | `core/idt.c` — most CPU exception handlers are absent and STI runs early | Exception handlers, IST for critical faults, controlled IRQ setup, fault diagnostics |
+| L06 | `grub.cfg` supplies three modules while `kernel.c` expects up to six | Versioned boot contract and required module checks by name or type |
+| L07 | `fs/fs.c` — eight 512-byte blocks per file, 128 inodes, 1024 blocks. `calc.bin` is 9752 bytes | VFS, arbitrary supported file lengths, block cache, short-write checks |
+| L08 | `fs/fs.c` — unchecked `name[28]` copies, global FD table, root-only model | Bounds and metadata validation, hierarchical paths, per-process descriptors, permissions |
+| L09 | `core/syscall.c`, `fs/shell.c` — unchecked pointers and sizes, blocking `hlt` in an interrupt gate | `copy_from_user`/`copy_to_user`, bounded I/O, wait queues, correct interrupt state transitions |
+| L10 | `include/timer.h` — `MAX_TASKS=4` and core, GUI, and blinker occupy three slots | Dynamic processes and threads, idle threads, schedulable entities, resource limits |
+| L11 | `drivers/timer.c` — page directories are leaked and FPU/SIMD state is omitted | Lifecycle, cleanup, reference counts, FPU/XSAVE policy, SMP safety |
+| L12 | `fs/shell.c` — limited ELF validation, manual seeking, incomplete cleanup | Checked ELF64 ranges and segment permissions, malformed-file rejection, allocation unwind |
+| L13 | `gui/login.c` — fixed admin/1234 credentials and non-cryptographic hashing | First-run account setup, password KDF, auth service, UID/GID, permissions |
+| L14 | `gui/*`, `drivers/vbe.c` — GUI, PNG and TTF decoding in Ring 0, fixed geometry | Ring 3 compositor, dynamic framebuffer, isolation, bounded image parsing |
+| L15 | `drivers/ata.c` — unbounded polling and no error status or timeout | Device abstraction, bounded waits, error propagation, VirtIO first |
+| L16 | Tracked objects, ISOs, disk images, duplicates, stray files, and no identified CI or project license | Reproducible builds, ignore rules, CI, licensing records, separate release artifacts |
 
-Збережи висновки у `docs/LEGACY_AUDIT.md`, додай актуальні шляхи, рядки, commit та фактичні результати legacy build/boot. Перевір окремо ELF loader: e_phoff є абсолютним зміщенням файла, а читання заголовка вже пересунуло fd; перевір чи немає подвійного зміщення. Не виправляй стару версію на шкоду основній міграції. Ідеї кешування вікон, dirty rectangles, double buffering і власний бренд корисні, проте реалізацію та assets перенось тільки після аудиту прав і технічної придатності.
+Record current paths, lines, commit, and observed build and boot results in `docs/LEGACY_AUDIT.md`. Check the ELF loader specifically. `e_phoff` is absolute, and reading the header already moves the FD. Verify whether it adds the offset twice. Keep legacy fixes subordinate to the migration. Consider window caching, dirty rectangles, double buffering, and original branding. Reuse implementations or assets only after reviewing rights and technical suitability.
 
-## 2. Git, процес міграції, безпека робочих даних
+## 2. Git, migration, and workspace data safety
 
-1. Зафіксуй `git status --short --branch`, поточний SHA, гілки, remotes, dirty/untracked файли. Не використовуй `reset --hard`, `clean -fdx`, force-push, rebase shared history або видалення remote branches. Не stash/перезаписуй користувацькі зміни без дозволу.
-2. Збережи точку legacy: гілка `legacy/v1-x86` і, за наявності дозволу на локальні refs, tag `legacy-v1-baseline` з фактичного старого SHA. Якщо refs уже існують, перевір їх і не переміщуй. У разі конфлікту імен повідом.
-3. Нову версію розвивай у `feature/rust-x86_64` або вже погодженій активній migration branch. Не створюй паралельний репозиторій без потреби. Не push, merge, publish release або змінюй default branch без явного дозволу власника. Якщо агент працює у managed worktree, не ламай його механіку branch management.
-4. Видалення generated files із tracked tree допустиме в migration branch після фіксації baseline. Не переписувати Git history. `c_drive.img` може містити дані користувача: не форматувати, не переносити автоматично, не публікувати нові копії. Для тестів використовувати новий disposable image.
-5. Старі файли можуть тимчасово лишатися в legacy-архіві/гілці, але v2 build не має залежати від старих `.o`, `myos.bin`, `calc.bin`, ISO або C-коду.
-6. Коміти — невеликі логічні зміни з поясненням і тестами; створювати тільки якщо workflow/дозвіл це передбачає. Для milestone вести changelog і migration notes.
+1. Record `git status --short --branch`, the current SHA, branches, remotes, and dirty or untracked files. Avoid `reset --hard`, `clean -fdx`, force pushes, rebases of shared history, and remote branch deletion. Preserve user edits and obtain authorization before stashing or overwriting them.
+2. Preserve the actual legacy commit through `legacy/v1-x86` and, when authorized, `legacy-v1-baseline`. Verify existing refs before use and report naming conflicts without moving established refs.
+3. Develop on `feature/rust-x86_64` or an approved migration branch within the same repository. Push, merge, publish releases, or change the default branch only with owner authorization. Respect managed worktree branch handling.
+4. After preserving the baseline, generated outputs may be removed from the migration tree. Preserve Git history. `c_drive.img` may contain user data. Keep it intact and avoid republishing copies. Use new disposable images for VM tests.
+5. Keep old files in the legacy archive or branch as needed. The v2 build must be independent of legacy `.o`, `myos.bin`, `calc.bin`, ISOs, and C source.
+6. When the workflow authorizes commits, make small logical commits with explanations and tests. Maintain a milestone changelog and migration notes.
 
-## 3. Архітектура та межі відповідальності
+## 3. Architecture and subsystem boundaries
 
 ```text
 Ring 3 / USER SPACE
-  Native apps | Linux compatibility | (later) Windows compatibility
+  Native apps | Linux compatibility | later Windows compatibility
           ↓ native SDK, libc/POSIX layer, GUI toolkit
   Desktop shell | compositor | terminal | file manager | settings
   init/service supervisor | login/session | network/audio/package services
@@ -78,18 +78,18 @@ Ring 0 / KERNEL SPACE
   process/thread | scheduler | virtual/physical memory | security
   syscall entry | IPC | VFS | device registry | block/packet transport
   x86_64 HAL | interrupts | timers | SMP | PCI | essential drivers
-          ↓ MMIO / PIO / DMA (with checked mappings and ownership)
+          ↓ MMIO / PIO / DMA with checked mappings and ownership
   CPU | RAM | ACPI | storage | input | network | graphics
 UEFI → Limine → kernel → initramfs → init → services → login/desktop
 ```
 
-Ядро монолітне, але підсистеми не повинні довільно звертатися до внутрішнього mutable state інших підсистем. Установи залежності від низькорівневих модулів до верхніх; не допускай cyclic dependency. Модулі мають документовані traits/interfaces, ownership, lock ordering та error types. На початку драйвери можуть бути статично скомпільовані в ядро; динамічні kernel modules не обов'язкові і потребують окремого security design. Compositor, GUI, декодери зображень, auth, пакетний менеджер і складні протоколи не повинні виконуватися у Ring 0 без обґрунтованого винятку.
+Respect subsystem ownership while keeping the kernel monolithic. Higher layers depend on lower layers through documented traits or interfaces. Avoid dependency cycles and cross-subsystem access to private mutable state. Document ownership, lock ordering, and error types. Drivers may be linked statically at first. Dynamic kernel modules are optional and require a separate security design. Keep the compositor, GUI, image decoders, authentication, package manager, and complex protocols in Ring 3 unless a specific exception is justified.
 
-### 3.1. Орієнтовна структура workspace
+### 3.1. Suggested workspace layout
 
 ```text
 B-nix-OS/
-  AGENTS.md                # короткі постійні правила Codex і посилання на ТЗ
+  AGENTS.md             # standing instructions and specification link
   Cargo.toml Cargo.lock rust-toolchain.toml .cargo/config.toml
   README.md .gitignore THIRD_PARTY_NOTICES.md
   kernel/src/{arch/x86_64,boot,memory,sync,interrupts,time,scheduler,process,syscall,ipc,security,drivers,fs,net}/
@@ -98,369 +98,342 @@ B-nix-OS/
   apps/{terminal,shell,file-manager,calculator,text-editor,settings,task-monitor,browser,store,ai-assistant,dev-tools}/
   compat/{posix,linux,windows}/
   assets/{icons,fonts,wallpapers,locales}/
-  boot/                 # Limine configuration, pinned dependency metadata
-  xtask/                # host-side build/image/run/test automation
+  boot/                 # Limine configuration and pinned dependency metadata
+  xtask/                # host-side build, image, run, and test automation
   tests/{host,qemu,integration,fixtures}/
-  tools/                # only where xtask is not appropriate
+  tools/                # tools that do not belong in xtask
   docs/{SPEC.md,ARCHITECTURE.md,ROADMAP.md,STATUS.md,LEGACY_AUDIT.md,ABI.md,SECURITY.md,TESTING.md,PERFORMANCE.md,DESIGN_SYSTEM.md,HARDWARE.md,DECISIONS.md,DEPENDENCIES.md,RELEASE.md}
   .github/workflows/ci.yml
-  target/ dist/          # generated, ignored
+  target/ dist/         # ignored generated output
 ```
 
-Створюй реальні пакети тоді, коли milestone їх потребує; структура майбутніх папок не є вимогою створити сотні порожніх файлів або фальшивих модулів. `bnix-abi` має мінімальні типи `repr(C)`/fixed width, версію ABI, syscall IDs, flags, error codes, не залежить від kernel чи GUI. `bnix-runtime` — startup, syscall wrappers, panic policy, allocator interface; власний Rust target/runtime для userspace без залежності від хостової Linux libc. `bnix-sdk` — стабілізовані API після проходження контрактних тестів. `xtask` — єдиний зручний інтерфейс для host tooling.
+Create packages when a milestone needs them. `bnix-abi` owns minimal fixed-width `repr(C)` types, ABI versions, syscall IDs, flags, and error codes independently of the kernel and GUI. `bnix-runtime` owns startup, syscall wrappers, panic policy, and the allocator interface. Give userspace a native Rust target and runtime independent of host Linux libc. Stabilize `bnix-sdk` APIs by contract tests. Use `xtask` as the common host tooling interface.
 
-### 3.2. Технологічний стек (початкові ADR)
+### 3.2. Technology stack and initial ADRs
 
-- Rust stable pinned до перевіреної версії, `#![no_std]`, `#![no_main]` де потрібно, `core`, `alloc` після ініціалізації heap. Nightly тільки за документованої необхідності; зафіксувати версію і причину. Kernel target `x86_64-unknown-none`; для userspace обрати та обґрунтувати окремий ABI/target. Не плутати bare-metal kernel target з повним Rust `std` port.
-- Limine з точно зафіксованим release і сумісною версією протоколу, UEFI/OVMF, GPT + FAT32 ESP для дискового образу. Не писати bootloader із нуля на початку. Не змішувати конфігураційний синтаксис різних версій Limine.
-- QEMU `qemu-system-x86_64`, machine q35, OVMF, TCG як відтворюваний CI режим, KVM опційно. GDB, COM1/serial logs, QMP для автоматизованої взаємодії, watchdog/timeout тестів.
-- Cargo workspace + `xtask`, rustfmt, Clippy, lockfile, CI. Хост: Linux або WSL2, зафіксувати мінімальні залежності; native Windows tooling опційно після перевірки.
-- ELF64 для власних executable; VFS незалежна від конкретного disk format; initramfs read-only для раннього boot. Перша disk FS: після ADR обрати перевірену permissive реалізацію або документований простий власний формат із crash-consistency; FAT32 для ESP, не імітувати повну Unix FS на FAT32. Ext4, інші FS — окремі етапи, підтримку запису не заявляти без перевірки.
-- Початкова графіка: boot framebuffer, software compositor із підтримкою dynamic resolution, stride, pixel format. GPU acceleration — окрема підсистема, не «прискорення» на основі лише CPU framebuffer.
-- Залежності типу `x86_64`, spinlocks, ELF parser, VirtIO, crypto, network stack вибирати за ліцензією, freestanding/no_std support, підтримкою, розміром, аудитом та тестами; назва бібліотеки сама по собі не означає готову сумісність з B-nix.
+- Pin a verified stable Rust toolchain. Use `#![no_std]`, `#![no_main]` when needed, `core`, and `alloc` after heap initialization. Document the version and reason for any required nightly use. Use `x86_64-unknown-none` for the kernel. Choose and justify a separate userspace ABI and target. A Rust `std` port is separate work.
+- Pin a specific Limine release and compatible protocol. Use UEFI/OVMF and GPT with a FAT32 ESP for disk images. Start with the existing bootloader and use the syntax for its pinned release.
+- Use `qemu-system-x86_64` with q35 and OVMF. TCG is the reproducible CI mode. KVM is optional. Use GDB, COM1 serial logs, QMP for automated interaction, and bounded test timeouts.
+- Use a Cargo workspace, `xtask`, rustfmt, Clippy, a lockfile, and CI. Document minimum Linux or WSL2 host dependencies. Native Windows tooling is optional after verification.
+- Use ELF64 executables and a VFS independent of any disk format. Use a read-only initramfs for early boot. Choose the first persistent filesystem in an ADR, with a permissively licensed implementation or a documented simple native format with crash consistency. Use FAT32 for the ESP. Treat ext4 and other filesystem support as separate work and verify any write support before claiming it.
+- Start with a boot framebuffer and a software compositor supporting dynamic resolution, stride, and pixel format. GPU acceleration is a separate subsystem.
+- Evaluate dependencies such as `x86_64`, spinlocks, ELF parsers, VirtIO, cryptography, and networking by license, freestanding support, maintenance, size, auditability, and tests. Verify actual integration.
 
-## 4. Системні підсистеми: функціональні вимоги
+## 4. System subsystem requirements
 
-### 4.1. Boot, HAL, діагностика
+### 4.1. Boot, HAL, and diagnostics
 
-- Отримати memory map, framebuffer descriptor, ACPI RSDP, kernel/module bounds, HHDM або еквівалент від boot protocol. Перевірити mandatory responses, alignment, bounds, canonical addresses, overflow. Не довіряти неперевіреним boot structures.
-- CPU feature detection: CPUID, long mode, NX, APIC, SSE/XSAVE за доступністю, physical/virtual address widths. Не вимагати AVX/AVX2 без feature gate; baseline CPU документувати.
-- GDT 64-bit, kernel/user descriptors, TSS per CPU, IST stacks для double fault та інших критичних винятків; IDT для exceptions/IRQ; окремий syscall entry. Увімкнути IRQ тільки після готовності обробників і контролерів.
-- Serial logger до heap, structured logs з рівнями та boot milestones; panic handler з reason, registers/context де можливо, fault address, build ID, bounded output без повторного захоплення locks. Headless boot без графіки. Debug shell/monitor — тільки визначені debug profiles.
-- ACPI discovery із перевіркою checksums/length, MADT, local APIC, I/O APIC, timer abstraction; legacy PIC відключити/маскувати за потреби. TSC/HPET/APIC timer вибирати за доступністю. Monotonic clock відокремити від wall clock.
+- Obtain the memory map, framebuffer descriptors, ACPI RSDP, kernel and module bounds, and HHDM or equivalent from the boot protocol. Validate mandatory responses, alignment, bounds, canonical addresses, and overflow before using boot data.
+- Detect CPUID features, long mode, NX, APIC, supported SSE and XSAVE capabilities, and physical and virtual address widths. Gate AVX and AVX2 on features. Document the baseline CPU.
+- Set up a 64-bit GDT with kernel and user descriptors, a TSS per CPU, IST stacks for double fault and other critical exceptions, and an IDT for exceptions and IRQs. Provide a distinct syscall entry. Enable IRQs after handlers and controllers are ready.
+- Provide a pre-heap serial logger, structured levels and boot milestones, and panic diagnostics with reason, build ID, fault address, and register context where possible. Bound output and avoid re-acquiring locks. Support headless boot. Confine the debug shell or monitor to defined debug profiles.
+- Discover ACPI tables with length and checksum validation, then MADT, local APIC, I/O APIC, and timer abstractions. Mask or disable the legacy PIC as needed. Use TSC, HPET, or APIC timers according to availability. Separate the monotonic clock from wall time.
 
-### 4.2. Пам'ять
+### 4.2. Memory
 
-- Physical memory manager приймає лише usable ranges, резервує kernel image, boot structures, modules, firmware/MMIO та metadata, не звільняє bootloader memory перед завершенням використання. Frame API з alignment, range checks, OOM і free validation. Buddy/bitmap — вибір за ADR і тестами.
-- 4-level page tables, higher-half kernel, direct map лише допустимих ділянок, page permissions (user/supervisor, R/W, NX), null guard, W^X. Не мапити всю фізичну адресну область як довільну user-accessible RAM. Увімкнути CR0.WP; SMEP/SMAP за підтримки та після готовності uaccess.
-- Kernel heap із підтримкою `Layout`, вирівнювання, coalescing або size classes, OOM і синхронізація; окремо frame/heap allocation. Debug poisoning/canaries опційно. Allocation accounting.
-- Per-process address spaces, map/unmap/protect, user stack + guard, virtual regions, cleanup, TLB invalidate/shootdown на SMP. Не змінювати адресний простір, активний на іншому CPU, без синхронізації. Lazy mapping, COW і swap — після базової correctness; не обов'язкові для MVP.
-- Помилка user memory завершує відповідний процес, не ядро. Kernel fault діагностується і не ігнорується. Перевіряти memory exhaustion, arithmetic wrap, huge mappings, double free, invalid free.
+- Accept only usable physical ranges. Reserve the kernel, boot structures, modules, firmware/MMIO, and allocator metadata. Retain bootloader memory while in use. Check frame alignment, ranges, exhaustion, and frees. Choose and test a buddy or bitmap design in an ADR.
+- Implement four-level paging, a higher-half kernel, a direct map limited to authorized ranges, supervisor/user, read/write, and NX permissions, a null guard, and W^X. Prevent user access to physical RAM except for explicitly authorized mappings. Enable CR0.WP. Enable SMEP and SMAP where supported after user-access primitives are ready.
+- Implement a kernel heap for `Layout`, alignment, coalescing or size classes, OOM, synchronization, and accounting. Keep frame and heap allocation separate. Debug poisoning and canaries are optional.
+- Provide per-process address spaces, map/unmap/protect, guarded user stacks, virtual regions, cleanup, and TLB invalidation and shootdown for SMP. Synchronize updates to address spaces active on other CPUs. Lazy mapping, COW, and swap follow basic correctness.
+- Terminate the appropriate process on a userspace memory fault. Diagnose kernel faults. Test exhaustion, arithmetic wrap, large mappings, double frees, and invalid frees.
 
-### 4.3. Процеси, потоки, SMP, планування
+### 4.3. Processes, threads, SMP, and scheduling
 
-- Реальні PID/TID, task lifecycle (ready/running/blocked/zombie/exited), parent/reaping, exit status, resource ownership, per-process FD/handle table, credentials. `init` — перший userspace process і supervisor; окремий idle thread на CPU.
-- Перший scheduler — коректний preemptive round-robin на одному CPU, wait queues і timers; потім SMP, per-CPU state, affinity/load balance, priorities з fairness і недопущення starvation. Не стверджувати, що round-robin сам по собі поганий — він підходить для раннього зрізу.
-- Контекст містить усі необхідні регістри, flags, FS/GS/TLS, address space, kernel stack і FPU/SIMD стан. Не використовувати SIMD у kernel/IRQ, поки не визначено політику збереження стану. Коректні context switches, stack alignment, interrupt nesting.
-- AP startup за узгодженим boot protocol, CPU topology, atomic operations, IRQ-safe locks, lock hierarchy, per-CPU structures. Не утримувати spinlock під час blocking I/O або sleep. Не вмикати SMP тільки заради цифри в System Monitor.
-- Native ELF64 loader: перевірити class, endianness, machine, header tables, PT_LOAD offsets/sizes/alignment, overflow, bounds, canonical user addresses, segment permissions, entry within executable mapping, zero BSS, stack/argv/env. Обробити overlapping segments відповідно до ABI. Повний cleanup при помилці. Static executables першими, PIE/ASLR і dynamic linker пізніше.
+- Implement real PID/TID, task lifecycle (ready, running, blocked, zombie, exited), parents and reaping, exit status, resource ownership, per-process FD or handle tables, and credentials. Start `init` as the first userspace process and supervisor. Give each CPU an idle thread.
+- Begin with correct preemptive round-robin on one CPU, wait queues, and timers. Add SMP, per-CPU state, affinity and load balancing, and priorities with fairness and starvation prevention.
+- Preserve all required registers, flags, FS/GS/TLS, address spaces, kernel stacks, and FPU/SIMD state. Keep SIMD out of kernel and IRQ execution until a preservation policy exists. Ensure correct stack alignment, context switching, and interrupt nesting.
+- Bring up APs using the agreed boot protocol. Implement CPU topology, atomics, IRQ-safe locks, lock hierarchy, and per-CPU structures. Release spinlocks before blocking I/O or sleeping. Measure actual work across multiple CPUs.
+- Validate native ELF64 class, byte order, machine, header tables, PT_LOAD offsets, sizes and alignment, overflow, bounds, canonical user addresses, permissions, entry within an executable segment, zeroed BSS, and stack/argv/env. Handle overlapping segments according to the ABI and unwind allocations on failure. Start with static executables, then add PIE, ASLR, and a dynamic linker.
 
-### 4.4. Syscall ABI і IPC
+### 4.4. Syscall ABI and IPC
 
-- Native syscall ABI документувати: регістри, clobbers, stack alignment, returns/errors, versioning, handles. Можна почати з коректного `SYSCALL` + `IRETQ` return; `SYSRET` лише після перевірки canonical RIP/RSP та flags. Не використовувати користувацький стек як kernel stack. Контролювати GS/`swapgs`, IF/DF та nesting.
-- User pointers, length, flags, handles і permissions валідовувати при кожному переході. Перевіряти overflow і весь діапазон, не лише перший байт; обробляти page faults і TOCTOU без неконтрольованого dereference. Не допускати user pointer до довільної kernel/MMIO пам'яті.
-- Мінімальний набір: exit, yield, sleep, monotonic time, spawn, wait, thread id/pid, map/unmap/protect, open/read/write/close/seek/stat, directory operations, pipe, wait/poll, IPC send/recv, shared memory. Реалізовувати за пріоритетами, не декларувати неготові syscall IDs як працюючі.
-- IPC: bounded message queues, wakeup, timeouts, peer credentials, handle transfer із обмеженими правами, shared memory lifecycle. Compositor і services не читають адресний простір клієнта напряму. Native ABI відокремити від Linux personality.
+- Document syscall ABI versions, registers, clobbers, stack alignment, results and errors, and handle semantics. `SYSCALL` with `IRETQ` return is a starting point. Consider `SYSRET` after validating canonical RIP/RSP and flags. Use a kernel-owned stack and control GS, `swapgs`, IF, DF, and nesting.
+- Validate user pointers, lengths, flags, handles, and permissions on every transition. Check overflow and the entire range. Handle page faults and TOCTOU without unchecked dereferences. Prevent access to arbitrary kernel or MMIO addresses through user pointers.
+- The initial syscall catalog includes exit, yield, sleep, monotonic time, spawn, wait, thread ID/PID, map/unmap/protect, open/read/write/close/seek/stat, directory operations, pipe, wait/poll, IPC send/receive, and shared memory. Implement in priority order and track actual support.
+- IPC requires bounded queues, wakeups, timeouts, peer credentials, transfer of handles with restricted rights, and shared-memory lifecycle. Compositor and service communication uses these interfaces instead of direct access to client address spaces. Keep the native ABI distinct from Linux compatibility.
 
-### 4.5. Драйверна модель й обладнання
+### 4.5. Drivers and hardware
 
-- Device registry: bus enumeration, device identity, resource claiming, lifecycle, interrupt routing, errors; typed block/input/net/display interfaces, MMIO volatile access тільки за коректних mappings. DMA buffers мають визначене фізичне відображення, alignment, ownership, fences; IOMMU за наявності — пізніше, ризик DMA документувати.
-- Спочатку QEMU: serial, timers/APIC, PS/2 input як тимчасовий fallback, PCI/PCIe enumeration, VirtIO block/net (конкретний transport і negotiated features), framebuffer; далі VirtIO input/gpu для VM. Обов'язкові timeouts, reset, error paths, buffer limits. Не використовувати busy loop без bound.
-- Реальні ПК: AHCI/NVMe, USB xHCI, USB HID keyboard/mouse, USB mass storage, ACPI power, Ethernet selected NIC; потім обрані Wi-Fi/Bluetooth chipsets із легальними firmware. Wi-Fi не є просто додатковим Ethernet driver: потрібні wireless control plane, auth, firmware і userspace manager. Bluetooth — стек, HCI та конкретні profiles.
-- Audio: VirtIO sound або QEMU HDA (після перевірки доступності) → фізичний HDA/USB audio, streams, software mixer, volume control, playback/capture permissions. Touch: USB HID digitizer або визначений підтримуваний controller, multi-touch events, orientation, hit testing.
-- GPU: спочатку VirtIO-GPU 2D; 3D acceleration через сумісний backend та feature-tested API; фізичні GPU — окремі hardware-specific drivers, memory management, command submission, synchronization. Не обіцяти підтримку всіх Intel/AMD/NVIDIA. Реєстр HW: supported / experimental / unsupported / untested, PCI IDs, firmware/version, дата тесту.
+- Implement a device registry, bus enumeration, device identity, resource claiming, lifecycle, IRQ routing, and errors. Use typed block, input, network, and display interfaces. Validate MMIO mappings before volatile access. Give DMA buffers explicit physical mappings, alignment, ownership, and fences. Document DMA exposure before adding IOMMU support.
+- In QEMU, start with serial, timers/APIC, temporary PS/2 fallback, PCI/PCIe enumeration, VirtIO block and network with an explicit transport and negotiated features, and the framebuffer. Follow with VirtIO input and GPU. Provide timeouts, resets, error propagation, and buffer limits. Bound polling.
+- For physical machines, prioritize AHCI/NVMe, USB xHCI, USB HID, USB mass storage, ACPI power, and selected Ethernet devices. Then qualify selected Wi-Fi and Bluetooth chipsets with legally distributable firmware. Wi-Fi needs its control plane, authentication, firmware, and a userspace manager. Bluetooth needs a stack, HCI, and specified profiles.
+- Start audio with VirtIO sound or QEMU HDA after checking availability, then physical HDA and USB audio. Include streams, software mixing, volume, and playback and capture permissions. Add touch through HID digitizers or selected controllers, orientation, multi-touch, and hit testing.
+- Start graphics with VirtIO-GPU 2D. Add 3D through a compatible backend and tested API. Physical GPU drivers need device-specific memory management, command submission, and synchronization. Track supported, experimental, unsupported, and untested hardware by PCI ID, firmware version, and test date.
 
-### 4.6. Storage, VFS, файлові системи
+### 4.6. Storage, VFS, and filesystems
 
-- Block layer: LBA/sector sizes, bounds, async requests/completions, flush/barriers, timeouts, read-only/error modes; cache із dirty tracking і визначеною durability semantics. GPT parser: bounds, CRC, no overlapping partitions. ESP FAT32; root FS — окремий mount.
-- VFS: mount namespaces при потребі, vnode/inode abstraction, paths, hierarchical directories, `.`/`..`, root confinement, open flags, file handles, seek/stat/rename/unlink/mkdir/readdir, per-process cwd і FDs; symlinks лише з loop limits. UTF-8 strategy та filename bounds; ownership/mode bits, timestamps.
-- FS root: read-only initramfs на першій фазі, потім persistent FS із версіонованим on-disk format, checked metadata, allocation accounting, reclamation. Власний формат потребує host image builder, checker і recovery procedure. Не форматувати невідомий/пошкоджений диск автоматично; fail safe/read-only і чітка помилка.
-- Crash consistency: транзакційний metadata update/journal або COW за ADR; визначити commit/flush порядок і перевірити interrupted writes. Не заявляти journaling чи atomic durability без тестів fault injection. Legacy disk не монтувати read-write з v2; міграційний інструмент — окрема опційна задача.
-- Disk encryption: після надійного storage stack; перевірені алгоритми/бібліотеки та audited design (наприклад, AES-XTS для sector confidentiality плюс окремо оцінити integrity, або сумісний перевірений формат). KDF для passphrase, key lifecycle, recovery, secure erase limits. Не створювати власну криптографію і не заявляти authenticated storage, якщо є тільки XTS. Тестувати неправильний пароль, reboot, пошкодження metadata та recovery.
+- Validate LBA and sector sizes and bounds. Support asynchronous I/O completion, flushes and barriers, timeouts, and safe read-only/error modes. Track dirty cache state and define durability. Check GPT bounds, CRC, and partition overlap. Use FAT32 for the ESP and a separate root mount.
+- Define VFS vnode/inode interfaces, mount namespaces where needed, hierarchical paths, `.`, `..`, root confinement, flags, handles, seek/stat/rename/unlink/mkdir/readdir, per-process working directories, and FDs. Bound symlink traversal. Define UTF-8 and filename limits, ownership, mode bits, and timestamps.
+- Start with a read-only initramfs. The persistent filesystem needs a versioned on-disk format, checked metadata, allocation accounting, and reclamation. A native format needs a host image builder, checker, and recovery procedure. On an unknown or damaged disk, report an error or mount read-only. Keep legacy disks read-only in v2 and plan migration tooling separately.
+- Decide transactional metadata updates, journaling, or copy-on-write in an ADR. Define commit and flush order and test interrupted writes. Verify journaling and atomic durability claims through fault injection.
+- Add disk encryption after validating the storage stack. Use reviewed algorithms, libraries, and designs. For example, assess integrity separately from AES-XTS sector confidentiality or use an established format. Define passphrase KDF, key lifecycle, recovery, and secure-erase limits. Test wrong passwords, reboot, metadata corruption, and recovery.
 
-### 4.7. Security і системні служби
+### 4.7. Security and system services
 
-- Threat model: untrusted native apps, malformed files, hostile network, local users, dependency supply chain, physical access у межах stated assumptions. Secure Boot, TPM, full disk encryption — окремі capabilities, не взаємозамінні.
-- Реальні користувачі/групи, UID/GID, credentials, права файлів/пристроїв, service accounts, least privilege, capability-like handles. Auth у userspace: first boot створює account, password hashing через перевірений Argon2id/еквівалент із salt і налаштованою вартістю; CSPRNG, entropy readiness, rate limiting; не використовувати фіксовані паролі чи predictable RNG. Test credentials лише в окремих test images, не release.
-- Kernel hardening: NX, W^X, user isolation, guard pages, SMEP/SMAP за підтримки, ASLR після loader support, checked parsing, stack protection де можливо. Ніякого прихованого root account, default remote shell чи незахищених debug syscalls у release.
-- `unsafe` мінімізувати, локалізувати в HAL/memory/device boundaries, кожен блок має `SAFETY:` з інваріантами, lifetime/alignment/aliasing/interrupt/thread constraints. Не використовувати `static mut` або безпідставні `unsafe impl Send/Sync`; не маскувати Rust warnings blanket allow. Review всіх unsafe boundary changes.
-- `init`/supervisor: dependency-aware service startup, restart policy з backoff, logs, shutdown, health checks. Auth/session, compositor, network manager, audio, update/package services як окремі процеси. Recover від падіння userspace service, не reboot всієї ОС.
-- Криптографія для TLS, підпису пакетів, encryption тільки перевіреними реалізаціями; firmware/security data з перевіреною ліцензією. Відсутність crypto support має бути явним блокером, не insecure fallback.
+- Threat model untrusted native applications, malformed files, hostile networks, local users, dependency supply chains, and physical access within stated assumptions. Treat Secure Boot, TPM, and full disk encryption as separate capabilities.
+- Implement real users and groups, UID/GID, credentials, file and device permissions, service accounts, least privilege, and capability-like handles. Run authentication in userspace. Require first-boot account setup, a vetted Argon2id or equivalent KDF, salt, tuned cost, CSPRNG, entropy readiness, and rate limiting. Put test credentials in test-only images.
+- Harden with NX, W^X, user isolation, guard pages, supported SMEP/SMAP when user-access helpers are ready, ASLR after loader support, checked parsing, and stack protection where available. Exclude hidden root accounts, default remote shells, and unrestricted debug syscalls from release builds.
+- Minimize `unsafe` and localize it to HAL, memory, and device boundaries. Document each block with `SAFETY:` and its lifetime, alignment, aliasing, interrupt, and concurrency invariants. Avoid `static mut`, unjustified `unsafe impl Send/Sync`, and blanket warning suppression. Review unsafe boundary changes.
+- `init` or its supervisor must manage dependency-aware startup, restart backoff, logs, shutdown, and health checks. Run authentication, sessions, compositor, network, audio, updates, and packages in separate processes. Recover from a userspace service failure without rebooting the kernel.
+- Use reviewed cryptography for TLS, package signatures, and encryption. Verify firmware and security data licenses. Missing cryptography blocks its dependent capability.
 
-### 4.8. Мережа
+### 4.8. Networking
 
-- Спочатку VirtIO-net, Ethernet/ARP, IPv4, ICMP, UDP/TCP, DHCP client, DNS resolver, socket API, loopback; IPv6 після базового стеку, без імітації. Розділити kernel transport/driver та userspace configuration/services за ADR.
-- Перевірений Rust network stack можна адаптувати, але оцінити підтримку TCP states, checksums, fragmentation, timeouts, buffers та concurrency. Bounded network queues, backpressure, malformed packet handling, firewall/policy поступово.
-- TLS через перевірену бібліотеку з certificate validation, entropy, clock і CA trust store; не відключати certificate checks. Автоматичні тести через локальний host test server, не залежати від зовнішнього інтернету. Доступ до мережі в userspace через permissions; без автоматичного відкриття inbound services.
+- Start with VirtIO-net, Ethernet/ARP, IPv4, ICMP, UDP/TCP, DHCP, DNS, sockets, and loopback. Add IPv6 after the basic stack works. Separate kernel driver and transport concerns from userspace configuration in an ADR.
+- A reviewed Rust stack may be adapted after evaluating TCP states, checksums, fragmentation, timeouts, buffers, and concurrency. Bound queues, implement backpressure, handle malformed packets, and add firewall policy progressively.
+- Use vetted TLS with certificate validation, entropy, a reliable clock, and CA trust. Use local test servers for automated tests. Limit userspace network access through permissions and keep inbound services disabled by default.
 
-## 5. B-nix Desktop: дизайн, UX і GUI SDK
+## 5. B-nix Desktop, UX, and GUI SDK
 
-Візуальний напрям: оригінальний мінімалістичний desktop, натхненний логікою macOS (чисті панелі, dock, узгоджене керування вікнами, пошук), але не точна копія. Не використовувати Apple logo, системні іконки, wallpapers, SF fonts або інші proprietary assets без прав; не копіювати екран піксель у піксель. Бренд B-nix, власна система іконок, ліцензовані шрифти з українськими гліфами, оригінальний wallpaper. Збереження існуючих assets можливе лише після перевірки походження.
+Create an original minimalist desktop inspired by macOS conventions such as uncluttered panels, a dock, coherent window management, and search. Use B-nix branding, original icons and wallpaper, and legally licensed fonts covering Ukrainian glyphs. Do not use Apple's logo, system icons, wallpapers, SF fonts, or other proprietary assets without rights. Verify provenance before reusing existing assets.
 
-### 5.1. Візуальна специфікація (попередні design defaults)
+### 5.1. Proposed design defaults
 
-- B-nix Desktop: верхня системна панель з брендом, активним застосунком/меню, годинником, мережею, звуком, живленням; нижній dock із закріпленими/активними застосунками та індикаторами. Повноекранний режим, auto-hide, доступний keyboard navigation. Не копіювати фірмові Apple pictograms чи точний layout.
-- Вікна: округлені кути помірного радіуса, зрозумілі кнопки закриття/мінімізації/розгортання, drag/resize/snap, правильний z-order, focus, modal dialogs. Власні символи і placement, не відтворювати Apple traffic lights дослівно. Task switcher, overview/workspaces пізніше.
-- Темна/світла/системна теми, semantic color tokens, контрастний текст, reduced motion, scaling 100/125/150/200% за можливості; не hardcode кольори й координати у всіх apps. 8 px spacing grid як старт, typography hierarchy, component states, focus rings, читабельні діалоги.
-- Українська та англійська з першого graphical release: UTF-8, resource catalogs, locale formats, UA/US keyboard layouts, text fallback, no truncated strings; відокремити тексти від UI-коду. Accessibility: keyboard-only, high contrast, accessible names, screen reader infrastructure у довгостроковій карті.
-- Settings: display, appearance, input/language, sound, network, storage, accounts, privacy, time, updates, about. Не показувати вигадані CPU/RAM/мережеві дані; unsupported hardware settings відображати чесно.
+- The top bar contains branding, the active application and menu, clock, network, audio, and power. The dock contains pinned and active applications with indicators. Support fullscreen, auto-hide, and keyboard navigation. Use original symbols and placement.
+- Use moderately rounded windows, clear close, minimize, and maximize actions, drag/resize/snap, correct ordering and focus, and modal dialogs. Add a task switcher, overview, and workspaces later.
+- Start with semantic tokens for dark, light, and system themes, contrast, reduced motion, and scaling at 100, 125, 150, and 200 percent where feasible. Start with an 8 px spacing grid, typography hierarchy, component states, focus rings, and readable dialogs.
+- Ship Ukrainian and English in the first graphical release. Use UTF-8 resource catalogs, locale-aware formats, UA and US keyboard layouts, fallback fonts, and truncation checks. Separate strings from UI code. Support keyboard-only access, high contrast, and accessible names. Plan screen-reader infrastructure.
+- Settings covers display, appearance, input/language, audio, networking, storage, accounts, privacy, time, updates, and About. Report real system data and mark unavailable hardware features.
 
-### 5.2. Реалізація
+### 5.2. Implementation
 
-- Compositor — Ring 3 server; clients створюють surfaces через versioned IPC. Shared memory buffers з ownership, stride/size validation, damage rectangles, clipping, alpha blending, frame scheduling і cleanup після disconnect. Kernel надає вузький display/input interface лише авторизованому compositor. GUI toolkit — окремий crate з buttons, text fields, menus, lists, scrollbars, dialogs, layout, events.
-- Початковий software renderer: динамічні width/height/pitch/pixel format, перевірені розміри й арифметика; не виділяти фіксовані `1280*720` buffers для будь-якого режиму. Dirty redraw, glyph/image cache із лімітами, bounded event queues, avoid full-screen redraw on idle, frame pacing. Image/font parsers тільки в userspace, malformed assets не руйнують kernel.
-- Input routing: pointer/keyboard focus, capture, drag, scroll, modifier keys, event queues, clipboard permissions; touch events пізніше. Розмежування вводу: фоновий застосунок не отримує паролі з login window.
-- Перші UI applications запускаються як окремі user processes, а не callback-функції ядра: terminal + shell, file manager, calculator, text editor, settings, task monitor. Окремий login/lock screen з auth service. Якщо compositor падає, supervisor відновлює сеанс або повертає на login, не reboot kernel.
+- Run a Ring 3 compositor with versioned surface IPC, shared-memory ownership, stride and size validation, damage rectangles, clipping, alpha blending, frame scheduling, and disconnect cleanup. Restrict display and input interfaces to the authorized compositor. Build the GUI toolkit separately with controls, layout, and events.
+- Use dynamic width, height, pitch, and pixel format with checked arithmetic and sizes. Avoid fixed-resolution buffers. Use dirty redraw, bounded glyph and image caches and event queues, frame pacing, and no unnecessary full-screen redraw while idle. Keep malformed image and font data outside the kernel.
+- Route input through pointer and keyboard focus, capture, dragging, scrolling, modifiers, event queues, and clipboard permissions. Add touch later. Keep login input inaccessible to background applications.
+- Run the terminal and shell, file manager, calculator, text editor, settings, and task monitor as separate userspace processes. Provide a distinct login/lock screen and auth service. On compositor failure, the supervisor restores the session or returns to login.
 
-## 6. Повний каталог погоджених можливостей
+## 6. Approved feature catalog
 
-| Можливість | Мінімальна справжня реалізація | Етап |
+| Feature | Minimum genuine implementation | Milestone |
 |---|---|---|
-| Термінал | terminal + shell, pipes/redirection, exit status, CLI apps; PTY пізніше | M3–M5 |
-| Файловий менеджер | реальні каталоги, copy/move/rename/delete, errors, sizes, permissions | M5 |
-| Системні налаштування | persistent settings, live apply, actual system state | M5+ |
-| Багатозадачність | Ring 3 processes, preemption, threads, SMP, lifecycle | M3–M4 |
-| Веббраузер | HTTP(S) client → порт перевіреного web engine, cookies, HTML/CSS/JS, sandbox | M6–M11 |
-| Магазин програм | signed repo/catalog, search, install/update/remove, dependency resolution | M7 |
-| Автоматичні оновлення | signed manifests, atomic activation, rollback, power-loss recovery | M7 |
-| Інсталятор ОС | disk selection, GPT/ESP/root, explicit confirmation, first boot setup | M8 |
-| Ігри | native simple game, input/audio/render loop; 3D API/ports/compat пізніше | M9–M11 |
-| GPU acceleration | VirtIO GPU → validated 3D backend → selected physical GPU | M9 |
-| Wi-Fi і Bluetooth | selected hardware, firmware, secure pairing/network credentials, UI | M8–M9 |
-| Звук і мультимедіа | playback/mixer, device selection, codecs за ліцензією, capture permissions | M9 |
-| Власний AI-асистент | native app/service, optional network API or local inference, consent | M10 |
-| Інструменти програмування | editor, terminal, build/run host cross-toolchain; native compiler port later | M10 |
-| Українська/англійська | resource catalogs, layouts, fonts, locale formats | M5 |
-| Темна/світла тема | design tokens, dynamic switching, persisted settings | M5 |
-| Шифрування диска | validated volume encryption, passphrase/recovery, installer integration | M8+ |
-| Сенсорні екрани | HID touch input, gesture/events, GUI support, hardware tests | M9 |
+| Terminal | Terminal and shell, pipes, redirection, exit status, CLI apps, PTY later | M3–M5 |
+| File manager | Real directories, copy/move/rename/delete, errors, sizes, permissions | M5 |
+| Settings | Persistent settings, live apply, real system state | M5+ |
+| Multitasking | Ring 3 processes, preemption, threads, SMP, lifecycle | M3–M4 |
+| Web browser | HTTP(S) client, then vetted web engine port with cookies, HTML/CSS/JS, and sandbox | M6–M11 |
+| App store | Signed repository and catalog, search, install/update/remove, dependencies | M7 |
+| Automatic updates | Signed manifests, atomic activation, rollback, power-loss recovery | M7 |
+| OS installer | Disk selection, GPT/ESP/root, explicit confirmation, first-run setup | M8 |
+| Games | Native game with rendering, input, and audio, then 3D, ports and compatibility | M9–M11 |
+| GPU acceleration | VirtIO GPU, tested 3D backend, then selected physical GPUs | M9 |
+| Wi-Fi and Bluetooth | Selected hardware, firmware, secure pairing and credentials, UI | M8–M9 |
+| Audio and multimedia | Playback and mixer, device selection, licensed codecs, capture permissions | M9 |
+| AI assistant | Native application or service, optional network API or local inference, consent | M10 |
+| Developer tools | Editor, terminal, host cross-build tools, then native compiler port | M10 |
+| Ukrainian and English | Resource catalogs, layouts, fonts, locale formats | M5 |
+| Light and dark themes | Design tokens, dynamic switching, persistent settings | M5 |
+| Disk encryption | Validated volume encryption, passphrase and recovery, installer integration | M8+ |
+| Touch screens | HID touch input, gestures and events, GUI support, hardware tests | M9 |
 
-Усі 18 вимог включені до roadmap; їхня відсутність у ранньому MVP не є приводом створювати фальшиві кнопки або пусті застосунки. Показувати лише функції, що працюють, або чітко позначений статус недоступності.
+Expose working features and label unavailable features clearly. The early MVP can omit later milestones.
 
-### 6.1. Пакети, магазин, оновлення
+### 6.1. Packages, store, and updates
 
-Native package format із versioned manifest, architecture, dependencies, files/hashes, install permissions; signed repository metadata та підпис/хеш пакета, pinned trust roots, expiry/rollback policy. Install/remove/upgrade без arbitrary privileged post-install scripts за замовчуванням; перевіряти path traversal, symlinks, ownership, size, decompression limits. Transaction log/atomic activation, restore previous version, safe interruption. UI store використовує реальний package service. System updates — окремий довірений канал із bootable recovery або A/B-подібною стратегією після ADR. Не вбудовувати секретні signing keys у репозиторій; test keys не використовувати у release.
+Use a versioned native package manifest with architecture, dependencies, file hashes, and installation rights. Sign repository metadata and packages or authenticate their hashes, pin trust roots, and define expiration and rollback policy. By default, prohibit arbitrary privileged post-install scripts. Check path traversal, symlinks, ownership, size, and decompression bounds. Implement transactional installation, removal, and upgrades with rollback and interruption recovery. The store reads real state from the package service. Use a separate trusted update channel with bootable recovery or an A/B design selected in an ADR. Keep signing secrets out of Git and test keys out of releases.
 
-### 6.2. Інсталятор і фізичний ПК
+### 6.2. Installer and physical PCs
 
-Перший installer тільки на disposable VM disk: disk identity, size, partition layout, clear destructive-operation confirmation; не використовувати `/dev/sdX` або physical disks автоматично. Live boot, GPT, ESP, root volume, copy/verify system, boot entry, user setup, locale/timezone, reboot without installation media. Не чіпати інші диски/розділи; dual boot — пізніше, з backup та окремими тестами. USB boot image і hardware docs, recovery mode, known limitations. Запуск на фізичному обладнанні тільки після явного дозволу користувача та перевірок, не автоматизувати destructive operations поза VM.
+Start with disposable VM disks. Show disk identity, size, and partition layout before explicit destructive confirmation. Never select a host device such as `/dev/sdX` automatically. Implement live boot, GPT, ESP, root volume, copy and verification, boot entry, account setup, locale and time zone, and reboot without installation media. Preserve other disks and partitions. Treat dual boot as later work with backup and dedicated tests. Provide USB boot media, hardware notes, recovery mode, and documented limitations. Require explicit approval and checks for physical hardware runs.
 
-### 6.3. AI та інструменти розробки
+### 6.3. AI and developer tools
 
-AI assistant — непривілейований userspace application, не частина scheduler/kernel; chat UI, adapter API для обраного провайдера, optional local backend після доступності runtime/GPU. Ключі зберігати у protected user store, не в коді, логах або образах. Не відправляти файли/команди/clipboard без дозволу; показувати які дані підуть назовні; tool execution із confirmation для небезпечних змін; режим offline чесно відрізняти від local inference. Не обіцяти власну LLM від початку.
+The AI assistant runs as an unprivileged userspace application. Provide a chat UI and provider adapter, with an optional local backend once runtime or GPU support exists. Store keys in a protected user store and keep them out of code, logs, and images. Require permission before sending files, commands, or clipboard contents. Show which data leaves the system. Confirm dangerous tool actions. Describe offline mode separately from local inference and avoid promising a first-party model at launch.
 
-Dev tools: editor з syntax highlighting, terminal, process execution, source file management, документація SDK і приклад native Rust app. Host cross-build path першим; on-device `rustc`/Cargo потребують окремого Rust `std` port, filesystem/process/socket functionality, linker/toolchain. Не називати shell редактор повноцінною IDE, якщо немає відповідних функцій.
+Developer tools include a syntax-aware editor, terminal, real process execution and file management, SDK documentation, and a native Rust sample. Start with a host cross-build path. On-device Rust and Cargo require a separate `std` port, filesystem, process and socket support, and a linker and toolchain. Verify capabilities before describing an editor as an IDE.
 
-## 7. Сумісність із Linux і Windows
+## 7. Linux and Windows compatibility
 
-Це дослідницькі довгострокові підсистеми, а не acceptance requirement першого boot або desktop. ELF64 формат сам по собі не запускає Linux binaries; Wine/Proton не можна просто встановити на довільне Rust-ядро.
+Compatibility is long-term research. ELF64 alone does not provide Linux execution semantics, and Wine or Proton need supported kernel and userspace interfaces.
 
-- Рівень C0: B-nix native ABI, static Rust apps, SDK. Рівень C1: source portability — POSIX subset, libc/runtime integration за ліцензіями, documented differences, port простих CLI tools. C2: Linux x86-64 binary compatibility — окрема personality, syscall mapping, process/memory/signal semantics, procfs/devfs, sockets, futex, TLS, ELF interpreter/dynamic linker, glibc/musl interaction, threads; почати з конкретних static test binaries, потім dynamic. Не копіювати Linux kernel code.
-- C3: Linux GUI ports — toolkit/display bridge (Wayland protocol compatibility або адаптер за ADR), fonts, audio, graphics, dependencies. Веббраузер — спочатку реальний network/TLS та простий web client, далі port engine; не писати неперевірений JS engine заради галочки. Потрібні standards, sandbox, security updates і тестування.
-- C4: Windows user-mode compatibility — PE loading і Win32 APIs через легальний порт compatibility layer (наприклад Wine після feasibility study), POSIX/loader/graphics/audio dependencies. Не копіювати Windows internals або proprietary code. Windows kernel drivers, DRM, kernel anti-cheat та Microsoft Store не обіцяти; підтримка залежить від конкретних програм. Direct3D/Vulkan translation потребує працюючого graphics stack.
-- Вести `docs/COMPATIBILITY.md`: назва та версія програми, native/port/Linux ABI/Windows layer, точна команда, PASS/PARTIAL/FAIL/NOT TESTED, причини та known issues. Окремо оцінити альтернативний режим VM для ізольованого запуску іншої ОС; не плутати його з нативною сумісністю.
+- C0 delivers native B-nix ABI, static Rust applications, and the SDK. C1 delivers source portability through a documented POSIX subset, licensed libc/runtime integration, and ports of simple CLI tools.
+- C2 delivers Linux x86-64 binaries through a separate personality with syscall mapping, process, memory and signal semantics, procfs/devfs, sockets, futex, TLS, threads, ELF interpreter and dynamic loader, and glibc/musl interaction. Start with concrete static binaries, then dynamic ones. Implement independently of Linux kernel code.
+- C3 delivers Linux GUI ports using a toolkit/display bridge, Wayland compatibility or an adapter selected in an ADR, fonts, audio, graphics, and dependencies. Start with network/TLS and a real web client, then port an engine with standards, sandboxing, security updates, and tests.
+- C4 evaluates Windows user-mode compatibility with PE loading and Win32 APIs through a legally ported layer such as Wine. Account for POSIX, loader, graphics, and audio dependencies. Do not copy proprietary internals. Track individual applications. Windows kernel drivers, DRM, kernel anti-cheat, and Microsoft Store support are outside the initial commitment. Direct3D/Vulkan translation depends on a working graphics stack.
 
-## 8. Ліцензії, Redox/Linux, походження коду
+Maintain `docs/COMPATIBILITY.md` with application names and versions, native/port/Linux/Windows category, exact commands, PASS/PARTIAL/FAIL/NOT TESTED, and issues. Evaluate isolated VMs as a distinct compatibility option.
 
-Власник бажає самостійний авторський проєкт. Використовуй Redox і Linux для вивчення загальних ідей, документації, стандартів і архітектурних trade-offs. Пиши незалежний B-nix код за специфікаціями, не копіюй реалізації, не роби построкового перекладу, не видаляй copyright/license notices. Не використовуй інший стиль/перейменування для приховування походження. Не стверджуй formal clean-room certification без відповідного процесу; якщо досліджуєш чужий код, фіксуй джерела й межі reuse в ADR.
+## 8. Licensing and provenance
 
-Redox root project — MIT; перевіряти ліцензію кожного конкретного subproject, library та assets. Linux kernel — GPLv2 only із syscall exception; окремі файли можуть мати свої SPDX expressions. Не інтегрувати GPL kernel code в B-nix без окремого погодження власника й аналізу зобов'язань. Syscall exception не дозволяє довільно копіювати kernel code. Якщо reuse стороннього коду дозволено, зберігати ліцензії, copyright, attribution та інші obligations у розповсюдженні/вихідних файлах за умовами ліцензій. Не приховувати authorship.
+Study Redox and Linux through engineering ideas, documentation, standards, and trade-offs. Implement B-nix independently. Preserve copyright and license notices, record research sources and reuse boundaries in ADRs, and avoid unsupported claims of formal clean-room certification.
 
-Вибір ліцензії власного B-nix коду не погоджено: **не призначати автоматично MIT/Apache/GPL**. Створити `docs/LICENSING.md` з варіантами і рішенням pending; не вставляти фіктивний LICENSE та не заявляти open-source license до рішення власника. При цьому сторонні ліцензії виконуються незалежно від вибору. `THIRD_PARTY_NOTICES.md`, dependency manifest (name/version/source/license/reason), assets provenance; перевіряти транзитивні залежності, pinned checksums/lockfile, advisories. Не додавати сторонні залежності з невідомими правами або непотрібні великі libraries. Release packaging має включати необхідні notices/licenses.
+Verify licenses per component and asset. The Redox root project uses MIT, while subprojects may differ. The Linux kernel generally uses GPLv2 with a syscall exception and per-file SPDX terms. Integrating GPL kernel code requires a separate owner decision and review. The syscall exception does not authorize copying kernel code. When reuse is approved, honor license, notice, attribution, and source-distribution obligations.
 
-Офіційні джерела для специфікацій та перевірки актуальних API (не копіювати реалізації):
-- Rust target: https://doc.rust-lang.org/rustc/platform-support/x86_64-unknown-none.html
-- Limine: https://github.com/Limine-Bootloader/Limine ; protocol: https://github.com/Limine-Bootloader/limine-protocol
-- Redox: https://github.com/redox-os/redox ; license: https://github.com/redox-os/redox/blob/master/LICENSE
-- Linux: https://github.com/torvalds/linux ; license rules: https://docs.kernel.org/process/license-rules.html
-- x86-64: Intel SDM, AMD64 Architecture Programmer's Manual; UEFI/ACPI specifications; OASIS VirtIO specification; System V AMD64 ABI and ELF gABI; відповідні RFC для TCP/IP/TLS/DNS.
+The owner has yet to approve a license for B-nix itself. Keep `docs/LICENSING.md` current and make no unsupported open-source license claim. Third-party obligations apply regardless. Maintain `THIRD_PARTY_NOTICES.md`, a dependency inventory with version, source, license, and rationale, and asset provenance. Check transitive dependencies, lockfiles, pinned hashes, and advisories. Include required notices and licenses in release packaging.
 
-## 9. Milestones — порядок реалізації та критерії приймання
+Official reference sources include the [Rust bare-metal target](https://doc.rust-lang.org/rustc/platform-support/x86_64-unknown-none.html), [Limine](https://github.com/Limine-Bootloader/Limine), its [protocol](https://github.com/Limine-Bootloader/limine-protocol), [Redox](https://github.com/redox-os/redox) and its [license](https://github.com/redox-os/redox/blob/master/LICENSE), [Linux](https://github.com/torvalds/linux) and its [licensing rules](https://docs.kernel.org/process/license-rules.html), Intel SDM, AMD64 manuals, UEFI and ACPI specifications, OASIS VirtIO, System V AMD64 ABI, ELF gABI, and relevant TCP/IP, TLS, and DNS RFCs.
 
-Для кожного milestone: спочатку перевірити prerequisites, зробити малий working slice, додати тести, виконати локальну збірку/CI-equivalent, записати фактичний результат у `docs/STATUS.md`. Статуси: PLANNED / IN PROGRESS / BLOCKED / VERIFIED; VERIFIED тільки за наявності доказів. Якщо апаратний тест ще не доступний, статус VM та physical розділяти. Не обіцяти строки розробки від імені власника.
+## 9. Milestone order and acceptance criteria
 
-### M0 — Baseline, Git, reproducible tooling
+For each milestone, check prerequisites, implement a small working slice, add tests, run a local build or CI equivalent, and record observed results in `docs/STATUS.md`. Use PLANNED, IN PROGRESS, BLOCKED, and VERIFIED. Require evidence for VERIFIED. Track VM and physical results separately and avoid commitments to delivery dates on the owner's behalf.
 
-**Робота:** legacy audit, safety refs, clean migration workspace, pinned toolchain і bootloader, dependency/license inventory, docs, CI skeleton, xtask, ignore rules. В окремій disposable копії спробувати clean legacy build без tracked binaries; за наявності QEMU запустити legacy, зберегти serial/video observations і дефекти. Не вимагати виправлення legacy для початку v2.
+### M0 — Baseline, Git, and reproducible tooling
 
-**Приймання:** старий SHA доступний; користувацькі файли не змінено; documented commands відтворюють підготовку; усі старі дефекти зафіксовані; обрані версії інструментів зафіксовані; build не використовує legacy binaries. Якщо legacy boot не відтворюється — додати фактичну команду, stderr та reason, не вигадувати PASS.
+**Work.** Audit legacy, preserve safety refs, prepare a clean migration workspace, pin the toolchain and bootloader, inventory dependencies and licenses, and add docs, a CI skeleton, xtask, and ignore rules. Attempt a clean legacy build without tracked binaries in a disposable directory. Boot legacy where QEMU is available and record serial or video observations and defects. Legacy bugs do not block v2 implementation.
 
-### M1 — Rust x86-64 UEFI boot і стабільні exceptions
+**Acceptance.** The old SHA remains accessible, user files are intact, documented commands reproduce setup, legacy defects are recorded, tool versions are pinned, and v2 builds independently of legacy binaries. If legacy boot fails to reproduce, record the command, stderr, and reason.
 
-**Робота:** новий kernel ELF64, Limine protocol, GPT/FAT32 або bootable ISO, serial output, CPUID, GDT/TSS, IDT, panic, basic time/interrupt control, перевірка boot metadata. Мінімум діючої графіки через boot framebuffer лише після стабільного serial boot. Забезпечити headless mode.
+### M1 — Rust x86-64 UEFI boot and stable exceptions
 
-**Приймання:** clean build; `readelf` підтверджує ELF64 x86-64; OVMF завантажує саме новий артефакт; serial marker `BNIX_BOOT_OK` друкується після фактичних checks, не на початку entry; controlled invalid opcode/divide error/double fault path у test profiles дає визначений діагностичний результат (не безконтрольний reboot); QEMU exit/timeout тесту; мінімум 10 послідовних boot runs без unexpected failure. За відсутності framebuffer serial-only boot залишається працездатним. Ще немає userspace — це kernel milestone, не desktop release.
+**Work.** Provide a new ELF64 kernel, Limine protocol integration, GPT/FAT32 or a bootable ISO, serial output, CPUID, GDT/TSS, IDT, panic diagnostics, basic time and interrupt control, and boot metadata validation. Add a minimal boot framebuffer display after serial boot is stable. Support headless operation.
 
-### M2 — Фізична/віртуальна пам'ять і kernel heap
+**Acceptance.** Build from clean inputs. Confirm ELF64 x86-64 using `readelf` and boot the actual new artifact through OVMF. Emit `BNIX_BOOT_OK` after real checks. In test profiles, controlled invalid opcode, divide error, and double fault produce defined diagnostics and a verifiable QEMU exit or timeout. Pass at least ten consecutive boots. Verify serial-only boot without a framebuffer. This stage delivers the kernel bootstrap.
 
-**Робота:** usable map + reservations, frame allocator, heap, page map/unmap/protect, NX/W^X, stack guards, OOM, fault diagnostics. Визначити user/kernel virtual layout.
+### M2 — Physical and virtual memory and kernel heap
 
-**Приймання:** allocator tests із randomized allocate/free, alignment, boundary, duplicate/reserved frame rejection, exhaustion; 10 000 allocation/free cycles без невідновлених frame leaks у контрольованому workload; map/unmap і permissions tests; kernel sections мають документовані права; QEMU 256 MiB, 1 GiB і 6 GiB RAM (6 GiB тест допускається в окремому CI profile з достатнім host RAM), реальна алокація фізичних frames вище 4 GiB у великій конфігурації, а не лише відображення числа RAM. Для low-memory конфігурацій документувати фактичний мінімум.
+**Work.** Implement a usable map and reservations, physical frame allocator, heap, page map/unmap/protect, NX/W^X, stack guards, out-of-memory handling, and fault diagnostics. Define the user and kernel virtual address layout.
 
-### M3 — Ізольований userspace, native ELF64 і single-core scheduler
+**Acceptance.** Test randomized allocation and free, alignment, boundary conditions, duplicate and reserved frame rejection, and exhaustion. Run 10,000 allocation/free cycles without unrecovered frame leaks in a controlled workload. Test page mapping, unmapping, and permissions. Document kernel section permissions. Run QEMU with 256 MiB, 1 GiB, and 6 GiB RAM. The 6 GiB case may use a separate CI profile with sufficient host memory. Allocate real physical frames above 4 GiB in the large profile. Document the tested minimum for low-memory profiles.
 
-**Робота:** Ring 3 transition, kernel stack, basic syscalls, checked user memory, task lifecycle, ELF64 loader, initramfs, first userspace init, wait queues, native CLI, basic IPC.
+### M3 — Isolated userspace, native ELF64, and single-core scheduler
 
-**Приймання:** щонайменше 16 одночасних незалежних процесів у заданому VM profile; справжній preemption (CPU-bound task не блокує іншу); user process не може читати/писати kernel memory, виконувати привілейовані instructions, виконувати NX page; controlled process faults повертають status і не зупиняють інші apps. Malformed ELF і pointer/length tests; 1000 spawn/exit cycles, стабільне resource accounting після cleanup; `init` і shell реально виконуються в Ring 3. Перевірити окремо blocking input, timer wakeup, syscall nesting і FPU state policy.
+**Work.** Implement Ring 3 transition, kernel stacks, basic syscalls, checked user memory, task lifecycle, ELF64 loading, initramfs, first userspace init, wait queues, a native CLI, and basic IPC.
 
-### M4 — SMP, синхронізація, PCI/VirtIO, VFS і persistent storage
+**Acceptance.** Run at least 16 simultaneous independent processes in the declared VM. Demonstrate preemption of CPU-bound tasks. Verify that userspace cannot read or write kernel memory, issue privileged instructions, or execute NX pages. Controlled process faults return status and leave other apps running. Test malformed ELF, pointers and lengths, and 1000 spawn/exit cycles with stable post-cleanup resource accounting. Execute `init` and the shell in Ring 3. Test blocking input, timer wakeup, syscall nesting, and FPU state separately.
 
-**Робота:** AP startup, per-CPU stacks/TSS, scheduler synchronization, FPU/TLS state, TLB shootdown, device registry, PCI, VirtIO-blk, GPT, VFS, persistent FS, permissions, minimal service supervision. Зберегти працездатний single-core fallback.
+### M4 — SMP, synchronization, PCI/VirtIO, VFS, and persistence
 
-**Приймання:** QEMU `-smp 1,2,4` окремими тестами (і 8 опційно); доказ виконання задач на різних CPU, а не лише CPUID detection. SMP stress, interrupt contention, blocking wakeups, allocator/IPC concurrency, correct FPU values across switches. Файл 32 MiB і набір щонайменше 1000 files/directories у достатньому тестовому образі, verified checksums, seek/rename/unlink, reboot persistence, per-process FD isolation, access denied cases, full disk/short writes, invalid disk metadata, no-device/timeout/error path. Power-loss simulation для визначених commit points; заявляти лише протестовані guarantees. Не масштабувати GUI, поки core correctness не доведена.
+**Work.** Implement AP startup, per-CPU stacks and TSS, scheduler synchronization, FPU/TLS state, TLB shootdown, device registry, PCI, VirtIO-blk, GPT, VFS, a persistent filesystem, permissions, and minimal service supervision. Preserve single-core operation.
 
-### M5 — Native graphical desktop (перший desktop alpha)
+**Acceptance.** Exercise QEMU with 1, 2, and 4 vCPUs separately, and optionally 8. Show tasks genuinely executing across CPUs. Test SMP stress, IRQ contention, blocking wakeups, allocator and IPC concurrency, and FPU values across switches. In a sufficiently large test image, verify a 32 MiB file and at least 1000 files and directories, including checksums, seek/rename/unlink, reboot persistence, per-process FD isolation, denied access, full disk, short writes, invalid metadata, absent devices, timeouts, and error paths. Simulate power loss at defined commit points and claim only verified guarantees. Require core correctness before expanding the GUI.
 
-**Робота:** compositor у Ring 3, GUI IPC, toolkit, desktop shell, dock/panel, login/auth, terminal, file manager, calculator, text editor, settings, task monitor, locales, themes, persistent preferences. Software rendering без GPU прискорення як baseline.
+### M5 — Native graphical desktop and first desktop alpha
 
-**Приймання:** boot до login/desktop; first user setup (без default password); вікна запускаються як незалежні processes; move/resize/focus/close, keyboard/mouse/scroll, launch/terminate apps, читання/запис файлів, збереження settings після reboot, два language packs і обидві теми. Тести 1280×720, 1920×1080 та odd stride/pixel format fixtures, headless fallback. Невалідний client surface чи image не руйнує kernel; forced app crash не зупиняє desktop; restart compositor з documented recovery. QMP-driven interaction + screenshots як допоміжний доказ (не замінюють functional assertions). Ніяких mock data у task monitor і Settings.
+**Work.** Provide a Ring 3 compositor, GUI IPC and toolkit, shell, dock and panel, login and authentication, terminal, file manager, calculator, text editor, settings, task monitor, locales, themes, and persistent preferences. Use software rendering as the baseline.
 
-### M6 — Мережевий стек і secure web access
+**Acceptance.** Boot to login or desktop and create the first user without a default password. Launch windows in independent processes. Exercise move/resize/focus/close, keyboard, mouse, scrolling, app launch and termination, file read/write, settings persistence after reboot, both language packs and both themes. Test 1280×720, 1920×1080, odd stride and pixel format fixtures, and headless fallback. Reject invalid surfaces and images without a kernel crash. Keep the desktop running after an app crash and demonstrate documented compositor recovery. Use QMP input and screenshots alongside functional assertions. Task Monitor and Settings show real data.
 
-**Робота:** VirtIO-net, Ethernet, IPv4, DHCP, DNS, TCP/UDP sockets, network manager, CA store, TLS, permissions; CLI HTTP(S) і простий web client. Browser engine port — окремий етап після dependencies.
+### M6 — Networking and secure web access
 
-**Приймання:** локальні відтворювані TCP/UDP echo, DNS/DHCP, network disconnect/reconnect, packet loss/timeouts, concurrent sockets; TLS valid certificate succeeds, invalid/untrusted/expired certificate rejected. Немає незадокументованих inbound ports. `curl`-подібний клієнт завантажує реальні дані з test server і перевіряє hash. Мережевий трафік не зависає під malformed packets. Browser UI не видавати за повноцінний web engine, якщо відсутні HTML/CSS/JS capabilities.
+**Work.** Implement VirtIO-net, Ethernet, IPv4, DHCP, DNS, TCP/UDP sockets, network management, CA trust, TLS, permissions, a CLI HTTP(S) client, and a basic web client. Port a browser engine after its dependencies work.
 
-### M7 — Пакети, магазин, оновлення (desktop beta foundation)
+**Acceptance.** Test reproducible local TCP/UDP echo, DNS/DHCP, disconnect/reconnect, packet loss and timeouts, and concurrent sockets. Accept valid TLS certificates and reject invalid, untrusted, and expired certificates. Document inbound ports. Download real data from a test server using a curl-like client and verify its hash. Process malformed packets without hanging. Claim browser engine capabilities only after verifying HTML/CSS/JS support.
 
-**Робота:** native package metadata, signing/verification, dependency resolver, package service, store, update channel, atomic update/rollback, recovery image.
+### M7 — Packages, store, and updates
 
-**Приймання:** install/launch/update/remove справжнього native app з локального signed repository; tampered/unsigned/wrong-architecture package відхиляється; dependency conflicts, downgrade policy, path traversal, full disk і interrupted update tests. Після simulated power loss є старий або новий валідний стан, не зіпсована ОС. Boot failure recovery і rollback відтворювані. No private signing key in repository. Store показує реальний стан install/update.
+**Work.** Provide native package metadata, signing and verification, dependency resolution, a package service and store, update channels, atomic activation and rollback, and a recovery image.
 
-### M8 — Інсталятор, вибране фізичне обладнання і шифрування
+**Acceptance.** Install, launch, update, and remove a genuine native app from a locally signed repository. Reject tampered, unsigned, and wrong-architecture packages. Test dependency conflicts, downgrade policy, path traversal, full disks, and interrupted updates. After simulated power loss, recover the old or new valid state. Demonstrate boot failure recovery and rollback. Keep private signing keys out of the repository and show accurate install/update state in the store.
 
-**Робота:** UEFI live/install disk, GPT/ESP/root, USB xHCI/HID, AHCI/NVMe, ACPI power, selected Ethernet/Wi-Fi; encryption design/integration після storage guarantees. QEMU installer before real hardware.
+### M8 — Installer, selected physical hardware, and encryption
 
-**Приймання:** встановлення на новий VM disk, reboot без ISO, login і persistence; cancellation leaves target unchanged before confirmation; wrong disk protected; recover/reinstall documented. Підтримка визначених real PC лише після manual test evidence (модель, CPU, storage, input, firmware, issues). Encryption: wrong password denied, valid unlock, reboot persistence, no plaintext user data in tested encrypted data regions; recovery workflow та documented limits. Не позначати encryption чи Wi-Fi completed лише за наявності UI.
+**Work.** Provide a UEFI live installer, GPT/ESP/root volumes, USB xHCI and HID, AHCI/NVMe, ACPI power, and selected Ethernet and Wi-Fi. Integrate encryption after storage guarantees. Qualify the installer in QEMU before physical hardware.
 
-### M9 — Graphics acceleration, multimedia, wireless, touch та ігри
+**Acceptance.** Install to a blank VM disk, reboot without ISO, log in, and verify persistence. Before confirmation, cancellation preserves the target. Protect the wrong disk and document recovery and reinstallation. Qualify physical PCs with manual evidence that names the model, CPU, storage, input, firmware, and issues. For encryption, reject incorrect credentials, unlock with valid credentials, survive reboot, and verify that tested encrypted data regions contain no plaintext user data. Explain recovery and limitations. Verify encryption and Wi-Fi functionality behind the UI.
 
-**Робота:** VirtIO-GPU 2D/3D path where supported, graphics API, audio mixer/driver, codecs, Wi-Fi/Bluetooth, touch, simple native game. Фізичні GPU — за hardware-specific milestones.
+### M9 — Graphics acceleration, multimedia, wireless, touch, and games
 
-**Приймання:** підтвердження negotiated GPU feature і фактичної command execution/accelerated backend; benchmark проти software renderer за однакових умов. Audio test tone/file playback, volume/device switch, no unauthorized capture. Wi-Fi association/IP/secure connection на named chipset; Bluetooth pairing і supported profile; touch gestures на named device або documented VM input. Native game реальний render/input loop і звук. Не заявляти hardware 3D, якщо працює лише software rasterization.
+**Work.** Provide supported VirtIO-GPU 2D and 3D paths, a graphics API, audio mixer and driver, codecs, Wi-Fi/Bluetooth, touch, and a simple native game. Qualify physical GPUs through device-specific milestones.
 
-### M10 — Developer platform і AI assistant
+**Acceptance.** Verify negotiated GPU features and actual command execution or accelerated backend, then benchmark against software rendering under identical conditions. Test tone and file playback, volume and device switching, and rejection of unauthorized capture. Verify Wi-Fi association, IP, and secure connection on a named chipset, Bluetooth pairing and the supported profile, and touch on a named device or documented VM input. The game must have a real render and input loop and sound. Claim hardware 3D only with evidence of acceleration.
 
-**Робота:** SDK docs, host-side cross-build toolchain, native editor/terminal integration, local sample projects; AI assistant як isolated app з opt-in network backend або tested local inference backend. Дослідити native Rust std/toolchain port.
+### M10 — Developer platform and AI assistant
 
-**Приймання:** сторонній розробник збирає sample app за docs з clean environment, встановлює й запускає; errors/debugging доступні. AI assistant відповідає через реально configured backend, secrets не потрапляють у logs, мережевий режим потребує явного opt-in, відмова від доступу до файла/команди поважається. Якщо backend відсутній, чітка помилка без фіктивних відповідей. Native compiler status окремо від cross-development SDK.
+**Work.** Provide SDK documentation, a host cross-build toolchain, native editor and terminal integration, and local sample projects. Run the AI assistant as an isolated application with opt-in network access or a tested local inference backend. Research native Rust `std` and toolchain support.
 
-### M11 — Compatibility і розширення екосистеми
+**Acceptance.** A third-party developer can build a documented sample on a clean host, install and launch it, and access errors and debugging. The assistant responds through the configured backend, keeps secrets out of logs, requires explicit opt-in for network mode, and honors denied file or command access. Report a clear error when no backend is configured. Track the native compiler separately from the cross-development SDK.
 
-**Робота:** POSIX subset, Linux ABI, dynamic loader, port libraries/toolkits/browser, Win32 compatibility feasibility, advanced 3D/audio. Поетапно за C0–C4, не за одним checkbox.
+### M11 — Compatibility and ecosystem expansion
 
-**Приймання:** compatibility matrix із конкретними версіями binaries, automated smoke/contract tests для кожної заявленої функції; Linux static hello/process/file/socket programs першими, dynamic і GUI — лише коли працюють prerequisites; Windows sample app через реальний layer; browser rendering/JS/TLS/sandbox tests із доступними upstream suites. Games/anti-cheat compatibility — per-title, не blanket promise. Physical hardware support і security audit перед заявами про daily-driver readiness.
+**Work.** Develop the POSIX subset, Linux ABI, dynamic loader, library, toolkit, and browser ports, Win32 feasibility, and advanced graphics and audio. Follow C0–C4 incrementally.
 
-## 10. Тестування, CI та відтворюваність
+**Acceptance.** Maintain a compatibility matrix with exact binary versions and automated smoke and contract tests. Start with static Linux hello, process, file, and socket programs. Require prerequisites for dynamic and graphical programs. Run a Windows sample through a genuine compatibility layer. Validate browser rendering, JS, TLS, and sandboxing against available upstream suites. Track games and anti-cheat per title. Verify hardware and complete a security audit before daily-driver claims.
 
-### 10.1. Команди, які має забезпечити xtask
+## 10. Testing, CI, and reproducibility
 
-Нижче — контракт для майбутнього CLI, а не твердження, що ці команди вже існують. Реалізовувати їх у відповідних milestone, задокументувати actual syntax і залежності. Нереалізовані підкоманди не повинні повертати успіх.
+### 10.1. xtask command contract
+
+Implement these interfaces as milestones require them. Document actual syntax and dependencies. An unavailable command must fail explicitly.
 
 ```bash
 cargo xtask doctor                        # toolchain, QEMU, OVMF, dependencies
-cargo xtask build                         # build kernel and current userspace
-cargo xtask image                         # deterministic inputs → bootable image
-cargo xtask run --memory 1024 --cpus 2    # isolated VM, disposable disk default
-cargo xtask test                          # host + supported VM integration suites
-cargo xtask test --suite boot             # one focused test suite
+cargo xtask build                         # kernel and available userspace
+cargo xtask image                         # deterministic inputs to bootable image
+cargo xtask run --memory 1024 --cpus 2      # isolated VM with disposable test storage
+cargo xtask test                          # host and supported VM integration suites
+cargo xtask test --suite boot
 cargo xtask test --suite security
-cargo xtask debug                         # GDB stub and symbols; debug only
-cargo xtask bench                         # repeatable workload / metrics / results
-cargo xtask clean                         # generated outputs only; no user disk
+cargo xtask debug                         # debug-only GDB stub and symbols
+cargo xtask bench                         # repeatable workload and measurements
+cargo xtask clean                         # generated output only
 ```
 
-Host environment: document package prerequisites, tool versions, build cache, image tooling and supported OS. Do not execute remote shell scripts blindly; downloads pin version/checksum. No network dependency for tests where local fixtures suffice. Preserve user-created disk images unless explicit opt-in.
+Document packages, tool versions, caches, image tools, and supported host OSes. Pin versions and checksums for downloads and inspect remote scripts before execution. Prefer local test fixtures over external network dependencies. Preserve user-created disk images unless explicitly authorized otherwise.
 
 ### 10.2. Test pyramid
 
-- Host unit tests: pure Rust algorithms, range/overflow, allocator models, ELF/GPT/FS/IPC/package parsers, layout, locale, crypto integration. Host-side tests do not prove bare-metal correctness; separate targets and features so `std` cannot accidentally leak into kernel build.
-- VM integration: actual boot, privileged ops, interrupts, page faults, syscalls, process/scheduler/SMP, storage, device/GUI/network/update lifecycle. QEMU runner uses serial protocol with unique test IDs, explicit PASS/FAIL, timeout and verified exit status. `isa-debug-exit` only in test configuration; detect reboot/triple fault/hang; host runner verifies expected marker from actual test.
-- Negative/security: invalid user pointer, length overflow, bad handles, malformed ELF, out-of-bounds LBA, corrupted inode/GPT, untrusted package, unauthorized file/device, malformed network/GUI input. Deliberate panic/fault tests in isolated VM; no destructive host tests.
-- Stress/fuzz: property tests and fuzz parsers on host; deterministic seed logged; VM allocator/process/network/storage/SMP workloads; concurrent app starts/exits; fault injection and recovery. Miri can supplement pure Rust tests where supported, not replace hardware tests.
-- GUI: QMP input, functional assertions, capture screenshots for visual regression, resolution/stride/font/locales, resize/focus, themes, keyboard-only, app failure recovery. Verify file content and settings state, not only pixels.
-- Physical: per-device checklist, boot media, named hardware and firmware, logs; manual unless explicit lab automation. Never claim physical tests from QEMU results.
+- Host tests cover Rust algorithms, ranges and overflow, allocator models, ELF/GPT/FS/IPC/package parsers, layout, locales, and crypto integration. Keep host and kernel targets and features separate so `std` stays out of the kernel build.
+- VM tests exercise actual boot, privileged operations, interrupts, page faults, syscalls, scheduling and SMP, storage, devices, GUI, networking, and updates. Use serial IDs and explicit PASS/FAIL, bounded timeouts, and verified exit status. Limit `isa-debug-exit` to test profiles. Detect reboots, triple faults, and hangs. Verify actual in-guest markers.
+- Negative and security tests cover invalid user pointers, length overflow, bad handles, malformed ELF, out-of-bounds LBA, corrupted inode or GPT, untrusted packages, unauthorized device or file access, malformed network packets and GUI input, and deliberate isolated VM faults.
+- Stress and fuzz testing uses logged deterministic seeds, property tests, host parser fuzzing, VM allocator, process, network, storage and SMP workloads, concurrent app starts and exits, and injected faults and recovery. Miri can supplement pure Rust tests where supported.
+- GUI testing uses QMP input, functional assertions, screenshot regressions, resolution, stride, font, and locale fixtures, resize/focus, themes, keyboard-only workflows, and application failure recovery. Verify actual file contents and settings.
+- Physical testing records a per-device checklist, boot media, exact hardware and firmware, and logs. Use manual testing unless laboratory automation is explicitly available. Keep physical claims separate from QEMU evidence.
 
-### 10.3. CI pipeline (GitHub Actions)
+### 10.3. GitHub Actions
 
-1. Checkout exact commit; pinned toolchain/dependencies; `cargo fmt --all -- --check`; targeted Clippy with warnings treated as errors for project code (no blanket exemptions); host unit/property tests.
-2. Build freestanding kernel and userspace for their exact targets; inspect ELF architecture/sections; link checks; create fresh image without checked-in generated output.
-3. QEMU/OVMF headless smoke tests on 1 and 2 vCPU, bounded timeout. Additional SMP 4 vCPU, low/high RAM and extended stress profiles when runners support them; specify skipped reasons. Keep TCG reproducibility, KVM optional.
-4. Security/negative tests for implemented components; dependency audit/license check; artifact inventory (version, SHA, checksum); attach logs/test reports on failure. Pin third-party actions to trusted immutable refs where feasible; minimum workflow permissions.
-5. Artifacts: serial logs, test reports, kernel ELF with debug symbols when appropriate, bootable image, checksums. Release images only when explicitly approved. CI pass on one host is not proof of all hardware or release-grade security.
+1. Check out the exact commit with pinned tools and dependencies. Run `cargo fmt --all -- --check`, targeted Clippy with warnings denied and without blanket allowances, and host unit and property tests.
+2. Build freestanding kernel and userspace for their exact targets, inspect ELF architecture and sections, check linking, and create a fresh image without tracked build output.
+3. Run bounded QEMU/OVMF headless smoke tests with one and two vCPUs. Add four-vCPU SMP, low and high RAM, and stress profiles as runners permit. Record skips. Use TCG for reproducible results and KVM optionally.
+4. Add negative and security tests for implemented features, dependency and license checks, and artifact inventories with versions, SHAs, and checksums. Preserve failure logs. Pin third-party actions to trusted immutable refs where feasible and minimize workflow permissions.
+5. Retain serial logs, test reports, kernel ELF with debug symbols where appropriate, bootable images, and checksums. Release images require explicit approval. Keep CI claims within tested environments and security assumptions.
 
-No success markers before tested operation; do not change assertions to match buggy output. Existing test failures are blockers unless genuinely unrelated and explicitly documented. `docs/TESTING.md` lists commands, expected outcomes, prerequisites and how to reproduce failures.
+Emit success markers only after the operation succeeds. Preserve test assertions when fixing defects. Treat existing failures as blockers unless they are genuinely unrelated and explicitly documented. Document prerequisites, commands, expected outcomes, and failure reproduction in `docs/TESTING.md`.
 
-## 11. Performance engineering and measurable budgets
+## 11. Performance engineering and budgets
 
-Rust does not automatically make B-nix faster than C, Windows or Linux. Performance goals are initial engineering targets, not current measurements or guarantees. Establish baseline after M1/M5 and revise targets via documented ADR if measurements justify it. Optimize correctness first. Use release builds with pinned profile; benchmark on identical QEMU machine, host, CPU acceleration mode, firmware, disk/cache policy, screen resolution and workload. Report cold/warm separately, at least 10 runs for time metrics, median and p95; TCG cannot be compared directly to KVM or bare metal.
+Language choice alone does not establish performance. Treat these values as proposed engineering targets and establish baselines after M1 and M5. Revise targets through measured ADRs. Prioritize correctness. Benchmark pinned release profiles with comparable QEMU machine, host, acceleration mode, firmware, storage and cache policy, resolution, and workload. Report cold and warm results separately, with at least ten time samples, median, and p95. Separate TCG, KVM, and physical results.
 
-| Metric | Initial goal / method |
+| Metric | Initial goal or method |
 |---|---|
-| Kernel boot M1 | median ≤ 2 s from kernel entry to boot-ready on a declared reference VM, excluding UEFI; report total boot separately |
-| Desktop M5 | median ≤ 10 s from kernel entry to ready login on reference VM; no promise for arbitrary TCG host |
-| Idle RAM | M5 target ≤ 256 MiB used on 1 GiB VM (exclude clearly documented reclaimable caches and unavailable firmware memory); kernel/userspace/cache breakdown |
-| Idle CPU | avoid continuous polling, aim ≤ 5% of one vCPU on quiet reference system; measure over 60 s, actual CPU work rather than fictional counters |
-| Rendering | target 60 FPS at 1080p for simple desktop interactions if reference backend permits; median/p95 frame time, missed frames, no unnecessary full redraw on idle |
-| Input latency | target p95 ≤ 50 ms for VM pointer/key event to displayed response on stated reference backend |
-| Process lifecycle | spawn/exit repeated 1000 times with zero unexplained persistent resource growth after cleanup |
-| Memory | >4 GiB usable physical frames tested; no allocator corruption, bounded OOM |
-| I/O | sequential/random throughput and latency, flush semantics; compare with previous B-nix milestone on same disk/config, no fabricated MB/s |
-| Stability | 1-hour stress before alpha; extended 24-hour soak target before beta/daily-driver claims; report all crashes/hangs |
+| M1 kernel boot | Median at most 2 s from kernel entry to boot-ready, excluding UEFI. Report total boot separately. |
+| M5 desktop | Median at most 10 s from kernel entry to login readiness on the declared reference VM. |
+| Idle RAM | M5 target at most 256 MiB on a 1 GiB VM, excluding documented reclaimable caches and unavailable firmware memory. Report kernel/userspace/cache breakdown. |
+| Idle CPU | Avoid continuous polling and aim for at most 5% of one vCPU in a quiet 60 s reference test. Measure real CPU work. |
+| Rendering | Target 60 FPS at 1080p for simple interactions where the reference backend permits. Report median/p95 frame times and missed frames. Avoid unnecessary full redraws. |
+| Input latency | Target p95 at most 50 ms from VM input event to displayed response on the stated backend. |
+| Process lifecycle | Run 1000 spawn/exit cycles without unexplained persistent resource growth after cleanup. |
+| Memory | Exercise usable physical frames above 4 GiB, keep allocator state consistent, and bound OOM. |
+| I/O | Measure sequential and random throughput and latency and verify flush semantics. Compare with the previous B-nix milestone under the same disk configuration. |
+| Stability | Run a one-hour stress test before alpha and target a 24-hour soak before beta or daily-driver claims. Report all crashes and hangs. |
 
-Reference profile proposal: QEMU q35, 4 vCPU, 4 GiB RAM, VirtIO storage, 1920×1080, OVMF; separately record low-resource profile (1 vCPU, 256 MiB/1 GiB) and 6 GiB memory profile. TCG baseline is mandatory where available, KVM profile separate. Budget for browser/AI workloads separately from desktop idle. Measure bottlenecks via profiling and counters (allocation pressure, lock contention, scheduler latency, page faults, IRQ load, renderer damage, I/O queue depth); prefer algorithms and avoiding copies over speculative unsafe micro-optimization. Release optimization (`LTO`, codegen units, stripping) after measurement; maintain symbols for debug. Regressions >10% in comparable benchmark runs should trigger investigation, not automatically fail on noisy runners.
+The proposed reference VM is q35, four vCPUs, 4 GiB RAM, VirtIO storage, 1920×1080, and OVMF. Record 1 vCPU with 256 MiB or 1 GiB and a separate 6 GiB memory profile. Require a TCG baseline where available and report KVM separately. Budget browser and AI workloads separately. Profile allocator pressure, lock contention, scheduler latency, page faults, IRQ load, renderer damage, and I/O queues. Prefer better algorithms and fewer copies. Tune LTO, codegen units, and stripping after measurement and retain debug symbols. Investigate comparable regressions over 10% and account for runner noise.
 
-## 12. Definition of Done (DoD), documentation and release gates
+## 12. Definition of done, documentation, and release gates
 
-A feature is DONE only if all applicable criteria hold:
+- Implement and connect the real feature end to end. Record assumptions and unfinished work.
+- Build from a clean checkout with pinned tools and the correct target. Pass formatting and lint. Test successful and erroneous cases, using VM tests where there is a hardware or kernel boundary.
+- Review ownership, unsafe invariants, error handling, and resource release. Verify dependency and license metadata. Keep secrets and user data out of artifacts.
+- Update `ARCHITECTURE.md`, `ABI.md`, `SECURITY.md`, `STATUS.md`, `ROADMAP.md`, `HARDWARE.md`, `PERFORMANCE.md`, and architecture decisions with the relevant diagrams, semantics, limits, measurements, and evidence.
+- Pass previous regression suites. Record commit, commands, exit codes, test names, logs, failures, skips, and artifact hashes. Screenshots supplement visual assessment.
+- Preserve files and authorization boundaries for Git and releases. Expose known limitations in README or release notes. Mark unavailable tests NOT RUN or BLOCKED and keep the gate open.
 
-- Real implementation present, interfaces connected end-to-end; no fake success, no undocumented assumptions, no orphan TODO counted as complete.
-- Builds from clean checkout with pinned tools, format/lint passes; correct target, no stale binaries. Automated tests verify both happy path and errors; VM test for hardware/kernel boundary where relevant.
-- Security/ownership/error paths reviewed, `unsafe` justified, resources released. License/dependency metadata accurate. No secrets or user data in artifacts.
-- Docs updated: `ARCHITECTURE.md` diagrams, `ABI.md` version/semantics, `SECURITY.md` threat model/limitations, `STATUS.md` progress and evidence, `ROADMAP.md` next milestones, `HARDWARE.md` tested configurations, `PERFORMANCE.md` raw measurements and environment, ADR in `DECISIONS.md` (or numbered ADR files).
-- Regression suite passes for previously verified functionality; evidence includes commit, exact commands, exit codes, logs, test names, failures/skips, build artifact hash. Manual screenshots optional evidence for visual behavior, never sufficient for logic.
-- No silently destructive filesystem operations, no unapproved push/merge/release. Known limitations visible in README/release notes. If some environment blocks execution, mark NOT RUN/BLOCKED and keep gate open.
-
-Release nomenclature proposal: `2.0.0-dev` through kernel/userspace work; `2.0.0-alpha.N` after verified M5 desktop; beta only after M6/M7 plus defined stability/security criteria; stable/daily-driver only after installer/recovery, supported hardware, security, update and data durability gates, and explicit owner acceptance. M9–M11 progress may extend beyond the first stable release; do not market missing features as present. This plan is a sequence, not an ETA.
+Use `2.0.0-dev` through kernel and userspace development. Propose `2.0.0-alpha.N` after verified M5. Beta follows M6 and M7 plus stability and security criteria. Stable or daily-driver designation requires installer and recovery, qualified hardware, security, update and data durability gates, and explicit owner approval. M9–M11 may extend beyond the first stable release. Treat the roadmap as a sequence of gates.
 
 ## 13. Codex session protocol and persistent project context
 
-At session start:
+1. Read `AGENTS.md`, this specification, `STATUS.md`, current ADRs, and relevant source or tests. Inspect Git status and HEAD. Resume from repository evidence.
+2. Identify the earliest unverified milestone and the smallest useful deliverable. Briefly explain intended changes, prerequisites, material risks, and acceptance checks. Ask the owner about consequential choices such as licensing, destructive operations, external credentials, or incompatible dependencies. Document routine technical choices and proceed.
+3. Implement and connect the slice, run real commands, inspect results, fix failures, and rerun regressions. Separate debug, release, and test configurations.
+4. Update status with evidence and remaining work. Keep `AGENTS.md` concise and include commands, source integrity, legacy preservation, licensing, and milestone gates. Keep full requirements in `docs/SPEC.md`. Document deviations in ADRs and obtain approval for major changes.
+5. Report the milestone, base commit and branch, changed files, architecture decisions and deviations, executed commands and exit statuses, host and QEMU results and skips, artifact paths and hashes, security/unsafe/license review, blockers, the acceptance verdict, the next executable task, and actual Git changes and SHA.
 
-1. Read AGENTS.md, SPEC.md (this document), STATUS.md, current ADRs, relevant source/tests; inspect Git status/HEAD. Do not assume a previous chat or agent memory.
-2. Identify earliest unverified milestone and smallest useful deliverable. Explain intended files/changes, prerequisites, potential risk, and acceptance checks briefly. If blocked by a genuinely consequential decision (license, destructive operation, external credentials, new incompatible dependency), ask owner; for ordinary technical implementation choose documented safe defaults.
-3. Implement the vertical slice and tests; run actual commands; inspect outputs, fix defects, rerun regression. Do not spend the entire session on speculative diagrams if implementation is possible. Use separate debug/release/test configs.
-4. Update status with evidence and remaining work. Keep AGENTS.md concise: repo rules, build/test commands, never fake success, preserve legacy, licensing and stage gates. Store complete requirements in `docs/SPEC.md` (do not silently rewrite owner decisions). Document deviations in ADR and request approval for major changes.
-5. End session with an honest engineering report:
+Report only observed test, commit, push, merge, and release outcomes. State the working tree status and use repository evidence at the next session.
 
-```text
-Milestone / slice:
-Base commit / working branch:
-Implemented (actual paths):
-Architecture decisions / deviations:
-Commands executed + exit status:
-Host tests: passed / failed / skipped (reason)
-QEMU tests: profile + passed / failed / not run (reason)
-Artifacts/logs and hashes:
-Security / unsafe / license review:
-Known defects / blockers:
-Acceptance gate: VERIFIED or NOT VERIFIED (reason)
-Next smallest executable task:
-Git changes / commit SHA if actually committed:
-```
+## 14. Initial session task (M0 → M1)
 
-Do not report tests as successful without actually executing them. Do not claim changes were committed, pushed, merged or released unless the relevant action succeeded. Do not hide dirty working tree. In the next session, use repository evidence to resume.
+Read the complete specification before editing. Complete the earliest milestone before starting later ones.
 
-## 14. First execution task — start here (M0 → M1)
+- Check the repository, HEAD, and workspace. Preserve legacy safely and document tool or worktree limits. Audit current legacy source and reproduce clean build and boot when possible. Record observations and differences from the initial audit.
+- Add `docs/SPEC.md`, concise standing instructions, status, roadmap, initial ADRs, third-party notices, and licensing notes. Add ignore rules, clean layout, and pinned tools. Preserve history and data. Leave original code licensing to the owner.
+- Create a minimal Rust workspace with `kernel`, `xtask`, and necessary crates. Implement a freestanding x86-64 entry, panic and serial output, pinned Limine and protocol, and a real UEFI image. Document prerequisites and the doctor/build/image/run/test interface.
+- Use QEMU/OVMF to verify ELF64, the kernel serial identity, and validated handoff responses. Implement and test GDT/TSS/IDT, exceptions, and interrupt initialization in small slices. Add bounded QEMU tests with genuine verdicts and CI for supported checks.
+- If M0 or M1 cannot finish, leave a coherent verified slice, record the open gate, and specify the next command or task. Establish the independent kernel before desktop work. If tools are missing, use the available documentation, install non-destructively when authorized, and report the exact blocker.
 
-**Read the entire specification above before making changes.** The first run should not implement M2–M11 prematurely.
+## 15. Owner decisions still open
 
-- Inspect current repo, HEAD and workspace. Preserve old version using safe refs where permitted; document any tool/worktree restrictions. Audit all legacy sources, reproduce clean build/boot if possible. Record the real findings in `docs/LEGACY_AUDIT.md` and identify deviations from the original audit.
-- Add this specification as `docs/SPEC.md`, create concise `AGENTS.md`, `docs/STATUS.md`, `ROADMAP.md`, initial ADRs, `THIRD_PARTY_NOTICES.md` and `docs/LICENSING.md`. No automatic choice of project license. Setup `.gitignore`, clean source layout and pinned toolchain/dependency policy; keep history/data safe.
-- Create minimal new Rust workspace: `kernel`, `xtask`, only necessary crates. Implement genuine `no_std` x86-64 kernel entry and panic/serial output. Pin Limine + protocol versions and build bootable UEFI image, ensure tool prerequisites are documented. Implement host-side doctor/build/image/run/test interface enough for first milestone.
-- Boot in QEMU/OVMF, confirm new kernel ELF64, serial identity and validated boot responses. Implement and test GDT/TSS/IDT/exception and interrupt initialization in M1 sub-slices, not as untested bulk changes. A first boot marker is necessary but not sufficient for complete M1. Add QEMU test runner with timeouts and real verdicts. Add CI for the checks that can actually run.
-- If M0/M1 cannot be completed in the current execution, leave the smallest coherent working change, mark gate accurately and give the next concrete command/task. Do not jump to graphical UI or announce a desktop before the kernel baseline is verified. If tools are missing, use available environment documentation, attempt non-destructive install only if authorized, and report exact blocker.
+- Choose a license for original B-nix code. Third-party obligations apply independently. A public repository does not establish a project license.
+- Select exact physical PC models and GPU or Wi-Fi chipsets for the initial support matrix. QEMU remains the first target.
+- Choose a native disk filesystem, package signing and update design, AI provider or local model, browser engine, and Windows compatibility implementation after feasibility tests and ADRs. Credentials and external costs require owner approval.
+- Finalize branding, colors, fonts, and dock or panel details within the approved original macOS-inspired direction. The initial tokens and layout are proposals.
+- Validate the proposed numerical budgets using a declared reference host and measured baselines.
 
-**Initial priority:** independently bootable, testable 64-bit Rust kernel and safe migration path, not a visually impressive mock operating system. All further functionality is built on verified stages.
-
----
-
-## 15. Owner decisions still open (do not silently decide)
-
-- License of original B-nix code (permissive, copyleft, or other). External dependencies still require compliance. The public GitHub repo itself does not establish an open-source license.
-- Exact physical PC models and GPU/Wi-Fi chipsets for the first support matrix; QEMU-first is already decided.
-- Final native disk FS format, package signing/update design, specific AI provider/local model, browser engine and Windows compatibility implementation. Choose only after feasibility tests and ADRs; credentials and external costs require owner consent.
-- Final UI branding, colors, fonts, dock/panel details beyond the approved original macOS-inspired direction. Initial design tokens and layout above are proposals.
-- Numerical performance budgets above are proposals, not promised measured results. Baseline and reference host still need measurements.
-
-Do not block M0/M1 on later-stage decisions. Do not replace the owner-approved architecture with Linux, Redox, Windows, or a hosted desktop shell for convenience.
+Keep later-stage decisions from blocking M0/M1. Preserve the owner's decision to build an independent modular monolithic Rust kernel.

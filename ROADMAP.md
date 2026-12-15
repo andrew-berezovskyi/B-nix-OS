@@ -1,5 +1,18 @@
-# Дорожня карта
+# Roadmap
 
-M0 — аудит і відтворювані інструменти. M1 — x86-64 UEFI, діагностика, переривання та boot smoke. M2 — фізична і віртуальна пам’ять. M3 — Ring 3, ELF64, планування й init. M4 — SMP, VFS, VirtIO та збереження даних. M5 — графічне середовище. M6 — мережа. M7 — пакети й оновлення. M8 — інсталятор і перевірене фізичне обладнання. M9 — мультимедіа й GPU. M10 — SDK та AI. M11 — сумісність Linux і Windows.
+| Milestone | Scope |
+|---|---|
+| M0 | Legacy audit and reproducible tooling |
+| M1 | x86-64 UEFI boot, diagnostics, interrupts, and smoke tests |
+| M2 | Physical and virtual memory, kernel heap |
+| M3 | Ring 3, native ELF64, scheduling, and init |
+| M4 | SMP, VFS, VirtIO, and persistent storage |
+| M5 | Graphical desktop |
+| M6 | Networking and secure web access |
+| M7 | Packages, store, and updates |
+| M8 | Installer and validated physical hardware |
+| M9 | Graphics acceleration, multimedia, and peripherals |
+| M10 | SDK, development tools, and AI assistant |
+| M11 | Linux and Windows compatibility |
 
-[Стан і докази](docs/STATUS.md) · [Критерії приймання](docs/SPEC.md)
+[Status and evidence](docs/STATUS.md) · [Acceptance criteria](docs/SPEC.md)

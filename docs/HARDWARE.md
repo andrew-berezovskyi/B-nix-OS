@@ -1,7 +1,7 @@
-# Обладнання та VM
+# Hardware and VM profiles
 
-Базовий профіль M1 — q35, TCG, qemu64, OVMF UEFI CODE/VARS (4 MiB layout), SATA CD-ROM, COM1 і 1024 MiB. Профілі CI запускають 1 та 2 vCPU. Графічний профіль використовує std VGA, headless використовує `-vga none`. Фактичні результати наведено в [STATUS.md](STATUS.md).
+The bootstrap profile uses q35, TCG, qemu64, 4 MiB OVMF CODE/VARS, SATA CD-ROM, and COM1. Boot regression tests use 1024 MiB and one or two vCPUs. Memory tests use 256 MiB, 1024 MiB, and a separate 6144 MiB profile. The graphical profile uses std VGA. The headless profile sets `-vga none`. See [STATUS.md](STATUS.md) for verified results.
 
-Локальний OVMF — Ubuntu `2024.02-2ubuntu0.7`. SHA-256 CODE — `4f3197348f45f06d078c79836fc5041a983e335868d00568f037a2c2169d2a08`, шаблон VARS — `5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e`.
+Local OVMF was Ubuntu `2024.02-2ubuntu0.7`. The CODE SHA-256 was `4f3197348f45f06d078c79836fc5041a983e335868d00568f037a2c2169d2a08`. The VARS template SHA-256 was `5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e`.
 
-Фізичні ПК, KVM, Hyper-V guest profiles, Secure Boot, USB, NVMe, Wi-Fi, GPU acceleration, TPM і SMP execution ще не перевірено. Версії локальних хостових утиліт наведено у [DEPENDENCIES.md](DEPENDENCIES.md).
+Physical PCs, KVM, Hyper-V guests, Secure Boot, USB, NVMe, Wi-Fi, GPU acceleration, TPM, and SMP execution are unverified. Host tool versions are in [DEPENDENCIES.md](DEPENDENCIES.md).
