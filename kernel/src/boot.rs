@@ -1,14 +1,15 @@
-//! Limine Base Revision 3 subset. The bootloader owns these pages during M1.
+//! Limine Base Revision 3 handoff. Bootloader reclaimable memory stays reserved.
 
 use core::cell::UnsafeCell;
 use core::mem::{align_of, size_of};
 use core::ptr::{addr_of, read_volatile};
 
+use bnix_memory::FRAME_BYTES;
+
 mod framebuffer;
 
 pub const BASE_REVISION: u64 = 3;
 const MAX_REGIONS: u64 = 4096;
-const PAGE_SIZE: u64 = 4096;
 
 #[repr(C)]
 struct Request<T> {
@@ -18,7 +19,7 @@ struct Request<T> {
 }
 
 // SAFETY: Limine writes the response slot before the BSP executes. No Rust
-// code writes the request and no additional processor is started in M1.
+// code writes the request and no additional processor is started.
 unsafe impl<T> Sync for Request<T> {}
 
 impl<T: Copy> Request<T> {
@@ -158,6 +159,21 @@ pub struct Info {
     pub region_count: u64,
     pub usable_bytes: u64,
     pub framebuffer: Result<Option<framebuffer::Framebuffer>, &'static str>,
+    map: MemoryMap,
+}
+
+impl Info {
+    pub fn physical_regions(&self) -> impl Iterator<Item = bnix_memory::Region> + Clone {
+        let map = self.map;
+        (0..map.count as usize).map(move |index| {
+            let region = map.region(index).expect("validated immutable Limine entry");
+            bnix_memory::Region {
+                base: region.base,
+                length: region.length,
+                usable: region.kind == 0,
+            }
+        })
+    }
 }
 
 fn upper_canonical(address: u64) -> bool {
@@ -177,7 +193,7 @@ fn valid_pointer<T>(pointer: *const T, count: usize) -> bool {
 }
 
 fn page_aligned(value: u64) -> bool {
-    value.is_multiple_of(PAGE_SIZE)
+    value.is_multiple_of(FRAME_BYTES)
 }
 
 pub fn inspect(physical_bits: u8) -> Result<Info, &'static str> {
@@ -247,6 +263,7 @@ pub fn inspect(physical_bits: u8) -> Result<Info, &'static str> {
                 || region.base < last_usable_end
                 || hhdm.value.checked_add(end - 1).is_none()
                 || (region.base < executable_end && end > executable.physical)
+                || (region.base < rsdp.value + 36 && end > rsdp.value)
             {
                 return Err("invalid usable memory range");
             }
@@ -267,5 +284,6 @@ pub fn inspect(physical_bits: u8) -> Result<Info, &'static str> {
         region_count: map.count,
         usable_bytes,
         framebuffer: framebuffer::from_handoff(map, hhdm.value),
+        map,
     })
 }

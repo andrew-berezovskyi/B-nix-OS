@@ -3,6 +3,7 @@
 
 mod arch;
 mod boot;
+mod memory;
 
 use core::panic::PanicInfo;
 
@@ -29,6 +30,9 @@ extern "C" fn _start() -> ! {
         cpu.sse2,
         cpu.xsave,
     ));
+    // SAFETY: This is the only BSP entry. No code has allocated usable memory
+    // yet, and this boot path retains Limine's HHDM for the allocator's lifetime.
+    let (frames, metadata_base) = unsafe { memory::init(&info) };
     let ticks = arch::timer::probe().unwrap_or_else(|error| panic!("{error}"));
     arch::serial::line(format_args!("BNIX_PIT ticks={ticks}"));
     match info.framebuffer {
@@ -44,9 +48,18 @@ extern "C" fn _start() -> ! {
     }
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
-    arch::exceptions::run_test();
+    {
+        if option_env!("BNIX_MEMORY_TEST") == Some("1") {
+            memory::self_test(frames, info.hhdm, metadata_base);
+            arch::finish(true);
+        }
+        arch::exceptions::run_test();
+    }
     #[cfg(not(feature = "vm-test"))]
-    arch::halt();
+    {
+        let _ = (frames, metadata_base);
+        arch::halt();
+    }
 }
 
 #[panic_handler]

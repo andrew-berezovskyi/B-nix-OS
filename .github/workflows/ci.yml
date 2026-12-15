@@ -22,10 +22,11 @@ jobs:
       - name: Lint and test independently of the kernel target
         run: |
           cargo fmt --all -- --check
+          cargo clippy --locked -p bnix-memory --all-targets -- -D warnings
           cargo clippy --locked -p xtask --all-targets -- -D warnings
           cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none -- -D warnings
           cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features vm-test -- -D warnings
-          cargo test --locked -p xtask
+          cargo test --locked -p bnix-memory -p xtask
       - name: Verify inputs and rebuild UEFI image
         run: |
           cargo xtask fetch
@@ -36,6 +37,8 @@ jobs:
           sha256sum -c target/bnix/artifact-sha256.txt
       - name: Boot and exception tests
         run: cargo xtask test
+      - name: Physical memory above 4 GiB
+        run: cargo xtask test --suite memory-high
       - name: Upload build and QEMU evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

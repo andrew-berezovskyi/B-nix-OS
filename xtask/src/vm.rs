@@ -15,6 +15,7 @@ pub enum Profile {
     Normal,
     Boot,
     Fault(&'static str, u8),
+    Memory,
 }
 
 impl Profile {
@@ -23,6 +24,7 @@ impl Profile {
             Self::Normal => "normal",
             Self::Boot => "boot",
             Self::Fault(name, _) => name,
+            Self::Memory => "memory",
         }
     }
 
@@ -46,12 +48,16 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             "--target-dir",
         ])
         .arg(&target_dir)
-        .env_remove("BNIX_FAULT");
+        .env_remove("BNIX_FAULT")
+        .env_remove("BNIX_MEMORY_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "vm-test"]);
     }
     if let Profile::Fault(name, _) = profile {
         cargo.env("BNIX_FAULT", name);
+    }
+    if matches!(profile, Profile::Memory) {
+        cargo.env("BNIX_MEMORY_TEST", "1");
     }
     let workspace = std::env::current_dir()?;
     cargo
@@ -233,26 +239,36 @@ pub fn test(boot: bool, exceptions: bool) -> Result {
                 &format!("boot-{index:02}-vcpu{cpus}"),
                 cpus,
                 true,
+                1024,
             )?;
         }
-        test_case(profile, &iso, "boot-no-vga", 1, false)?;
+        test_case(profile, &iso, "boot-no-vga", 1, false, 1024)?;
     }
     if exceptions {
         for (name, vector) in [("ud", 6), ("de", 0), ("df", 8)] {
             let profile = Profile::Fault(name, vector);
             let iso = image(profile)?;
-            test_case(profile, &iso, name, 1, true)?;
+            test_case(profile, &iso, name, 1, true, 1024)?;
         }
     }
     Ok(())
 }
 
-fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool) -> Result {
+pub fn test_memory(sizes: &[u32]) -> Result {
+    let profile = Profile::Memory;
+    let iso = image(profile)?;
+    for &memory in sizes {
+        test_case(profile, &iso, &format!("memory-{memory}m"), 1, true, memory)?;
+    }
+    Ok(())
+}
+
+fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory: u32) -> Result {
     let output = profile.output();
     let vars = copy_vars(&output, id)?;
     let serial_path = output.join(format!("{id}.serial.log"));
     let stderr_path = output.join(format!("{id}.qemu.log"));
-    let mut child = qemu(iso, &vars, 1024, cpus, vga)
+    let mut child = qemu(iso, &vars, memory, cpus, vga)
         .args([
             "-serial",
             "stdio",
@@ -279,7 +295,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool) -> Res
         }
     };
     let serial = String::from_utf8_lossy(&fs::read(&serial_path)?).into_owned();
-    let verdict = verdict(profile, &serial, status.code(), vga);
+    let verdict = verdict(profile, &serial, status.code(), vga, memory);
     let report = format!(
         "{} {id} {status} {:.2?}\n",
         if verdict.is_ok() { "PASS" } else { "FAIL" },
@@ -297,7 +313,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool) -> Res
     })
 }
 
-fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool) -> Result {
+fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memory: u32) -> Result {
     let lines: Vec<&str> = serial.lines().collect();
     let Some(ready) = lines.iter().position(|line| *line == READY) else {
         return Err("missing boot-ready marker".into());
@@ -353,6 +369,46 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool) -> Re
     if !exceptions.is_empty() {
         return Err("unexpected exception after boot".into());
     }
+    if matches!(profile, Profile::Memory) {
+        let capacity = before_ready
+            .iter()
+            .find_map(|line| {
+                let (count, _) = line
+                    .strip_prefix("BNIX_PMM_READY frames=")?
+                    .split_once(' ')?;
+                count.parse::<u64>().ok()
+            })
+            .ok_or("missing PMM capacity")?;
+        let requested_pages = u64::from(memory) * 256;
+        if capacity <= requested_pages / 2
+            || capacity >= requested_pages
+            || !after_ready
+                .contains(&format!("BNIX_PMM_CYCLES count=10000 available={capacity}").as_str())
+            || !after_ready.contains(&"BNIX_PMM_DOUBLE_FREE rejected")
+            || !after_ready
+                .contains(&format!("BNIX_PMM_OOM frames={capacity} recovered=1").as_str())
+        {
+            return Err(
+                "physical frame count, cycle accounting, double-free, or exhaustion check failed"
+                    .into(),
+            );
+        }
+        let high_frame = after_ready.iter().find_map(|line| {
+            let (physical, readback) = line
+                .strip_prefix("BNIX_PMM_HIGH phys=0x")?
+                .split_once(" readback=0x")?;
+            (readback == "face4badf00dcafe")
+                .then(|| u64::from_str_radix(physical, 16).ok())
+                .flatten()
+        });
+        if memory >= 6144
+            && !high_frame.is_some_and(|frame| frame > 1 << 32 && frame.is_multiple_of(4096))
+        {
+            return Err(
+                "missing aligned physical frame and verified write/read above 4 GiB".into(),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -364,10 +420,10 @@ mod tests {
 
     #[test]
     fn requires_boot_evidence_and_success_exit() {
-        assert!(verdict(Profile::Boot, BOOT, Some(33), true).is_ok());
-        assert!(verdict(Profile::Boot, BOOT, Some(0), true).is_err());
-        assert!(verdict(Profile::Boot, BOOT, Some(33), false).is_err());
-        assert!(verdict(Profile::Boot, READY, Some(33), true).is_err());
+        assert!(verdict(Profile::Boot, BOOT, Some(33), true, 1024).is_ok());
+        assert!(verdict(Profile::Boot, BOOT, Some(0), true, 1024).is_err());
+        assert!(verdict(Profile::Boot, BOOT, Some(33), false, 1024).is_err());
+        assert!(verdict(Profile::Boot, READY, Some(33), true, 1024).is_err());
     }
 
     #[test]
@@ -376,16 +432,34 @@ mod tests {
         let passed = format!(
             "{BOOT}BNIX_EXCEPTION vector=8 error=0x0 rip=0xffffffff80001000 df_ist=true cr2=0x0\nBNIX_FAULT_OK vector=8\n"
         );
-        assert!(verdict(profile, &passed, Some(33), true).is_ok());
+        assert!(verdict(profile, &passed, Some(33), true, 1024).is_ok());
         assert!(
             verdict(
                 profile,
                 &passed.replace("df_ist=true", "df_ist=false"),
                 Some(33),
-                true
+                true,
+                1024
             )
             .is_err()
         );
-        assert!(verdict(Profile::Boot, &passed, Some(33), true).is_err());
+        assert!(verdict(Profile::Boot, &passed, Some(33), true, 1024).is_err());
+    }
+
+    #[test]
+    fn memory_verdict_requires_high_address_and_readback() {
+        let boot = BOOT.replace(
+            READY,
+            "BNIX_PMM_READY frames=1550000 metadata_base=0x1000 metadata_bytes=4096\nBNIX_BOOT_OK",
+        );
+        let report = format!(
+            "{boot}BNIX_PMM_CYCLES count=10000 available=1550000\nBNIX_PMM_DOUBLE_FREE rejected\nBNIX_PMM_OOM frames=1550000 recovered=1\n"
+        );
+        assert!(verdict(Profile::Memory, &report, Some(33), true, 6144).is_err());
+        let report =
+            format!("{report}BNIX_PMM_HIGH phys=0x100001000 readback=0xface4badf00dcafe\n");
+        assert!(verdict(Profile::Memory, &report, Some(33), true, 6144).is_ok());
+        let low = report.replace("0x100001000", "0x1000");
+        assert!(verdict(Profile::Memory, &low, Some(33), true, 6144).is_err());
     }
 }

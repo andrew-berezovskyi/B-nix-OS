@@ -7,6 +7,9 @@ publish = false
 [features]
 vm-test = []
 
+[dependencies]
+bnix-memory = { path = "../crates/bnix-memory" }
+
 [[bin]]
 name = "bnix-kernel"
 path = "src/main.rs"
