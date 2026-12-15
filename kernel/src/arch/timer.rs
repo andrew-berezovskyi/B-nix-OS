@@ -1,0 +1,51 @@
+//! QEMU PC-compatible PIT and PIC for the bootstrap timer smoke probe.
+
+use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use super::{disable_interrupts, out8};
+
+#[unsafe(no_mangle)]
+static BNIX_PIT_TICKS: AtomicU64 = AtomicU64::new(0);
+
+fn pic(port: u16, value: u8) {
+    out8(port, value);
+    out8(0x80, 0); // I/O delay between controller writes.
+}
+
+pub fn probe() -> Result<u64, &'static str> {
+    disable_interrupts();
+    pic(0x20, 0x11);
+    pic(0xa0, 0x11);
+    pic(0x21, 0x20);
+    pic(0xa1, 0x28);
+    pic(0x21, 4);
+    pic(0xa1, 2);
+    pic(0x21, 1);
+    pic(0xa1, 1);
+    pic(0x21, 0xff);
+    pic(0xa1, 0xff);
+
+    let divisor = 11_932_u16.to_le_bytes(); // Approximately 100 Hz.
+    out8(0x43, 0x34); // Channel 0, low/high bytes, mode 2, binary.
+    out8(0x40, divisor[0]);
+    out8(0x40, divisor[1]);
+    BNIX_PIT_TICKS.store(0, Ordering::Relaxed);
+    pic(0x21, 0xfe); // Only IRQ0 has an enabled external interrupt gate.
+
+    // SAFETY: GDT/TSS/IDT are live, both PIC masks are set, and IRQ0 has a gate.
+    unsafe { asm!("sti", options(nostack)) };
+    for _ in 0..2_000_000 {
+        if BNIX_PIT_TICKS.load(Ordering::Relaxed) >= 2 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    disable_interrupts();
+    pic(0x21, 0xff);
+    let ticks = BNIX_PIT_TICKS.load(Ordering::Relaxed);
+    if ticks < 2 {
+        return Err("PIT did not deliver two interrupts");
+    }
+    Ok(ticks)
+}

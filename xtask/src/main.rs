@@ -1,0 +1,133 @@
+use std::env;
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+mod vm;
+
+type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+
+const LIMINE_REF: &str = "e0e61c946933696453f591da525ab1f8a66a553d";
+const LIMINE_HASHES: &str = include_str!("../../boot/limine.sha256");
+
+fn main() -> ExitCode {
+    if let Err(error) = dispatch() {
+        eprintln!("xtask: {error}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn dispatch() -> Result {
+    let args: Vec<_> = env::args().skip(1).collect();
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["doctor"] => doctor(),
+        ["fetch"] => verify_limine(true),
+        ["build"] => vm::build(vm::Profile::Normal).map(|_| ()),
+        ["image"] => vm::image(vm::Profile::Normal).map(|_| ()),
+        ["run"] => vm::run_kernel(1024, 1),
+        ["run", "--memory", memory, "--cpus", cpus] => vm::run_kernel(memory.parse()?, cpus.parse()?),
+        ["test"] => vm::test(true, true),
+        ["test", "--suite", "boot"] => vm::test(true, false),
+        ["test", "--suite", "exceptions"] => vm::test(false, true),
+        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions]>".into()),
+    }
+}
+
+fn run(command: &mut Command) -> Result {
+    let status = command
+        .status()
+        .map_err(|error| format!("{command:?}: {error}"))?;
+    if !status.success() {
+        return Err(format!("{command:?} returned {status}").into());
+    }
+    Ok(())
+}
+
+fn firmware(name: &str) -> PathBuf {
+    let directory = env::var_os("BNIX_OVMF_DIR")
+        .map_or_else(|| PathBuf::from("/usr/share/OVMF"), PathBuf::from);
+    directory.join(name)
+}
+
+fn doctor() -> Result {
+    for program in [
+        "rustc",
+        "cargo",
+        "readelf",
+        "qemu-system-x86_64",
+        "xorriso",
+        "sha256sum",
+    ] {
+        run(Command::new(program).arg("--version"))?;
+    }
+    for name in ["OVMF_CODE_4M.fd", "OVMF_VARS_4M.fd"] {
+        let path = firmware(name);
+        if !path.is_file() {
+            return Err(format!("missing OVMF firmware: {}", path.display()).into());
+        }
+        println!("OVMF {}", path.display());
+    }
+    verify_limine(false)
+}
+
+fn verify_limine(download: bool) -> Result {
+    let directory = limine_directory();
+    if download {
+        fs::create_dir_all(&directory)?;
+    }
+    for line in LIMINE_HASHES.lines() {
+        let (hash, name) = line
+            .split_once("  ")
+            .ok_or("invalid Limine checksum manifest")?;
+        let path = directory.join(name);
+        if matches_hash(&path, hash)? {
+            continue;
+        }
+        if !download {
+            return Err(format!(
+                "missing or invalid {}; run cargo xtask fetch",
+                path.display()
+            )
+            .into());
+        }
+        let url = format!(
+            "https://raw.githubusercontent.com/limine-bootloader/limine/{LIMINE_REF}/{name}"
+        );
+        let partial = path.with_extension("part");
+        run(Command::new("curl")
+            .args(["-fsSL", "--proto", "=https", "--max-time", "60", "-o"])
+            .arg(&partial)
+            .arg(url))?;
+        if !matches_hash(&partial, hash)? {
+            return Err(format!("Limine checksum mismatch for {name}").into());
+        }
+        fs::rename(partial, path)?;
+    }
+    println!("Limine {LIMINE_REF} verified");
+    Ok(())
+}
+
+fn limine_directory() -> PathBuf {
+    Path::new("target/boot-deps").join(LIMINE_REF)
+}
+
+fn matches_hash(path: &Path, hash: &str) -> Result<bool> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let output = Command::new("sha256sum").arg(path).output()?;
+    if !output.status.success() {
+        return Err(format!("sha256sum failed for {}", path.display()).into());
+    }
+    Ok(std::str::from_utf8(&output.stdout)?
+        .split_whitespace()
+        .next()
+        == Some(hash))
+}

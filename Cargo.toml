@@ -1,0 +1,7 @@
+[workspace]
+members = ["kernel", "xtask"]
+resolver = "3"
+
+[profile.release]
+panic = "abort"
+debug = 1

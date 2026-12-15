@@ -1,0 +1,51 @@
+name: Rust kernel and UEFI smoke
+
+on:
+  push:
+    branches: [main, 'feature/**', 'codex/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential binutils ca-certificates curl ovmf qemu-system-x86 xorriso
+          rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy --target x86_64-unknown-none
+      - name: Lint and test independently of the kernel target
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked -p xtask --all-targets -- -D warnings
+          cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none -- -D warnings
+          cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features vm-test -- -D warnings
+          cargo test --locked -p xtask
+      - name: Verify inputs and rebuild UEFI image
+        run: |
+          cargo xtask fetch
+          cargo xtask doctor
+          cargo xtask image
+          sha256sum target/bnix/normal/{bnix.iso,cargo/x86_64-unknown-none/release/bnix-kernel} > target/bnix/artifact-sha256.txt
+          cargo xtask image
+          sha256sum -c target/bnix/artifact-sha256.txt
+      - name: Boot and exception tests
+        run: cargo xtask test
+      - name: Upload build and QEMU evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bnix-uefi-${{ github.sha }}
+          retention-days: 7
+          path: |
+            target/bnix/**/*.log
+            target/bnix/**/*.result.txt
+            target/bnix/**/readelf.txt
+            target/bnix/artifact-sha256.txt
+            target/bnix/normal/bnix.iso
+            target/bnix/normal/cargo/x86_64-unknown-none/release/bnix-kernel

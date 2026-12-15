@@ -1,0 +1,271 @@
+//! Limine Base Revision 3 subset. The bootloader owns these pages during M1.
+
+use core::cell::UnsafeCell;
+use core::mem::{align_of, size_of};
+use core::ptr::{addr_of, read_volatile};
+
+mod framebuffer;
+
+pub const BASE_REVISION: u64 = 3;
+const MAX_REGIONS: u64 = 4096;
+const PAGE_SIZE: u64 = 4096;
+
+#[repr(C)]
+struct Request<T> {
+    id: [u64; 4],
+    revision: u64,
+    response: UnsafeCell<*const T>,
+}
+
+// SAFETY: Limine writes the response slot before the BSP executes. No Rust
+// code writes the request and no additional processor is started in M1.
+unsafe impl<T> Sync for Request<T> {}
+
+impl<T: Copy> Request<T> {
+    const fn new(kind: [u64; 2]) -> Self {
+        Self {
+            id: [
+                0xc7b1_dd30_df4c_8b88,
+                0x0a82_e883_a194_f07b,
+                kind[0],
+                kind[1],
+            ],
+            revision: 0,
+            response: UnsafeCell::new(core::ptr::null()),
+        }
+    }
+
+    fn response(&self) -> Result<T, &'static str> {
+        self.optional_response()?.ok_or("missing Limine response")
+    }
+
+    fn optional_response(&self) -> Result<Option<T>, &'static str> {
+        // SAFETY: The slot is static and is never written after handoff.
+        let pointer = unsafe { read_volatile(self.response.get()) };
+        if pointer.is_null() {
+            return Ok(None);
+        }
+        if !valid_pointer(pointer, 1) {
+            return Err("invalid Limine response pointer");
+        }
+        // SAFETY: The bootloader provides the mapped response for the request's ABI.
+        // valid_pointer checks alignment and canonical range, not page-table provenance.
+        Ok(Some(unsafe { pointer.read() }))
+    }
+}
+
+#[repr(transparent)]
+struct Revision(UnsafeCell<[u64; 3]>);
+
+// SAFETY: Limine writes the slot before control passes to the sole running CPU.
+unsafe impl Sync for Revision {}
+
+#[used]
+#[unsafe(link_section = ".limine_requests_start")]
+static START: [u64; 4] = [
+    0xf6b8_f4b3_9de7_d1ae,
+    0xfab9_1a69_40fc_b9cf,
+    0x785c_6ed0_15d3_e316,
+    0x181e_920a_7852_b9d9,
+];
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static REVISION: Revision = Revision(UnsafeCell::new([
+    0xf956_2b2d_5c95_a6c8,
+    0x6a7b_3849_4453_6bdc,
+    BASE_REVISION,
+]));
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static FIRMWARE: Request<Value> = Request::new([0x8c2f_75d9_0bef_28a8, 0x7045_a468_8eac_00c3]);
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static HHDM: Request<Value> = Request::new([0x48dc_f1cb_8ad2_b852, 0x6398_4e95_9a98_244b]);
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static MEMORY: Request<MemoryMap> = Request::new([0x67cf_3d9d_378a_806f, 0xe304_acdf_c50c_3c62]);
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static EXECUTABLE: Request<ExecutableAddress> =
+    Request::new([0x71ba_7686_3cc5_5f63, 0xb264_4a48_c516_a487]);
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static RSDP: Request<Value> = Request::new([0xc5e7_7b6b_397e_7b43, 0x2763_7845_accd_cf3c]);
+
+#[used]
+#[unsafe(link_section = ".limine_requests_end")]
+static END: [u64; 2] = [0xadc0_e053_1bb1_0d03, 0x9572_709f_3176_4c62];
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Value {
+    revision: u64,
+    value: u64,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct ExecutableAddress {
+    revision: u64,
+    physical: u64,
+    virtual_base: u64,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct MemoryMap {
+    revision: u64,
+    count: u64,
+    entries: *const *const Region,
+}
+
+impl MemoryMap {
+    fn region(self, index: usize) -> Result<Region, &'static str> {
+        if index as u64 >= self.count || !valid_pointer(self.entries, self.count as usize) {
+            return Err("invalid memory map index or pointer");
+        }
+        // SAFETY: The pinned bootloader provides count pointers in a mapped array.
+        let pointer = unsafe { self.entries.add(index).read() };
+        if !valid_pointer(pointer, 1) {
+            return Err("invalid memory region pointer");
+        }
+        // SAFETY: Limine supplies the region structure at the validated address.
+        Ok(unsafe { pointer.read() })
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Region {
+    base: u64,
+    length: u64,
+    kind: u64,
+}
+
+unsafe extern "C" {
+    static __kernel_start: u8;
+    static __kernel_end: u8;
+}
+
+pub struct Info {
+    pub hhdm: u64,
+    pub region_count: u64,
+    pub usable_bytes: u64,
+    pub framebuffer: Result<Option<framebuffer::Framebuffer>, &'static str>,
+}
+
+fn upper_canonical(address: u64) -> bool {
+    address >= 0xffff_8000_0000_0000
+}
+
+fn valid_pointer<T>(pointer: *const T, count: usize) -> bool {
+    let length = count
+        .checked_mul(size_of::<T>())
+        .and_then(|length| length.checked_sub(1));
+    let address = pointer.addr();
+    address.is_multiple_of(align_of::<T>())
+        && upper_canonical(address as u64)
+        && length
+            .and_then(|length| address.checked_add(length))
+            .is_some()
+}
+
+fn page_aligned(value: u64) -> bool {
+    value.is_multiple_of(PAGE_SIZE)
+}
+
+pub fn inspect(physical_bits: u8) -> Result<Info, &'static str> {
+    // SAFETY: Static tag updated exclusively by Limine before kernel handoff.
+    let [_, loaded, requested] = unsafe { read_volatile(REVISION.0.get()) };
+    if loaded != BASE_REVISION || requested != 0 {
+        return Err("unsupported Limine base revision");
+    }
+    let firmware = FIRMWARE.response()?;
+    if firmware.revision != 0 || firmware.value != 2 {
+        return Err("kernel requires x86-64 UEFI firmware");
+    }
+    let hhdm = HHDM.response()?;
+    if hhdm.revision != 0 || !upper_canonical(hhdm.value) || !page_aligned(hhdm.value) {
+        return Err("invalid Limine HHDM");
+    }
+
+    let physical_limit = 1_u64 << physical_bits;
+    let executable = EXECUTABLE.response()?;
+    let start = addr_of!(__kernel_start).addr() as u64;
+    let end = addr_of!(__kernel_end).addr() as u64;
+    if executable.revision != 0
+        || executable.virtual_base != start
+        || !page_aligned(executable.physical)
+        || !page_aligned(start)
+        || end <= start
+    {
+        return Err("invalid executable placement");
+    }
+    let executable_end = executable
+        .physical
+        .checked_add(end - start)
+        .ok_or("executable range overflow")?;
+
+    // Revision 3 supplies a physical RSDP address. ACPI data is not dereferenced here.
+    let rsdp = RSDP.response()?;
+    if rsdp.revision != 0 || rsdp.value == 0 || rsdp.value > physical_limit - 36 {
+        return Err("invalid RSDP address");
+    }
+
+    let map = MEMORY.response()?;
+    if map.revision != 0
+        || map.count > MAX_REGIONS
+        || !valid_pointer(map.entries, map.count as usize)
+    {
+        return Err("invalid Limine memory map");
+    }
+
+    let mut usable_bytes = 0_u64;
+    let mut last_usable_end = 0;
+    let mut previous_base = 0;
+    let mut executable_covered = false;
+    for index in 0..map.count as usize {
+        let region = map.region(index)?;
+        let end = region
+            .base
+            .checked_add(region.length)
+            .ok_or("memory region overflow")?;
+        if region.base < previous_base || region.length == 0 || end > physical_limit {
+            return Err("invalid memory region bounds");
+        }
+        previous_base = region.base;
+
+        if region.kind == 0 {
+            if !page_aligned(region.base)
+                || !page_aligned(end)
+                || region.base < last_usable_end
+                || hhdm.value.checked_add(end - 1).is_none()
+                || (region.base < executable_end && end > executable.physical)
+            {
+                return Err("invalid usable memory range");
+            }
+            last_usable_end = end;
+            usable_bytes = usable_bytes
+                .checked_add(region.length)
+                .ok_or("usable memory overflow")?;
+        }
+        if region.kind == 6 && region.base <= executable.physical && end >= executable_end {
+            executable_covered = true;
+        }
+    }
+    if usable_bytes == 0 || !executable_covered {
+        return Err("memory map missing usable RAM or executable reservation");
+    }
+    Ok(Info {
+        hhdm: hhdm.value,
+        region_count: map.count,
+        usable_bytes,
+        framebuffer: framebuffer::from_handoff(map, hhdm.value),
+    })
+}

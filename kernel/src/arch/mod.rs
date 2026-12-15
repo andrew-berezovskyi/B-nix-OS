@@ -1,0 +1,49 @@
+//! Bootstrap x86-64 HAL. Only the BSP is started.
+
+use core::arch::asm;
+
+pub mod cpu;
+pub mod exceptions;
+pub mod serial;
+pub mod timer;
+
+fn out8(port: u16, value: u8) {
+    // SAFETY: Private HAL callers use known I/O port assignments at CPL0.
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags))
+    };
+}
+
+fn in8(port: u16) -> u8 {
+    let value;
+    // SAFETY: Private HAL callers use known I/O port assignments at CPL0.
+    unsafe {
+        asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags))
+    };
+    value
+}
+
+pub fn disable_interrupts() {
+    // SAFETY: Executing on the bootstrap processor at CPL0.
+    unsafe { asm!("cli", options(nostack)) };
+}
+
+pub fn halt() -> ! {
+    disable_interrupts();
+    loop {
+        // SAFETY: CPL0 with interrupts disabled. Hardware NMIs may wake the CPU.
+        unsafe { asm!("hlt", options(nomem, nostack)) };
+    }
+}
+
+pub fn finish(_passed: bool) -> ! {
+    #[cfg(feature = "vm-test")]
+    {
+        let code: u32 = if _passed { 0x10 } else { 0x11 };
+        // SAFETY: VM-test builds run with the QEMU debug-exit device assigned to this port.
+        unsafe {
+            asm!("out dx, eax", in("dx") 0xf4_u16, in("eax") code, options(nomem, nostack, preserves_flags))
+        };
+    }
+    halt()
+}

@@ -1,0 +1,2 @@
+* text=auto eol=lf
+docs/SPEC.md -text !eol

@@ -1,33 +1,15 @@
-# B-nix OS
+# B-nix OS 2.0
 
-An experimental 32-bit operating system with its own kernel, graphical desktop, and small applications. The build creates a GRUB-bootable ISO and runs it in QEMU with a separate virtual disk image.
-
-## Implemented areas
-
-- Kernel boot, GDT, IDT, and system calls.
-- Keyboard, mouse, timer, RTC, ATA, and VBE drivers.
-- Memory management, a filesystem, and a shell.
-- Desktop, windows, login screen, and a calculator application.
-
-This is an educational project intended for a virtual machine.
-
-## Build and run
-
-Use a Linux environment with `make`, `gcc` capable of 32-bit compilation, `nasm`, `ld`, `grub-mkrescue`, and `qemu-system-i386`. GRUB ISO creation may also require `xorriso`.
+Експериментальна незалежна ОС на власному 64-бітному Rust-ядрі. Поточна збірка запускається в QEMU/OVMF, перевіряє пам’ять, надану Limine, друкує COM1-діагностику й тестує IRQ та винятки CPU. Можливості рівня userspace і desktop описані в дорожній карті.
 
 ```bash
-make             # build b-nix.iso
-make run         # build, create the disk image if needed, and start QEMU
+cargo xtask fetch
+cargo xtask doctor
+cargo xtask image
+cargo xtask run --memory 1024 --cpus 2
+cargo xtask test
 ```
 
-`make disk_image` creates a 10 MB `c_drive.img` if it does not already exist. `make clean` removes the build outputs listed in the Makefile but leaves `c_drive.img` in place, so disk state can survive subsequent runs.
+[Підготовка Linux / WSL](docs/TESTING.md) · [Поточний стан](docs/STATUS.md) · [Архітектура](docs/ARCHITECTURE.md) · [Технічне завдання](docs/SPEC.md) · [Дорожня карта](ROADMAP.md)
 
-## Repository layout
-
-- `core/` — boot code and kernel.
-- `drivers/` — device drivers.
-- `mm/` — memory management.
-- `fs/` — filesystem and shell.
-- `gui/` — graphical interface.
-- `apps/` — applications.
-- `Makefile`, `linker.ld`, and `grub.cfg` — build and boot configuration.
+32-бітний прототип і відтворення його збірки описані в [аудиті legacy](docs/LEGACY_AUDIT.md). Рішення про [ліцензію B-nix](docs/LICENSING.md) очікується.

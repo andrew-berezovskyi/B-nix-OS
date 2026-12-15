@@ -1,0 +1,14 @@
+[package]
+name = "bnix-kernel"
+version = "2.0.0-dev"
+edition = "2024"
+publish = false
+
+[features]
+vm-test = []
+
+[[bin]]
+name = "bnix-kernel"
+path = "src/main.rs"
+test = false
+bench = false

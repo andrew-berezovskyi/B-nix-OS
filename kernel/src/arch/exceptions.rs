@@ -1,0 +1,137 @@
+use core::arch::{asm, global_asm};
+use core::cell::UnsafeCell;
+use core::mem::size_of;
+
+use super::{disable_interrupts, finish, serial};
+
+global_asm!(include_str!("vectors.S"));
+
+const KERNEL_CODE: u16 = 0x08;
+const DOUBLE_FAULT: usize = 8;
+const TIMER_VECTOR: usize = 32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Gate {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    attributes: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    reserved: u32,
+}
+
+impl Gate {
+    fn interrupt(handler: unsafe extern "C" fn(), ist: u8) -> Self {
+        let address = handler as usize;
+        Self {
+            offset_low: address as u16,
+            selector: KERNEL_CODE,
+            ist,
+            attributes: 0x8e, // Present, DPL0, interrupt gate.
+            offset_mid: (address >> 16) as u16,
+            offset_high: (address >> 32) as u32,
+            reserved: 0,
+        }
+    }
+}
+
+#[repr(C, packed)]
+struct TablePointer {
+    limit: u16,
+    base: *const Gate,
+}
+
+unsafe extern "C" {
+    fn bnix_load_gdt();
+    fn bnix_timer_irq();
+    static bnix_exception_vectors: [unsafe extern "C" fn(); 32];
+    static bnix_idt: UnsafeCell<[Gate; 256]>;
+    static bnix_df_stack: u8;
+    static bnix_df_stack_top: u8;
+}
+
+pub fn init() {
+    disable_interrupts();
+    // SAFETY: The BSP is the sole processor. Assembly owns aligned IDT memory
+    // and GDT/TSS storage. All required gates are written before LIDT.
+    unsafe {
+        bnix_load_gdt();
+        let gates = bnix_idt.get().cast::<Gate>();
+        for (vector, handler) in bnix_exception_vectors.iter().enumerate() {
+            let ist = match vector {
+                DOUBLE_FAULT => 1,
+                2 => 2,  // NMI.
+                18 => 3, // Machine check.
+                _ => 0,
+            };
+            gates.add(vector).write(Gate::interrupt(*handler, ist));
+        }
+        gates
+            .add(TIMER_VECTOR)
+            .write(Gate::interrupt(bnix_timer_irq, 0));
+        let descriptor = TablePointer {
+            limit: (size_of::<[Gate; 256]>() - 1) as u16,
+            base: gates,
+        };
+        asm!("lidt [{}]", in(reg) &descriptor, options(readonly, nostack, preserves_flags));
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn bnix_exception(vector: usize, code: u64, ip: u64, frame: usize) -> ! {
+    let on_double_fault_stack = (core::ptr::addr_of!(bnix_df_stack).addr()
+        ..core::ptr::addr_of!(bnix_df_stack_top).addr())
+        .contains(&frame);
+    let cr2: u64;
+    // SAFETY: Reading CR2 at CPL0 is permitted and changes no machine state.
+    unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags)) };
+    serial::line(format_args!(
+        "BNIX_EXCEPTION vector={vector} error={code:#x} rip={ip:#x} frame={frame:#x} df_ist={on_double_fault_stack} cr2={cr2:#x}"
+    ));
+
+    #[cfg(feature = "vm-test")]
+    {
+        let expected = match option_env!("BNIX_FAULT") {
+            Some("ud") => Some(6),
+            Some("de") => Some(0),
+            Some("df") => Some(DOUBLE_FAULT),
+            _ => None,
+        };
+        if expected == Some(vector)
+            && code == 0
+            && ip >= 0xffff_ffff_8000_0000
+            && (vector == DOUBLE_FAULT) == on_double_fault_stack
+        {
+            serial::line(format_args!("BNIX_FAULT_OK vector={vector}"));
+            finish(true);
+        }
+    }
+    finish(false)
+}
+
+#[cfg(feature = "vm-test")]
+pub fn run_test() -> ! {
+    match option_env!("BNIX_FAULT") {
+        None => finish(true),
+        Some("ud") => {
+            // SAFETY: The test IDT has a #UD gate. The handler terminates the VM.
+            unsafe { asm!("ud2", options(noreturn)) }
+        }
+        Some("de") => {
+            // SAFETY: The test IDT has a #DE gate. DIV by zero raises vector 0.
+            unsafe { asm!("xor ecx, ecx", "div ecx", "ud2", options(noreturn)) }
+        }
+        Some("df") => {
+            // SAFETY: Only this test, with maskable interrupts disabled and no
+            // APs running, takes the #GP gate offline. Loading an out-of-range
+            // selector raises #GP, and #NP during its delivery escalates to #DF.
+            unsafe {
+                (*bnix_idt.get())[13].attributes = 0;
+                asm!("mov ax, 0xfff8", "mov ds, ax", "ud2", options(noreturn));
+            }
+        }
+        Some(other) => panic!("unknown exception test profile {other}"),
+    }
+}
