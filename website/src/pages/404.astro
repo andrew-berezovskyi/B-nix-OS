@@ -1,0 +1,13 @@
+---
+import Layout from "../layouts/Layout.astro";
+import PageIntro from "../components/PageIntro.astro";
+import { page } from "../data/project";
+const description = "The requested page could not be found.";
+---
+<Layout slug="404" title="Page not found" {description} noindex>
+  <PageIntro title="Page not found" {description} />
+  <div class="shell article">
+    <p>Try the home page or the documentation hub.</p>
+    <div class="actions"><a class="button primary" href={page()}>Back to home</a><a class="button secondary" href={page("docs")}>Open documentation</a></div>
+  </div>
+</Layout>

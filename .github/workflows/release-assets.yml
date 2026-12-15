@@ -1,0 +1,70 @@
+name: Verify draft release assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing Git tag and matching draft GitHub release
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: draft-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Validate tag syntax
+        run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]'
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential binutils ca-certificates curl ovmf qemu-system-x86 xorriso
+          rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy --target x86_64-unknown-none
+      - name: Build and verify the tagged source
+        run: |
+          cargo xtask fetch
+          cargo xtask image
+          cargo xtask test
+          cargo xtask test --suite memory-high
+          mkdir -p release-assets
+          name="bnix-os-${RELEASE_TAG}-x86_64-uefi.iso"
+          cp target/bnix/normal/bnix.iso "release-assets/$name"
+          printf 'tag=%s\ncommit=%s\narchitecture=x86-64\nfirmware=UEFI\n' "$RELEASE_TAG" "$(git rev-parse HEAD)" > release-assets/build.txt
+          (cd release-assets && sha256sum "$name" > "$name.sha256" && sha256sum -c "$name.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verified-release-assets
+          path: release-assets
+          if-no-files-found: error
+
+  attach:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: verified-release-assets
+          path: release-assets
+      - name: Attach files to the existing draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          test "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          (cd release-assets && sha256sum -c ./*.iso.sha256)
+          gh release upload "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY"

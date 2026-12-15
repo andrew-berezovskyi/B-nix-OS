@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and design discussion
+    url: https://github.com/andrew-berezovskyi/B-nix-OS/discussions
+    about: Ask general questions and discuss proposed designs.
+  - name: Private vulnerability reporting
+    url: https://github.com/andrew-berezovskyi/B-nix-OS/security/advisories/new
+    about: Report a suspected security issue privately.

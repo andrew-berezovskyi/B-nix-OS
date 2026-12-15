@@ -1,0 +1,87 @@
+---
+import "../styles/site.css";
+import { asset, headerRoutes, page, repo, routes } from "../data/project";
+interface Props {
+  title: string;
+  description: string;
+  slug: string;
+  noindex?: boolean;
+}
+const { title, description, slug, noindex = false } = Astro.props;
+const documentTitle = slug ? `${title} | B-nix OS` : "B-nix OS";
+const canonical = new URL(page(slug), Astro.site);
+const socialImage = new URL(asset("preview.png"), Astro.site);
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <script is:inline>
+      try {
+        const theme = localStorage.getItem("bnix-theme");
+        if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+      } catch { /* System preferences still work without storage. */ }
+    </script>
+    <title>{documentTitle}</title>
+    <meta name="description" content={description} />
+    {noindex ? <meta name="robots" content="noindex" /> : <link rel="canonical" href={canonical} />}
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="B-nix OS" />
+    <meta property="og:title" content={documentTitle} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:image" content={socialImage} />
+    <meta property="og:image:width" content="1280" />
+    <meta property="og:image:height" content="640" />
+    <meta property="og:image:alt" content="B-nix OS wordmark on a graphite background" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href={asset("favicon.svg")} type="image/svg+xml" />
+    <link rel="icon" href={asset("favicon.png")} type="image/png" sizes="32x32" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to content</a>
+    <header class="site-header">
+      <div class="shell header-grid">
+        <a class="wordmark" href={page()} aria-label="B-nix OS home">B-nix <span>OS</span></a>
+        <nav class="primary-nav" aria-label="Main navigation">
+          {headerRoutes.map(([target, label]) => (
+            <a href={page(target)} aria-current={slug === target ? "page" : undefined}>{label}</a>
+          ))}
+        </nav>
+        <div class="appearance" data-theme-control hidden>
+          <label class="sr-only" for="theme">Color theme</label>
+          <select id="theme" aria-label="Color theme">
+            <option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option>
+          </select>
+        </div>
+      </div>
+    </header>
+    <main id="main-content" tabindex="-1"><slot /></main>
+    <footer class="site-footer">
+      <div class="shell footer-grid">
+        <div>
+          <a class="wordmark" href={page()}>B-nix <span>OS</span></a>
+          <p>Independent x86-64 operating system.</p>
+          <a class="text-link" href={repo}>GitHub repository <span aria-hidden="true">↗</span></a>
+        </div>
+        <nav aria-label="Site directory">
+          {routes.filter(([target]) => target).map(([target, label]) => <a href={page(target)}>{label}</a>)}
+        </nav>
+      </div>
+    </footer>
+    <script>
+      const control = document.querySelector<HTMLElement>("[data-theme-control]");
+      const selection = control?.querySelector<HTMLSelectElement>("select");
+      if (control && selection) {
+        selection.value = document.documentElement.dataset.theme || "system";
+        control.hidden = false;
+        selection.addEventListener("change", () => {
+          if (selection.value === "system") delete document.documentElement.dataset.theme;
+          else document.documentElement.dataset.theme = selection.value;
+          try { localStorage.setItem("bnix-theme", selection.value); } catch { /* Preference applies to this page. */ }
+        });
+      }
+    </script>
+  </body>
+</html>

@@ -1,0 +1,16 @@
+---
+import Layout from "../layouts/Layout.astro";
+import PageIntro from "../components/PageIntro.astro";
+import { page, source } from "../data/project";
+const description = "Verified development hosts and QEMU configurations for the current B-nix OS kernel.";
+---
+<Layout slug="system-requirements" title="System requirements" {description}>
+  <PageIntro title="System requirements" {description} />
+  <div class="shell article">
+    <section class="section-row"><h2>Development host</h2><div><p>Use Linux or Ubuntu under WSL2 with the pinned Rust toolchain, QEMU x86-64, OVMF, binutils, and Xorriso. Linux under WSL2 is the Windows build path described in the project guide.</p><a class="text-link" href={page("docs") + "#build"}>Install build prerequisites →</a></div></section>
+    <section class="section-row"><h2>Verified VM</h2><div class="table-scroll" role="region" aria-label="Verified VM configuration" tabindex="0">
+      <table><tbody><tr><th scope="row">Architecture</th><td>x86-64, q35 machine and qemu64 CPU under TCG</td></tr><tr><th scope="row">Firmware</th><td>OVMF UEFI, 4 MiB CODE/VARS</td></tr><tr><th scope="row">CPU</th><td>One BSP active. Boot tests provision one or two vCPUs.</td></tr><tr><th scope="row">Memory</th><td>256 MiB and 1 GiB test configurations, with a separate 6 GiB test for high physical memory.</td></tr><tr><th scope="row">Output</th><td>COM1 serial. A VGA framebuffer is optional for boot.</td></tr></tbody></table>
+    </div></section>
+    <section class="section-row"><h2>Physical hardware</h2><div><p>Physical PC support has yet to be qualified. Use QEMU for the current development build.</p><a class="text-link" href={source("docs/HARDWARE.md")}>Exact hardware and firmware notes ↗</a></div></section>
+  </div>
+</Layout>

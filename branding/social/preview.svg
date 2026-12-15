@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title desc">
+  <title id="title">B-nix OS</title>
+  <desc id="desc">B-nix OS temporary wordmark and independent x86-64 operating system description</desc>
+  <rect width="1280" height="640" fill="#121316"/>
+  <rect x="53" y="53" width="1174" height="534" rx="8" fill="none" stroke="#2b2f36" stroke-width="2"/>
+  <path d="M880 54v532M882 240h344M882 400h344" fill="none" stroke="#2b2f36" stroke-width="2"/>
+  <circle cx="931" cy="124" r="5" fill="#aab4a0"/>
+  <path d="M931 145v302h240" fill="none" stroke="#2b2f36" stroke-width="2"/>
+  <path d="M931 293h186v63h55" fill="none" stroke="#aab4a0" stroke-width="2"/>
+  <circle cx="1172" cy="356" r="5" fill="#c7d0c2"/>
+  <path d="M103 120h52M103 120v52M153 520h-50v-52" fill="none" stroke="#aab4a0" stroke-width="2"/>
+  <text x="112" y="303" fill="#f6f7f9" font-family="'Segoe UI', Arial, sans-serif" font-size="136" font-weight="650" letter-spacing="-8">B-nix OS</text>
+  <text x="119" y="381" fill="#c7d0c2" font-family="'Segoe UI', Arial, sans-serif" font-size="32" font-weight="400">Independent x86-64 operating system</text>
+  <text x="119" y="468" fill="#aab4a0" font-family="Consolas, monospace" font-size="18" letter-spacing="2">RUST KERNEL / DEVELOPMENT</text>
+</svg>

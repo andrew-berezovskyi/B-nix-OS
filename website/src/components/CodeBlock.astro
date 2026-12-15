@@ -1,0 +1,32 @@
+---
+interface Props { code: string; label?: string }
+const { code, label = "Shell" } = Astro.props;
+---
+<div class="code-block" data-code-block>
+  <div class="code-toolbar">
+    <span>{label}</span>
+    <button type="button" hidden>Copy code</button>
+  </div>
+  <pre><code>{code}</code></pre>
+  <span class="sr-only" role="status"></span>
+</div>
+<script>
+  for (const block of document.querySelectorAll("[data-code-block]")) {
+    const button = block.querySelector("button");
+    const status = block.querySelector('[role="status"]');
+    const code = block.querySelector("code");
+    if (!button || !status || !code || !navigator.clipboard) continue;
+    button.hidden = false;
+    button.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(code.textContent ?? "");
+        status.textContent = "Code copied";
+        button.textContent = "Copied";
+        window.setTimeout(() => { button.textContent = "Copy code"; }, 1800);
+      } catch {
+        status.textContent = "Copy unavailable. Select and copy the code.";
+        button.textContent = "Copy unavailable";
+      }
+    });
+  }
+</script>

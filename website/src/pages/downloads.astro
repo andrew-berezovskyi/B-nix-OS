@@ -1,0 +1,37 @@
+---
+import Layout from "../layouts/Layout.astro";
+import PageIntro from "../components/PageIntro.astro";
+import CodeBlock from "../components/CodeBlock.astro";
+import { buildCommand, formatDate, page, releases, repo } from "../data/project";
+const description = "Published B-nix OS releases and verified instructions for building the QEMU image.";
+---
+<Layout slug="downloads" title="Downloads" {description}>
+  <PageIntro title="Downloads" {description} />
+  <div class="shell article">
+    <section class="section-row">
+      <h2>Published builds</h2>
+      <div>
+        {releases.length ? releases.map((release) => (
+          <article>
+            <h3><a href={release.url}>{release.title}</a></h3>
+            <p><time datetime={release.date}>{formatDate(release.date)}</time> · {release.prerelease ? "Pre-release" : "Published release"}</p>
+            {release.assets.length ? <ul>{release.assets.map((asset) => (
+              <li><a href={asset.url}>{asset.name}</a> · {new Intl.NumberFormat("en").format(asset.bytes)} bytes
+                {/\.iso$/i.test(asset.name) && <span> · ISO / x86-64</span>}
+                {asset.digest && <div><code>{asset.digest}</code></div>}
+              </li>
+            ))}</ul> : <p>No attached image for this release.</p>}
+          </article>
+        )) : <p>No release images are published. Build the current development ISO locally to try it in QEMU.</p>}
+      </div>
+    </section>
+    <section class="section-row">
+      <h2>Build from source</h2>
+      <div><p>Use Linux or Ubuntu under WSL2. Install the Rust toolchain and QEMU/OVMF using the <a href={page("docs") + "#build"}>setup instructions</a>, then run these commands from the repository root.</p>
+        <CodeBlock code={buildCommand} />
+        <p>Use <code>cargo xtask image</code> to create <code>target/bnix/normal/bnix.iso</code> without launching the VM.</p>
+        <a class="text-link" href={repo + "/releases"}>GitHub Releases ↗</a>
+      </div>
+    </section>
+  </div>
+</Layout>

@@ -1,0 +1,14 @@
+---
+import Layout from "../layouts/Layout.astro";
+import PageIntro from "../components/PageIntro.astro";
+import { page, source } from "../data/project";
+const description = "B-nix OS develops its own x86-64 kernel, runtime, and desktop architecture.";
+---
+<Layout slug="overview" title="Overview" {description}>
+  <PageIntro title="Overview" {description} />
+  <div class="shell article">
+    <section class="section-row"><h2>Independent kernel</h2><div><p>B-nix OS is a Rust operating system project for x86-64. UEFI and Limine hand off to the B-nix kernel itself. The kernel manages the CPU and physical and virtual memory without a Linux kernel underneath it.</p><a class="text-link" href={page("architecture")}>Read the architecture overview →</a></div></section>
+    <section class="section-row"><h2>What runs now</h2><div><p>Verified QEMU builds reach a boot-ready kernel with serial output, timer interrupts, exception diagnostics, physical frame allocation, and kernel-owned page tables. The framebuffer displays a simple boot indicator when available.</p><a class="text-link" href={source("docs/STATUS.md")}>Read the verification record ↗</a></div></section>
+    <section class="section-row"><h2>Desktop direction</h2><div><p>Isolated processes, device drivers, storage, networking, and a native desktop are planned in the roadmap. Linux and Windows compatibility is later research with per-application verification.</p><a class="text-link" href={page("roadmap")}>Follow the roadmap →</a></div></section>
+  </div>
+</Layout>

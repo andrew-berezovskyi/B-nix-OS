@@ -1,16 +1,62 @@
-# B-nix OS 2.0
+<p align="center">
+  <img src="branding/logos/wordmark.svg" alt="B-nix OS" width="320">
+</p>
 
-B-nix OS is an experimental operating system with its own 64-bit Rust kernel. The current development image boots through UEFI in QEMU, validates the Limine memory map, initializes a physical frame allocator and its own page tables, and reports boot and exception diagnostics over COM1.
+<p align="center">An independent x86-64 operating system in development, with its own Rust kernel.</p>
+
+<p align="center">
+  <a href="https://github.com/andrew-berezovskyi/B-nix-OS/actions/workflows/ci.yml"><img src="https://github.com/andrew-berezovskyi/B-nix-OS/actions/workflows/ci.yml/badge.svg?branch=main" alt="Rust kernel CI"></a>
+  <img src="branding/badges/platform.svg" alt="Rust and x86-64">
+</p>
+
+<p align="center">
+  <a href="https://andrew-berezovskyi.github.io/B-nix-OS/">Website</a> ·
+  <a href="docs/TESTING.md">Get started</a> ·
+  <a href="ROADMAP.md">Roadmap</a> ·
+  <a href="https://github.com/andrew-berezovskyi/B-nix-OS/releases">Releases</a>
+</p>
+
+## Overview
+
+B-nix OS boots its own modular monolithic Rust kernel through UEFI and Limine. It is developed independently of Linux. The current image reaches a verified kernel boot in QEMU, with serial diagnostics, interrupts, physical frame allocation and kernel-owned paging.
+
+The graphical desktop, native applications, networking and compatibility layers are roadmap milestones. The current boot indicator and serial diagnostics are the available visual and diagnostic output. [Current status and verification record](docs/STATUS.md)
+
+## Architecture
+
+```mermaid
+flowchart TD
+    UEFI["UEFI / OVMF"] --> Limine["Limine boot handoff"]
+    Limine --> Kernel["B-nix OS Rust kernel · Ring 0"]
+    Kernel --> Memory["Physical allocator and four-level paging"]
+    Kernel --> Diagnostics["COM1, timer, and CPU exception handlers"]
+    Kernel -. "Planned Ring 3 boundary" .-> Userspace["Processes, services, and graphical desktop"]
+```
+
+| Area | Status |
+| --- | --- |
+| x86-64 UEFI boot and COM1 | Verified in QEMU |
+| Physical frame allocation and NX/W^X paging | Verified in QEMU |
+| Guarded stacks and kernel heap | In progress |
+| Ring 3, storage, networking and desktop | Planned |
+| Linux and Windows application compatibility | Long-term research |
+
+[Architecture](docs/ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Native ABI status](docs/ABI.md)
+
+## Quick start
+
+Use Linux or Ubuntu on WSL2 with Rustup, QEMU, OVMF, binutils and Xorriso. Install the [documented prerequisites](docs/TESTING.md), then run from the repository root.
 
 ```bash
 cargo xtask fetch
 cargo xtask doctor
-cargo xtask image
-cargo xtask run --memory 1024 --cpus 2
-cargo xtask test
-cargo xtask test --suite memory-high
+cargo xtask run --memory 1024 --cpus 1
 ```
 
-[Linux and WSL setup](docs/TESTING.md) · [Development status](docs/STATUS.md) · [Architecture](docs/ARCHITECTURE.md) · [Specification](docs/SPEC.md) · [Roadmap](ROADMAP.md)
+For an ISO, run `cargo xtask image`. The image is written to `target/bnix/normal/bnix.iso`. Use the [testing guide](docs/TESTING.md) for VM profiles and regression commands. See [release policy](docs/RELEASE.md) for published builds.
 
-The [legacy audit](docs/LEGACY_AUDIT.md) documents the original 32-bit prototype and how to reproduce its build. The project [license](docs/LICENSING.md) is pending the owner's decision.
+## Contribute
+
+Check [development status](docs/STATUS.md) and [CONTRIBUTING.md](CONTRIBUTING.md) before changing a subsystem. Use [Issues](https://github.com/andrew-berezovskyi/B-nix-OS/issues) for reproducible defects and [Discussions](https://github.com/andrew-berezovskyi/B-nix-OS/discussions) for design questions. Send vulnerabilities through the [private reporting process](SECURITY.md).
+
+The project license is [pending the owner's decision](docs/LICENSING.md). Third-party terms are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

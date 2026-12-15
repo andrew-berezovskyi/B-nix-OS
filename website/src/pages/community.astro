@@ -1,0 +1,21 @@
+---
+import Layout from "../layouts/Layout.astro";
+import PageIntro from "../components/PageIntro.astro";
+import { repo, source } from "../data/project";
+const description = "Find B-nix OS development discussions, issue reporting, and contribution instructions.";
+---
+<Layout slug="community" title="Community" {description}>
+  <PageIntro title="Community" {description} />
+  <div class="shell article">
+    <section class="section-row"><h2>Follow development</h2><div><ul class="link-list">
+      <li><a href={repo}>Browse the GitHub repository ↗</a></li>
+      <li><a href={repo + "/discussions"}>Ask questions and share ideas in Discussions ↗</a></li>
+      <li><a href={repo + "/issues"}>Browse and report issues ↗</a></li>
+    </ul></div></section>
+    <section class="section-row"><h2>Contribute</h2><div><p>Read the development status and acceptance criteria before working on a subsystem. Provide a clear reproduction command and test evidence with fixes.</p><ul class="link-list">
+      <li><a href={source("CONTRIBUTING.md")}>Contribution guide ↗</a></li>
+      <li><a href={source("CODE_OF_CONDUCT.md")}>Code of conduct ↗</a></li>
+      <li><a href={source("SECURITY.md")}>Private security reporting ↗</a></li>
+    </ul></div></section>
+  </div>
+</Layout>

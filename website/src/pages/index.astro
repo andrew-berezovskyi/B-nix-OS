@@ -1,0 +1,44 @@
+---
+import Layout from "../layouts/Layout.astro";
+import { currentMilestone, page, source } from "../data/project";
+---
+<Layout slug="" title="Home" description="B-nix OS is an independent x86-64 operating system in development, built around its own modular Rust kernel.">
+  <section class="shell hero">
+    <div class="hero-copy">
+      {currentMilestone && (
+        <a class="stage" href={page("roadmap")}><span aria-hidden="true"></span> {currentMilestone.id} in development</a>
+      )}
+      <h1>B-nix <span>OS</span></h1>
+      <p class="lede">An independent x86-64 operating system built around its own modular Rust kernel.</p>
+      <p class="hero-note">The current development build boots in QEMU. Memory protection and exception handling are verified in the virtual machine.</p>
+      <div class="actions">
+        <a class="button primary" href={page("downloads")}>Build and run</a>
+        <a class="button secondary" href={page("architecture")}>Explore the kernel <span aria-hidden="true">→</span></a>
+      </div>
+    </div>
+    <figure class="boot-panel">
+      <div class="console-top"><span>QEMU / COM1</span><span class="console-state"><i aria-hidden="true"></i> Boot verified</span></div>
+      <pre aria-label="Excerpt from the kernel's verified serial boot log"><code><span class="serial-identity">B-nix OS 2.0.0-dev x86_64</span>
+<span class="serial-key">BNIX_VMM_READY</span> <span class="serial-value">root=0x3000
+               previous=0xe38c000
+               nxe=1 wp=1</span>
+<span class="serial-key">BNIX_PIT</span> <span class="serial-value">ticks=2</span>
+
+<span class="serial-done">BNIX_BOOT_OK</span></code></pre>
+      <figcaption>Serial excerpt from the verified 256 MiB boot. <a href={source("docs/STATUS.md")}>Test evidence <span aria-hidden="true">↗</span></a></figcaption>
+    </figure>
+  </section>
+
+  <section class="system-band" aria-label="Verified system foundations">
+    <dl class="shell system-grid">
+      <div><dt>Architecture</dt><dd>x86-64</dd></div>
+      <div><dt>Kernel</dt><dd>Rust</dd></div>
+      <div><dt>Boot target</dt><dd>UEFI / QEMU</dd></div>
+    </dl>
+  </section>
+
+  <section class="shell home-section">
+    <div><h2>A kernel of its own</h2><p>Boot, interrupts and memory are handled by the B-nix kernel. The desktop, drivers and application interfaces are developed in stages on that foundation.</p><a class="text-link" href={page("overview")}>Read the project overview <span aria-hidden="true">→</span></a></div>
+    <div><h2>Follow development</h2><p>The roadmap records which components work today and what remains before the first graphical desktop.</p><a class="text-link" href={page("roadmap")}>View the roadmap <span aria-hidden="true">→</span></a></div>
+  </section>
+</Layout>

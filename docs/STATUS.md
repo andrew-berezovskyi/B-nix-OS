@@ -24,6 +24,8 @@ Normal ISO SHA-256 is `fd64d52b41b5076a71544523cc4860aa1a85305f255b42ffcdc043f6d
 
 The next M2 slice should place the BSP and exception stacks behind guard pages, verify a controlled overflow fault, and introduce the kernel heap on top of the owned mapper.
 
+The paging slice was integrated into `main` at `dad03f6bf0ba1588db0bfa4c3898068cefd22b5f`. All kernel checks passed on `main`. Branding and website work are tracked separately in [BRANDING_STATUS.md](BRANDING_STATUS.md) and do not advance the kernel milestone. [Paging CI on main](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49667367369)
+
 ## M2 physical allocator baseline
 
 Tested on Ubuntu 24.04.4 under WSL2, with QEMU 8.2.2 q35/TCG/qemu64, one vCPU for allocator tests, and OVMF 2024.02.

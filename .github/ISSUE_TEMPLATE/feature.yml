@@ -1,0 +1,17 @@
+name: Feature request
+description: Propose a specific improvement with an expected outcome.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and scope
+      description: Describe the use case and the gap in the current implementation.
+    validations:
+      required: true
+  - type: textarea
+    id: outcomes
+    attributes:
+      label: Proposed behavior and verification
+      description: Explain the expected result and how to verify it.
+    validations:
+      required: true

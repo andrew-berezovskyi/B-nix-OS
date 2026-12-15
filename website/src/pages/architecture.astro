@@ -1,0 +1,19 @@
+---
+import Layout from "../layouts/Layout.astro";
+import PageIntro from "../components/PageIntro.astro";
+import { source } from "../data/project";
+const description = "The verified boot and kernel layers, with the planned userspace boundary.";
+---
+<Layout slug="architecture" title="Architecture" {description}>
+  <PageIntro title="Architecture" {description} />
+  <div class="shell article">
+    <section class="section-row"><h2>Execution layers</h2><div><ol class="stack">
+      <li><small>Planned</small><span><strong>Desktop and services</strong> · Native applications, compositor, authentication, and package services.</span></li>
+      <li><small>Planned</small><span><strong>Ring 3 boundary</strong> · Versioned system calls, processes, native ELF64, and IPC.</span></li>
+      <li><small>Implemented</small><span><strong>Ring 0 bootstrap</strong> · Interrupt and exception entry, physical frames, and four-level paging on the BSP.</span></li>
+      <li><small>Verified in QEMU</small><span><strong>UEFI / OVMF → Limine</strong> · Validated kernel and firmware handoff.</span></li>
+    </ol></div></section>
+    <section class="section-row"><h2>Memory and faults</h2><div><p>The kernel initializes a physical allocator from validated usable memory ranges, installs its own page hierarchy, and checks NX and supervisor write protection. Mapping tests verify page permissions, removal of writable aliases, TLB invalidation, and rollback on allocation exhaustion.</p><p>Guarded stacks and the kernel heap remain in development. Per-process address spaces follow in a later milestone.</p></div></section>
+    <section class="section-row"><h2>Drivers and userspace</h2><div><p>The verified bootstrap hardware interface uses COM1, PIC/PIT, and an optional boot framebuffer. PCI, VirtIO, filesystem and network drivers, and desktop services have separate roadmap milestones.</p><a class="text-link" href={source("docs/ARCHITECTURE.md")}>Kernel architecture and mapping details ↗</a></div></section>
+  </div>
+</Layout>

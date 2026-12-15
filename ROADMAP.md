@@ -16,3 +16,5 @@
 | M11 | Linux and Windows compatibility |
 
 [Status and evidence](docs/STATUS.md) · [Acceptance criteria](docs/SPEC.md)
+
+Public presentation and the official website follow a separate workstream. See [branding status](docs/BRANDING_STATUS.md) for the current checkpoint and [resume notes](docs/RESUME.md) for its next checks.

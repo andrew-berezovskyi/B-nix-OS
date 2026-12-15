@@ -1,0 +1,29 @@
+name: Bug report
+description: Report a reproducible defect in B-nix OS or the project website.
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component
+      options: ["Kernel or tooling", "Website or documentation", "Repository infrastructure"]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit or release
+      description: Include the commit SHA or version if known.
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Include the host, VM profile, browser, or exact command where applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and observed behavior
+      description: Attach sanitized logs or screenshots when available.
+    validations:
+      required: true

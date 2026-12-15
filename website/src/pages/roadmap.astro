@@ -1,0 +1,23 @@
+---
+import Layout from "../layouts/Layout.astro";
+import PageIntro from "../components/PageIntro.astro";
+import { milestones, source } from "../data/project";
+const description = "Development milestones and their current verification status.";
+---
+<Layout slug="roadmap" title="Roadmap" {description}>
+  <PageIntro title="Roadmap" {description} />
+  <div class="shell article">
+    <section class="section-row"><h2>Development milestones</h2><div class="table-scroll" role="region" aria-label="Development milestones" tabindex="0">
+      <table>
+        <thead><tr><th scope="col">Stage</th><th scope="col">Scope</th><th scope="col">Status</th></tr></thead>
+        <tbody>{milestones.map(({ id, title, state, detail }) => (
+          <tr><th scope="row">{id}</th><td><strong>{title}</strong>{detail && <div>{detail}</div>}</td><td><span class:list={["state", "state-" + state.toLowerCase().replaceAll(" ", "-")]}>{state}</span></td></tr>
+        ))}</tbody>
+      </table>
+    </div></section>
+    <section class="section-row"><h2>Acceptance and research</h2><div>
+      <p>Milestones advance after reproducible acceptance checks. Application compatibility, multimedia, and hardware qualification depend on earlier kernel, storage, and userspace work.</p>
+      <ul class="link-list"><li><a href={source("docs/STATUS.md")}>Development status and evidence ↗</a></li><li><a href={source("docs/SPEC.md")}>Milestone acceptance criteria ↗</a></li></ul>
+    </div></section>
+  </div>
+</Layout>
