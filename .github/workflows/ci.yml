@@ -35,6 +35,16 @@ jobs:
           sha256sum target/bnix/normal/{bnix.iso,cargo/x86_64-unknown-none/release/bnix-kernel} > target/bnix/artifact-sha256.txt
           cargo xtask image
           sha256sum -c target/bnix/artifact-sha256.txt
+      - name: Rebuild the same commit from a separate source directory
+        run: |
+          source_dir=$(mktemp -d)
+          git archive HEAD | tar -x -C "$source_dir"
+          (
+            cd "$source_dir"
+            cargo xtask fetch
+            cargo xtask image
+            sha256sum -c "$GITHUB_WORKSPACE/target/bnix/artifact-sha256.txt"
+          )
       - name: Boot and exception tests
         run: cargo xtask test
       - name: Physical memory above 4 GiB

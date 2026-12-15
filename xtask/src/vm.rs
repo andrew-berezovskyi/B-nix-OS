@@ -35,10 +35,15 @@ impl Profile {
 
 pub fn build(profile: Profile) -> Result<PathBuf> {
     let target_dir = profile.output().join("cargo");
+    let workspace = std::env::current_dir()?;
+    let remap = format!("--remap-path-prefix={}=/bnix", workspace.display());
+    // This target setting applies to the kernel and its freestanding crates.
+    let rustflags = format!("target.{TARGET}.rustflags=[{remap:?}]");
     let mut cargo = Command::new("cargo");
     cargo
+        .args(["--config", &rustflags])
         .args([
-            "rustc",
+            "build",
             "--locked",
             "--release",
             "-p",
@@ -59,10 +64,6 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     if matches!(profile, Profile::Memory) {
         cargo.env("BNIX_MEMORY_TEST", "1");
     }
-    let workspace = std::env::current_dir()?;
-    cargo
-        .arg("--")
-        .arg(format!("--remap-path-prefix={}=/bnix", workspace.display()));
     run(&mut cargo)?;
     let elf = target_dir.join(TARGET).join("release/bnix-kernel");
     let header = Command::new("readelf")

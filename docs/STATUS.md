@@ -15,7 +15,7 @@ Tested on Ubuntu 24.04.4 under WSL2, with QEMU 8.2.2 q35/TCG/qemu64, one vCPU fo
 |---|---|
 | `cargo fmt --all -- --check` and Clippy for `bnix-memory`, `xtask`, and both kernel profiles | Exit 0 |
 | `cargo test --locked -p bnix-memory -p xtask` | 5 allocator tests and 3 runner tests passed |
-| `cargo xtask image` twice, then `sha256sum -c target/bnix/m2-sha256.txt` | ISO and ELF matched byte for byte |
+| `cargo xtask image` and `sha256sum -c target/bnix/m2-sha256.txt` | ISO and ELF matched byte for byte across separate source directories after remapping debug paths for every freestanding crate |
 | `cargo xtask test` | 16/16 QEMU cases, including all 14 M1 tests and both regular memory profiles |
 | `cargo xtask test --suite memory-high` | 6144 MiB case passed with QEMU exit 33 |
 | Exhaustion and duplicate free | All three memory VMs recovered one frame after exhaustion and rejected freeing an already-free frame. Each restored its initial free count after 10,000 randomized cycles. |
@@ -23,7 +23,7 @@ Tested on Ubuntu 24.04.4 under WSL2, with QEMU 8.2.2 q35/TCG/qemu64, one vCPU fo
 
 The 256 MiB, 1024 MiB, and 6144 MiB profiles managed 53,739, 250,341, and 1,561,016 usable frames after reservations in the recorded run. The lowest tested configuration in this slice was 256 MiB. Lower configurations remain unverified. Local logs are in `target/bnix/memory/` and `target/bnix/m2-verification.log`.
 
-Normal ISO SHA-256 is `15590eb63267c52671c48381200f6c9babf7f7bfbbab30986364ea0d7c10107f`. The ELF SHA-256 is `42132d494f16592de6edede5214a3655488818ab8d277bcedd1fcb5026e7cf34`.
+Normal ISO SHA-256 is `3393158e9bc6edadec7e1002039a7dcd1ad65c80a6390bcc2ddcc35cdeaf8fef`. The ELF SHA-256 is `0089c1d114a463c1c38b9806b93fbc351a60281c8b16a4b3346ea98999d5ca56`. The separate-directory check initially surfaced an absolute debug path from the new memory crate. The target-wide remap fixed the mismatch.
 
 ## M1 baseline evidence
 
