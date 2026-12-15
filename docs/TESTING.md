@@ -25,6 +25,7 @@ cargo xtask test --suite boot
 cargo xtask test --suite exceptions
 cargo xtask test --suite memory
 cargo xtask test --suite memory-high
+cargo xtask test --suite paging
 ```
 
 The normal kernel initializes the frame allocator, emits serial diagnostics, draws a short indicator when a suitable framebuffer exists, and stays in HLT. Stop interactive `run` with Ctrl+C. The normal ISO and ELF report are in `target/bnix/normal/`.
@@ -32,5 +33,14 @@ The normal kernel initializes the frame allocator, emits serial diagnostics, dra
 The VM runner uses q35/TCG, qemu64, private OVMF VARS, a 25-second timeout per case, and no network. The boot suite runs five cases with one vCPU, five with two vCPUs, and one without VGA, all at 1024 MiB. The exception suite confirms #UD, #DE, and #DF with the double fault on IST1. Passing cases require observed kernel identity, boot metadata, two timer interrupts, the expected framebuffer and fault state, `BNIX_BOOT_OK`, and QEMU exit 33. Exit 35 indicates a kernel test failure.
 
 The default VM suite adds physical memory cases at 256 MiB and 1024 MiB. The memory suite runs these plus 6144 MiB. `memory-high` runs only the 6144 MiB case and needs enough RAM for the VM. Each memory case checks frame reservations, unaligned and double-free rejection, 10,000 deterministic allocation/free cycles with restored counts, complete exhaustion, and recovery after freeing one frame. For 6144 MiB, the runner also requires an aligned address above 4 GiB and a verified readback after writing that frame through the HHDM.
+
+The default suite also runs five paging cases. Every QEMU test checks that the kernel installed a distinct CR3 root and enabled NXE and CR0.WP. The paging operations case checks kernel section permissions, section alias exclusion, null guarding, real reads and writes, execution after an RW-to-RX transition, rejection of writable executable requests, exact frame accounting, and transactional rollback when table allocation runs out of frames. Four additional cases arm a known address and require exactly one hardware #PF with the matching CR2.
+
+| Case | Access | Required #PF error code |
+|---|---|---|
+| `paging-nx` | Instruction fetch after changing RX to R/NX | `0x11` |
+| `paging-wp` | Supervisor write to a read-only executable page | `0x03` |
+| `paging-unmap` | Read from a warmed mapping after unmap | `0x00` |
+| `paging-alias` | Supervisor write through the former direct alias of an RX page | `0x02` |
 
 Each profile writes serial, QEMU, and result logs under `target/bnix/<profile>/`, alongside its ELF report and ISO. See [LEGACY_AUDIT.md](LEGACY_AUDIT.md) for v1 reproduction and [STATUS.md](STATUS.md) for results. Debug, bench, clean, and the security suite remain unimplemented.

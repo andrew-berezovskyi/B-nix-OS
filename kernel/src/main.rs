@@ -32,10 +32,9 @@ extern "C" fn _start() -> ! {
     ));
     // SAFETY: This is the only BSP entry. No code has allocated usable memory
     // yet, and this boot path retains Limine's HHDM for the allocator's lifetime.
-    let (frames, metadata_base) = unsafe { memory::init(&info) };
-    let ticks = arch::timer::probe().unwrap_or_else(|error| panic!("{error}"));
-    arch::serial::line(format_args!("BNIX_PIT ticks={ticks}"));
-    match info.framebuffer {
+    let (mut frames, metadata_base) = unsafe { memory::init(&info) };
+    // Finish using the firmware framebuffer before replacing Limine's MMIO mappings.
+    match &info.framebuffer {
         Ok(Some(framebuffer)) => {
             framebuffer.draw_boot_indicator();
             arch::serial::line(format_args!(
@@ -46,9 +45,24 @@ extern "C" fn _start() -> ! {
         Ok(None) => arch::serial::line(format_args!("BNIX_FB_UNAVAILABLE")),
         Err(reason) => arch::serial::line(format_args!("BNIX_FB_REJECTED {reason}")),
     }
+    // SAFETY: The BSP owns the allocator. Interrupts are disabled and Limine's
+    // direct map is still active while the new tables and stack mapping are built.
+    let mut tables =
+        unsafe { memory::paging::Tables::install(&info, &mut frames, cpu.physical_bits) }
+            .unwrap_or_else(|error| panic!("page table install: {error:?}"));
+    tables
+        .probe(&mut frames)
+        .unwrap_or_else(|error| panic!("page table probe: {error:?}"));
+    arch::serial::line(format_args!("BNIX_PMM_FREE frames={}", frames.available()));
+    let ticks = arch::timer::probe().unwrap_or_else(|error| panic!("{error}"));
+    arch::serial::line(format_args!("BNIX_PIT ticks={ticks}"));
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if let Some(case) = option_env!("BNIX_PAGING_TEST") {
+            memory::paging::test::run(case, &mut tables, &mut frames);
+            arch::finish(true);
+        }
         if option_env!("BNIX_MEMORY_TEST") == Some("1") {
             memory::self_test(frames, info.hhdm, metadata_base);
             arch::finish(true);

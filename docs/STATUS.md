@@ -4,10 +4,27 @@
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
 | M1 | VERIFIED | Clean ELF64/UEFI build. Ten consecutive boots, headless boot, and three controlled exceptions passed. M2 changes passed the same regression suite. |
-| M2 | IN PROGRESS | Physical frame allocation is verified. Kernel-owned page tables, map/unmap/protect, NX/W^X enforcement, stack guards, heap, and related fault tests are pending. |
+| M2 | IN PROGRESS | Physical frame allocation and BSP page-table ownership are verified. The QEMU paging suite checks map/unmap/protect, NX/W^X, and fault diagnostics. Guarded stacks, the kernel heap, and their integration tests are pending. |
 | M3–M11 | PLANNED | See [SPEC.md](SPEC.md) for prerequisites and acceptance criteria. |
 
-## M2 physical allocator evidence
+## M2 kernel paging evidence
+
+The BSP loads a new PML4 built from allocator frames, preserves the live bootstrap stack mapping, and uses local TLB invalidation. Runtime page permissions and the managed virtual window are documented in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+| Command or check | Observed result |
+|---|---|
+| `cargo fmt --all -- --check`, Clippy with warnings denied, and `cargo test --locked -p bnix-memory -p xtask` | Exit 0. Nine host tests passed. |
+| `cargo xtask test --suite paging` | Five QEMU cases passed with exit 33. The operations case confirmed reads/writes, execution after RW to RX, W^X rejection, unmap, empty-table reclamation, and allocation rollback. |
+| `cargo xtask test` and `cargo xtask test --suite memory-high` | 22/22 QEMU cases passed. The 6144 MiB case allocated physical frame `0x100001000` and read back the written value through the kernel-owned HHDM. |
+| Hardware protection faults | NX fetch reported `0x11`, supervisor write to RX reported `0x03`, read after unmap reported `0x00`, and write through the removed direct alias reported `0x02`. All matched the armed CR2 address. |
+| Production `cargo xtask run --memory 256 --cpus 1` | Serial showed CR3 change `0xe38c000` to `0x3000`, NXE/WP enabled, two timer interrupts, and `BNIX_BOOT_OK`. The external timeout ended the idle VM with 124. |
+| `cargo xtask image` and `sha256sum -c` | Repeated builds and a clean archive built in a separate source directory produced identical ISO and ELF hashes. |
+
+Normal ISO SHA-256 is `fd64d52b41b5076a71544523cc4860aa1a85305f255b42ffcdc043f6d7ceec0a`. ELF SHA-256 is `f84ab586cf7c9d2f18706ca254aafee787d1ea5b6e872033b8c678ce2889c79b`. Local evidence is in `target/bnix/paging-verification.log`, `target/bnix/paging-normal-256m.log`, and the `target/bnix/paging*` case directories.
+
+The next M2 slice should place the BSP and exception stacks behind guard pages, verify a controlled overflow fault, and introduce the kernel heap on top of the owned mapper.
+
+## M2 physical allocator baseline
 
 Tested on Ubuntu 24.04.4 under WSL2, with QEMU 8.2.2 q35/TCG/qemu64, one vCPU for allocator tests, and OVMF 2024.02.
 
@@ -31,4 +48,4 @@ The original M1 commit is `20e28fd5d1567c8b6bba5f9f9deaa57469cba8e1`. Formatting
 
 The initial ISO had a Limine EFI-volume matching problem. The EFI layout was corrected. Repeated image builds initially differed because Xorriso generated a random GPT GUID. Fixed timestamps and a deterministic GUID resolved the difference. Original ISO SHA-256 was `972a7cd75f5dc07642f1cf62db0fca2f8770f8fcdeb108a1dc157c2cf76d5059`. Original ELF SHA-256 was `2a23aa7864e40e53a22f65b5a4fba432a51feb848ae5b414d441e2db9684db3a`. [Original M1 CI run](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49660094208)
 
-The current kernel uses Limine mappings, the BSP, and a temporary PIC/PIT probe. ACPI tables, APIC, Ring 3, physical hardware, and project licensing remain open. See [LEGACY_AUDIT.md](LEGACY_AUDIT.md) for the preserved legacy baseline.
+M1 used the initial Limine mappings. The current kernel runs on the BSP with its own page hierarchy and a temporary PIC/PIT probe. ACPI tables, APIC, Ring 3, physical hardware, and project licensing remain open. See [LEGACY_AUDIT.md](LEGACY_AUDIT.md) for the preserved legacy baseline.

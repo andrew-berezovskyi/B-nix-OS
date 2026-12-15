@@ -45,7 +45,7 @@ jobs:
             cargo xtask image
             sha256sum -c "$GITHUB_WORKSPACE/target/bnix/artifact-sha256.txt"
           )
-      - name: Boot and exception tests
+      - name: Boot, exception, and paging tests
         run: cargo xtask test
       - name: Physical memory above 4 GiB
         run: cargo xtask test --suite memory-high

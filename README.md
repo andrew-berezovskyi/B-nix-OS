@@ -1,6 +1,6 @@
 # B-nix OS 2.0
 
-B-nix OS is an experimental operating system with its own 64-bit Rust kernel. The current development image boots through UEFI in QEMU, validates the Limine memory map, initializes a physical frame allocator, and reports boot and exception diagnostics over COM1.
+B-nix OS is an experimental operating system with its own 64-bit Rust kernel. The current development image boots through UEFI in QEMU, validates the Limine memory map, initializes a physical frame allocator and its own page tables, and reports boot and exception diagnostics over COM1.
 
 ```bash
 cargo xtask fetch

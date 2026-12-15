@@ -1,0 +1,396 @@
+//! Four-level, supervisor-only bootstrap mappings owned by the BSP.
+
+use core::mem::size_of;
+use core::ptr::{addr_of, read_volatile, with_exposed_provenance_mut, write_volatile};
+
+use bnix_memory::{FRAME_BYTES, FrameAllocator};
+
+use crate::{arch, boot};
+
+#[cfg(feature = "vm-test")]
+pub(crate) mod test;
+
+const PRESENT: u64 = 1;
+const WRITABLE: u64 = 1 << 1;
+const HUGE: u64 = 1 << 7;
+const NX: u64 = 1 << 63;
+const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+const ENTRIES: usize = 512;
+const WINDOW: u64 = 0xffff_fe00_0000_0000;
+const WINDOW_END: u64 = WINDOW + 2 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub struct Permissions {
+    pub writable: bool,
+    pub executable: bool,
+}
+
+const RO: Permissions = Permissions {
+    writable: false,
+    executable: false,
+};
+const RW: Permissions = Permissions {
+    writable: true,
+    executable: false,
+};
+const RX: Permissions = Permissions {
+    writable: false,
+    executable: true,
+};
+
+impl Permissions {
+    fn leaf(self, physical: u64) -> Result<u64, Error> {
+        if self.writable && self.executable {
+            return Err(Error::WriteExecute);
+        }
+        Ok(physical
+            | PRESENT
+            | if self.writable { WRITABLE } else { 0 }
+            | if self.executable { 0 } else { NX })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidAddress,
+    OutsideWindow,
+    AlreadyMapped,
+    NotMapped,
+    WriteExecute,
+    OutOfFrames,
+    InvalidHierarchy,
+    InvalidBootMapping,
+    Control(&'static str),
+}
+
+pub struct Tables {
+    root: u64,
+    hhdm: u64,
+    physical_limit: u64,
+}
+
+unsafe extern "C" {
+    static __kernel_start: u8;
+    static __text_start: u8;
+    static __rodata_start: u8;
+    static __data_start: u8;
+    static __kernel_end: u8;
+}
+
+impl Tables {
+    /// # Safety
+    /// Call once on the BSP with IRQs disabled, while the Limine HHDM permits
+    /// access to allocator-owned frames. The validated HHDM and the current
+    /// stack must remain mapped after activation.
+    pub unsafe fn install(
+        info: &boot::Info,
+        frames: &mut FrameAllocator<'_>,
+        physical_bits: u8,
+    ) -> Result<Self, Error> {
+        let previous_root = arch::paging::root();
+        let mut tables = Self {
+            root: 0,
+            hhdm: info.hhdm,
+            physical_limit: 1 << physical_bits,
+        };
+        tables.root = tables.new_table(frames)?;
+
+        let (stack_start, stack_end) = info
+            .stack_region(arch::paging::stack_pointer())
+            .ok_or(Error::InvalidBootMapping)?;
+        tables.map_direct_range(stack_start, stack_end, frames)?;
+        for region in info.physical_regions().filter(|region| region.usable) {
+            tables.map_direct_range(
+                region.base.max(FRAME_BYTES),
+                region.base + region.length,
+                frames,
+            )?;
+        }
+
+        let kernel = addr_of!(__kernel_start).addr() as u64;
+        let text = addr_of!(__text_start).addr() as u64;
+        let rodata = addr_of!(__rodata_start).addr() as u64;
+        let data = addr_of!(__data_start).addr() as u64;
+        let end = addr_of!(__kernel_end).addr() as u64;
+        for (start, end, permissions) in [
+            (kernel, text, RO),
+            (text, rodata, RX),
+            (rodata, data, RO),
+            (data, end, RW),
+        ] {
+            for page in (start..end).step_by(FRAME_BYTES as usize) {
+                let physical = info.kernel_physical + (page - kernel);
+                tables.map_boot_page(page, physical, permissions, frames)?;
+            }
+        }
+
+        // SAFETY: The new hierarchy maps the kernel, CPU descriptor storage,
+        // fault stacks, active bootstrap stack, and writable table storage.
+        unsafe { arch::paging::activate(tables.root) }.map_err(Error::Control)?;
+        if arch::paging::root() != tables.root
+            || previous_root == tables.root
+            || !arch::paging::protections_enabled()
+        {
+            return Err(Error::InvalidBootMapping);
+        }
+        arch::serial::line(format_args!(
+            "BNIX_VMM_READY root={:#x} previous={previous_root:#x} nxe=1 wp=1",
+            tables.root
+        ));
+        Ok(tables)
+    }
+
+    fn direct(&self, physical: u64) -> Result<u64, Error> {
+        if physical >= self.physical_limit || !physical.is_multiple_of(FRAME_BYTES) {
+            return Err(Error::InvalidAddress);
+        }
+        let page = self
+            .hhdm
+            .checked_add(physical)
+            .ok_or(Error::InvalidAddress)?;
+        Self::indices(page)?;
+        Ok(page)
+    }
+
+    fn indices(page: u64) -> Result<[usize; 4], Error> {
+        if !page.is_multiple_of(FRAME_BYTES)
+            || (0x0000_8000_0000_0000..0xffff_8000_0000_0000).contains(&page)
+        {
+            return Err(Error::InvalidAddress);
+        }
+        Ok([39, 30, 21, 12].map(|shift| ((page >> shift) & 0x1ff) as usize))
+    }
+
+    fn window_indices(page: u64) -> Result<[usize; 4], Error> {
+        let indices = Self::indices(page)?;
+        if !(WINDOW..WINDOW_END).contains(&page) {
+            return Err(Error::OutsideWindow);
+        }
+        Ok(indices)
+    }
+
+    fn entry(&self, table: u64, slot: usize) -> *mut u64 {
+        debug_assert!(slot < ENTRIES);
+        with_exposed_provenance_mut((self.hhdm + table) as usize + slot * size_of::<u64>())
+    }
+
+    fn read(&self, table: u64, slot: usize) -> u64 {
+        // SAFETY: Walking starts at the owned root and follows only entries
+        // installed as pointers to allocated tables. Slots are within bounds.
+        unsafe { read_volatile(self.entry(table, slot)) }
+    }
+
+    fn write(&self, table: u64, slot: usize, value: u64) {
+        // SAFETY: The BSP owns these writable HHDM table pages. Volatile
+        // accesses avoid holding Rust references while hardware updates A/D.
+        unsafe { write_volatile(self.entry(table, slot), value) };
+    }
+
+    fn new_table(&self, frames: &mut FrameAllocator<'_>) -> Result<u64, Error> {
+        let frame = frames.allocate().ok_or(Error::OutOfFrames)?;
+        // SAFETY: The frame was just allocated exclusively and is mapped RW
+        // through the HHDM. A zero entry is the architectural empty entry.
+        unsafe { self.entry(frame, 0).write_bytes(0, ENTRIES) };
+        Ok(frame)
+    }
+
+    fn parent(&self, entry: u64) -> Result<u64, Error> {
+        let address = entry & ADDRESS;
+        if entry & HUGE != 0 || address == 0 || address >= self.physical_limit {
+            return Err(Error::InvalidHierarchy);
+        }
+        Ok(address)
+    }
+
+    fn path(&self, indices: [usize; 4]) -> Result<[u64; 4], Error> {
+        let mut path = [self.root; 4];
+        for level in 0..3 {
+            let entry = self.read(path[level], indices[level]);
+            if entry & PRESENT == 0 {
+                return Err(Error::NotMapped);
+            }
+            path[level + 1] = self.parent(entry)?;
+        }
+        Ok(path)
+    }
+
+    fn leaf_table(
+        &self,
+        indices: [usize; 4],
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<u64, Error> {
+        let mut table = self.root;
+        for level in 0..3 {
+            let entry = self.read(table, indices[level]);
+            if entry & PRESENT != 0 {
+                table = self.parent(entry)?;
+                continue;
+            }
+            // Allocate all missing tables before linking the branch. OOM leaves
+            // the original hierarchy intact and returns provisional frames.
+            let mut branch = [0; 3];
+            let count = 3 - level;
+            for i in 0..count {
+                match self.new_table(frames) {
+                    Ok(frame) => branch[i] = frame,
+                    Err(error) => {
+                        for frame in &branch[..i] {
+                            frames.free(*frame).expect("provisional table is owned");
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            for i in 0..count - 1 {
+                self.write(
+                    branch[i],
+                    indices[level + i + 1],
+                    branch[i + 1] | PRESENT | WRITABLE,
+                );
+            }
+            self.write(table, indices[level], branch[0] | PRESENT | WRITABLE);
+            return Ok(branch[count - 1]);
+        }
+        Ok(table)
+    }
+
+    fn map_boot_page(
+        &self,
+        page: u64,
+        physical: u64,
+        permissions: Permissions,
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<(), Error> {
+        if (WINDOW..WINDOW_END).contains(&page)
+            || !physical.is_multiple_of(FRAME_BYTES)
+            || physical >= self.physical_limit
+        {
+            return Err(Error::InvalidBootMapping);
+        }
+        let indices = Self::indices(page)?;
+        let table = self.leaf_table(indices, frames)?;
+        if self.read(table, indices[3]) & PRESENT != 0 {
+            return Err(Error::AlreadyMapped);
+        }
+        self.write(table, indices[3], permissions.leaf(physical)?);
+        Ok(())
+    }
+
+    fn map_direct_range(
+        &self,
+        first: u64,
+        end: u64,
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<(), Error> {
+        for physical in (first..end).step_by(FRAME_BYTES as usize) {
+            self.map_boot_page(self.direct(physical)?, physical, RW, frames)?;
+        }
+        Ok(())
+    }
+
+    fn lookup(&self, page: u64) -> Result<(u64, u64), Error> {
+        let indices = Self::indices(page)?;
+        let table = self.path(indices)?[3];
+        let entry = self.read(table, indices[3]);
+        if entry & PRESENT == 0 {
+            return Err(Error::NotMapped);
+        }
+        Ok((table, entry))
+    }
+
+    /// Move a fresh frame from its writable direct mapping into the managed
+    /// window. The frame is zeroed and its direct alias is absent at publication.
+    pub fn map(
+        &mut self,
+        page: u64,
+        permissions: Permissions,
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<u64, Error> {
+        let leaf = permissions.leaf(0)?;
+        let indices = Self::window_indices(page)?;
+        match self.lookup(page) {
+            Ok(_) => return Err(Error::AlreadyMapped),
+            Err(Error::NotMapped) => {}
+            Err(error) => return Err(error),
+        }
+        let frame = frames.allocate().ok_or(Error::OutOfFrames)?;
+        let result = (|| {
+            let direct = self.direct(frame)?;
+            let direct_indices = Self::indices(direct)?;
+            let (direct_table, entry) = self.lookup(direct)?;
+            if entry & (ADDRESS | PRESENT | WRITABLE | NX) != (frame | PRESENT | WRITABLE | NX) {
+                return Err(Error::InvalidHierarchy);
+            }
+            let table = self.leaf_table(indices, frames)?;
+            // SAFETY: This newly allocated data frame is mapped writable, with
+            // no live references. Initialize it before removing the direct map.
+            unsafe { self.entry(frame, 0).write_bytes(0, ENTRIES) };
+            self.write(direct_table, direct_indices[3], 0);
+            arch::paging::invalidate(direct);
+            self.write(table, indices[3], leaf | frame);
+            arch::paging::invalidate(page);
+            Ok(frame)
+        })();
+        if result.is_err() {
+            frames.free(frame).expect("unpublished frame is owned");
+        }
+        result
+    }
+
+    /// The caller must retire references that rely on permissions being removed.
+    pub fn protect(&mut self, page: u64, permissions: Permissions) -> Result<(), Error> {
+        let indices = Self::window_indices(page)?;
+        let (table, entry) = self.lookup(page)?;
+        self.write(table, indices[3], permissions.leaf(entry & ADDRESS)?);
+        arch::paging::invalidate(page);
+        Ok(())
+    }
+
+    /// Retire an owned window mapping. The caller must have ended all access
+    /// through it. The direct mapping is restored before the frame is freed.
+    pub fn unmap(&mut self, page: u64, frames: &mut FrameAllocator<'_>) -> Result<(), Error> {
+        let indices = Self::window_indices(page)?;
+        let path = self.path(indices)?;
+        let entry = self.read(path[3], indices[3]);
+        if entry & PRESENT == 0 {
+            return Err(Error::NotMapped);
+        }
+        let frame = entry & ADDRESS;
+        let direct = self.direct(frame)?;
+        let direct_indices = Self::indices(direct)?;
+        // map retains the direct-map leaf table while its data frame is absent.
+        let direct_table = self.path(direct_indices)?[3];
+        if self.read(direct_table, direct_indices[3]) & PRESENT != 0 {
+            return Err(Error::InvalidHierarchy);
+        }
+        self.write(path[3], indices[3], 0);
+        let mut prune_from = 4;
+        for level in (1..=3).rev() {
+            if (0..ENTRIES).any(|slot| self.read(path[level], slot) & PRESENT != 0) {
+                break;
+            }
+            self.write(path[level - 1], indices[level - 1], 0);
+            prune_from = level;
+        }
+        // Invalidate the executable alias before restoring a writable one.
+        arch::paging::invalidate(page);
+        for table in &path[prune_from..] {
+            frames.free(*table).expect("empty window table is owned");
+        }
+        self.write(direct_table, direct_indices[3], RW.leaf(frame)?);
+        arch::paging::invalidate(direct);
+        frames.free(frame).expect("window frame is owned");
+        Ok(())
+    }
+
+    pub fn probe(&mut self, frames: &mut FrameAllocator<'_>) -> Result<(), Error> {
+        let available = frames.available();
+        self.map(WINDOW, RW, frames)?;
+        self.protect(WINDOW, RO)?;
+        self.unmap(WINDOW, frames)?;
+        if frames.available() != available || self.lookup(0) != Err(Error::NotMapped) {
+            return Err(Error::InvalidHierarchy);
+        }
+        Ok(())
+    }
+}

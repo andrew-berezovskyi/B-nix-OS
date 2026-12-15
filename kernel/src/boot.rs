@@ -156,6 +156,7 @@ unsafe extern "C" {
 
 pub struct Info {
     pub hhdm: u64,
+    pub kernel_physical: u64,
     pub region_count: u64,
     pub usable_bytes: u64,
     pub framebuffer: Result<Option<framebuffer::Framebuffer>, &'static str>,
@@ -163,6 +164,20 @@ pub struct Info {
 }
 
 impl Info {
+    pub fn stack_region(&self, rsp: u64) -> Option<(u64, u64)> {
+        let stack = rsp.checked_sub(self.hhdm)?;
+        // Limine owns the incoming stack in bootloader-reclaimable memory.
+        (0..self.map.count as usize)
+            .map(|index| self.map.region(index).expect("validated Limine entry"))
+            .find(|region| {
+                region.kind == 5
+                    && page_aligned(region.base)
+                    && page_aligned(region.length)
+                    && (region.base..region.base + region.length).contains(&stack)
+            })
+            .map(|region| (region.base, region.base + region.length))
+    }
+
     pub fn physical_regions(&self) -> impl Iterator<Item = bnix_memory::Region> + Clone {
         let map = self.map;
         (0..map.count as usize).map(move |index| {
@@ -281,6 +296,7 @@ pub fn inspect(physical_bits: u8) -> Result<Info, &'static str> {
     }
     Ok(Info {
         hhdm: hhdm.value,
+        kernel_physical: executable.physical,
         region_count: map.count,
         usable_bytes,
         framebuffer: framebuffer::from_handoff(map, hhdm.value),

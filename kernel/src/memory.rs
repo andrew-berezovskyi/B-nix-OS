@@ -5,6 +5,8 @@ use bnix_memory::{Extent, FrameAllocator, Plan};
 
 use crate::{arch::serial, boot};
 
+pub mod paging;
+
 /// # Safety
 /// Call once on the BSP before any use of the usable ranges. Preserve the
 /// allocator's HHDM mapping for the lifetime of its storage.
@@ -49,7 +51,7 @@ pub fn self_test(mut frames: FrameAllocator<'_>, hhdm: u64, metadata_base: u64) 
     use core::ptr::{read_volatile, write_volatile};
 
     const HIGH: u64 = (1 << 32) + FRAME_BYTES;
-    let capacity = frames.capacity();
+    let capacity = frames.available();
     assert_eq!(frames.free(0), Err(FreeError::Unmanaged));
     assert_eq!(frames.free(1), Err(FreeError::Unaligned));
     assert_eq!(frames.free(metadata_base), Err(FreeError::Unmanaged));

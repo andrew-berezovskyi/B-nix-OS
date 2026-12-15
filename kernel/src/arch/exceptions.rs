@@ -93,6 +93,9 @@ extern "C" fn bnix_exception(vector: usize, code: u64, ip: u64, frame: usize) ->
 
     #[cfg(feature = "vm-test")]
     {
+        if vector == 14 && crate::memory::paging::test::accept_fault(code, ip, cr2) {
+            finish(true);
+        }
         let expected = match option_env!("BNIX_FAULT") {
             Some("ud") => Some(6),
             Some("de") => Some(0),

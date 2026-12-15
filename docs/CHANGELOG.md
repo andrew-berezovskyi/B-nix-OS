@@ -5,4 +5,5 @@
 - Preserved the C baseline and reproduced clean builds and QEMU login screens.
 - Added an independent Rust workspace, x86-64 UEFI kernel, boot validation, timer probe, and exception diagnostics.
 - Added physical range reservations and a sparse physical frame allocator. Added host and QEMU coverage for exhaustion, duplicate frees, and memory above 4 GiB.
+- Added a kernel-owned four-level page hierarchy, supervisor NX/W^X, and owned window mappings with map, unmap, protect, and transactional out-of-memory handling.
 - Added CI, documented milestone gates, and standardized active repository content on English.

@@ -16,6 +16,7 @@ pub enum Profile {
     Boot,
     Fault(&'static str, u8),
     Memory,
+    Paging(&'static str, Option<u8>),
 }
 
 impl Profile {
@@ -25,6 +26,7 @@ impl Profile {
             Self::Boot => "boot",
             Self::Fault(name, _) => name,
             Self::Memory => "memory",
+            Self::Paging(name, _) => name,
         }
     }
 
@@ -54,7 +56,8 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         ])
         .arg(&target_dir)
         .env_remove("BNIX_FAULT")
-        .env_remove("BNIX_MEMORY_TEST");
+        .env_remove("BNIX_MEMORY_TEST")
+        .env_remove("BNIX_PAGING_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "vm-test"]);
     }
@@ -63,6 +66,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::Memory) {
         cargo.env("BNIX_MEMORY_TEST", "1");
+    }
+    if let Profile::Paging(name, _) = profile {
+        cargo.env("BNIX_PAGING_TEST", name);
     }
     run(&mut cargo)?;
     let elf = target_dir.join(TARGET).join("release/bnix-kernel");
@@ -264,6 +270,21 @@ pub fn test_memory(sizes: &[u32]) -> Result {
     Ok(())
 }
 
+pub fn test_paging() -> Result {
+    for (name, error) in [
+        ("paging", None),
+        ("paging-nx", Some(0x11)),
+        ("paging-wp", Some(0x03)),
+        ("paging-unmap", Some(0x00)),
+        ("paging-alias", Some(0x02)),
+    ] {
+        let profile = Profile::Paging(name, error);
+        let iso = image(profile)?;
+        test_case(profile, &iso, name, 1, true, 1024)?;
+    }
+    Ok(())
+}
+
 fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory: u32) -> Result {
     let output = profile.output();
     let vars = copy_vars(&output, id)?;
@@ -347,10 +368,38 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     if !framebuffer_ok {
         return Err("unexpected framebuffer state".into());
     }
+    let installed_root = before_ready.iter().find_map(|line| {
+        let (root, rest) = line
+            .strip_prefix("BNIX_VMM_READY root=0x")?
+            .split_once(" previous=0x")?;
+        let previous = rest.strip_suffix(" nxe=1 wp=1")?;
+        Some((
+            u64::from_str_radix(root, 16).ok()?,
+            u64::from_str_radix(previous, 16).ok()?,
+        ))
+    });
+    if !installed_root.is_some_and(|(root, previous)| {
+        root != 0 && root.is_multiple_of(4096) && previous != 0 && root != previous
+    }) {
+        return Err("missing independent CR3 root or NX/WP protection".into());
+    }
     let exceptions: Vec<_> = lines
         .iter()
+        .copied()
         .filter(|line| line.starts_with("BNIX_EXCEPTION "))
         .collect();
+    if let Profile::Paging(name, expected) = profile {
+        if let Some(error) = expected {
+            return paging_fault_verdict(name, error, after_ready, &exceptions);
+        }
+        if !after_ready.contains(
+            &"BNIX_VMM_OPS_OK mapped=1 protected=1 unmapped=1 wx_rejected=1 oom_rollback=1",
+        ) {
+            return Err(
+                "missing mapping, protection, unmap, W^X, or allocation rollback evidence".into(),
+            );
+        }
+    }
     if let Profile::Fault(_, vector) = profile {
         let details = format!("BNIX_EXCEPTION vector={vector} error=0x0 ");
         let success = format!("BNIX_FAULT_OK vector={vector}");
@@ -373,12 +422,8 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     if matches!(profile, Profile::Memory) {
         let capacity = before_ready
             .iter()
-            .find_map(|line| {
-                let (count, _) = line
-                    .strip_prefix("BNIX_PMM_READY frames=")?
-                    .split_once(' ')?;
-                count.parse::<u64>().ok()
-            })
+            .filter_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
+            .find_map(|count| count.parse::<u64>().ok())
             .ok_or("missing PMM capacity")?;
         let requested_pages = u64::from(memory) * 256;
         if capacity <= requested_pages / 2
@@ -413,11 +458,34 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     Ok(())
 }
 
+fn paging_fault_verdict(name: &str, error: u8, lines: &[&str], exceptions: &[&str]) -> Result {
+    let armed = format!("BNIX_VMM_ARMED case={name} addr=");
+    let Some(address) = lines.iter().find_map(|line| line.strip_prefix(&armed)) else {
+        return Err("paging fault case was not armed".into());
+    };
+    let parsed = address
+        .strip_prefix("0x")
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok());
+    let details = format!("BNIX_EXCEPTION vector=14 error={error:#x} ");
+    let target = format!(" cr2={address}");
+    let success = format!("BNIX_VMM_FAULT_OK case={name} error={error:#x} addr={address}");
+    if parsed.is_some_and(|value| value >= 0xffff_8000_0000_0000 && value.is_multiple_of(4096))
+        && exceptions.len() == 1
+        && exceptions[0].starts_with(&details)
+        && exceptions[0].ends_with(&target)
+        && lines.contains(&success.as_str())
+    {
+        Ok(())
+    } else {
+        Err(format!("missing matching processor page fault for {name}").into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const BOOT: &str = "B-nix OS 2.0.0-dev x86_64\nBNIX_METADATA uefi64 fixture\nBNIX_PIT ticks=2\nBNIX_FB_OK 800x600\nBNIX_BOOT_OK\n";
+    const BOOT: &str = "B-nix OS 2.0.0-dev x86_64\nBNIX_METADATA uefi64 fixture\nBNIX_VMM_READY root=0x2000 previous=0x1000 nxe=1 wp=1\nBNIX_PIT ticks=2\nBNIX_FB_OK 800x600\nBNIX_BOOT_OK\n";
 
     #[test]
     fn requires_boot_evidence_and_success_exit() {
@@ -425,6 +493,16 @@ mod tests {
         assert!(verdict(Profile::Boot, BOOT, Some(0), true, 1024).is_err());
         assert!(verdict(Profile::Boot, BOOT, Some(33), false, 1024).is_err());
         assert!(verdict(Profile::Boot, READY, Some(33), true, 1024).is_err());
+        assert!(
+            verdict(
+                Profile::Boot,
+                &BOOT.replace("root=0x2000", "root=0x1000"),
+                Some(33),
+                true,
+                1024
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -449,10 +527,7 @@ mod tests {
 
     #[test]
     fn memory_verdict_requires_high_address_and_readback() {
-        let boot = BOOT.replace(
-            READY,
-            "BNIX_PMM_READY frames=1550000 metadata_base=0x1000 metadata_bytes=4096\nBNIX_BOOT_OK",
-        );
+        let boot = BOOT.replace(READY, "BNIX_PMM_FREE frames=1550000\nBNIX_BOOT_OK");
         let report = format!(
             "{boot}BNIX_PMM_CYCLES count=10000 available=1550000\nBNIX_PMM_DOUBLE_FREE rejected\nBNIX_PMM_OOM frames=1550000 recovered=1\n"
         );
@@ -462,5 +537,18 @@ mod tests {
         assert!(verdict(Profile::Memory, &report, Some(33), true, 6144).is_ok());
         let low = report.replace("0x100001000", "0x1000");
         assert!(verdict(Profile::Memory, &low, Some(33), true, 6144).is_err());
+    }
+
+    #[test]
+    fn paging_fault_requires_matching_hardware_evidence() {
+        let profile = Profile::Paging("paging-nx", Some(0x11));
+        let name = "paging-nx";
+        let address = "0xfffffe0000000000";
+        let report = format!(
+            "{BOOT}BNIX_VMM_ARMED case={name} addr={address}\nBNIX_EXCEPTION vector=14 error=0x11 rip={address} frame=0x123 df_ist=false cr2={address}\nBNIX_VMM_FAULT_OK case={name} error=0x11 addr={address}\n"
+        );
+        assert!(verdict(profile, &report, Some(33), true, 1024).is_ok());
+        let wrong = report.replace(&format!("cr2={address}"), "cr2=0x1000");
+        assert!(verdict(profile, &wrong, Some(33), true, 1024).is_err());
     }
 }

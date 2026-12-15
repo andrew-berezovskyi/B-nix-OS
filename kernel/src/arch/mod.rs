@@ -4,6 +4,7 @@ use core::arch::asm;
 
 pub mod cpu;
 pub mod exceptions;
+pub mod paging;
 pub mod serial;
 pub mod timer;
 

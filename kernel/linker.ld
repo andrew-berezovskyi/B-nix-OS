@@ -18,10 +18,13 @@ SECTIONS {
     } :requests
 
     . = ALIGN(0x1000);
+    __text_start = .;
     .text : { *(.text .text.*) } :code
     . = ALIGN(0x1000);
+    __rodata_start = .;
     .rodata : { *(.rodata .rodata.*) } :rodata
     . = ALIGN(0x1000);
+    __data_start = .;
     .data : { *(.data .data.*) *(.got .got.*) } :data
     .bss (NOLOAD) : { *(.bss .bss.*) *(COMMON) } :data
     __kernel_end = ALIGN(0x1000);
