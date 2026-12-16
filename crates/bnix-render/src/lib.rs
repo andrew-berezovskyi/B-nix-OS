@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod damage;
+pub mod scale;
 pub mod window_stack;
 
 const PIXEL_BYTES: usize = 4;
