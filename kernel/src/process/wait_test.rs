@@ -126,7 +126,10 @@ pub(crate) fn run(tables: &Tables, frames: &mut FrameAllocator<'_>) {
                 assert!(id == first || id == parent);
                 immediate += 1;
             }
-            Event::IpcParked(_) | Event::IpcResolved(_, _) | Event::SpawnReturned(_, _) => {
+            Event::IpcParked(_)
+            | Event::IpcResolved(_, _)
+            | Event::SpawnReturned(_, _)
+            | Event::FileReturned => {
                 panic!("unexpected native request during wait")
             }
             Event::Preempted(id) => {

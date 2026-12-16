@@ -15,6 +15,8 @@
 
 use core::num::{NonZeroU32, NonZeroU64};
 
+pub mod view;
+
 const MAGIC: [u8; 4] = *b"BNXM";
 const VERSION: u16 = 1;
 const HEADER_BYTES: usize = 24;
@@ -95,7 +97,13 @@ impl<'a> Snapshot<'a> {
     }
 
     pub fn process(&self, pid: NonZeroU32) -> Option<Process> {
-        self.processes().find(|process| process.pid == pid)
+        let (records, _) = self.records.as_chunks::<RECORD_BYTES>();
+        let index = records
+            .binary_search_by_key(&pid.get(), |record| {
+                u32::from_le_bytes(record[..4].try_into().unwrap())
+            })
+            .ok()?;
+        Some(decode_process(&records[index]).expect("validated immutable process record"))
     }
 
     /// Aggregate process CPU use in basis points of one logical CPU.

@@ -73,6 +73,7 @@ pub enum Command<'a> {
     Empty,
     Help,
     Echo(&'a str),
+    Cat(&'a str),
     Exit(u8),
 }
 
@@ -102,13 +103,16 @@ pub fn parse(bytes: &[u8]) -> Result<Command<'_>, CommandError> {
     match name {
         "" => Ok(Command::Empty),
         "echo" => Ok(Command::Echo(arguments)),
+        "cat" if arguments.starts_with('/') && !arguments.contains([' ', '\t']) => {
+            Ok(Command::Cat(arguments))
+        }
         "help" if arguments.is_empty() => Ok(Command::Help),
         "exit" if arguments.is_empty() => Ok(Command::Exit(0)),
         "exit" if arguments.bytes().all(|byte| byte.is_ascii_digit()) => arguments
             .parse::<u8>()
             .map(Command::Exit)
             .map_err(|_| CommandError::Arguments),
-        "help" | "exit" => Err(CommandError::Arguments),
+        "cat" | "help" | "exit" => Err(CommandError::Arguments),
         _ => Err(CommandError::Unknown),
     }
 }
@@ -158,6 +162,7 @@ mod tests {
         assert_eq!(parse(b"\thelp "), Ok(Command::Help));
         assert_eq!(parse(b"echo  one  two"), Ok(Command::Echo("one  two")));
         assert_eq!(parse(b"echo text; help"), Ok(Command::Echo("text; help")));
+        assert_eq!(parse(b"cat /etc/motd"), Ok(Command::Cat("/etc/motd")));
         assert_eq!(parse(b"exit"), Ok(Command::Exit(0)));
         assert_eq!(parse(b"exit 255"), Ok(Command::Exit(255)));
     }
@@ -166,6 +171,8 @@ mod tests {
     fn rejects_invalid_commands_before_output() {
         assert_eq!(parse(b"exit 256"), Err(CommandError::Arguments));
         assert_eq!(parse(b"help extra"), Err(CommandError::Arguments));
+        assert_eq!(parse(b"cat ../motd"), Err(CommandError::Arguments));
+        assert_eq!(parse(b"cat /etc/motd extra"), Err(CommandError::Arguments));
         assert_eq!(parse(b"other"), Err(CommandError::Unknown));
         assert_eq!(parse(b"echo \xff"), Err(CommandError::Encoding));
         assert_eq!(parse(b"echo \x1b[2J"), Err(CommandError::Control));

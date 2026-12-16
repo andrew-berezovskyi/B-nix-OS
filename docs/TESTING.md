@@ -120,7 +120,13 @@ When QEMU closes the QMP socket before acknowledging a fully sent `device_add`, 
 
 `cargo xtask test --suite ap-stress` repeats the AP handoff at 2, 4 and 8 vCPUs on both CPU models. It rotates through all available APs and checks an independent FS-relative TLS input and live XMM0 witness for each of two native jobs per AP. Both the AP transaction and kernel-only cleanup must complete before the BSP reclaims either process root.
 
+`cargo xtask test --suite ap-wake` verifies two fixed-vector IPIs per target AP on `qemu64` and `max` with 2, 4 and 8 vCPUs. The first request is visible in the local APIC IRR before interrupt enable. Both requests require an actual hardware return RIP after HLT, EOI, ordered payload acknowledgement and restored masked IF.
+
 `cargo xtask test --suite virtio-fat32` builds a disposable 36 MiB GPT/ESP image with a fragmented 1,101-byte short-name file. One real guest compares every byte and checks the unused output tail. The other rejects an inconsistent mirrored FAT entry before copying any payload. Both guests verify reset, PCI decode, BAR restoration, scoped MMIO teardown and frame recovery.
+
+`cargo xtask test --suite virtio-flush` uses fresh disposable raw images and explicit QEMU writeback settings. It requires exact FLUSH completion on the writable fixture and a negotiated read-only refusal before queue activation on the control fixture. The runner compares each whole disk before and after QEMU. Both profiles require reset, DMA and MMIO cleanup, disabled decode, and restored BARs.
+
+`cargo xtask test --suite vfs` exercises two actual Ring 3 roots on `qemu64` and `max`. It observes 16 completed file calls, rejects two invalid destinations without changing file position or the writable page edge, and verifies descriptor isolation, actual archive reads, seek, EOF, close and exact frame recovery.
 
 The `smp` suite runs the common boot image at 1, 2 and 4 vCPUs on both `qemu64` and `max`, with 256 MiB and private OVMF VARS for each case. It requires one exact pre-readiness summary with the advertised CPU count, the matching number of completed AP workloads and guarded primary stacks, followed by QEMU exit 33. The guest checks each AP's LAPIC ID, stack, descriptors, active CR3 and interrupt state before counting it.
 
@@ -144,7 +150,7 @@ The wakeup profiles use the same `max` platform. One parks a user continuation w
 
 The sleep profile exercises experimental syscall 2. It checks two blocking calls, six invalid delays, a noncanonical return RSP, peer progress, idle interrupts and cleanup. The ordinary syscall profile tests ENOSYS for call 2.
 
-The production profile boots the ordinary image on `qemu64` and `max` with 256 MiB and one vCPU. The guest rejects pre-handshake console reads, reverse messages and a short receive buffer, then delivers the exact 13-byte startup message from init to the shell. The host waits for the blocked console marker and sends `echo tty-ok`, `help`, and `exit 23` in stages based on observed guest output. The verdict requires 27 real console bytes, at least one PIT wake from idle, one blocked parent wait, status 23 and frame recovery. Foreground preemption is separately required in the CPU-bound scheduler suite. The `max` CPU must have SMEP and SMAP active. The host stops the ready guest without a debug-exit device.
+The production profile boots the ordinary image on `qemu64` and `max` with 256 MiB and one vCPU. The guest rejects pre-handshake console reads, reverse messages and a short receive buffer, then delivers the exact 13-byte startup message from init to the shell. The host waits for the blocked console marker and sends `echo tty-ok`, `help`, `cat /etc/motd`, `cat /missing` and `exit 23` in stages based on observed guest output. The verdict requires the real archive file output, the missing-file error, 54 UART bytes, at least one PIT wake from idle, one blocked parent wait, status 23 and recovered frames. The CPU-bound scheduler suite separately requires foreground preemption. The `max` CPU must have SMEP and SMAP active. The host stops the ready guest without a debug-exit device.
 
 Lifecycle and native wait run on both CPU models with 256 MiB. Lifecycle checks private roots, assigned PIDs, orphan adoption, reap authorization and post-fault parent progress. Wait uses the selected image's experimental syscall 3 to park a real Ring 3 parent and resume it with two child statuses. The host verifies a hardware CPL3 #UD, proper error returns, and exact frame recovery. Each positive guest must exit with code 33.
 

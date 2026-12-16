@@ -8,6 +8,7 @@ publish = false
 vm-test = ["dep:bnix-fat32", "dep:bnix-gpt", "dep:bnix-virtio-pci"]
 
 [dependencies]
+bnix-abi = { path = "../crates/bnix-abi" }
 bnix-elf = { path = "../crates/bnix-elf" }
 bnix-initramfs = { path = "../crates/bnix-initramfs" }
 bnix-memory = { path = "../crates/bnix-memory" }
@@ -15,6 +16,7 @@ bnix-lifecycle = { path = "../crates/bnix-lifecycle" }
 bnix-fat32 = { path = "../crates/bnix-fat32", optional = true }
 bnix-gpt = { path = "../crates/bnix-gpt", optional = true }
 bnix-virtio-pci = { path = "../crates/bnix-virtio-pci", optional = true }
+bnix-vfs = { path = "../crates/bnix-vfs", features = ["initramfs"] }
 
 [[bin]]
 name = "bnix-kernel"

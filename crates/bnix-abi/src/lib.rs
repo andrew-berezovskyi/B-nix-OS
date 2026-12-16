@@ -6,6 +6,8 @@
 pub const VERSION: u32 = 1;
 pub const CONSOLE: u64 = 1;
 pub const MAX_WRITE_BYTES: usize = 256;
+pub const MAX_FILE_READ_BYTES: usize = 256;
+pub const FIRST_FILE_DESCRIPTOR: u64 = 16;
 pub const MAX_SPAWN_ARGS: usize = 4;
 pub const WAIT_KIND_SHIFT: u32 = 60;
 
@@ -17,4 +19,8 @@ pub mod syscall {
     pub const SEND: u64 = 5;
     pub const RECEIVE: u64 = 6;
     pub const SPAWN: u64 = 7;
+    pub const FILE_OPEN: u64 = 8;
+    pub const FILE_READ: u64 = 9;
+    pub const FILE_SEEK: u64 = 10;
+    pub const FILE_CLOSE: u64 = 11;
 }

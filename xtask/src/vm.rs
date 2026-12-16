@@ -19,6 +19,7 @@ mod spawn;
 mod spawn_args;
 mod virtio_fat32;
 mod virtio_gpt;
+mod virtio_write;
 mod wait;
 mod wakeup;
 
@@ -47,6 +48,7 @@ pub enum Profile {
     ConsoleRead { hardened: bool },
     Ipc { hardened: bool },
     Spawn { hardened: bool, args: bool },
+    Vfs { hardened: bool },
     NestedSyscall { hardened: bool },
     Smp { hardened: bool },
     ApicIpi { hardened: bool },
@@ -64,6 +66,7 @@ pub enum Profile {
     VirtioGpt(virtio_gpt::Copies),
     VirtioFat32 { corrupt: bool },
     VirtioFlush { readonly: bool },
+    VirtioWrite { reopen: bool },
     ScopedMmio { hardened: bool },
 }
 
@@ -92,6 +95,7 @@ impl Profile {
             Self::Ipc { .. } => "ipc",
             Self::Spawn { args: false, .. } => "spawn",
             Self::Spawn { args: true, .. } => "spawn-args",
+            Self::Vfs { .. } => "vfs",
             Self::NestedSyscall { .. } => "nested-syscall",
             Self::Smp { .. } => "smp",
             Self::ApicIpi { .. } => "apic-ipi",
@@ -109,6 +113,7 @@ impl Profile {
             Self::VirtioGpt(_) => "virtio-gpt",
             Self::VirtioFat32 { .. } => "virtio-fat32",
             Self::VirtioFlush { .. } => "virtio-flush",
+            Self::VirtioWrite { .. } => "virtio-write",
             Self::ScopedMmio { .. } => "scoped-mmio",
         }
     }
@@ -169,6 +174,8 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_VIRTIO_GPT_TEST")
         .env_remove("BNIX_VIRTIO_FAT32_TEST")
         .env_remove("BNIX_VIRTIO_FLUSH_TEST")
+        .env_remove("BNIX_VIRTIO_WRITE_TEST")
+        .env_remove("BNIX_VFS_TEST")
         .env_remove("BNIX_SCOPED_MMIO_TEST")
         .env_remove("BNIX_APIC_IPI_TEST")
         .env_remove("BNIX_APIC_TLB_TEST")
@@ -229,6 +236,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     if matches!(profile, Profile::NestedSyscall { .. }) {
         cargo.env("BNIX_NESTED_SYSCALL_TEST", "1");
     }
+    if matches!(profile, Profile::Vfs { .. }) {
+        cargo.env("BNIX_VFS_TEST", "1");
+    }
     if matches!(profile, Profile::Pci { .. }) {
         cargo.env("BNIX_PCI_TEST", "1");
     }
@@ -257,6 +267,12 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         cargo.env(
             "BNIX_VIRTIO_FLUSH_TEST",
             if readonly { "readonly" } else { "valid" },
+        );
+    }
+    if let Profile::VirtioWrite { reopen } = profile {
+        cargo.env(
+            "BNIX_VIRTIO_WRITE_TEST",
+            if reopen { "reopen" } else { "commit" },
         );
     }
     if matches!(profile, Profile::ScopedMmio { .. }) {
@@ -314,7 +330,11 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     let elf = programs.join("bnix-kernel");
     let init = fs::read(programs.join("bnix-init"))?;
     let shell = fs::read(programs.join("bnix-shell"))?;
-    let archive = initramfs::pack(&[(b"bin/shell", &shell), (b"sbin/init", &init)])?;
+    let archive = initramfs::pack(&[
+        (b"bin/shell", &shell),
+        (b"etc/motd", b"B-nix OS archive file ready\n"),
+        (b"sbin/init", &init),
+    ])?;
     fs::write(profile.output().join("initramfs.bnix"), archive)?;
     let header = Command::new("readelf")
         .args(["-h", "-l", "-W"])
@@ -782,6 +802,35 @@ pub fn test_virtio_flush() -> Result {
     Ok(())
 }
 
+pub fn test_virtio_write() -> Result {
+    let commit = Profile::VirtioWrite { reopen: false };
+    let commit_iso = image(commit)?;
+    let disk = virtio_write::Disk::create(&commit.output())?;
+    test_case_with_disk(
+        commit,
+        &commit_iso,
+        "virtio-write-commit",
+        1,
+        true,
+        256,
+        Some(&disk),
+    )?;
+    disk.verify_committed()?;
+
+    let reopen = Profile::VirtioWrite { reopen: true };
+    let reopen_iso = image(reopen)?;
+    test_case_with_disk(
+        reopen,
+        &reopen_iso,
+        "virtio-write-reopen",
+        1,
+        true,
+        256,
+        Some(&disk),
+    )?;
+    disk.verify_committed()
+}
+
 pub fn test_scoped_mmio() -> Result {
     test_cpu_pair(
         Profile::ScopedMmio { hardened: false },
@@ -828,6 +877,13 @@ pub fn test_ap_wake() -> Result {
     test_apic_pair(
         Profile::ApWake { hardened: false },
         Profile::ApWake { hardened: true },
+    )
+}
+
+pub fn test_vfs() -> Result {
+    test_cpu_pair(
+        Profile::Vfs { hardened: false },
+        Profile::Vfs { hardened: true },
     )
 }
 
@@ -895,6 +951,18 @@ fn test_cpu_pair(baseline: Profile, hardened: Profile) -> Result {
 }
 
 fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory: u32) -> Result {
+    test_case_with_disk(profile, iso, id, cpus, vga, memory, None)
+}
+
+fn test_case_with_disk(
+    profile: Profile,
+    iso: &Path,
+    id: &str,
+    cpus: u8,
+    vga: bool,
+    memory: u32,
+    write_disk: Option<&virtio_write::Disk>,
+) -> Result {
     let output = profile.output();
     let vars = copy_vars(&output, id)?;
     let serial_path = output.join(format!("{id}.serial.log"));
@@ -916,6 +984,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         | Profile::ApQueue { hardened: true }
         | Profile::ApStress { hardened: true }
         | Profile::ApWake { hardened: true }
+        | Profile::Vfs { hardened: true }
         | Profile::SmpLock { hardened: true }
         | Profile::ScopedMmio { hardened: true } => "max",
         Profile::User("address-spaces", _)
@@ -937,6 +1006,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
             | Profile::VirtioGpt(_)
             | Profile::VirtioFat32 { .. }
             | Profile::VirtioFlush { .. }
+            | Profile::VirtioWrite { .. }
     ) {
         let reserve = match profile {
             Profile::PciAssign { open: true }
@@ -944,7 +1014,8 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
             | Profile::VirtioRead { .. }
             | Profile::VirtioGpt(_)
             | Profile::VirtioFat32 { .. }
-            | Profile::VirtioFlush { .. } => ",mem-reserve=1M,pref64-reserve=1M",
+            | Profile::VirtioFlush { .. }
+            | Profile::VirtioWrite { .. } => ",mem-reserve=1M,pref64-reserve=1M",
             Profile::PciAssign { open: false } => ",mem-reserve=0,pref64-reserve=0",
             _ => "",
         };
@@ -998,6 +1069,15 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
             "virtio-blk-pci,bus=pcie.0,addr=0x6,drive=pci-probe,disable-legacy=on",
         ]);
     }
+    if let Profile::VirtioWrite { reopen } = profile {
+        let disk = write_disk.ok_or("missing disposable VirtIO write disk")?;
+        let readonly = if reopen { ",readonly=on" } else { "" };
+        let path = disk.path().to_string_lossy().replace(',', ",,");
+        qemu.args([
+            "-drive",
+            &format!("if=none,id=pci-probe,format=raw,cache=writeback,werror=report,rerror=report{readonly},file={path}"),
+        ]);
+    }
     let qmp = if matches!(
         profile,
         Profile::PciHotplug { attached: true }
@@ -1007,6 +1087,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
             | Profile::VirtioGpt(_)
             | Profile::VirtioFat32 { .. }
             | Profile::VirtioFlush { .. }
+            | Profile::VirtioWrite { .. }
     ) {
         let endpoint = pci_hotplug::Endpoint::create()?;
         qemu.args(["-qmp", &endpoint.qemu_argument()]);
@@ -1041,6 +1122,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
                     | Profile::VirtioGpt(_)
                     | Profile::VirtioFat32 { .. }
                     | Profile::VirtioFlush { .. }
+                    | Profile::VirtioWrite { .. }
             ),
         ) {
             Ok(pci_hotplug::AttachReply::Confirmed) => {}
@@ -1326,6 +1408,7 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::ApQueue { hardened: true }
             | Profile::ApStress { hardened: true }
             | Profile::ApWake { hardened: true }
+            | Profile::Vfs { hardened: true }
             | Profile::SmpLock { hardened: true }
             | Profile::ScopedMmio { hardened: true }
     ) && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
@@ -1383,6 +1466,20 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     }
     if let Profile::VirtioFlush { readonly } = profile {
         return pci_hotplug::virtio_flush_verdict(after_ready, &exceptions, readonly);
+    }
+    if let Profile::VirtioWrite { reopen } = profile {
+        return virtio_write::verdict(after_ready, &exceptions, reopen);
+    }
+    if matches!(profile, Profile::Vfs { .. }) {
+        let mut evidence = after_ready
+            .iter()
+            .copied()
+            .filter(|line| line.starts_with("BNIX_VFS_OK "));
+        let expected = "BNIX_VFS_OK processes=2 roots=distinct file_returns=16 fd_isolation=1 bad_destinations=2 cursor=unchanged reads=verified seek=verified eof=verified close=verified frames=restored";
+        if exceptions.is_empty() && evidence.next() == Some(expected) && evidence.next().is_none() {
+            return Ok(());
+        }
+        return Err("missing exact native file descriptor and frame recovery evidence".into());
     }
     if matches!(profile, Profile::Shell) {
         let frames = before_ready
@@ -1609,7 +1706,7 @@ fn shell_verdict(lines: &[&str], exceptions: &[&str], frames: Option<u64>) -> Re
         || lines
             != [
                 "shell: native command executed",
-                "commands: help, echo TEXT, exit [STATUS]",
+                "commands: help, echo TEXT, cat PATH, exit [STATUS]",
                 "shell: unknown command",
                 "shell: invalid command",
                 &result,

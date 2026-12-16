@@ -55,6 +55,55 @@ pub enum ProcessError {
     InvalidResult,
 }
 
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub struct ReadOnlyFile(u64);
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+impl ReadOnlyFile {
+    pub fn open(path: &str) -> Result<Self, ProcessError> {
+        let result: i64;
+        // SAFETY: The kernel snapshots the immutable path during the call.
+        unsafe {
+            asm!("syscall", inlateout("rax") bnix_abi::syscall::FILE_OPEN => result,
+                in("rdi") path.as_ptr(), in("rsi") path.len(), in("rdx") 0_u64,
+                lateout("rcx") _, lateout("r11") _, options(nostack));
+        }
+        match u64::try_from(result) {
+            Ok(descriptor) if descriptor >= bnix_abi::FIRST_FILE_DESCRIPTOR => Ok(Self(descriptor)),
+            Ok(_) => Err(ProcessError::InvalidResult),
+            Err(_) => Err(ProcessError::Kernel(result)),
+        }
+    }
+
+    pub fn read(&mut self, output: &mut [u8]) -> Result<usize, ProcessError> {
+        let count = output.len().min(bnix_abi::MAX_FILE_READ_BYTES);
+        let result: i64;
+        // SAFETY: The destination remains exclusively borrowed until this
+        // syscall returns, and the kernel validates writable user memory.
+        unsafe {
+            asm!("syscall", inlateout("rax") bnix_abi::syscall::FILE_READ => result,
+                in("rdi") self.0, in("rsi") output.as_mut_ptr(), in("rdx") count,
+                lateout("rcx") _, lateout("r11") _, options(nostack));
+        }
+        match usize::try_from(result) {
+            Ok(read) if read <= count => Ok(read),
+            Ok(_) => Err(ProcessError::InvalidResult),
+            Err(_) => Err(ProcessError::Kernel(result)),
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+impl Drop for ReadOnlyFile {
+    fn drop(&mut self) {
+        // SAFETY: The process owns this descriptor until its one close.
+        unsafe {
+            asm!("syscall", inlateout("rax") bnix_abi::syscall::FILE_CLOSE => _,
+                in("rdi") self.0, lateout("rcx") _, lateout("r11") _, options(nostack));
+        }
+    }
+}
+
 /// Read one byte from the console assigned to the calling process.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn read_console_byte() -> Result<u8, ProcessError> {

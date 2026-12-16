@@ -52,12 +52,14 @@ version = "0.1.0"
 name = "bnix-kernel"
 version = "2.0.0-dev"
 dependencies = [
+ "bnix-abi",
  "bnix-elf",
  "bnix-fat32",
  "bnix-gpt",
  "bnix-initramfs",
  "bnix-lifecycle",
  "bnix-memory",
+ "bnix-vfs",
  "bnix-virtio-pci",
 ]
 
@@ -114,6 +116,9 @@ version = "0.1.0"
 [[package]]
 name = "bnix-vfs"
 version = "0.1.0"
+dependencies = [
+ "bnix-initramfs",
+]
 
 [[package]]
 name = "bnix-virtio-block"

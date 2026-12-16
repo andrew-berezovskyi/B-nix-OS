@@ -3,14 +3,23 @@
 use crate::{Coverage, Layout, Rect, damage::Damage};
 
 pub const MAX_WINDOWS: usize = 32;
+pub const MAX_CLIENTS: usize = 16;
 
 /// Local identity within one stack. Removed identities are never recycled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WindowId(u64);
 
+/// Local, non-recycled client identity. Bind it to an authenticated endpoint
+/// in the compositor before authorizing client requests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClientId(u64);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StackError {
     Capacity,
+    ClientCapacity,
+    UnknownClient,
+    ForeignWindow,
     IdentityExhausted,
     EmptyBounds,
     Unknown,
@@ -22,6 +31,7 @@ pub struct Window {
     pub id: WindowId,
     pub bounds: Rect,
     pub visible: bool,
+    owner: Option<ClientId>,
 }
 
 pub struct WindowStack {
@@ -29,6 +39,8 @@ pub struct WindowStack {
     windows: [Window; MAX_WINDOWS],
     count: usize,
     next_id: u64,
+    clients: [Option<ClientId>; MAX_CLIENTS],
+    next_client: u64,
     focused: Option<WindowId>,
     damage: Damage,
 }
@@ -44,12 +56,15 @@ impl WindowStack {
                 height: 0,
             },
             visible: false,
+            owner: None,
         };
         Self {
             output: (output.width, output.height),
             windows: [empty; MAX_WINDOWS],
             count: 0,
             next_id: 1,
+            clients: [None; MAX_CLIENTS],
+            next_client: 1,
             focused: None,
             damage: Damage::new(output),
         }
@@ -99,7 +114,79 @@ impl WindowStack {
         self.damage.clear();
     }
 
+    pub fn connect_client(&mut self) -> Result<ClientId, StackError> {
+        let slot = self
+            .clients
+            .iter()
+            .position(Option::is_none)
+            .ok_or(StackError::ClientCapacity)?;
+        let id = ClientId(self.next_client);
+        self.next_client = self
+            .next_client
+            .checked_add(1)
+            .ok_or(StackError::IdentityExhausted)?;
+        self.clients[slot] = Some(id);
+        Ok(id)
+    }
+
+    /// Remove every owned window in one pass, retain survivor order and
+    /// choose fallback focus only after all affected windows are gone.
+    pub fn disconnect_client(&mut self, client: ClientId) -> Result<usize, StackError> {
+        let slot = self.client_slot(client)?;
+        self.clients[slot] = None;
+        let mut survivor_count = 0;
+        let mut lost_focus = false;
+        for index in 0..self.count {
+            let window = self.windows[index];
+            if window.owner == Some(client) {
+                self.mark_visible(window);
+                lost_focus |= self.focused == Some(window.id);
+            } else {
+                self.windows[survivor_count] = window;
+                survivor_count += 1;
+            }
+        }
+        let removed = self.count - survivor_count;
+        self.count = survivor_count;
+        if lost_focus {
+            self.restore_focus();
+        }
+        Ok(removed)
+    }
+
+    /// Verify a request's client identity and window ownership before using
+    /// the compositor's trusted window mutation methods.
+    pub fn authorize(&self, client: ClientId, window: WindowId) -> Result<(), StackError> {
+        self.client_slot(client)?;
+        let window = self.windows[self.index(window)?];
+        if window.owner != Some(client) {
+            return Err(StackError::ForeignWindow);
+        }
+        Ok(())
+    }
+
+    pub fn insert_owned(&mut self, client: ClientId, bounds: Rect) -> Result<WindowId, StackError> {
+        self.client_slot(client)?;
+        self.insert_window(Some(client), bounds)
+    }
+
+    fn client_slot(&self, client: ClientId) -> Result<usize, StackError> {
+        self.clients
+            .iter()
+            .position(|entry| *entry == Some(client))
+            .ok_or(StackError::UnknownClient)
+    }
+
+    /// Insert a compositor-owned window with no client authority.
     pub fn insert(&mut self, bounds: Rect) -> Result<WindowId, StackError> {
+        self.insert_window(None, bounds)
+    }
+
+    fn insert_window(
+        &mut self,
+        owner: Option<ClientId>,
+        bounds: Rect,
+    ) -> Result<WindowId, StackError> {
         if self.count == MAX_WINDOWS {
             return Err(StackError::Capacity);
         }
@@ -115,6 +202,7 @@ impl WindowStack {
             id,
             bounds,
             visible: true,
+            owner,
         };
         self.count += 1;
         self.damage.mark(bounds);
