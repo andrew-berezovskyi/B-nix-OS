@@ -29,3 +29,11 @@ The current slice has host and bare-metal compile evidence. QEMU presentation is
 1. Have the lead register the crate in the workspace and CI. From the repository root, run `cargo test --locked -p bnix-render` and `cargo build --locked -p bnix-render --target x86_64-unknown-none`.
 2. Develop a bounded damage tracker with old/new bounds for moved and resized surfaces. Test disjoint, overlapping, off-screen, and capacity-limit cases.
 3. When native prerequisites pass, exercise software composition through a checked Ring 3 display contract and verify guest pixels in QEMU.
+
+## D-502 bounded damage tracking
+
+This checkpoint follows `95a6540`. `crates/bnix-render/src/damage.rs` tracks up to 16 distinct clipped rectangles. Moving or resizing a window marks both old and new bounds. Overflow keeps the damage conservative by replacing pending rectangles with full-output coverage. Empty and off-screen rectangles are ignored, and an exact duplicate consumes no additional slot. Overlap is permitted, so a consumer must reconstruct each damaged region before blending its layers.
+
+The D-501 standalone WSL commands were repeated against D-502 using Rust 1.88.0. Formatting, strict Clippy on both targets and the `x86_64-unknown-none` build exited 0. All 10 host tests passed, including four new checks for clipped old/new bounds, ignored positions and duplicates, overflow plus reset, and full-output invalidation. The full log and target directory are under `target/desktop-d502/` in this worktree. No guest QEMU run was performed for this host-independent slice.
+
+Next, define an experimental GUI message framing contract with the lead and validate it in a freestanding parser before a native IPC integration. Keep user buffer ownership under the shared-memory contract.
