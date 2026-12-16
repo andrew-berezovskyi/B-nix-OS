@@ -23,6 +23,13 @@ use crate::{
 
 use super::{SizingConfig, wait_hotplug};
 
+#[path = "pci_read_blocks.rs"]
+mod blocks;
+
+#[path = "pci_read_fat32.rs"]
+mod fat32;
+pub(crate) use fat32::probe_hotplug_virtio_fat32;
+
 #[path = "pci_read_gpt.rs"]
 mod gpt;
 pub(crate) use gpt::probe_hotplug_virtio_gpt;
@@ -32,7 +39,7 @@ mod queue;
 use queue::{BYTES, QUEUE_SIZE, RequestQueue};
 
 const LBA: u64 = 7;
-const FIXTURE_BLOCK_COUNT: u64 = 4096;
+const SECTOR_FIXTURE_BLOCKS: u64 = 4096;
 const RESET_ATTEMPTS: NonZeroU16 = NonZeroU16::new(64).unwrap();
 type Payload = [u8; BYTES];
 
@@ -219,13 +226,14 @@ fn run_workload<T>(
             serial::line(format_args!("VirtIO initialization: {error:?}"));
             "initialization failed"
         })?;
-    if reader.block_config().block_count() != FIXTURE_BLOCK_COUNT {
-        return Err("unexpected fixture geometry");
-    }
+
     operation(&mut reader)
 }
 
 fn read_sector(reader: &mut Reader<'_, ReadBus<'_>>) -> Result<Payload, &'static str> {
+    if reader.block_config().block_count() != SECTOR_FIXTURE_BLOCKS {
+        return Err("unexpected sector fixture geometry");
+    }
     let mut data = [0; BYTES];
     let bytes = reader.read(LBA..LBA + 1, &mut data).map_err(|error| {
         serial::line(format_args!("VirtIO transfer: {error:?}"));

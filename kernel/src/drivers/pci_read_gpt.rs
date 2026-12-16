@@ -1,16 +1,18 @@
 //! Read-only GPT discovery over one temporary native VirtIO queue.
 
-use alloc::vec::Vec;
 use bnix_gpt::{
-    Error as GptError, Geometry,
+    Error as GptError,
     block::{self, BlockDevice, Copies, CopyError, DiscoveryError, partition::PartitionDevice},
 };
-use bnix_virtio_pci::read::{Error as ReadError, Reader};
-use core::ops::Range;
+use bnix_virtio_pci::read::Reader;
 
-use super::{BYTES, FIXTURE_BLOCK_COUNT, FrameAllocator, ReadBus, Tables, probe, serial};
+use super::{
+    BYTES, FrameAllocator, ReadBus, Tables,
+    blocks::{GptScratch, NativeBlocks},
+    probe, serial,
+};
 
-const ARRAY_BYTES: usize = 128 * 128;
+const GPT_FIXTURE_BLOCKS: u64 = 4096;
 const FIRST: u64 = 64;
 const LAST: u64 = 255;
 const RELATIVE: u64 = 7;
@@ -72,32 +74,16 @@ pub(crate) unsafe fn probe_hotplug_virtio_gpt(
     }
 }
 
-fn discover(reader: &mut Reader<'_, ReadBus<'_>>, expected: Expected) -> Result<u16, &'static str> {
-    let config = reader.block_config();
-    let first_block = config
-        .read(0..1)
-        .map_err(|_| "fixture block size unavailable")?;
-    let geometry = Geometry::new(first_block.bytes(), config.block_count())
-        .map_err(|_| "invalid GPT geometry")?;
-    if geometry.block_count() != FIXTURE_BLOCK_COUNT || geometry.block_bytes() as usize != BYTES {
-        return Err("unexpected GPT fixture geometry");
-    }
-    let mut parent = NativeBlocks {
-        reader,
-        geometry,
-        reads: 0,
-    };
-    let mut header = [0; BYTES];
-    let mut primary = array_buffer()?;
-    let mut backup = array_buffer()?;
-
-    let result = block::discover(&mut parent, &mut header, &mut primary, &mut backup);
+fn discover(reader: &mut Reader<'_, ReadBus<'_>>, expected: Expected) -> Result<u64, &'static str> {
+    let mut parent = NativeBlocks::new(reader, GPT_FIXTURE_BLOCKS)?;
+    let mut scratch = GptScratch::new()?;
+    let result = scratch.discover(&mut parent);
     let discovered = match result {
         Ok(table) => table,
         Err(DiscoveryError::BothInvalid {
             primary: CopyError::Format(GptError::HeaderCrc),
             backup: CopyError::Format(GptError::HeaderCrc),
-        }) if expected == Expected::Reject && parent.reads == 2 => return Ok(parent.reads),
+        }) if expected == Expected::Reject && parent.reads() == 2 => return Ok(parent.reads()),
         Err(error) => {
             serial::line(format_args!("GPT discovery: {error:?}"));
             return Err("GPT copy validation differs");
@@ -133,7 +119,7 @@ fn discover(reader: &mut Reader<'_, ReadBus<'_>>, expected: Expected) -> Result<
     }
 
     let mut data = [0; BYTES];
-    let before_partition = parent.reads;
+    let before_partition = parent.reads();
     {
         let mut view =
             PartitionDevice::new(&mut parent, partition).map_err(|_| "invalid partition view")?;
@@ -162,49 +148,8 @@ fn discover(reader: &mut Reader<'_, ReadBus<'_>>, expected: Expected) -> Result<
         Expected::Backup => 35,
         Expected::Reject => return Err("damaged GPT was accepted"),
     };
-    if parent.reads != before_partition + 1 || parent.reads != expected_reads {
+    if parent.reads() != before_partition + 1 || parent.reads() != expected_reads {
         return Err("unexpected physical sector count");
     }
-    Ok(parent.reads)
-}
-
-fn array_buffer() -> Result<Vec<u8>, &'static str> {
-    let mut buffer = Vec::new();
-    buffer
-        .try_reserve_exact(ARRAY_BYTES)
-        .map_err(|_| "GPT scratch allocation failed")?;
-    buffer.resize(ARRAY_BYTES, 0);
-    Ok(buffer)
-}
-
-struct NativeBlocks<'borrow, 'configuration, 'dma> {
-    reader: &'borrow mut Reader<'configuration, ReadBus<'dma>>,
-    geometry: Geometry,
-    reads: u16,
-}
-
-impl BlockDevice for NativeBlocks<'_, '_, '_> {
-    type Error = ReadError<&'static str>;
-
-    fn geometry(&self) -> Geometry {
-        self.geometry
-    }
-
-    fn read_blocks(&mut self, lbas: Range<u64>, data: &mut [u8]) -> Result<usize, Self::Error> {
-        let sectors = lbas.end.saturating_sub(lbas.start);
-        if sectors == 0
-            || lbas.end > self.geometry.block_count()
-            || sectors > (ARRAY_BYTES / BYTES) as u64
-            || data.len() != sectors as usize * BYTES
-        {
-            return Err(ReadError::BufferLength);
-        }
-        for (lba, sector) in lbas.zip(data.chunks_exact_mut(BYTES)) {
-            if self.reader.read(lba..lba + 1, sector)? != BYTES {
-                return Err(ReadError::BufferLength);
-            }
-            self.reads += 1;
-        }
-        Ok(data.len())
-    }
+    Ok(parent.reads())
 }
