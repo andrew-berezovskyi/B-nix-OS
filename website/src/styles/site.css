@@ -73,8 +73,9 @@ code { font-size: .91em; overflow-wrap: anywhere; }
 .skip-link:focus { transform: none; }
 .site-header { border-bottom: 1px solid var(--rule); }
 .header-grid { display: grid; grid-template-columns: auto 1fr auto; align-items: center; min-height: 4.6rem; gap: 1.3rem; }
-.wordmark { color: var(--text); text-decoration: none; font-size: 1.4rem; line-height: 1; letter-spacing: -.055em; font-weight: 800; white-space: nowrap; }
-.wordmark span { font-weight: 590; }
+.wordmark { display: inline-flex; align-items: center; gap: .46rem; color: var(--text); text-decoration: none; font-size: 1.4rem; line-height: 1; letter-spacing: -.055em; font-weight: 800; white-space: nowrap; }
+.wordmark b { font-weight: 590; margin-inline-start: .12em; }
+.brand-mark { display: inline-block; flex: none; height: 1.15em; width: .79em; background-color: currentColor; mask: var(--mark-source) center / contain no-repeat; }
 .primary-nav { display: flex; justify-content: center; flex-wrap: wrap; column-gap: clamp(.8rem, 2.25vw, 2.4rem); }
 .primary-nav a { color: var(--muted); font-size: .86rem; font-weight: 700; text-decoration: none; padding: .6rem 0; }
 .primary-nav a:hover, .primary-nav a[aria-current="page"] { color: var(--text); text-decoration: underline; }
@@ -84,8 +85,9 @@ code { font-size: .91em; overflow-wrap: anywhere; }
 .stage { display: inline-flex; align-items: center; gap: .48rem; padding-bottom: .3rem; font: 600 .74rem/1.4 var(--mono); text-transform: uppercase; letter-spacing: .08em; text-decoration: none; }
 .stage:hover { text-decoration: underline; }
 .stage > span, .console-state i { width: .46rem; height: .46rem; border-radius: 50%; background: currentColor; display: inline-block; }
-.hero h1 { margin: 1rem 0 1.45rem; font-size: clamp(4rem, 8.7vw, 8rem); line-height: .96; letter-spacing: -.081em; white-space: nowrap; }
-.hero h1 span { color: var(--muted); font-weight: 560; }
+.hero h1 { display: flex; align-items: center; gap: .16em; margin: 1rem 0 1.45rem; font-size: clamp(3.7rem, 7.5vw, 7.5rem); line-height: .96; letter-spacing: -.081em; white-space: nowrap; }
+.hero h1 .brand-mark { height: .98em; width: .68em; }
+.hero h1 b { color: var(--muted); font-weight: 560; margin-inline-start: .11em; }
 .lede { color: var(--text); font-size: clamp(1.18rem, 1.85vw, 1.62rem); line-height: 1.46; font-weight: 610; letter-spacing: -.025em; max-width: 33ch; }
 .hero-note { color: var(--muted); max-width: 48ch; margin-top: 1.15rem; }
 .actions { display: flex; align-items: center; flex-wrap: wrap; gap: .7rem; margin-top: 2rem; }
@@ -138,6 +140,11 @@ thead th { color: var(--muted); font-size: .75rem; letter-spacing: .045em; }
 .state-blocked { color: var(--error); }
 .link-list { list-style: none; padding: 0; margin: 0; }
 .link-list li + li { margin-top: .45rem; }
+.doc-filter { display: grid; gap: .35rem; margin-bottom: 1.1rem; max-width: 24rem; }
+.doc-filter label { color: var(--text); font-weight: 700; }
+.doc-filter input { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--interactive-border); border-radius: .35rem; padding: .48rem .7rem; min-width: 0; }
+.doc-filter p { margin: 0; font-size: .85rem; }
+.doc-filter p:empty { display: none; }
 .code-block { background: var(--panel); border: 1px solid var(--rule); border-radius: .38rem; margin-block: 1.1rem; min-width: 0; }
 .code-toolbar { display: flex; align-items: center; justify-content: space-between; color: var(--muted); padding: .52rem .75rem; border-bottom: 1px solid var(--rule); font: .73rem/1.4 var(--mono); }
 .code-toolbar button { border: 1px solid var(--interactive-border); border-radius: .25rem; color: var(--text); background: transparent; padding: .2rem .45rem; }
@@ -151,7 +158,7 @@ thead th { color: var(--muted); font-size: .75rem; letter-spacing: .045em; }
 .footer-grid nav a { color: var(--text); }
 @media (max-width: 800px) {
   .hero { gap: 2.5rem; grid-template-columns: 1fr; }
-  .hero h1 { font-size: clamp(4.2rem, 15vw, 7rem); }
+  .hero h1 { font-size: clamp(3.4rem, 12vw, 7rem); }
   .home-section { gap: 2rem; }
 }
 @media (max-width: 660px) {
@@ -165,7 +172,7 @@ thead th { color: var(--muted); font-size: .75rem; letter-spacing: .045em; }
   .stack li { grid-template-columns: 1fr; gap: .25rem; }
 }
 @media (max-width: 370px) {
-  .hero h1 { font-size: clamp(3.2rem, 17vw, 4.2rem); }
+  .hero h1 { font-size: clamp(2.55rem, 11.6vw, 3.4rem); }
   .footer-grid nav { grid-template-columns: repeat(2, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {

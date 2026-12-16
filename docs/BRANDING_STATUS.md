@@ -1,29 +1,23 @@
 # Branding and publication status
 
-Use [BRANDING_SPEC.md](BRANDING_SPEC.md) for approved presentation requirements and [STATUS.md](STATUS.md) for kernel acceptance evidence. Branding work is separated from the kernel on `codex/branding-site`, based on paging commit `dad03f6`. The kernel changes were merged and verified before website integration.
+The [branding specification](BRANDING_SPEC.md) incorporates the final approved leaf. See [brand guidelines](BRAND_GUIDELINES.md) for usage and the [asset inventory](../branding/README.md) for export commands.
 
-| Area | Status |
+| Area | Evidence and current state |
 | --- | --- |
-| Repository audit and coordination | Complete. The default branch is `main`, existing kernel CI was retained, and no public releases were present at the initial audit. |
-| Guidelines and temporary assets | Sources and PNG exports exist. The Silver Birch palette, temporary wordmark, favicon, and social artwork are documented. The repository's Social Preview has not been uploaded. |
-| README and public infrastructure | Draft files are in the checkpoint branch. GitHub description, topics and Discussions were configured. Categories and private vulnerability reporting still need verification. |
-| Website | Eleven Astro pages are authored. Type checking passed. ESLint is blocked on TypeScript parser configuration and the production build has not run. |
-| Deployment | The GitHub Pages source is set to GitHub Actions. The website workflow is unverified, and the site has not been deployed. |
-| Approved logo | Pending owner artwork. The site references working temporary assets and does not reference missing final exports. |
-| Public binaries | The GitHub API returned zero published releases. The draft release workflow is authored and has not run against a real draft. |
+| Approved logo | The original PNG is preserved. The approved asymmetrical leaf is traced as a Bézier SVG with a transparent central vein. Four approved colorways and standalone, horizontal, and stacked SVGs are available. |
+| Asset package | Includes 40 transparent icon PNGs, SVG/PNG/ICO favicons, light and dark interface assets for boot, system menu, taskbar, Dock, and installer, a GitHub banner, and a 1280 × 640 preview used for website Open Graph. Interface assets are prepared for future kernel and desktop integration. |
+| Repository presentation | The README and website use the final leaf. The GitHub description, topics, Discussions with default categories, and private vulnerability reporting were verified. |
+| Website | Eleven static pages under the GitHub Pages project subpath. The site reads milestone status from the kernel documentation and the downloads index from GitHub Releases. |
+| GitHub repository Social Preview | The upload still requires an authenticated repository settings browser session for the approved account. The available browser showed a signed-out 404. Use the prepared `branding/social/preview.png`. |
+| Public binaries | Release synchronization returned zero published releases. The manual workflow targets an existing draft. Upload into a real draft remains unverified. |
+| Performance | Lighthouse is a target per the specification. See the [handoff](RESUME.md) for publication and remaining checks. |
 
-## Checkpoint verification
+## Verification
 
-| Check | Observed result |
+| Command or check | Observed result |
 | --- | --- |
-| `npm install --save-dev --save-exact @types/node@24 --no-fund --cache ../npm-cache` | Exit 0. npm reported zero vulnerabilities after the pinned `css-what` override. |
-| `npm run sync:releases` | Exit 0. Recorded zero published releases. |
-| `npm run export:social` with local headless Chrome | Exit 0. Generated the 1280 × 640 preview PNG and 32 × 32 favicon PNG. |
-| `npm run check` | Exit 0. 26 files, zero errors, warnings, and hints. |
-| `npm run lint` | Exit 1. The active ESLint configuration treated TypeScript and Astro frontmatter as plain JavaScript, resulting in seven parse errors. |
-| `npm run build`, `npm run check:links`, `npm test`, and Lighthouse | Not run. The chained local verification stopped at lint. |
-| Website publication | Not performed. The checkpoint is for the development branch only. |
-
-## Resume
-
-Start with [RESUME.md](RESUME.md). Read [WEBSITE.md](WEBSITE.md) for the intended commands and [BRAND_GUIDELINES.md](BRAND_GUIDELINES.md) for the asset inventory and replacement process.
+| `npm run lint`, `npm run check`, `npm run build` | Exit 0. Astro checked 28 files with zero diagnostics and built 11 pages. |
+| `npm run check:links` | Exit 0. Validated 296 local links and assets. |
+| `npm test` | Exit 0. Nine Chromium tests passed. Coverage includes 390, 768, 1440 and 1920 px, light and dark accessibility smoke tests, keyboard navigation, theming, and documentation filtering. |
+| `npm run export:brand`, `node scripts/verify-brand.mjs` | Exit 0. Validated 40 transparent PNGs, seven ICO layers, transparent vein samples, and 98.25% silhouette overlap with the approved source. |
+| Visual comparison | Inspected the raster and vector together and checked the 16–64 px marks in light and dark themes. The original silhouette is used at all sizes. The verifier generates `website/test-results/brand/comparison.png`. |

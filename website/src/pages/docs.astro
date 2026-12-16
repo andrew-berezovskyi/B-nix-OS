@@ -19,7 +19,13 @@ const install = "sudo apt-get install build-essential binutils ca-certificates c
         <p>Stop the VM with Ctrl+C. See the <a href={source("docs/TESTING.md")}>canonical testing guide</a> for firmware overrides, ISO output and complete test commands.</p>
       </div>
     </section>
-    <section class="section-row"><h2>Developer references</h2><div><ul class="link-list">
+    <section class="section-row"><h2>Developer references</h2><div>
+      <div class="doc-filter" role="search" aria-label="Documentation index" data-doc-filter hidden>
+        <label for="doc-filter">Filter documentation links</label>
+        <input id="doc-filter" type="search" />
+        <p role="status" aria-atomic="true"></p>
+      </div>
+      <ul class="link-list" data-doc-index>
       <li><a href={source("docs/SPEC.md")}>Operating system specification</a></li><li><a href={source("docs/ARCHITECTURE.md")}>Architecture and virtual memory layout</a></li>
       <li><a href={source("docs/ABI.md")}>ABI and serial test protocol</a></li><li><a href={source("docs/DECISIONS.md")}>Architecture decisions</a></li>
       <li><a href={source("docs/DEPENDENCIES.md")}>Pinned dependencies</a></li><li><a href={source("CONTRIBUTING.md")}>Contribution workflow</a></li>
@@ -30,10 +36,28 @@ const install = "sudo apt-get install build-essential binutils ca-certificates c
       <p>If a VM test fails, inspect its serial, QEMU, and result logs under <code>target/bnix/&lt;profile&gt;/</code>. Attach the profile and logs when opening an issue.</p>
       <a class="text-link" href={page("system-requirements")}>Verified VM profiles →</a>
     </div></section>
-    <section class="section-row"><h2>Verification and policy</h2><div><ul class="link-list">
+    <section class="section-row"><h2>Verification and policy</h2><div><ul class="link-list" data-doc-index>
       <li><a href={source("docs/STATUS.md")}>Status and test evidence</a></li><li><a href={source("docs/HARDWARE.md")}>Hardware profile</a></li>
       <li><a href={source("docs/PERFORMANCE.md")}>Performance measurement</a></li><li><a href={source("SECURITY.md")}>Security reporting</a></li>
       <li><a href={source("docs/BRAND_GUIDELINES.md")}>Brand guidelines</a></li><li><a href={source("docs/RELEASE.md")}>Release policy</a></li>
     </ul></div></section>
   </div>
 </Layout>
+<script>
+  const filter = document.querySelector<HTMLElement>("[data-doc-filter]");
+  const input = filter?.querySelector("input");
+  const status = filter?.querySelector('[role="status"]');
+  if (filter && input && status) {
+    const entries = [...document.querySelectorAll<HTMLElement>("[data-doc-index] li")];
+    filter.hidden = false;
+    input.addEventListener("input", () => {
+      const term = input.value.trim().toLowerCase();
+      let visible = 0;
+      for (const entry of entries) {
+        entry.hidden = !entry.textContent?.toLowerCase().includes(term);
+        if (!entry.hidden) visible += 1;
+      }
+      status.textContent = term ? `${visible} matching documentation links` : "";
+    });
+  }
+</script>

@@ -3,7 +3,15 @@ name: Rust kernel and UEFI smoke
 on:
   push:
     branches: [main, 'feature/**', 'codex/**']
+    paths-ignore: &presentation_paths
+      - 'website/**'
+      - 'branding/**'
+      - 'README.md'
+      - 'docs/BRAND*.md'
+      - 'docs/WEBSITE.md'
+      - '.github/workflows/website.yml'
   pull_request:
+    paths-ignore: *presentation_paths
 
 permissions:
   contents: read

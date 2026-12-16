@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="branding/logos/wordmark.svg" alt="B-nix OS" width="320">
+  <img src="branding/logos/horizontal.svg" alt="B-nix OS" width="320">
 </p>
 
 <p align="center">An independent x86-64 operating system in development, with its own Rust kernel.</p>
@@ -37,7 +37,8 @@ flowchart TD
 | --- | --- |
 | x86-64 UEFI boot and COM1 | Verified in QEMU |
 | Physical frame allocation and NX/W^X paging | Verified in QEMU |
-| Guarded stacks and kernel heap | In progress |
+| Guarded BSP and exception stacks | Verified in QEMU |
+| Kernel heap | In progress |
 | Ring 3, storage, networking and desktop | Planned |
 | Linux and Windows application compatibility | Long-term research |
 

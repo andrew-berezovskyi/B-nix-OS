@@ -8,7 +8,7 @@ import { currentMilestone, page, source } from "../data/project";
       {currentMilestone && (
         <a class="stage" href={page("roadmap")}><span aria-hidden="true"></span> {currentMilestone.id} in development</a>
       )}
-      <h1>B-nix <span>OS</span></h1>
+      <h1><i class="brand-mark" aria-hidden="true"></i><span>B-nix <b>OS</b></span></h1>
       <p class="lede">An independent x86-64 operating system built around its own modular Rust kernel.</p>
       <p class="hero-note">The current development build boots in QEMU. Memory protection and exception handling are verified in the virtual machine.</p>
       <div class="actions">

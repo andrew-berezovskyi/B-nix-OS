@@ -7,7 +7,7 @@ const { code, label = "Shell" } = Astro.props;
     <span>{label}</span>
     <button type="button" hidden>Copy code</button>
   </div>
-  <pre><code>{code}</code></pre>
+  <pre tabindex="0" aria-label={label + " commands"}><code>{code}</code></pre>
   <span class="sr-only" role="status"></span>
 </div>
 <script>

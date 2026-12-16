@@ -34,16 +34,17 @@ const socialImage = new URL(asset("preview.png"), Astro.site);
     <meta property="og:image" content={socialImage} />
     <meta property="og:image:width" content="1280" />
     <meta property="og:image:height" content="640" />
-    <meta property="og:image:alt" content="B-nix OS wordmark on a graphite background" />
+    <meta property="og:image:alt" content="B-nix OS wordmark and silver birch leaf on a graphite background" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="icon" href={asset("favicon.svg")} type="image/svg+xml" />
     <link rel="icon" href={asset("favicon.png")} type="image/png" sizes="32x32" />
+    <link rel="icon" href={asset("favicon.ico")} sizes="16x16 24x24 32x32 48x48 64x64 128x128 256x256" />
   </head>
-  <body>
+  <body style={`--mark-source:url('${asset("birch-leaf.svg")}')`}>
     <a class="skip-link" href="#main-content">Skip to content</a>
     <header class="site-header">
       <div class="shell header-grid">
-        <a class="wordmark" href={page()} aria-label="B-nix OS home">B-nix <span>OS</span></a>
+        <a class="wordmark" href={page()} aria-label="B-nix OS home"><i class="brand-mark" aria-hidden="true"></i><span>B-nix <b>OS</b></span></a>
         <nav class="primary-nav" aria-label="Main navigation">
           {headerRoutes.map(([target, label]) => (
             <a href={page(target)} aria-current={slug === target ? "page" : undefined}>{label}</a>
@@ -61,7 +62,7 @@ const socialImage = new URL(asset("preview.png"), Astro.site);
     <footer class="site-footer">
       <div class="shell footer-grid">
         <div>
-          <a class="wordmark" href={page()}>B-nix <span>OS</span></a>
+          <a class="wordmark" href={page()}><i class="brand-mark" aria-hidden="true"></i><span>B-nix <b>OS</b></span></a>
           <p>Independent x86-64 operating system.</p>
           <a class="text-link" href={repo}>GitHub repository <span aria-hidden="true">↗</span></a>
         </div>

@@ -2,10 +2,10 @@ name: Website build and Pages
 
 on:
   pull_request:
-    paths: ["website/**", "branding/**", "docs/**", ".github/workflows/website.yml"]
+    paths: ["website/**", "branding/**", "docs/STATUS.md", "docs/CHANGELOG.md", ".github/workflows/website.yml"]
   push:
     branches: [main, "codex/**"]
-    paths: ["website/**", "branding/**", "docs/**", ".github/workflows/website.yml"]
+    paths: ["website/**", "branding/**", "docs/STATUS.md", "docs/CHANGELOG.md", ".github/workflows/website.yml"]
   release:
     types: [published]
   workflow_dispatch:
@@ -47,6 +47,7 @@ jobs:
           npm run check:links
       - run: npx playwright install --with-deps chromium
       - run: npm test
+      - run: node scripts/verify-brand.mjs
       - name: Upload browser test evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

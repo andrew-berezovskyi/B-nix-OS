@@ -2,25 +2,31 @@
 
 ## Name and voice
 
-Use **B-nix OS** in titles, navigation and prose. Describe it as an independent x86-64 operating system in development. Explain the Rust kernel and verified capabilities directly. Use English for public presentation. The operating system still plans multilingual support. Read [BRANDING_SPEC.md](BRANDING_SPEC.md) for the approved direction.
+Use **B-nix OS** in titles, navigation and prose. Describe it as an independent x86-64 operating system in development. Use direct English descriptions of verified capabilities. The operating system itself still plans multilingual support.
 
-## Temporary identity
+## Approved mark
 
-The final artwork is owner-supplied. The approved direction combines the Latin B and a restrained birch reference. The current typographic identity is temporary and makes no claim to be the final mark.
+The standalone mark is an asymmetrical silver birch leaf with a serrated contour, curved central vein, and stem. The central vein is transparent negative space, including in the white variant. The leaf stands on its own. Its silhouette and orientation are fixed.
 
-| Asset | Canonical source | Use |
-| --- | --- | --- |
-| Wordmark | [wordmark.svg](../branding/logos/wordmark.svg) | Primary repository presentation |
-| Typographic favicon | [favicon.svg](../branding/icons/favicon.svg) and [favicon.png](../branding/icons/favicon.png) | Browser tabs and PNG fallback |
-| Social artwork | [preview.svg](../branding/social/preview.svg) and [preview.png](../branding/social/preview.png) | GitHub Social Preview and Open Graph, 1280 × 640 |
+| Asset | Source or exports |
+| --- | --- |
+| Original approval image | [approved-logo.png](../branding/source/approved-logo.png) |
+| Standalone master | [birch-leaf.svg](../branding/logos/birch-leaf.svg) |
+| Horizontal and stacked | [Horizontal](../branding/logos/horizontal.svg) · [Stacked](../branding/logos/stacked.svg) |
+| Color variants | [Black](../branding/logos/birch-leaf-black.svg) · [White](../branding/logos/birch-leaf-white.svg) · [Birch Sage](../branding/logos/birch-leaf-birch-sage.svg) · [Birch Mist](../branding/logos/birch-leaf-birch-mist.svg) |
+| Transparent raster exports | [Standalone PNGs](../branding/exports/png/) · [Lockup PNGs](../branding/exports/lockups/) |
+| Favicons | [SVG](../branding/icons/favicon.svg) · [ICO](../branding/icons/favicon.ico) |
+| Repository and website | [GitHub banner](../branding/banners/github.png) · [Social and Open Graph artwork](../branding/social/preview.png) |
+| OS integration | [Boot, system menu, taskbar, Dock, and installer](../branding/system/) · [Asset inventory](../branding/README.md) |
 
-Keep clear space around the wordmark of at least half the height of the capital B. Use the full wordmark at 112 CSS pixels wide or larger. Use the square typographic favicon at 16 pixels and above, and review its final replacement at both 16 and 32 pixels. Keep proportions fixed. Do not add effects, decorative outlines, unapproved colors, or artwork implying an approved logo.
+## Spacing and placement
 
-## Replacing the wordmark
+Reserve clear space of at least one eighth of the leaf height around the mark or lockup. Measure from visible artwork and keep clear space when adding a background. The minimum standalone display size is 16 px in a square asset slot. Use at least 120 px width for the horizontal lockup and 88 px width for the stacked lockup. Prefer the standalone mark in narrow UI positions.
 
-1. Review the supplied source and confirm permission to distribute it. Verify the artwork on light and dark surfaces and at favicon sizes.
-2. Replace `branding/logos/wordmark.svg` with the approved horizontal lockup, or add explicit variants and update the README and site header/footer together. Keep alternative text **B-nix OS**.
-3. Replace `branding/icons/favicon.svg`. Update `branding/social/preview.svg` with the approved mark and export PNGs using `npm run export:social` from `website/`. The website copies from `branding/` at build time. Upload the same 1280 × 640 PNG in the GitHub repository Social Preview setting.
-4. Add final black, white, stacked, standalone, theme and PNG variants as approved. Application icons and the boot logo belong to their relevant OS milestones. Update the asset inventory and verify type checking, links, rendering, and theme contrast.
+Use Carbon Black on light backgrounds and Pure White on dark backgrounds. Birch Sage and Birch Mist suit dark surfaces where their contrast remains clear. Pair the approved wordmark with the mark using the supplied lockups.
 
-Use the [Silver Birch tokens](DESIGN_SYSTEM.md). Keep a single canonical source per asset and treat PNGs as exports.
+## Incorrect use
+
+Avoid enclosing the leaf in a mandatory badge, rotating or mirroring the mark, stretching the contours, rounding the serrations, filling the vein, adding shadows or outlines, and setting the mark against busy or low-contrast backgrounds. Use the approved wordmark spelling and avoid attaching slogans.
+
+The [approved specification](BRANDING_SPEC.md) records the final decision. The [design system](DESIGN_SYSTEM.md) defines the Silver Birch palette.

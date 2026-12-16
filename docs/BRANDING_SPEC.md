@@ -49,13 +49,9 @@ The primary and only public presentation language of the repository, website, do
 
 ## 4. Logo identity
 
-The approved logo direction combines the Latin letter B with a birch tree, birch leaf, birch bark or another carefully abstracted birch-related element. The name originates from the founder's surname Berezovskyi (Березовський).
+The approved official mark is a standalone asymmetrical silver birch leaf with a curved central vein, serrated contour, and minimal monochromatic appearance. This decision supersedes the B-plus-birch monogram. The name originates from the founder's surname, Berezovskyi.
 
-The logo must communicate technological identity rather than environmental branding. The primary mark must be a coherent hybrid symbol, not a generic letter with a decorative leaf attached. It should be distinctive, flat, vector-friendly, monochromatic, optically balanced and recognizable at small sizes (including 16 × 16 pixels). A mascot may be explored later as a secondary identity element, not as a replacement for the approved primary mark.
-
-The final approved logo may be provided separately by the project owner. If the final artwork is not yet available, use a clean typographic B-nix OS wordmark as a temporary visual identity. Create the integration structure for the final logo without blocking other work. Do not present a temporary generated symbol as the approved official logo.
-
-Once the final artwork is available, integrate it consistently across all project surfaces.
+Preserve the approved silhouette, proportions, orientation, asymmetry, vein, and stem. The leaf has no required enclosure. The vein is transparent negative space in every color. Retain the approved raster in `branding/source/`, trace the leaf as clean Bézier paths, and limit refinements to minor raster imperfections. Verify the result against the source and at actual icon sizes. Use the exact **B-nix OS** wordmark in horizontal and stacked lockups.
 
 Prepare the following brand assets:
 
@@ -65,16 +61,16 @@ Prepare the following brand assets:
 - Horizontal logo lockup.
 - Stacked logo lockup.
 - Standalone brand mark.
-- PNG exports in multiple resolutions.
-- Favicon SVG and PNG.
-- Application icon assets.
-- Boot logo asset.
+- Carbon Black, Pure White, Birch Sage, and Birch Mist mark and lockup SVG variants.
+- Transparent standalone PNGs at 16, 24, 32, 48, 64, 128, 256, 512, 1024, and 2048 pixels.
+- Favicon SVG, PNG, and multi-resolution ICO.
+- Boot, system menu, taskbar, Dock, and installer logo assets, prepared separately from kernel integration.
 - GitHub banner.
 - GitHub Social Preview, 1280 × 640.
 - Open Graph website preview.
 - Light and dark theme logo variants.
 
-Use scalable vector artwork wherever possible. Ensure the logo remains recognizable at small sizes. Document clear space, minimum size and incorrect logo usage. Do not create false final assets when approved artwork is unavailable; document the pending exports instead.
+Use scalable vector artwork wherever possible. Create a small-size variant only if the same mark needs additional legibility. Document clear space, minimum size, approved colors, and incorrect usage. Regenerate raster formats from the master SVG using the checked-in export script.
 
 ## 5. Approved color palette: Silver Birch
 
@@ -383,7 +379,7 @@ Before considering the task complete, perform actual verification. Required chec
 - Internal navigation links work.
 - Website works under the GitHub Pages repository subpath.
 - All intended pages render correctly.
-- No missing logo, font or image assets (except explicitly pending final logo exports, which must not be referenced as if present).
+- No missing logo, font, or image assets.
 - No horizontal overflow at mobile widths.
 - Light and dark themes are readable.
 - Theme preference persists appropriately.
@@ -416,7 +412,7 @@ Work autonomously through the following stages:
 
 Do not stop after creating a plan. Implement the actual changes. If a dependency or design approach fails, diagnose the cause and select a suitable alternative.
 
-Do not leave unnecessary placeholder pages, nonfunctional controls or unfinished templates. The only intentionally pending visual element may be the final logo artwork if it has not yet been supplied.
+Do not leave unnecessary placeholder pages, nonfunctional controls, or unfinished templates. The approved leaf must be used on public surfaces.
 
 ## 18. Autonomous permissions and Git workflow
 
@@ -475,7 +471,7 @@ The completed task must provide:
 - Functional GitHub Actions workflows.
 - A GitHub Pages deployment when permissions allow.
 - Verified release and download integration where releases exist.
-- A documented process for integrating the final approved logo.
+- The approved logo integrated into public surfaces, with a documented export process and future operating system asset paths.
 - A comprehensive implementation and verification report.
 
 The final report must include:
@@ -489,7 +485,7 @@ The final report must include:
 - GitHub Pages deployment URL if successfully deployed.
 - Verified working features.
 - Remaining limitations.
-- Instructions for replacing the temporary wordmark with the final approved logo.
+- Instructions for regenerating the approved logo exports.
 
 The end result must establish B-nix OS as a coherent, premium and professionally maintained independent operating system project.
 

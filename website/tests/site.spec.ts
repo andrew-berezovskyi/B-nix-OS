@@ -8,8 +8,8 @@ for (const width of [390, 768, 1440, 1920]) {
     await page.setViewportSize({ width, height: 900 });
     const failed: string[] = [];
     page.on("response", (response) => {
-      if ([ "font", "image", "stylesheet", "script" ].includes(response.request().resourceType()) && !response.ok()) {
-        failed.push(response.url());
+      if ([ "font", "image", "stylesheet", "script" ].includes(response.request().resourceType()) && !response.ok() && response.status() !== 304) {
+        failed.push(`${response.status()} ${response.url()}`);
       }
     });
     for (const route of routes) {
@@ -20,7 +20,9 @@ for (const width of [390, 768, 1440, 1920]) {
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), route || "home").toBe(true);
       if (route === "") {
         await page.evaluate(() => document.fonts.ready);
-        expect(await page.evaluate(() => document.fonts.check('1rem "Manrope Variable"'))).toBe(true);
+        expect(await page.evaluate(() => [...document.fonts].some((font) =>
+          font.family === "Manrope Variable" && font.status === "loaded"
+        ))).toBe(true);
         await page.screenshot({ path: testInfo.outputPath(`home-${width}.png`), fullPage: true });
       }
     }
@@ -66,6 +68,16 @@ test("keyboard skip link, code copying, and download navigation work", async ({ 
   } finally {
     await isolated.close();
   }
+});
+
+test("documentation index filters and restores canonical links", async ({ page }) => {
+  await page.goto("docs/");
+  const input = page.getByLabel("Filter documentation links");
+  await input.fill("architecture and virtual");
+  await expect(page.getByRole("link", { name: "Architecture and virtual memory layout" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Operating system specification" })).toBeHidden();
+  await input.fill("");
+  await expect(page.getByRole("link", { name: "Operating system specification" })).toBeVisible();
 });
 
 for (const theme of ["light", "dark"] as const) {

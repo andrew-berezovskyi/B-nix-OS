@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="458" height="118" viewBox="0 0 458 118" role="img" aria-labelledby="title">
-  <title id="title">B-nix OS</title>
-  <style>
-    .type { fill: #0e1013; }
-    @media (prefers-color-scheme: dark) { .type { fill: #f6f7f9; } }
-  </style>
-  <text class="type" x="224" y="88" text-anchor="middle" font-family="'Segoe UI', Arial, sans-serif" font-size="92" font-weight="650" letter-spacing="-6">B-nix OS</text>
-</svg>
