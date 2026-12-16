@@ -86,6 +86,7 @@ impl Tables {
         info: &boot::Info,
         frames: &mut FrameAllocator<'_>,
         physical_bits: u8,
+        limine_rsp: u64,
     ) -> Result<Self, Error> {
         let previous_root = arch::paging::root();
         let mut tables = Self {
@@ -95,10 +96,12 @@ impl Tables {
         };
         tables.root = tables.new_table(frames)?;
 
-        let (stack_start, stack_end) = info
-            .stack_region(arch::paging::stack_pointer())
-            .ok_or(Error::InvalidBootMapping)?;
-        tables.map_direct_range(stack_start, stack_end, frames)?;
+        let stacks = arch::exceptions::guarded_stacks();
+        if info.stack_region(limine_rsp).is_none()
+            || !(stacks[0].0 + FRAME_BYTES..stacks[0].1).contains(&arch::paging::stack_pointer())
+        {
+            return Err(Error::InvalidBootMapping);
+        }
         for region in info.physical_regions().filter(|region| region.usable) {
             tables.map_direct_range(
                 region.base.max(FRAME_BYTES),
@@ -119,9 +122,30 @@ impl Tables {
             (data, end, RW),
         ] {
             for page in (start..end).step_by(FRAME_BYTES as usize) {
+                if stacks.iter().any(|&(guard, _)| guard == page) {
+                    continue;
+                }
                 let physical = info.kernel_physical + (page - kernel);
                 tables.map_boot_page(page, physical, permissions, frames)?;
             }
+        }
+
+        for (guard, top) in stacks {
+            if guard < data
+                || top > end
+                || guard + FRAME_BYTES >= top
+                || tables.lookup(guard) != Err(Error::NotMapped)
+            {
+                return Err(Error::InvalidBootMapping);
+            }
+            for page in (guard + FRAME_BYTES..top).step_by(FRAME_BYTES as usize) {
+                if tables.lookup(page)?.1 & (PRESENT | WRITABLE | NX) != (PRESENT | WRITABLE | NX) {
+                    return Err(Error::InvalidBootMapping);
+                }
+            }
+        }
+        if tables.lookup(limine_rsp & !(FRAME_BYTES - 1)) != Err(Error::NotMapped) {
+            return Err(Error::InvalidBootMapping);
         }
 
         // SAFETY: The new hierarchy maps the kernel, CPU descriptor storage,
@@ -137,6 +161,7 @@ impl Tables {
             "BNIX_VMM_READY root={:#x} previous={previous_root:#x} nxe=1 wp=1",
             tables.root
         ));
+        arch::serial::line(format_args!("BNIX_STACKS_READY guards=5 limine=unmapped"));
         Ok(tables)
     }
 

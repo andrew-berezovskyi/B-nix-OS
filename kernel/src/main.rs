@@ -8,7 +8,7 @@ mod memory;
 use core::panic::PanicInfo;
 
 #[unsafe(no_mangle)]
-extern "C" fn _start() -> ! {
+extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::disable_interrupts();
     arch::serial::init();
     arch::serial::line(format_args!(
@@ -47,9 +47,10 @@ extern "C" fn _start() -> ! {
     }
     // SAFETY: The BSP owns the allocator. Interrupts are disabled and Limine's
     // direct map is still active while the new tables and stack mapping are built.
-    let mut tables =
-        unsafe { memory::paging::Tables::install(&info, &mut frames, cpu.physical_bits) }
-            .unwrap_or_else(|error| panic!("page table install: {error:?}"));
+    let mut tables = unsafe {
+        memory::paging::Tables::install(&info, &mut frames, cpu.physical_bits, limine_rsp)
+    }
+    .unwrap_or_else(|error| panic!("page table install: {error:?}"));
     tables
         .probe(&mut frames)
         .unwrap_or_else(|error| panic!("page table probe: {error:?}"));

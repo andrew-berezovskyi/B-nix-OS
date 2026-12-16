@@ -5,7 +5,7 @@ OVMF UEFI
   -> Limine v10.6.6
     -> ELF64 _start (Ring 0, BSP)
       -> COM1
-      -> GDT, TSS with fault stacks, IDT
+      -> Kernel-owned BSP stack, GDT, TSS with fault stacks, IDT
       -> CPUID and Limine handoff validation
       -> Physical frame allocator initialization
       -> Optional framebuffer indicator using the Limine mapping
@@ -18,7 +18,7 @@ OVMF UEFI
 
 `crates/bnix-memory` plans allocator storage and manages frame ownership without heap allocation or unsafe code. It accepts only aligned usable ranges, rejects any overlap involving usable RAM, and excludes page zero and its own metadata. Its compact bitmap spans usable ranges without indexing physical holes. `kernel/src/memory.rs` initializes this metadata through the Limine HHDM. The allocator currently has a single BSP owner. The caller must retire mappings and references before freeing a frame.
 
-`kernel/src/arch/` contains the x86-64 HAL. Assembly handles CPU transitions and interrupt entry. NMI, double fault, and machine check use dedicated stacks. The BSP enables maskable interrupts for the PIT probe and halts after bootstrap.
+`kernel/src/arch/` contains the x86-64 HAL. Assembly switches to a kernel-owned 64 KiB BSP stack before entering Rust and handles interrupt entry. Ring 0 entry (RSP0), double fault, NMI, and machine check each have a dedicated 16 KiB stack. Each stack has one unmapped page immediately below its bottom. The BSP enables maskable interrupts for the PIT probe and halts after bootstrap.
 
 `kernel/src/memory/paging.rs` builds a four-level hierarchy from physical allocator frames. The BSP replaces CR3, flushes inherited global translations, and checks EFER.NXE and CR0.WP. All leaves use 4 KiB pages and supervisor permissions. The new layout uses these mappings.
 
@@ -26,14 +26,14 @@ OVMF UEFI
 |---|---|
 | Lower canonical half | Unmapped, reserved for future user address spaces |
 | Limine HHDM offset plus usable physical ranges, excluding frame zero | RW/NX for allocator frames, allocator metadata, and page tables |
-| HHDM range containing the live bootstrap stack | RW/NX, retained while that stack is active |
+| Kernel-owned stacks and lower guard pages | RW/NX stacks, with unmapped lower guard pages |
 | `0xffff_fe00_0000_0000` through `0xffff_fe00_001f_ffff` | Initially absent. Reserved for owned kernel mappings with RW/NX, R/NX, or RX permissions |
 | `0xffff_ffff_8000_0000` plus the linked kernel image | R/NX handoff records, RX text, R/NX read-only data, and RW/NX data and BSS |
 
-The runtime HHDM excludes kernel physical frames, modules, MMIO, and unrelated bootloader ranges. The boot indicator is written while the firmware framebuffer mapping is still available. Other framebuffer access requires a future device mapping. The kernel ELF still gives the Limine request segment writable load permissions for handoff.
+The runtime HHDM excludes kernel physical frames, modules, MMIO, and bootloader-reclaimable ranges, including the retired Limine stack. The boot indicator is written while the firmware framebuffer mapping is still available. Other framebuffer access requires a future device mapping. The kernel ELF still gives the Limine request segment writable load permissions for handoff.
 
 Window mappings own whole frames. Mapping removes the frame's writable direct alias before publishing the window PTE. Protection changes reject simultaneous write and execute. Unmapping invalidates the window translation before restoring the direct alias and freeing the data frame. Empty window tables are reclaimed. Mapping allocation failure returns provisional frames and leaves existing translations intact. These operations use local INVLPG on one active BSP.
 
-Guarded kernel and exception stacks, a kernel heap, and their integration tests remain M2 work. Ring 3 and per-process address spaces follow in M3. The desktop compositor, authentication, package service, and complex parsers are planned as isolated userspace components.
+The kernel heap and its integration tests remain M2 work. Ring 3 and per-process address spaces follow in M3. The desktop compositor, authentication, package service, and complex parsers are planned as isolated userspace components.
 
 The Linux `xtask` validates the kernel ELF and QEMU's serial and exit status. The QEMU debug-exit device is confined to VM test profiles.
