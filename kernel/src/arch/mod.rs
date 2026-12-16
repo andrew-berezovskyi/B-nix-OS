@@ -7,6 +7,8 @@ mod ap_owner;
 #[cfg(feature = "vm-test")]
 pub(crate) mod ap_ring3;
 #[cfg(feature = "vm-test")]
+pub(crate) mod ap_syscall;
+#[cfg(feature = "vm-test")]
 pub(crate) mod ap_wake;
 #[cfg(feature = "vm-test")]
 pub(crate) mod apic;
