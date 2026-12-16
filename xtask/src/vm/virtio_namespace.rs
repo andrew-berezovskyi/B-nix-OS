@@ -1,0 +1,73 @@
+//! Disposable storage images with known namespace ownership and payloads.
+
+pub(super) mod inventory;
+pub(super) mod replacement;
+
+use bnix_gpt::Geometry;
+use bnix_initramfs::crc32;
+use bnix_rootfs::Checkpoint;
+use std::num::NonZeroU64;
+
+use super::{
+    Result, pci_hotplug,
+    virtio_gpt::{SECTOR, partitioned_image},
+    virtio_root::guid,
+};
+
+const FIRST: u64 = 64;
+
+fn partition_image(id: u8, last: u64) -> Vec<u8> {
+    partitioned_image(4096, FIRST, last, guid(id, 0), guid(id, 2))
+}
+
+fn geometry(last: u64) -> Geometry {
+    Geometry::new(SECTOR as u32, last - FIRST + 1).expect("fixture geometry")
+}
+
+fn sector(disk: &mut [u8], lba: u64) -> &mut [u8] {
+    let start = (FIRST + lba) as usize * SECTOR;
+    &mut disk[start..start + SECTOR]
+}
+
+fn id(raw: u64) -> NonZeroU64 {
+    NonZeroU64::new(raw).expect("nonzero fixture identity")
+}
+
+fn checkpoint(
+    disk: &mut [u8],
+    geometry: Geometry,
+    volume: [u8; 16],
+    slot: u64,
+    generation: u64,
+    root: u64,
+) -> Result {
+    let record = Checkpoint {
+        volume,
+        generation: id(generation),
+        root_lba: root,
+        root_checksum: crc32(sector(disk, root)),
+    };
+    record
+        .encode(geometry, sector(disk, slot))
+        .map_err(|error| format!("fixture checkpoint: {error:?}"))?;
+    Ok(())
+}
+
+fn verdict(lines: &[&str], exceptions: &[&str], prefix: &str, outcome: &str) -> Result {
+    let mut evidence = lines
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with("BNIX_PCI_HOTPLUG_READY ") || line.starts_with(prefix));
+    let (_, target) =
+        pci_hotplug::ready_target(evidence.next()).ok_or("missing storage hotplug readiness")?;
+    let expected = format!(
+        "{prefix}bdf={target} {outcome} status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+    );
+    if exceptions.is_empty()
+        && evidence.next() == Some(expected.as_str())
+        && evidence.next().is_none()
+    {
+        return Ok(());
+    }
+    Err(format!("missing exact storage and teardown evidence {expected:?}").into())
+}

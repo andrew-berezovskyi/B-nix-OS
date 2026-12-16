@@ -42,6 +42,10 @@ pub(crate) use flush::probe_hotplug_virtio_flush;
 mod gpt;
 pub(crate) use gpt::probe_hotplug_virtio_gpt;
 
+#[path = "pci_read_inventory.rs"]
+mod inventory;
+pub(crate) use inventory::probe_hotplug_virtio_inventory;
+
 #[path = "pci_read_queue.rs"]
 mod queue;
 use queue::{BYTES, QUEUE_SIZE, RequestQueue};
@@ -53,6 +57,10 @@ pub(crate) use root::probe_hotplug_virtio_root_recovery;
 #[path = "pci_read_root_commit.rs"]
 mod root_commit;
 pub(crate) use root_commit::probe_hotplug_virtio_root_commit;
+
+#[path = "pci_read_replacement.rs"]
+mod replacement;
+pub(crate) use replacement::probe_hotplug_virtio_replacement;
 
 #[path = "pci_read_volume.rs"]
 mod volume;
