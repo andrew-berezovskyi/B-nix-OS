@@ -1,7 +1,6 @@
 //! Offline inspection of a read-only GPT image and its current root namespace.
 
 use std::{
-    collections::BTreeMap,
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
     num::NonZeroU64,
@@ -14,20 +13,18 @@ use bnix_gpt::{
     Geometry,
     block::{self, BlockDevice, partition::PartitionDevice},
 };
-use bnix_initramfs::crc32;
 use bnix_rootfs::{
-    directory::{Directory, Kind},
-    inode::Inode,
-    inode_index::Index,
+    inventory::{self, DirectoryJob, Node},
     recover,
-    volume::Root,
+    space::Extent,
 };
 
 use crate::Result;
 
 const MAX_GPT_BYTES: usize = 1024 * 1024;
-const MAX_LEAF_BLOCKS: u64 = 4096;
-const MAX_FILES: usize = 8192;
+const MAX_LEAF_BLOCKS: u32 = 4096;
+const MAX_NODES: usize = 8192;
+const MAX_CLAIMS: usize = 32768;
 
 pub(super) fn run(path: &Path, sector: u32, partition_id: &str, volume_id: &str) -> Result {
     let partition_id = parse_id(partition_id)?;
@@ -52,11 +49,12 @@ pub(super) fn run(path: &Path, sector: u32, partition_id: &str, volume_id: &str)
         return Err("image changed during inspection".into());
     }
     println!(
-        "Root metadata verified: gpt={:?} checkpoint={} generation={} other={} files={} file_bytes={} owned_blocks={}",
+        "Root metadata verified: gpt={:?} checkpoint={} generation={} other={} directories={} files={} file_bytes={} owned_blocks={}",
         gpt.copies,
         report.slot,
         report.generation,
         report.other,
+        report.directories,
         report.files,
         report.file_bytes,
         report.owned_blocks,
@@ -132,6 +130,7 @@ struct Report {
     slot: u8,
     generation: NonZeroU64,
     other: String,
+    directories: usize,
     files: usize,
     file_bytes: u64,
     owned_blocks: u64,
@@ -149,144 +148,31 @@ where
     if checkpoint.volume != volume {
         return Err("selected checkpoint has a different volume ID".into());
     }
-    read_sector(device, checkpoint.root_lba, &mut scratch)?;
-    if crc32(&scratch) != checkpoint.root_checksum {
-        return Err("current root changed after checkpoint recovery".into());
-    }
-    let root = Root::parse(geometry, checkpoint.root_lba, &scratch)
-        .map_err(|error| format!("root descriptor: {error:?}"))?;
-    let leaves = root.directory_extents().collect::<Vec<_>>();
-    let indexes = root.index_extents().collect::<Vec<_>>();
-    let root_id = root.directory.inode;
-
-    let mut owners = Owners::default();
-    owners.claim(0..2)?;
-    owners.claim(checkpoint.root_lba..checkpoint.root_lba + 1)?;
-    if let Ok(previous) = &recovered.other {
-        if previous.root_lba != checkpoint.root_lba {
-            owners.claim(previous.root_lba..previous.root_lba + 1)?;
-        }
-    }
-    let mut leaf_blocks = 0_u64;
-    for extent in leaves.iter().chain(&indexes) {
-        owners.claim(extent.start..extent.end)?;
-        leaf_blocks += extent.end - extent.start;
-    }
-    if leaf_blocks > MAX_LEAF_BLOCKS {
-        return Err("root directory and index exceed the checker block budget".into());
-    }
-
-    let mut indexed = BTreeMap::new();
-    let mut previous = None;
-    for lba in indexes
-        .into_iter()
-        .flat_map(|extent| extent.start..extent.end)
-    {
-        read_sector(device, lba, &mut scratch)?;
-        let index = Index::parse(geometry, lba, &scratch)
-            .map_err(|error| format!("index sector {lba}: {error:?}"))?;
-        for entry in index.entries() {
-            if indexed.len() == MAX_FILES {
-                return Err("inode index exceeds the checker file budget".into());
-            }
-            if entry.inode == root_id || previous.is_some_and(|prior| prior >= entry.inode) {
-                return Err("invalid inode or order across index sectors".into());
-            }
-            owners.claim(entry.metadata_lba..entry.metadata_lba + 1)?;
-            indexed.insert(entry.inode, entry.metadata_lba);
-            previous = Some(entry.inode);
-        }
-    }
-    let files = indexed.len();
-    let mut inode_scratch = vec![0; scratch.len()];
-    let mut previous_name = String::new();
-    let mut file_bytes = 0_u64;
-    for lba in leaves
-        .into_iter()
-        .flat_map(|extent| extent.start..extent.end)
-    {
-        read_sector(device, lba, &mut scratch)?;
-        let directory = Directory::parse(&scratch)
-            .map_err(|error| format!("directory sector {lba}: {error:?}"))?;
-        if directory.owner() != root_id {
-            return Err(format!("directory sector {lba} has the wrong owner").into());
-        }
-        for entry in directory.entries() {
-            if entry.name <= previous_name.as_str() {
-                return Err("invalid name order across directory sectors".into());
-            }
-            if entry.kind != Kind::File {
-                return Err("nested directories require a newer root checker".into());
-            }
-            let location = indexed
-                .remove(&entry.inode)
-                .ok_or_else(|| format!("missing or multiply named inode {}", entry.inode))?;
-            read_sector(device, location, &mut inode_scratch)?;
-            let inode = Inode::parse(geometry, location, &inode_scratch)
-                .map_err(|error| format!("inode sector {location}: {error:?}"))?;
-            if inode.metadata().inode != entry.inode {
-                return Err(format!("inode sector {location} has the wrong identity").into());
-            }
-            for extent in inode.extents() {
-                owners.claim(extent.start..extent.end)?;
-            }
-            file_bytes = file_bytes
-                .checked_add(inode.metadata().len_bytes)
-                .ok_or("total file length overflow")?;
-            previous_name.clear();
-            previous_name.push_str(entry.name);
-        }
-    }
-    if !indexed.is_empty() {
-        return Err(format!("{} unreferenced inode index entries", indexed.len()).into());
-    }
+    let peer = recovered.other.as_ref().ok().copied();
+    let summary = inventory::scan(
+        device,
+        checkpoint,
+        peer,
+        inventory::Scratch {
+            nodes: &mut vec![Node::default(); MAX_NODES],
+            jobs: &mut vec![DirectoryJob::default(); MAX_NODES],
+            claims: &mut vec![Extent { start: 0, end: 0 }; MAX_CLAIMS],
+            root: &mut scratch,
+            leaf: &mut vec![0; geometry.block_bytes() as usize],
+            inode: &mut vec![0; geometry.block_bytes() as usize],
+        },
+        MAX_LEAF_BLOCKS,
+    )
+    .map_err(|error| format!("root inventory: {error:?}"))?;
     Ok(Report {
         slot: recovered.slot,
         generation: checkpoint.generation,
         other: format!("{:?}", recovered.other.map(|previous| previous.generation)),
-        files,
-        file_bytes,
-        owned_blocks: owners.blocks,
+        directories: summary.directories,
+        files: summary.files,
+        file_bytes: summary.file_bytes,
+        owned_blocks: summary.owned_blocks,
     })
-}
-
-fn read_sector<D: BlockDevice>(device: &mut D, lba: u64, bytes: &mut [u8]) -> Result
-where
-    D::Error: std::fmt::Debug,
-{
-    let count = device
-        .read_blocks(lba..lba + 1, bytes)
-        .map_err(|error| format!("read sector {lba}: {error:?}"))?;
-    if count != bytes.len() {
-        return Err(format!("short read of sector {lba}: {count} bytes").into());
-    }
-    Ok(())
-}
-
-#[derive(Default)]
-struct Owners {
-    by_start: BTreeMap<u64, u64>,
-    blocks: u64,
-}
-
-impl Owners {
-    fn claim(&mut self, range: Range<u64>) -> Result {
-        if self
-            .by_start
-            .range(..range.end)
-            .next_back()
-            .is_some_and(|(_, end)| *end > range.start)
-        {
-            return Err(format!(
-                "overlapping ownership at sectors {}..{}",
-                range.start, range.end
-            )
-            .into());
-        }
-        self.blocks += range.end - range.start;
-        self.by_start.insert(range.start, range.end);
-        Ok(())
-    }
 }
 
 #[cfg(test)]

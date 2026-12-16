@@ -1,11 +1,12 @@
 use super::*;
+use bnix_initramfs::crc32;
 use bnix_rootfs::{
     Checkpoint,
-    directory::{self, Entry},
+    directory::{self, Entry, Kind},
     inode::{self, Metadata},
     inode_index::{self, Entry as IndexEntry},
     space::Extent,
-    volume::{self, RootDirectory},
+    volume::{self, RootDirectory, child},
 };
 
 const SECTOR: usize = 512;
@@ -100,13 +101,19 @@ fn fixture(alias: bool) -> Memory {
         )
         .unwrap();
     }
+    write_roots(&mut image, leaves, indexes);
+    image
+}
+
+fn write_roots(image: &mut Memory, leaves: Extent, indexes: Extent) {
+    let geometry = image.geometry();
     for (slot, root_lba) in [(0, 2), (1, 3)] {
         let root = image.sector(root_lba);
         volume::encode(
             geometry,
             root_lba,
             RootDirectory {
-                inode: root_id,
+                inode: NonZeroU64::MIN,
                 uid: 0,
                 gid: 0,
                 mode: 0o700,
@@ -124,7 +131,95 @@ fn fixture(alias: bool) -> Memory {
         };
         checkpoint.encode(geometry, image.sector(slot)).unwrap();
     }
+}
+
+fn nested_fixture(cross_tree_alias: bool) -> Memory {
+    const DIRECTORIES: usize = 40;
+    let mut image = fixture(false);
+    let geometry = image.geometry();
+    let root = NonZeroU64::MIN;
+    let names = (0..DIRECTORIES)
+        .map(|index| format!("dir-{index:02}"))
+        .collect::<Vec<_>>();
+    let dirs = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| Entry {
+            inode: NonZeroU64::new((FILES + index + 2) as u64).unwrap(),
+            kind: Kind::Directory,
+            name,
+        })
+        .collect::<Vec<_>>();
+    for (lba, entries) in (4..6).zip(dirs.chunks(25)) {
+        directory::encode(root, entries, image.sector(lba)).unwrap();
+    }
+    for (index, entry) in dirs.iter().enumerate() {
+        let normal_start = 1700 + index as u64 * 2;
+        let start = if index == 1 && cross_tree_alias {
+            1700
+        } else {
+            normal_start
+        };
+        child::encode(
+            geometry,
+            1600 + index as u64,
+            child::Metadata {
+                directory: RootDirectory {
+                    inode: entry.inode,
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o700,
+                },
+                parent: root,
+            },
+            &[Extent {
+                start,
+                end: start + 2,
+            }],
+            image.sector(1600 + index as u64),
+        )
+        .unwrap();
+        let files = (0..25)
+            .map(|file| Entry {
+                inode: NonZeroU64::new((index * 25 + file + 2) as u64).unwrap(),
+                kind: Kind::File,
+                name: names[file].as_str(),
+            })
+            .collect::<Vec<_>>();
+        for (lba, files) in (normal_start..normal_start + 2).zip(files.chunks(24)) {
+            directory::encode(entry.inode, files, image.sector(lba)).unwrap();
+        }
+    }
+    let indexed = (0..FILES + DIRECTORIES)
+        .map(|index| IndexEntry {
+            inode: NonZeroU64::new((index + 2) as u64).unwrap(),
+            metadata_lba: if index < FILES {
+                128 + index as u64
+            } else {
+                1600 + (index - FILES) as u64
+            },
+        })
+        .collect::<Vec<_>>();
+    let indexes = Extent {
+        start: 64,
+        end: 64 + indexed.len().div_ceil(28) as u64,
+    };
+    for (lba, entries) in (indexes.start..indexes.end).zip(indexed.chunks(28)) {
+        inode_index::encode(geometry, lba, entries, image.sector(lba)).unwrap();
+    }
+    write_roots(&mut image, Extent { start: 4, end: 6 }, indexes);
     image
+}
+
+#[test]
+fn inventories_one_thousand_files_through_forty_directories_and_refuses_cross_tree_alias() {
+    let report = check(&mut nested_fixture(false), VOLUME).unwrap();
+    assert_eq!(
+        (report.directories, report.files, report.file_bytes),
+        (41, 1000, 2)
+    );
+    let error = check(&mut nested_fixture(true), VOLUME).unwrap_err();
+    assert!(error.to_string().contains("Overlap"));
 }
 
 #[test]
@@ -156,7 +251,7 @@ fn refuses_shared_file_data_bad_directory_and_wrong_volume() {
         check(&mut fixture(true), VOLUME)
             .unwrap_err()
             .to_string()
-            .contains("overlapping ownership")
+            .contains("Overlap")
     );
     let mut image = fixture(false);
     image.sector(4)[30] ^= 1;
@@ -164,7 +259,7 @@ fn refuses_shared_file_data_bad_directory_and_wrong_volume() {
         check(&mut image, VOLUME)
             .unwrap_err()
             .to_string()
-            .contains("directory sector 4")
+            .contains("Directory { lba: 4")
     );
     assert!(
         check(&mut image, [8; 16])
