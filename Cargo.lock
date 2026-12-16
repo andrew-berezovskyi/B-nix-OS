@@ -7,10 +7,19 @@ name = "bnix-elf"
 version = "0.1.0"
 
 [[package]]
+name = "bnix-init"
+version = "0.1.0"
+
+[[package]]
+name = "bnix-initramfs"
+version = "0.1.0"
+
+[[package]]
 name = "bnix-kernel"
 version = "2.0.0-dev"
 dependencies = [
  "bnix-elf",
+ "bnix-initramfs",
  "bnix-memory",
 ]
 
@@ -21,3 +30,6 @@ version = "0.1.0"
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "bnix-initramfs",
+]

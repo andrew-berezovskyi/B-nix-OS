@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use crate::{Result, firmware, limine_directory, run, verify_limine};
 
+mod initramfs;
+
 const TARGET: &str = "x86_64-unknown-none";
 const READY: &str = "BNIX_BOOT_OK";
 const TIMEOUT: Duration = Duration::from_secs(25);
@@ -21,6 +23,7 @@ pub enum Profile {
     User(&'static str, Option<(u8, u8)>),
     Native,
     Elf,
+    Initramfs,
 }
 
 impl Profile {
@@ -35,6 +38,7 @@ impl Profile {
             Self::User(name, _) => name,
             Self::Native => "syscalls",
             Self::Elf => "elf",
+            Self::Initramfs => "initramfs",
         }
     }
 
@@ -58,6 +62,8 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             "--release",
             "-p",
             "bnix-kernel",
+            "-p",
+            "bnix-init",
             "--target",
             TARGET,
             "--target-dir",
@@ -71,7 +77,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_ELF_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
-        cargo.args(["--features", "vm-test"]);
+        cargo.args(["--features", "bnix-kernel/vm-test"]);
     }
     if let Profile::Fault(name, _) = profile {
         cargo.env("BNIX_FAULT", name);
@@ -95,7 +101,11 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         cargo.env("BNIX_ELF_TEST", "1");
     }
     run(&mut cargo)?;
-    let elf = target_dir.join(TARGET).join("release/bnix-kernel");
+    let programs = target_dir.join(TARGET).join("release");
+    let elf = programs.join("bnix-kernel");
+    let init = fs::read(programs.join("bnix-init"))?;
+    let archive = initramfs::pack(&[(b"sbin/init", &init)])?;
+    fs::write(profile.output().join("initramfs.bnix"), archive)?;
     let header = Command::new("readelf")
         .args(["-h", "-l", "-W"])
         .arg(&elf)
@@ -146,10 +156,16 @@ pub fn image(profile: Profile) -> Result<PathBuf> {
     verify_limine(false)?;
     let elf = build(profile)?;
     let output = profile.output();
+    let archive = fs::read(output.join("initramfs.bnix"))?;
+    image_with_archive(&elf, &output, &archive)
+}
+
+fn image_with_archive(elf: &Path, output: &Path, archive: &[u8]) -> Result<PathBuf> {
     let directory = output.join("iso");
     fs::create_dir_all(directory.join("boot/limine"))?;
     fs::create_dir_all(directory.join("EFI/BOOT"))?;
     fs::copy(elf, directory.join("boot/bnix-kernel"))?;
+    fs::write(directory.join("boot/initramfs.bnix"), archive)?;
     fs::copy(
         "boot/limine.conf",
         directory.join("boot/limine/limine.conf"),
@@ -344,6 +360,13 @@ pub fn test_elf() -> Result {
     test_case(profile, &iso, "elf-256m", 1, true, 256)
 }
 
+pub fn test_initramfs() -> Result {
+    let profile = Profile::Initramfs;
+    let iso = image(profile)?;
+    test_case(profile, &iso, "initramfs-256m", 1, true, 256)?;
+    initramfs::test_rejections(profile)
+}
+
 fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory: u32) -> Result {
     let output = profile.output();
     let vars = copy_vars(&output, id)?;
@@ -351,7 +374,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
     let stderr_path = output.join(format!("{id}.qemu.log"));
     let cpu = if matches!(
         profile,
-        Profile::User("address-spaces", _) | Profile::Native | Profile::Elf
+        Profile::User("address-spaces", _) | Profile::Native | Profile::Elf | Profile::Initramfs
     ) {
         "qemu64,+smep,+smap"
     } else {
@@ -384,7 +407,10 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         }
     };
     let serial = String::from_utf8_lossy(&fs::read(&serial_path)?).into_owned();
-    let verdict = verdict(profile, &serial, status.code(), vga, memory);
+    let verdict = match initramfs::expected_rejection(id) {
+        Some(expected) => initramfs::rejection_verdict(&serial, status.code(), expected),
+        None => verdict(profile, &serial, status.code(), vga, memory),
+    };
     let report = format!(
         "{} {id} {status} {:.2?}\n",
         if verdict.is_ok() { "PASS" } else { "FAIL" },
@@ -456,17 +482,36 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     if !before_ready.contains(&"BNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144") {
         return Err("missing initialized kernel heap".into());
     }
+    let init_evidence: Vec<_> = before_ready
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with("BNIX_INIT") || line.starts_with("init: "))
+        .collect();
+    if init_evidence
+        != [
+            "BNIX_INITRAMFS_READY path=/sbin/init mapping=ro-nx",
+            "init: native userspace started",
+            "BNIX_INIT_READY abi=1 exit=0 frames=restored",
+        ]
+    {
+        return Err(
+            "missing ordered module lookup, Ring 3 init and frame recovery evidence".into(),
+        );
+    }
     let exceptions: Vec<_> = lines
         .iter()
         .copied()
         .filter(|line| line.starts_with("BNIX_EXCEPTION "))
         .collect();
+    if matches!(profile, Profile::Native | Profile::Initramfs)
+        && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
+    {
+        return Err("missing SMEP/SMAP evidence".into());
+    }
+    if matches!(profile, Profile::Initramfs) && !exceptions.is_empty() {
+        return Err("unexpected exception during init startup".into());
+    }
     if matches!(profile, Profile::Native) {
-        if !before_ready.contains(&"BNIX_NATIVE_READY abi=1 exit=0 frames=restored")
-            || !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
-        {
-            return Err("missing native boot exit or SMEP/SMAP evidence".into());
-        }
         let baseline = before_ready
             .iter()
             .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
@@ -790,7 +835,7 @@ fn stack_guard_verdict(lines: &[&str], exceptions: &[&str]) -> Result {
 mod tests {
     use super::*;
 
-    const BOOT: &str = "B-nix OS 2.0.0-dev x86_64\nBNIX_METADATA uefi64 fixture\nBNIX_VMM_READY root=0x2000 previous=0x1000 nxe=1 wp=1\nBNIX_STACKS_READY guards=5 limine=unmapped\nBNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144\nBNIX_PIT ticks=2\nBNIX_FB_OK 800x600\nBNIX_BOOT_OK\n";
+    const BOOT: &str = "B-nix OS 2.0.0-dev x86_64\nBNIX_METADATA uefi64 fixture\nBNIX_VMM_READY root=0x2000 previous=0x1000 nxe=1 wp=1\nBNIX_STACKS_READY guards=5 limine=unmapped\nBNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144\nBNIX_INITRAMFS_READY path=/sbin/init mapping=ro-nx\ninit: native userspace started\nBNIX_INIT_READY abi=1 exit=0 frames=restored\nBNIX_PIT ticks=2\nBNIX_FB_OK 800x600\nBNIX_BOOT_OK\n";
 
     #[test]
     fn native_verdict_requires_user_faults_and_exact_reclamation() {
@@ -858,6 +903,8 @@ mod tests {
         assert!(verdict(Profile::Boot, BOOT, Some(0), true, 1024).is_err());
         assert!(verdict(Profile::Boot, BOOT, Some(33), false, 1024).is_err());
         assert!(verdict(Profile::Boot, READY, Some(33), true, 1024).is_err());
+        let without_init = BOOT.replace("init: native userspace started\n", "");
+        assert!(verdict(Profile::Boot, &without_init, Some(33), true, 1024).is_err());
         assert!(
             verdict(
                 Profile::Boot,

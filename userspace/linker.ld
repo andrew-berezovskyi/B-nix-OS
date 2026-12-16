@@ -1,3 +1,4 @@
+/* Static native ELF64 executables use the same initial link address. */
 ENTRY(_start)
 
 PHDRS {

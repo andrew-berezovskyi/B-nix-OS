@@ -7,10 +7,6 @@ use bnix_memory::{FRAME_BYTES, FrameAllocator};
 use super::{Outcome, run_address_space};
 use crate::memory::paging::{Error, Permissions, Tables, space::AddressSpace};
 
-pub(super) static PROBE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elf-probe.elf"));
-pub(super) const ARGS: &[&[u8]] = &[b"bnix-elf-probe", b"m3"];
-pub(super) const ENV: &[&[u8]] = &[b"BNIX_STAGE=M3"];
-
 pub(super) const STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
 const STACK_BOTTOM: u64 = STACK_TOP - 4 * FRAME_BYTES;
 pub(super) const STACK_GUARD: u64 = STACK_BOTTOM - FRAME_BYTES;

@@ -68,8 +68,18 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     memory::paging::space::probe(&tables, &mut frames)
         .unwrap_or_else(|error| panic!("address space probe: {error:?}"));
     arch::syscall::init();
-    process::boot_probe(&tables, &mut frames)
-        .unwrap_or_else(|error| panic!("native process probe: {error}"));
+    // SAFETY: The kernel root preserves the reserved module at its original
+    // HHDM address in supervisor read-only NX pages with no writable alias.
+    let archive = bnix_initramfs::Archive::parse(unsafe { info.initramfs.bytes() })
+        .unwrap_or_else(|error| panic!("initramfs archive rejected: {error:?}"));
+    let init = archive
+        .file("/sbin/init")
+        .expect("initramfs missing /sbin/init");
+    arch::serial::line(format_args!(
+        "BNIX_INITRAMFS_READY path=/sbin/init mapping=ro-nx"
+    ));
+    process::boot_init(&tables, &mut frames, init)
+        .unwrap_or_else(|error| panic!("native init: {error:?}"));
     arch::serial::line(format_args!("BNIX_PMM_FREE frames={}", frames.available()));
     let ticks = arch::timer::probe().unwrap_or_else(|error| panic!("{error}"));
     arch::serial::line(format_args!("BNIX_PIT ticks={ticks}"));

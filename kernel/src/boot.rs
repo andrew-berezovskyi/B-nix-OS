@@ -97,6 +97,10 @@ static EXECUTABLE: Request<ExecutableAddress> =
 
 #[used]
 #[unsafe(link_section = ".limine_requests")]
+static MODULES: Request<Modules> = Request::new([0x3e7e_2797_02be_32af, 0xca1c_4f3b_d128_0cee]);
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
 static RSDP: Request<Value> = Request::new([0xc5e7_7b6b_397e_7b43, 0x2763_7845_accd_cf3c]);
 
 #[used]
@@ -116,6 +120,22 @@ struct ExecutableAddress {
     revision: u64,
     physical: u64,
     virtual_base: u64,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Modules {
+    _revision: u64,
+    count: u64,
+    files: *const *const ModuleFile,
+}
+
+// Stable prefix of the Limine file descriptor. Only the archive is retained.
+#[repr(C)]
+struct ModuleFile {
+    revision: u64,
+    address: *const u8,
+    size: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -160,7 +180,25 @@ pub struct Info {
     pub region_count: u64,
     pub usable_bytes: u64,
     pub framebuffer: Result<Option<framebuffer::Framebuffer>, &'static str>,
+    pub initramfs: Initramfs,
     map: MemoryMap,
+}
+
+pub struct Initramfs {
+    address: *const u8,
+    size: usize,
+    pub physical: core::ops::Range<u64>,
+}
+
+impl Initramfs {
+    /// # Safety
+    /// The checked module pages must be mapped at the original HHDM address
+    /// and reserved against mutation for the lifetime of the returned slice.
+    pub unsafe fn bytes(&self) -> &[u8] {
+        // SAFETY: The handoff checked the nonempty length, address and page
+        // reservation. The caller establishes the mapping and immutability.
+        unsafe { core::slice::from_raw_parts(self.address, self.size) }
+    }
 }
 
 impl Info {
@@ -209,6 +247,67 @@ fn valid_pointer<T>(pointer: *const T, count: usize) -> bool {
 
 fn page_aligned(value: u64) -> bool {
     value.is_multiple_of(FRAME_BYTES)
+}
+
+fn initramfs(
+    hhdm: u64,
+    physical_limit: u64,
+    map: MemoryMap,
+    executable: core::ops::Range<u64>,
+) -> Result<Initramfs, &'static str> {
+    let modules = MODULES
+        .response()
+        .map_err(|_| "initramfs module response missing or invalid")?;
+    if modules.count != 1 || !valid_pointer(modules.files, 1) {
+        return Err("initramfs requires exactly one Limine module");
+    }
+    // SAFETY: The Limine response supplies one mapped descriptor pointer.
+    let file = unsafe { modules.files.read() };
+    if !valid_pointer(file, 1) {
+        return Err("invalid initramfs descriptor pointer");
+    }
+    // SAFETY: Limine supplies the mapped file descriptor with this ABI prefix.
+    let ModuleFile {
+        revision,
+        address,
+        size,
+    } = unsafe { file.read() };
+    if size == 0 || size > bnix_initramfs::MAX_BYTES as u64 {
+        return Err("initramfs module size outside boot limit");
+    }
+    if revision != 0 || !valid_pointer(address, size as usize) {
+        return Err("invalid initramfs descriptor or address");
+    }
+    let start = (address.addr() as u64)
+        .checked_sub(hhdm)
+        .filter(|&start| start != 0 && page_aligned(start))
+        .ok_or("invalid initramfs HHDM address")?;
+    let end = start
+        .checked_add(size.next_multiple_of(FRAME_BYTES))
+        .filter(|&end| end <= physical_limit && hhdm.checked_add(end - 1).is_some())
+        .ok_or("invalid initramfs physical bounds")?;
+    if start < executable.end && executable.start < end {
+        return Err("initramfs overlaps the kernel");
+    }
+    let mut reserved = false;
+    for index in 0..map.count as usize {
+        let region = map.region(index)?;
+        let limit = region.base + region.length;
+        if start < limit && region.base < end {
+            if region.kind != 6 {
+                return Err("initramfs overlaps a non-module memory region");
+            }
+            reserved |= region.base <= start && end <= limit;
+        }
+    }
+    if !reserved {
+        return Err("initramfs pages are not reserved by Limine");
+    }
+    Ok(Initramfs {
+        address,
+        size: size as usize,
+        physical: start..end,
+    })
 }
 
 pub fn inspect(physical_bits: u8) -> Result<Info, &'static str> {
@@ -294,12 +393,19 @@ pub fn inspect(physical_bits: u8) -> Result<Info, &'static str> {
     if usable_bytes == 0 || !executable_covered {
         return Err("memory map missing usable RAM or executable reservation");
     }
+    let initramfs = initramfs(
+        hhdm.value,
+        physical_limit,
+        map,
+        executable.physical..executable_end,
+    )?;
     Ok(Info {
         hhdm: hhdm.value,
         kernel_physical: executable.physical,
         region_count: map.count,
         usable_bytes,
         framebuffer: framebuffer::from_handoff(map, hhdm.value),
+        initramfs,
         map,
     })
 }

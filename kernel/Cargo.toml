@@ -9,6 +9,7 @@ vm-test = []
 
 [dependencies]
 bnix-elf = { path = "../crates/bnix-elf" }
+bnix-initramfs = { path = "../crates/bnix-initramfs" }
 bnix-memory = { path = "../crates/bnix-memory" }
 
 [[bin]]

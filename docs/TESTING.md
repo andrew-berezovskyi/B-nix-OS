@@ -13,10 +13,11 @@ cargo xtask doctor
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --locked -p bnix-memory -p xtask --all-targets -- -D warnings
+cargo clippy --locked -p bnix-memory -p bnix-elf -p bnix-initramfs -p xtask --all-targets -- -D warnings
+cargo clippy --locked -p bnix-init --target x86_64-unknown-none -- -D warnings
 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none -- -D warnings
 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features vm-test -- -D warnings
-cargo test --locked -p bnix-memory -p xtask
+cargo test --locked -p bnix-memory -p bnix-elf -p bnix-initramfs -p xtask
 cargo xtask build
 cargo xtask image
 cargo xtask run --memory 1024 --cpus 2
@@ -30,9 +31,10 @@ cargo xtask test --suite heap
 cargo xtask test --suite userspace
 cargo xtask test --suite syscalls
 cargo xtask test --suite elf
+cargo xtask test --suite initramfs
 ```
 
-The normal kernel initializes the frame allocator, page tables, and kernel heap, emits serial diagnostics, draws a short indicator when a suitable framebuffer exists, and stays in HLT. Stop interactive `run` with Ctrl+C. The normal ISO and ELF report are in `target/bnix/normal/`.
+The normal kernel initializes memory, loads `/sbin/init` from the read-only Limine module, observes its successful Ring 3 exit, and stays in HLT after the boot checks. It draws a short indicator when a suitable framebuffer exists. Stop interactive `run` with Ctrl+C. The normal ISO, `initramfs.bnix`, and ELF report are in `target/bnix/normal/`.
 
 The VM runner uses q35/TCG, qemu64, private OVMF VARS, a 25-second timeout per case, and no network. The boot suite runs five cases with one vCPU, five with two vCPUs, and one without VGA, all at 1024 MiB. The exception suite confirms #UD, #DE, injected #DF, and a real push into the BSP stack guard. The guard case requires #DF on IST1 and CR2 within the armed guard range. Passing cases require observed kernel identity, boot metadata, five verified stack guards and the retired Limine stack unmapped, two timer interrupts, the expected framebuffer and fault state, `BNIX_BOOT_OK`, and QEMU exit 33. Exit 35 indicates a kernel test failure.
 
@@ -68,5 +70,9 @@ The `syscalls` suite runs by default on q35/TCG with `qemu64,+smep,+smap`, 256 M
 The kernel verifies distinct CPL3 `#PF` and `#UD` outcomes, rejects a noncanonical return RSP, and runs an already allocated sibling after the faults. It checks partial setup rollback and exact frame recovery after 1,000 native spawn/exit cycles. The host requires ordered console, fault, termination, and frame evidence along with QEMU exit 33. The serial log is `target/bnix/syscalls/syscalls-256m.serial.log`.
 
 The `elf` suite builds the separately linked Rust ELF and runs it in a 256 MiB, one-vCPU q35/TCG VM with SMEP and SMAP. The payload checks entry-stack alignment, arguments, environment, the auxiliary vector, initialized data, and zeroed BSS before exiting. The loader rejects 11 malformed inputs and an invalid argument, then repeats a successful execution after forced page-allocation failure and checks exact frame recovery. The serial log is `target/bnix/elf/elf-256m.serial.log`. The allocation-free parser has separate host tests in `bnix-elf`. Run `rustfmt --edition 2024 --check userspace/elf-probe/main.rs` for the standalone payload.
+
+The `initramfs` suite also runs by default. It boots eight disposable ISOs using one vCPU, 256 MiB, OVMF, and `qemu64,+smep,+smap`. The valid case requires the R/NX mapping check, output from native init, a zero exit with frame recovery, and QEMU exit 33. Every positive boot in the regression requires these init markers.
+
+Seven additional images exercise a CRC mismatch, a truncated record with a valid CRC, duplicate paths, traversal, a missing init path, a malformed init ELF, and a module over 4 MiB. The host requires the case-specific refusal and debug exit 35 before executing init or reporting boot readiness. Logs and the inputs for each case are under `target/bnix/initramfs/`. The `bnix-initramfs` host tests also cover format limits, exact lookup, file/directory collisions, and trailing data.
 
 Each profile writes serial, QEMU, and result logs under `target/bnix/<profile>/`, alongside its ELF report and ISO. See [LEGACY_AUDIT.md](LEGACY_AUDIT.md) for v1 reproduction and [STATUS.md](STATUS.md) for results. Debug, bench, clean, and the security suite remain unimplemented.

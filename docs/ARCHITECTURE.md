@@ -10,6 +10,7 @@ OVMF UEFI
       -> Physical frame allocator initialization
       -> Optional framebuffer indicator using the Limine mapping
       -> Kernel-owned PML4, NXE, supervisor write protection
+      -> Read-only Limine initramfs, static ELF64 /sbin/init in Ring 3
       -> PIC/PIT probe, two IRQ0 deliveries, PIC masked again
       -> BNIX_BOOT_OK
 ```
@@ -26,12 +27,13 @@ OVMF UEFI
 |---|---|
 | Lower canonical half | Unmapped in the kernel root. Owned user pages in each process root, with page zero reserved |
 | Limine HHDM offset plus usable physical ranges, excluding frame zero | RW/NX for allocator frames, allocator metadata, and page tables |
+| Limine HHDM offset plus checked initramfs module pages | Supervisor R/NX. Reserved physical pages, shared with process roots through kernel-only branches |
 | Kernel-owned stacks and lower guard pages | RW/NX stacks, with unmapped lower guard pages |
 | `0xffff_fe00_0000_0000` through `0xffff_fe00_001f_ffff` | Initially absent. Reserved for owned kernel mappings with RW/NX, R/NX, or RX permissions |
 | `0xffff_fe80_0000_0000` through `0xffff_fe80_0003_ffff` | 256 KiB supervisor RW/NX kernel heap, with one unmapped page on each side |
 | `0xffff_ffff_8000_0000` plus the linked kernel image | R/NX handoff records, RX text, R/NX read-only data, and RW/NX data and BSS |
 
-The runtime HHDM excludes kernel physical frames, modules, MMIO, and bootloader-reclaimable ranges, including the retired Limine stack. The boot indicator is written while the firmware framebuffer mapping is still available. Other framebuffer access requires a future device mapping. The kernel ELF still gives the Limine request segment writable load permissions for handoff.
+The runtime HHDM excludes kernel physical frames, MMIO, and bootloader-reclaimable ranges, including the retired Limine stack. The boot indicator is written while the firmware framebuffer mapping is still available. Other framebuffer access requires a future device mapping. The kernel ELF still gives the Limine request segment writable load permissions for handoff.
 
 Window mappings own whole frames. Mapping removes the frame's writable direct alias before publishing the window PTE. Protection changes reject simultaneous write and execute. Unmapping invalidates the window translation before restoring the direct alias and freeing the data frame. Empty window tables are reclaimed. Mapping allocation failure returns provisional frames and leaves existing translations intact. These operations use local INVLPG on one active BSP.
 
@@ -39,10 +41,10 @@ The kernel heap owns a virtual arena backed by physical allocator frames. Its bu
 
 Process roots own their lower-half mappings and borrow the higher-half kernel branches. The kernel temporarily selects a process CR3 for checked user copies. The mapper validates the entire range and every level of its user and write permissions before copying. The kernel restores its previous root after each copy. Process teardown releases the private tables, frames, and root. See [ADR 008](DECISIONS.md#adr-008--process-owned-roots-and-checked-user-copies).
 
-The current process layout uses user RX code at `0x400000`, an unmapped guard at `0x401000`, and a user RW/NX stack at `0x402000` inside independent process roots. IRETQ enters CPL3. The native SYSCALL entry switches off the user stack to guarded RSP0 and returns through a validated IRETQ frame. Exit and attributable user faults return to the suspended BSP owner, which restores the kernel root and reclaims the process mappings. The normal image self-checks the native exit path before reporting ready.
+The raw VM payload layout uses user RX code at `0x400000`, an unmapped guard at `0x401000`, and a user RW/NX stack at `0x402000`. IRETQ enters CPL3. The native SYSCALL entry switches off the user stack to guarded RSP0 and returns through a validated IRETQ frame. Exit and attributable user faults return to the suspended BSP owner, which restores the kernel root and reclaims the process mappings.
 
 The private VM gate still exercises the older hardware boundary cases with independent roots. Native VM tests use `SYSCALL` directly, validate console and exit operations, and run a preserved sibling after process faults. See [ADR 009](DECISIONS.md#adr-009--native-syscall-entry-and-synchronous-process-termination).
 
-The embedded Rust boot probe is a separately linked static ELF64 at its own entry address. `bnix-elf` validates its load plan before process frame allocation. The mapper fills initialized bytes, leaves BSS zero, applies final permissions, and constructs a guarded initial stack carrying arguments and environment. The owning process retains the existing exit and fault teardown. See [ADR 010](DECISIONS.md#adr-010--static-elf64-and-the-native-startup-stack).
+The normal image opens `/sbin/init` from the validated Limine module through `bnix-initramfs`. `bnix-elf` validates the static executable before process frame allocation. The mapper fills initialized bytes, leaves BSS zero, applies final permissions, and constructs a guarded initial stack carrying arguments and environment. The kernel requires init to exit successfully and returns its pages before reporting readiness. See [ADR 010](DECISIONS.md#adr-010--static-elf64-and-the-native-startup-stack) and [ADR 011](DECISIONS.md#adr-011--read-only-initramfs-and-native-init).
 
 The Linux `xtask` validates the kernel ELF and QEMU's serial and exit status. The QEMU debug-exit device is confined to VM test profiles.

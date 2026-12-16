@@ -4,6 +4,10 @@ use super::*;
 use crate::arch;
 use crate::memory::paging::test::with_frame_budget;
 
+static PROBE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elf-probe.elf"));
+const ARGS: &[&[u8]] = &[b"bnix-elf-probe", b"m3"];
+const ENV: &[&[u8]] = &[b"BNIX_STAGE=M3"];
+
 pub(crate) fn run(tables: &Tables, frames: &mut FrameAllocator<'_>) {
     let baseline = frames.available();
     let loaded = load(tables, frames, PROBE, ARGS, ENV).unwrap();

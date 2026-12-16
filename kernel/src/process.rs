@@ -106,7 +106,7 @@ fn run(space: &AddressSpace<'_>, entry: u64, stack: u64) -> Result<Outcome, Erro
         .map_err(|_| Error::Control("a native process already owns the BSP"))?;
     // SAFETY: The loader initialized the RX entry and guarded RW/NX
     // stack. The syscall MSRs and exception handlers are active. This single
-    // BSP runs the trusted in-tree payload with IRQs masked. Its exit or fault
+    // BSP runs one process with IRQs masked. Its exit or fault
     // resumes this call before the process root and context can be released.
     let execution = unsafe { space.with_active(|| user::bnix_enter_user(entry, stack, 0)) };
     ACTIVE.store(null_mut(), Ordering::Release);
@@ -240,17 +240,16 @@ unsafe fn payload(start: *const u8, end: *const u8) -> &'static [u8] {
     unsafe { slice::from_raw_parts(with_exposed_provenance(start.addr()), length) }
 }
 
-pub(crate) fn boot_probe(
+pub(crate) fn boot_init(
     kernel: &Tables,
     frames: &mut FrameAllocator<'_>,
+    executable: &[u8],
 ) -> Result<(), elf::LoadError> {
     let before = frames.available();
-    let outcome = elf::load(kernel, frames, elf::PROBE, elf::ARGS, elf::ENV)?.run(frames)?;
+    let outcome = elf::load(kernel, frames, executable, &[b"/sbin/init"], &[])?.run(frames)?;
     if outcome != Outcome::Exited(0) || frames.available() != before {
         return Err(Error::Control("native exit or process frame recovery failed").into());
     }
-    arch::serial::line(format_args!(
-        "BNIX_NATIVE_READY abi=1 exit=0 frames=restored"
-    ));
+    arch::serial::line(format_args!("BNIX_INIT_READY abi=1 exit=0 frames=restored"));
     Ok(())
 }

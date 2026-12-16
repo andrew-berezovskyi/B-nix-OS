@@ -11,5 +11,6 @@
 - Added private process page tables, checked user copies, SMEP/SMAP support, and QEMU coverage for root isolation and frame reclamation.
 - Added the native x86-64 syscall entry, bounded console writes, process exit, and process-local fault teardown on the BSP.
 - Added static ELF64 validation, process image loading, and a guarded entry stack for an independently linked native Rust program.
+- Added the bounded, read-only Limine initramfs and boot of native `/sbin/init` in Ring 3, with QEMU checks for malformed archives and missing or invalid init.
 - Published the official GitHub Pages website and integrated the approved Silver Birch logo.
 - Added CI, documented milestone gates, and standardized active repository content on English.

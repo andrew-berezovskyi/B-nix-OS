@@ -6,7 +6,7 @@ The active boot contract uses Limine base revision 3, EFI64, and the System V AM
 
 The checkpoint accepts little-endian x86-64 `ET_EXEC` images with up to 64 program headers and 1,024 owned load pages. Load pages are distinct, readable, and enforce W^X. The entry lies in a file-backed executable segment. Images use fixed virtual addresses. Dynamic linking, TLS segments, and executable stacks are unsupported.
 
-On entry, RSP is 16-byte aligned in a four-page RW/NX user stack with a lower guard. The stack begins with 64-bit `argc`, `argv` pointers followed by NULL, and `envp` pointers followed by NULL. Auxiliary pairs are `AT_PAGESZ=4096`, `AT_ENTRY` with the executable entry address, and `AT_NULL=0`. The stack owns the NUL-terminated argument and environment strings, limited to 32 entries per vector and 8 KiB combined storage. Startup receives these values on the stack. IPC and startup from external files remain M3 work.
+On entry, RSP is 16-byte aligned in a four-page RW/NX user stack with a lower guard. The stack begins with 64-bit `argc`, `argv` pointers followed by NULL, and `envp` pointers followed by NULL. Auxiliary pairs are `AT_PAGESZ=4096`, `AT_ENTRY` with the executable entry address, and `AT_NULL=0`. The stack owns the NUL-terminated argument and environment strings, limited to 32 entries per vector and 8 KiB combined storage. Init receives `argv[0]=/sbin/init` and an empty environment. IPC and general process creation remain M3 work.
 
 ## Native syscall ABI v1
 
@@ -29,4 +29,4 @@ The Ring 3 suite adds `BNIX_USER_ARMED`, ordered `BNIX_USER_GATE` and `BNIX_USER
 
 The process address-space tests add `BNIX_SPACE_ROOTS`, `BNIX_SPACE_FOREIGN`, and `BNIX_SPACE_OK`. The internal checked copy interface accepts byte slices and lower-half virtual addresses. Range validation happens before touching either buffer. A zero-length copy validates the address as a user address and accesses no page. The write syscall translates expected user-address errors into `-14`.
 
-The native boot smoke case emits `BNIX_NATIVE_READY` after a real Ring 3 exit and frame recovery. The syscall suite adds ordered call, fault, invalid-return, sibling, and teardown markers. See [TESTING.md](TESTING.md).
+Boot emits `BNIX_INITRAMFS_READY` after validating the archive and resolving the init path. Init writes via its native syscall, then the kernel emits `BNIX_INIT_READY` after its Ring 3 exit and frame recovery. The syscall suite adds ordered call, fault, invalid-return, sibling, and teardown markers. See [TESTING.md](TESTING.md).

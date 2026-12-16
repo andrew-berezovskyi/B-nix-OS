@@ -116,6 +116,19 @@ impl Tables {
                 frames,
             )?;
         }
+        for physical in info
+            .initramfs
+            .physical
+            .clone()
+            .step_by(FRAME_BYTES as usize)
+        {
+            let page = tables.direct(physical)?;
+            tables.map_boot_page(page, physical, RO, frames)?;
+            let (_, leaf) = tables.lookup(page)?;
+            if leaf & (ADDRESS | PRESENT | WRITABLE | NX | USER) != physical | PRESENT | NX {
+                return Err(Error::InvalidBootMapping);
+            }
+        }
 
         let kernel = addr_of!(__kernel_start).addr() as u64;
         let text = addr_of!(__text_start).addr() as u64;

@@ -1,14 +1,26 @@
 # B-nix OS 2.0 status
 
-The static ELF64 slice resumes from `05b1222` on `codex/m3-static-elf`. The [kernel handoff](RESUME_KERNEL.md) records the implementation and next M3 work. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
+The initramfs slice extends the static ELF64 baseline `407bd6e` on `codex/m3-initramfs`. The [kernel handoff](RESUME_KERNEL.md) records the implementation and next M3 work. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
 
 | Milestone | State | Evidence or next check |
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
 | M1 | VERIFIED | Clean ELF64/UEFI build. Ten consecutive boots, headless boot, and three controlled exceptions passed. M2 changes passed the same regression suite. |
 | M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
-| M3 | IN PROGRESS | Native syscalls, private process roots, process teardown, and static ELF64 startup have QEMU coverage. Initramfs, native init, scheduling, and extended CPU-state isolation remain open. |
+| M3 | IN PROGRESS | Native syscalls, private process roots, process teardown, static ELF64 startup, and native init from a read-only initramfs have QEMU coverage. Scheduling, extended CPU-state isolation, shell, wait queues, and IPC remain open. |
 | M4–M11 | PLANNED | See [SPEC.md](SPEC.md) for prerequisites and acceptance criteria. |
+
+## M3 read-only initramfs and native init
+
+The Limine boot contract now requires one bounded archive module. The kernel checks its page-rounded physical range against the memory map and kernel image, keeps those frames reserved, and reads back the supervisor R/NX leaves before switching CR3. `bnix-initramfs` checks the CRC, complete records, canonical paths, ordering, and uniqueness before exposing immutable slices. The normal image packages the separately linked native `/sbin/init` and passes its bytes to the existing static ELF64 loader.
+
+Formatting, strict Clippy for the host crates, normal and VM-test kernels, and native init exited 0. `cargo test --locked -p bnix-initramfs -p bnix-elf -p bnix-memory -p xtask` passed 21 tests. The first host test run rejected the older runner fixtures because they lacked the new mandatory init markers. The fixtures now model those markers and check that missing init evidence fails the host verdict.
+
+`cargo xtask test --suite initramfs` exited 0. One 256 MiB, one-vCPU q35/TCG OVMF VM enabled SMEP/SMAP, emitted init's native console message, recovered the process frames, and returned QEMU exit 33. Seven altered ISOs returned expected exit 35 with case-specific diagnostics and without starting init or emitting boot readiness. Logs are in `target/bnix/initramfs/` and `target/bnix/m3-initramfs-focused.log`.
+
+`cargo xtask image` exited 0. The production 256 MiB one-vCPU VM emitted `BNIX_INITRAMFS_READY`, `init: native userspace started`, `BNIX_INIT_READY`, and `BNIX_BOOT_OK`. The external timeout ended the idle VM with exit 124. `readelf -h -l -W` identifies init as a static x86-64 ELF64 EXEC. The ISO SHA-256 is `bc2ea38a26e218e80a6e3f6bbf4ccd62aad298602b1dbe55e0b895190b8865dc`. The archive SHA-256 is `db3e77a70b43b3d81dd1646fd09f82a746d6a0172aea3bcdb6cb982c649d4bf4`. The kernel ELF SHA-256 is `6936d20a7a174a89ea7ba4c51be584f6886a878b5d9de4ecf4f66cdfb9a9b601`. See `target/bnix/m3-initramfs-normal.log`, `target/bnix/m3-initramfs-readelf.log`, and `target/bnix/m3-initramfs-sha256.txt`.
+
+A clean staged Git archive built from a separate WSL source directory with the same verified inputs. `sha256sum -c` matched the ISO, archive and kernel. See `target/bnix/m3-initramfs-repro.log`.
 
 ## M3 static ELF64 and initial stack
 
