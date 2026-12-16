@@ -27,14 +27,14 @@ impl Copies {
     }
 }
 
-const fn guid(kind: u8) -> [u8; 16] {
+pub(super) const fn guid(number: u8, kind: u8) -> [u8; 16] {
     [
-        kind, 0, 0x28, 0xb4, 0x69, 0x6e, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1,
+        kind, 0, number, 0xb4, 0x69, 0x6e, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1,
     ]
 }
 
 pub(super) fn write_image(path: &Path, copies: Copies) -> Result {
-    let mut disk = partitioned_image(4096, FIRST, LAST, guid(0), guid(2));
+    let mut disk = partitioned_image(4096, FIRST, LAST, guid(0x28, 0), guid(0x28, 2));
     let volume = &mut disk[FIRST as usize * SECTOR..(LAST as usize + 1) * SECTOR];
     for (slot, generation, root, step, offset) in
         [(0, 7_u64, 8_usize, 29, 0x47), (1, 12, 19, 61, 0x9d)]
@@ -47,20 +47,31 @@ pub(super) fn write_image(path: &Path, copies: Copies) -> Result {
         if matches!(copies, Copies::Reject) || matches!(copies, Copies::Fallback) && slot == 1 {
             root_bytes[0] ^= 1;
         }
-        let record = &mut volume[slot * SECTOR..(slot + 1) * SECTOR];
-        record[..8].copy_from_slice(b"BNIXROOT");
-        record[10..12].copy_from_slice(&64_u16.to_le_bytes());
-        put_u32(record, 12, SECTOR as u32);
-        record[16..24].copy_from_slice(&(LAST - FIRST + 1).to_le_bytes());
-        record[24..32].copy_from_slice(&generation.to_le_bytes());
-        record[32..40].copy_from_slice(&(root as u64).to_le_bytes());
-        record[40..56].copy_from_slice(&guid(3));
-        put_u32(record, 56, root_crc);
-        let checksum = crc32(&record[..60]);
-        put_u32(record, 60, checksum);
+        let record = checkpoint_record(guid(0x28, 3), generation, root as u64, root_crc);
+        volume[slot * SECTOR..(slot + 1) * SECTOR].copy_from_slice(&record);
     }
     fs::write(path, disk)?;
     Ok(())
+}
+
+pub(super) fn checkpoint_record(
+    volume: [u8; 16],
+    generation: u64,
+    root: u64,
+    root_crc: u32,
+) -> [u8; SECTOR] {
+    let mut record = [0; SECTOR];
+    record[..8].copy_from_slice(b"BNIXROOT");
+    record[10..12].copy_from_slice(&64_u16.to_le_bytes());
+    put_u32(&mut record, 12, SECTOR as u32);
+    record[16..24].copy_from_slice(&(LAST - FIRST + 1).to_le_bytes());
+    record[24..32].copy_from_slice(&generation.to_le_bytes());
+    record[32..40].copy_from_slice(&root.to_le_bytes());
+    record[40..56].copy_from_slice(&volume);
+    put_u32(&mut record, 56, root_crc);
+    let checksum = crc32(&record[..60]);
+    put_u32(&mut record, 60, checksum);
+    record
 }
 
 pub(super) fn verdict(lines: &[&str], exceptions: &[&str], copies: Copies) -> Result {

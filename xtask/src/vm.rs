@@ -20,6 +20,7 @@ mod spawn_args;
 mod virtio_fat32;
 mod virtio_gpt;
 mod virtio_root;
+mod virtio_root_commit;
 mod virtio_write;
 mod wait;
 mod wakeup;
@@ -54,6 +55,7 @@ pub enum Profile {
     Smp { hardened: bool },
     ApicIpi { hardened: bool },
     ApicTlb { hardened: bool },
+    ApicTlbRange { hardened: bool },
     ApRing3 { hardened: bool },
     ApQueue { hardened: bool },
     ApStress { hardened: bool },
@@ -70,6 +72,7 @@ pub enum Profile {
     VirtioFlush { readonly: bool },
     VirtioWrite { reopen: bool },
     VirtioRoot(virtio_root::Copies),
+    VirtioRootCommit { reopen: bool },
     ScopedMmio { hardened: bool },
 }
 
@@ -103,6 +106,7 @@ impl Profile {
             Self::Smp { .. } => "smp",
             Self::ApicIpi { .. } => "apic-ipi",
             Self::ApicTlb { .. } => "apic-tlb",
+            Self::ApicTlbRange { .. } => "apic-tlb-range",
             Self::ApRing3 { .. } => "ap-ring3",
             Self::ApQueue { .. } => "ap-queue",
             Self::ApStress { .. } => "ap-stress",
@@ -119,6 +123,7 @@ impl Profile {
             Self::VirtioFlush { .. } => "virtio-flush",
             Self::VirtioWrite { .. } => "virtio-write",
             Self::VirtioRoot(_) => "virtio-root",
+            Self::VirtioRootCommit { .. } => "virtio-root-commit",
             Self::ScopedMmio { .. } => "scoped-mmio",
         }
     }
@@ -181,10 +186,12 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_VIRTIO_FLUSH_TEST")
         .env_remove("BNIX_VIRTIO_WRITE_TEST")
         .env_remove("BNIX_VIRTIO_ROOT_TEST")
+        .env_remove("BNIX_VIRTIO_ROOT_COMMIT_TEST")
         .env_remove("BNIX_VFS_TEST")
         .env_remove("BNIX_SCOPED_MMIO_TEST")
         .env_remove("BNIX_APIC_IPI_TEST")
         .env_remove("BNIX_APIC_TLB_TEST")
+        .env_remove("BNIX_AP_TLB_RANGE_TEST")
         .env_remove("BNIX_AP_RING3_TEST")
         .env_remove("BNIX_AP_QUEUE_TEST")
         .env_remove("BNIX_AP_STRESS_TEST")
@@ -285,6 +292,12 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     if let Profile::VirtioRoot(copies) = profile {
         cargo.env("BNIX_VIRTIO_ROOT_TEST", copies.name());
     }
+    if let Profile::VirtioRootCommit { reopen } = profile {
+        cargo.env(
+            "BNIX_VIRTIO_ROOT_COMMIT_TEST",
+            if reopen { "reopen" } else { "commit" },
+        );
+    }
     if matches!(profile, Profile::ScopedMmio { .. }) {
         cargo.env("BNIX_SCOPED_MMIO_TEST", "1");
     }
@@ -293,6 +306,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::ApicTlb { .. }) {
         cargo.env("BNIX_APIC_TLB_TEST", "1");
+    }
+    if matches!(profile, Profile::ApicTlbRange { .. }) {
+        cargo.env("BNIX_AP_TLB_RANGE_TEST", "1");
     }
     if matches!(profile, Profile::ApRing3 { .. }) {
         cargo.env("BNIX_AP_RING3_TEST", "1");
@@ -816,13 +832,32 @@ pub fn test_virtio_flush() -> Result {
 }
 
 pub fn test_virtio_write() -> Result {
-    let commit = Profile::VirtioWrite { reopen: false };
+    test_disk_restart(
+        Profile::VirtioWrite { reopen: false },
+        Profile::VirtioWrite { reopen: true },
+        virtio_write::Disk::create,
+    )
+}
+
+pub fn test_virtio_root_commit() -> Result {
+    test_disk_restart(
+        Profile::VirtioRootCommit { reopen: false },
+        Profile::VirtioRootCommit { reopen: true },
+        virtio_root_commit::create_disk,
+    )
+}
+
+fn test_disk_restart(
+    commit: Profile,
+    reopen: Profile,
+    create_disk: impl FnOnce(&Path) -> Result<virtio_write::Disk>,
+) -> Result {
     let commit_iso = image(commit)?;
-    let disk = virtio_write::Disk::create(&commit.output())?;
+    let disk = create_disk(&commit.output())?;
     test_case_with_disk(
         commit,
         &commit_iso,
-        "virtio-write-commit",
+        &format!("{}-commit", commit.name()),
         1,
         true,
         256,
@@ -830,12 +865,11 @@ pub fn test_virtio_write() -> Result {
     )?;
     disk.verify_committed()?;
 
-    let reopen = Profile::VirtioWrite { reopen: true };
     let reopen_iso = image(reopen)?;
     test_case_with_disk(
         reopen,
         &reopen_iso,
-        "virtio-write-reopen",
+        &format!("{}-reopen", reopen.name()),
         1,
         true,
         256,
@@ -879,6 +913,13 @@ pub fn test_apic_tlb() -> Result {
     test_apic_pair(
         Profile::ApicTlb { hardened: false },
         Profile::ApicTlb { hardened: true },
+    )
+}
+
+pub fn test_apic_tlb_range() -> Result {
+    test_apic_pair(
+        Profile::ApicTlbRange { hardened: false },
+        Profile::ApicTlbRange { hardened: true },
     )
 }
 
@@ -935,7 +976,10 @@ fn test_apic_pair(baseline: Profile, hardened: Profile) -> Result {
     let iso = image(baseline)?;
     let cpu_counts: &[u8] = if matches!(
         baseline,
-        Profile::ApStress { .. } | Profile::ApWake { .. } | Profile::ApOwner { .. }
+        Profile::ApStress { .. }
+            | Profile::ApWake { .. }
+            | Profile::ApOwner { .. }
+            | Profile::ApicTlbRange { .. }
     ) {
         &[2, 4, 8]
     } else {
@@ -1019,6 +1063,7 @@ fn test_case_with_disk(
         | Profile::Smp { hardened: true }
         | Profile::ApicIpi { hardened: true }
         | Profile::ApicTlb { hardened: true }
+        | Profile::ApicTlbRange { hardened: true }
         | Profile::ApRing3 { hardened: true }
         | Profile::ApQueue { hardened: true }
         | Profile::ApStress { hardened: true }
@@ -1048,6 +1093,7 @@ fn test_case_with_disk(
             | Profile::VirtioFlush { .. }
             | Profile::VirtioWrite { .. }
             | Profile::VirtioRoot(_)
+            | Profile::VirtioRootCommit { .. }
     ) {
         let reserve = match profile {
             Profile::PciAssign { open: true }
@@ -1057,7 +1103,8 @@ fn test_case_with_disk(
             | Profile::VirtioFat32 { .. }
             | Profile::VirtioFlush { .. }
             | Profile::VirtioWrite { .. }
-            | Profile::VirtioRoot(_) => ",mem-reserve=1M,pref64-reserve=1M",
+            | Profile::VirtioRoot(_)
+            | Profile::VirtioRootCommit { .. } => ",mem-reserve=1M,pref64-reserve=1M",
             Profile::PciAssign { open: false } => ",mem-reserve=0,pref64-reserve=0",
             _ => "",
         };
@@ -1117,7 +1164,7 @@ fn test_case_with_disk(
             "virtio-blk-pci,bus=pcie.0,addr=0x6,drive=pci-probe,disable-legacy=on",
         ]);
     }
-    if let Profile::VirtioWrite { reopen } = profile {
+    if let Profile::VirtioWrite { reopen } | Profile::VirtioRootCommit { reopen } = profile {
         let disk = write_disk.ok_or("missing disposable VirtIO write disk")?;
         let readonly = if reopen { ",readonly=on" } else { "" };
         let path = disk.path().to_string_lossy().replace(',', ",,");
@@ -1137,6 +1184,7 @@ fn test_case_with_disk(
             | Profile::VirtioFlush { .. }
             | Profile::VirtioWrite { .. }
             | Profile::VirtioRoot(_)
+            | Profile::VirtioRootCommit { .. }
     ) {
         let endpoint = pci_hotplug::Endpoint::create()?;
         qemu.args(["-qmp", &endpoint.qemu_argument()]);
@@ -1173,6 +1221,7 @@ fn test_case_with_disk(
                     | Profile::VirtioFlush { .. }
                     | Profile::VirtioWrite { .. }
                     | Profile::VirtioRoot(_)
+                    | Profile::VirtioRootCommit { .. }
             ),
         ) {
             Ok(pci_hotplug::AttachReply::Confirmed) => {}
@@ -1277,6 +1326,17 @@ fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Resul
                 format!(
                     "BNIX_APIC_TLB_OK cpus={cpus} warm={aps} stale={aps} invalidated={aps} updated={aps} frames=restored"
                 ),
+                false,
+            )
+        }
+        Profile::ApicTlbRange { hardened } => {
+            hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
+            let aps = cpus - 1;
+            let ipis = aps * 2;
+            let values = aps * 4;
+            (
+                "BNIX_AP_TLB_RANGE_OK ",
+                format!("BNIX_AP_TLB_RANGE_OK cpus={cpus} aps={aps} pages=2 epochs=2 ipis={ipis} stale={values} updated={values} stale_rejected={aps} frames=restored"),
                 false,
             )
         }
@@ -1463,6 +1523,7 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::Smp { hardened: true }
             | Profile::ApicIpi { hardened: true }
             | Profile::ApicTlb { hardened: true }
+            | Profile::ApicTlbRange { hardened: true }
             | Profile::ApRing3 { hardened: true }
             | Profile::ApQueue { hardened: true }
             | Profile::ApStress { hardened: true }
@@ -1532,6 +1593,9 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     }
     if let Profile::VirtioRoot(copies) = profile {
         return virtio_root::verdict(after_ready, &exceptions, copies);
+    }
+    if let Profile::VirtioRootCommit { reopen } = profile {
+        return virtio_root_commit::verdict(after_ready, &exceptions, reopen);
     }
     if matches!(profile, Profile::Vfs { .. }) {
         let mut evidence = after_ready
