@@ -47,6 +47,7 @@ pub enum Profile {
     ConsoleRead { hardened: bool },
     Ipc { hardened: bool },
     Spawn { hardened: bool, args: bool },
+    Vfs { hardened: bool },
     NestedSyscall { hardened: bool },
     Smp { hardened: bool },
     ApicIpi { hardened: bool },
@@ -92,6 +93,7 @@ impl Profile {
             Self::Ipc { .. } => "ipc",
             Self::Spawn { args: false, .. } => "spawn",
             Self::Spawn { args: true, .. } => "spawn-args",
+            Self::Vfs { .. } => "vfs",
             Self::NestedSyscall { .. } => "nested-syscall",
             Self::Smp { .. } => "smp",
             Self::ApicIpi { .. } => "apic-ipi",
@@ -169,6 +171,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_VIRTIO_GPT_TEST")
         .env_remove("BNIX_VIRTIO_FAT32_TEST")
         .env_remove("BNIX_VIRTIO_FLUSH_TEST")
+        .env_remove("BNIX_VFS_TEST")
         .env_remove("BNIX_SCOPED_MMIO_TEST")
         .env_remove("BNIX_APIC_IPI_TEST")
         .env_remove("BNIX_APIC_TLB_TEST")
@@ -228,6 +231,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::NestedSyscall { .. }) {
         cargo.env("BNIX_NESTED_SYSCALL_TEST", "1");
+    }
+    if matches!(profile, Profile::Vfs { .. }) {
+        cargo.env("BNIX_VFS_TEST", "1");
     }
     if matches!(profile, Profile::Pci { .. }) {
         cargo.env("BNIX_PCI_TEST", "1");
@@ -314,7 +320,11 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     let elf = programs.join("bnix-kernel");
     let init = fs::read(programs.join("bnix-init"))?;
     let shell = fs::read(programs.join("bnix-shell"))?;
-    let archive = initramfs::pack(&[(b"bin/shell", &shell), (b"sbin/init", &init)])?;
+    let archive = initramfs::pack(&[
+        (b"bin/shell", &shell),
+        (b"etc/motd", b"B-nix OS archive file ready\n"),
+        (b"sbin/init", &init),
+    ])?;
     fs::write(profile.output().join("initramfs.bnix"), archive)?;
     let header = Command::new("readelf")
         .args(["-h", "-l", "-W"])
@@ -831,6 +841,13 @@ pub fn test_ap_wake() -> Result {
     )
 }
 
+pub fn test_vfs() -> Result {
+    test_cpu_pair(
+        Profile::Vfs { hardened: false },
+        Profile::Vfs { hardened: true },
+    )
+}
+
 pub fn test_smp_lock() -> Result {
     test_apic_pair(
         Profile::SmpLock { hardened: false },
@@ -916,6 +933,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         | Profile::ApQueue { hardened: true }
         | Profile::ApStress { hardened: true }
         | Profile::ApWake { hardened: true }
+        | Profile::Vfs { hardened: true }
         | Profile::SmpLock { hardened: true }
         | Profile::ScopedMmio { hardened: true } => "max",
         Profile::User("address-spaces", _)
@@ -1326,6 +1344,7 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::ApQueue { hardened: true }
             | Profile::ApStress { hardened: true }
             | Profile::ApWake { hardened: true }
+            | Profile::Vfs { hardened: true }
             | Profile::SmpLock { hardened: true }
             | Profile::ScopedMmio { hardened: true }
     ) && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
@@ -1383,6 +1402,17 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     }
     if let Profile::VirtioFlush { readonly } = profile {
         return pci_hotplug::virtio_flush_verdict(after_ready, &exceptions, readonly);
+    }
+    if matches!(profile, Profile::Vfs { .. }) {
+        let mut evidence = after_ready
+            .iter()
+            .copied()
+            .filter(|line| line.starts_with("BNIX_VFS_OK "));
+        let expected = "BNIX_VFS_OK processes=2 roots=distinct file_returns=16 fd_isolation=1 bad_destinations=2 cursor=unchanged reads=verified seek=verified eof=verified close=verified frames=restored";
+        if exceptions.is_empty() && evidence.next() == Some(expected) && evidence.next().is_none() {
+            return Ok(());
+        }
+        return Err("missing exact native file descriptor and frame recovery evidence".into());
     }
     if matches!(profile, Profile::Shell) {
         let frames = before_ready
@@ -1609,7 +1639,7 @@ fn shell_verdict(lines: &[&str], exceptions: &[&str], frames: Option<u64>) -> Re
         || lines
             != [
                 "shell: native command executed",
-                "commands: help, echo TEXT, exit [STATUS]",
+                "commands: help, echo TEXT, cat PATH, exit [STATUS]",
                 "shell: unknown command",
                 "shell: invalid command",
                 &result,

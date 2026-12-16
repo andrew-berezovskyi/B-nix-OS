@@ -21,8 +21,12 @@ Use the x86-64 `SYSCALL` instruction with the call number in `RAX`. Arguments us
 | 5 | `send(peer, address, length)` | Sends a 1–32 byte message to the bound peer and returns the message length. A send to the occupied mailbox returns `-11`. |
 | 6 | `receive(peer, address, length)` | Receives a complete message from the bound peer, blocking when the mailbox is empty. Returns the message length. A short destination returns `-90` and preserves the queued message. |
 | 7 | `spawn(path, length, arguments, count)` | PID 1 can start `/bin/shell` from the immutable boot archive. A successful call returns a positive PID. |
+| 8 | `file_open(path, length, flags)` | Open a canonical absolute file in the immutable initramfs. The path is 1–128 bytes and flags are zero. Each process has eight descriptor slots, numbered 16–23. |
+| 9 | `file_read(descriptor, address, length)` | Copy up to 256 bytes to checked user memory. Return the actual byte count, or zero at EOF. The cursor stays at its previous position if copying to userspace fails. |
+| 10 | `file_seek(descriptor, offset, origin)` | Return the new position. Origins 0, 1 and 2 select the start, current position and end. Origins 1 and 2 accept a signed 64-bit delta. |
+| 11 | `file_close(descriptor)` | Release a process-local descriptor and return zero. |
 
-Errors are negative signed values in `RAX`. `-5` is an I/O error before any byte is sent, `-9` is a bad handle, `-14` is inaccessible or invalid user memory, `-22` is an oversized request, and `-38` is an unsupported call number. A zero-length write validates the user address without reading any page. Invalid return RIP or noncanonical/non-user RSP terminates the current process instead of attempting IRETQ. A synchronous user fault returns a kernel-side outcome with its vector, error code, and CR2 for a page fault.
+Errors are negative signed values in `RAX`. `-2` is a missing file, `-5` is an I/O error before any byte is sent, `-9` is a bad handle, `-14` is inaccessible or invalid user memory, `-22` is an invalid argument, `-24` is a full process descriptor table, and `-38` is an unsupported call number. A zero-length write validates the user address without reading any page. Invalid return RIP or noncanonical/non-user RSP terminates the current process instead of attempting IRETQ. A synchronous user fault returns a kernel-side outcome with its vector, error code, and CR2 for a page fault.
 
 The current implementation launches in-tree payloads on the BSP. The production process owner schedules independently mapped tasks, destroys each inactive child address space before publishing its terminal status, and drains its remaining owned address spaces on bootstrap errors.
 
@@ -36,7 +40,7 @@ The process address-space tests add `BNIX_SPACE_ROOTS`, `BNIX_SPACE_FOREIGN`, an
 
 Boot emits `BNIX_INITRAMFS_READY` after validating the archive and resolving the init path. Init writes via its native syscall, then the kernel emits `BNIX_INIT_READY` after its Ring 3 exit and frame recovery. The syscall suite adds ordered call, fault, invalid-return, sibling, and teardown markers. See [TESTING.md](TESTING.md).
 
-The native image contains `/bin/shell`, a separate static ELF64. Init starts it with `--interactive`. The shell accepts CR, LF and CRLF line endings and bounds each input line to 1,024 bytes. Commands are `help`, `echo TEXT`, and `exit [STATUS]`. UTF-8 input rejected by the command parser does not run. The `-c COMMAND` fixture path keeps its numeric results for unknown commands (127) or malformed input (2). Pipes, expansion, redirection and external commands remain outside the implemented command grammar.
+The native image contains `/bin/shell`, a separate static ELF64. Init starts it with `--interactive`. The shell accepts CR, LF and CRLF line endings and bounds each input line to 1,024 bytes. Commands are `help`, `echo TEXT`, `cat PATH` and `exit [STATUS]`. UTF-8 input rejected by the command parser does not run. The `-c COMMAND` fixture path keeps its numeric results for unknown commands (127) or malformed input (2). Pipes, expansion, redirection and external commands remain outside the implemented command grammar.
 
 The VM-test sleep profile uses call number 2. It accepts 1–32 serviced PIT ticks, returns zero on resumption, and rejects invalid delays with `-22`. Ordinary images return ENOSYS for this call. The test defines neither elapsed wall time nor a public sleep ABI.
 

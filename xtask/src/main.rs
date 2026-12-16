@@ -71,7 +71,8 @@ fn dispatch() -> Result {
             vm::test_console_read()?;
             vm::test_ipc()?;
             vm::test_spawn()?;
-            vm::test_spawn_args()
+            vm::test_spawn_args()?;
+            vm::test_vfs()
         }
         ["test", "--suite", "boot"] => vm::test(true, false),
         ["test", "--suite", "exceptions"] => vm::test(false, true),
@@ -93,6 +94,7 @@ fn dispatch() -> Result {
         ["test", "--suite", "ap-queue"] => vm::test_ap_queue(),
         ["test", "--suite", "ap-stress"] => vm::test_ap_stress(),
         ["test", "--suite", "ap-wake"] => vm::test_ap_wake(),
+        ["test", "--suite", "vfs"] => vm::test_vfs(),
         ["test", "--suite", "pci"] => vm::test_pci(),
         ["test", "--suite", "pci-hotplug"] => vm::test_pci_hotplug(),
         ["test", "--suite", "pci-assign"] => vm::test_pci_assign(),
@@ -113,7 +115,7 @@ fn dispatch() -> Result {
         ["test", "--suite", "ipc"] => vm::test_ipc(),
         ["test", "--suite", "spawn"] => vm::test_spawn(),
         ["test", "--suite", "spawn-args"] => vm::test_spawn_args(),
-        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|apic-ipi|apic-tlb|ap-ring3|ap-queue|ap-stress|ap-wake|scoped-mmio|pci|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|virtio-fat32|virtio-flush|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args]>".into()),
+        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|apic-ipi|apic-tlb|ap-ring3|ap-queue|ap-stress|ap-wake|scoped-mmio|pci|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|virtio-fat32|virtio-flush|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args|vfs]>".into()),
     }
 }
 

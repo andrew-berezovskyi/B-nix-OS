@@ -28,6 +28,7 @@ pub(crate) mod extended_test;
 pub(crate) mod ipc_test;
 #[cfg(feature = "vm-test")]
 pub(crate) mod lifecycle_test;
+mod native_files;
 mod native_scheduler;
 #[cfg(feature = "vm-test")]
 pub(crate) mod nested_test;
@@ -45,6 +46,8 @@ mod spawn_input;
 pub(crate) mod spawn_test;
 #[cfg(feature = "vm-test")]
 pub(crate) mod test;
+#[cfg(feature = "vm-test")]
+pub(crate) mod vfs_test;
 mod wait_queue;
 #[cfg(feature = "vm-test")]
 pub(crate) mod wait_test;
@@ -350,6 +353,24 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                     Err(error) => error,
                 }
             }
+            bnix_abi::syscall::FILE_OPEN
+            | bnix_abi::syscall::FILE_READ
+            | bnix_abi::syscall::FILE_SEEK
+            | bnix_abi::syscall::FILE_CLOSE
+                if context.preemptible
+                    && (cfg!(not(feature = "vm-test"))
+                        || option_env!("BNIX_VFS_TEST") == Some("1")) =>
+            {
+                match native_files::capture(context.space, frame) {
+                    Ok(request) => {
+                        context.blocking.set(Some(Blocking::File(request)));
+                        frame.rax = 0;
+                        frame.enable_preemptible_return();
+                        return Disposition::Park;
+                    }
+                    Err(error) => error,
+                }
+            }
             SPAWN
                 if context.preemptible
                     && (cfg!(not(feature = "vm-test"))
@@ -453,11 +474,11 @@ unsafe fn payload(start: *const u8, end: *const u8) -> &'static [u8] {
     unsafe { slice::from_raw_parts(with_exposed_provenance(start.addr()), length) }
 }
 
-pub(crate) fn boot_init(
-    kernel: &Tables,
+pub(crate) fn boot_init<'kernel>(
+    kernel: &'kernel Tables,
     frames: &mut FrameAllocator<'_>,
     executable: &[u8],
-    archive: &bnix_initramfs::Archive<'_>,
+    archive: &bnix_initramfs::Archive<'kernel>,
 ) -> Result<(), elf::LoadError> {
     let before = frames.available();
     let task = elf::load(kernel, frames, executable, &[b"/sbin/init"], &[])?.into_native_task();
@@ -512,6 +533,7 @@ enum Blocking {
         child: u64,
     },
     Read(ConsoleRead),
+    File(native_files::Request),
     Spawn(spawn_input::SpawnInput),
     Send {
         peer: u64,

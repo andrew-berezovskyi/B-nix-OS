@@ -3,6 +3,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "initramfs")]
+pub mod initramfs;
+
 /// A handle granted by a filesystem after lookup and access checks.
 pub trait ReadFile {
     type Error;
@@ -66,6 +69,8 @@ impl<F, const CAPACITY: usize> Descriptors<F, CAPACITY> {
 }
 
 impl<F: ReadFile, const CAPACITY: usize> Descriptors<F, CAPACITY> {
+    /// Discard `output` on every error. A backend may have written a prefix
+    /// before returning an error or an invalid transfer count.
     pub fn read(&mut self, descriptor: usize, output: &mut [u8]) -> Result<usize, Error<F::Error>> {
         let entry = self.entry(descriptor)?;
         if output.is_empty() {
