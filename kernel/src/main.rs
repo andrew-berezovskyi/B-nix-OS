@@ -96,6 +96,12 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if let Some(profile) = option_env!("BNIX_VIRTIO_GPT_TEST") {
+            // SAFETY: This one-BSP VM owns the disposable read-only GPT disk,
+            // dedicated downstream apertures and DMA frame for the full probe.
+            unsafe { drivers::pci::probe_hotplug_virtio_gpt(&mut tables, &mut frames, profile) };
+            arch::finish(true);
+        }
         if option_env!("BNIX_VIRTIO_READ_TEST") == Some("1") {
             // SAFETY: The isolated one-BSP VM owns the read-only fixture,
             // dedicated downstream apertures and its disposable DMA frame.
