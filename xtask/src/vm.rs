@@ -19,6 +19,7 @@ mod spawn;
 mod spawn_args;
 mod virtio_fat32;
 mod virtio_gpt;
+mod virtio_root;
 mod virtio_write;
 mod wait;
 mod wakeup;
@@ -57,6 +58,7 @@ pub enum Profile {
     ApQueue { hardened: bool },
     ApStress { hardened: bool },
     ApWake { hardened: bool },
+    ApOwner { hardened: bool },
     SmpLock { hardened: bool },
     Pci { attached: bool },
     PciHotplug { attached: bool },
@@ -67,6 +69,7 @@ pub enum Profile {
     VirtioFat32 { corrupt: bool },
     VirtioFlush { readonly: bool },
     VirtioWrite { reopen: bool },
+    VirtioRoot(virtio_root::Copies),
     ScopedMmio { hardened: bool },
 }
 
@@ -104,6 +107,7 @@ impl Profile {
             Self::ApQueue { .. } => "ap-queue",
             Self::ApStress { .. } => "ap-stress",
             Self::ApWake { .. } => "ap-wake",
+            Self::ApOwner { .. } => "ap-owner",
             Self::SmpLock { .. } => "smp-lock",
             Self::Pci { .. } => "pci",
             Self::PciHotplug { .. } => "pci-hotplug",
@@ -114,6 +118,7 @@ impl Profile {
             Self::VirtioFat32 { .. } => "virtio-fat32",
             Self::VirtioFlush { .. } => "virtio-flush",
             Self::VirtioWrite { .. } => "virtio-write",
+            Self::VirtioRoot(_) => "virtio-root",
             Self::ScopedMmio { .. } => "scoped-mmio",
         }
     }
@@ -175,6 +180,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_VIRTIO_FAT32_TEST")
         .env_remove("BNIX_VIRTIO_FLUSH_TEST")
         .env_remove("BNIX_VIRTIO_WRITE_TEST")
+        .env_remove("BNIX_VIRTIO_ROOT_TEST")
         .env_remove("BNIX_VFS_TEST")
         .env_remove("BNIX_SCOPED_MMIO_TEST")
         .env_remove("BNIX_APIC_IPI_TEST")
@@ -183,6 +189,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_AP_QUEUE_TEST")
         .env_remove("BNIX_AP_STRESS_TEST")
         .env_remove("BNIX_AP_WAKE_TEST")
+        .env_remove("BNIX_AP_OWNERS_TEST")
         .env_remove("BNIX_SMP_LOCK_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
@@ -275,6 +282,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             if reopen { "reopen" } else { "commit" },
         );
     }
+    if let Profile::VirtioRoot(copies) = profile {
+        cargo.env("BNIX_VIRTIO_ROOT_TEST", copies.name());
+    }
     if matches!(profile, Profile::ScopedMmio { .. }) {
         cargo.env("BNIX_SCOPED_MMIO_TEST", "1");
     }
@@ -295,6 +305,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::ApWake { .. }) {
         cargo.env("BNIX_AP_WAKE_TEST", "1");
+    }
+    if matches!(profile, Profile::ApOwner { .. }) {
+        cargo.env("BNIX_AP_OWNERS_TEST", "1");
     }
     if matches!(profile, Profile::SmpLock { .. }) {
         cargo.env("BNIX_SMP_LOCK_TEST", "1");
@@ -831,6 +844,23 @@ pub fn test_virtio_write() -> Result {
     disk.verify_committed()
 }
 
+pub fn test_virtio_root() -> Result {
+    use virtio_root::Copies;
+    for copies in [Copies::Matched, Copies::Fallback, Copies::Reject] {
+        let profile = Profile::VirtioRoot(copies);
+        let iso = image(profile)?;
+        test_case(
+            profile,
+            &iso,
+            &format!("virtio-root-{}", copies.name()),
+            1,
+            true,
+            256,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn test_scoped_mmio() -> Result {
     test_cpu_pair(
         Profile::ScopedMmio { hardened: false },
@@ -880,6 +910,13 @@ pub fn test_ap_wake() -> Result {
     )
 }
 
+pub fn test_ap_owner() -> Result {
+    test_apic_pair(
+        Profile::ApOwner { hardened: false },
+        Profile::ApOwner { hardened: true },
+    )
+}
+
 pub fn test_vfs() -> Result {
     test_cpu_pair(
         Profile::Vfs { hardened: false },
@@ -896,8 +933,10 @@ pub fn test_smp_lock() -> Result {
 
 fn test_apic_pair(baseline: Profile, hardened: Profile) -> Result {
     let iso = image(baseline)?;
-    let cpu_counts: &[u8] = if matches!(baseline, Profile::ApStress { .. } | Profile::ApWake { .. })
-    {
+    let cpu_counts: &[u8] = if matches!(
+        baseline,
+        Profile::ApStress { .. } | Profile::ApWake { .. } | Profile::ApOwner { .. }
+    ) {
         &[2, 4, 8]
     } else {
         &[2, 4]
@@ -984,6 +1023,7 @@ fn test_case_with_disk(
         | Profile::ApQueue { hardened: true }
         | Profile::ApStress { hardened: true }
         | Profile::ApWake { hardened: true }
+        | Profile::ApOwner { hardened: true }
         | Profile::Vfs { hardened: true }
         | Profile::SmpLock { hardened: true }
         | Profile::ScopedMmio { hardened: true } => "max",
@@ -995,7 +1035,7 @@ fn test_case_with_disk(
         _ => "qemu64",
     };
     let console_read = matches!(profile, Profile::ConsoleRead { .. });
-    let mut flush_disk = None;
+    let mut unchanged_disk = None;
     let mut qemu = qemu(iso, &vars, memory, cpus, vga, cpu);
     if matches!(
         profile,
@@ -1007,6 +1047,7 @@ fn test_case_with_disk(
             | Profile::VirtioFat32 { .. }
             | Profile::VirtioFlush { .. }
             | Profile::VirtioWrite { .. }
+            | Profile::VirtioRoot(_)
     ) {
         let reserve = match profile {
             Profile::PciAssign { open: true }
@@ -1015,7 +1056,8 @@ fn test_case_with_disk(
             | Profile::VirtioGpt(_)
             | Profile::VirtioFat32 { .. }
             | Profile::VirtioFlush { .. }
-            | Profile::VirtioWrite { .. } => ",mem-reserve=1M,pref64-reserve=1M",
+            | Profile::VirtioWrite { .. }
+            | Profile::VirtioRoot(_) => ",mem-reserve=1M,pref64-reserve=1M",
             Profile::PciAssign { open: false } => ",mem-reserve=0,pref64-reserve=0",
             _ => "",
         };
@@ -1031,9 +1073,12 @@ fn test_case_with_disk(
             | Profile::VirtioGpt(_)
             | Profile::VirtioFat32 { .. }
             | Profile::VirtioFlush { .. }
+            | Profile::VirtioRoot(_)
     ) {
         let disk = output.join("virtio-probe.raw");
-        if let Profile::VirtioFat32 { corrupt } = profile {
+        if let Profile::VirtioRoot(copies) = profile {
+            virtio_root::write_image(&disk, copies)?;
+        } else if let Profile::VirtioFat32 { corrupt } = profile {
             virtio_fat32::write_image(&disk, corrupt)?;
         } else if let Profile::VirtioGpt(copies) = profile {
             virtio_gpt::write_image(&disk, copies)?;
@@ -1045,8 +1090,11 @@ fn test_case_with_disk(
         } else {
             File::create(&disk)?.set_len(512)?;
         }
-        if matches!(profile, Profile::VirtioFlush { .. }) {
-            flush_disk = Some((disk.clone(), fs::read(&disk)?));
+        if matches!(
+            profile,
+            Profile::VirtioFlush { .. } | Profile::VirtioRoot(_)
+        ) {
+            unchanged_disk = Some((disk.clone(), fs::read(&disk)?));
         }
         let path = disk.to_string_lossy().replace(',', ",,");
         let media = match profile {
@@ -1088,6 +1136,7 @@ fn test_case_with_disk(
             | Profile::VirtioFat32 { .. }
             | Profile::VirtioFlush { .. }
             | Profile::VirtioWrite { .. }
+            | Profile::VirtioRoot(_)
     ) {
         let endpoint = pci_hotplug::Endpoint::create()?;
         qemu.args(["-qmp", &endpoint.qemu_argument()]);
@@ -1123,6 +1172,7 @@ fn test_case_with_disk(
                     | Profile::VirtioFat32 { .. }
                     | Profile::VirtioFlush { .. }
                     | Profile::VirtioWrite { .. }
+                    | Profile::VirtioRoot(_)
             ),
         ) {
             Ok(pci_hotplug::AttachReply::Confirmed) => {}
@@ -1167,9 +1217,9 @@ fn test_case_with_disk(
             }
         }
     };
-    if let Some((disk, before)) = flush_disk {
+    if let Some((disk, before)) = unchanged_disk {
         if fs::read(&disk)? != before {
-            return Err(format!("{id}: the disposable FLUSH disk changed").into());
+            return Err(format!("{id}: the disposable block fixture changed").into());
         }
     }
     let serial = String::from_utf8_lossy(&fs::read(&serial_path)?).into_owned();
@@ -1263,6 +1313,15 @@ fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Resul
             (
                 "BNIX_AP_WAKE_OK ",
                 format!("BNIX_AP_WAKE_OK cpus={cpus} aps={aps} rounds=2 requests={requests} wakes={requests} acks={requests} if=masked"),
+                false,
+            )
+        }
+        Profile::ApOwner { hardened } => {
+            hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
+            let wrong_ap = u8::from(cpus > 2);
+            (
+                "BNIX_AP_OWNER_OK ",
+                format!("BNIX_AP_OWNER_OK cpus={cpus} ap=1 grants=2 claims=2 wrong=2 wrong_ap={wrong_ap} duplicate=2 runs=2 retained=1 frames=restored"),
                 false,
             )
         }
@@ -1408,6 +1467,7 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::ApQueue { hardened: true }
             | Profile::ApStress { hardened: true }
             | Profile::ApWake { hardened: true }
+            | Profile::ApOwner { hardened: true }
             | Profile::Vfs { hardened: true }
             | Profile::SmpLock { hardened: true }
             | Profile::ScopedMmio { hardened: true }
@@ -1469,6 +1529,9 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     }
     if let Profile::VirtioWrite { reopen } = profile {
         return virtio_write::verdict(after_ready, &exceptions, reopen);
+    }
+    if let Profile::VirtioRoot(copies) = profile {
+        return virtio_root::verdict(after_ready, &exceptions, copies);
     }
     if matches!(profile, Profile::Vfs { .. }) {
         let mut evidence = after_ready
