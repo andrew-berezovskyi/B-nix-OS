@@ -5,7 +5,15 @@ use bnix_lifecycle::{
 };
 
 use super::*;
-use crate::process::scheduler::ReadyQueue;
+use crate::process::{
+    Blocking,
+    scheduler::ReadyQueue,
+    wait_queue::{Condition, Event as WaitEvent, WaitQueue},
+};
+
+pub(in crate::process) const WAIT_NO_CHILD: i64 = -10;
+pub(in crate::process) const WAIT_FAULT_TAG: i64 = 1_i64 << 60;
+const WAIT_INVALID_RETURN_TAG: i64 = 2_i64 << 60;
 
 struct Live<'kernel> {
     id: Pid,
@@ -16,12 +24,15 @@ pub(in crate::process) struct Processes<'kernel, const N: usize> {
     live: [Option<Live<'kernel>>; N],
     identities: ProcessTable<N>,
     ready: ReadyQueue<N>,
+    waiting: WaitQueue<N>,
 }
 
 #[derive(Debug)]
 pub(in crate::process) enum Event {
     Preempted(Pid),
     Terminal(Pid, ExitNotification),
+    WaitParked(Pid, Pid),
+    WaitResolved(Pid),
 }
 
 impl<'kernel, const N: usize> Processes<'kernel, N> {
@@ -38,6 +49,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             live,
             identities,
             ready,
+            waiting: WaitQueue::new(),
         }
     }
 
@@ -100,6 +112,10 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     .expect("preempted process ready slot");
                 Ok(Event::Preempted(id))
             }
+            Ok(Slice::Blocked(Blocking::Wait { child })) => {
+                let child = Pid::new(child).expect("syscall validated the child identity");
+                Ok(self.wait_for_child(id, child))
+            }
             Ok(Slice::Terminated(outcome)) if id != INIT => {
                 let exit_status = match outcome {
                     Outcome::Exited(status) => ExitStatus::Exited(status),
@@ -114,15 +130,68 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     .identities
                     .exit(id, exit_status)
                     .expect("one terminal result for a live child");
+                self.wake_parent(id, notification.parent);
                 Ok(Event::Terminal(id, notification))
             }
-            // This first table does not implement blocking or init shutdown.
+            // This checkpoint implements child waits but has no sleep or init shutdown.
             // The explicit owner retains cleanup responsibility on rejection.
-            Ok(Slice::Terminated(_)) | Ok(Slice::Sleep(_)) => Err(Error::Control(
-                "unexpected continuation outcome for this process table",
-            )),
+            Ok(Slice::Terminated(_)) | Ok(Slice::Blocked(Blocking::Sleep(_))) => Err(
+                Error::Control("unexpected continuation outcome for this process table"),
+            ),
             Err(error) => Err(error),
         }
+    }
+
+    fn wait_for_child(&mut self, parent: Pid, child: Pid) -> Event {
+        let result = match self.identities.reap(parent, child) {
+            Ok(Some(status)) => encode_wait_status(status),
+            Ok(None) => {
+                // The lifecycle check and wait registration run under the
+                // same IRQ-masked owner, so a child cannot exit between them.
+                self.waiting
+                    .block(parent, Condition::Event(WaitEvent::ChildExited(child)))
+                    .expect("one wait per live process");
+                return Event::WaitParked(parent, child);
+            }
+            Err(LifecycleError::NotChild | LifecycleError::Missing) => WAIT_NO_CHILD,
+            Err(other) => panic!("active wait lost its parent: {other:?}"),
+        };
+        self.set_wait_result(parent, result);
+        self.ready
+            .enqueue(parent)
+            .expect("ready slot for completed wait");
+        Event::WaitResolved(parent)
+    }
+
+    fn wake_parent(&mut self, child: Pid, parent: Pid) {
+        let Some(waiter) = self
+            .waiting
+            .notify(WaitEvent::ChildExited(child), &mut self.ready)
+            .expect("ready slot for blocked parent")
+        else {
+            return;
+        };
+        assert_eq!(waiter, parent);
+        let status = self
+            .identities
+            .reap(parent, child)
+            .expect("wake carries an authorized child")
+            .expect("terminal status published before wake");
+        // The scheduler cannot dispatch the queued parent until this method
+        // installs its result in the saved native continuation.
+        self.set_wait_result(parent, encode_wait_status(status));
+    }
+
+    fn set_wait_result(&mut self, parent: Pid, result: i64) {
+        let index = self
+            .index(parent)
+            .expect("wait reply belongs to a live parent");
+        self.live[index]
+            .as_mut()
+            .unwrap()
+            .task
+            .continuation
+            .set_syscall_result(result);
     }
 
     /// Shutdown the disposable fixture after its last reap. This does not
@@ -137,5 +206,16 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         self.live
             .iter()
             .position(|entry| entry.as_ref().is_some_and(|record| record.id == id))
+    }
+}
+
+fn encode_wait_status(status: ExitStatus) -> i64 {
+    match status {
+        ExitStatus::Exited(code) => i64::from(code),
+        ExitStatus::Fault { vector, error } => {
+            let code = u32::try_from(error).expect("x86 hardware error code fits 32 bits");
+            WAIT_FAULT_TAG | (i64::from(vector) << 32) | i64::from(code)
+        }
+        ExitStatus::InvalidReturn => WAIT_INVALID_RETURN_TAG,
     }
 }

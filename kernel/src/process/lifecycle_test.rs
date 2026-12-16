@@ -61,6 +61,7 @@ fn terminal(
                 return notification;
             }
             Event::Preempted(_) => (),
+            other => panic!("unexpected wait in lifecycle profile: {other:?}"),
         }
     }
     panic!("expected child did not terminate");

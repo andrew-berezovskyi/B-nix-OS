@@ -41,6 +41,8 @@ pub(crate) mod test;
     reason = "only deadlines are wired into the early scheduler profile"
 )]
 mod wait_queue;
+#[cfg(feature = "vm-test")]
+pub(crate) mod wait_test;
 
 #[cfg(feature = "vm-test")]
 const CODE: u64 = 0x0040_0000;
@@ -94,7 +96,7 @@ struct Context<'space, 'kernel> {
     outcome: Cell<Option<Outcome>>,
     preemptible: bool,
     #[cfg(feature = "vm-test")]
-    sleep_until: Cell<Option<u64>>,
+    blocking: Cell<Option<Blocking>>,
 }
 
 static ACTIVE: AtomicPtr<Context<'static, 'static>> = AtomicPtr::new(null_mut());
@@ -122,7 +124,7 @@ fn run(space: &AddressSpace<'_>, entry: u64, stack: u64) -> Result<Outcome, Erro
         outcome: Cell::new(None),
         preemptible: false,
         #[cfg(feature = "vm-test")]
-        sleep_until: Cell::new(None),
+        blocking: Cell::new(None),
     };
     let pointer = (&raw const context)
         .cast_mut()
@@ -228,6 +230,8 @@ pub(crate) enum Disposition {
 
 #[cfg(feature = "vm-test")]
 const SLEEP: u64 = 2;
+#[cfg(feature = "vm-test")]
+const WAIT: u64 = 3;
 
 pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
     with_context(|context| {
@@ -249,12 +253,25 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                     .flatten()
                 {
                     Some(deadline) => {
-                        context.sleep_until.set(Some(deadline));
+                        context.blocking.set(Some(Blocking::Sleep(deadline)));
                         frame.rax = 0;
                         frame.enable_preemptible_return();
                         return Disposition::Park;
                     }
                     None => BAD_ARGUMENT,
+                }
+            }
+            #[cfg(feature = "vm-test")]
+            WAIT if context.preemptible && option_env!("BNIX_WAIT_TEST") == Some("1") => {
+                if frame.rdi == 0 {
+                    BAD_ARGUMENT
+                } else {
+                    context
+                        .blocking
+                        .set(Some(Blocking::Wait { child: frame.rdi }));
+                    frame.rax = 0;
+                    frame.enable_preemptible_return();
+                    return Disposition::Park;
                 }
             }
             WRITE => write(context.space, frame.rdi, frame.rsi, frame.rdx),
@@ -314,11 +331,17 @@ pub(crate) fn boot_init(
     Ok(())
 }
 
+#[cfg(feature = "vm-test")]
+enum Blocking {
+    Sleep(u64),
+    Wait { child: u64 },
+}
+
 enum Slice {
     Preempted,
     Terminated(Outcome),
     #[cfg(feature = "vm-test")]
-    Sleep(u64),
+    Blocked(Blocking),
 }
 
 fn run_scheduled(
@@ -334,7 +357,7 @@ fn run_scheduled(
         outcome: Cell::new(None),
         preemptible: true,
         #[cfg(feature = "vm-test")]
-        sleep_until: Cell::new(None),
+        blocking: Cell::new(None),
     };
     let pointer = (&raw const context)
         .cast_mut()
@@ -355,9 +378,9 @@ fn run_scheduled(
         .take()
         .map_or(Slice::Preempted, Slice::Terminated));
     #[cfg(feature = "vm-test")]
-    Ok(match (context.outcome.take(), context.sleep_until.take()) {
+    Ok(match (context.outcome.take(), context.blocking.take()) {
         (Some(outcome), None) => Slice::Terminated(outcome),
-        (None, Some(deadline)) => Slice::Sleep(deadline),
+        (None, Some(request)) => Slice::Blocked(request),
         (None, None) => Slice::Preempted,
         (Some(_), Some(_)) => return Err(Error::Control("ambiguous scheduled outcome")),
     })
@@ -371,6 +394,8 @@ fn run_slice(
     match run_scheduled(space, continuation)? {
         Slice::Preempted => Ok(None),
         Slice::Terminated(outcome) => Ok(Some(outcome)),
-        Slice::Sleep(_) => Err(Error::Control("unexpected sleep outside the sleep profile")),
+        Slice::Blocked(_) => Err(Error::Control(
+            "unexpected blocking request in synchronous fixture",
+        )),
     }
 }
