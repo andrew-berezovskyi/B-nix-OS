@@ -63,6 +63,7 @@ pub enum Profile {
     VirtioRead { attached: bool },
     VirtioGpt(virtio_gpt::Copies),
     VirtioFat32 { corrupt: bool },
+    VirtioFlush { readonly: bool },
     ScopedMmio { hardened: bool },
 }
 
@@ -107,6 +108,7 @@ impl Profile {
             Self::VirtioRead { .. } => "virtio-read",
             Self::VirtioGpt(_) => "virtio-gpt",
             Self::VirtioFat32 { .. } => "virtio-fat32",
+            Self::VirtioFlush { .. } => "virtio-flush",
             Self::ScopedMmio { .. } => "scoped-mmio",
         }
     }
@@ -166,6 +168,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_VIRTIO_READ_TEST")
         .env_remove("BNIX_VIRTIO_GPT_TEST")
         .env_remove("BNIX_VIRTIO_FAT32_TEST")
+        .env_remove("BNIX_VIRTIO_FLUSH_TEST")
         .env_remove("BNIX_SCOPED_MMIO_TEST")
         .env_remove("BNIX_APIC_IPI_TEST")
         .env_remove("BNIX_APIC_TLB_TEST")
@@ -248,6 +251,12 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         cargo.env(
             "BNIX_VIRTIO_FAT32_TEST",
             if corrupt { "corrupt" } else { "valid" },
+        );
+    }
+    if let Profile::VirtioFlush { readonly } = profile {
+        cargo.env(
+            "BNIX_VIRTIO_FLUSH_TEST",
+            if readonly { "readonly" } else { "valid" },
         );
     }
     if matches!(profile, Profile::ScopedMmio { .. }) {
@@ -761,6 +770,18 @@ pub fn test_virtio_fat32() -> Result {
     Ok(())
 }
 
+pub fn test_virtio_flush() -> Result {
+    for (readonly, name) in [
+        (false, "virtio-flush-valid"),
+        (true, "virtio-flush-readonly"),
+    ] {
+        let profile = Profile::VirtioFlush { readonly };
+        let iso = image(profile)?;
+        test_case(profile, &iso, name, 1, true, 256)?;
+    }
+    Ok(())
+}
+
 pub fn test_scoped_mmio() -> Result {
     test_cpu_pair(
         Profile::ScopedMmio { hardened: false },
@@ -905,6 +926,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         _ => "qemu64",
     };
     let console_read = matches!(profile, Profile::ConsoleRead { .. });
+    let mut flush_disk = None;
     let mut qemu = qemu(iso, &vars, memory, cpus, vga, cpu);
     if matches!(
         profile,
@@ -914,13 +936,15 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
             | Profile::VirtioRead { .. }
             | Profile::VirtioGpt(_)
             | Profile::VirtioFat32 { .. }
+            | Profile::VirtioFlush { .. }
     ) {
         let reserve = match profile {
             Profile::PciAssign { open: true }
             | Profile::VirtioMmio
             | Profile::VirtioRead { .. }
             | Profile::VirtioGpt(_)
-            | Profile::VirtioFat32 { .. } => ",mem-reserve=1M,pref64-reserve=1M",
+            | Profile::VirtioFat32 { .. }
+            | Profile::VirtioFlush { .. } => ",mem-reserve=1M,pref64-reserve=1M",
             Profile::PciAssign { open: false } => ",mem-reserve=0,pref64-reserve=0",
             _ => "",
         };
@@ -935,21 +959,37 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
             | Profile::VirtioRead { attached: true }
             | Profile::VirtioGpt(_)
             | Profile::VirtioFat32 { .. }
+            | Profile::VirtioFlush { .. }
     ) {
         let disk = output.join("virtio-probe.raw");
         if let Profile::VirtioFat32 { corrupt } = profile {
             virtio_fat32::write_image(&disk, corrupt)?;
         } else if let Profile::VirtioGpt(copies) = profile {
             virtio_gpt::write_image(&disk, copies)?;
-        } else if matches!(profile, Profile::VirtioRead { .. }) {
+        } else if matches!(
+            profile,
+            Profile::VirtioRead { .. } | Profile::VirtioFlush { .. }
+        ) {
             pci_hotplug::write_readonly_probe_image(&disk)?;
         } else {
             File::create(&disk)?.set_len(512)?;
         }
+        if matches!(profile, Profile::VirtioFlush { .. }) {
+            flush_disk = Some((disk.clone(), fs::read(&disk)?));
+        }
         let path = disk.to_string_lossy().replace(',', ",,");
+        let media = match profile {
+            Profile::VirtioFlush { readonly: false } => {
+                "cache=writeback,werror=report,rerror=report"
+            }
+            Profile::VirtioFlush { readonly: true } => {
+                "readonly=on,cache=writeback,werror=report,rerror=report"
+            }
+            _ => "readonly=on",
+        };
         qemu.args([
             "-drive",
-            &format!("if=none,id=pci-probe,format=raw,readonly=on,file={path}"),
+            &format!("if=none,id=pci-probe,format=raw,{media},file={path}"),
         ]);
     }
     if matches!(profile, Profile::Pci { attached: true }) {
@@ -966,6 +1006,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
             | Profile::VirtioRead { attached: true }
             | Profile::VirtioGpt(_)
             | Profile::VirtioFat32 { .. }
+            | Profile::VirtioFlush { .. }
     ) {
         let endpoint = pci_hotplug::Endpoint::create()?;
         qemu.args(["-qmp", &endpoint.qemu_argument()]);
@@ -999,6 +1040,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
                     | Profile::VirtioRead { .. }
                     | Profile::VirtioGpt(_)
                     | Profile::VirtioFat32 { .. }
+                    | Profile::VirtioFlush { .. }
             ),
         ) {
             Ok(pci_hotplug::AttachReply::Confirmed) => {}
@@ -1043,6 +1085,11 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
             }
         }
     };
+    if let Some((disk, before)) = flush_disk {
+        if fs::read(&disk)? != before {
+            return Err(format!("{id}: the disposable FLUSH disk changed").into());
+        }
+    }
     let serial = String::from_utf8_lossy(&fs::read(&serial_path)?).into_owned();
     let verdict = match initramfs::expected_rejection(id) {
         Some(expected) => initramfs::rejection_verdict(&serial, status.code(), expected),
@@ -1333,6 +1380,9 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     }
     if let Profile::VirtioFat32 { corrupt } = profile {
         return virtio_fat32::verdict(after_ready, &exceptions, corrupt);
+    }
+    if let Profile::VirtioFlush { readonly } = profile {
+        return pci_hotplug::virtio_flush_verdict(after_ready, &exceptions, readonly);
     }
     if matches!(profile, Profile::Shell) {
         let frames = before_ready
