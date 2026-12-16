@@ -100,6 +100,9 @@ version = "0.1.0"
 [[package]]
 name = "bnix-virtio-pci"
 version = "0.1.0"
+dependencies = [
+ "bnix-virtio-block",
+]
 
 [[package]]
 name = "xtask"
