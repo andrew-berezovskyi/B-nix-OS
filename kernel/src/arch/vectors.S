@@ -107,6 +107,11 @@ bnix_load_gdt:
 
 .Lexception_common:
     cld
+    /* Hardware entry preserves AC. Clear it before any Rust executes.
+       This encoding also works before SMAP support has been detected. */
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     mov rdi, [rsp]
     mov rsi, [rsp + 8]
     mov rdx, [rsp + 16]
@@ -118,6 +123,11 @@ bnix_load_gdt:
 
 .global bnix_timer_irq
 bnix_timer_irq:
+.if {scheduler}
+    /* The scheduler enables IF only inside its own Ring 3 continuations. */
+    test byte ptr [rsp + 8], 3
+    jnz bnix_preempt_user
+.endif
     push rax
     lock inc qword ptr [rip + BNIX_PIT_TICKS]
     mov al, 0x20

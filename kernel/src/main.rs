@@ -94,6 +94,14 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
             process::shell_test::run(&tables, &mut frames, shell);
             arch::finish(true);
         }
+        if option_env!("BNIX_SCHEDULER_TEST") == Some("1") {
+            assert!(
+                cpu.fsgsbase && smep && smap,
+                "scheduler VM requires FSGSBASE, SMEP and SMAP"
+            );
+            process::scheduled_test::run(&tables, &mut frames);
+            arch::finish(true);
+        }
         if option_env!("BNIX_EXTENDED_TEST") == Some("1") {
             process::extended_test::run(&tables, &mut frames, cpu.fsgsbase);
             arch::finish(true);

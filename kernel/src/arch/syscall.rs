@@ -30,6 +30,13 @@ pub(crate) struct Frame {
     ss: u64,
 }
 
+#[cfg(feature = "vm-test")]
+impl Frame {
+    pub(crate) fn enable_preemptible_return(&mut self) {
+        self.flags |= 1 << 9;
+    }
+}
+
 unsafe extern "C" {
     fn bnix_syscall_entry();
 }
