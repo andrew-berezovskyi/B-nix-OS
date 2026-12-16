@@ -5,8 +5,10 @@ use core::{num::NonZeroU16, ops::Range};
 use bnix_virtio_block::{
     BlockConfig, Error as BlockError, STATUS_PENDING,
     init::{self, ConfigurationIo},
-    queue::{QueueError, Submission, Used},
+    queue::{QueueError, Used},
 };
+
+pub use bnix_virtio_block::queue::Submission;
 
 use crate::block::{self, BarIo, BlockConfiguration, ConfiguredQueue};
 
