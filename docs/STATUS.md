@@ -7,8 +7,23 @@ The multi-agent kernel work extends the initramfs baseline `0d2d8b7`. The [kerne
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
 | M1 | VERIFIED | Clean ELF64/UEFI build. Ten consecutive boots, headless boot, and three controlled exceptions passed. M2 changes passed the same regression suite. |
 | M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
-| M3 | IN PROGRESS | Normal init supervises a native Ring 3 shell with real blocking serial input and parent wait/reap. The QEMU scheduler profile covers 16 independent processes. Nested IRQ verification and a production IPC endpoint are the remaining integration work. |
-| M4–M11 | PLANNED | Portable GPT, renderer and GUI framing have separate component evidence. Native integration and milestone acceptance remain gated by [SPEC.md](SPEC.md). |
+| M3 | VERIFIED | The exact `7163ee1` clean build passed 180 host cases, 64 distinct QEMU cases, independent production/IPC/nesting replays and reproducible boot artifacts. |
+| M4 | IN PROGRESS | First native slices are AP rendezvous at 1/2/4 vCPUs and bounded read-only PCI discovery. Portable GPT and VirtIO block components have independent host evidence. |
+| M5–M11 | PLANNED | Portable software rendering, input routing and application models have component evidence. Native integration and acceptance follow [SPEC.md](SPEC.md). |
+
+## M3 acceptance evidence
+
+| Requirement | Verified VM evidence |
+| --- | --- |
+| 16 simultaneous isolated processes and preemption | `scheduler` observes 16 distinct resident roots, PIT preemption and extended-state isolation for every task. A controlled CPL3 #UD leaves other tasks runnable and the owner recovers every root. |
+| CPL3 memory and instruction boundaries | `userspace`, `address-spaces` and `syscalls` verify supervisor read/write denial, privileged instruction rejection, NX, independent virtual mappings, checked copy ranges and attributable process faults. |
+| Invalid inputs and 1,000 lifecycle cycles | `elf`, `initramfs`, `syscalls`, `spawn` and `spawn-args` verify malformed inputs and rollback. `syscalls` runs 1,000 actual synchronous native process creation/exit/cleanup cycles with stable frames. A distinct production-supervisor stress profile remains future work. |
+| Native init, CLI and basic IPC | `production` boots init and shell in separate Ring 3 roots, delivers a 13-byte startup message through the authorized mailbox, copies all 27 UART bytes and reaps shell exit 23. Unauthorized direction, premature console read and short-buffer retry are mandatory guest checks. `ipc` separately verifies bounded delivery and endpoint-close wakeups. |
+| Blocking input, deadlines, nesting and FPU | `console-read`, `wakeup`, `sleep`, `nested-syscall` and `extended-state` pass their individual checks. Two consecutive hardware timer IRQs nest in the controlled syscall window on each CPU model. Normal ELF excludes that probe. |
+
+On WSL2 with Rust 1.88.0 and q35/TCG/OVMF, the CI host formatting, strict Clippy and unit/QA commands exited zero. `cargo xtask test` and `cargo xtask test --suite memory-high` exited zero with 64 VM cases. The seven malformed archives returned the expected debug exit 35, positive test guests returned 33, and the two normal guests stopped on host request after readiness. The 6 GiB guest verified readback above 4 GiB. Independent QA reran six guests against the exact revision. [QA checkpoint](coordination/agents/06-qa.md)
+
+Two clean archives matched SHA-256 for the normal ISO `54486bd6dee3f50461320c55dc7a54a93f6542d435cf6c014a2761b777c89406`, initramfs `9950113d473766911fffd19dad50e49cca1a390c21de846fc9b4e82bf862189b`, and kernel ELF `b65ef9ebf9527afe205270df409810d62409e832215988264194818d94203e12`. See `target/bnix/team-m3-{host,qemu,repro}.log`, `target/bnix/team-m3-clean-paths.txt`, and [GitHub Actions](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49891969671).
 
 ## M3 production supervisor and serial shell
 

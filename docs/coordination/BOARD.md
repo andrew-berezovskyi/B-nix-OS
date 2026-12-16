@@ -1,6 +1,6 @@
 # Task board
 
-The starting baseline is `0d2d8b7`. M0–M2 are verified. M3 is in progress. M4–M9 preparation runs in parallel under the [owner's execution plan](EXECUTION_PLAN.md). Milestone acceptance follows [the master specification](../SPEC.md) and [the M5 specification](../M5_DESKTOP_SPEC.md).
+The starting baseline is `0d2d8b7`. M0–M3 are verified. Native M4 work and later portable preparation run in parallel under the [owner's execution plan](EXECUTION_PLAN.md). Milestone acceptance follows [the master specification](../SPEC.md) and [the M5 specification](../M5_DESKTOP_SPEC.md).
 
 | Task | Owner | State | Writable paths and acceptance |
 | --- | --- | --- | --- |
@@ -59,5 +59,9 @@ The starting baseline is `0d2d8b7`. M0–M2 are verified. M3 is in progress. M4�
 | K-316 | 02 | VERIFIED PRODUCTION SLICE | `d0f95d8` adds a production interactive shell. Both CPU models read 27 real bytes with idle PIT progress, reaped child status 23, and recovered both roots. |
 | Q-615 / Q-616 | 06 | VERIFIED REVIEW | Independent production replay and correction of the host verdict for successful sessions with zero foreground preemptions. Evidence at `b13a6b3` and `839a856`. |
 | K-317 / Q-617 | 02 / 06 | VERIFIED VM SLICE | Two hardware timer IRQs interrupt the same native syscall under both QEMU CPU models. QA required a complete five-word hardware-frame check at `68270c7` and independently replayed `0ca645d`. |
+| K-318 / Q-618 | 02 / 06 | VERIFIED PRODUCTION SLICE | `7163ee1` verifies real directional IPC before opening the console. Independent QA replayed production, IPC and nested-syscall on both models at `c3a197e`. |
+| P-412 | 04 | VERIFIED COMPONENT | Bounded VirtIO queue execution and reset-required handling at `a4954de`. Eighteen PCI tests passed. Actual QEMU disk data remains a native integration task. |
+| K-401 | 02 | IN PROGRESS | Pinned Limine multiprocessor handoff with bounded guarded AP startup and a hardware work rendezvous. Run QEMU with 1/2/4 vCPUs and preserve BSP-only scheduler behavior. |
+| P-413 | 04 | IN PROGRESS | Read-only PCI mechanism-1 scan on the BSP, verifying the exact VirtIO PCI endpoint and controlled absence under QEMU. |
 
 Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform preparation can verify queue configuration with a register fixture before M3 acceptance. Desktop and Apps preparation can verify the software scene and application data models before the M5 entry gate.
