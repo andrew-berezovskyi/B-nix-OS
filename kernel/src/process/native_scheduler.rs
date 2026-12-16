@@ -24,6 +24,7 @@ impl<'kernel> Task<'kernel> {
 
     /// The current boot owner has one runnable task. Switch through real IRQ0
     /// continuations until termination, then retire its private mappings.
+    #[cfg(feature = "vm-test")]
     pub(super) fn run_boot(
         mut self,
         frames: &mut FrameAllocator<'_>,
@@ -53,5 +54,4 @@ impl<'kernel> Task<'kernel> {
     }
 }
 
-#[cfg(feature = "vm-test")]
 pub(super) mod processes;

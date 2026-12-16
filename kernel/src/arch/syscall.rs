@@ -5,7 +5,7 @@ use core::mem::size_of;
 
 use super::user;
 
-global_asm!(include_str!("syscall.S"), scheduler = const cfg!(feature = "vm-test") as u8);
+global_asm!(include_str!("syscall.S"));
 
 const EFER: u32 = 0xc000_0080;
 const STAR: u32 = 0xc000_0081;

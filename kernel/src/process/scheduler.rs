@@ -55,6 +55,7 @@ impl<const N: usize> ReadyQueue<N> {
     }
 
     /// Retire a ready thread without changing the order of its siblings.
+    #[cfg(any(feature = "vm-test", test))]
     pub(crate) fn remove(&mut self, id: ThreadId) -> bool {
         let Some(position) = self.position(id) else {
             return false;
