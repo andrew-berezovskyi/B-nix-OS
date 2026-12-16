@@ -22,7 +22,7 @@ The starting baseline is `0d2d8b7`. M0â€“M2 are verified. M3 is in progress. M4â
 | K-311 | 02 | VERIFIED VM SLICE | Real blocking COM1 read at `444d5b2`. The integrated runner and QA both sent bytes only after confirmed parking. QA verified the bounded no-input failure path. |
 | K-312 | 02 | VERIFIED VM SLICE | Authorized one-message IPC at `4c6179b`, with preserved data on rejection and wake on peer exit. Integrated runner and QA passed both CPU profiles. |
 | K-313 | 02 | VERIFIED VM SLICE | `3fa1ba8` launches and reaps real archived shell and init ELFs. Both CPU profiles pass, including failed admission rollback with no leaked frames. |
-| K-314 | 02 | IN PROGRESS | Bounded argv snapshot and invocation of a real shell command from a scheduled parent. |
+| K-314 | 02 | VERIFIED WORKER SLICE | Bounded argv snapshot and real child shell command at `8959bc5`. Both worker and QA CPU pairs passed. Lead runner integration follows the current checkpoint. |
 | I-303 | 01 | VERIFIED COMPONENT | Bounded PID/reap policy at `f2ddc5c`; three host tests and a bare-metal compile passed. |
 | I-302 | 01 | VERIFIED VM SLICE | Native runtime and `/bin/shell -c` run through the existing ELF64 loader. QEMU checked five actual exits and exact frame recovery at `606b892`. |
 | P-403 / P-404 | 04 | VERIFIED COMPONENT | Read-only VirtIO block wire contract and split-ring ownership policy. Eight host tests at `a283f99` include 65,536 completion cycles. Native PCI and DMA remain open. |
@@ -32,6 +32,7 @@ The starting baseline is `0d2d8b7`. M0â€“M2 are verified. M3 is in progress. M4â
 | P-405 | 04 | VERIFIED COMPONENT | PCI capability traversal and BAR range validation at `ba7cf68`. Six host cases and a freestanding build passed. |
 | P-406 | 04 | VERIFIED COMPONENT | Feature and status negotiation at `4ae11b1`; 12 total VirtIO block host tests passed. |
 | P-407 / P-408 | 04 | VERIFIED COMPONENT | Typed VirtIO PCI registers and checked partition-relative reads at `a1e169c`. Native MMIO/DMA integration is pending. |
+| P-409 | 04 | CHECKPOINTED | DMA extent disjointness at `756f8c7`, including reservations retained after malformed completion. |
 | A-501 | 05 | VERIFIED COMPONENT | Calculator engine `7a02b41`. Four host tests and a freestanding build passed. |
 | A-502 | 05 | VERIFIED COMPONENT | Focus traversal and modal restoration `68797ce`. Four host tests and a freestanding build passed. |
 | A-503 | 05 | VERIFIED COMPONENT | Terminal stream decoding at `82a8886` with bounded state and allowlisted terminal controls. Four host tests passed. |
@@ -39,6 +40,7 @@ The starting baseline is `0d2d8b7`. M0â€“M2 are verified. M3 is in progress. M4â
 | A-505 | 05 | VERIFIED COMPONENT | Versioned settings format with compositor-aligned scale range at `53f447c`. Four host tests passed, with no disk persistence yet. |
 | A-506 | 05 | VERIFIED COMPONENT | Bounded lexical path normalization at `b3bfe6a`. VFS and authorization remain separate. |
 | D-508 / D-509 | 03 | VERIFIED COMPONENT | Window damage and rational output scaling at `770eb5e`; 22 renderer cases passed. |
+| D-510 | 03 | CHECKPOINTED | Surface generation and stale damage rejection at `9ed7634`. No native IPC or display claim. |
 | Q-601 / Q-602 | 06 | VERIFIED REVIEW | Independent clean builds, memory-high, extended state and corrected scheduler VM evidence. QA handoff at `767a648`. |
 | Q-603 / Q-605 | 06 | VERIFIED REVIEW | Independent GUI and VirtIO boundary cases, exact idle wake replay, and an M3 acceptance matrix at `685a46c`. |
 | Q-606 / Q-607 | 06 | VERIFIED REVIEW | Direct sleep, ordinary syscall and two exact normal image replays at `8228d01`. |
@@ -46,5 +48,6 @@ The starting baseline is `0d2d8b7`. M0â€“M2 are verified. M3 is in progress. M4â
 | Q-611 | 06 | VERIFIED REVIEW | Independent two-CPU serial-input replay and no-input deadline case at `428b7ed`. |
 | Q-612 | 06 | VERIFIED REVIEW | Independent two-CPU IPC replay and owner/queue validation review at `1c9a427`. |
 | Q-613 | 06 | VERIFIED REVIEW | Independent two-CPU native spawn replay and admission review at `f4c886b`. |
+| Q-614 | 06 | VERIFIED REVIEW | Independent two-CPU argument snapshot checks and real child shell replay at `f19e015`. |
 
 Next, wire resumable per-thread state and the K-302 queue to the BSP timer, then verify real preemption and independent processes. Platform's next eligible integration is the first real VirtIO storage read through the portable block interface after M3 acceptance. Desktop can design bounded surface descriptors independently before the M5 entry gate. Keep native integration behind the corresponding milestone requirements.
