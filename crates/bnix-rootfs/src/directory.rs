@@ -151,7 +151,14 @@ fn validate_entry(
     if entry.inode == owner {
         return Err(Error::Inode);
     }
-    let name = entry.name;
+    validate_name(entry.name)?;
+    if previous.is_some_and(|earlier| earlier >= entry.name) {
+        return Err(Error::Order);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_name(name: &str) -> Result<(), Error> {
     if name.is_empty()
         || name.len() > usize::from(u8::MAX)
         || matches!(name, "." | "..")
@@ -160,9 +167,7 @@ fn validate_entry(
     {
         return Err(Error::Name);
     }
-    if previous.is_some_and(|earlier| earlier >= name) {
-        return Err(Error::Order);
-    }
+
     Ok(())
 }
 
