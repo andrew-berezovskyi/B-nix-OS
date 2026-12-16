@@ -73,3 +73,15 @@ bnix_ap_ring3_after_gate:
     ud2
 .global bnix_ap_ring3_end
 bnix_ap_ring3_end:
+
+.global bnix_ap_queue_code
+bnix_ap_queue_code:
+    mov eax, [rsp]
+    lea eax, [rax + {token}]
+    push rax
+    int {vector}
+.global bnix_ap_queue_after_gate
+bnix_ap_queue_after_gate:
+    ud2
+.global bnix_ap_queue_end
+bnix_ap_queue_end:
