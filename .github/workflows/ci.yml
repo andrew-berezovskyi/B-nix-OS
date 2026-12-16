@@ -66,6 +66,13 @@ jobs:
           target/memory-map-policy-host-tests
           rustc --edition 2024 --test -D warnings kernel/src/arch/irq_lock.rs -o target/irq-lock-host-tests
           target/irq-lock-host-tests
+          scheduler_dir=$(mktemp -d)
+          cp kernel/src/process/scheduler.rs "$scheduler_dir/scheduler.rs"
+          cp -R kernel/src/process/scheduler "$scheduler_dir/scheduler"
+          printf 'mod scheduler;\n' > "$scheduler_dir/harness.rs"
+          rustc --edition 2024 --test -D warnings "$scheduler_dir/harness.rs" -o "$scheduler_dir/tests"
+          "$scheduler_dir/tests"
+          clippy-driver --edition 2024 --test -D warnings "$scheduler_dir/harness.rs" -o "$scheduler_dir/linted-tests"
           bash tools/qa/compare-images.test.sh
           bash tools/qa/portable-boundaries.sh . .
           python3 -m unittest discover -s tools/qa -p test_boot_summary.py
