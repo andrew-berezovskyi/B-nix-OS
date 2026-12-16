@@ -174,6 +174,19 @@ bnix_preempt_user:
        IRET flags and close the SMAP window before resuming the BSP owner.
        The scheduler arms CPL3 IRQ0 only after verifying SMAP is enabled. */
     clac
+    call .Lsave_scheduled_context
+    lock inc qword ptr [rip + BNIX_PIT_TICKS]
+    mov al, 0x20
+    out 0x20, al
+    jmp bnix_resume_user_host
+
+.global bnix_suspend_syscall
+bnix_suspend_syscall:
+    /* FMASK cleared IF, DF and AC. Dispatch sanitized the complete frame. */
+    call .Lsave_scheduled_context
+    jmp bnix_resume_user_host
+
+.Lsave_scheduled_context:
     mov r13, [rip + .Lscheduled_extended]
     fxsave64 [r13]
     mov word ptr [r13 + 528], fs
@@ -181,11 +194,8 @@ bnix_preempt_user:
     save_base 0xc0000100, 512, r13
     save_base 0xc0000101, 520, r13
     mov rdi, [rip + .Lscheduled_frame]
-    mov rsi, rsp
+    lea rsi, [rsp + 8]
     mov ecx, 20
     rep movsq
-    lock inc qword ptr [rip + BNIX_PIT_TICKS]
-    mov al, 0x20
-    out 0x20, al
-    jmp bnix_resume_user_host
+    ret
 .endif

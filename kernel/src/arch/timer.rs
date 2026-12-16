@@ -51,12 +51,17 @@ pub fn probe() -> Result<u64, &'static str> {
 }
 
 #[cfg(feature = "vm-test")]
+pub(crate) fn scheduled_ticks() -> u64 {
+    BNIX_PIT_TICKS.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "vm-test")]
 pub(crate) struct PreemptionTimer;
 
 #[cfg(feature = "vm-test")]
 impl PreemptionTimer {
     pub(crate) fn ticks(&self) -> u64 {
-        BNIX_PIT_TICKS.load(Ordering::Relaxed)
+        scheduled_ticks()
     }
 
     /// Sleep while the ready queue is empty. The caller owns scheduling state

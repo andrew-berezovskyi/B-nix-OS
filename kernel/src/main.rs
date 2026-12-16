@@ -87,6 +87,14 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if option_env!("BNIX_SLEEP_TEST") == Some("1") {
+            assert!(
+                smep && smap && cpu.fsgsbase,
+                "sleep VM requires SMEP, SMAP and FSGSBASE"
+            );
+            process::sleep_test::run(&tables, &mut frames);
+            arch::finish(true);
+        }
         if option_env!("BNIX_IDLE_WAKE_TEST") == Some("1") {
             assert!(smep && smap, "idle deadline VM requires SMEP and SMAP");
             process::scheduled_test::deadline::run_idle(&tables, &mut frames);

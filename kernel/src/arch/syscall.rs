@@ -5,7 +5,7 @@ use core::mem::size_of;
 
 use super::user;
 
-global_asm!(include_str!("syscall.S"));
+global_asm!(include_str!("syscall.S"), scheduler = const cfg!(feature = "vm-test") as u8);
 
 const EFER: u32 = 0xc000_0080;
 const STAR: u32 = 0xc000_0081;
@@ -16,13 +16,21 @@ const USER_FLAGS: u64 = 0x8d5; // CF, PF, AF, ZF, SF, OF.
 
 #[repr(C)]
 pub(crate) struct Frame {
-    pub(crate) rax: u64,
+    r15: u64,
+    r14: u64,
+    r13: u64,
+    r12: u64,
+    r11: u64,
+    r10: u64,
     r9: u64,
     r8: u64,
-    r10: u64,
-    pub(crate) rdx: u64,
-    pub(crate) rsi: u64,
+    rbp: u64,
     pub(crate) rdi: u64,
+    pub(crate) rsi: u64,
+    pub(crate) rdx: u64,
+    rcx: u64,
+    rbx: u64,
+    pub(crate) rax: u64,
     pub(crate) ip: u64,
     cs: u64,
     flags: u64,
@@ -30,6 +38,11 @@ pub(crate) struct Frame {
     ss: u64,
 }
 
+const _: () = {
+    assert!(size_of::<Frame>() == 20 * size_of::<u64>());
+    assert!(core::mem::offset_of!(Frame, ip) == 15 * size_of::<u64>());
+    assert!(core::mem::offset_of!(Frame, sp) == 18 * size_of::<u64>());
+};
 #[cfg(feature = "vm-test")]
 impl Frame {
     pub(crate) fn enable_preemptible_return(&mut self) {
@@ -74,5 +87,5 @@ extern "C" fn bnix_syscall_dispatch(raw: *mut Frame) -> u64 {
     let frame = unsafe { &mut *raw };
     assert_eq!((frame.cs, frame.ss), (user::USER_CS, user::USER_SS));
     frame.flags = (frame.flags & USER_FLAGS) | 2;
-    u64::from(crate::process::dispatch(frame))
+    crate::process::dispatch(frame) as u64
 }

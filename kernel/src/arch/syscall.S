@@ -14,23 +14,21 @@ bnix_syscall_entry:
     push r11
     push 0x23
     push rcx
-    push rdi
-    push rsi
-    push rdx
-    push r10
-    push r8
-    push r9
-    push rax
+    /* Match the full CPL3 interrupt continuation layout. RCX and R11
+       contain the architectural SYSCALL return values and are clobbered. */
+    .irp gpr,rax,rbx,rcx,rdx,rsi,rdi,rbp,r8,r9,r10,r11,r12,r13,r14,r15
+        push \gpr
+    .endr
     mov rdi, rsp
-    /* Twelve words preserve the SysV stack alignment before CALL. */
+    /* Twenty words preserve the SysV stack alignment before CALL. */
     call bnix_syscall_dispatch
+.if {scheduler}
+    cmp rax, 2
+    je bnix_suspend_syscall
+.endif
     test rax, rax
     jnz bnix_resume_user_host
-    pop rax
-    pop r9
-    pop r8
-    pop r10
-    pop rdx
-    pop rsi
-    pop rdi
+    .irp gpr,r15,r14,r13,r12,r11,r10,r9,r8,rbp,rdi,rsi,rdx,rcx,rbx,rax
+        pop \gpr
+    .endr
     iretq
