@@ -14,12 +14,12 @@ Ubuntu WSL2, Rust 1.88.0. The manifest was copied to a disposable standalone dir
 | Command | Result |
 | --- | --- |
 | `rustfmt --edition 2024 --check crates/bnix-gpt/src/lib.rs` | Exit 0 |
-| `cargo test --offline --manifest-path "$stage/Cargo.toml"` | Exit 0, 5 tests passed |
+| `cargo test --offline --manifest-path "$stage/Cargo.toml"` | Exit 0, 6 tests passed |
 | `cargo clippy --offline --manifest-path "$stage/Cargo.toml" --all-targets -- -D warnings` | Exit 0 |
 | `cargo build --offline --manifest-path "$stage/Cargo.toml" --target x86_64-unknown-none` | Exit 0 |
 | `sfdisk` on a disposable 16 MiB regular file, then a read-only Rust probe | Exit 0. Both copies reported LBAs `2048..=4095` and `4096..=8191`. |
 
-Local logs are `target/bnix/platform/p401-tests.log` and `target/bnix/platform/p401-interop.log`. The GPT tests include CRC, short metadata, oversized and overflowing declarations, primary/backup layouts, 512/4096 byte sectors, sparse entries, partitions above 32-bit LBAs, array padding, duplicate GUIDs and overlapping extents. QEMU GPT integration remains unrun pending a native block reader.
+Local logs are `target/bnix/platform/p401-tests.log` and `target/bnix/platform/p401-interop.log`. The GPT tests include CRC, short metadata, oversized and overflowing declarations, primary/backup layouts, 512/4096 byte sectors, sparse entries, partitions above 32-bit LBAs, short arrays in the mandatory reserved space, array padding, duplicate GUIDs and overlapping extents. QEMU GPT integration remains unrun pending a native block reader.
 
 ## Next step
 

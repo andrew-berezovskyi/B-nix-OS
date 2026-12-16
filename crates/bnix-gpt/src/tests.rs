@@ -176,3 +176,35 @@ fn rejects_reversed_outside_duplicate_and_overlapping_partition_records() {
         assert_eq!(header.partitions(&entries).err(), Some(error));
     }
 }
+
+#[test]
+fn accepts_short_arrays_when_both_reserved_areas_meet_the_uefi_minimum() {
+    let geometry = Geometry::new(512, 4096).unwrap();
+    let location = CopyLocation::Primary;
+    let mut entries = [0; 128];
+    set_entry(&mut entries, 0, 1, 50, 60);
+    let mut raw = make_header(geometry, location, &entries);
+
+    write64(&mut raw, 40, 34);
+    write64(&mut raw, 48, 4062);
+    seal_header(&mut raw);
+    let header = Header::parse(geometry, location, &raw).unwrap();
+    assert_eq!(header.entry_lbas(), 2..3);
+    assert_eq!(
+        header
+            .partitions(&entries)
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap()
+            .lbas(),
+        50..=60
+    );
+
+    write64(&mut raw, 40, 33);
+    seal_header(&mut raw);
+    assert_eq!(
+        Header::parse(geometry, location, &raw).err(),
+        Some(Error::Layout)
+    );
+}

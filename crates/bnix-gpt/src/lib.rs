@@ -121,12 +121,14 @@ impl Header {
             return Err(Error::EntryShape);
         }
         let bytes = u64::from(count) * u64::from(size);
-        if !(MIN_ARRAY_BYTES as u64..=MAX_ARRAY_BYTES as u64).contains(&bytes) {
+        if bytes > MAX_ARRAY_BYTES as u64 {
             return Err(Error::EntryShape);
         }
 
         let start = u64_at(block, 72);
-        let blocks = bytes.div_ceil(u64::from(geometry.block_bytes));
+        let block_bytes = u64::from(geometry.block_bytes);
+        let blocks = bytes.div_ceil(block_bytes);
+        let reserved = blocks.max((MIN_ARRAY_BYTES as u64).div_ceil(block_bytes));
         let end = start.checked_add(blocks).ok_or(Error::Layout)?;
         let array_fits = match location {
             CopyLocation::Primary => start >= 2 && end <= first_usable,
@@ -134,7 +136,7 @@ impl Header {
         };
         // Both sides must have room for the mandatory entry arrays even when
         // the other copy has not been read.
-        if !array_fits || first_usable - 2 < blocks || last_block - last_usable - 1 < blocks {
+        if !array_fits || first_usable - 2 < reserved || last_block - last_usable - 1 < reserved {
             return Err(Error::Layout);
         }
 
