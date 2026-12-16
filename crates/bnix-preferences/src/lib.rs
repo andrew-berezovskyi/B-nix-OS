@@ -8,6 +8,8 @@
 //! zero byte, then the scale numerator and denominator as u16 values.
 //! All multibyte fields use little endian. Flag bit 0 means reduced motion.
 
+pub mod edit;
+
 const MAGIC: [u8; 4] = *b"BNXP";
 const VERSION: u16 = 1;
 pub const RECORD_BYTES: usize = 16;
