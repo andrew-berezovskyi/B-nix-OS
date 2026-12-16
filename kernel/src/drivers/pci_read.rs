@@ -42,6 +42,10 @@ pub(crate) use gpt::probe_hotplug_virtio_gpt;
 mod queue;
 use queue::{BYTES, QUEUE_SIZE, RequestQueue};
 
+#[path = "pci_read_root.rs"]
+mod root;
+pub(crate) use root::probe_hotplug_virtio_root_recovery;
+
 #[path = "pci_read_write.rs"]
 mod write;
 pub(crate) use write::probe_hotplug_virtio_write;
