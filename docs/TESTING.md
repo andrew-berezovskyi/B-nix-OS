@@ -11,6 +11,8 @@ cargo xtask doctor
 
 `fetch` verifies the pinned Limine downloads by SHA-256. Other commands use the verified local files. `BNIX_OVMF_DIR` can point to a directory containing `OVMF_CODE_4M.fd` and `OVMF_VARS_4M.fd`.
 
+Run `bash tools/qa/host-checks.sh` to reproduce the GitHub Actions locked host and freestanding checks from the repository root.
+
 After editing workspace membership or dependency manifests, regenerate `Cargo.lock` with the pinned toolchain and commit it on the same branch as the manifest change. `bash tools/qa/check-lock.sh` checks the working tree. `bash tools/qa/check-lock.sh --ref HEAD` verifies the exact committed snapshot. Install `bash tools/qa/install-lock-hook.sh` once on each clone from Linux or Git Bash. The installed pre-push hook checks each outgoing commit tip in a temporary source archive and uses WSL2 when Git runs on Windows. CI runs the same Cargo metadata check before linting and keeps `--locked` on build and test commands.
 
 ```bash
