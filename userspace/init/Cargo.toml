@@ -5,6 +5,9 @@ edition = "2024"
 publish = false
 build = "../link-native.rs"
 
+[features]
+supervisor = []
+
 [dependencies]
 bnix-runtime = { path = "../../crates/bnix-runtime" }
 

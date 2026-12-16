@@ -65,13 +65,22 @@ fn boot_case(iso: &Path, cpu: &str) -> Result {
 fn ready_verdict(log: &str, expect_smap: bool) -> Result {
     let lines: Vec<_> = log.lines().collect();
     let scheduler = lines.iter().position(|line| {
-        line.strip_prefix("BNIX_BOOT_SCHEDULER tasks=1 preemptions=")
+        line.strip_prefix("BNIX_BOOT_SCHEDULER tasks=2 preemptions=")
             .and_then(|value| value.strip_suffix(" frames=restored"))
-            .is_some_and(|count| count.parse::<u64>().is_ok())
+            .is_some_and(|count| count.parse::<u64>().is_ok_and(|count| count > 0))
     });
     let output = lines
         .iter()
         .position(|&line| line == "init: native userspace started");
+    let child = lines
+        .iter()
+        .position(|&line| line == "bnix: init supervised native shell");
+    let reaped = lines
+        .iter()
+        .position(|&line| line == "init: native child reaped");
+    let lifecycle = lines
+        .iter()
+        .position(|&line| line == "BNIX_BOOT_LIFECYCLE spawned=1 reaped=1");
     let init_exit = lines
         .iter()
         .position(|&line| line == "BNIX_INIT_READY abi=1 exit=0 frames=restored");
@@ -79,9 +88,12 @@ fn ready_verdict(log: &str, expect_smap: bool) -> Result {
     if expect_smap && !lines.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1") {
         return Err("missing SMEP and SMAP on the max CPU".into());
     }
-    if !matches!((output, scheduler, init_exit, ready),
-        (Some(output), Some(scheduler), Some(exit), Some(ready))
-            if output < scheduler && output < exit && scheduler < ready && exit < ready)
+    if ![
+        output, child, reaped, lifecycle, scheduler, init_exit, ready,
+    ]
+    .into_iter()
+    .collect::<Option<Vec<_>>>()
+    .is_some_and(|markers| markers.windows(2).all(|pair| pair[0] < pair[1]))
     {
         return Err("missing ordered production init, scheduler and boot evidence".into());
     }
@@ -94,10 +106,12 @@ mod tests {
 
     #[test]
     fn production_ready_requires_native_output_and_scheduler_marker() {
-        let boot = "BNIX_USER_PROTECTIONS smep=1 smap=1\ninit: native userspace started\nBNIX_BOOT_SCHEDULER tasks=1 preemptions=1 frames=restored\nBNIX_INIT_READY abi=1 exit=0 frames=restored\nBNIX_BOOT_OK\n";
+        let boot = "BNIX_USER_PROTECTIONS smep=1 smap=1\ninit: native userspace started\nbnix: init supervised native shell\ninit: native child reaped\nBNIX_BOOT_LIFECYCLE spawned=1 reaped=1\nBNIX_BOOT_SCHEDULER tasks=2 preemptions=1 frames=restored\nBNIX_INIT_READY abi=1 exit=0 frames=restored\nBNIX_BOOT_OK\n";
         assert!(ready_verdict(boot, true).is_ok());
         assert!(ready_verdict(&boot.replace("smep=1", "smep=0"), true).is_err());
         assert!(ready_verdict(&boot.replace("BNIX_BOOT_SCHEDULER", "other"), true).is_err());
         assert!(ready_verdict(&boot.replace("native userspace started", "skipped"), true).is_err());
+        assert!(ready_verdict(&boot.replace("native child reaped", "skipped"), true).is_err());
+        assert!(ready_verdict(&boot.replace("preemptions=1", "preemptions=0"), true).is_err());
     }
 }

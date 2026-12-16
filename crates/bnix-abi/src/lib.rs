@@ -6,8 +6,12 @@
 pub const VERSION: u32 = 1;
 pub const CONSOLE: u64 = 1;
 pub const MAX_WRITE_BYTES: usize = 256;
+pub const MAX_SPAWN_ARGS: usize = 4;
+pub const WAIT_KIND_SHIFT: u32 = 60;
 
 pub mod syscall {
     pub const EXIT: u64 = 0;
     pub const WRITE: u64 = 1;
+    pub const WAIT: u64 = 3;
+    pub const SPAWN: u64 = 7;
 }

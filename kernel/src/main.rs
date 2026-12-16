@@ -81,7 +81,7 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     ));
     let ticks = arch::timer::probe().unwrap_or_else(|error| panic!("{error}"));
     arch::serial::line(format_args!("BNIX_PIT ticks={ticks}"));
-    process::boot_init(&tables, &mut frames, init)
+    process::boot_init(&tables, &mut frames, init, &archive)
         .unwrap_or_else(|error| panic!("native init: {error:?}"));
     arch::serial::line(format_args!("BNIX_PMM_FREE frames={}", frames.available()));
     arch::serial::line(format_args!("BNIX_BOOT_OK"));

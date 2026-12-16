@@ -22,10 +22,8 @@ bnix_syscall_entry:
     mov rdi, rsp
     /* Twenty words preserve the SysV stack alignment before CALL. */
     call bnix_syscall_dispatch
-.if {scheduler}
     cmp rax, 2
     je bnix_suspend_syscall
-.endif
     test rax, rax
     jnz bnix_resume_user_host
     .irp gpr,r15,r14,r13,r12,r11,r10,r9,r8,rbp,rdi,rsi,rdx,rcx,rbx,rax

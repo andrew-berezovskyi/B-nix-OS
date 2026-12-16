@@ -35,13 +35,33 @@ extern "C" fn init(stack: *const usize) -> ! {
     if !valid {
         exit(2);
     }
-    exit(
-        if write_console(b"init: native userspace started\n").is_ok() {
-            0
-        } else {
-            3
-        },
-    );
+    if write_console(b"init: native userspace started\n").is_err() {
+        exit(3);
+    }
+    #[cfg(feature = "supervisor")]
+    supervise();
+    exit(0);
+}
+
+#[cfg(feature = "supervisor")]
+fn supervise() {
+    use bnix_runtime::{ChildStatus, ProcessError, spawn, wait};
+
+    if spawn(b"/sbin/init", &[]) != Err(ProcessError::Kernel(-13)) {
+        exit(8);
+    }
+    let Ok(child) = spawn(
+        b"/bin/shell",
+        &[b"-c", b"echo bnix: init supervised native shell"],
+    ) else {
+        exit(5);
+    };
+    if wait(child) != Ok(ChildStatus::Exited(0)) || wait(child) != Err(ProcessError::Kernel(-10)) {
+        exit(6);
+    }
+    if write_console(b"init: native child reaped\n").is_err() {
+        exit(7);
+    }
 }
 
 #[panic_handler]

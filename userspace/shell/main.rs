@@ -5,7 +5,7 @@ use core::arch::global_asm;
 use core::panic::PanicInfo;
 use core::ptr::with_exposed_provenance;
 
-use bnix_runtime::{exit, write_console};
+use bnix_runtime::{WriteError, exit, write_console};
 use bnix_shell::{Command, CommandError, MAX_COMMAND_BYTES, parse};
 
 global_asm!(
@@ -40,27 +40,42 @@ extern "C" fn shell_main(stack: *const usize) -> ! {
             }
         }
     };
-    let status = match args {
-        None => report(USAGE, 2),
-        Some(line) => match parse(line) {
-            Ok(Command::Empty) => 0,
-            Ok(Command::Help) => report(HELP, 0),
-            Ok(Command::Echo(text)) => {
-                if write_console(text.as_bytes())
-                    .and_then(|()| write_console(b"\n"))
-                    .is_ok()
-                {
-                    0
-                } else {
-                    1
-                }
-            }
-            Ok(Command::Exit(status)) => u32::from(status),
-            Err(CommandError::Unknown) => report(b"shell: unknown command\n", 127),
-            Err(_) => report(b"shell: invalid command\n", 2),
-        },
+    let Some(line) = args else {
+        exit(write_console(USAGE).map_or(1, |()| 2));
     };
-    exit(status);
+    exit(execute(line).map_or(1, |result| match result {
+        LineResult::Continue(status) | LineResult::Exit(status) => status,
+    }));
+}
+
+enum LineResult {
+    Continue(u32),
+    Exit(u32),
+}
+
+fn execute(line: &[u8]) -> Result<LineResult, WriteError> {
+    let status = match parse(line) {
+        Ok(Command::Empty) => 0,
+        Ok(Command::Help) => {
+            write_console(HELP)?;
+            0
+        }
+        Ok(Command::Echo(text)) => {
+            write_console(text.as_bytes())?;
+            write_console(b"\n")?;
+            0
+        }
+        Ok(Command::Exit(status)) => return Ok(LineResult::Exit(u32::from(status))),
+        Err(CommandError::Unknown) => {
+            write_console(b"shell: unknown command\n")?;
+            127
+        }
+        Err(_) => {
+            write_console(b"shell: invalid command\n")?;
+            2
+        }
+    };
+    Ok(LineResult::Continue(status))
 }
 
 /// The source must point to a valid NUL-terminated argument supplied by the loader.
@@ -75,14 +90,6 @@ unsafe fn copy_argument(source: *const u8, buffer: &mut [u8]) -> Option<&[u8]> {
         *byte = next;
     }
     None
-}
-
-fn report(message: &[u8], status: u32) -> u32 {
-    if write_console(message).is_ok() {
-        status
-    } else {
-        1
-    }
 }
 
 #[panic_handler]

@@ -15,7 +15,9 @@ pub(in crate::process) const WAIT_NO_CHILD: i64 = -10;
 pub(in crate::process) const WAIT_FAULT_TAG: i64 = 1_i64 << 60;
 const WAIT_INVALID_RETURN_TAG: i64 = 2_i64 << 60;
 
+#[cfg(feature = "vm-test")]
 mod ipc;
+#[cfg(feature = "vm-test")]
 pub(in crate::process) use ipc::{IPC_ACCESS, IPC_BROKEN, IPC_FULL, IPC_SHORT};
 
 struct Live<'kernel> {
@@ -28,7 +30,12 @@ pub(in crate::process) struct Processes<'kernel, const N: usize> {
     identities: ProcessTable<N>,
     ready: ReadyQueue<N>,
     waiting: WaitQueue<N>,
+    #[cfg(feature = "vm-test")]
     mailbox: Option<ipc::Mailbox>,
+    #[cfg(not(feature = "vm-test"))]
+    spawned: u64,
+    #[cfg(not(feature = "vm-test"))]
+    reaped: u64,
 }
 
 #[derive(Debug)]
@@ -37,8 +44,12 @@ pub(in crate::process) enum Event {
     Terminal(Pid, ExitNotification),
     WaitParked(Pid, Pid),
     WaitResolved(Pid),
+    #[cfg(feature = "vm-test")]
     IpcParked(Pid),
+    #[cfg(feature = "vm-test")]
     IpcResolved(Pid, i64),
+    #[cfg(not(feature = "vm-test"))]
+    InitTerminal(Outcome),
     SpawnReturned(Pid, i64),
 }
 
@@ -57,11 +68,28 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             identities,
             ready,
             waiting: WaitQueue::new(),
+            #[cfg(feature = "vm-test")]
             mailbox: None,
+            #[cfg(not(feature = "vm-test"))]
+            spawned: 0,
+            #[cfg(not(feature = "vm-test"))]
+            reaped: 0,
         }
     }
 
+    #[cfg(feature = "vm-test")]
     pub(in crate::process) fn spawn(
+        &mut self,
+        parent: Pid,
+        task: Task<'kernel>,
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<Pid, LifecycleError> {
+        let id = self.register(parent, task, frames)?;
+        self.ready.enqueue(id).expect("new process ready slot");
+        Ok(id)
+    }
+
+    fn register(
         &mut self,
         parent: Pid,
         task: Task<'kernel>,
@@ -77,7 +105,10 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         // The lifecycle table counts every live root plus the zombies. A
         // newly registered identity guarantees room in both live and ready.
         *self.live.iter_mut().find(|slot| slot.is_none()).unwrap() = Some(Live { id, task });
-        self.ready.enqueue(id).expect("new process ready slot");
+        #[cfg(not(feature = "vm-test"))]
+        {
+            self.spawned += 1;
+        }
         Ok(id)
     }
 
@@ -86,6 +117,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             .map(|index| &self.live[index].as_ref().unwrap().task.space)
     }
 
+    #[cfg(feature = "vm-test")]
     pub(in crate::process) fn space_mut(&mut self, id: Pid) -> Option<&mut AddressSpace<'kernel>> {
         let index = self.index(id)?;
         Some(&mut self.live[index].as_mut().unwrap().task.space)
@@ -96,9 +128,15 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         parent: Pid,
         child: Pid,
     ) -> Result<Option<ExitStatus>, LifecycleError> {
-        self.identities.reap(parent, child)
+        let status = self.identities.reap(parent, child)?;
+        #[cfg(not(feature = "vm-test"))]
+        if status.is_some() {
+            self.reaped += 1;
+        }
+        Ok(status)
     }
 
+    #[cfg(feature = "vm-test")]
     pub(in crate::process) fn step(
         &mut self,
         frames: &mut FrameAllocator<'_>,
@@ -144,9 +182,11 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 let child = Pid::new(child).expect("syscall validated the child identity");
                 Ok(self.wait_for_child(id, child))
             }
+            #[cfg(feature = "vm-test")]
             Ok(Slice::Blocked(Blocking::Send { peer, message })) => {
                 Ok(self.send_ipc(id, peer, message))
             }
+            #[cfg(feature = "vm-test")]
             Ok(Slice::Blocked(Blocking::Receive { peer, target })) => {
                 Ok(self.receive_ipc(id, peer, target))
             }
@@ -161,6 +201,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 self.ready
                     .enqueue(id)
                     .expect("ready slot for completed spawn");
+                // Resume the caller before the newly admitted child. A
+                // subsequent wait can park while the child uses native calls.
+                if result > 0 {
+                    let child = Pid::new(result as u64).unwrap();
+                    self.ready.enqueue(child).expect("new process ready slot");
+                }
                 Ok(Event::SpawnReturned(id, result))
             }
             Ok(Slice::Terminated(outcome)) if id != INIT => {
@@ -178,10 +224,17 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     .exit(id, exit_status)
                     .expect("one terminal result for a live child");
                 self.wake_parent(id, notification.parent);
+                #[cfg(feature = "vm-test")]
                 self.retire_ipc(id);
                 Ok(Event::Terminal(id, notification))
             }
-            // This checkpoint implements child waits but has no sleep or init shutdown.
+            #[cfg(not(feature = "vm-test"))]
+            Ok(Slice::Terminated(outcome)) => {
+                self.live[index].take().unwrap().task.space.destroy(frames);
+                Ok(Event::InitTerminal(outcome))
+            }
+            #[cfg(feature = "vm-test")]
+            // The disposable fixture rejects unsupported blocking and init shutdown.
             // The explicit owner retains cleanup responsibility on rejection.
             Ok(Slice::Terminated(_)) | Ok(Slice::Blocked(_)) => Err(Error::Control(
                 "unexpected continuation outcome for this process table",
@@ -201,6 +254,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         use crate::process::{BAD_ARGUMENT, elf};
 
         let pathname = request.path();
+        // The initial production image exposes a single boot supervisor
+        // capability. Fixture profiles exercise general bounded admission.
+        #[cfg(not(feature = "vm-test"))]
+        if parent != INIT || pathname != "/bin/shell" {
+            return -13; // EACCES
+        }
         let Some(image) = archive.file(pathname) else {
             return -2; // ENOENT
         };
@@ -213,7 +272,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         };
         // Allocation publishes no PID. A full table rejects registration and
         // spawn destroys every provisional mapping before returning EAGAIN.
-        match self.spawn(parent, task, frames) {
+        match self.register(parent, task, frames) {
             Ok(pid) => i64::try_from(pid.get()).expect("bounded boot lifetime PID"),
             Err(LifecycleError::Full | LifecycleError::IdExhausted) => -11,
             Err(other) => panic!("active parent disappeared during spawn: {other:?}"),
@@ -221,7 +280,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     }
 
     fn wait_for_child(&mut self, parent: Pid, child: Pid) -> Event {
-        let result = match self.identities.reap(parent, child) {
+        let result = match self.reap(parent, child) {
             Ok(Some(status)) => encode_wait_status(status),
             Ok(None) => {
                 // The lifecycle check and wait registration run under the
@@ -251,7 +310,6 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         };
         assert_eq!(waiter, parent);
         let status = self
-            .identities
             .reap(parent, child)
             .expect("wake carries an authorized child")
             .expect("terminal status published before wake");
@@ -295,5 +353,69 @@ fn encode_wait_status(status: ExitStatus) -> i64 {
             WAIT_FAULT_TAG | (i64::from(vector) << 32) | i64::from(code)
         }
         ExitStatus::InvalidReturn => WAIT_INVALID_RETURN_TAG,
+    }
+}
+
+#[cfg(not(feature = "vm-test"))]
+pub(in crate::process) struct BootReport {
+    pub(in crate::process) outcome: Outcome,
+    pub(in crate::process) preemptions: u64,
+    pub(in crate::process) parked_waits: u64,
+    pub(in crate::process) spawned: u64,
+    pub(in crate::process) reaped: u64,
+}
+
+#[cfg(not(feature = "vm-test"))]
+impl<'kernel, const N: usize> Processes<'kernel, N> {
+    pub(in crate::process) fn run_boot(
+        mut self,
+        tables: &'kernel crate::memory::paging::Tables,
+        frames: &mut FrameAllocator<'_>,
+        archive: &bnix_initramfs::Archive<'_>,
+    ) -> Result<BootReport, Error> {
+        let timer = PreemptionTimer::unmask();
+        let mut preemptions = 0;
+        let mut parked_waits = 0;
+        let outcome = loop {
+            match self.step_with_archive(frames, tables, archive) {
+                Ok(Event::Preempted(id)) => {
+                    assert!(self.space(id).is_some());
+                    preemptions += 1;
+                }
+                Ok(Event::Terminal(id, note)) => {
+                    assert!(self.space(id).is_none() && note.parent == INIT);
+                }
+                Ok(Event::WaitParked(parent, child)) => {
+                    assert!(parent == INIT && self.space(child).is_some());
+                    parked_waits += 1;
+                }
+                Ok(Event::WaitResolved(id)) => assert!(self.space(id).is_some()),
+                Ok(Event::SpawnReturned(parent, result)) => {
+                    if result > 0 {
+                        assert_eq!(parent, INIT);
+                        assert!(self.space(Pid::new(result as u64).unwrap()).is_some());
+                    }
+                }
+                Ok(Event::InitTerminal(outcome)) => {
+                    if self.spawned != self.reaped {
+                        break Err(Error::Control(
+                            "boot init exited before reaping every child",
+                        ));
+                    }
+                    break Ok(outcome);
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        drop(timer);
+        let (spawned, reaped) = (self.spawned, self.reaped);
+        self.shutdown(frames);
+        Ok(BootReport {
+            outcome: outcome?,
+            preemptions,
+            parked_waits,
+            spawned,
+            reaped,
+        })
     }
 }

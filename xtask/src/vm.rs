@@ -122,6 +122,8 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
+    } else {
+        cargo.args(["--features", "bnix-init/supervisor"]);
     }
     if let Profile::Fault(name, _) = profile {
         cargo.env("BNIX_FAULT", name);
