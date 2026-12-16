@@ -61,7 +61,11 @@ The starting baseline is `0d2d8b7`. M0–M3 are verified. Native M4 work and lat
 | K-317 / Q-617 | 02 / 06 | VERIFIED VM SLICE | Two hardware timer IRQs interrupt the same native syscall under both QEMU CPU models. QA required a complete five-word hardware-frame check at `68270c7` and independently replayed `0ca645d`. |
 | K-318 / Q-618 | 02 / 06 | VERIFIED PRODUCTION SLICE | `7163ee1` verifies real directional IPC before opening the console. Independent QA replayed production, IPC and nested-syscall on both models at `c3a197e`. |
 | P-412 | 04 | VERIFIED COMPONENT | Bounded VirtIO queue execution and reset-required handling at `a4954de`. Eighteen PCI tests passed. Actual QEMU disk data remains a native integration task. |
-| K-401 | 02 | IN PROGRESS | Pinned Limine multiprocessor handoff with bounded guarded AP startup and a hardware work rendezvous. Run QEMU with 1/2/4 vCPUs and preserve BSP-only scheduler behavior. |
-| P-413 | 04 | IN PROGRESS | Read-only PCI mechanism-1 scan on the BSP, verifying the exact VirtIO PCI endpoint and controlled absence under QEMU. |
+| K-401 / Q-620 | 02 / 06 | VERIFIED VM SLICE | `f71f99c` verifies bounded Limine AP rendezvous and guarded per-CPU state on `qemu64` and `max` at 1/2/4 vCPUs. The worker also exercised 8. QA replay is recorded at `4312e16`. |
+| P-413 / Q-619 | 04 / 06 | VERIFIED VM SLICE | `d00d47f` detects a real modern VirtIO PCI function and verifies its absence in a control guest. QA replay is recorded at `7d6f7de`. |
+| P-414 | 04 | VERIFIED COMPONENT | `81aa6de` validates 32/64-bit BAR assignments and independently supplied resource apertures. No BAR is mapped or sized by this decoder. |
+| D-514 | 03 | VERIFIED COMPONENT | `bcfd41d` rejects stale input and requires client-state resynchronization after queue overflow. Twenty-five protocol tests passed. |
+| K-402 | 02 | IN PROGRESS | Controlled fixed-vector xAPIC IPI with supervisor UC mapping, local EOI and bounded acknowledgement. |
+| P-415 | 04 | IN PROGRESS | Reversible BAR sizing for the exclusive injected VirtIO device in QEMU. Native MMIO and DMA follow verified restoration. |
 
 Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform preparation can verify queue configuration with a register fixture before M3 acceptance. Desktop and Apps preparation can verify the software scene and application data models before the M5 entry gate.
