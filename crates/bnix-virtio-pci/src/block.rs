@@ -1,8 +1,12 @@
 //! Byte-snapshot to modern VirtIO block initialization adapter.
 
-use core::num::NonZeroU16;
+use core::{num::NonZeroU16, ops::Range};
 
-use bnix_virtio_block::init::{BlockSnapshot, ConfigurationIo, Features};
+use bnix_virtio_block::{
+    SplitQueue,
+    init::{BlockSnapshot, ConfigurationIo, Features},
+    queue::{QueueError, SplitState},
+};
 
 use crate::{
     Bar, Transport,
@@ -17,9 +21,13 @@ pub trait BarIo {
 
     fn read_u8(&mut self, bar: u8, offset: u64) -> Result<u8, Self::Error>;
 
+    fn read_le16(&mut self, bar: u8, offset: u64) -> Result<u16, Self::Error>;
+
     fn read_le32(&mut self, bar: u8, offset: u64) -> Result<u32, Self::Error>;
 
     fn write_u8(&mut self, bar: u8, offset: u64, value: u8) -> Result<(), Self::Error>;
+
+    fn write_le16(&mut self, bar: u8, offset: u64, value: u16) -> Result<(), Self::Error>;
 
     fn write_le32(&mut self, bar: u8, offset: u64, value: u32) -> Result<(), Self::Error>;
 }
@@ -32,7 +40,16 @@ pub enum Error<E> {
     MissingDeviceConfig,
     FeaturePage,
     UnstableConfig,
+    Queue(QueueError),
+    QueueStatus(u8),
+    QueueEnabled(u16),
+    QueueReadback,
     Bus(E),
+}
+
+pub struct ConfiguredQueue<const SLOTS: usize> {
+    pub state: SplitState<SLOTS>,
+    pub notification: registers::Write<u16, registers::WriteOnly>,
 }
 
 pub struct BlockConfiguration<B> {
@@ -68,10 +85,111 @@ impl<B: BarIo> BlockConfiguration<B> {
         self.registers
     }
 
-    /// Give the queue setup owner access to the bus within the same exclusive
-    /// device transaction. The caller uses only validated register locations.
+    /// Borrow the exclusive bus for device operations at validated offsets.
     pub fn bus_mut(&mut self) -> &mut B {
         &mut self.bus
+    }
+
+    /// Configure request queue zero during the initializer's setup callback,
+    /// after reset has been acknowledged and FEATURES_OK has been accepted.
+    /// The owner supplies initialized DMA storage, retains it on every failure
+    /// until reset is acknowledged, and sends no notification before DRIVER_OK.
+    pub fn configure_split_queue<const SLOTS: usize>(
+        &mut self,
+        requested: u16,
+        addresses: [u64; 3],
+        aperture: Range<u64>,
+    ) -> Result<ConfiguredQueue<SLOTS>, Error<B::Error>> {
+        const INITIALIZING: u8 = 11;
+        const STATUS_BITS: u8 = 0xcf;
+        let status = self.read_status()?;
+        if status & STATUS_BITS != INITIALIZING {
+            return Err(Error::QueueStatus(status));
+        }
+        let common = self.registers.common;
+        let num_queues = self.read16(common.num_queues)?;
+        let selection = common.select(0, num_queues).map_err(Error::Register)?;
+        let select = selection.write();
+        self.write16(select.register, select.value)?;
+        let enabled = self.read16(common.queue_enable)?;
+        if enabled != 0 {
+            return Err(Error::QueueEnabled(enabled));
+        }
+
+        let advertised = self.read16(common.queue_size)?;
+        let queue = SplitQueue::new(advertised, requested)
+            .map_err(|error| Error::Queue(QueueError::Block(error)))?;
+        let state = SplitState::new(queue, addresses, aperture).map_err(Error::Queue)?;
+        let initial_notify = self.read16(common.queue_notify_off)?;
+        self.registers
+            .notify(selection, initial_notify)
+            .map_err(Error::Register)?;
+
+        self.write16(common.queue_size, requested)?;
+        if self.read16(common.queue_size)? != requested {
+            return Err(Error::QueueReadback);
+        }
+        let regions = [common.queue_desc, common.queue_driver, common.queue_device];
+        for (pair, address) in regions.into_iter().zip(addresses) {
+            self.write32(pair.low, address as u32)?;
+            self.write32(pair.high, (address >> 32) as u32)?;
+        }
+        for (pair, address) in regions.into_iter().zip(addresses) {
+            let low = self.read32(pair.low)?;
+            let high = self.read32(pair.high)?;
+            if u64::from(low) | (u64::from(high) << 32) != address {
+                return Err(Error::QueueReadback);
+            }
+        }
+        let queue_notify_off = self.read16(common.queue_notify_off)?;
+        let notification = self
+            .registers
+            .notify(selection, queue_notify_off)
+            .map_err(Error::Register)?;
+        let status = self.read_status()?;
+        if status & STATUS_BITS != INITIALIZING {
+            return Err(Error::QueueStatus(status));
+        }
+        self.write16(common.queue_enable, 1)?;
+        if self.read16(common.queue_enable)? != 1 {
+            return Err(Error::QueueReadback);
+        }
+        Ok(ConfiguredQueue {
+            state,
+            notification,
+        })
+    }
+
+    fn read16<A>(&mut self, register: registers::Register<u16, A>) -> Result<u16, Error<B::Error>> {
+        self.bus
+            .read_le16(register.bar(), register.offset())
+            .map_err(Error::Bus)
+    }
+
+    fn write16(
+        &mut self,
+        register: registers::Register<u16, registers::ReadWrite>,
+        value: u16,
+    ) -> Result<(), Error<B::Error>> {
+        self.bus
+            .write_le16(register.bar(), register.offset(), value)
+            .map_err(Error::Bus)
+    }
+
+    fn read32<A>(&mut self, register: registers::Register<u32, A>) -> Result<u32, Error<B::Error>> {
+        self.bus
+            .read_le32(register.bar(), register.offset())
+            .map_err(Error::Bus)
+    }
+
+    fn write32(
+        &mut self,
+        register: registers::Register<u32, registers::ReadWrite>,
+        value: u32,
+    ) -> Result<(), Error<B::Error>> {
+        self.bus
+            .write_le32(register.bar(), register.offset(), value)
+            .map_err(Error::Bus)
     }
 }
 
