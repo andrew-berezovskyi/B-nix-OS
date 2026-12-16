@@ -327,6 +327,7 @@ unsafe fn rdmsr(register: u32) -> u64 {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Frame {
     registers: [u64; 15],
     ip: u64,

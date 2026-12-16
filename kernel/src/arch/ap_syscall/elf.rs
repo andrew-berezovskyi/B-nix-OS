@@ -22,6 +22,7 @@ pub(crate) const ENABLED: bool = match option_env!("BNIX_AP_ELF_TEST") {
 
 pub(crate) const FAULT_ENABLED: bool = cfg!(bnix_ap_elf_fault);
 pub(crate) const TIMER_ENABLED: bool = cfg!(bnix_ap_elf_timer);
+const DETACH_ENABLED: bool = matches!(option_env!("BNIX_AP_ELF_DETACH_TEST"), Some(value) if matches!(value.as_bytes(), [b'1']));
 pub(crate) const WAKE_ENABLED: bool = FAULT_ENABLED
     || TIMER_ENABLED
     || match option_env!("BNIX_AP_ELF_WAKE_TEST") {
@@ -35,6 +36,7 @@ const USER_UD: u32 = 6;
 const FAULT_TERMINAL: u32 = 3;
 const USER_IF: u64 = 1 << 9;
 const TIMER_DELIVERIES: u64 = 2;
+const DETACHED_TERMINAL: u32 = 4;
 const EMPTY: u8 = 0;
 const PUBLISHED: u8 = 1;
 const RUNNING: u8 = 2;
@@ -85,7 +87,37 @@ static REQUEST: Request = Request {
     scratch: UnsafeCell::new(EntryScratch::new(0, 0)),
 };
 
+struct DetachedFrame {
+    frame: Frame,
+    root: u64,
+    slot: usize,
+    generation: u8,
+    delivery: u64,
+}
+
+#[repr(C, align(16))]
+struct DetachedFx {
+    _image: UnsafeCell<[u8; 512]>,
+}
+
+// SAFETY: Only the verified IRQ owner selects the detached FX save and only
+// the AP's masked supervisor dispatcher reads it back for this generation.
+unsafe impl Sync for DetachedFx {}
+
+#[unsafe(no_mangle)]
+static BNIX_AP_DETACHED_FX: DetachedFx = DetachedFx {
+    _image: UnsafeCell::new([0; 512]),
+};
+
+struct DetachedSlot(UnsafeCell<Option<DetachedFrame>>);
+
+// SAFETY: One AP owns the generation and runs both its masked IRQ writer and
+// masked supervisor reader. The BSP never accesses the continuation itself.
+unsafe impl Sync for DetachedSlot {}
+
+static DETACHED: DetachedSlot = DetachedSlot(UnsafeCell::new(None));
 static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
+static DISPATCHER_RESUMES: AtomicU64 = AtomicU64::new(0);
 static WAKE_TARGET: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 impl Request {
@@ -260,7 +292,7 @@ fn run_claimed(slot: usize, lapic: u32, root: u64, rsp0: u64, generation: u8) ->
         if let Some(timer) = &timer {
             timer.arm_elf_timer();
         }
-        let result = bnix_ap_sys_enter(
+        let mut result = bnix_ap_sys_enter(
             REQUEST.entry.load(Ordering::Relaxed),
             REQUEST.stack.load(Ordering::Relaxed),
             user_root,
@@ -268,6 +300,37 @@ fn run_claimed(slot: usize, lapic: u32, root: u64, rsp0: u64, generation: u8) ->
             if timer.is_some() { 2 | USER_IF } else { 2 },
         );
         if let Some(timer) = &timer {
+            if DETACH_ENABLED {
+                for delivery in 1..=TIMER_DELIVERIES {
+                    if result != DETACHED_TERMINAL
+                        || !paging::interrupts_disabled()
+                        || paging::root() != root
+                        || !mp::registered_ap(slot, lapic)
+                        || REQUEST.phase.load(Ordering::Acquire) != RUNNING
+                        || rdmsr(KGS) != scratch.addr() as u64
+                        || rdmsr(FS) != 0
+                        || rdmsr(GS) != 0
+                    {
+                        break;
+                    }
+                    let Some(saved) = (*DETACHED.0.get()).take() else {
+                        break;
+                    };
+                    if saved.root != user_root
+                        || saved.slot != slot
+                        || saved.generation != generation
+                        || saved.delivery != delivery
+                        || TIMER_TICKS.load(Ordering::Acquire) != delivery
+                    {
+                        break;
+                    }
+                    if delivery < TIMER_DELIVERIES {
+                        timer.arm_elf_timer();
+                    }
+                    DISPATCHER_RESUMES.store(delivery, Ordering::Release);
+                    result = bnix_ap_sys_resume(&saved.frame, user_root, scratch);
+                }
+            }
             timer.mask_elf_timer();
         }
         for (register, value) in [EFER, FS, GS, KGS, STAR, LSTAR, FMASK]
@@ -494,6 +557,18 @@ pub(crate) fn run_wake_bsp(
         if ticks != TIMER_DELIVERIES {
             return Err(Error::Control("AP ELF timer witness count disagrees"));
         }
+        if DETACH_ENABLED {
+            let resumed = DISPATCHER_RESUMES.load(Ordering::Acquire);
+            if resumed != ticks {
+                return Err(Error::Control(
+                    "AP dispatcher missed a detached continuation",
+                ));
+            }
+            serial::line(format_args!(
+                "BNIX_AP_ELF_DETACH_OK cpus={cpus} ap_slot={owner} jobs=2 wakes=2 ticks={ticks} detached={ticks} resumes={resumed} exits=31,29 eoi={ticks} roots=restored frames=restored"
+            ));
+            return Ok(());
+        }
         serial::line(format_args!(
             "BNIX_AP_ELF_TIMER_OK cpus={cpus} ap_slot={owner} jobs=2 wakes=2 ticks={ticks} resumes={ticks} exits=31,29 eoi={ticks} roots=restored frames=restored"
         ));
@@ -563,6 +638,7 @@ extern "C" fn bnix_ap_elf_fault(frame: *const FaultFrame, scratch: *const EntryS
 
 unsafe extern "C" {
     pub(in crate::arch) fn bnix_ap_elf_timer_gate();
+    fn bnix_ap_sys_resume(frame: *const Frame, root: u64, scratch: *mut EntryScratch) -> u32;
 }
 
 #[unsafe(no_mangle)]
@@ -610,6 +686,22 @@ extern "C" fn bnix_ap_elf_timer_tick(frame: *mut Frame, scratch: *const EntryScr
     let delivered = delivered + 1;
     frame.registers[14] = delivered;
     TIMER_TICKS.store(delivered, Ordering::Release);
+    if DETACH_ENABLED {
+        // SAFETY: This is the only registered owner while IF is masked.
+        // Its previous saved generation is consumed before timer rearming.
+        let saved = unsafe { &mut *DETACHED.0.get() };
+        if saved.is_some() {
+            return 0;
+        }
+        *saved = Some(DetachedFrame {
+            frame: *frame,
+            root: REQUEST.root.load(Ordering::Relaxed),
+            slot: REQUEST.owner.load(Ordering::Relaxed),
+            generation: 1,
+            delivery: delivered,
+        });
+        return 2;
+    }
     if delivered < TIMER_DELIVERIES {
         lapic.arm_elf_timer();
     }
