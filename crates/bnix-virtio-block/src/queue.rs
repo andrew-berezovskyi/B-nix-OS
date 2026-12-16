@@ -2,7 +2,7 @@
 
 use core::ops::Range;
 
-use super::{Error, Read, SplitQueue};
+use super::{DmaRegions, Error, Read, SplitQueue};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QueueError {
@@ -45,14 +45,24 @@ pub struct Completion {
     pub result: Result<(), Error>,
 }
 
+#[derive(Clone, Copy)]
+struct Active {
+    read: Read,
+    dma: DmaRegions,
+}
+
 /// Exclusive software state for one fresh split queue. The driver must
 /// serialize access, submit prepared descriptors in returned ring order,
 /// and use the transport's acquire/release operations around DMA rings.
+/// Numerical checks cover one queue in one DMA address domain. The DMA owner
+/// must exclude backing-memory aliases and overlaps with other queues.
 /// A device reset must finish before discarding poisoned state, reclaiming
 /// device-visible memory, or starting a new tracker.
 pub struct SplitState<const SLOTS: usize> {
     queue: SplitQueue,
-    active: [Option<Read>; SLOTS],
+    aperture: Range<u64>,
+    reserved: DmaRegions,
+    active: [Option<Active>; SLOTS],
     available_index: u16,
     used_index: u16,
     in_flight: u16,
@@ -60,12 +70,21 @@ pub struct SplitState<const SLOTS: usize> {
 }
 
 impl<const SLOTS: usize> SplitState<SLOTS> {
-    pub fn new(queue: SplitQueue) -> Result<Self, QueueError> {
+    pub fn new(
+        queue: SplitQueue,
+        ring_addresses: [u64; 3],
+        aperture: Range<u64>,
+    ) -> Result<Self, QueueError> {
         if SLOTS == 0 || SLOTS > usize::from(queue.entries()) / 3 {
             return Err(QueueError::Slots);
         }
+        let reserved = queue
+            .regions(ring_addresses, aperture.clone())
+            .map_err(QueueError::Block)?;
         Ok(Self {
             queue,
+            aperture,
+            reserved,
             active: [None; SLOTS],
             available_index: 0,
             used_index: 0,
@@ -76,12 +95,7 @@ impl<const SLOTS: usize> SplitState<SLOTS> {
 
     /// Assign a disjoint direct chain. The driver supplies validated DMA
     /// storage before starting submission and publishes only complete chains.
-    pub fn submit(
-        &mut self,
-        read: Read,
-        addresses: [u64; 3],
-        aperture: Range<u64>,
-    ) -> Result<Submission, QueueError> {
+    pub fn submit(&mut self, read: Read, addresses: [u64; 3]) -> Result<Submission, QueueError> {
         if self.poisoned {
             return Err(QueueError::ResetRequired);
         }
@@ -92,10 +106,19 @@ impl<const SLOTS: usize> SplitState<SLOTS> {
             .ok_or(QueueError::Full)?;
         let head = (lane * 3) as u16;
         let descriptors = [head, head + 1, head + 2];
-        let encoded = read
-            .descriptors(self.queue, descriptors, addresses, aperture)
+        let (encoded, dma) = read
+            .prepare(self.queue, descriptors, addresses, self.aperture.clone())
             .map_err(QueueError::Block)?;
-        self.active[lane] = Some(read);
+        if dma.overlaps(self.reserved)
+            || self
+                .active
+                .iter()
+                .flatten()
+                .any(|active| dma.overlaps(active.dma))
+        {
+            return Err(QueueError::Block(Error::DmaOverlap));
+        }
+        self.active[lane] = Some(Active { read, dma });
         let available_slot = self.ring_slot(self.available_index);
         self.available_index = self.available_index.wrapping_add(1);
         self.in_flight += 1;
@@ -123,8 +146,9 @@ impl<const SLOTS: usize> SplitState<SLOTS> {
     }
 
     /// Complete the entry from the next used slot with that chain's acquired
-    /// status fetched only after its head is validated. Malformed completion metadata poisons the queue; device I/O
-    /// errors release the chain but do not authorize exposing the data.
+    /// status fetched only after its head is validated. A malformed completion
+    /// preserves all reservations and requires reset. A valid completion
+    /// releases its chain, including a completion that reports an I/O error.
     pub fn complete(
         &mut self,
         device_index: u16,
@@ -133,11 +157,11 @@ impl<const SLOTS: usize> SplitState<SLOTS> {
     ) -> Result<Completion, QueueError> {
         self.next_used_slot(device_index)?;
         let lane = (used.head / 3) as usize;
-        let read = self.active.get(lane).copied().flatten();
-        let Some(read) = read.filter(|_| used.head.is_multiple_of(3)) else {
+        let active = self.active.get(lane).copied().flatten();
+        let Some(active) = active.filter(|_| used.head.is_multiple_of(3)) else {
             return self.poison(QueueError::UsedHead);
         };
-        let result = read.complete(used.written, status(used.head as u16));
+        let result = active.read.complete(used.written, status(used.head as u16));
         if let Err(error @ (Error::CompletionLength | Error::Status)) = result {
             return self.poison(QueueError::Block(error));
         }

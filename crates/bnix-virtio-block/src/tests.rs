@@ -108,6 +108,10 @@ fn fails_closed_on_spurious_or_truncated_device_completion() {
 
 use crate::queue::{QueueError, SplitState, Used};
 
+fn rings() -> [u64; 3] {
+    [0x3000, 0x3080, 0x3100]
+}
+
 fn small_read() -> Read {
     BlockConfig::new(1024, 512, None)
         .unwrap()
@@ -119,21 +123,17 @@ fn small_read() -> Read {
 fn split_queue_handles_full_and_out_of_order_completions() {
     let queue = SplitQueue::new(8, 8).unwrap();
     assert!(matches!(
-        SplitState::<3>::new(queue),
+        SplitState::<3>::new(queue, rings(), 0x1000..0x4000),
         Err(QueueError::Slots)
     ));
-    let mut state = SplitState::<2>::new(queue).unwrap();
+    let mut state = SplitState::<2>::new(queue, rings(), 0x1000..0x4000).unwrap();
     let read = small_read();
     assert_eq!(
-        state.submit(read, [0, 0x1100, 0x1300], 0x1000..0x2000),
+        state.submit(read, [0, 0x1100, 0x1300]),
         Err(QueueError::Block(Error::DmaAddress))
     );
-    let a = state
-        .submit(read, [0x1000, 0x1100, 0x1300], 0x1000..0x2000)
-        .unwrap();
-    let b = state
-        .submit(read, [0x2000, 0x2100, 0x2300], 0x2000..0x3000)
-        .unwrap();
+    let a = state.submit(read, [0x1000, 0x1100, 0x1300]).unwrap();
+    let b = state.submit(read, [0x2000, 0x2100, 0x2300]).unwrap();
     assert_eq!(
         (a.descriptors, a.available_slot, a.next_available_index),
         ([0, 1, 2], 0, 1)
@@ -142,7 +142,7 @@ fn split_queue_handles_full_and_out_of_order_completions() {
         (b.descriptors, b.available_slot, b.next_available_index),
         ([3, 4, 5], 1, 2)
     );
-    assert_eq!(state.submit(read, [0; 3], 0..0), Err(QueueError::Full));
+    assert_eq!(state.submit(read, [0; 3]), Err(QueueError::Full));
 
     assert_eq!(state.next_used_slot(2), Ok(0));
     let done = Used::from_le_bytes([3, 0, 0, 0, 1, 0, 0, 0]);
@@ -171,7 +171,7 @@ fn split_queue_handles_full_and_out_of_order_completions() {
     assert_eq!(state.next_used_slot(2), Err(QueueError::Empty));
     assert_eq!(
         state
-            .submit(read, [0x1000, 0x1100, 0x1300], 0x1000..0x2000)
+            .submit(read, [0x1000, 0x1100, 0x1300])
             .unwrap()
             .descriptors,
         [0, 1, 2]
@@ -180,14 +180,13 @@ fn split_queue_handles_full_and_out_of_order_completions() {
 
 #[test]
 fn split_queue_wraps_both_wire_indices_through_u16() {
-    let mut state = SplitState::<1>::new(SplitQueue::new(4, 4).unwrap()).unwrap();
+    let mut state =
+        SplitState::<1>::new(SplitQueue::new(4, 4).unwrap(), rings(), 0x1000..0x4000).unwrap();
     let read = small_read();
     for index in 0..=u16::MAX {
         let next = index.wrapping_add(1);
         let slot = index % 4;
-        let submission = state
-            .submit(read, [0x1000, 0x1100, 0x1300], 0x1000..0x2000)
-            .unwrap();
+        let submission = state.submit(read, [0x1000, 0x1100, 0x1300]).unwrap();
         assert_eq!(
             (submission.available_slot, submission.next_available_index),
             (slot, next)
@@ -219,10 +218,8 @@ fn split_queue_requires_reset_on_invalid_indices_heads_and_lengths() {
         (1, u32::MAX, 513, QueueError::UsedHead),
         (1, 0, 512, QueueError::Block(Error::CompletionLength)),
     ] {
-        let mut state = SplitState::<2>::new(queue).unwrap();
-        state
-            .submit(read, [0x1000, 0x1100, 0x1300], 0x1000..0x2000)
-            .unwrap();
+        let mut state = SplitState::<2>::new(queue, rings(), 0x1000..0x4000).unwrap();
+        state.submit(read, [0x1000, 0x1100, 0x1300]).unwrap();
         assert_eq!(
             state.complete(index, Used { head, written }, |validated| {
                 assert_eq!(validated, 0);
@@ -231,10 +228,7 @@ fn split_queue_requires_reset_on_invalid_indices_heads_and_lengths() {
             Err(error)
         );
         assert_eq!(state.next_used_slot(1), Err(QueueError::ResetRequired));
-        assert_eq!(
-            state.submit(read, [0; 3], 0..0),
-            Err(QueueError::ResetRequired)
-        );
+        assert_eq!(state.submit(read, [0; 3]), Err(QueueError::ResetRequired));
     }
 }
 
@@ -435,4 +429,102 @@ fn optional_block_config_is_read_only_when_accepted_and_supports_one_segment() {
         Err(init::Error::NoDataSegment)
     );
     assert!(!io.events.contains(&InitEvent::Setup));
+}
+
+#[test]
+fn split_queue_rejects_request_buffers_overlapping_each_reserved_ring() {
+    let mut state =
+        SplitState::<2>::new(SplitQueue::new(8, 8).unwrap(), rings(), 0x1000..0x4000).unwrap();
+    let read = small_read();
+    for addresses in [
+        [0x3078, 0x1200, 0x1600],
+        [0x3080, 0x1200, 0x1600],
+        [0x1000, 0x1200, 0x3145],
+    ] {
+        assert_eq!(
+            state.submit(read, addresses),
+            Err(QueueError::Block(Error::DmaOverlap))
+        );
+    }
+    // Starts precisely at the used ring's exclusive end.
+    let first = state.submit(read, [0x3146, 0x3156, 0x3356]).unwrap();
+    assert_eq!((first.descriptors, first.available_slot), ([0, 1, 2], 0));
+    let second = state.submit(read, [0x3357, 0x3367, 0x3567]).unwrap();
+    assert_eq!(second.descriptors, [3, 4, 5]);
+}
+
+#[test]
+fn split_queue_releases_only_the_completed_request_reservation() {
+    let mut state = SplitState::<3>::new(
+        SplitQueue::new(16, 16).unwrap(),
+        [0x3000, 0x3100, 0x3200],
+        0x1000..0x4000,
+    )
+    .unwrap();
+    let read = small_read();
+    let a = [0x1000, 0x1100, 0x1300];
+    let b = [0x2000, 0x2100, 0x2300];
+    state.submit(read, a).unwrap();
+    state.submit(read, b).unwrap();
+    assert_eq!(
+        state.submit(read, [0x1500, 0x1600, 0x1100]),
+        Err(QueueError::Block(Error::DmaOverlap))
+    );
+    let finished = state
+        .complete(
+            1,
+            Used {
+                head: 3,
+                written: 1,
+            },
+            |_| 1,
+        )
+        .unwrap();
+    assert_eq!(finished.result, Err(Error::Io));
+    assert_eq!(
+        state.submit(read, a),
+        Err(QueueError::Block(Error::DmaOverlap))
+    );
+    assert_eq!(state.submit(read, b).unwrap().descriptors, [3, 4, 5]);
+
+    let finished = state
+        .complete(
+            2,
+            Used {
+                head: 0,
+                written: 513,
+            },
+            |_| 0,
+        )
+        .unwrap();
+    assert_eq!(finished.result, Ok(()));
+    assert_eq!(state.submit(read, a).unwrap().descriptors, [0, 1, 2]);
+    assert_eq!(
+        state.complete(
+            3,
+            Used {
+                head: 3,
+                written: 0
+            },
+            |_| 0
+        ),
+        Err(QueueError::Block(Error::CompletionLength))
+    );
+    assert_eq!(state.submit(read, b), Err(QueueError::ResetRequired));
+}
+
+#[test]
+fn split_queue_checks_dma_exclusive_end_without_wrapping() {
+    let mut state =
+        SplitState::<1>::new(SplitQueue::new(4, 4).unwrap(), rings(), 0x1000..u64::MAX).unwrap();
+    let read = small_read();
+    assert_eq!(
+        state.submit(read, [0x1000, u64::MAX - 511, 0x1400]),
+        Err(QueueError::Block(Error::DmaAddress))
+    );
+    assert_eq!(
+        state.submit(read, [0x0fff, 0x1100, 0x1400]),
+        Err(QueueError::Block(Error::DmaAddress))
+    );
+    assert!(state.submit(read, [0x1000, 0x1100, u64::MAX - 1]).is_ok());
 }
