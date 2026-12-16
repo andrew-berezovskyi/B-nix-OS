@@ -166,6 +166,12 @@ impl<'kernel> AddressSpace<'kernel> {
         }
     }
 
+    /// Validate a writable user range without modifying its contents.
+    #[cfg(feature = "vm-test")]
+    pub(crate) fn validate_user_write(&self, address: u64, len: usize) -> Result<(), Error> {
+        self.check_range(address, len, true)
+    }
+
     /// Copy into writable user pages. Validate the full range before writing
     /// any byte, including when the destination crosses a page boundary.
     pub(crate) fn copy_to_user(&mut self, address: u64, src: &[u8]) -> Result<(), Error> {

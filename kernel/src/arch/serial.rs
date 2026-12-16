@@ -52,3 +52,21 @@ pub(crate) fn write_bytes(bytes: &[u8]) -> usize {
         .take_while(|&&byte| Serial::byte(byte).is_ok())
         .count()
 }
+
+#[cfg(feature = "vm-test")]
+pub(crate) fn input_ready() -> bool {
+    in8(COM1 + 5) & 1 != 0
+}
+
+#[cfg(feature = "vm-test")]
+pub(crate) fn read_available(out: &mut [u8]) -> usize {
+    let mut received = 0;
+    for byte in out {
+        if !input_ready() {
+            break;
+        }
+        *byte = in8(COM1);
+        received += 1;
+    }
+    received
+}
