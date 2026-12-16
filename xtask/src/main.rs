@@ -77,8 +77,10 @@ fn dispatch() -> Result {
             vm::test_ap_wake()?;
             vm::test_ap_owner()?;
             vm::test_ap_syscall()?;
-            vm::test_ap_elf(false)?;
-            vm::test_ap_elf(true)?;
+            vm::test_ap_elf(vm::ApElfMode::Single)?;
+            vm::test_ap_elf(vm::ApElfMode::Wake)?;
+            vm::test_ap_elf(vm::ApElfMode::Fault)?;
+            vm::test_ap_elf(vm::ApElfMode::Timer)?;
             vm::test_shell()?;
             vm::test_scheduler()?;
             vm::test_wakeup()?;
@@ -115,8 +117,10 @@ fn dispatch() -> Result {
         ["test", "--suite", "ap-wake"] => vm::test_ap_wake(),
         ["test", "--suite", "ap-owner"] => vm::test_ap_owner(),
         ["test", "--suite", "ap-syscall"] => vm::test_ap_syscall(),
-        ["test", "--suite", "ap-elf"] => vm::test_ap_elf(false),
-        ["test", "--suite", "ap-elf-wake"] => vm::test_ap_elf(true),
+        ["test", "--suite", "ap-elf"] => vm::test_ap_elf(vm::ApElfMode::Single),
+        ["test", "--suite", "ap-elf-wake"] => vm::test_ap_elf(vm::ApElfMode::Wake),
+        ["test", "--suite", "ap-elf-fault"] => vm::test_ap_elf(vm::ApElfMode::Fault),
+        ["test", "--suite", "ap-elf-timer"] => vm::test_ap_elf(vm::ApElfMode::Timer),
         ["test", "--suite", "vfs"] => vm::test_vfs(),
         ["test", "--suite", "pci"] => vm::test_pci(),
         ["test", "--suite", "pci-hotplug"] => vm::test_pci_hotplug(),
@@ -145,7 +149,7 @@ fn dispatch() -> Result {
         ["test", "--suite", "ipc"] => vm::test_ipc(),
         ["test", "--suite", "spawn"] => vm::test_spawn(),
         ["test", "--suite", "spawn-args"] => vm::test_spawn_args(),
-        _ => Err("usage: cargo xtask <doctor|fetch|build|image|root-check RAW SECTOR PARTITION_ID VOLUME_ID|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|apic-ipi|apic-tlb|apic-tlb-range|ap-ring3|ap-queue|ap-stress|ap-wake|ap-owner|ap-syscall|ap-elf|ap-elf-wake|scoped-mmio|pci|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|virtio-fat32|virtio-flush|virtio-write|virtio-root|virtio-root-commit|virtio-file|virtio-volume|virtio-inventory|virtio-replacement|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args|vfs]>".into()),
+        _ => Err("usage: cargo xtask <doctor|fetch|build|image|root-check RAW SECTOR PARTITION_ID VOLUME_ID|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|apic-ipi|apic-tlb|apic-tlb-range|ap-ring3|ap-queue|ap-stress|ap-wake|ap-owner|ap-syscall|ap-elf|ap-elf-wake|ap-elf-fault|ap-elf-timer|scoped-mmio|pci|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|virtio-fat32|virtio-flush|virtio-write|virtio-root|virtio-root-commit|virtio-file|virtio-volume|virtio-inventory|virtio-replacement|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args|vfs]>".into()),
     }
 }
 

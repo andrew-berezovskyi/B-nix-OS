@@ -65,7 +65,7 @@ pub enum Profile {
     ApWake { hardened: bool },
     ApOwner { hardened: bool },
     ApSyscall { hardened: bool },
-    ApElf { hardened: bool, wake: bool },
+    ApElf { hardened: bool, mode: ApElfMode },
     SmpLock { hardened: bool },
     Pci { attached: bool },
     PciHotplug { attached: bool },
@@ -83,6 +83,25 @@ pub enum Profile {
     VirtioInventory { alias: bool },
     VirtioReplacement(virtio_namespace::replacement::Phase),
     ScopedMmio { hardened: bool },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ApElfMode {
+    Single,
+    Wake,
+    Fault,
+    Timer,
+}
+
+impl ApElfMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Single => "ap-elf",
+            Self::Wake => "ap-elf-wake",
+            Self::Fault => "ap-elf-fault",
+            Self::Timer => "ap-elf-timer",
+        }
+    }
 }
 
 impl Profile {
@@ -122,8 +141,7 @@ impl Profile {
             Self::ApWake { .. } => "ap-wake",
             Self::ApOwner { .. } => "ap-owner",
             Self::ApSyscall { .. } => "ap-syscall",
-            Self::ApElf { wake: false, .. } => "ap-elf",
-            Self::ApElf { wake: true, .. } => "ap-elf-wake",
+            Self::ApElf { mode, .. } => mode.name(),
             Self::SmpLock { .. } => "smp-lock",
             Self::Pci { .. } => "pci",
             Self::PciHotplug { .. } => "pci-hotplug",
@@ -220,6 +238,8 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_AP_SYSCALL_TEST")
         .env_remove("BNIX_AP_ELF_TEST")
         .env_remove("BNIX_AP_ELF_WAKE_TEST")
+        .env_remove("BNIX_AP_ELF_FAULT_TEST")
+        .env_remove("BNIX_AP_ELF_TIMER_TEST")
         .env_remove("BNIX_SMP_LOCK_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
@@ -369,12 +389,13 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     if matches!(profile, Profile::ApSyscall { .. }) {
         cargo.env("BNIX_AP_SYSCALL_TEST", "1");
     }
-    if let Profile::ApElf { wake, .. } = profile {
+    if let Profile::ApElf { mode, .. } = profile {
         cargo.env(
-            if wake {
-                "BNIX_AP_ELF_WAKE_TEST"
-            } else {
-                "BNIX_AP_ELF_TEST"
+            match mode {
+                ApElfMode::Single => "BNIX_AP_ELF_TEST",
+                ApElfMode::Wake => "BNIX_AP_ELF_WAKE_TEST",
+                ApElfMode::Fault => "BNIX_AP_ELF_FAULT_TEST",
+                ApElfMode::Timer => "BNIX_AP_ELF_TIMER_TEST",
             },
             "1",
         );
@@ -1075,15 +1096,15 @@ pub fn test_ap_syscall() -> Result {
     )
 }
 
-pub fn test_ap_elf(wake: bool) -> Result {
+pub(crate) fn test_ap_elf(mode: ApElfMode) -> Result {
     test_apic_pair(
         Profile::ApElf {
             hardened: false,
-            wake,
+            mode,
         },
         Profile::ApElf {
             hardened: true,
-            wake,
+            mode,
         },
     )
 }
@@ -1576,20 +1597,29 @@ fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Resul
                 false,
             )
         }
-        Profile::ApElf { hardened, wake } => {
+        Profile::ApElf { hardened, mode } => {
             hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
-            if wake {
-                (
+            match mode {
+                ApElfMode::Wake => (
                     "BNIX_AP_ELF_WAKE_OK ",
                     format!("BNIX_AP_ELF_WAKE_OK cpus={cpus} ap_slot=1 jobs=2 wakes=2 stale=1 exits=23,29 if=masked roots=restored frames=restored"),
                     false,
-                )
-            } else {
-                (
+                ),
+                ApElfMode::Single => (
                     "BNIX_AP_ELF_OK ",
                     format!("BNIX_AP_ELF_OK cpus={cpus} ap_slot=1 elf=/bin/shell exit=23 if=masked root=restored frames=restored"),
                     false,
-                )
+                ),
+                ApElfMode::Fault => (
+                    "BNIX_AP_ELF_FAULT_OK ",
+                    format!("BNIX_AP_ELF_FAULT_OK cpus={cpus} ap_slot=1 jobs=2 wakes=2 fault=ud exit=29 if=masked roots=restored frames=restored"),
+                    false,
+                ),
+                ApElfMode::Timer => (
+                    "BNIX_AP_ELF_TIMER_OK ",
+                    format!("BNIX_AP_ELF_TIMER_OK cpus={cpus} ap_slot=1 jobs=2 wakes=2 ticks=2 resumes=2 exits=31,29 eoi=2 roots=restored frames=restored"),
+                    false,
+                ),
             }
         }
         Profile::SmpLock { hardened } => {
