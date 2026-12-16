@@ -108,3 +108,119 @@ fn capacity_and_identity_exhaustion_do_not_reuse_stale_ids() {
     assert_eq!(stack.insert(bounds), Err(StackError::IdentityExhausted));
     assert_eq!(stack.windows().len(), MAX_WINDOWS - 1);
 }
+
+fn coverage(x: u32, y: u32, width: u32, height: u32) -> Coverage {
+    Coverage {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+#[test]
+fn marks_clipped_old_and_new_bounds_when_moving_and_resizing() {
+    let mut stack = stack();
+    let id = stack.insert(rect(-2, 1, 6, 4)).unwrap();
+    assert_eq!(stack.damage(), &[coverage(0, 1, 4, 4)]);
+    stack.clear_damage();
+    stack.move_to(id, 17, 8).unwrap();
+    assert_eq!(
+        stack.damage(),
+        &[coverage(0, 1, 4, 4), coverage(17, 8, 3, 2)]
+    );
+    stack.clear_damage();
+    stack.resize(id, 2, 1).unwrap();
+    assert_eq!(
+        stack.damage(),
+        &[coverage(17, 8, 3, 2), coverage(17, 8, 2, 1)]
+    );
+    stack.clear_damage();
+    assert_eq!(stack.resize(id, 0, 1), Err(StackError::EmptyBounds));
+    stack.resize(id, 2, 1).unwrap();
+    stack.move_to(id, 17, 8).unwrap();
+    assert!(stack.damage().is_empty());
+    assert_eq!(stack.clipped_bounds(id), Ok(Some(coverage(17, 8, 2, 1))));
+}
+
+#[test]
+fn visibility_close_and_focus_mark_exposure_and_changed_focus_bounds() {
+    let mut stack = stack();
+    let back = stack.insert(rect(0, 0, 10, 5)).unwrap();
+    let front = stack.insert(rect(4, 2, 8, 4)).unwrap();
+    stack.clear_damage();
+    stack.focus(front).unwrap();
+    assert_eq!(
+        stack.damage(),
+        &[coverage(0, 0, 10, 5), coverage(4, 2, 8, 4)]
+    );
+    stack.clear_damage();
+    stack.focus(back).unwrap();
+    assert_eq!(
+        stack.damage(),
+        &[coverage(0, 0, 10, 5), coverage(4, 2, 8, 4)]
+    );
+    stack.clear_damage();
+    stack.set_visible(back, false).unwrap();
+    assert_eq!(
+        stack.damage(),
+        &[coverage(0, 0, 10, 5), coverage(4, 2, 8, 4)]
+    );
+    stack.clear_damage();
+    stack.move_to(back, 16, 7).unwrap();
+    stack.resize(back, 3, 2).unwrap();
+    stack.set_visible(back, false).unwrap();
+    assert!(stack.damage().is_empty());
+    stack.set_visible(back, true).unwrap();
+    assert_eq!(stack.damage(), &[coverage(16, 7, 3, 2)]);
+    stack.clear_damage();
+    stack.close(front).unwrap();
+    assert_eq!(
+        stack.damage(),
+        &[coverage(4, 2, 8, 4), coverage(16, 7, 3, 2)]
+    );
+}
+
+#[test]
+fn reference_scene_exposed_and_new_pixels_are_covered() {
+    let mut stack = stack();
+    let background = stack.insert(rect(0, 0, 20, 10)).unwrap();
+    let floating = stack.insert(rect(1, 1, 2, 2)).unwrap();
+    stack.clear_damage();
+    let pixel = |stack: &WindowStack, x, y| {
+        let hit = stack.hit_test(x, y);
+        (hit, hit == stack.focused())
+    };
+    let previous: [[_; 20]; 10] =
+        core::array::from_fn(|y| core::array::from_fn(|x| pixel(&stack, x as u32, y as u32)));
+    stack.move_to(floating, 10, 5).unwrap();
+    assert_eq!(previous[1][1].0, Some(floating));
+    assert_eq!(pixel(&stack, 1, 1).0, Some(background));
+    assert_eq!(pixel(&stack, 10, 5).0, Some(floating));
+    for (y, row) in previous.into_iter().enumerate() {
+        for (x, prior) in row.into_iter().enumerate() {
+            let (x, y) = (x as u32, y as u32);
+            let covered = stack
+                .damage()
+                .iter()
+                .any(|r| (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y));
+            assert_eq!(prior != pixel(&stack, x, y), covered);
+        }
+    }
+}
+
+#[test]
+fn repeated_geometry_changes_fall_back_to_full_output_damage() {
+    let mut stack = stack();
+    let id = stack.insert(rect(0, 0, 1, 1)).unwrap();
+    for x in 1..17 {
+        stack.move_to(id, x, 0).unwrap();
+    }
+    assert_eq!(stack.damage(), &[coverage(0, 0, 20, 10)]);
+    stack.clear_damage();
+    stack.move_to(id, 18, 0).unwrap();
+    assert_eq!(
+        stack.damage(),
+        &[coverage(16, 0, 1, 1), coverage(18, 0, 1, 1)]
+    );
+}

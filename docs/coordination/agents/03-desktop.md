@@ -83,3 +83,9 @@ Hit testing uses front-to-back rectangular bounds with exclusive right and botto
 On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 14 host tests including four new window-stack cases. Rustfmt, strict host and bare-metal Clippy, and `cargo build --locked --offline -p bnix-render --target x86_64-unknown-none` exited 0. See `target/desktop-d507/validation.log`. Native input and QEMU display were outside this component check.
 
 A next independent compositor slice can attach output damage to move, visibility, close and z-order transitions, with a reference scene test for the pixels uncovered by a window move.
+
+## D-508 damage from compositor window transitions
+
+The allocation-free `bnix_render::window_stack` now owns the existing bounded damage accumulator. Insertion, visibility, close, resize, move and focus or z-order changes mark conservative output damage. Move and resize mark both old and new bounds. Closing and hiding a focused window also mark the newly focused window, allowing the consumer to update decorations. Hidden geometry changes leave output damage unchanged. Consumers can inspect accumulated rectangles and clear them after successful presentation. The existing 16-rectangle budget still falls back to full output.
+
+On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 18 host tests, including four new cases. The reference scene compares per-pixel topmost window and focus state before and after a move, confirming coverage of exposed and newly covered areas. Rustfmt, strict host and bare-metal Clippy and the freestanding renderer build exited 0. See `target/desktop-d508/validation.log`. Native QEMU presentation remains outside the portable component check.
