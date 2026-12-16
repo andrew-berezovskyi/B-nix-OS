@@ -25,3 +25,11 @@ Formatting and strict Clippy for normal and VM-test kernels passed. A disposable
 Production init still uses the synchronous path. Next, implement blocking wait/reap ownership and safe sleep/wake transitions, then wire the native workload into the validated scheduler. PIC/PIT, legacy floating point with 64-bit FXSAVE, a single BSP, a guarded shared IRQ entry stack, and IRQ-disabled kernel execution remain scope limits. Physical hardware, IRQ nesting during scheduled user operation, SMP, and the full M3 gate remain unverified.
 
 The K-303 integration fix clears the inherited CPL3 AC flag in the timer entry before the BSP is resumed. The saved IRET frame retains the original user AC and restores it on resumption. Shared exception and private gate stubs clear AC before Rust through an instruction sequence supported on machines without SMAP. SYSCALL continues to mask AC through FMASK. The revised CPU-bound fixture sets AC before its loop, checks that it survives in Ring 3, and checks that the restored BSP never sees it. The repeated focused max VM returned 33 with 950 IRQ preemptions, minimum 15, and 54,426 frames restored. CPL3 #UD was observed at `0x400095`, and the completion marker includes `ac=isolated`. Both kernel Clippy profiles passed again.
+
+## K-304 Wait membership
+
+The bounded wait queue in `kernel/src/process/wait_queue.rs` models child-exit and input-ready events and monotonic deadlines. Wait membership survives failed ready insertion so the scheduler can retry without losing a wakeup. The caller must check pending events and update lifecycle under the same IRQ-masked owner. The module remains outside the production path.
+
+Eight host tests passed under the pinned compiler with warnings denied, including four wait-policy checks and four shared ready-queue checks. See `target/bnix/scheduler/wait-queue.log`. A disposable no-std wrapper compiled both modules together for `x86_64-unknown-none` with warnings denied. No guest blocking, native wait, or reap behavior was tested.
+
+Next wire a protected process table with parent identity and an unconsumed exit status. Check for a ready result before parking under the same owner, publish the result before waking its parent, and permit exactly one authorized reap. Verify a blocked native parent, timer wakeup, and active sibling in QEMU.
