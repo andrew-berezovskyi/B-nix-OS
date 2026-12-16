@@ -1,7 +1,7 @@
 # B-nix OS — Brand Identity, GitHub Repository and Official Website
 
-**Document:** Branding and public presentation master specification  
-**Repository:** https://github.com/andrew-berezovskyi/B-nix-OS  
+**Document:** Branding and public presentation master specification
+**Repository:** https://github.com/andrew-berezovskyi/B-nix-OS
 **Relationship to kernel development:** This specification supplements, but does not replace, the operating system master specification (`docs/SPEC.md`).
 
 ## 1. Role and objective
