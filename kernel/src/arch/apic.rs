@@ -1,15 +1,24 @@
 //! Disposable fixed-vector xAPIC probe. Production AP interrupts stay masked.
-use crate::{arch, boot::mp::Boot};
+use crate::{
+    arch,
+    boot::mp::Boot,
+    memory::paging::{TLB_NEW, TLB_OLD, TLB_PAGE},
+};
 use core::arch::{asm, global_asm, x86_64::__cpuid};
 use core::hint::spin_loop;
 use core::ptr::{read_volatile, with_exposed_provenance_mut, write_volatile};
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 global_asm!(include_str!("apic_probe.S"));
-pub(crate) const ENABLED: bool = match option_env!("BNIX_APIC_IPI_TEST") {
+pub(crate) const TLB_TEST: bool = match option_env!("BNIX_APIC_TLB_TEST") {
     Some(value) => matches!(value.as_bytes(), [b'1']),
     None => false,
 };
+pub(crate) const ENABLED: bool = TLB_TEST
+    || match option_env!("BNIX_APIC_IPI_TEST") {
+        Some(value) => matches!(value.as_bytes(), [b'1']),
+        None => false,
+    };
 pub(crate) const VIRTUAL_PAGE: u64 = 0xffff_fd80_0000_0000;
 pub(crate) const VECTOR: u8 = 0xf1;
 pub(crate) const SPURIOUS_VECTOR: u8 = 0xff;
@@ -120,7 +129,10 @@ impl Lapic {
     }
 }
 
-pub(crate) fn run_bsp(boot: &Boot) -> Result<(), &'static str> {
+pub(crate) fn run_bsp(
+    boot: &Boot,
+    remap: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || local_base(true)? != base || !arch::paging::interrupts_disabled() {
         return Err("xAPIC boot mapping or BSP interrupt state unavailable");
@@ -145,9 +157,20 @@ pub(crate) fn run_bsp(boot: &Boot) -> Result<(), &'static str> {
             state
                 .compare_exchange(0, REQUESTED, Ordering::AcqRel, Ordering::Acquire)
                 .map_err(|_| "xAPIC target unavailable before request")?;
-            wait_for(state, ARMED)?;
+        }
+        let ap_ids = || {
+            boot.cpus()
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, &id)| (slot != boot.bsp()).then_some(id))
+        };
+        for id in ap_ids() {
+            wait_for(&STATE[id as usize], ARMED)?;
+        }
+        remap()?;
+        for id in ap_ids() {
             lapic.send(id)?;
-            wait_for(state, COMPLETE)?;
+            wait_for(&STATE[id as usize], COMPLETE)?;
         }
         Ok(())
     })();
@@ -155,9 +178,11 @@ pub(crate) fn run_bsp(boot: &Boot) -> Result<(), &'static str> {
     result?;
     let cpus = boot.cpus().len();
     let aps = cpus - 1;
-    arch::serial::line(format_args!(
-        "BNIX_APIC_IPI_OK cpus={cpus} sent={aps} ack={aps} eoi={aps} if=masked"
-    ));
+    if !TLB_TEST {
+        arch::serial::line(format_args!(
+            "BNIX_APIC_IPI_OK cpus={cpus} sent={aps} ack={aps} eoi={aps} if=masked"
+        ));
+    }
     Ok(())
 }
 
@@ -186,6 +211,10 @@ pub(crate) fn run_ap(id: u32) {
     // and just checked local xAPIC mode, base and PAT.
     let lapic = unsafe { Lapic::new() };
     if lapic.id() != id || !prepare_ap(&lapic) {
+        state.store(FAILED, Ordering::Release);
+        return;
+    }
+    if TLB_TEST && !read_probe(TLB_OLD) {
         state.store(FAILED, Ordering::Release);
         return;
     }
@@ -233,6 +262,14 @@ fn prepare_ap(lapic: &Lapic) -> bool {
     true
 }
 
+fn read_probe(expected: u64) -> bool {
+    // SAFETY: The BSP initializes and reserves both backing frames before
+    // arming APs and retains them until every requested AP has finished.
+    unsafe {
+        read_volatile(core::ptr::with_exposed_provenance::<u64>(TLB_PAGE as usize)) == expected
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn bnix_apic_probe_irq(cs: u64, flags: u64) {
     // SAFETY: The private gate is reachable only after this AP established
@@ -244,15 +281,22 @@ extern "C" fn bnix_apic_probe_irq(cs: u64, flags: u64) {
     let retired = lapic.read(ISR) & ISR_MASK == 0;
     if let Some(state) = state {
         let from_maskable_window = cs == 0x08 && flags & (1 << 9) != 0;
-        let result = if from_maskable_window
-            && in_service
-            && retired
-            && state.load(Ordering::Relaxed) == ARMED
-        {
+        let expected =
+            from_maskable_window && in_service && retired && state.load(Ordering::Relaxed) == ARMED;
+        let result = if expected && (!TLB_TEST || verify_remote_translation()) {
             DELIVERED
         } else {
             FAILED
         };
         state.store(result, Ordering::Release);
     }
+}
+
+fn verify_remote_translation() -> bool {
+    let stale = read_probe(TLB_OLD);
+    arch::paging::invalidate(TLB_PAGE);
+    let updated = read_probe(TLB_NEW);
+    // Drop the new translation too. No target reads this VA after delivery.
+    arch::paging::invalidate(TLB_PAGE);
+    stale && updated
 }

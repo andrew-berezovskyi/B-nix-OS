@@ -22,6 +22,12 @@ const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 const ENTRIES: usize = 512;
 const WINDOW: u64 = 0xffff_fe00_0000_0000;
 const WINDOW_END: u64 = WINDOW + 2 * 1024 * 1024;
+#[cfg(feature = "vm-test")]
+pub(crate) const TLB_PAGE: u64 = WINDOW_END - 2 * FRAME_BYTES;
+#[cfg(feature = "vm-test")]
+pub(crate) const TLB_OLD: u64 = 0x6867_7074_4497_185e;
+#[cfg(feature = "vm-test")]
+pub(crate) const TLB_NEW: u64 = 0x2afb_bf8c_c8e6_a4d3;
 pub(super) const HEAP_START: u64 = 0xffff_fe80_0000_0000;
 const HEAP_END: u64 = HEAP_START + super::heap::CAPACITY as u64;
 
@@ -555,6 +561,62 @@ impl Tables {
                 return Err(error);
             }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "vm-test")]
+    pub(crate) fn probe_remote_tlb(
+        &mut self,
+        frames: &mut FrameAllocator<'_>,
+        cpus: &boot::mp::Boot,
+    ) -> Result<(), Error> {
+        const OTHER: u64 = TLB_PAGE + FRAME_BYTES;
+        if cpus.cpus().len() < 2 {
+            return Err(Error::Control("remote TLB probe requires an AP"));
+        }
+        let available = frames.available();
+        self.map(TLB_PAGE, RW, frames)?;
+        if let Err(error) = self.map(OTHER, RW, frames) {
+            self.unmap(TLB_PAGE, frames)?;
+            return Err(error);
+        }
+        // SAFETY: Both mappings are exclusively owned by this disposable BSP
+        // fixture. No AP may read until its per-CPU request is published.
+        unsafe {
+            write_volatile(
+                with_exposed_provenance_mut::<u64>(TLB_PAGE as usize),
+                TLB_OLD,
+            );
+            write_volatile(with_exposed_provenance_mut::<u64>(OTHER as usize), TLB_NEW);
+        }
+        self.protect(TLB_PAGE, RO)?;
+        self.protect(OTHER, RO)?;
+        // Keep both old and new owned leaves live through every AP acknowledgement.
+        // An interrupted probe halts the guest with both frames quarantined.
+        arch::apic::run_bsp(cpus, || {
+            let read_leaf = |page| self.lookup(page).map_err(|_| "missing TLB test leaf");
+            let (old_table, old) = read_leaf(TLB_PAGE)?;
+            let (other_table, new) = read_leaf(OTHER)?;
+            self.write(old_table, (TLB_PAGE >> 12) as usize & 511, new);
+            self.write(other_table, (OTHER >> 12) as usize & 511, old);
+            arch::paging::invalidate(TLB_PAGE);
+            arch::paging::invalidate(OTHER);
+            Ok(())
+        })
+        .map_err(Error::Control)?;
+        self.unmap(TLB_PAGE, frames)?;
+        self.unmap(OTHER, frames)?;
+        if frames.available() != available
+            || self.lookup(TLB_PAGE) != Err(Error::NotMapped)
+            || self.lookup(OTHER) != Err(Error::NotMapped)
+        {
+            return Err(Error::InvalidHierarchy);
+        }
+        let count = cpus.cpus().len();
+        let aps = count - 1;
+        arch::serial::line(format_args!(
+            "BNIX_APIC_TLB_OK cpus={count} warm={aps} stale={aps} invalidated={aps} updated={aps} frames=restored"
+        ));
         Ok(())
     }
 
