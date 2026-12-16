@@ -8,6 +8,7 @@
 - Preserve legacy refs and user data. Use disposable VMs and disk images. Integrate verified development changes into `main` using ordinary Git merges or fast-forwards. Preserve shared history.
 - Build an independent x86-64 Rust kernel. Limit assembly to machine instructions and HAL transitions. Document each unsafe invariant. Install interrupt handlers before enabling IRQs.
 - Use the pinned toolchain, `Cargo.lock`, and verified boot asset hashes. Retain third-party notices. The project license is pending the owner's decision.
+- Commit dependency changes together with `Cargo.lock` on the originating branch. Run `bash tools/qa/check-lock.sh --ref HEAD` on the exact commit before publishing. Install the repository-local pre-push check with `bash tools/qa/install-lock-hook.sh`. CI also verifies the lockfile before linting and retains `--locked` for Cargo checks.
 - Work on Linux or WSL2. Follow `docs/TESTING.md`. Verify VM outcomes using diagnostics emitted by the kernel.
 - For repository presentation and the official website, read [the branding specification](docs/BRANDING_SPEC.md) and [branding status](docs/BRANDING_STATUS.md). Keep site changes isolated from kernel work.
 - To resume work, read [the handoff index](docs/RESUME.md) and the relevant [kernel](docs/RESUME_KERNEL.md) and [branding](docs/RESUME_BRANDING.md) handoffs. Inspect the current branch and remote state before resuming.

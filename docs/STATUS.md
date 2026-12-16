@@ -31,6 +31,12 @@ Integration `f71f99c` passed 198 host cases, strict Clippy and 72 distinct QEMU 
 
 Two clean archives matched the ISO SHA-256 `665857f85d76ca5326e5b0158846743fe093bf260cf3caab7103736668ed809d`, initramfs `9950113d473766911fffd19dad50e49cca1a390c21de846fc9b4e82bf862189b`, and kernel ELF `97eddcdda2af31acd013372d4dca800de8815fb2abdaccb5872c215eb039fded`. The follow-up MADT component `324190b` passed six host tests, strict Clippy and a freestanding build. See `target/bnix/team-m4-madt.log`. Native firmware table mapping remains open.
 
+## Workspace lockfile regression
+
+P-410 added a path dependency from `bnix-virtio-pci` to `bnix-virtio-block`. Integration regenerated `Cargo.lock`, but the specialist branch retained the previous dependency graph, so `a4954de` and `81aa6de` failed the host CI step with Cargo exit 101. Platform repaired the missing edge at `926520e` without changing package versions. Independent QA checked 16 captured local and remote refs representing 12 unique snapshots. Only the two captured platform tips failed; the repaired snapshot passed on pinned Cargo 1.88.0. The platform worker also replayed its complete locked CI host step from an archive. [Failed GitHub Actions run](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49895823109) · [QA evidence](coordination/agents/06-qa.md)
+
+CI now checks lockfile resolution before linting. The repository-local pre-push hook validates the exact outgoing Git snapshots, including branches whose working files have uncommitted fixes. The installed hook rejected `81aa6de` with exit 101 and accepted `926520e` with exit zero. See [TESTING.md](TESTING.md) for the repository-local setup and standalone check.
+
 ## M3 production supervisor and serial shell
 
 - Integration `629332a` launched a separate archived ELF under the ordinary process owner and reaped it after releasing its root. The clean archive passed strict Clippy, 168 host cases (including independent QA fixtures and Python tests), the default QEMU matrix and `memory-high` with 62 distinct VM cases. The 6 GiB guest still wrote and read back the allocated frame above 4 GiB. The case logs are indexed by `target/bnix/team-supervisor-{host,qemu}.log` and `target/bnix/team-supervisor-clean-path.txt`.
