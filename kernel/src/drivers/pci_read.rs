@@ -42,6 +42,10 @@ pub(crate) use gpt::probe_hotplug_virtio_gpt;
 mod queue;
 use queue::{BYTES, QUEUE_SIZE, RequestQueue};
 
+#[path = "pci_read_write.rs"]
+mod write;
+pub(crate) use write::probe_hotplug_virtio_write;
+
 const LBA: u64 = 7;
 const SECTOR_FIXTURE_BLOCKS: u64 = 4096;
 const RESET_ATTEMPTS: NonZeroU16 = NonZeroU16::new(64).unwrap();

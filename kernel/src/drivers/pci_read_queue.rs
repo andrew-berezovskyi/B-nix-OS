@@ -1,7 +1,7 @@
 //! One fixed, disjoint DMA32 layout for disposable VirtIO block requests.
 
 use bnix_memory::FRAME_BYTES;
-use bnix_virtio_pci::read::{FlushBus, FlushLayout, Layout, RequestBus, Submission};
+use bnix_virtio_pci::read::{FlushBus, FlushLayout, Layout, RequestBus, Submission, WriteBus};
 use core::sync::atomic::{Ordering, fence};
 
 use super::{DmaFrame, ReadBus};
@@ -175,6 +175,33 @@ impl FlushBus for ReadBus<'_> {
         status_address: u64,
         pending_status: u8,
     ) -> Result<(), Self::Error> {
+        self.queue.publish(
+            submission,
+            header_address,
+            header,
+            status_address,
+            pending_status,
+        )
+    }
+}
+
+impl WriteBus for ReadBus<'_> {
+    fn publish_write(
+        &mut self,
+        submission: &Submission,
+        addresses: [u64; 3],
+        header: [u8; 16],
+        payload: &[u8],
+        pending_status: u8,
+    ) -> Result<(), Self::Error> {
+        let [header_address, data_address, status_address] = addresses;
+        if data_address != self.queue.physical(DATA) || payload.len() != BYTES {
+            return Err("unexpected DMA write payload extent");
+        }
+        self.queue
+            .dma
+            .write_bytes(DATA, payload)
+            .map_err(|_| "DMA write payload")?;
         self.queue.publish(
             submission,
             header_address,

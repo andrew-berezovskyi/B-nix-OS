@@ -229,6 +229,7 @@ enum Access {
     Write32(u64, u32),
     Publish(u16, u16),
     PublishFlush(u16, u16),
+    PublishWrite(u16, u16),
     UsedIndex(u16),
     UsedElement(u16),
     RequestStatus,
@@ -249,7 +250,8 @@ struct Bus {
     ignore_write: Option<u64>,
     behavior: RequestBehavior,
     issued: bool,
-    flush_mode: bool,
+    status_only: bool,
+    reject_flush_completion: bool,
     used: u16,
     completion_delay: u8,
     trace: std::vec::Vec<Access>,
@@ -271,7 +273,8 @@ impl Bus {
             ignore_write: None,
             behavior: RequestBehavior::Good,
             issued: false,
-            flush_mode: false,
+            status_only: false,
+            reject_flush_completion: false,
             used: 0,
             completion_delay: 1,
             trace: std::vec::Vec::new(),
@@ -625,7 +628,10 @@ fn invalid_queue_contract_never_enables_or_marks_device_live() {
     }
 }
 
-use crate::read::{Error as ReadError, FlushBus, FlushLayout, Flusher, Layout, Reader, RequestBus};
+use crate::read::{
+    Error as ReadError, FlushBus, FlushLayout, Flusher, Layout, Reader, RequestBus, WriteBus,
+    Writer,
+};
 use bnix_virtio_block::queue::{QueueError, Submission};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -694,7 +700,7 @@ impl RequestBus for Bus {
         } else {
             0
         };
-        let length: u32 = match (self.flush_mode, self.behavior) {
+        let length: u32 = match (self.status_only, self.behavior) {
             (true, RequestBehavior::Short) => 0,
             (true, RequestBehavior::Long) => 2,
             (true, _) | (false, RequestBehavior::Io) => 1,
@@ -1636,7 +1642,10 @@ impl FlushBus for Bus {
             submission.available_slot,
             submission.next_available_index,
         ));
-        self.flush_mode = true;
+        self.status_only = true;
+        if self.reject_flush_completion {
+            self.behavior = RequestBehavior::Io;
+        }
         self.issued = true;
         if self.behavior == RequestBehavior::FailedPublish {
             Err(())
@@ -1777,5 +1786,144 @@ fn pci_flush_requires_reset_after_device_or_transport_failure() {
         if behavior == RequestBehavior::WrongHead {
             assert!(!trace.contains(&Access::RequestStatus));
         }
+    }
+}
+
+impl WriteBus for Bus {
+    fn publish_write(
+        &mut self,
+        submission: &Submission,
+        addresses: [u64; 3],
+        header: [u8; 16],
+        payload: &[u8],
+        pending_status: u8,
+    ) -> Result<(), Self::Error> {
+        assert_eq!(addresses, READ_BUFFERS);
+        assert_eq!(pending_status, 0xff);
+        assert_eq!(header, [1, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(payload, &[0x5a; 4096]);
+        assert_eq!(submission.descriptors, [0, 1, 2]);
+        assert_eq!(submission.available_slot, self.used % 8);
+        assert_eq!(submission.next_available_index, self.used.wrapping_add(1));
+        assert_eq!(
+            submission.encoded,
+            [
+                [0, 0x31, 0, 0, 1, 0, 0, 0, 16, 0, 0, 0, 1, 0, 1, 0],
+                [0, 0x35, 0, 0, 1, 0, 0, 0, 0, 16, 0, 0, 1, 0, 2, 0],
+                [0, 0x45, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0],
+            ]
+        );
+        self.trace.push(Access::PublishWrite(
+            submission.available_slot,
+            submission.next_available_index,
+        ));
+        self.status_only = true;
+        self.issued = true;
+        Ok(())
+    }
+}
+
+#[test]
+fn pci_writer_allows_fingerprint_reads_then_completes_write_before_flush() {
+    use Access::*;
+    let mut bus = Bus::new(0);
+    bus.offered_low = 0x246;
+    let attempts = 2.try_into().unwrap();
+    let mut adapter =
+        BlockConfiguration::discover(&block_fixture(24), BARS, bus, attempts).unwrap();
+    let mut writer = Writer::start(&mut adapter, reader_layout(), attempts, attempts).unwrap();
+    let mut readback = [0; 4096];
+    assert_eq!(writer.read(0..1, &mut readback), Ok(4096));
+    assert_eq!(readback, [0xa5; 4096]);
+    assert_eq!(
+        writer.write_and_flush(1..2, &[]),
+        Err(ReadError::BufferLength)
+    );
+    assert_eq!(writer.write_and_flush(1..2, &[0x5a; 4096]), Ok(()));
+    let trace = &adapter.bus_mut().trace;
+    let write = trace
+        .iter()
+        .position(|event| *event == PublishWrite(1, 2))
+        .unwrap();
+    let flush = trace
+        .iter()
+        .position(|event| *event == PublishFlush(2, 3))
+        .unwrap();
+    assert!(trace[..write].contains(&CopyPayload));
+    assert_eq!(
+        &trace[write + 1..flush],
+        [
+            Write16(0x40c, 0),
+            Read8(0x114),
+            UsedIndex(2),
+            UsedElement(1),
+            RequestStatus,
+            Read8(0x114),
+            Read8(0x114),
+            UsedIndex(2)
+        ]
+    );
+    assert_eq!(
+        &trace[flush + 1..],
+        [
+            Write16(0x40c, 0),
+            Read8(0x114),
+            UsedIndex(3),
+            UsedElement(2),
+            RequestStatus,
+            Read8(0x114)
+        ]
+    );
+}
+
+#[test]
+fn pci_writer_withholds_flush_after_failed_write_and_freezes_after_failed_flush() {
+    use bnix_virtio_block::Error as BlockError;
+    let attempts = 2.try_into().unwrap();
+    for (behavior, fail_flush, wanted) in [
+        (
+            RequestBehavior::Io,
+            false,
+            ReadError::Request(BlockError::Io),
+        ),
+        (
+            RequestBehavior::Long,
+            false,
+            ReadError::Queue(QueueError::Block(BlockError::CompletionLength)),
+        ),
+        (RequestBehavior::Timeout, false, ReadError::Timeout),
+        (
+            RequestBehavior::Good,
+            true,
+            ReadError::Request(BlockError::Io),
+        ),
+    ] {
+        let mut bus = Bus::new(0);
+        bus.offered_low = 0x246;
+        bus.behavior = behavior;
+        bus.reject_flush_completion = fail_flush;
+        let mut adapter =
+            BlockConfiguration::discover(&block_fixture(24), BARS, bus, attempts).unwrap();
+        let mut writer = Writer::start(&mut adapter, reader_layout(), attempts, attempts).unwrap();
+        assert_eq!(writer.write_and_flush(1..2, &[0x5a; 4096]), Err(wanted));
+        assert_eq!(
+            writer.write_and_flush(1..2, &[0x5a; 4096]),
+            Err(ReadError::ResetRequired)
+        );
+        let trace = &adapter.bus_mut().trace;
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|event| matches!(event, Access::PublishWrite(_, _)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|event| matches!(event, Access::PublishFlush(_, _)))
+                .count(),
+            usize::from(fail_flush)
+        );
     }
 }
