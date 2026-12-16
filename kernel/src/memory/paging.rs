@@ -68,6 +68,7 @@ pub enum Error {
     InvalidBootMapping,
     AccessDenied,
     Control(&'static str),
+    Rendezvous(&'static str),
 }
 
 pub struct Tables {
@@ -94,6 +95,7 @@ impl Tables {
         frames: &mut FrameAllocator<'_>,
         physical_bits: u8,
         limine_rsp: u64,
+        multiprocessor: &boot::mp::Boot,
     ) -> Result<Self, Error> {
         let previous_root = arch::paging::root();
         let mut tables = Self {
@@ -104,6 +106,7 @@ impl Tables {
         tables.root = tables.new_table(frames)?;
 
         let stacks = arch::exceptions::guarded_stacks();
+        let ap_stacks = arch::mp::guarded_stacks();
         if info.stack_region(limine_rsp).is_none()
             || !(stacks[0].0 + FRAME_BYTES..stacks[0].1).contains(&arch::paging::stack_pointer())
         {
@@ -142,7 +145,11 @@ impl Tables {
             (data, end, RW),
         ] {
             for page in (start..end).step_by(FRAME_BYTES as usize) {
-                if stacks.iter().any(|&(guard, _)| guard == page) {
+                if stacks
+                    .iter()
+                    .chain(&ap_stacks)
+                    .any(|&(guard, _)| guard == page)
+                {
                     continue;
                 }
                 let physical = info.kernel_physical + (page - kernel);
@@ -150,7 +157,7 @@ impl Tables {
             }
         }
 
-        for (guard, top) in stacks {
+        for (guard, top) in stacks.into_iter().chain(ap_stacks) {
             if guard < data
                 || top > end
                 || guard + FRAME_BYTES >= top
@@ -159,7 +166,9 @@ impl Tables {
                 return Err(Error::InvalidBootMapping);
             }
             for page in (guard + FRAME_BYTES..top).step_by(FRAME_BYTES as usize) {
-                if tables.lookup(page)?.1 & (PRESENT | WRITABLE | NX) != (PRESENT | WRITABLE | NX) {
+                if tables.lookup(page)?.1 & (PRESENT | WRITABLE | NX | USER)
+                    != (PRESENT | WRITABLE | NX)
+                {
                     return Err(Error::InvalidBootMapping);
                 }
             }
@@ -167,6 +176,10 @@ impl Tables {
         if tables.lookup(limine_rsp & !(FRAME_BYTES - 1)) != Err(Error::NotMapped) {
             return Err(Error::InvalidBootMapping);
         }
+
+        // SAFETY: The root maps all AP stacks except their guards and retains
+        // immutable kernel image mappings. The BSP still has the Limine root.
+        unsafe { arch::mp::rendezvous(multiprocessor, tables.root) }.map_err(Error::Rendezvous)?;
 
         // SAFETY: The new hierarchy maps the kernel, CPU descriptor storage,
         // fault stacks, active bootstrap stack, and writable table storage.

@@ -7,6 +7,7 @@ use core::ptr::{addr_of, read_volatile};
 use bnix_memory::FRAME_BYTES;
 
 mod framebuffer;
+pub(crate) mod mp;
 
 pub const BASE_REVISION: u64 = 3;
 const MAX_REGIONS: u64 = 4096;
@@ -19,7 +20,7 @@ struct Request<T> {
 }
 
 // SAFETY: Limine writes the response slot before the BSP executes. No Rust
-// code writes the request and no additional processor is started.
+// code writes the generic request header after the handoff.
 unsafe impl<T> Sync for Request<T> {}
 
 impl<T: Copy> Request<T> {

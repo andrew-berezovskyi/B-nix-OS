@@ -22,6 +22,7 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
 
     let cpu = arch::cpu::detect().unwrap_or_else(|error| panic!("{error}"));
     let info = boot::inspect(cpu.physical_bits).unwrap_or_else(|error| panic!("{error}"));
+    let multiprocessor = boot::mp::Boot::inspect().unwrap_or_else(|error| panic!("{error}"));
     arch::serial::line(format_args!(
         "BNIX_METADATA uefi64 revision={} hhdm={:#x} regions={} usable={} phys_bits={} virt_bits={} sse2={} xsave={}",
         boot::BASE_REVISION,
@@ -51,7 +52,13 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     // SAFETY: The BSP owns the allocator. Interrupts are disabled and Limine's
     // direct map is still active while the new tables and stack mapping are built.
     let mut tables = unsafe {
-        memory::paging::Tables::install(&info, &mut frames, cpu.physical_bits, limine_rsp)
+        memory::paging::Tables::install(
+            &info,
+            &mut frames,
+            cpu.physical_bits,
+            limine_rsp,
+            &multiprocessor,
+        )
     }
     .unwrap_or_else(|error| panic!("page table install: {error:?}"));
     tables

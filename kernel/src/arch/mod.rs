@@ -1,9 +1,10 @@
-//! Bootstrap x86-64 HAL. Only the BSP is started.
+//! Bootstrap x86-64 HAL. The BSP owns devices and scheduling.
 
 use core::arch::asm;
 
 pub mod cpu;
 pub mod exceptions;
+pub(crate) mod mp;
 pub mod paging;
 pub mod serial;
 pub(crate) mod syscall;
@@ -27,7 +28,7 @@ fn in8(port: u16) -> u8 {
 }
 
 pub fn disable_interrupts() {
-    // SAFETY: Executing on the bootstrap processor at CPL0.
+    // SAFETY: Executing at CPL0 on the current processor.
     unsafe { asm!("cli", options(nostack)) };
 }
 

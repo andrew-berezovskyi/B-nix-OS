@@ -12,7 +12,7 @@ const TIMER_VECTOR: usize = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Gate {
+pub(crate) struct Gate {
     offset_low: u16,
     selector: u16,
     ist: u8,
@@ -23,7 +23,17 @@ struct Gate {
 }
 
 impl Gate {
-    fn interrupt(handler: unsafe extern "C" fn(), ist: u8, dpl: u8) -> Self {
+    pub(crate) const MISSING: Self = Self {
+        offset_low: 0,
+        selector: 0,
+        ist: 0,
+        attributes: 0,
+        offset_mid: 0,
+        offset_high: 0,
+        reserved: 0,
+    };
+
+    pub(crate) fn interrupt(handler: unsafe extern "C" fn(), ist: u8, dpl: u8) -> Self {
         let address = handler as usize;
         Self {
             offset_low: address as u16,
@@ -77,7 +87,7 @@ pub fn guarded_stacks() -> [(u64, u64); 5] {
 
 pub fn init() {
     disable_interrupts();
-    // SAFETY: The BSP is the sole processor. Assembly owns aligned IDT memory
+    // SAFETY: The BSP owns this descriptor set. Assembly owns aligned IDT memory
     // and GDT/TSS storage. All required gates are written before LIDT.
     unsafe {
         bnix_load_gdt();
