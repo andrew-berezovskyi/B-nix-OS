@@ -118,3 +118,97 @@ fn rejects_odd_notification_multiplier_and_missing_required_type() {
     config[0x93] = 0xff;
     assert_eq!(Transport::discover(&config, BARS), Err(Error::Missing));
 }
+
+use crate::registers::{
+    Error as RegisterError, ReadOnly, ReadWrite, Register, Registers, WriteOnly,
+};
+
+#[test]
+fn locates_typed_common_and_isr_registers_at_exact_widths() {
+    let transport = Transport::discover(&valid(), BARS).unwrap();
+    let registers = Registers::new(transport).unwrap();
+    let common = registers.common;
+    let feature: Register<u32, ReadOnly> = common.device_feature;
+    let driver: Register<u32, ReadWrite> = common.driver_feature_select;
+    let status: Register<u8, ReadWrite> = common.device_status;
+    assert_eq!(
+        (feature.bar(), feature.offset(), feature.width()),
+        (1, 0x104, 4)
+    );
+    assert_eq!((driver.offset(), driver.width()), (0x108, 4));
+    assert_eq!((status.offset(), status.width()), (0x114, 1));
+    assert_eq!(
+        (common.num_queues.offset(), common.num_queues.width()),
+        (0x112, 2)
+    );
+    assert_eq!((registers.isr.offset(), registers.isr.width()), (0x200, 1));
+
+    assert_eq!(
+        [common.queue_desc, common.queue_driver, common.queue_device]
+            .map(|pair| { [pair.low.offset(), pair.high.offset()] }),
+        [[0x120, 0x124], [0x128, 0x12c], [0x130, 0x134]]
+    );
+    assert_eq!(common.queue_device.high.width(), 4);
+}
+
+#[test]
+fn checks_split_queue_size_and_bounds_queue_index_and_notify() {
+    let transport = Transport::discover(&valid(), BARS).unwrap();
+    let registers = Registers::new(transport).unwrap();
+    assert_eq!(
+        registers.common.select(0, 0),
+        Err(RegisterError::QueueIndex)
+    );
+    assert_eq!(
+        registers.common.select(1, 1),
+        Err(RegisterError::QueueIndex)
+    );
+    let selection = registers.common.select(1, 2).unwrap();
+    assert_eq!(selection.write().register.offset(), 0x116);
+    assert_eq!(selection.write().value, 1);
+    for (requested, available) in [(0, 8), (3, 8), (16, 8), (8, 0)] {
+        assert_eq!(
+            registers.common.size(requested, available),
+            Err(RegisterError::QueueSize)
+        );
+    }
+    let size = registers.common.size(32768, 32768).unwrap();
+    assert_eq!(
+        (size.register.offset(), size.register.width(), size.value),
+        (0x118, 2, 32768)
+    );
+    let notification = registers.notify(selection, 3).unwrap();
+    let address: Register<u16, WriteOnly> = notification.register;
+    assert_eq!(
+        (address.bar(), address.offset(), address.width()),
+        (1, 0x40c, 2)
+    );
+    assert_eq!(notification.value, 1);
+    assert_eq!(registers.notify(selection, 4), Err(RegisterError::Notify));
+}
+
+#[test]
+fn enforces_region_boundary_and_alignment_for_device_registers() {
+    let transport = Transport::discover(&valid(), BARS).unwrap();
+    let registers = Registers::new(transport).unwrap();
+    let device = registers.device.unwrap();
+    assert_eq!(device.read_u8(7).unwrap().offset(), 0x307);
+    assert_eq!(device.read_u16(6).unwrap().offset(), 0x306);
+    assert_eq!(device.read_u32(4).unwrap().offset(), 0x304);
+    let pair = device.read_u64(0).unwrap();
+    assert_eq!((pair.low.offset(), pair.high.offset()), (0x300, 0x304));
+    assert_eq!(device.read_u32(1), Err(RegisterError::Alignment));
+    assert_eq!(device.read_u64(4), Err(RegisterError::Bounds));
+    assert_eq!(device.read_u8(8), Err(RegisterError::Bounds));
+    assert_eq!(device.read_u32(u64::MAX), Err(RegisterError::Bounds));
+}
+
+#[test]
+fn fails_before_exposing_common_registers_when_last_dword_is_truncated() {
+    let mut transport = Transport::discover(&valid(), BARS).unwrap();
+    transport.common.bytes = 55;
+    assert_eq!(Registers::new(transport), Err(RegisterError::Bounds));
+    transport.common.bytes = 56;
+    transport.common.offset += 2;
+    assert_eq!(Registers::new(transport), Err(RegisterError::Alignment));
+}
