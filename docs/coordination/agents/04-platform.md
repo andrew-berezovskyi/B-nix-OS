@@ -32,3 +32,10 @@ Local logs are `target/bnix/platform/p401-tests.log` and `target/bnix/platform/p
 ## Next step
 
 Run this crate in workspace host CI during lead integration. After the M3 gate, add a real disposable VirtIO block test via the platform's block transport and verify valid GPT reads, damaged metadata, and device read failures in QEMU. Coordinate the protective MBR and mount policy before exposing parsed partitions to broader device discovery.
+
+## P-403 modern VirtIO block read contract
+
+- Worktree `C:/Users/aa200/.codex/worktrees/team-platform/OS`, branch `codex/team-platform`, base `a932d6e`.
+- `crates/bnix-virtio-block` provides an allocation-free wire layer for one-segment reads. It converts negotiated logical blocks to the wire's 512-byte sector units, caps transfer size, emits little-endian descriptors, and requires a full successful transfer with a valid status. Queue sizes and alignment are checked with separate numerical ranges for the descriptor, available and used regions.
+- [OASIS VirtIO 1.2](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html), sections 2.7 and 5.2, defines the wire layout. This initial subset uses modern split queues, direct descriptors and no writes. Transport configuration must provide one data segment per read. The numeric aperture has no authority over DMA ownership. The DMA owner must keep request buffers separate from queue regions and other live requests, match completions to heads, arrange synchronization, and reset on malformed device metadata.
+- WSL2 Rust 1.88.0. Formatting, five host tests, strict Clippy for host targets and the `x86_64-unknown-none` build all exited 0. See `target/bnix/platform/p403-tests.log`. No VirtIO device or QEMU storage was exercised by this portable slice.
