@@ -115,7 +115,9 @@ mod tests;
 pub enum FormatError {
     SectorSize,
     Header,
+    UnsupportedVersion(u16),
     Checksum,
+    Layout,
     Geometry,
     Generation,
     Volume,
@@ -155,15 +157,20 @@ impl Checkpoint {
         if sector.len() != geometry.block_bytes() as usize {
             return Err(FormatError::SectorSize);
         }
-        if &sector[..8] != MAGIC
-            || sector[8..10] != VERSION.to_le_bytes()
-            || sector[10..12] != HEADER.to_le_bytes()
-            || sector[usize::from(HEADER)..].iter().any(|&byte| byte != 0)
-        {
+        if &sector[..8] != MAGIC {
             return Err(FormatError::Header);
+        }
+        let version = u16::from_le_bytes(sector[8..10].try_into().unwrap());
+        if version != VERSION {
+            return Err(FormatError::UnsupportedVersion(version));
         }
         if crc32(&sector[..60]).to_le_bytes() != sector[60..64] {
             return Err(FormatError::Checksum);
+        }
+        if sector[10..12] != HEADER.to_le_bytes()
+            || sector[usize::from(HEADER)..].iter().any(|&byte| byte != 0)
+        {
+            return Err(FormatError::Layout);
         }
         if sector[12..16] != geometry.block_bytes().to_le_bytes()
             || sector[16..24] != geometry.block_count().to_le_bytes()

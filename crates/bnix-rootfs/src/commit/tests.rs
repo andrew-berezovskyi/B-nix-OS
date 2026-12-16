@@ -152,6 +152,35 @@ impl WritableBlockDevice for Disk {
 const OPS: [Op; 4] = [Op::Write(NEW_LBA), Op::Flush, Op::Write(0), Op::Flush];
 
 #[test]
+fn refuses_alternate_records_that_cannot_be_interpreted() {
+    let mut versioned = Disk::new(7);
+    versioned.stable[0][8..10].copy_from_slice(&1_u16.to_le_bytes());
+    let checksum = crc32(&versioned.stable[0][..60]);
+    versioned.stable[0][60..64].copy_from_slice(&checksum.to_le_bytes());
+    versioned.reopen();
+    assert_eq!(
+        publish(&mut versioned, NEW_LBA, &NEW, &mut [0; BYTES]),
+        Err(Error::AlternateUncertain(CopyError::Format(
+            FormatError::UnsupportedVersion(1)
+        )))
+    );
+    assert!(versioned.mutation.is_empty());
+
+    let mut resized = Disk::new(7);
+    resized.stable[0][16..24].copy_from_slice(&((SECTORS as u64) + 1).to_le_bytes());
+    let checksum = crc32(&resized.stable[0][..60]);
+    resized.stable[0][60..64].copy_from_slice(&checksum.to_le_bytes());
+    resized.reopen();
+    assert_eq!(
+        publish(&mut resized, NEW_LBA, &NEW, &mut [0; BYTES]),
+        Err(Error::AlternateUncertain(CopyError::Format(
+            FormatError::Geometry
+        )))
+    );
+    assert!(resized.mutation.is_empty());
+}
+
+#[test]
 fn publishes_exact_sequence_and_retains_both_old_roots() {
     let mut disk = Disk::new(2);
     let old = disk.stable;

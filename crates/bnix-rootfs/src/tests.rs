@@ -141,7 +141,7 @@ fn rejects_wrong_geometry_checkpoint_area_and_padding() {
     disk.blocks[0][SECTOR - 1] = 1;
     assert_eq!(
         Checkpoint::decode(disk.geometry(), &disk.blocks[0]),
-        Err(FormatError::Header)
+        Err(FormatError::Layout)
     );
 }
 
