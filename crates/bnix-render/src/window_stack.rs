@@ -78,6 +78,10 @@ impl WindowStack {
         });
     }
 
+    pub(crate) fn invalidate_rect(&mut self, bounds: Rect) {
+        self.damage.mark(bounds);
+    }
+
     /// Mark a window after its software content changes without moving.
     pub fn invalidate(&mut self, id: WindowId) -> Result<(), StackError> {
         let index = self.index(id)?;

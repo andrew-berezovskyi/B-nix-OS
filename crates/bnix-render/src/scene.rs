@@ -14,6 +14,7 @@ pub enum SceneError {
     DuplicateLayer(WindowId),
     MissingLayer(WindowId),
     LayerGeometry(WindowId),
+    CursorFrame,
     Presentation(OutputError),
 }
 
@@ -23,9 +24,57 @@ pub struct Layer<'a> {
     pub surface: Surface<'a>,
 }
 
+pub const MAX_CURSOR_EDGE: u32 = 128;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CursorError {
+    Size,
+    Hotspot,
+    Coordinate,
+}
+
+/// Geometry of a compositor-owned software cursor in physical output pixels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Cursor {
+    bounds: Rect,
+}
+
+impl Cursor {
+    pub fn new(
+        position: (i32, i32),
+        hotspot: (u32, u32),
+        size: (u32, u32),
+    ) -> Result<Self, CursorError> {
+        let (width, height) = size;
+        if !(1..=MAX_CURSOR_EDGE).contains(&width) || !(1..=MAX_CURSOR_EDGE).contains(&height) {
+            return Err(CursorError::Size);
+        }
+        if hotspot.0 >= width || hotspot.1 >= height {
+            return Err(CursorError::Hotspot);
+        }
+        let x = position
+            .0
+            .checked_sub(hotspot.0 as i32)
+            .ok_or(CursorError::Coordinate)?;
+        let y = position
+            .1
+            .checked_sub(hotspot.1 as i32)
+            .ok_or(CursorError::Coordinate)?;
+        Ok(Self {
+            bounds: Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+        })
+    }
+}
+
 pub struct Scene {
     stack: WindowStack,
     background: [u8; 3],
+    cursor: Option<Cursor>,
 }
 
 impl Scene {
@@ -36,6 +85,7 @@ impl Scene {
         let mut scene = Self {
             stack: WindowStack::new(output),
             background,
+            cursor: None,
         };
         scene.invalidate_output();
         Ok(scene)
@@ -57,6 +107,15 @@ impl Scene {
         }
     }
 
+    /// Replace, move or hide the cursor. Reapplying the same geometry
+    /// invalidates it when its pixels change without a move.
+    pub fn set_cursor(&mut self, cursor: Option<Cursor>) {
+        for old_or_new in [self.cursor, cursor].into_iter().flatten() {
+            self.stack.invalidate_rect(old_or_new.bounds);
+        }
+        self.cursor = cursor;
+    }
+
     /// Rebuild dirty regions from the opaque background and the complete
     /// visible scene, then convert them to the persistent output buffer.
     /// Invalid frame sets or output dimensions leave both buffers and damage
@@ -67,6 +126,28 @@ impl Scene {
         scratch: &mut SurfaceMut<'_>,
         output: &mut OutputBuffer<'_>,
     ) -> Result<(), SceneError> {
+        self.repaint_with_cursor(layers, None, scratch, output)
+    }
+
+    /// Repaint with the matching cursor bitmap, if a cursor is visible.
+    /// The software cursor is blended last and is excluded from hit testing.
+    pub fn repaint_with_cursor(
+        &mut self,
+        layers: &[Layer<'_>],
+        cursor_frame: Option<Surface<'_>>,
+        scratch: &mut SurfaceMut<'_>,
+        output: &mut OutputBuffer<'_>,
+    ) -> Result<(), SceneError> {
+        let cursor = match (self.cursor, cursor_frame) {
+            (None, None) => None,
+            (Some(cursor), Some(frame))
+                if (cursor.bounds.width, cursor.bounds.height)
+                    == (frame.layout.width, frame.layout.height) =>
+            {
+                Some((cursor.bounds, frame))
+            }
+            _ => return Err(SceneError::CursorFrame),
+        };
         let output_extent = self.stack.output_extent();
         if output_extent != (scratch.layout.width, scratch.layout.height)
             || output_extent != output.extent()
@@ -114,6 +195,9 @@ impl Scene {
                     let frame = *frame.expect("visible layer belongs to the verified frame set");
                     scratch.composite_over(frame, window.bounds.x, window.bounds.y, clip);
                 }
+            }
+            if let Some((bounds, cursor)) = cursor {
+                scratch.composite_over(cursor, bounds.x, bounds.y, clip);
             }
             let composed = Surface {
                 layout: scratch.layout,
