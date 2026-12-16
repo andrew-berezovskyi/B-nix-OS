@@ -94,18 +94,7 @@ pub(crate) unsafe fn probe_hotplug_virtio_root_commit(
 }
 
 fn commit_fixture(adapter: &mut BlockConfiguration<ReadBus<'_>>) -> Result<(), &'static str> {
-    let layout = adapter.bus_mut().queue.layout();
-    let polls = NonZeroU16::new(u16::MAX).unwrap();
-    let writer = Writer::start(adapter, layout, RESET_ATTEMPTS, polls).map_err(|error| {
-        serial::line(format_args!("Root publication initialization: {error:?}"));
-        "writable root fixture refused"
-    })?;
-    let config = writer.block_config();
-    let block = config
-        .read(0..1)
-        .map_err(|_| "root fixture block size unavailable")?;
-    let geometry = fixture_geometry(block.bytes(), config.block_count(), BLOCK_COUNT)?;
-    let mut disk = WritableDisk { writer, geometry };
+    let mut disk = WritableDisk::new(adapter, BLOCK_COUNT)?;
     let partition = fixture_partition(&mut disk)?;
     let geometry = Geometry::new(BYTES as u32, partition.last_lba - partition.first_lba + 1)
         .map_err(|_| "invalid writable root partition geometry")?;
@@ -266,9 +255,40 @@ fn pattern((multiplier, addition): (u8, u8), index: usize) -> u8 {
         .wrapping_add(addition)
 }
 
-struct WritableDisk<'configuration, 'dma> {
+pub(super) struct WritableDisk<'configuration, 'dma> {
     writer: Writer<'configuration, ReadBus<'dma>>,
     geometry: Geometry,
+}
+
+impl<'configuration, 'dma> WritableDisk<'configuration, 'dma> {
+    pub(super) fn new(
+        adapter: &'configuration mut BlockConfiguration<ReadBus<'dma>>,
+        expected_blocks: u64,
+    ) -> Result<Self, &'static str> {
+        let layout = adapter.bus_mut().queue.layout();
+        let polls = NonZeroU16::MAX;
+        let writer = Writer::start(adapter, layout, RESET_ATTEMPTS, polls).map_err(|error| {
+            serial::line(format_args!("Root publication initialization: {error:?}"));
+            "writable root fixture refused"
+        })?;
+        let config = writer.block_config();
+        let block = config
+            .read(0..1)
+            .map_err(|_| "root fixture block size unavailable")?;
+        let geometry = fixture_geometry(block.bytes(), config.block_count(), expected_blocks)?;
+        Ok(Self { writer, geometry })
+    }
+
+    pub(super) fn write_sector(&mut self, lba: u64, sector: &[u8]) -> Result<usize, DeviceError> {
+        if lba >= self.geometry.block_count() || sector.len() != BYTES {
+            return Err(ReadError::BufferLength);
+        }
+        self.writer.write_volatile(lba..lba + 1, sector)
+    }
+
+    pub(super) fn flush(&mut self) -> Result<(), DeviceError> {
+        self.writer.flush()
+    }
 }
 
 impl BlockDevice for WritableDisk<'_, '_> {
@@ -329,10 +349,7 @@ impl WritableBlockDevice for RootVolume<'_, '_> {
             return Err(ReadError::BufferLength);
         }
         let absolute = self.first_lba + lba;
-        let count = self
-            .disk
-            .writer
-            .write_volatile(absolute..absolute + 1, sector)?;
+        let count = self.disk.write_sector(absolute, sector)?;
         if count == BYTES {
             self.next = next;
         }
@@ -345,7 +362,7 @@ impl WritableBlockDevice for RootVolume<'_, '_> {
             Next::CheckpointFlush => Next::Complete,
             _ => return Err(ReadError::Bus("unexpected root publication barrier")),
         };
-        self.disk.writer.flush()?;
+        self.disk.flush()?;
         self.next = next;
         Ok(())
     }
