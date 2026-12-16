@@ -11,7 +11,7 @@ pub(crate) const ENABLED: bool = match option_env!("BNIX_AP_WAKE_TEST") {
     Some(value) => matches!(value.as_bytes(), [b'1']),
     None => false,
 };
-const ROUNDS: u8 = 2;
+pub(super) const ROUNDS: u8 = 2;
 const FAILED: u8 = u8::MAX;
 const WAIT_SPINS: usize = 20_000_000;
 const REQUEST_SPINS: usize = 250_000_000;
@@ -76,16 +76,8 @@ pub(crate) fn run_bsp(boot: &Boot) -> Result<(), &'static str> {
             if slot == boot.bsp() {
                 continue;
             }
-            let mailbox = &MAIL[id as usize];
             for generation in 1..=ROUNDS {
-                mailbox
-                    .payload
-                    .store(payload(id, generation), Ordering::Relaxed);
-                mailbox.published.store(generation, Ordering::Release);
-                wait(&mailbox.armed, generation, WAIT_SPINS)?;
-                lapic.send(id)?;
-                mailbox.sent.store(generation, Ordering::Release);
-                wait(&mailbox.ack, generation, WAIT_SPINS)?;
+                send_generation(lapic, id, generation)?;
             }
         }
         Ok(())
@@ -100,15 +92,46 @@ pub(crate) fn run_bsp(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(crate) fn run_ap(id: u32, stack_top: u64, stack_bytes: u64) {
+pub(super) fn send_generation(
+    lapic: &apic::Lapic,
+    id: u32,
+    generation: u8,
+) -> Result<(), &'static str> {
     let mailbox = &MAIL[id as usize];
-    if run_generations(id, mailbox, stack_top, stack_bytes).is_err() {
+    mailbox
+        .payload
+        .store(payload(id, generation), Ordering::Relaxed);
+    mailbox.published.store(generation, Ordering::Release);
+    wait(&mailbox.armed, generation, WAIT_SPINS)?;
+    lapic.send(id)?;
+    mailbox.sent.store(generation, Ordering::Release);
+    wait(&mailbox.ack, generation, WAIT_SPINS)
+}
+
+pub(crate) fn run_ap(id: u32, stack_top: u64, stack_bytes: u64) {
+    run_jobs(id, stack_top, stack_bytes, |_| Ok(()));
+}
+
+pub(super) fn run_jobs(
+    id: u32,
+    stack_top: u64,
+    stack_bytes: u64,
+    job: impl FnMut(u8) -> Result<(), &'static str>,
+) {
+    let mailbox = &MAIL[id as usize];
+    if run_generations(id, mailbox, stack_top, stack_bytes, job).is_err() {
         mailbox.armed.store(FAILED, Ordering::Release);
         mailbox.ack.store(FAILED, Ordering::Release);
     }
 }
 
-fn run_generations(id: u32, mailbox: &Mailbox, top: u64, bytes: u64) -> Result<(), &'static str> {
+fn run_generations(
+    id: u32,
+    mailbox: &Mailbox,
+    top: u64,
+    bytes: u64,
+    mut job: impl FnMut(u8) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let lapic = apic::local_ap(id)?;
     if !apic::prepare_ap(&lapic) || !paging::interrupts_disabled() {
         return Err("AP wake cannot establish isolated interrupt ownership");
@@ -141,6 +164,10 @@ fn run_generations(id: u32, mailbox: &Mailbox, top: u64, bytes: u64) -> Result<(
             || mailbox.payload.load(Ordering::Relaxed) != payload(id, generation)
         {
             return Err("AP wake interrupt or acquired payload did not match");
+        }
+        job(generation)?;
+        if !paging::interrupts_disabled() {
+            return Err("AP wake job returned with interrupts enabled");
         }
         mailbox.ack.store(generation, Ordering::Release);
     }

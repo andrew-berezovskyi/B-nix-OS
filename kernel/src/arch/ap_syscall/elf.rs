@@ -5,7 +5,7 @@ use super::{
     bnix_ap_syscall_entry, rdmsr, wait, wrmsr,
 };
 use crate::{
-    arch::{mp, paging, serial, user},
+    arch::{ap_wake, apic, mp, paging, serial, user},
     boot::mp::Boot,
     memory::paging::{Error, Tables},
     process::elf::{STACK_GUARD, STACK_TOP, load_ap_probe},
@@ -16,6 +16,11 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub(crate) const ENABLED: bool = match option_env!("BNIX_AP_ELF_TEST") {
+    Some(value) => matches!(value.as_bytes(), [b'1']),
+    None => false,
+};
+
+pub(crate) const WAKE_ENABLED: bool = match option_env!("BNIX_AP_ELF_WAKE_TEST") {
     Some(value) => matches!(value.as_bytes(), [b'1']),
     None => false,
 };
@@ -33,6 +38,8 @@ const FMASK: u32 = 0xc000_0084;
 
 struct Request {
     phase: AtomicU8,
+    generation: AtomicU8,
+    acknowledged_generation: AtomicU8,
     owner: AtomicUsize,
     lapic: AtomicU32,
     kernel_root: AtomicU64,
@@ -53,6 +60,8 @@ unsafe impl Sync for Request {}
 
 static REQUEST: Request = Request {
     phase: AtomicU8::new(EMPTY),
+    generation: AtomicU8::new(0),
+    acknowledged_generation: AtomicU8::new(0),
     owner: AtomicUsize::new(usize::MAX),
     lapic: AtomicU32::new(u32::MAX),
     kernel_root: AtomicU64::new(0),
@@ -66,7 +75,24 @@ static REQUEST: Request = Request {
     scratch: UnsafeCell::new(EntryScratch::new(0, 0)),
 };
 
+static WAKE_TARGET: AtomicUsize = AtomicUsize::new(usize::MAX);
+
 impl Request {
+    fn completed(&self, generation: u8, root: u64) -> bool {
+        self.phase.load(Ordering::Acquire) == COMPLETE
+            && self.acknowledged_generation.load(Ordering::Relaxed) == generation
+            && self.acknowledged_root.load(Ordering::Relaxed) == root
+    }
+
+    fn publish(&self, generation: u8, root: u64, entry: u64, stack: u64) {
+        self.generation.store(generation, Ordering::Relaxed);
+        self.root.store(root, Ordering::Relaxed);
+        self.entry.store(entry, Ordering::Relaxed);
+        self.stack.store(stack, Ordering::Relaxed);
+        self.exit.store(u32::MAX, Ordering::Relaxed);
+        self.phase.store(PUBLISHED, Ordering::Release);
+    }
+
     fn names(&self, slot: usize, lapic: u32) -> bool {
         self.owner.load(Ordering::Relaxed) == slot && self.lapic.load(Ordering::Relaxed) == lapic
     }
@@ -119,10 +145,7 @@ pub(crate) fn run_bsp(
     REQUEST.owner.store(owner, Ordering::Relaxed);
     REQUEST.lapic.store(lapic, Ordering::Relaxed);
     REQUEST.kernel_root.store(kernel_root, Ordering::Relaxed);
-    REQUEST.root.store(root, Ordering::Relaxed);
-    REQUEST.entry.store(entry, Ordering::Relaxed);
-    REQUEST.stack.store(stack, Ordering::Relaxed);
-    REQUEST.phase.store(PUBLISHED, Ordering::Release);
+    REQUEST.publish(1, root, entry, stack);
 
     let cpus = boot.cpus().len();
     let others = cpus - 2;
@@ -132,8 +155,7 @@ pub(crate) fn run_bsp(
         _ => false,
     });
     if !finished
-        || REQUEST.phase.load(Ordering::Acquire) != COMPLETE
-        || REQUEST.acknowledged_root.load(Ordering::Relaxed) != root
+        || !REQUEST.completed(1, root)
         || REQUEST.exit.load(Ordering::Relaxed) != EXIT_STATUS
         || REQUEST.rejected.load(Ordering::Acquire) != others
         || paging::root() != kernel_root
@@ -174,15 +196,21 @@ pub(in crate::arch) fn run_ap(slot: usize, lapic: u32, root: u64, rsp0: u64) {
         return;
     }
 
+    if !run_claimed(slot, lapic, root, rsp0, 1) {
+        REQUEST.phase.store(FAILED, Ordering::Release);
+    }
+}
+
+fn run_claimed(slot: usize, lapic: u32, root: u64, rsp0: u64, generation: u8) -> bool {
     let user_root = REQUEST.root.load(Ordering::Relaxed);
     if root != paging::root()
         || root != REQUEST.kernel_root.load(Ordering::Relaxed)
         || root == user_root
+        || REQUEST.generation.load(Ordering::Relaxed) != generation
         || rsp0 == 0
         || super::super::cpu::detect().is_err()
     {
-        REQUEST.phase.store(FAILED, Ordering::Release);
-        return;
+        return false;
     }
     user::init_extended_state(false);
     REQUEST.rsp0.store(rsp0, Ordering::Relaxed);
@@ -231,9 +259,13 @@ pub(in crate::arch) fn run_ap(slot: usize, lapic: u32, root: u64, rsp0: u64) {
         REQUEST
             .acknowledged_root
             .store(user_root, Ordering::Relaxed);
+        REQUEST
+            .acknowledged_generation
+            .store(generation, Ordering::Relaxed);
         REQUEST.phase.store(COMPLETE, Ordering::Release);
+        true
     } else {
-        REQUEST.phase.store(FAILED, Ordering::Release);
+        false
     }
 }
 
@@ -276,4 +308,125 @@ pub(super) fn check_exit(
     }
     REQUEST.exit.store(status as u32, Ordering::Relaxed);
     1
+}
+
+pub(in crate::arch) fn run_wake_ap(
+    slot: usize,
+    lapic: u32,
+    root: u64,
+    rsp0: u64,
+    top: u64,
+    bytes: u64,
+) {
+    if !wait(REQUEST_WAIT, || {
+        WAKE_TARGET.load(Ordering::Acquire) != usize::MAX
+    }) || WAKE_TARGET.load(Ordering::Acquire) != slot
+        || !mp::registered_ap(slot, lapic)
+        || !paging::interrupts_disabled()
+    {
+        return;
+    }
+    ap_wake::run_jobs(lapic, top, bytes, |generation| {
+        if REQUEST.generation.load(Ordering::Relaxed) != generation
+            || !REQUEST.claim(slot, lapic)
+            || !run_claimed(slot, lapic, root, rsp0, generation)
+        {
+            return Err("AP ELF wake refused the published generation");
+        }
+        Ok(())
+    });
+}
+
+pub(crate) fn run_wake_bsp(
+    tables: &Tables,
+    frames: &mut FrameAllocator<'_>,
+    boot: &Boot,
+    archive: &bnix_initramfs::Archive<'_>,
+) -> Result<(), Error> {
+    if !paging::interrupts_disabled()
+        || mp::native_bsp_slot().map(mp::NativeCpuSlot::index) != Some(boot.bsp())
+        || REQUEST.phase.load(Ordering::Acquire) != EMPTY
+    {
+        return Err(Error::Control(
+            "AP ELF wake requires the BSP and an empty mailbox",
+        ));
+    }
+    let (owner, &lapic) = boot
+        .cpus()
+        .iter()
+        .enumerate()
+        .find(|&(slot, _)| slot != boot.bsp())
+        .ok_or(Error::Control(
+            "AP ELF wake requires an application processor",
+        ))?;
+    let cpus = boot.cpus().len();
+    let file = archive
+        .file(PATH)
+        .ok_or(Error::Control("AP ELF wake missing /bin/shell"))?;
+    let kernel_root = paging::root();
+    let baseline = frames.available();
+    let load = |frames: &mut FrameAllocator<'_>, command| {
+        load_ap_probe(tables, frames, file, &[PATH.as_bytes(), b"-c", command])
+            .map_err(|_| Error::Control("AP ELF wake loader rejected /bin/shell"))
+    };
+    let (first, first_ip, first_sp) = load(frames, b"exit 23")?;
+    let (second, second_ip, second_sp) = match load(frames, b"exit 29") {
+        Ok(second) => second,
+        Err(error) => {
+            first.destroy(frames);
+            return Err(error);
+        }
+    };
+    let first_root = first.root();
+    let second_root = second.root();
+    let retained = frames.available();
+    if first_root == second_root
+        || first_root == kernel_root
+        || second_root == kernel_root
+        || !first.valid_return(first_ip, first_sp)
+        || !second.valid_return(second_ip, second_sp)
+        || retained >= baseline
+    {
+        first.destroy(frames);
+        second.destroy(frames);
+        return Err(Error::Control("AP ELF wake lost independent entry roots"));
+    }
+
+    REQUEST.owner.store(owner, Ordering::Relaxed);
+    REQUEST.lapic.store(lapic, Ordering::Relaxed);
+    REQUEST.kernel_root.store(kernel_root, Ordering::Relaxed);
+    WAKE_TARGET.store(owner, Ordering::Release);
+    // A timeout can leave an AP in the ELF root. Keep both allocations
+    // until the two exact terminal and wake acknowledgements have arrived.
+    apic::with_bsp_lapic(boot, |device| {
+        for (generation, root, ip, sp, exit) in [
+            (1, first_root, first_ip, first_sp, 23),
+            (2, second_root, second_ip, second_sp, 29),
+        ] {
+            if generation == 2 && REQUEST.completed(generation, first_root) {
+                return Err("AP ELF wake accepted the first acknowledgement twice");
+            }
+            REQUEST.publish(generation, root, ip, sp);
+            ap_wake::send_generation(device, lapic, generation)?;
+            if !REQUEST.completed(generation, root)
+                || REQUEST.exit.load(Ordering::Relaxed) != exit
+                || paging::root() != kernel_root
+                || !paging::interrupts_disabled()
+                || frames.available() != retained
+            {
+                return Err("AP ELF wake received an invalid terminal acknowledgement");
+            }
+        }
+        Ok(())
+    })
+    .map_err(Error::Control)?;
+    first.destroy(frames);
+    second.destroy(frames);
+    if frames.available() != baseline {
+        return Err(Error::Control("AP ELF wake frames were not all returned"));
+    }
+    serial::line(format_args!(
+        "BNIX_AP_ELF_WAKE_OK cpus={cpus} ap_slot={owner} jobs=2 wakes=2 stale=1 exits=23,29 if=masked roots=restored frames=restored"
+    ));
+    Ok(())
 }
