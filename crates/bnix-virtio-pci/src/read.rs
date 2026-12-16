@@ -105,7 +105,7 @@ pub struct Flusher<'a, B> {
     addresses: [u64; 2],
 }
 
-/// An exclusive polling WRITE session whose requests include a FLUSH.
+/// An exclusive polling WRITE session with explicit FLUSH support.
 pub struct Writer<'a, B> {
     reader: Reader<'a, B>,
     request: Flush,
@@ -300,14 +300,25 @@ impl<'a, B: WriteBus> Writer<'a, B> {
         self.reader.read(lbas, output)
     }
 
-    /// Submit a WRITE and flush only after the matching successful WRITE
-    /// completion. Any failure after publication freezes this session for
-    /// reset and recovery. The owner must fence other writers to the device.
+    /// Submit a WRITE and flush only after its matching successful completion.
+    /// The caller keeps exclusive ownership of this device during the pair.
     pub fn write_and_flush(
         &mut self,
         lbas: Range<u64>,
         payload: &[u8],
     ) -> Result<(), Error<B::Error>> {
+        self.write_volatile(lbas, payload)?;
+        self.flush()
+    }
+
+    /// Complete one checked WRITE. Success reports transferred bytes only.
+    /// The caller must separately flush to obtain a durability acknowledgement.
+    /// Publication or completion failures freeze this session for recovery.
+    pub fn write_volatile(
+        &mut self,
+        lbas: Range<u64>,
+        payload: &[u8],
+    ) -> Result<usize, Error<B::Error>> {
         let session = &mut self.reader.session;
         if session.reset_required {
             return Err(Error::ResetRequired);
@@ -326,7 +337,7 @@ impl<'a, B: WriteBus> Writer<'a, B> {
             .state
             .submit_write(write, addresses)
             .map_err(Error::Queue)?;
-        let [header, _, status] = addresses;
+        let [_, _, status] = addresses;
         let result = session
             .configuration
             .bus_mut()
@@ -338,8 +349,19 @@ impl<'a, B: WriteBus> Writer<'a, B> {
                 STATUS_PENDING,
             )
             .map_err(Error::Bus)
-            .and_then(|()| session.notify_and_wait(submission.descriptors[0], status))
-            .and_then(|()| session.flush(self.request, [header, status]));
+            .and_then(|()| session.notify_and_wait(submission.descriptors[0], status));
+        if result.is_err() {
+            session.reset_required = true;
+        }
+        result.map(|()| payload.len())
+    }
+
+    /// Acknowledge a real status-only FLUSH for already completed writes.
+    /// Any failure freezes this session, including an ambiguous result.
+    pub fn flush(&mut self) -> Result<(), Error<B::Error>> {
+        let [header, _, status] = self.reader.addresses;
+        let session = &mut self.reader.session;
+        let result = session.flush(self.request, [header, status]);
         if result.is_err() {
             session.reset_required = true;
         }
