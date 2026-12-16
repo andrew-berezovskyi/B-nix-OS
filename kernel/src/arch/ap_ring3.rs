@@ -13,7 +13,8 @@ pub(crate) const STRESS_TEST: bool = match option_env!("BNIX_AP_STRESS_TEST") {
     Some(value) => matches!(value.as_bytes(), [b'1']),
     None => false,
 };
-pub(crate) const QUEUE_TEST: bool = STRESS_TEST
+pub(crate) const QUEUE_TEST: bool = super::ap_owner::ENABLED
+    || STRESS_TEST
     || match option_env!("BNIX_AP_QUEUE_TEST") {
         Some(value) => matches!(value.as_bytes(), [b'1']),
         None => false,
@@ -146,12 +147,30 @@ fn run_jobs(
         STATUS.store(0, Ordering::Relaxed);
         RETURNED.store(0, Ordering::Relaxed);
     }
+    let owned_frames = frames.available();
+    let wrong_ap = if super::ap_owner::ENABLED {
+        super::ap_owner::publish(topology, id).map_err(Error::Control)?
+    } else {
+        false
+    };
     ROOT.store(first.root(), Ordering::Release);
     if STRESS_TEST {
         TURN.store(id, Ordering::Release);
     }
     if QUEUE_TEST {
         super::apic::wake_target(topology, id).map_err(Error::Control)?;
+    }
+    if super::ap_owner::ENABLED {
+        if !super::ap_owner::await_retirement()
+            || STATUS.load(Ordering::Acquire) != 0
+            || owned_frames >= available
+            || frames.available() != owned_frames
+        {
+            return Err(Error::Control(
+                "AP grant did not retain both roots before acknowledgment",
+            ));
+        }
+        super::ap_owner::permit_ack();
     }
     let completed = wait_for(20_000_000, || match STATUS.load(Ordering::Acquire) {
         0 => None,
@@ -189,7 +208,12 @@ fn run_jobs(
     if STRESS_TEST {
         return Ok(());
     }
-    if QUEUE_TEST {
+    if super::ap_owner::ENABLED {
+        let wrong_ap = u8::from(wrong_ap);
+        serial::line(format_args!(
+            "BNIX_AP_OWNER_OK cpus={cpus} ap={id} grants=2 claims=2 wrong=2 wrong_ap={wrong_ap} duplicate=2 runs=2 retained=1 frames=restored"
+        ));
+    } else if QUEUE_TEST {
         serial::line(format_args!(
             "BNIX_AP_QUEUE_OK cpus={cpus} ap={id} ipis=1 jobs=2 roots=2 returns=2 isolated=1 frames=restored"
         ));
@@ -277,6 +301,10 @@ struct Job {
 }
 
 pub(crate) fn run_ap(id: u32, kernel_root: u64, rsp0: u64) {
+    if super::ap_owner::ENABLED && id != TARGET.load(Ordering::Acquire) {
+        super::ap_owner::observe_wrong_actor(id);
+        return;
+    }
     if STRESS_TEST {
         if wait_for(250_000_000, || {
             (TURN.load(Ordering::Acquire) == id).then_some(())
@@ -323,7 +351,18 @@ pub(crate) fn run_ap(id: u32, kernel_root: u64, rsp0: u64) {
         return;
     }
     restrict_user_state();
-    for job in jobs {
+    for (index, job) in jobs.iter().enumerate() {
+        let grant = if super::ap_owner::ENABLED {
+            match super::ap_owner::claim(id, index) {
+                Ok(grant) => Some(grant),
+                Err(_) => {
+                    STATUS.store(FAILED, Ordering::Release);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         if job.root == 0 || job.root == kernel_root {
             STATUS.store(FAILED, Ordering::Release);
             return;
@@ -339,7 +378,18 @@ pub(crate) fn run_ap(id: u32, kernel_root: u64, rsp0: u64) {
             STATUS.store(FAILED, Ordering::Release);
             return;
         }
+        if grant
+            .as_ref()
+            .is_some_and(|grant| super::ap_owner::retire(id, grant).is_err())
+        {
+            STATUS.store(FAILED, Ordering::Release);
+            return;
+        }
         RETURNED.fetch_add(1, Ordering::Relaxed);
+    }
+    if super::ap_owner::ENABLED && !super::ap_owner::await_ack_permission() {
+        STATUS.store(FAILED, Ordering::Release);
+        return;
     }
     STATUS.store(COMPLETE, Ordering::Release);
 }

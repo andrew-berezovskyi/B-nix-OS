@@ -7,10 +7,10 @@
 
 use super::{ReadyQueue, ThreadId};
 
-pub(super) type Cpu = usize;
+pub(crate) type Cpu = usize;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Error {
+pub(crate) enum Error {
     InvalidCpu,
     InvalidAffinity,
     Duplicate,
@@ -40,6 +40,7 @@ enum State {
         cpu: Cpu,
         generation: u64,
     },
+    #[cfg(test)]
     Blocked,
 }
 
@@ -52,7 +53,7 @@ struct Thread {
 
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Migration {
+pub(crate) struct Migration {
     id: ThreadId,
     from: Cpu,
     to: Cpu,
@@ -61,25 +62,27 @@ pub(super) struct Migration {
 
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Run {
+pub(crate) struct Run {
     id: ThreadId,
     cpu: Cpu,
     generation: u64,
 }
 
 impl Run {
-    pub(super) fn thread(&self) -> ThreadId {
+    pub(crate) fn thread(&self) -> ThreadId {
         self.id
     }
 }
 
-pub(super) enum Disposition {
+pub(crate) enum Disposition {
+    #[cfg(test)]
     Ready,
+    #[cfg(test)]
     Blocked,
     Retired,
 }
 
-pub(super) struct Owners<const N: usize, const C: usize, const Q: usize> {
+pub(crate) struct Owners<const N: usize, const C: usize, const Q: usize> {
     entries: [Option<Thread>; N],
     ready: [ReadyQueue<Q>; C],
     reservations: [usize; C],
@@ -87,7 +90,7 @@ pub(super) struct Owners<const N: usize, const C: usize, const Q: usize> {
 }
 
 impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
-    pub(super) fn new() -> Result<Self, Error> {
+    pub(crate) fn new() -> Result<Self, Error> {
         if !(1..=64).contains(&C) {
             return Err(Error::InvalidCpu);
         }
@@ -99,7 +102,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         })
     }
 
-    pub(super) fn register(&mut self, id: ThreadId, affinity: u64, cpu: Cpu) -> Result<(), Error> {
+    pub(crate) fn register(&mut self, id: ThreadId, affinity: u64, cpu: Cpu) -> Result<(), Error> {
         self.require_cpu(cpu)?;
         let online = u64::MAX >> (64 - C);
         if affinity == 0 || affinity & !online != 0 {
@@ -127,7 +130,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         Ok(())
     }
 
-    pub(super) fn dispatch(&mut self, cpu: Cpu) -> Result<Option<Run>, Error> {
+    pub(crate) fn dispatch(&mut self, cpu: Cpu) -> Result<Option<Run>, Error> {
         self.require_cpu(cpu)?;
         if self.ready[cpu].is_empty() {
             return Ok(None);
@@ -146,7 +149,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         }))
     }
 
-    pub(super) fn finish(
+    pub(crate) fn finish(
         &mut self,
         cpu: Cpu,
         run: &Run,
@@ -166,7 +169,9 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
             return Err(Error::StaleGrant);
         }
         match disposition {
+            #[cfg(test)]
             Disposition::Ready => self.publish_ready(index, cpu),
+            #[cfg(test)]
             Disposition::Blocked => {
                 self.set_state(index, State::Blocked);
                 Ok(())
@@ -178,7 +183,8 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         }
     }
 
-    pub(super) fn wake(&mut self, id: ThreadId, cpu: Cpu) -> Result<(), Error> {
+    #[cfg(test)]
+    pub(crate) fn wake(&mut self, id: ThreadId, cpu: Cpu) -> Result<(), Error> {
         self.require_cpu(cpu)?;
         let index = self.find(id)?;
         let thread = self.entry(index);
@@ -189,7 +195,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         self.publish_ready(index, cpu)
     }
 
-    pub(super) fn begin_migration(
+    pub(crate) fn begin_migration(
         &mut self,
         id: ThreadId,
         from: Cpu,
@@ -229,7 +235,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         })
     }
 
-    pub(super) fn accept(&mut self, cpu: Cpu, grant: &Migration) -> Result<(), Error> {
+    pub(crate) fn accept(&mut self, cpu: Cpu, grant: &Migration) -> Result<(), Error> {
         self.require_cpu(cpu)?;
         if cpu != grant.to {
             return Err(Error::NotOwner);
@@ -243,7 +249,8 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         Ok(())
     }
 
-    pub(super) fn cancel(&mut self, cpu: Cpu, grant: &Migration) -> Result<(), Error> {
+    #[cfg(test)]
+    pub(crate) fn cancel(&mut self, cpu: Cpu, grant: &Migration) -> Result<(), Error> {
         self.require_cpu(cpu)?;
         if cpu != grant.from {
             return Err(Error::NotOwner);

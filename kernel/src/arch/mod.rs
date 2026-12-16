@@ -3,6 +3,8 @@
 use core::arch::asm;
 
 #[cfg(feature = "vm-test")]
+mod ap_owner;
+#[cfg(feature = "vm-test")]
 pub(crate) mod ap_ring3;
 #[cfg(feature = "vm-test")]
 pub(crate) mod ap_wake;
