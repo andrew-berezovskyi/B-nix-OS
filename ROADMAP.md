@@ -15,7 +15,7 @@
 | M10 | SDK, development tools, and AI assistant |
 | M11 | Linux and Windows compatibility |
 
-M0 through M3 are verified in QEMU. M4 starts with multiprocessor rendezvous and bounded PCI discovery. The single-CPU normal image runs a native interactive shell with a directional startup mailbox, and standalone VM profiles verify preemption, nested IRQs, timer wakeups and process isolation. See the [kernel handoff](docs/RESUME_KERNEL.md) for the verification sequence.
+M0 through M3 are verified in QEMU. M4 includes isolated AP dispatch and read-only VirtIO DMA and GPT probes. Its remaining gates include production SMP scheduling, VFS and durable storage. The normal image runs a native interactive shell with a directional startup mailbox. Portable M5 renderer and application work continues while native desktop acceptance remains pending. See the [kernel handoff](docs/RESUME_KERNEL.md) for the verification sequence.
 
 [Status and evidence](docs/STATUS.md) · [Acceptance criteria](docs/SPEC.md)
 

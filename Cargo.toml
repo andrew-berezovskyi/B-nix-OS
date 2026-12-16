@@ -4,6 +4,7 @@ members = [
     "crates/bnix-acpi",
     "crates/bnix-calculator",
     "crates/bnix-elf",
+    "crates/bnix-fat32",
     "crates/bnix-files-path",
     "crates/bnix-gpt",
     "crates/bnix-gui-protocol",
