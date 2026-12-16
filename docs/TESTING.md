@@ -124,6 +124,8 @@ When QEMU closes the QMP socket before acknowledging a fully sent `device_add`, 
 
 `cargo xtask test --suite ap-owner` uses actual CPL3 execution after a nominated AP claims two distinct scheduler grants. Other processors and duplicate grants must fail. The BSP must observe the roots retained through the final acknowledgement before both are reclaimed. The 4- and 8-vCPU cases require a real AP as the wrong claimant.
 
+`cargo xtask test --suite apic-tlb-range` invalidates two adjacent mappings across two epochs. Every AP must see both old values before its local invalidation and both replacements afterward. The BSP rejects a previous epoch acknowledgement, preserves physical frames through every required acknowledgement and then recovers both.
+
 `cargo xtask test --suite virtio-fat32` builds a disposable 36 MiB GPT/ESP image with a fragmented 1,101-byte short-name file. One real guest compares every byte and checks the unused output tail. The other rejects an inconsistent mirrored FAT entry before copying any payload. Both guests verify reset, PCI decode, BAR restoration, scoped MMIO teardown and frame recovery.
 
 `cargo xtask test --suite virtio-flush` uses fresh disposable raw images and explicit QEMU writeback settings. It requires exact FLUSH completion on the writable fixture and a negotiated read-only refusal before queue activation on the control fixture. The runner compares each whole disk before and after QEMU. Both profiles require reset, DMA and MMIO cleanup, disabled decode, and restored BARs.
@@ -131,6 +133,8 @@ When QEMU closes the QMP socket before acknowledging a fully sent `device_add`, 
 `cargo xtask test --suite virtio-write` creates an exclusive new 2 MiB regular file. The late-attached commit guest checks the original payload and guard sectors, writes LBA 7 and requires FLUSH completion. The runner compares the entire disk against the expected image. A fresh QEMU process reopens the same disk read-only and verifies the committed payload, guards and device teardown. The runner compares the entire image again after readback. The test exercises restart with QEMU writeback and flush propagation. Interruption and power-loss tests remain separate.
 
 `cargo xtask test --suite virtio-root` uses read-only GPT fixtures with two checkpoint records and independently generated root data. It exercises healthy redundant roots, fallback on a new root checksum error, and refusal of two damaged roots. The runner compares every byte of the raw image after each case.
+
+`cargo xtask test --suite virtio-root-commit` attaches only a freshly created regular-file image. It verifies the real new-root WRITE, FLUSH, checkpoint WRITE and FLUSH sequence. The host compares the complete file after commit and after a fresh process reopens it read-only. The guest and host check both previous roots, new generation 13 and exactly two changed sectors. This demonstrates restart under the tested backend configuration. Abrupt-reset fault injection remains separate.
 
 `cargo xtask test --suite vfs` exercises two actual Ring 3 roots on `qemu64` and `max`. It observes 16 completed file calls, rejects two invalid destinations without changing file position or the writable page edge, and verifies descriptor isolation, actual archive reads, seek, EOF, close and exact frame recovery.
 
