@@ -5,7 +5,9 @@ use core::arch::global_asm;
 use core::panic::PanicInfo;
 use core::ptr::with_exposed_provenance;
 
-use bnix_runtime::{WriteError, exit, read_console_byte, write_console};
+use bnix_runtime::{
+    ProcessError, WriteError, exit, read_console_byte, receive_message, send_message, write_console,
+};
 use bnix_shell::{Command, CommandError, LineEvent, LineInput, MAX_COMMAND_BYTES, parse};
 
 global_asm!(
@@ -61,6 +63,18 @@ enum LineResult {
 }
 
 fn interactive() -> u32 {
+    const INIT: u64 = 1;
+    let mut short = [0u8; 4];
+    let mut message = [0u8; 32];
+    if read_console_byte() != Err(ProcessError::Kernel(-13))
+        || send_message(INIT, b"reverse") != Err(ProcessError::Kernel(-13))
+        || receive_message(INIT, &mut short) != Err(ProcessError::Kernel(-90))
+        || short != [0; 4]
+        || !matches!(receive_message(INIT, &mut message), Ok(len) if &message[..len] == b"console-ready")
+        || write_console(b"shell: init channel ready\n").is_err()
+    {
+        return 1;
+    }
     let mut input = LineInput::default();
     loop {
         if write_console(b"bnix> ").is_err() {

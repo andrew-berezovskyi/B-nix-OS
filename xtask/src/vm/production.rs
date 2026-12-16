@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use super::{Profile, READY, Result, TIMEOUT, copy_vars, image, qemu};
 
 const BLOCKED: &str = "BNIX_BOOT_SESSION_READY console=blocked";
+const IPC_DELIVERED: &str = "BNIX_BOOT_IPC delivered=1 bytes=13";
+const IPC_READY: &str = "shell: init channel ready";
 const ECHO: &str = "tty-ok";
 const HELP: &str = "commands: help, echo TEXT, exit [STATUS]";
 const COMMANDS: [(&str, &[u8]); 3] = [
@@ -98,6 +100,8 @@ fn ready_verdict(log: &str, expect_smap: bool) -> Result {
         .iter()
         .position(|&line| line == "init: native userspace started");
     let prompt = lines.iter().position(|&line| line == "bnix> ");
+    let ipc_delivered = lines.iter().position(|&line| line == IPC_DELIVERED);
+    let ipc_ready = lines.iter().position(|&line| line == IPC_READY);
     let blocked = lines.iter().position(|&line| line == BLOCKED);
     let echoed = lines.iter().position(|&line| line == ECHO);
     let help = lines.iter().position(|&line| line == HELP);
@@ -125,7 +129,18 @@ fn ready_verdict(log: &str, expect_smap: bool) -> Result {
         return Err("missing SMEP and SMAP on the max CPU".into());
     }
     if ![
-        output, prompt, blocked, echoed, help, reaped, lifecycle, scheduler, init_exit, ready,
+        output,
+        ipc_delivered,
+        ipc_ready,
+        prompt,
+        blocked,
+        echoed,
+        help,
+        reaped,
+        lifecycle,
+        scheduler,
+        init_exit,
+        ready,
     ]
     .into_iter()
     .collect::<Option<Vec<_>>>()
@@ -146,7 +161,7 @@ mod tests {
 
     #[test]
     fn production_ready_requires_native_output_and_scheduler_marker() {
-        let boot = "BNIX_USER_PROTECTIONS smep=1 smap=1\ninit: native userspace started\nbnix> \nBNIX_BOOT_SESSION_READY console=blocked\ntty-ok\ncommands: help, echo TEXT, exit [STATUS]\ninit: native child reaped status=23\nBNIX_BOOT_CONSOLE reads=27 bytes=27 idle_ticks=10\nBNIX_BOOT_LIFECYCLE spawned=1 reaped=1\nBNIX_BOOT_WAIT parked=1\nBNIX_BOOT_SCHEDULER tasks=2 preemptions=1 frames=restored\nBNIX_INIT_READY abi=1 exit=0 frames=restored\nBNIX_BOOT_OK\n";
+        let boot = "BNIX_USER_PROTECTIONS smep=1 smap=1\ninit: native userspace started\nBNIX_BOOT_IPC delivered=1 bytes=13\nshell: init channel ready\nbnix> \nBNIX_BOOT_SESSION_READY console=blocked\ntty-ok\ncommands: help, echo TEXT, exit [STATUS]\ninit: native child reaped status=23\nBNIX_BOOT_CONSOLE reads=27 bytes=27 idle_ticks=10\nBNIX_BOOT_LIFECYCLE spawned=1 reaped=1\nBNIX_BOOT_WAIT parked=1\nBNIX_BOOT_SCHEDULER tasks=2 preemptions=1 frames=restored\nBNIX_INIT_READY abi=1 exit=0 frames=restored\nBNIX_BOOT_OK\n";
         assert!(ready_verdict(boot, true).is_ok());
         assert!(ready_verdict(&boot.replace("smep=1", "smep=0"), true).is_err());
         assert!(ready_verdict(&boot.replace("BNIX_BOOT_SCHEDULER", "other"), true).is_err());
@@ -161,5 +176,7 @@ mod tests {
         assert!(ready_verdict(&boot.replace("bytes=27", "bytes=26"), true).is_err());
         assert!(ready_verdict(&boot.replace("idle_ticks=10", "idle_ticks=0"), true).is_err());
         assert!(ready_verdict(&boot.replace("parked=1", "parked=0"), true).is_err());
+        assert!(ready_verdict(&boot.replace(IPC_DELIVERED, "missing"), true).is_err());
+        assert!(ready_verdict(&boot.replace(IPC_READY, "missing"), true).is_err());
     }
 }

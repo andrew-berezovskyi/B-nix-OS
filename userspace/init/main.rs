@@ -45,7 +45,7 @@ extern "C" fn init(stack: *const usize) -> ! {
 
 #[cfg(feature = "supervisor")]
 fn supervise() {
-    use bnix_runtime::{ChildStatus, ProcessError, read_console_byte, spawn, wait};
+    use bnix_runtime::{ChildStatus, ProcessError, read_console_byte, send_message, spawn, wait};
 
     if spawn(b"/sbin/init", &[]) != Err(ProcessError::Kernel(-13)) {
         exit(8);
@@ -56,6 +56,9 @@ fn supervise() {
     let Ok(child) = spawn(b"/bin/shell", &[b"--interactive"]) else {
         exit(5);
     };
+    if send_message(child, b"console-ready").is_err() {
+        exit(10);
+    }
     let Ok(ChildStatus::Exited(status)) = wait(child) else {
         exit(6);
     };

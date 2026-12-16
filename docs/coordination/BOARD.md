@@ -58,5 +58,6 @@ The starting baseline is `0d2d8b7`. M0â€“M2 are verified. M3 is in progress. M4â
 | K-315 | 02 | VERIFIED PRODUCTION SLICE | `629332a` packages a native init supervisor, authorized archived spawn/wait, and real child output. Both production CPU profiles passed and QA independently replayed the same commit. |
 | K-316 | 02 | VERIFIED PRODUCTION SLICE | `d0f95d8` adds a production interactive shell. Both CPU models read 27 real bytes with idle PIT progress, reaped child status 23, and recovered both roots. |
 | Q-615 / Q-616 | 06 | VERIFIED REVIEW | Independent production replay and correction of the host verdict for successful sessions with zero foreground preemptions. Evidence at `b13a6b3` and `839a856`. |
+| K-317 / Q-617 | 02 / 06 | VERIFIED VM SLICE | Two hardware timer IRQs interrupt the same native syscall under both QEMU CPU models. QA required a complete five-word hardware-frame check at `68270c7` and independently replayed `0ca645d`. |
 
 Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform preparation can verify queue configuration with a register fixture before M3 acceptance. Desktop and Apps preparation can verify the software scene and application data models before the M5 entry gate.

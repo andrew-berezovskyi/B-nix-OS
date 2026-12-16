@@ -74,6 +74,41 @@ pub fn read_console_byte() -> Result<u8, ProcessError> {
     }
 }
 
+/// Copy one message to the configured peer mailbox.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn send_message(peer: u64, message: &[u8]) -> Result<(), ProcessError> {
+    let result: i64;
+    // SAFETY: The kernel snapshots the immutable source during the call.
+    unsafe {
+        asm!("syscall", inlateout("rax") bnix_abi::syscall::SEND => result,
+            in("rdi") peer, in("rsi") message.as_ptr(), in("rdx") message.len(),
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    match usize::try_from(result) {
+        Ok(count) if count == message.len() && count != 0 => Ok(()),
+        Ok(_) => Err(ProcessError::InvalidResult),
+        Err(_) => Err(ProcessError::Kernel(result)),
+    }
+}
+
+/// Read one complete message from the configured peer mailbox.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn receive_message(peer: u64, destination: &mut [u8]) -> Result<usize, ProcessError> {
+    let result: i64;
+    // SAFETY: The destination remains exclusively borrowed until this call
+    // resumes, including any period when the kernel parks the caller.
+    unsafe {
+        asm!("syscall", inlateout("rax") bnix_abi::syscall::RECEIVE => result,
+            in("rdi") peer, in("rsi") destination.as_mut_ptr(), in("rdx") destination.len(),
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    match usize::try_from(result) {
+        Ok(count) if count != 0 && count <= destination.len() => Ok(count),
+        Ok(_) => Err(ProcessError::InvalidResult),
+        Err(_) => Err(ProcessError::Kernel(result)),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChildStatus {
     Exited(u32),

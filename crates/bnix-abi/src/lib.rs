@@ -14,5 +14,7 @@ pub mod syscall {
     pub const WRITE: u64 = 1;
     pub const WAIT: u64 = 3;
     pub const READ: u64 = 4;
+    pub const SEND: u64 = 5;
+    pub const RECEIVE: u64 = 6;
     pub const SPAWN: u64 = 7;
 }
