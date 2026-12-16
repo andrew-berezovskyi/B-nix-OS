@@ -237,21 +237,16 @@ const SLEEP: u64 = 2;
 const WAIT: u64 = 3;
 const READ: u64 = 4;
 const READ_LIMIT: usize = 64;
-#[cfg(feature = "vm-test")]
 const IPC_SEND: u64 = 5;
-#[cfg(feature = "vm-test")]
 const IPC_RECEIVE: u64 = 6;
 const SPAWN: u64 = 7;
-#[cfg(feature = "vm-test")]
 const IPC_LIMIT: usize = 32;
 
-#[cfg(feature = "vm-test")]
 struct IpcMessage {
     bytes: [u8; IPC_LIMIT],
     len: usize,
 }
 
-#[cfg(feature = "vm-test")]
 struct IpcReceive {
     address: u64,
     len: usize,
@@ -340,9 +335,10 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                     }
                 }
             }
-            #[cfg(feature = "vm-test")]
             IPC_SEND | IPC_RECEIVE
-                if context.preemptible && option_env!("BNIX_IPC_TEST") == Some("1") =>
+                if context.preemptible
+                    && (cfg!(not(feature = "vm-test"))
+                        || option_env!("BNIX_IPC_TEST") == Some("1")) =>
             {
                 match prepare_ipc(context.space, frame) {
                     Ok(request) => {
@@ -396,7 +392,6 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
     .expect("native syscall without a process")
 }
 
-#[cfg(feature = "vm-test")]
 fn prepare_ipc(space: &AddressSpace<'_>, frame: &Frame) -> Result<Blocking, i64> {
     if frame.rdi == 0 || !(1..=IPC_LIMIT as u64).contains(&frame.rdx) {
         return Err(BAD_ARGUMENT);
@@ -518,12 +513,10 @@ enum Blocking {
     },
     Read(ConsoleRead),
     Spawn(spawn_input::SpawnInput),
-    #[cfg(feature = "vm-test")]
     Send {
         peer: u64,
         message: IpcMessage,
     },
-    #[cfg(feature = "vm-test")]
     Receive {
         peer: u64,
         target: IpcReceive,

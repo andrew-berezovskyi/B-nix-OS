@@ -11,6 +11,7 @@ pub(super) struct Console {
     owner: Option<Pid>,
     pending: Option<(Pid, ConsoleRead)>,
     ready_reported: bool,
+    ipc_delivered: bool,
     reads: u64,
     bytes: u64,
     idle_ticks: u64,
@@ -19,6 +20,15 @@ pub(super) struct Console {
 impl Console {
     pub(super) fn owned_by(&self, pid: Pid) -> bool {
         self.owner == Some(pid)
+    }
+
+    pub(super) fn may_read(&self, pid: Pid) -> bool {
+        self.owned_by(pid) && self.ipc_delivered
+    }
+
+    pub(super) fn enable_after_ipc(&mut self, receiver: Pid) -> bool {
+        assert!(self.owned_by(receiver));
+        !core::mem::replace(&mut self.ipc_delivered, true)
     }
 
     pub(super) fn has_owner(&self) -> bool {
@@ -30,7 +40,7 @@ impl Console {
     }
 
     pub(super) fn park(&mut self, pid: Pid, read: ConsoleRead) {
-        assert!(self.owned_by(pid));
+        assert!(self.may_read(pid));
         assert!(self.pending.replace((pid, read)).is_none());
         if !self.ready_reported {
             self.ready_reported = true;
@@ -45,6 +55,7 @@ impl Console {
     pub(super) fn retire(&mut self, pid: Pid) {
         if self.owned_by(pid) {
             self.owner = None;
+            self.ipc_delivered = false;
             self.pending = None;
         }
     }

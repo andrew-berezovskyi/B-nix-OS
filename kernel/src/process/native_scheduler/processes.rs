@@ -17,7 +17,6 @@ const WAIT_INVALID_RETURN_TAG: i64 = 2_i64 << 60;
 
 #[cfg(not(feature = "vm-test"))]
 mod console;
-#[cfg(feature = "vm-test")]
 mod ipc;
 #[cfg(feature = "vm-test")]
 pub(in crate::process) use ipc::{IPC_ACCESS, IPC_BROKEN, IPC_FULL, IPC_SHORT};
@@ -34,7 +33,6 @@ pub(in crate::process) struct Processes<'kernel, const N: usize> {
     waiting: WaitQueue<N>,
     #[cfg(not(feature = "vm-test"))]
     console: console::Console,
-    #[cfg(feature = "vm-test")]
     mailbox: Option<ipc::Mailbox>,
     #[cfg(not(feature = "vm-test"))]
     spawned: u64,
@@ -48,9 +46,7 @@ pub(in crate::process) enum Event {
     Terminal(Pid, ExitNotification),
     WaitParked(Pid, Pid),
     WaitResolved(Pid),
-    #[cfg(feature = "vm-test")]
     IpcParked(Pid),
-    #[cfg(feature = "vm-test")]
     IpcResolved(Pid, i64),
     #[cfg(not(feature = "vm-test"))]
     InitTerminal(Outcome),
@@ -76,7 +72,6 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             waiting: WaitQueue::new(),
             #[cfg(not(feature = "vm-test"))]
             console: console::Console::default(),
-            #[cfg(feature = "vm-test")]
             mailbox: None,
             #[cfg(not(feature = "vm-test"))]
             spawned: 0,
@@ -177,7 +172,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let task = &mut self.live[index].as_mut().unwrap().task;
         let root = paging::root();
         #[cfg(not(feature = "vm-test"))]
-        let can_read_console = self.console.owned_by(id);
+        let can_read_console = self.console.may_read(id);
         #[cfg(feature = "vm-test")]
         let can_read_console = false;
         let result =
@@ -195,11 +190,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 let child = Pid::new(child).expect("syscall validated the child identity");
                 Ok(self.wait_for_child(id, child))
             }
-            #[cfg(feature = "vm-test")]
             Ok(Slice::Blocked(Blocking::Send { peer, message })) => {
                 Ok(self.send_ipc(id, peer, message))
             }
-            #[cfg(feature = "vm-test")]
             Ok(Slice::Blocked(Blocking::Receive { peer, target })) => {
                 Ok(self.receive_ipc(id, peer, target))
             }
@@ -244,13 +237,13 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 self.wake_parent(id, notification.parent);
                 #[cfg(not(feature = "vm-test"))]
                 self.console.retire(id);
-                #[cfg(feature = "vm-test")]
                 self.retire_ipc(id);
                 Ok(Event::Terminal(id, notification))
             }
             #[cfg(not(feature = "vm-test"))]
             Ok(Slice::Terminated(outcome)) => {
                 self.live[index].take().unwrap().task.space.destroy(frames);
+                self.retire_ipc(INIT);
                 Ok(Event::InitTerminal(outcome))
             }
             #[cfg(feature = "vm-test")]
@@ -304,6 +297,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 #[cfg(not(feature = "vm-test"))]
                 if interactive {
                     self.console.grant(pid);
+                    self.authorize_ipc(INIT, pid);
                 }
                 i64::try_from(pid.get()).expect("bounded boot lifetime PID")
             }
@@ -433,7 +427,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     parked_waits += 1;
                 }
                 Ok(Event::WaitResolved(id)) => assert!(self.space(id).is_some()),
-                Ok(Event::ConsoleParked(id)) => assert!(self.console.owned_by(id)),
+                Ok(Event::ConsoleParked(id)) => assert!(self.console.may_read(id)),
+                Ok(Event::IpcParked(id)) => assert!(self.console.owned_by(id)),
+                Ok(Event::IpcResolved(id, status)) => {
+                    assert!(self.space(id).is_some());
+                    assert!(status <= crate::process::IPC_LIMIT as i64);
+                }
                 Ok(Event::SpawnReturned(parent, result)) => {
                     if result > 0 {
                         assert_eq!(parent, INIT);
