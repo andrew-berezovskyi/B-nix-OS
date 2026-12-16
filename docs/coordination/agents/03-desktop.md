@@ -63,3 +63,13 @@ This checkpoint follows `8198aeb`. Experimental opcode 4 carries LE u16 count, z
 On WSL2 with pinned Rust 1.88.0, `cargo test --locked --offline -p bnix-gui-protocol -p bnix-render` passed 22 host tests, including four new damage frame cases. Rustfmt, strict Clippy for host and bare metal, and the freestanding protocol build exited 0. See `target/desktop-d505/validation.log`. Native IPC and display execution were not run.
 
 A further independent slice could establish a pure, host-tested Silver Birch theme token model and contrast assertions while display and native IPC prerequisites mature.
+
+## D-506 opaque Silver Birch theme tokens
+
+The dependency-free `bnix-ui-theme` crate provides opaque sRGB semantic tokens for light, dark, and dark-polarity high-contrast modes. The seven approved base colors are unchanged. Ordinary surfaces, text roles, status foregrounds, borders, accent and selection pairs, and focus colors have explicit values. Focus provides separate colors for normal surfaces and the interior of accent and selection fills. This slice does not apply theme settings or render text and focus rings.
+
+On WSL2 with Rust 1.88.0, the isolated crate passed four host tests covering exact approved RGB values, sRGB formula endpoints, normal and large text, status and disabled text, and focus, selection, and control-boundary contrast. The tests use an independent implementation of the W3C relative luminance formula. Minimum ratios are 4.5:1 for normal text and 3:1 for large text and control boundaries. High-contrast mode raises the text targets to 7:1 and 4.5:1. Disabled text is included in the local tests. [WCAG 2.2](https://www.w3.org/TR/WCAG22/#contrast-minimum)
+
+The tests used a disposable copy of the crate until workspace registration. `cargo +1.88.0 test --offline`, rustfmt, strict host and `x86_64-unknown-none` Clippy, and `cargo +1.88.0 build --offline --target x86_64-unknown-none` exited 0. Log and build artifacts are under `target/desktop-d506/`. These measurements cover the specified opaque colors. Native rendering, focus visibility, and accessible behavior require separate guest verification.
+
+Next independent slice: a bounded focus-order model for visible and enabled controls, including forward/backward traversal, removal, and modal scope. Agree with the lead on logical tree and widget ID ownership before adding it.
