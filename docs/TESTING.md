@@ -55,7 +55,10 @@ The `userspace` suite runs by default and uses 256 MiB and one vCPU per case. Th
 | `ring3-supervisor-write` | User write to a supervisor page raises #PF, error `0x07`, at the armed address. |
 | `ring3-nx` | Instruction fetch from the user stack raises #PF, error `0x15`, at the armed RIP and CR2. |
 | `ring3-cli` | User CLI raises #GP with error `0x00`. |
+| `ring3-foreign` | Reading a page present only in another root raises user #PF with error `0x04` at the armed address. |
 
 The fault cases require a saved Ring 3 selector and a frame on RSP0. Each ends its disposable VM after verifying the fault. These cases exercise hardware isolation before process-level fault recovery exists.
+
+The `address-spaces` case uses `qemu64,+smep,+smap` and requires both CR4 protections. It runs user code in root A, root B, and root A again at identical virtual addresses and checks independent values in both spaces. It also checks cross-page copies, missing pages, read-only and RX write rejection, invalid addresses and wrap, the last user byte, and unchanged bytes on validation failure. It destroys two coexisting roots in sequence, verifies zero-initialized pages on reuse, and checks exact frame recovery after 1,000 create/map/destroy cycles. An exhaustion phase checks root allocation failure and rollback with too few frames for a new three-level branch.
 
 Each profile writes serial, QEMU, and result logs under `target/bnix/<profile>/`, alongside its ELF report and ISO. See [LEGACY_AUDIT.md](LEGACY_AUDIT.md) for v1 reproduction and [STATUS.md](STATUS.md) for results. Debug, bench, clean, and the security suite remain unimplemented.

@@ -1,0 +1,289 @@
+//! BSP-owned process roots and checked access to their user mappings.
+
+use core::marker::PhantomData;
+use core::ops::Range;
+use core::ptr::{with_exposed_provenance, with_exposed_provenance_mut};
+
+use super::{
+    ADDRESS, ENTRIES, Error, FRAME_BYTES, FrameAllocator, PRESENT, Permissions, RO, RW, Tables,
+    USER, WRITABLE,
+};
+use crate::arch::paging;
+
+pub(super) const USER_END: u64 = 0x0000_8000_0000_0000;
+const USER_SLOTS: usize = ENTRIES / 2;
+
+/// Owns the root frame and every present lower-half table and data frame.
+/// The caller must consume it with `destroy` using the BSP's frame allocator.
+#[must_use]
+pub(crate) struct AddressSpace<'kernel> {
+    kernel: &'kernel Tables,
+    tables: Tables,
+    bsp_only: PhantomData<*mut ()>,
+}
+
+impl<'kernel> AddressSpace<'kernel> {
+    pub(crate) fn new(
+        kernel: &'kernel Tables,
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<Self, Error> {
+        Self::require_kernel(kernel)?;
+        let root = kernel.new_table(frames)?;
+        for slot in USER_SLOTS..ENTRIES {
+            let entry = kernel.read(kernel.root, slot);
+            if entry & USER != 0 {
+                frames
+                    .free(root)
+                    .expect("unpublished process root is owned");
+                return Err(Error::InvalidHierarchy);
+            }
+            kernel.write(root, slot, entry);
+        }
+        Ok(Self {
+            kernel,
+            tables: Tables {
+                root,
+                hhdm: kernel.hhdm,
+                physical_limit: kernel.physical_limit,
+            },
+            bsp_only: PhantomData,
+        })
+    }
+
+    fn require_kernel(kernel: &Tables) -> Result<(), Error> {
+        if paging::root() != kernel.root || !paging::interrupts_disabled() {
+            return Err(Error::Control(
+                "changing process mappings requires the kernel root and disabled interrupts",
+            ));
+        }
+        Ok(())
+    }
+
+    fn user_indices(page: u64) -> Result<[usize; 4], Error> {
+        if !(FRAME_BYTES..USER_END).contains(&page) {
+            return Err(Error::InvalidAddress);
+        }
+        Tables::indices(page)
+    }
+
+    pub(crate) fn map(
+        &mut self,
+        page: u64,
+        permissions: Permissions,
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<(), Error> {
+        Self::require_kernel(self.kernel)?;
+        let indices = Self::user_indices(page)?;
+        self.tables
+            .map_owned(page, indices, permissions, frames, true)?;
+        Ok(())
+    }
+
+    pub(crate) fn protect(&mut self, page: u64, permissions: Permissions) -> Result<(), Error> {
+        Self::require_kernel(self.kernel)?;
+        let indices = Self::user_indices(page)?;
+        let (table, entry) = self.user_leaf(indices, false)?;
+        self.tables
+            .write(table, indices[3], permissions.leaf(entry & ADDRESS)? | USER);
+        paging::invalidate(page);
+        Ok(())
+    }
+
+    pub(crate) fn unmap(
+        &mut self,
+        page: u64,
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<(), Error> {
+        Self::require_kernel(self.kernel)?;
+        let indices = Self::user_indices(page)?;
+        self.tables.unmap_owned(page, indices, frames)
+    }
+
+    fn user_leaf(&self, indices: [usize; 4], write: bool) -> Result<(u64, u64), Error> {
+        let mut table = self.tables.root;
+        let needed = USER | if write { WRITABLE } else { 0 };
+        for (level, slot) in indices.into_iter().enumerate() {
+            let entry = self.tables.read(table, slot);
+            if entry & PRESENT == 0 {
+                return Err(Error::NotMapped);
+            }
+            if entry & needed != needed {
+                return Err(Error::AccessDenied);
+            }
+            if level == 3 {
+                return Ok((table, entry));
+            }
+            table = self.tables.parent(entry)?;
+        }
+        unreachable!("a four-level walk ends at its leaf")
+    }
+
+    fn user_range(address: u64, len: usize) -> Result<Range<u64>, Error> {
+        let end = address
+            .checked_add(len as u64)
+            .ok_or(Error::InvalidAddress)?;
+        if !(FRAME_BYTES..USER_END).contains(&address) || end > USER_END {
+            return Err(Error::InvalidAddress);
+        }
+        Ok(address..end)
+    }
+
+    fn check_range(&self, address: u64, len: usize, write: bool) -> Result<(), Error> {
+        if !paging::interrupts_disabled() {
+            return Err(Error::Control(
+                "validating user memory requires disabled interrupts",
+            ));
+        }
+        let range = Self::user_range(address, len)?;
+        if range.is_empty() {
+            return Ok(());
+        }
+        let first_page = range.start & !(FRAME_BYTES - 1);
+        for page in (first_page..range.end).step_by(FRAME_BYTES as usize) {
+            self.user_leaf(Self::user_indices(page)?, write)?;
+        }
+        Ok(())
+    }
+
+    /// Copy from readable user pages into a kernel buffer. On validation
+    /// failure the entire destination remains untouched.
+    pub(crate) fn copy_from_user(&self, address: u64, dst: &mut [u8]) -> Result<(), Error> {
+        self.check_range(address, dst.len(), false)?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: Every user source page is readable. The live kernel slice
+        // is disjoint from the owned user frames. The BSP cannot reschedule
+        // or mutate the user mappings between validation and the copy.
+        unsafe {
+            self.with_active(|| {
+                paging::copy_user_bytes(
+                    dst.as_mut_ptr(),
+                    with_exposed_provenance(address as usize),
+                    dst.len(),
+                )
+            })
+        }
+    }
+
+    /// Copy into writable user pages. Validate the full range before writing
+    /// any byte, including when the destination crosses a page boundary.
+    pub(crate) fn copy_to_user(&mut self, address: u64, src: &[u8]) -> Result<(), Error> {
+        self.check_range(address, src.len(), true)?;
+        if src.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: The entire destination is writable user memory in this
+        // root. It cannot alias the live kernel slice, and neither mappings
+        // nor user code can change during the copy.
+        unsafe {
+            self.with_active(|| {
+                paging::copy_user_bytes(
+                    with_exposed_provenance_mut(address as usize),
+                    src.as_ptr(),
+                    src.len(),
+                )
+            })
+        }
+    }
+
+    /// # Safety
+    /// The callback must stay on this BSP with interrupts disabled and
+    /// return with the same root active. The borrowed kernel mappings and
+    /// the process root must stay installed for the duration of the callback.
+    pub(super) unsafe fn with_active<T>(&self, operation: impl FnOnce() -> T) -> Result<T, Error> {
+        let previous = paging::root();
+        if !paging::interrupts_disabled()
+            || (previous != self.kernel.root && previous != self.tables.root)
+        {
+            return Err(Error::Control(
+                "process access requires the BSP with interrupts disabled",
+            ));
+        }
+        let switched = previous != self.tables.root;
+        if switched {
+            // SAFETY: Creation copied the live supervisor entries. The shared
+            // kernel borrow keeps those branches in place while this root lives.
+            unsafe { paging::switch_root(self.tables.root) };
+        }
+        let result = operation();
+        if switched {
+            // SAFETY: The same kernel mappings and live BSP stack are present
+            // in the saved kernel root, whose lifetime is still borrowed.
+            unsafe { paging::switch_root(previous) };
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn destroy(self, frames: &mut FrameAllocator<'_>) {
+        Self::require_kernel(self.kernel).expect("destroy inactive process root");
+        for slot in 0..USER_SLOTS {
+            let entry = self.tables.read(self.tables.root, slot);
+            if entry & PRESENT != 0 {
+                self.tables.write(self.tables.root, slot, 0);
+                self.reclaim(
+                    self.tables.parent(entry).expect("owned lower table"),
+                    2,
+                    frames,
+                );
+            }
+        }
+        frames.free(self.tables.root).expect("owned process root");
+    }
+
+    fn reclaim(&self, table: u64, level: usize, frames: &mut FrameAllocator<'_>) {
+        for slot in 0..ENTRIES {
+            let entry = self.tables.read(table, slot);
+            if entry & PRESENT == 0 {
+                continue;
+            }
+            assert_ne!(entry & USER, 0);
+            self.tables.write(table, slot, 0);
+            if level == 0 {
+                let frame = entry & ADDRESS;
+                let (direct, direct_table, direct_slot) = self
+                    .tables
+                    .missing_direct_slot(frame)
+                    .expect("owned data frame");
+                // The user root is inactive after a flushing CR3 switch. The
+                // retired leaf cannot still be executable when RW is restored.
+                self.tables
+                    .restore_direct_frame(frame, direct, direct_table, direct_slot, frames);
+            } else {
+                self.reclaim(
+                    self.tables.parent(entry).expect("owned lower table"),
+                    level - 1,
+                    frames,
+                );
+            }
+        }
+        frames.free(table).expect("owned lower table frame");
+    }
+
+    #[cfg(feature = "vm-test")]
+    pub(super) fn root(&self) -> u64 {
+        self.tables.root
+    }
+}
+
+pub(crate) fn probe(kernel: &Tables, frames: &mut FrameAllocator<'_>) -> Result<(), Error> {
+    let available = frames.available();
+    let mut space = AddressSpace::new(kernel, frames)?;
+    let result = (|| {
+        let page = FRAME_BYTES;
+        space.map(page, RW, frames)?;
+        space.copy_to_user(page, &[0x31, 0x72])?;
+        space.protect(page, RO)?;
+        let mut value = [0; 2];
+        space.copy_from_user(page, &mut value)?;
+        if value != [0x31, 0x72] {
+            return Err(Error::InvalidHierarchy);
+        }
+        space.unmap(page, frames)
+    })();
+    space.destroy(frames);
+    if frames.available() != available {
+        return Err(Error::InvalidHierarchy);
+    }
+    result
+}

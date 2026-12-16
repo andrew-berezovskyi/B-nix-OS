@@ -24,7 +24,7 @@ OVMF UEFI
 
 | Virtual region | Runtime permissions and role |
 |---|---|
-| Lower canonical half | Unmapped, reserved for future user address spaces |
+| Lower canonical half | Unmapped in the kernel root. Owned user pages in each process root, with page zero reserved |
 | Limine HHDM offset plus usable physical ranges, excluding frame zero | RW/NX for allocator frames, allocator metadata, and page tables |
 | Kernel-owned stacks and lower guard pages | RW/NX stacks, with unmapped lower guard pages |
 | `0xffff_fe00_0000_0000` through `0xffff_fe00_001f_ffff` | Initially absent. Reserved for owned kernel mappings with RW/NX, R/NX, or RX permissions |
@@ -37,6 +37,8 @@ Window mappings own whole frames. Mapping removes the frame's writable direct al
 
 The kernel heap owns a virtual arena backed by physical allocator frames. Its buddy tree lives outside the arena and coalesces free blocks up to 256 KiB. Rust's global allocator enforces `Layout` alignment, exposes allocation failure, and accounts for live blocks, charged bytes, and peak usage. The allocator is available after the page tables are active and the heap pages are published. Interrupt, exception, and panic paths use allocation-free code.
 
-The M3 VM probe temporarily maps user RX code at `0x400000`, an unmapped guard at `0x401000`, and a user RW/NX stack at `0x402000`. Its dedicated table branch shares the current CR3 with supervisor-only kernel mappings. IRETQ enters CPL3 and the test gate switches to TSS.RSP0. The probe verifies a return to user code and then restores the BSP context and frame counts. See [ADR 007](DECISIONS.md#adr-007--verify-the-ring-3-boundary-before-exposing-a-syscall-abi). Per-process address spaces, the scheduler, and the production syscall path remain M3 work.
+Process roots own their lower-half mappings and borrow the higher-half kernel branches. The kernel temporarily selects a process CR3 for checked user copies. The mapper validates the entire range and every level of its user and write permissions before copying. The kernel restores its previous root after each copy. Process teardown releases the private tables, frames, and root. See [ADR 008](DECISIONS.md#adr-008--process-owned-roots-and-checked-user-copies).
+
+The M3 VM probe maps user RX code at `0x400000`, an unmapped guard at `0x401000`, and a user RW/NX stack at `0x402000` inside independent process roots. IRETQ enters CPL3 and the test gate switches to TSS.RSP0. The test interleaves two roots with different contents at the same user address, then checks recovery after destroying them. The scheduler and production syscall path remain M3 work.
 
 The Linux `xtask` validates the kernel ELF and QEMU's serial and exit status. The QEMU debug-exit device is confined to VM test profiles.

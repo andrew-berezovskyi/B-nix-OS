@@ -110,6 +110,7 @@ pub fn init() {
 
 #[unsafe(no_mangle)]
 extern "C" fn bnix_exception(vector: usize, code: u64, ip: u64, frame: usize, cs: u64) -> ! {
+    super::paging::clear_user_access();
     let on_double_fault_stack = (core::ptr::addr_of!(bnix_df_stack).addr()
         ..core::ptr::addr_of!(bnix_df_stack_top).addr())
         .contains(&frame);

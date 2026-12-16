@@ -40,6 +40,7 @@ flowchart TD
 | Guarded BSP and exception stacks | Verified in QEMU |
 | Guarded RW/NX kernel heap | Verified in QEMU |
 | Ring 3 hardware boundary | Verified in QEMU VM-test profiles |
+| Private process address spaces and checked user copies | Verified in QEMU VM-test profiles |
 | Native processes, storage, networking and desktop | Planned |
 | Linux and Windows application compatibility | Long-term research |
 

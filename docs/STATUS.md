@@ -1,16 +1,30 @@
 # B-nix OS 2.0 status
 
-M3 development resumed from `0fedaf1`. The [kernel handoff](RESUME_KERNEL.md) records the current slice and how to reproduce it. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
+The current M3 slice extends the Ring 3 baseline at `47e5ffd` with private process roots and checked user copies. The [kernel handoff](RESUME_KERNEL.md) records the next implementation and verification steps. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
 
 | Milestone | State | Evidence or next check |
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
 | M1 | VERIFIED | Clean ELF64/UEFI build. Ten consecutive boots, headless boot, and three controlled exceptions passed. M2 changes passed the same regression suite. |
 | M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
-| M3 | IN PROGRESS | The hardware privilege-boundary probe runs in QEMU. Per-process address spaces, checked syscalls, ELF64, scheduling, and init remain open. |
+| M3 | IN PROGRESS | The Ring 3 probe now exercises private process roots, checked user copies, and frame reclamation. Native syscall entry, process fault handling, ELF64, scheduling, and init remain open. |
 | M4–M11 | PLANNED | See [SPEC.md](SPEC.md) for prerequisites and acceptance criteria. |
 
-## M3 Ring 3 hardware boundary
+## M3 process address-space verification
+
+`kernel/src/memory/paging/space.rs` owns process roots and user frames, validates byte ranges and effective page permissions, and reclaims private mappings. The shared supervisor branches keep kernel code, stacks, and the physical direct map available. The BSP restores the kernel CR3 after each process probe or checked copy.
+
+The two new 256 MiB, one-vCPU cases exercise real CR3 isolation. `address-spaces` interleaves three Ring 3 entries in two roots with independent data at the same virtual address. Kernel copies validate the whole range before touching memory, including cross-page writes to an absent or read-only second page, RX write rejection, overflow, and the upper user boundary. The case also checks that the surviving root stays readable after the other root is destroyed. `ring3-foreign` requires a user `#PF` with error `0x04` and CR2 `0x602000` when a second root reads a private page.
+
+The `address-spaces` VM uses `qemu64,+smep,+smap`. Both protections are read back from CR4. Reuse tests require zero-filled data and exact frame recovery after 1,000 create/map/destroy cycles. The exhaustion phase checks that root allocation fails cleanly and an incomplete mapping publishes no leaf and returns its provisional frames.
+
+On Ubuntu 24.04 under WSL2 with q35/TCG and OVMF, `cargo xtask test` and `cargo xtask test --suite memory-high` exited 0. All 31 cases returned QEMU exit 33. The process test logged roots `0x118000` and `0x119000` with kernel root `0x3000`, retained exactly 53,431 free frames after teardown and exhaustion, and restored the full baseline after each cycle. The 6 GiB case again verified data readback at physical frame `0x100001000`. The new serial logs are `target/bnix/address-spaces/address-spaces.serial.log` and `target/bnix/ring3-foreign/ring3-foreign.serial.log`.
+
+`cargo fmt --all -- --check`, Clippy with warnings denied for both kernel profiles and the host crates, `cargo test --locked -p bnix-memory -p xtask`, and `cargo xtask image` exited 0. The host suites passed 14 tests. Normal ISO SHA-256 is `cbb6ef00399ef164eba172d4bdce987da45e159f7af539e4f0a28eed50479a51`. ELF SHA-256 is `7ce7f09cb9711109c0c3c5f1226c7060d480479cf89ba2f614723a79e124af02`. The normal 256 MiB VM reached `BNIX_BOOT_OK` before its external timeout returned 124. Its ELF excludes the private test gate. See `target/bnix/m3-address-spaces-validation.log` and `target/bnix/m3-address-spaces-normal.log`.
+
+Next, define the native syscall entry and process-local exits and faults using the checked copy and explicit teardown interfaces.
+
+## M3 Ring 3 hardware boundary baseline
 
 The private VM probe uses the existing TSS.RSP0 and user GDT selectors. Its low-half code becomes RX only after removing the writable direct alias. Its stack stays RW/NX with an unmapped lower guard. The successful case entered from CS `0x23` twice on RSP0, returned to the user code through IRETQ, then restored the original BSP stack and the physical frame count.
 
@@ -22,7 +36,7 @@ The 256 MiB one-vCPU cases observed page fault errors `0x05` and `0x07` on attem
 
 The normal 256 MiB VM emitted `BNIX_BOOT_OK` and idled until its external timeout returned 124. The normal ELF symbol table excludes the private probe entry and payload. Verification output is in `target/bnix/m3-ring3-validation.log`, `target/bnix/m3-normal-256m.log`, and the `target/bnix/ring3*` case directories.
 
-Next, define process-owned address spaces and a checked user-memory access path. The production kernel continues to boot in Ring 0.
+This baseline preceded process-owned roots and checked user copies. It continues to serve as the initial privilege-boundary evidence.
 
 ## M2 kernel heap evidence
 

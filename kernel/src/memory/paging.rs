@@ -7,6 +7,7 @@ use bnix_memory::{FRAME_BYTES, FrameAllocator};
 
 use crate::{arch, boot};
 
+pub(crate) mod space;
 #[cfg(feature = "vm-test")]
 pub(crate) mod test;
 #[cfg(feature = "vm-test")]
@@ -65,6 +66,7 @@ pub enum Error {
     OutOfFrames,
     InvalidHierarchy,
     InvalidBootMapping,
+    AccessDenied,
     Control(&'static str),
 }
 
@@ -413,13 +415,7 @@ impl Tables {
             return Err(Error::NotMapped);
         }
         let frame = entry & ADDRESS;
-        let direct = self.direct(frame)?;
-        let direct_indices = Self::indices(direct)?;
-        // map retains the direct-map leaf table while its data frame is absent.
-        let direct_table = self.path(direct_indices)?[3];
-        if self.read(direct_table, direct_indices[3]) & PRESENT != 0 {
-            return Err(Error::InvalidHierarchy);
-        }
+        let (direct, direct_table, direct_slot) = self.missing_direct_slot(frame)?;
         self.write(path[3], indices[3], 0);
         let mut prune_from = 4;
         for level in (1..=3).rev() {
@@ -434,10 +430,36 @@ impl Tables {
         for table in &path[prune_from..] {
             frames.free(*table).expect("empty window table is owned");
         }
-        self.write(direct_table, direct_indices[3], RW.leaf(frame)?);
-        arch::paging::invalidate(direct);
-        frames.free(frame).expect("window frame is owned");
+        self.restore_direct_frame(frame, direct, direct_table, direct_slot, frames);
         Ok(())
+    }
+
+    fn restore_direct_frame(
+        &self,
+        frame: u64,
+        direct: u64,
+        table: u64,
+        slot: usize,
+        frames: &mut FrameAllocator<'_>,
+    ) {
+        self.write(
+            table,
+            slot,
+            RW.leaf(frame).expect("fixed direct permissions"),
+        );
+        arch::paging::invalidate(direct);
+        frames.free(frame).expect("owned mapping frame");
+    }
+
+    fn missing_direct_slot(&self, frame: u64) -> Result<(u64, u64, usize), Error> {
+        let direct = self.direct(frame)?;
+        let indices = Self::indices(direct)?;
+        // An owned data mapping removes the direct leaf, retaining its table.
+        let table = self.path(indices)?[3];
+        if self.read(table, indices[3]) & PRESENT != 0 {
+            return Err(Error::InvalidHierarchy);
+        }
+        Ok((direct, table, indices[3]))
     }
 
     pub(super) fn map_heap(&mut self, frames: &mut FrameAllocator<'_>) -> Result<(), Error> {

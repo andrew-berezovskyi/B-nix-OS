@@ -33,6 +33,7 @@ pub(crate) fn on_rsp0(address: usize, bytes: usize) -> bool {
 
 #[unsafe(no_mangle)]
 extern "C" fn bnix_user_gate_dispatch(frame: *const Frame, request: u64) -> u64 {
+    super::paging::clear_user_access();
     assert!(frame.is_aligned() && on_rsp0(frame.addr(), size_of::<Frame>()));
     // SAFETY: The gate supplies the aligned, five-word CPU frame on the
     // kernel's RSP0 stack. This borrow ends before assembly consumes the frame.

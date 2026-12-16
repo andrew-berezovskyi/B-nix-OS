@@ -196,7 +196,7 @@ pub fn run_kernel(memory: u32, cpus: u8) -> Result {
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();
     let vars = copy_vars(&output, "run")?;
-    run(qemu(&iso, &vars, memory, cpus, true).args(["-serial", "stdio"]))
+    run(qemu(&iso, &vars, memory, cpus, true, "qemu64").args(["-serial", "stdio"]))
 }
 
 fn copy_vars(directory: &Path, id: &str) -> Result<PathBuf> {
@@ -213,7 +213,7 @@ fn drive(path: &Path, unit: u8, read_only: bool) -> String {
     )
 }
 
-fn qemu(iso: &Path, vars: &Path, memory: u32, cpus: u8, vga: bool) -> Command {
+fn qemu(iso: &Path, vars: &Path, memory: u32, cpus: u8, vga: bool, cpu: &str) -> Command {
     let mut command = Command::new("qemu-system-x86_64");
     command
         .args([
@@ -222,7 +222,7 @@ fn qemu(iso: &Path, vars: &Path, memory: u32, cpus: u8, vga: bool) -> Command {
             "-accel",
             "tcg",
             "-cpu",
-            "qemu64",
+            cpu,
             "-m",
             &memory.to_string(),
             "-smp",
@@ -310,6 +310,8 @@ pub fn test_userspace() -> Result {
         ("ring3-supervisor-write", Some((14, 0x07))),
         ("ring3-nx", Some((14, 0x15))),
         ("ring3-cli", Some((13, 0))),
+        ("ring3-foreign", Some((14, 0x04))),
+        ("address-spaces", None),
     ] {
         let profile = Profile::User(name, fault);
         let iso = image(profile)?;
@@ -323,7 +325,12 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
     let vars = copy_vars(&output, id)?;
     let serial_path = output.join(format!("{id}.serial.log"));
     let stderr_path = output.join(format!("{id}.qemu.log"));
-    let mut child = qemu(iso, &vars, memory, cpus, vga)
+    let cpu = if matches!(profile, Profile::User("address-spaces", _)) {
+        "qemu64,+smep,+smap"
+    } else {
+        "qemu64"
+    };
+    let mut child = qemu(iso, &vars, memory, cpus, vga, cpu)
         .args([
             "-serial",
             "stdio",
@@ -428,6 +435,21 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
         .filter(|line| line.starts_with("BNIX_EXCEPTION "))
         .collect();
     if let Profile::User(name, fault) = profile {
+        if name == "address-spaces" {
+            if !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1") {
+                return Err("address-space test requires active SMEP and SMAP".into());
+            }
+            let baseline = before_ready
+                .iter()
+                .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
+                .and_then(|count| count.parse::<u64>().ok());
+            return address_spaces_verdict(
+                after_ready,
+                &exceptions,
+                installed_root.unwrap().0,
+                baseline,
+            );
+        }
         return user_verdict(name, fault, after_ready, &exceptions);
     }
     if let Profile::Paging(name, expected) = profile {
@@ -537,6 +559,10 @@ fn user_verdict(
             }
             "ring3-nx" => address == 0x0040_2000,
             "ring3-cli" => address == 0,
+            "ring3-foreign" => {
+                address == 0x0060_2000
+                    && matches!(&lines[..index], [marker] if foreign_roots(marker).is_some())
+            }
             _ => false,
         };
         if let [event, marker] = evidence
@@ -564,6 +590,54 @@ fn user_verdict(
         return Ok(());
     }
     Err("missing ordered Ring 3 round trip and frame cleanup evidence".into())
+}
+
+fn root_field(field: &str, label: &str) -> Option<u64> {
+    let value = u64::from_str_radix(field.strip_prefix(label)?.strip_prefix("0x")?, 16).ok()?;
+    (value != 0 && value.is_multiple_of(4096)).then_some(value)
+}
+
+fn foreign_roots(marker: &str) -> Option<()> {
+    let roots = marker.strip_prefix("BNIX_SPACE_FOREIGN ")?;
+    let (owner, reader) = roots.split_once(' ')?;
+    (root_field(owner, "owner=")? != root_field(reader, "reader=")?).then_some(())
+}
+
+fn address_spaces_verdict(
+    lines: &[&str],
+    exceptions: &[&str],
+    kernel_root: u64,
+    baseline: Option<u64>,
+) -> Result {
+    let [roots, gates @ .., done] = lines else {
+        return Err("missing process roots or teardown evidence".into());
+    };
+    let valid_roots = || {
+        let mut fields = roots.strip_prefix("BNIX_SPACE_ROOTS ")?.split(' ');
+        let kernel = root_field(fields.next()?, "kernel=")?;
+        let a = root_field(fields.next()?, "a=")?;
+        let b = root_field(fields.next()?, "b=")?;
+        (fields.next().is_none() && kernel == kernel_root && a != b && a != kernel && b != kernel)
+            .then_some(())
+    };
+    let pair = [
+        "BNIX_USER_GATE cs=0x23 stack=rsp0 phase=reply",
+        "BNIX_USER_GATE cs=0x23 stack=rsp0 phase=exit",
+    ];
+    if exceptions.is_empty()
+        && valid_roots().is_some()
+        && gates.len() == 6
+        && gates.chunks_exact(2).all(|gates| gates == pair)
+        && baseline.is_some_and(|count| {
+            *done
+                == format!(
+                "BNIX_SPACE_OK runs=3 copy=checked oom=rolled-back cycles=1000 frames={count} restored={count}"
+                )
+        })
+    {
+        return Ok(());
+    }
+    Err("missing distinct CR3 roots, user entries, checked copies, or restored frames".into())
 }
 
 fn paging_fault_verdict(name: &str, error: u8, lines: &[&str], exceptions: &[&str]) -> Result {
@@ -636,6 +710,24 @@ mod tests {
         ] {
             assert!(verdict(profile, &record, Some(33), true, 256).is_err());
         }
+    }
+
+    #[test]
+    fn process_verdict_requires_distinct_roots_and_exact_frame_recovery() {
+        let mut evidence = [
+            "BNIX_SPACE_ROOTS kernel=0x2000 a=0x6000 b=0x7000",
+            "BNIX_USER_GATE cs=0x23 stack=rsp0 phase=reply",
+            "BNIX_USER_GATE cs=0x23 stack=rsp0 phase=exit",
+            "BNIX_USER_GATE cs=0x23 stack=rsp0 phase=reply",
+            "BNIX_USER_GATE cs=0x23 stack=rsp0 phase=exit",
+            "BNIX_USER_GATE cs=0x23 stack=rsp0 phase=reply",
+            "BNIX_USER_GATE cs=0x23 stack=rsp0 phase=exit",
+            "BNIX_SPACE_OK runs=3 copy=checked oom=rolled-back cycles=1000 frames=5000 restored=5000",
+        ];
+        assert!(address_spaces_verdict(&evidence, &[], 0x2000, Some(5000)).is_ok());
+        assert!(address_spaces_verdict(&evidence, &[], 0x2000, Some(5001)).is_err());
+        evidence[0] = "BNIX_SPACE_ROOTS kernel=0x2000 a=0x6000 b=0x6000";
+        assert!(address_spaces_verdict(&evidence, &[], 0x2000, Some(5000)).is_err());
     }
 
     #[test]

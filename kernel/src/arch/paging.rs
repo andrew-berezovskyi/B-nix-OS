@@ -1,12 +1,15 @@
 //! x86-64 control-register operations for the BSP address space.
 
 use core::arch::asm;
+use core::arch::x86_64::{__cpuid, __cpuid_count};
 
 const EFER: u32 = 0xc000_0080;
 const NXE: u32 = 1 << 11;
 const WP: u64 = 1 << 16;
 const PGE: u64 = 1 << 7;
 const PCIDE: u64 = 1 << 17;
+const SMEP: u64 = 1 << 20;
+const SMAP: u64 = 1 << 21;
 
 pub fn stack_pointer() -> u64 {
     let rsp: u64;
@@ -69,4 +72,78 @@ pub fn invalidate(page: u64) {
     // SAFETY: This HAL runs at CPL0. INVLPG takes a canonical virtual address
     // and does not access the target page.
     unsafe { asm!("invlpg [{}]", in(reg) page, options(nostack, preserves_flags)) };
+}
+
+pub fn interrupts_disabled() -> bool {
+    let flags: u64;
+    // SAFETY: This reads the current flags and restores the stack pointer.
+    unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };
+    flags & (1 << 9) == 0
+}
+
+pub fn enable_user_protections() -> (bool, bool) {
+    assert!(interrupts_disabled());
+    // SAFETY: CPUID is available in long mode; basic leaf zero bounds leaf 7.
+    let features = unsafe {
+        if __cpuid(0).eax >= 7 {
+            __cpuid_count(7, 0).ebx
+        } else {
+            0
+        }
+    };
+    let smep = features & (1 << 7) != 0;
+    let smap = features & (1 << 20) != 0;
+    let cr4 = read_cr4() | if smep { SMEP } else { 0 } | if smap { SMAP } else { 0 };
+    // SAFETY: The bootstrap already runs in the supervisor-only kernel root.
+    // CPUID validated all features we enable, and interrupts are disabled.
+    unsafe {
+        asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
+    }
+    clear_user_access();
+    let active = read_cr4();
+    (active & SMEP != 0, active & SMAP != 0)
+}
+
+fn read_cr4() -> u64 {
+    let value: u64;
+    // SAFETY: CPL0 permits reading CR4 without modifying machine state.
+    unsafe { asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
+}
+
+pub fn clear_user_access() {
+    if read_cr4() & SMAP != 0 {
+        // SAFETY: Active SMAP implies CLAC is supported. Entry paths call
+        // this before handling a frame that may have arrived with AC set.
+        unsafe { asm!("clac", options(nostack)) };
+    }
+}
+
+/// # Safety
+/// Both roots must share the live kernel mappings. The bootstrap has disabled
+/// PCID and global translations. The caller owns the BSP with IRQs disabled.
+pub unsafe fn switch_root(root: u64) {
+    // SAFETY: The caller keeps the code, stack, handlers, and root live.
+    unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) };
+}
+
+/// # Safety
+/// Both byte ranges must be valid for the entire copy in the current root,
+/// nonoverlapping, and stable with IRQs and preemption disabled. The caller
+/// has verified user permissions for the user operand and is at CPL0.
+pub unsafe fn copy_user_bytes(dst: *mut u8, src: *const u8, len: usize) {
+    if read_cr4() & SMAP != 0 {
+        // SAFETY: Active SMAP implies STAC/CLAC support. Keep the override
+        // inside one instruction sequence and clear it before returning.
+        unsafe {
+            asm!(
+                "cld", "stac", "rep movsb", "clac",
+                inout("rdi") dst => _, inout("rsi") src => _, inout("rcx") len => _,
+                options(nostack),
+            )
+        };
+    } else {
+        // SAFETY: The caller validated both nonoverlapping byte ranges.
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
+    }
 }

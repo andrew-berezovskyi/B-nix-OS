@@ -7,3 +7,5 @@ The dedicated Ring 3 VM profiles enter with CS `0x23` and SS `0x1b`. The private
 The serial test protocol reports `BNIX_METADATA`, `BNIX_PMM_READY`, `BNIX_VMM_READY`, `BNIX_STACKS_READY`, `BNIX_PMM_FREE`, `BNIX_PIT`, `BNIX_FB_*`, and `BNIX_BOOT_OK`. VM tests may emit `BNIX_FAULT_OK`, `BNIX_STACK_GUARD_FAULT`, frame allocator results, or `BNIX_VMM_OPS_OK` and `BNIX_VMM_FAULT_OK`. Fatal errors report `BNIX_PANIC` or `BNIX_EXCEPTION`. See [TESTING.md](TESTING.md) for expected evidence.
 
 The Ring 3 suite adds `BNIX_USER_ARMED`, ordered `BNIX_USER_GATE` and `BNIX_USER_OK` evidence, or a hardware `BNIX_EXCEPTION` followed by `BNIX_USER_FAULT_OK`.
+
+The process address-space tests add `BNIX_SPACE_ROOTS`, `BNIX_SPACE_FOREIGN`, and `BNIX_SPACE_OK`. The internal checked copy interface accepts byte slices and lower-half virtual addresses. Range validation happens before touching either buffer. A zero-length copy validates the address as a user address and accesses no page. The kernel's internal error types are separate from future syscall result codes.

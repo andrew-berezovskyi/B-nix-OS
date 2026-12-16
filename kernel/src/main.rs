@@ -58,6 +58,14 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
         .unwrap_or_else(|error| panic!("page table probe: {error:?}"));
     memory::heap::init(&mut tables, &mut frames)
         .unwrap_or_else(|error| panic!("heap initialization: {error:?}"));
+    let (smep, smap) = arch::paging::enable_user_protections();
+    arch::serial::line(format_args!(
+        "BNIX_USER_PROTECTIONS smep={} smap={}",
+        u8::from(smep),
+        u8::from(smap)
+    ));
+    memory::paging::space::probe(&tables, &mut frames)
+        .unwrap_or_else(|error| panic!("address space probe: {error:?}"));
     arch::serial::line(format_args!("BNIX_PMM_FREE frames={}", frames.available()));
     let ticks = arch::timer::probe().unwrap_or_else(|error| panic!("{error}"));
     arch::serial::line(format_args!("BNIX_PIT ticks={ticks}"));
@@ -65,7 +73,7 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     #[cfg(feature = "vm-test")]
     {
         if let Some(case) = option_env!("BNIX_USER_TEST") {
-            memory::paging::user_probe::run(case, &mut tables, &mut frames);
+            memory::paging::user_probe::run(case, &tables, &mut frames);
             arch::finish(true);
         }
         if option_env!("BNIX_HEAP_TEST") == Some("1") {
