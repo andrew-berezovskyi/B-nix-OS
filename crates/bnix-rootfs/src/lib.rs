@@ -9,6 +9,8 @@ use bnix_gpt::{Geometry, block::BlockDevice};
 use bnix_initramfs::crc32;
 use core::num::NonZeroU64;
 
+pub mod commit;
+
 const MAGIC: &[u8; 8] = b"BNIXROOT";
 const VERSION: u16 = 0;
 const HEADER: u16 = 64;
