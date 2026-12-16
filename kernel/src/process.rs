@@ -1,4 +1,4 @@
-//! Synchronous native process lifetime on the single bootstrap processor.
+//! Native process activation on the single bootstrap processor.
 
 #[cfg(feature = "vm-test")]
 use core::arch::global_asm;
@@ -30,8 +30,9 @@ pub(crate) mod ipc_test;
 pub(crate) mod lifecycle_test;
 mod native_scheduler;
 #[cfg(feature = "vm-test")]
-pub(crate) mod scheduled_test;
+pub(crate) mod nested_test;
 #[cfg(feature = "vm-test")]
+pub(crate) mod scheduled_test;
 mod scheduler;
 #[cfg(feature = "vm-test")]
 pub(crate) mod shell_test;
@@ -39,17 +40,11 @@ pub(crate) mod shell_test;
 pub(crate) mod sleep_test;
 #[cfg(feature = "vm-test")]
 pub(crate) mod spawn_args_test;
-#[cfg(feature = "vm-test")]
 mod spawn_input;
 #[cfg(feature = "vm-test")]
 pub(crate) mod spawn_test;
 #[cfg(feature = "vm-test")]
 pub(crate) mod test;
-#[cfg(feature = "vm-test")]
-#[expect(
-    dead_code,
-    reason = "only deadlines are wired into the early scheduler profile"
-)]
 mod wait_queue;
 #[cfg(feature = "vm-test")]
 pub(crate) mod wait_test;
@@ -105,7 +100,7 @@ struct Context<'space, 'kernel> {
     space: &'space AddressSpace<'kernel>,
     outcome: Cell<Option<Outcome>>,
     preemptible: bool,
-    #[cfg(feature = "vm-test")]
+    console_read: bool,
     blocking: Cell<Option<Blocking>>,
 }
 
@@ -133,7 +128,7 @@ fn run(space: &AddressSpace<'_>, entry: u64, stack: u64) -> Result<Outcome, Erro
         space,
         outcome: Cell::new(None),
         preemptible: false,
-        #[cfg(feature = "vm-test")]
+        console_read: false,
         blocking: Cell::new(None),
     };
     let pointer = (&raw const context)
@@ -234,40 +229,29 @@ fn write(space: &AddressSpace<'_>, handle: u64, address: u64, count: u64) -> i64
 pub(crate) enum Disposition {
     Resume = 0,
     Terminate = 1,
-    #[cfg(feature = "vm-test")]
     Park = 2,
 }
 
 #[cfg(feature = "vm-test")]
 const SLEEP: u64 = 2;
-#[cfg(feature = "vm-test")]
 const WAIT: u64 = 3;
-#[cfg(feature = "vm-test")]
 const READ: u64 = 4;
-#[cfg(feature = "vm-test")]
 const READ_LIMIT: usize = 64;
-#[cfg(feature = "vm-test")]
 const IPC_SEND: u64 = 5;
-#[cfg(feature = "vm-test")]
 const IPC_RECEIVE: u64 = 6;
-#[cfg(feature = "vm-test")]
 const SPAWN: u64 = 7;
-#[cfg(feature = "vm-test")]
 const IPC_LIMIT: usize = 32;
 
-#[cfg(feature = "vm-test")]
 struct IpcMessage {
     bytes: [u8; IPC_LIMIT],
     len: usize,
 }
 
-#[cfg(feature = "vm-test")]
 struct IpcReceive {
     address: u64,
     len: usize,
 }
 
-#[cfg(feature = "vm-test")]
 struct ConsoleRead {
     address: u64,
     len: usize,
@@ -301,9 +285,9 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                     None => BAD_ARGUMENT,
                 }
             }
-            #[cfg(feature = "vm-test")]
             WAIT if context.preemptible
-                && (option_env!("BNIX_WAIT_TEST") == Some("1")
+                && (cfg!(not(feature = "vm-test"))
+                    || option_env!("BNIX_WAIT_TEST") == Some("1")
                     || option_env!("BNIX_SPAWN_TEST") == Some("1")
                     || option_env!("BNIX_SPAWN_ARGS_TEST") == Some("1")) =>
             {
@@ -318,9 +302,16 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                     return Disposition::Park;
                 }
             }
-            #[cfg(feature = "vm-test")]
-            READ if context.preemptible && option_env!("BNIX_CONSOLE_READ_TEST") == Some("1") => {
-                if frame.rdi != CONSOLE {
+            READ if context.preemptible
+                && (cfg!(not(feature = "vm-test"))
+                    || option_env!("BNIX_CONSOLE_READ_TEST") == Some("1")) =>
+            {
+                let permitted = context.console_read
+                    || (cfg!(feature = "vm-test")
+                        && option_env!("BNIX_CONSOLE_READ_TEST") == Some("1"));
+                if !permitted {
+                    -13 // EACCES
+                } else if frame.rdi != CONSOLE {
                     BAD_HANDLE
                 } else if frame.rdx > READ_LIMIT as u64 {
                     BAD_ARGUMENT
@@ -344,9 +335,10 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                     }
                 }
             }
-            #[cfg(feature = "vm-test")]
             IPC_SEND | IPC_RECEIVE
-                if context.preemptible && option_env!("BNIX_IPC_TEST") == Some("1") =>
+                if context.preemptible
+                    && (cfg!(not(feature = "vm-test"))
+                        || option_env!("BNIX_IPC_TEST") == Some("1")) =>
             {
                 match prepare_ipc(context.space, frame) {
                     Ok(request) => {
@@ -358,13 +350,15 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                     Err(error) => error,
                 }
             }
-            #[cfg(feature = "vm-test")]
             SPAWN
                 if context.preemptible
-                    && (option_env!("BNIX_SPAWN_TEST") == Some("1")
+                    && (cfg!(not(feature = "vm-test"))
+                        || option_env!("BNIX_SPAWN_TEST") == Some("1")
                         || option_env!("BNIX_SPAWN_ARGS_TEST") == Some("1")) =>
             {
-                let count = if option_env!("BNIX_SPAWN_ARGS_TEST") == Some("1") {
+                let count = if cfg!(not(feature = "vm-test"))
+                    || option_env!("BNIX_SPAWN_ARGS_TEST") == Some("1")
+                {
                     frame.r10
                 } else {
                     0
@@ -379,6 +373,14 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                     Err(error) => error,
                 }
             }
+            #[cfg(feature = "vm-test")]
+            nested_test::PROBE_CALL
+                if option_env!("BNIX_NESTED_SYSCALL_TEST") == Some("1") && !context.preemptible =>
+            {
+                arch::timer::test_nested_syscall_tick((frame as *const Frame).addr());
+                arch::timer::test_nested_syscall_tick((frame as *const Frame).addr());
+                nested_test::REPLY
+            }
             WRITE => write(context.space, frame.rdi, frame.rsi, frame.rdx),
             _ => NOT_IMPLEMENTED,
         } as u64;
@@ -390,7 +392,6 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
     .expect("native syscall without a process")
 }
 
-#[cfg(feature = "vm-test")]
 fn prepare_ipc(space: &AddressSpace<'_>, frame: &Frame) -> Result<Blocking, i64> {
     if frame.rdi == 0 || !(1..=IPC_LIMIT as u64).contains(&frame.rdx) {
         return Err(BAD_ARGUMENT);
@@ -456,40 +457,90 @@ pub(crate) fn boot_init(
     kernel: &Tables,
     frames: &mut FrameAllocator<'_>,
     executable: &[u8],
+    archive: &bnix_initramfs::Archive<'_>,
 ) -> Result<(), elf::LoadError> {
     let before = frames.available();
     let task = elf::load(kernel, frames, executable, &[b"/sbin/init"], &[])?.into_native_task();
-    let (outcome, preemptions) = task.run_boot(frames)?;
+    #[cfg(feature = "vm-test")]
+    let (outcome, preemptions, tasks) = {
+        let _ = archive;
+        let (outcome, preemptions) = task.run_boot(frames)?;
+        (outcome, preemptions, 1)
+    };
+    #[cfg(not(feature = "vm-test"))]
+    let (outcome, preemptions, tasks, spawned, reaped, parked_waits, reads, bytes, idle_ticks) = {
+        let report = native_scheduler::processes::Processes::<8>::new(task)
+            .run_boot(kernel, frames, archive)?;
+        (
+            report.outcome,
+            report.preemptions,
+            report.spawned + 1,
+            report.spawned,
+            report.reaped,
+            report.parked_waits,
+            report.console_reads,
+            report.console_bytes,
+            report.console_idle_ticks,
+        )
+    };
     if outcome != Outcome::Exited(0) || frames.available() != before {
         return Err(Error::Control("native exit or process frame recovery failed").into());
     }
+    #[cfg(not(feature = "vm-test"))]
     arch::serial::line(format_args!(
-        "BNIX_BOOT_SCHEDULER tasks=1 preemptions={preemptions} frames=restored"
+        "BNIX_BOOT_LIFECYCLE spawned={spawned} reaped={reaped}"
+    ));
+    #[cfg(not(feature = "vm-test"))]
+    arch::serial::line(format_args!("BNIX_BOOT_WAIT parked={parked_waits}"));
+    #[cfg(not(feature = "vm-test"))]
+    if reads != 0 {
+        arch::serial::line(format_args!(
+            "BNIX_BOOT_CONSOLE reads={reads} bytes={bytes} idle_ticks={idle_ticks}"
+        ));
+    }
+    arch::serial::line(format_args!(
+        "BNIX_BOOT_SCHEDULER tasks={tasks} preemptions={preemptions} frames=restored"
     ));
     arch::serial::line(format_args!("BNIX_INIT_READY abi=1 exit=0 frames=restored"));
     Ok(())
 }
 
-#[cfg(feature = "vm-test")]
 enum Blocking {
+    #[cfg(feature = "vm-test")]
     Sleep(u64),
-    Wait { child: u64 },
+    Wait {
+        child: u64,
+    },
     Read(ConsoleRead),
     Spawn(spawn_input::SpawnInput),
-    Send { peer: u64, message: IpcMessage },
-    Receive { peer: u64, target: IpcReceive },
+    Send {
+        peer: u64,
+        message: IpcMessage,
+    },
+    Receive {
+        peer: u64,
+        target: IpcReceive,
+    },
 }
 
 enum Slice {
     Preempted,
     Terminated(Outcome),
-    #[cfg(feature = "vm-test")]
     Blocked(Blocking),
 }
 
+#[cfg(feature = "vm-test")]
 fn run_scheduled(
     space: &AddressSpace<'_>,
     continuation: &mut user::UserContinuation,
+) -> Result<Slice, Error> {
+    run_scheduled_with_console(space, continuation, false)
+}
+
+fn run_scheduled_with_console(
+    space: &AddressSpace<'_>,
+    continuation: &mut user::UserContinuation,
+    console_read: bool,
 ) -> Result<Slice, Error> {
     let (ip, sp) = continuation.ip_sp();
     if !paging::interrupts_disabled() || !space.valid_return(ip, sp) {
@@ -499,7 +550,7 @@ fn run_scheduled(
         space,
         outcome: Cell::new(None),
         preemptible: true,
-        #[cfg(feature = "vm-test")]
+        console_read,
         blocking: Cell::new(None),
     };
     let pointer = (&raw const context)
@@ -515,12 +566,6 @@ fn run_scheduled(
     let result = unsafe { space.with_active(|| continuation.run()) };
     ACTIVE.store(null_mut(), Ordering::Release);
     result?;
-    #[cfg(not(feature = "vm-test"))]
-    return Ok(context
-        .outcome
-        .take()
-        .map_or(Slice::Preempted, Slice::Terminated));
-    #[cfg(feature = "vm-test")]
     Ok(match (context.outcome.take(), context.blocking.take()) {
         (Some(outcome), None) => Slice::Terminated(outcome),
         (None, Some(request)) => Slice::Blocked(request),

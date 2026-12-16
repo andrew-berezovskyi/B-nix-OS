@@ -7,6 +7,10 @@ use bnix_memory::{FRAME_BYTES, FrameAllocator};
 
 use crate::{arch, boot};
 
+#[cfg(feature = "vm-test")]
+pub(crate) mod platform_dma;
+#[cfg(feature = "vm-test")]
+pub(crate) mod platform_mmio;
 pub(crate) mod space;
 #[cfg(feature = "vm-test")]
 pub(crate) mod test;
@@ -22,6 +26,12 @@ const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 const ENTRIES: usize = 512;
 const WINDOW: u64 = 0xffff_fe00_0000_0000;
 const WINDOW_END: u64 = WINDOW + 2 * 1024 * 1024;
+#[cfg(feature = "vm-test")]
+pub(crate) const TLB_PAGE: u64 = WINDOW_END - 2 * FRAME_BYTES;
+#[cfg(feature = "vm-test")]
+pub(crate) const TLB_OLD: u64 = 0x6867_7074_4497_185e;
+#[cfg(feature = "vm-test")]
+pub(crate) const TLB_NEW: u64 = 0x2afb_bf8c_c8e6_a4d3;
 pub(super) const HEAP_START: u64 = 0xffff_fe80_0000_0000;
 const HEAP_END: u64 = HEAP_START + super::heap::CAPACITY as u64;
 
@@ -68,12 +78,15 @@ pub enum Error {
     InvalidBootMapping,
     AccessDenied,
     Control(&'static str),
+    Rendezvous(&'static str),
 }
 
 pub struct Tables {
     root: u64,
     hhdm: u64,
     physical_limit: u64,
+    #[cfg(feature = "vm-test")]
+    mmio_policy: Option<&'static boot::MmioPolicy>,
 }
 
 unsafe extern "C" {
@@ -94,16 +107,25 @@ impl Tables {
         frames: &mut FrameAllocator<'_>,
         physical_bits: u8,
         limine_rsp: u64,
+        multiprocessor: &boot::mp::Boot,
     ) -> Result<Self, Error> {
         let previous_root = arch::paging::root();
         let mut tables = Self {
             root: 0,
             hhdm: info.hhdm,
             physical_limit: 1 << physical_bits,
+            #[cfg(feature = "vm-test")]
+            mmio_policy: if multiprocessor.cpus().len() == 1 {
+                // SAFETY: This unique BSP install still owns the Limine mappings.
+                unsafe { info.snapshot_mmio_policy() }
+            } else {
+                None
+            },
         };
         tables.root = tables.new_table(frames)?;
 
         let stacks = arch::exceptions::guarded_stacks();
+        let ap_stacks = arch::mp::guarded_stacks();
         if info.stack_region(limine_rsp).is_none()
             || !(stacks[0].0 + FRAME_BYTES..stacks[0].1).contains(&arch::paging::stack_pointer())
         {
@@ -142,7 +164,11 @@ impl Tables {
             (data, end, RW),
         ] {
             for page in (start..end).step_by(FRAME_BYTES as usize) {
-                if stacks.iter().any(|&(guard, _)| guard == page) {
+                if stacks
+                    .iter()
+                    .chain(&ap_stacks)
+                    .any(|&(guard, _)| guard == page)
+                {
                     continue;
                 }
                 let physical = info.kernel_physical + (page - kernel);
@@ -150,7 +176,7 @@ impl Tables {
             }
         }
 
-        for (guard, top) in stacks {
+        for (guard, top) in stacks.into_iter().chain(ap_stacks) {
             if guard < data
                 || top > end
                 || guard + FRAME_BYTES >= top
@@ -159,7 +185,9 @@ impl Tables {
                 return Err(Error::InvalidBootMapping);
             }
             for page in (guard + FRAME_BYTES..top).step_by(FRAME_BYTES as usize) {
-                if tables.lookup(page)?.1 & (PRESENT | WRITABLE | NX) != (PRESENT | WRITABLE | NX) {
+                if tables.lookup(page)?.1 & (PRESENT | WRITABLE | NX | USER)
+                    != (PRESENT | WRITABLE | NX)
+                {
                     return Err(Error::InvalidBootMapping);
                 }
             }
@@ -167,6 +195,20 @@ impl Tables {
         if tables.lookup(limine_rsp & !(FRAME_BYTES - 1)) != Err(Error::NotMapped) {
             return Err(Error::InvalidBootMapping);
         }
+
+        #[cfg(feature = "vm-test")]
+        if arch::apic::ENABLED {
+            let physical = arch::apic::bsp_base().map_err(Error::Control)?;
+            let aperture = info
+                .mmio_page(physical, tables.physical_limit)
+                .ok_or(Error::InvalidBootMapping)?;
+            tables.map_uc_mmio_page(arch::apic::VIRTUAL_PAGE, aperture, frames)?;
+            arch::apic::publish_base(physical);
+        }
+
+        // SAFETY: The root maps all AP stacks except their guards and retains
+        // immutable kernel image mappings. The BSP still has the Limine root.
+        unsafe { arch::mp::rendezvous(multiprocessor, tables.root) }.map_err(Error::Rendezvous)?;
 
         // SAFETY: The new hierarchy maps the kernel, CPU descriptor storage,
         // fault stacks, active bootstrap stack, and writable table storage.
@@ -307,6 +349,38 @@ impl Tables {
         permissions: Permissions,
         frames: &mut FrameAllocator<'_>,
     ) -> Result<(), Error> {
+        self.map_boot_leaf(page, physical, permissions.leaf(physical)?, frames)
+    }
+
+    #[cfg(feature = "vm-test")]
+    fn map_uc_mmio_page(
+        &self,
+        page: u64,
+        aperture: boot::BootMmioPage,
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<(), Error> {
+        const PWT_PCD: u64 = (1 << 3) | (1 << 4);
+        const PAT: u64 = 1 << 7;
+        let physical = aperture.physical();
+        if self.lookup(self.direct(physical)?) != Err(Error::NotMapped) {
+            return Err(Error::InvalidBootMapping);
+        }
+        let leaf = RW.leaf(physical)? | PWT_PCD;
+        self.map_boot_leaf(page, physical, leaf, frames)?;
+        if self.lookup(page)?.1 & (ADDRESS | PRESENT | WRITABLE | USER | NX | PAT | PWT_PCD) != leaf
+        {
+            return Err(Error::InvalidBootMapping);
+        }
+        Ok(())
+    }
+
+    fn map_boot_leaf(
+        &self,
+        page: u64,
+        physical: u64,
+        leaf: u64,
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<(), Error> {
         if (WINDOW..WINDOW_END).contains(&page)
             || (HEAP_START - FRAME_BYTES..=HEAP_END).contains(&page)
             || !physical.is_multiple_of(FRAME_BYTES)
@@ -319,7 +393,7 @@ impl Tables {
         if self.read(table, indices[3]) & PRESENT != 0 {
             return Err(Error::AlreadyMapped);
         }
-        self.write(table, indices[3], permissions.leaf(physical)?);
+        self.write(table, indices[3], leaf);
         Ok(())
     }
 
@@ -500,6 +574,62 @@ impl Tables {
                 return Err(error);
             }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "vm-test")]
+    pub(crate) fn probe_remote_tlb(
+        &mut self,
+        frames: &mut FrameAllocator<'_>,
+        cpus: &boot::mp::Boot,
+    ) -> Result<(), Error> {
+        const OTHER: u64 = TLB_PAGE + FRAME_BYTES;
+        if cpus.cpus().len() < 2 {
+            return Err(Error::Control("remote TLB probe requires an AP"));
+        }
+        let available = frames.available();
+        self.map(TLB_PAGE, RW, frames)?;
+        if let Err(error) = self.map(OTHER, RW, frames) {
+            self.unmap(TLB_PAGE, frames)?;
+            return Err(error);
+        }
+        // SAFETY: Both mappings are exclusively owned by this disposable BSP
+        // fixture. No AP may read until its per-CPU request is published.
+        unsafe {
+            write_volatile(
+                with_exposed_provenance_mut::<u64>(TLB_PAGE as usize),
+                TLB_OLD,
+            );
+            write_volatile(with_exposed_provenance_mut::<u64>(OTHER as usize), TLB_NEW);
+        }
+        self.protect(TLB_PAGE, RO)?;
+        self.protect(OTHER, RO)?;
+        // Keep both old and new owned leaves live through every AP acknowledgement.
+        // An interrupted probe halts the guest with both frames quarantined.
+        arch::apic::run_bsp(cpus, || {
+            let read_leaf = |page| self.lookup(page).map_err(|_| "missing TLB test leaf");
+            let (old_table, old) = read_leaf(TLB_PAGE)?;
+            let (other_table, new) = read_leaf(OTHER)?;
+            self.write(old_table, (TLB_PAGE >> 12) as usize & 511, new);
+            self.write(other_table, (OTHER >> 12) as usize & 511, old);
+            arch::paging::invalidate(TLB_PAGE);
+            arch::paging::invalidate(OTHER);
+            Ok(())
+        })
+        .map_err(Error::Control)?;
+        self.unmap(TLB_PAGE, frames)?;
+        self.unmap(OTHER, frames)?;
+        if frames.available() != available
+            || self.lookup(TLB_PAGE) != Err(Error::NotMapped)
+            || self.lookup(OTHER) != Err(Error::NotMapped)
+        {
+            return Err(Error::InvalidHierarchy);
+        }
+        let count = cpus.cpus().len();
+        let aps = count - 1;
+        arch::serial::line(format_args!(
+            "BNIX_APIC_TLB_OK cpus={count} warm={aps} stale={aps} invalidated={aps} updated={aps} frames=restored"
+        ));
         Ok(())
     }
 

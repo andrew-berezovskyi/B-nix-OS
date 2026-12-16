@@ -10,10 +10,14 @@ mod console_input;
 mod initramfs;
 mod ipc;
 mod lifecycle;
+mod nested_syscall;
+mod pci_assignment;
+mod pci_hotplug;
 pub(crate) mod production;
 mod sleep;
 mod spawn;
 mod spawn_args;
+mod virtio_gpt;
 mod wait;
 mod wakeup;
 
@@ -42,6 +46,20 @@ pub enum Profile {
     ConsoleRead { hardened: bool },
     Ipc { hardened: bool },
     Spawn { hardened: bool, args: bool },
+    NestedSyscall { hardened: bool },
+    Smp { hardened: bool },
+    ApicIpi { hardened: bool },
+    ApicTlb { hardened: bool },
+    ApRing3 { hardened: bool },
+    ApQueue { hardened: bool },
+    SmpLock { hardened: bool },
+    Pci { attached: bool },
+    PciHotplug { attached: bool },
+    PciAssign { open: bool },
+    VirtioMmio,
+    VirtioRead { attached: bool },
+    VirtioGpt(virtio_gpt::Copies),
+    ScopedMmio { hardened: bool },
 }
 
 impl Profile {
@@ -69,6 +87,20 @@ impl Profile {
             Self::Ipc { .. } => "ipc",
             Self::Spawn { args: false, .. } => "spawn",
             Self::Spawn { args: true, .. } => "spawn-args",
+            Self::NestedSyscall { .. } => "nested-syscall",
+            Self::Smp { .. } => "smp",
+            Self::ApicIpi { .. } => "apic-ipi",
+            Self::ApicTlb { .. } => "apic-tlb",
+            Self::ApRing3 { .. } => "ap-ring3",
+            Self::ApQueue { .. } => "ap-queue",
+            Self::SmpLock { .. } => "smp-lock",
+            Self::Pci { .. } => "pci",
+            Self::PciHotplug { .. } => "pci-hotplug",
+            Self::PciAssign { .. } => "pci-assign",
+            Self::VirtioMmio => "virtio-mmio",
+            Self::VirtioRead { .. } => "virtio-read",
+            Self::VirtioGpt(_) => "virtio-gpt",
+            Self::ScopedMmio { .. } => "scoped-mmio",
         }
     }
 
@@ -119,9 +151,24 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_IPC_TEST")
         .env_remove("BNIX_SPAWN_TEST")
         .env_remove("BNIX_SPAWN_ARGS_TEST")
+        .env_remove("BNIX_NESTED_SYSCALL_TEST")
+        .env_remove("BNIX_PCI_TEST")
+        .env_remove("BNIX_PCI_HOTPLUG_TEST")
+        .env_remove("BNIX_PCI_ASSIGN_TEST")
+        .env_remove("BNIX_VIRTIO_MMIO_TEST")
+        .env_remove("BNIX_VIRTIO_READ_TEST")
+        .env_remove("BNIX_VIRTIO_GPT_TEST")
+        .env_remove("BNIX_SCOPED_MMIO_TEST")
+        .env_remove("BNIX_APIC_IPI_TEST")
+        .env_remove("BNIX_APIC_TLB_TEST")
+        .env_remove("BNIX_AP_RING3_TEST")
+        .env_remove("BNIX_AP_QUEUE_TEST")
+        .env_remove("BNIX_SMP_LOCK_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
+    } else {
+        cargo.args(["--features", "bnix-init/supervisor"]);
     }
     if let Profile::Fault(name, _) = profile {
         cargo.env("BNIX_FAULT", name);
@@ -165,6 +212,45 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::Sleep) {
         cargo.env("BNIX_SLEEP_TEST", "1");
+    }
+    if matches!(profile, Profile::NestedSyscall { .. }) {
+        cargo.env("BNIX_NESTED_SYSCALL_TEST", "1");
+    }
+    if matches!(profile, Profile::Pci { .. }) {
+        cargo.env("BNIX_PCI_TEST", "1");
+    }
+    if matches!(profile, Profile::PciHotplug { .. }) {
+        cargo.env("BNIX_PCI_HOTPLUG_TEST", "1");
+    }
+    if matches!(profile, Profile::PciAssign { .. }) {
+        cargo.env("BNIX_PCI_ASSIGN_TEST", "1");
+    }
+    if matches!(profile, Profile::VirtioMmio) {
+        cargo.env("BNIX_VIRTIO_MMIO_TEST", "1");
+    }
+    if matches!(profile, Profile::VirtioRead { .. }) {
+        cargo.env("BNIX_VIRTIO_READ_TEST", "1");
+    }
+    if let Profile::VirtioGpt(copies) = profile {
+        cargo.env("BNIX_VIRTIO_GPT_TEST", copies.name());
+    }
+    if matches!(profile, Profile::ScopedMmio { .. }) {
+        cargo.env("BNIX_SCOPED_MMIO_TEST", "1");
+    }
+    if matches!(profile, Profile::ApicIpi { .. }) {
+        cargo.env("BNIX_APIC_IPI_TEST", "1");
+    }
+    if matches!(profile, Profile::ApicTlb { .. }) {
+        cargo.env("BNIX_APIC_TLB_TEST", "1");
+    }
+    if matches!(profile, Profile::ApRing3 { .. }) {
+        cargo.env("BNIX_AP_RING3_TEST", "1");
+    }
+    if matches!(profile, Profile::ApQueue { .. }) {
+        cargo.env("BNIX_AP_QUEUE_TEST", "1");
+    }
+    if matches!(profile, Profile::SmpLock { .. }) {
+        cargo.env("BNIX_SMP_LOCK_TEST", "1");
     }
     if let Profile::Lifecycle { syscall, .. } = profile {
         cargo.env(
@@ -560,6 +646,146 @@ pub fn test_spawn_args() -> Result {
     test_spawn_profiles(true)
 }
 
+pub fn test_nested_syscall() -> Result {
+    test_cpu_pair(
+        Profile::NestedSyscall { hardened: false },
+        Profile::NestedSyscall { hardened: true },
+    )
+}
+
+pub fn test_smp() -> Result {
+    let iso = image(Profile::Smp { hardened: false })?;
+    for (cpu, hardened) in [("qemu64", false), ("max", true)] {
+        let profile = Profile::Smp { hardened };
+        for cpus in [1, 2, 4] {
+            test_case(
+                profile,
+                &iso,
+                &format!("smp-{cpu}-{cpus}vcpu"),
+                cpus,
+                true,
+                256,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn test_pci() -> Result {
+    let present = Profile::Pci { attached: true };
+    let absent = Profile::Pci { attached: false };
+    let iso = image(present)?;
+    test_case(present, &iso, "pci-virtio-present", 1, true, 256)?;
+    test_case(absent, &iso, "pci-virtio-absent", 1, true, 256)
+}
+
+pub fn test_pci_hotplug() -> Result {
+    let present = Profile::PciHotplug { attached: true };
+    let absent = Profile::PciHotplug { attached: false };
+    let iso = image(present)?;
+    test_case(present, &iso, "pci-hotplug-present", 1, true, 256)?;
+    test_case(absent, &iso, "pci-hotplug-absent", 1, true, 256)
+}
+
+pub fn test_pci_assign() -> Result {
+    let open = Profile::PciAssign { open: true };
+    let closed = Profile::PciAssign { open: false };
+    let iso = image(open)?;
+    test_case(open, &iso, "pci-assign-open", 1, true, 256)?;
+    test_case(closed, &iso, "pci-assign-closed", 1, true, 256)
+}
+
+pub fn test_virtio_mmio() -> Result {
+    let profile = Profile::VirtioMmio;
+    let iso = image(profile)?;
+    test_case(profile, &iso, "virtio-mmio", 1, true, 256)
+}
+
+pub fn test_virtio_read() -> Result {
+    let present = Profile::VirtioRead { attached: true };
+    let absent = Profile::VirtioRead { attached: false };
+    let iso = image(present)?;
+    test_case(present, &iso, "virtio-read-present", 1, true, 256)?;
+    test_case(absent, &iso, "virtio-read-absent", 1, true, 256)
+}
+
+pub fn test_virtio_gpt() -> Result {
+    use virtio_gpt::Copies;
+
+    for copies in [Copies::Matched, Copies::Backup, Copies::Reject] {
+        let profile = Profile::VirtioGpt(copies);
+        let iso = image(profile)?;
+        test_case(
+            profile,
+            &iso,
+            &format!("virtio-gpt-{}", copies.name()),
+            1,
+            true,
+            256,
+        )?;
+    }
+    Ok(())
+}
+
+pub fn test_scoped_mmio() -> Result {
+    test_cpu_pair(
+        Profile::ScopedMmio { hardened: false },
+        Profile::ScopedMmio { hardened: true },
+    )
+}
+
+pub fn test_apic_ipi() -> Result {
+    test_apic_pair(
+        Profile::ApicIpi { hardened: false },
+        Profile::ApicIpi { hardened: true },
+    )
+}
+
+pub fn test_apic_tlb() -> Result {
+    test_apic_pair(
+        Profile::ApicTlb { hardened: false },
+        Profile::ApicTlb { hardened: true },
+    )
+}
+
+pub fn test_ap_ring3() -> Result {
+    test_apic_pair(
+        Profile::ApRing3 { hardened: false },
+        Profile::ApRing3 { hardened: true },
+    )
+}
+
+pub fn test_ap_queue() -> Result {
+    test_apic_pair(
+        Profile::ApQueue { hardened: false },
+        Profile::ApQueue { hardened: true },
+    )
+}
+
+pub fn test_smp_lock() -> Result {
+    test_apic_pair(
+        Profile::SmpLock { hardened: false },
+        Profile::SmpLock { hardened: true },
+    )
+}
+
+fn test_apic_pair(baseline: Profile, hardened: Profile) -> Result {
+    let iso = image(baseline)?;
+    for (cpu, profile) in [("qemu64", baseline), ("max", hardened)] {
+        for cpus in [2, 4] {
+            test_case(
+                profile,
+                &iso,
+                &format!("{}-{cpu}-{cpus}vcpu", profile.name()),
+                cpus,
+                true,
+                256,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn test_spawn_profiles(args: bool) -> Result {
     test_cpu_pair(
         Profile::Spawn {
@@ -606,7 +832,15 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         | Profile::Lifecycle { hardened: true, .. }
         | Profile::ConsoleRead { hardened: true }
         | Profile::Ipc { hardened: true }
-        | Profile::Spawn { hardened: true, .. } => "max",
+        | Profile::Spawn { hardened: true, .. }
+        | Profile::NestedSyscall { hardened: true }
+        | Profile::Smp { hardened: true }
+        | Profile::ApicIpi { hardened: true }
+        | Profile::ApicTlb { hardened: true }
+        | Profile::ApRing3 { hardened: true }
+        | Profile::ApQueue { hardened: true }
+        | Profile::SmpLock { hardened: true }
+        | Profile::ScopedMmio { hardened: true } => "max",
         Profile::User("address-spaces", _)
         | Profile::Native
         | Profile::Elf
@@ -615,7 +849,69 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         _ => "qemu64",
     };
     let console_read = matches!(profile, Profile::ConsoleRead { .. });
-    let mut child = qemu(iso, &vars, memory, cpus, vga, cpu)
+    let mut qemu = qemu(iso, &vars, memory, cpus, vga, cpu);
+    if matches!(
+        profile,
+        Profile::PciHotplug { .. }
+            | Profile::PciAssign { .. }
+            | Profile::VirtioMmio
+            | Profile::VirtioRead { .. }
+            | Profile::VirtioGpt(_)
+    ) {
+        let reserve = match profile {
+            Profile::PciAssign { open: true }
+            | Profile::VirtioMmio
+            | Profile::VirtioRead { .. }
+            | Profile::VirtioGpt(_) => ",mem-reserve=1M,pref64-reserve=1M",
+            Profile::PciAssign { open: false } => ",mem-reserve=0,pref64-reserve=0",
+            _ => "",
+        };
+        qemu.args(["-device", &format!("pcie-root-port,id=p416rp,bus=pcie.0,addr=0x6,slot=6,chassis=6,bus-reserve=1{reserve}")]);
+    }
+    if matches!(
+        profile,
+        Profile::Pci { attached: true }
+            | Profile::PciHotplug { attached: true }
+            | Profile::PciAssign { .. }
+            | Profile::VirtioMmio
+            | Profile::VirtioRead { attached: true }
+            | Profile::VirtioGpt(_)
+    ) {
+        let disk = output.join("virtio-probe.raw");
+        if let Profile::VirtioGpt(copies) = profile {
+            virtio_gpt::write_image(&disk, copies)?;
+        } else if matches!(profile, Profile::VirtioRead { .. }) {
+            pci_hotplug::write_readonly_probe_image(&disk)?;
+        } else {
+            File::create(&disk)?.set_len(512)?;
+        }
+        let path = disk.to_string_lossy().replace(',', ",,");
+        qemu.args([
+            "-drive",
+            &format!("if=none,id=pci-probe,format=raw,readonly=on,file={path}"),
+        ]);
+    }
+    if matches!(profile, Profile::Pci { attached: true }) {
+        qemu.args([
+            "-device",
+            "virtio-blk-pci,bus=pcie.0,addr=0x6,drive=pci-probe,disable-legacy=on",
+        ]);
+    }
+    let qmp = if matches!(
+        profile,
+        Profile::PciHotplug { attached: true }
+            | Profile::PciAssign { .. }
+            | Profile::VirtioMmio
+            | Profile::VirtioRead { attached: true }
+            | Profile::VirtioGpt(_)
+    ) {
+        let endpoint = pci_hotplug::Endpoint::create()?;
+        qemu.args(["-qmp", &endpoint.qemu_argument()]);
+        Some(endpoint)
+    } else {
+        None
+    };
+    let mut child = qemu
         .args([
             "-serial",
             "stdio",
@@ -631,6 +927,29 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         .stderr(File::create(&stderr_path)?)
         .spawn()?;
     let start = Instant::now();
+    let mut device_reply_lost = false;
+    if let Some(endpoint) = &qmp {
+        match endpoint.attach(
+            &serial_path,
+            matches!(
+                profile,
+                Profile::VirtioMmio | Profile::VirtioRead { .. } | Profile::VirtioGpt(_)
+            ),
+        ) {
+            Ok(pci_hotplug::AttachReply::Confirmed) => {}
+            Ok(pci_hotplug::AttachReply::LostAfterDeviceAdd) => device_reply_lost = true,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{id}: {error}; see {} and {}",
+                    serial_path.display(),
+                    stderr_path.display()
+                )
+                .into());
+            }
+        }
+    }
     let mut input_sent = false;
     let status = loop {
         match child.try_wait() {
@@ -662,8 +981,14 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
     let serial = String::from_utf8_lossy(&fs::read(&serial_path)?).into_owned();
     let verdict = match initramfs::expected_rejection(id) {
         Some(expected) => initramfs::rejection_verdict(&serial, status.code(), expected),
-        None => verdict(profile, &serial, status.code(), vga, memory),
+        None => verdict(profile, &serial, status.code(), vga, memory)
+            .and_then(|()| hardware_bootstrap_verdict(profile, &serial, cpus)),
     };
+    if device_reply_lost && verdict.is_ok() {
+        // The device was observed in the exact profile's serial verdict and
+        // QEMU exited on its own with the expected debug exit status.
+        println!("{id}: guest confirmed device attachment after the QMP reply was lost");
+    }
     let report = format!(
         "{} {id} {status} {:.2?}\n",
         if verdict.is_ok() { "PASS" } else { "FAIL" },
@@ -679,6 +1004,99 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         )
         .into()
     })
+}
+
+fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Result {
+    let (prefix, expected, before_ready) = match profile {
+        Profile::Smp { .. } => {
+            let aps = cpus.checked_sub(1).ok_or("invalid SMP profile CPU count")?;
+            (
+                "BNIX_SMP_ONLINE ",
+                format!("BNIX_SMP_ONLINE cpus={cpus} aps={aps} work={aps} guards={cpus}"),
+                true,
+            )
+        }
+        Profile::ApicIpi { hardened } => {
+            hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
+            let aps = cpus - 1;
+            (
+                "BNIX_APIC_IPI_OK ",
+                format!("BNIX_APIC_IPI_OK cpus={cpus} sent={aps} ack={aps} eoi={aps} if=masked"),
+                false,
+            )
+        }
+        Profile::ApicTlb { hardened } => {
+            hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
+            let aps = cpus - 1;
+            (
+                "BNIX_APIC_TLB_OK ",
+                format!(
+                    "BNIX_APIC_TLB_OK cpus={cpus} warm={aps} stale={aps} invalidated={aps} updated={aps} frames=restored"
+                ),
+                false,
+            )
+        }
+        Profile::ApRing3 { hardened } => {
+            hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
+            (
+                "BNIX_AP_RING3_OK ",
+                format!("BNIX_AP_RING3_OK cpus={cpus} ap=1 cpl=3 gates=1 rsp0=guarded roots=restored frames=restored"),
+                false,
+            )
+        }
+        Profile::ApQueue { hardened } => {
+            hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
+            (
+                "BNIX_AP_QUEUE_OK ",
+                format!("BNIX_AP_QUEUE_OK cpus={cpus} ap=1 ipis=1 jobs=2 roots=2 returns=2 isolated=1 frames=restored"),
+                false,
+            )
+        }
+        Profile::SmpLock { hardened } => {
+            hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
+            let cpus = u32::from(cpus);
+            let writes = cpus * 256;
+            let contention = cpus - 1;
+            let checksum = 256 * (cpus * (cpus + 1) / 2) + cpus * 32896;
+            (
+                "BNIX_SMP_LOCK_OK ",
+                format!(
+                    "BNIX_SMP_LOCK_OK cpus={cpus} workers={cpus} writes={writes} contention={contention} checksum={checksum} if=restored"
+                ),
+                false,
+            )
+        }
+        Profile::ScopedMmio { .. } => (
+            "BNIX_SCOPED_MMIO_OK ",
+            "BNIX_SCOPED_MMIO_OK physical=0xfee00000 id=0 supervisor=rw-nx cache=uc frames=restored".into(),
+            false,
+        ),
+        Profile::Pci { attached } => (
+            "BNIX_PCI_BOOTSTRAP ",
+            if attached {
+                "BNIX_PCI_BOOTSTRAP bdf=00:06.0 vendor=1af4 device=1042 header=00 caps=1"
+            } else {
+                "BNIX_PCI_BOOTSTRAP target=absent"
+            }
+            .to_owned(),
+            false,
+        ),
+        _ => return Ok(()),
+    };
+    let (before, after) = serial.split_once(READY).ok_or("missing boot readiness")?;
+    let (required, unexpected) = if before_ready {
+        (before, after)
+    } else {
+        (after, before)
+    };
+    let mut diagnostics = required.lines().filter(|line| line.starts_with(prefix));
+    if diagnostics.next() != Some(expected.as_str())
+        || diagnostics.next().is_some()
+        || unexpected.lines().any(|line| line.starts_with(prefix))
+    {
+        return Err(format!("missing ordered hardware evidence {expected:?}").into());
+    }
+    Ok(())
 }
 
 fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memory: u32) -> Result {
@@ -768,6 +1186,14 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::ConsoleRead { hardened: true }
             | Profile::Ipc { hardened: true }
             | Profile::Spawn { hardened: true, .. }
+            | Profile::NestedSyscall { hardened: true }
+            | Profile::Smp { hardened: true }
+            | Profile::ApicIpi { hardened: true }
+            | Profile::ApicTlb { hardened: true }
+            | Profile::ApRing3 { hardened: true }
+            | Profile::ApQueue { hardened: true }
+            | Profile::SmpLock { hardened: true }
+            | Profile::ScopedMmio { hardened: true }
     ) && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
     {
         return Err("missing SMEP/SMAP evidence".into());
@@ -795,6 +1221,28 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
             .and_then(|count| count.parse::<u64>().ok());
         return extended_state_verdict(after_ready, &exceptions, frames, fsgsbase);
+    }
+    if matches!(profile, Profile::NestedSyscall { .. }) {
+        let frames = before_ready
+            .iter()
+            .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
+            .and_then(|count| count.parse::<u64>().ok());
+        return nested_syscall::verdict(after_ready, &exceptions, frames);
+    }
+    if let Profile::PciHotplug { attached } = profile {
+        return pci_hotplug::verdict(after_ready, &exceptions, attached);
+    }
+    if let Profile::PciAssign { open } = profile {
+        return pci_assignment::verdict(after_ready, &exceptions, open);
+    }
+    if matches!(profile, Profile::VirtioMmio) {
+        return pci_hotplug::virtio_mmio_verdict(after_ready, &exceptions);
+    }
+    if let Profile::VirtioRead { attached } = profile {
+        return pci_hotplug::virtio_read_verdict(after_ready, &exceptions, attached);
+    }
+    if let Profile::VirtioGpt(copies) = profile {
+        return virtio_gpt::verdict(after_ready, &exceptions, copies);
     }
     if matches!(profile, Profile::Shell) {
         let frames = before_ready
@@ -1256,6 +1704,20 @@ fn stack_guard_verdict(lines: &[&str], exceptions: &[&str]) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_profiles_require_matching_guest_diagnostics() {
+        let smp = "BNIX_SMP_ONLINE cpus=4 aps=3 work=3 guards=4\nBNIX_BOOT_OK\n";
+        let four_cpus = Profile::Smp { hardened: false };
+        assert!(hardware_bootstrap_verdict(four_cpus, smp, 4).is_ok());
+        assert!(hardware_bootstrap_verdict(four_cpus, smp, 2).is_err());
+        let present = "BNIX_BOOT_OK\nBNIX_PCI_BOOTSTRAP bdf=00:06.0 vendor=1af4 device=1042 header=00 caps=1\n";
+        let absent = "BNIX_BOOT_OK\nBNIX_PCI_BOOTSTRAP target=absent\n";
+        assert!(hardware_bootstrap_verdict(Profile::Pci { attached: true }, present, 1).is_ok());
+        assert!(hardware_bootstrap_verdict(Profile::Pci { attached: false }, present, 1).is_err());
+        assert!(hardware_bootstrap_verdict(Profile::Pci { attached: false }, absent, 1).is_ok());
+        assert!(hardware_bootstrap_verdict(Profile::Pci { attached: true }, absent, 1).is_err());
+    }
 
     const BOOT: &str = "B-nix OS 2.0.0-dev x86_64\nBNIX_METADATA uefi64 fixture\nBNIX_VMM_READY root=0x2000 previous=0x1000 nxe=1 wp=1\nBNIX_STACKS_READY guards=5 limine=unmapped\nBNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144\nBNIX_INITRAMFS_READY path=/sbin/init mapping=ro-nx\ninit: native userspace started\nBNIX_INIT_READY abi=1 exit=0 frames=restored\nBNIX_PIT ticks=2\nBNIX_FB_OK 800x600\nBNIX_BOOT_OK\n";
 

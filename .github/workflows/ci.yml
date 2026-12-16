@@ -34,27 +34,36 @@ jobs:
           cargo fmt --all -- --check
           rustfmt --edition 2024 --check userspace/elf-probe/main.rs
           cargo clippy --locked -p bnix-memory -p bnix-elf -p bnix-initramfs -p bnix-render --all-targets -- -D warnings
-          cargo clippy --locked -p bnix-gpt -p bnix-gui-protocol --all-targets -- -D warnings
+          cargo clippy --locked -p bnix-acpi -p bnix-gpt -p bnix-gui-protocol --all-targets -- -D warnings
           cargo clippy --locked -p bnix-abi -p bnix-runtime --all-targets -- -D warnings
           cargo clippy --locked -p bnix-calculator -p bnix-ui-focus -p bnix-ui-theme -p bnix-virtio-block --all-targets -- -D warnings
-          cargo clippy --locked -p bnix-terminal-model -p bnix-virtio-pci --all-targets -- -D warnings
+          cargo clippy --locked -p bnix-task-monitor -p bnix-terminal-model -p bnix-virtio-pci --all-targets -- -D warnings
           cargo clippy --locked -p bnix-files-path -p bnix-lifecycle -p bnix-preferences -p bnix-text-buffer --all-targets -- -D warnings
           cargo clippy --locked -p bnix-shell --lib -- -D warnings
-          cargo clippy --locked -p bnix-render -p bnix-gpt -p bnix-gui-protocol --target x86_64-unknown-none -- -D warnings
+          cargo clippy --locked -p bnix-acpi -p bnix-render -p bnix-gpt -p bnix-gui-protocol --target x86_64-unknown-none -- -D warnings
           cargo clippy --locked -p bnix-calculator -p bnix-ui-focus -p bnix-ui-theme -p bnix-virtio-block --target x86_64-unknown-none -- -D warnings
-          cargo clippy --locked -p bnix-terminal-model -p bnix-virtio-pci --target x86_64-unknown-none -- -D warnings
+          cargo clippy --locked -p bnix-task-monitor -p bnix-terminal-model -p bnix-virtio-pci --target x86_64-unknown-none -- -D warnings
           cargo clippy --locked -p bnix-files-path -p bnix-lifecycle -p bnix-preferences -p bnix-text-buffer --target x86_64-unknown-none -- -D warnings
           cargo clippy --locked -p xtask --all-targets -- -D warnings
           cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none -- -D warnings
           cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features vm-test -- -D warnings
-          cargo clippy --locked -p bnix-init -p bnix-shell --target x86_64-unknown-none -- -D warnings
-          cargo test --locked -p bnix-memory -p bnix-elf -p bnix-initramfs -p bnix-render -p bnix-gpt -p bnix-gui-protocol -p bnix-abi -p bnix-runtime -p bnix-shell -p xtask
+          cargo clippy --locked -p bnix-init -p bnix-shell --features bnix-init/supervisor --target x86_64-unknown-none -- -D warnings
+          cargo test --locked -p bnix-acpi -p bnix-memory -p bnix-elf -p bnix-initramfs -p bnix-render -p bnix-gpt -p bnix-gui-protocol -p bnix-abi -p bnix-runtime -p bnix-shell -p xtask
           cargo test --locked -p bnix-calculator -p bnix-ui-focus -p bnix-ui-theme -p bnix-virtio-block
-          cargo test --locked -p bnix-terminal-model -p bnix-virtio-pci
+          cargo test --locked -p bnix-task-monitor -p bnix-terminal-model -p bnix-virtio-pci
           cargo test --locked -p bnix-files-path -p bnix-lifecycle -p bnix-preferences -p bnix-text-buffer
+          rustc --edition 2024 --test -D warnings kernel/src/drivers/pci.rs -o target/pci-probe-host-tests
+          target/pci-probe-host-tests
+          rustc --edition 2024 --test -D warnings kernel/src/boot/mp_topology.rs -o target/mp-topology-host-tests
+          target/mp-topology-host-tests
+          rustc --edition 2024 --test -D warnings kernel/src/boot/memory_map_policy.rs -o target/memory-map-policy-host-tests
+          target/memory-map-policy-host-tests
+          rustc --edition 2024 --test -D warnings kernel/src/arch/irq_lock.rs -o target/irq-lock-host-tests
+          target/irq-lock-host-tests
           bash tools/qa/compare-images.test.sh
           bash tools/qa/portable-boundaries.sh . .
           python3 -m unittest discover -s tools/qa -p test_boot_summary.py
+          python3 -m unittest discover -s tools/qa -p test_pci_hotplug.py
       - name: Verify inputs and rebuild UEFI image
         run: |
           cargo xtask fetch

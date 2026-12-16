@@ -179,14 +179,11 @@ bnix_preempt_user:
     out 0x20, al
     jmp bnix_resume_user_host
 
-.if {vm_gate}
 .global bnix_suspend_syscall
 bnix_suspend_syscall:
     /* FMASK cleared IF, DF and AC. Dispatch sanitized the complete frame. */
     call .Lsave_scheduled_context
     jmp bnix_resume_user_host
-
-.endif
 
 .Lsave_scheduled_context:
     /* IRQ and syscall suspension both require an active owner. */

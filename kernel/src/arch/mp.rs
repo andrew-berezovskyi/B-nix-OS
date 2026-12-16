@@ -1,0 +1,353 @@
+//! Bounded boot-time AP rendezvous. The BSP retains all device and task ownership.
+
+use core::arch::{asm, global_asm, x86_64::__cpuid};
+use core::cell::UnsafeCell;
+use core::mem::{offset_of, size_of};
+use core::ptr::{addr_of, addr_of_mut};
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use crate::boot::mp::{Boot, MAX_CPUS};
+
+use super::exceptions::Gate;
+use super::paging;
+
+global_asm!(include_str!("mp.S"));
+
+const AP_COUNT: usize = MAX_CPUS - 1;
+#[cfg(feature = "vm-test")]
+const AP_RING3: bool = super::ap_ring3::ENABLED;
+#[cfg(not(feature = "vm-test"))]
+const AP_RING3: bool = false;
+const STACKS_PER_AP: usize = 4 + AP_RING3 as usize;
+const PAGE_BYTES: usize = bnix_memory::FRAME_BYTES as usize;
+const STACK_BYTES: usize = 4 * PAGE_BYTES;
+const WORK_STEPS: u32 = 32;
+const WAIT_SPINS: usize = 20_000_000;
+const TSS_BYTES: usize = 104;
+const TSS_SELECTOR: u16 = 0x28;
+const READY: u32 = 1;
+const FAILED: u32 = 2;
+
+#[repr(C, align(4096))]
+struct GuardedStack {
+    guard: [u8; PAGE_BYTES],
+    stack: [u8; STACK_BYTES],
+}
+
+impl GuardedStack {
+    const EMPTY: Self = Self {
+        guard: [0; PAGE_BYTES],
+        stack: [0; STACK_BYTES],
+    };
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct DescriptorPointer {
+    limit: u16,
+    base: u64,
+}
+
+impl DescriptorPointer {
+    const EMPTY: Self = Self { limit: 0, base: 0 };
+}
+
+#[repr(C)]
+struct Cpu {
+    stack_top: u64,
+    root: u64,
+    gdtr: DescriptorPointer,
+    idtr: DescriptorPointer,
+    lapic_id: u32,
+    phase: AtomicU32,
+    work: AtomicU32,
+    gdt: [u64; 7],
+    tss: [u8; TSS_BYTES],
+    #[cfg(feature = "vm-test")]
+    rsp0: u64,
+}
+
+impl Cpu {
+    const fn empty() -> Self {
+        Self {
+            stack_top: 0,
+            root: 0,
+            gdtr: DescriptorPointer::EMPTY,
+            idtr: DescriptorPointer::EMPTY,
+            lapic_id: 0,
+            phase: AtomicU32::new(0),
+            work: AtomicU32::new(0),
+            gdt: [0; 7],
+            tss: [0; TSS_BYTES],
+            #[cfg(feature = "vm-test")]
+            rsp0: 0,
+        }
+    }
+}
+
+const _: () = {
+    assert!(offset_of!(Cpu, stack_top) == 0);
+    assert!(offset_of!(Cpu, gdtr) == 16);
+    assert!(offset_of!(Cpu, idtr) == 26);
+    assert!(size_of::<GuardedStack>() == PAGE_BYTES + STACK_BYTES);
+};
+
+struct Storage<T>(UnsafeCell<T>);
+
+// SAFETY: The BSP initializes each AP's disjoint storage before releasing it.
+// APs never mutate another CPU's storage. After release the BSP observes only
+// initialization results through atomics. Hardware owns busy TSS descriptor
+// updates, and no CPU writes the shared parked IDT after the first release.
+unsafe impl<T> Sync for Storage<T> {}
+
+static STACKS: Storage<[[GuardedStack; STACKS_PER_AP]; AP_COUNT]> = Storage(UnsafeCell::new(
+    [const { [const { GuardedStack::EMPTY }; STACKS_PER_AP] }; AP_COUNT],
+));
+static CPUS: Storage<[Cpu; AP_COUNT]> =
+    Storage(UnsafeCell::new([const { Cpu::empty() }; AP_COUNT]));
+static IDT: Storage<[Gate; 32]> = Storage(UnsafeCell::new([Gate::MISSING; 32]));
+#[cfg(feature = "vm-test")]
+static PROBE_IDT: Storage<[Gate; 256]> = Storage(UnsafeCell::new([Gate::MISSING; 256]));
+
+unsafe extern "C" {
+    fn bnix_mp_enter();
+    fn bnix_mp_stop();
+}
+
+pub(crate) fn guarded_stacks() -> [(u64, u64); AP_COUNT * STACKS_PER_AP] {
+    core::array::from_fn(|index| {
+        let stacks = STACKS.0.get().cast::<GuardedStack>();
+        let guard = stacks.wrapping_add(index).addr() as u64;
+        (guard, guard + size_of::<GuardedStack>() as u64)
+    })
+}
+
+/// # Safety
+/// Run once on the BSP under the Limine root, before any AP release. The new
+/// root must already map the complete image (except stack guards), and all
+/// shared code, descriptor and stack mappings must remain stable after launch.
+pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static str> {
+    if local_xapic_id(true) != Some(boot.cpus()[boot.bsp()]) {
+        return Err("BSP xAPIC identity disagrees with Limine");
+    }
+    let idt = IDT.0.get();
+    // SAFETY: No AP can observe the 32 entries until the BSP releases it. Any
+    // AP exception stops only that CPU, using its own IST when required.
+    unsafe {
+        *idt = core::array::from_fn(parked_gate);
+    }
+    let idtr = DescriptorPointer {
+        limit: (size_of::<[Gate; 32]>() - 1) as u16,
+        base: idt.addr() as u64,
+    };
+    #[cfg(feature = "vm-test")]
+    let idtr = if super::apic::ENABLED || AP_RING3 {
+        let probe = PROBE_IDT.0.get();
+        // SAFETY: The BSP finishes all gates before releasing any AP.
+        unsafe {
+            *probe = core::array::from_fn(parked_gate);
+            if AP_RING3 {
+                (*probe)[super::ap_ring3::VECTOR] =
+                    Gate::interrupt(super::ap_ring3::bnix_ap_ring3_gate, 0, 3);
+            }
+            if super::apic::ENABLED {
+                (*probe)[super::apic::VECTOR as usize] =
+                    Gate::interrupt(super::apic::bnix_apic_probe_gate, 0, 0);
+                (*probe)[super::apic::SPURIOUS_VECTOR as usize] =
+                    Gate::interrupt(super::apic::bnix_apic_spurious_gate, 0, 0);
+            }
+        }
+        DescriptorPointer {
+            limit: (size_of::<[Gate; 256]>() - 1) as u16,
+            base: probe.addr() as u64,
+        }
+    } else {
+        idtr
+    };
+    let stacks = guarded_stacks();
+    for (ap_index, (slot, &lapic_id)) in boot
+        .cpus()
+        .iter()
+        .enumerate()
+        .filter(|&(slot, _)| slot != boot.bsp())
+        .enumerate()
+    {
+        // SAFETY: The checked topology has at most AP_COUNT APs. This slot
+        // has no other owner until the release. Its GDT and TSS never move.
+        let slot_state = unsafe { CPUS.0.get().cast::<Cpu>().add(ap_index) };
+        let stack_tops = core::array::from_fn(|index| stacks[ap_index * STACKS_PER_AP + index].1);
+        // SAFETY: Only this BSP writes this slot before publication, with IRQs off.
+        unsafe { provision(slot_state, idtr, stack_tops, root, lapic_id) };
+        #[cfg(feature = "vm-test")]
+        if AP_RING3 && ap_index == 0 {
+            super::ap_ring3::designate(lapic_id);
+        }
+        // SAFETY: The loader root still maps the launch record, assembly entry,
+        // private stack and boot payload. Each slot is released once.
+        unsafe { boot.launch(slot, bnix_mp_enter, slot_state.addr() as u64)? };
+        // SAFETY: The AP publishes atomics in this static slot; no mutable
+        // reference to its data is retained across publication.
+        let (phase, work) = unsafe {
+            (
+                &*addr_of!((*slot_state).phase),
+                &*addr_of!((*slot_state).work),
+            )
+        };
+        let mut arrived = false;
+        for _ in 0..WAIT_SPINS {
+            match phase.load(Ordering::Acquire) {
+                READY if work.load(Ordering::Relaxed) == WORK_STEPS => {
+                    arrived = true;
+                    break;
+                }
+                0 => core::hint::spin_loop(),
+                _ => return Err("AP hardware rendezvous failed"),
+            }
+        }
+        if !arrived {
+            return Err("AP hardware rendezvous timed out");
+        }
+    }
+    let count = boot.cpus().len();
+    let aps = count - 1;
+    super::serial::line(format_args!(
+        "BNIX_SMP_ONLINE cpus={count} aps={aps} work={aps} guards={count}"
+    ));
+    Ok(())
+}
+
+fn parked_gate(vector: usize) -> Gate {
+    let ist = match vector {
+        8 => 1,
+        2 => 2,
+        18 => 3,
+        _ => 0,
+    };
+    Gate::interrupt(bnix_mp_stop, ist, 0)
+}
+
+/// Populate independent per-CPU descriptors while the BSP owns the slot.
+unsafe fn provision(
+    cpu: *mut Cpu,
+    idtr: DescriptorPointer,
+    stack_tops: [u64; STACKS_PER_AP],
+    root: u64,
+    lapic_id: u32,
+) {
+    let [boot, df, nmi, mc, ..] = stack_tops;
+    let rsp0 = stack_tops.get(4).copied().unwrap_or(boot);
+    // SAFETY: The caller owns this aligned, writable, unlaunched slot.
+    unsafe {
+        let tss = addr_of_mut!((*cpu).tss).cast::<u8>();
+        for (offset, top) in [(4, rsp0), (36, df), (44, nmi), (52, mc)] {
+            tss.add(offset).cast::<u64>().write_unaligned(top);
+        }
+        tss.add(102).cast::<u16>().write_unaligned(TSS_BYTES as u16);
+        let base = tss.addr() as u64;
+        let low = (TSS_BYTES as u64 - 1)
+            | ((base & 0x00ff_ffff) << 16)
+            | 0x0000_8900_0000_0000
+            | ((base & 0xff00_0000) << 32);
+        let gdt = addr_of_mut!((*cpu).gdt);
+        gdt.write([
+            0,
+            0x00af_9b00_0000_ffff,
+            0x00cf_9300_0000_ffff,
+            if AP_RING3 { 0x00cf_f300_0000_ffff } else { 0 },
+            if AP_RING3 { 0x00af_fb00_0000_ffff } else { 0 },
+            low,
+            base >> 32,
+        ]);
+        addr_of_mut!((*cpu).stack_top).write(boot);
+        #[cfg(feature = "vm-test")]
+        addr_of_mut!((*cpu).rsp0).write(rsp0);
+        addr_of_mut!((*cpu).root).write(root);
+        addr_of_mut!((*cpu).gdtr).write(DescriptorPointer {
+            limit: (size_of::<[u64; 7]>() - 1) as u16,
+            base: gdt.addr() as u64,
+        });
+        addr_of_mut!((*cpu).idtr).write(idtr);
+        addr_of_mut!((*cpu).lapic_id).write(lapic_id);
+    }
+}
+
+fn local_xapic_id(bsp: bool) -> Option<u32> {
+    const APIC_BASE: u32 = 0x1b;
+    // SAFETY: The x86-64 CPU exposes CPUID leaf 1.
+    let leaf = unsafe { __cpuid(1) };
+    if leaf.edx & (1 << 9) == 0 {
+        return None;
+    }
+    let low: u32;
+    // SAFETY: CPUID reports APIC support, so IA32_APIC_BASE exists at CPL0.
+    unsafe {
+        asm!("rdmsr", in("ecx") APIC_BASE, out("eax") low, out("edx") _, options(nomem, nostack, preserves_flags));
+    }
+    let expected = (1 << 11) | if bsp { 1 << 8 } else { 0 };
+    (low & ((1 << 11) | (1 << 10) | (1 << 8)) == expected).then_some(leaf.ebx >> 24)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
+    // SAFETY: The assembly entry acquired its BSP-initialized slot via
+    // Limine. This AP sees its own live, now hardware-loaded descriptors.
+    let (stack_top, root, lapic_id, gdtr, idtr, phase, work) = unsafe {
+        (
+            (*cpu).stack_top,
+            (*cpu).root,
+            (*cpu).lapic_id,
+            (*cpu).gdtr,
+            (*cpu).idtr,
+            &*addr_of!((*cpu).phase),
+            &*addr_of!((*cpu).work),
+        )
+    };
+    let stack_live = (stack_top - STACK_BYTES as u64..stack_top).contains(&paging::stack_pointer());
+    let mut actual_gdtr = DescriptorPointer::EMPTY;
+    let mut actual_idtr = DescriptorPointer::EMPTY;
+    let tr: u16;
+    // SAFETY: These reads are available at CPL0 and write only the declared
+    // local descriptor buffers. They leave interrupt state unchanged.
+    unsafe {
+        asm!("sgdt [{}]", in(reg) &mut actual_gdtr, options(nostack, preserves_flags));
+        asm!("sidt [{}]", in(reg) &mut actual_idtr, options(nostack, preserves_flags));
+        asm!("str {0:x}", out(reg) tr, options(nomem, nostack, preserves_flags));
+    }
+    let handoff_valid = stack_live
+        && paging::interrupts_disabled()
+        && local_xapic_id(false) == Some(lapic_id)
+        && actual_gdtr.base == gdtr.base
+        && actual_gdtr.limit == gdtr.limit
+        && actual_idtr.base == idtr.base
+        && actual_idtr.limit == idtr.limit
+        && tr == TSS_SELECTOR;
+    // SAFETY: The verified private stack and descriptor mappings stay valid
+    // in both roots. The BSP built the new root before publishing this slot.
+    if handoff_valid
+        && unsafe { paging::activate(root) }.is_ok()
+        && paging::root() == root
+        && paging::protections_enabled()
+        && paging::interrupts_disabled()
+    {
+        for _ in 0..WORK_STEPS {
+            work.fetch_add(1, Ordering::Relaxed);
+        }
+        phase.store(READY, Ordering::Release);
+        #[cfg(feature = "vm-test")]
+        if AP_RING3 {
+            // SAFETY: This CPU's descriptors and independent guarded RSP0 are live.
+            super::ap_ring3::run_ap(lapic_id, root, unsafe { (*cpu).rsp0 });
+        }
+        #[cfg(feature = "vm-test")]
+        if super::apic::ENABLED && !super::ap_ring3::QUEUE_TEST {
+            super::apic::run_ap(lapic_id);
+        }
+        #[cfg(feature = "vm-test")]
+        if super::smp_lock_test::ENABLED {
+            super::smp_lock_test::run_ap(lapic_id);
+        }
+    } else {
+        phase.store(FAILED, Ordering::Release);
+    }
+    super::halt()
+}

@@ -87,6 +87,10 @@ impl<const N: usize> Processes<'_, N> {
         }
         let len = source.len() as i64;
         mailbox.queued = None;
+        #[cfg(not(feature = "vm-test"))]
+        if self.console.enable_after_ipc(receiver) {
+            crate::arch::serial::line(format_args!("BNIX_BOOT_IPC delivered=1 bytes={len}"));
+        }
         self.reply_ipc(receiver, len)
     }
 
@@ -109,6 +113,7 @@ impl<const N: usize> Processes<'_, N> {
         }
     }
 
+    #[cfg(feature = "vm-test")]
     pub(in crate::process) fn ipc_closed(&self) -> bool {
         self.mailbox.is_none()
     }

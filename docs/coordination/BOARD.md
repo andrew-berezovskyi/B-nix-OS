@@ -1,6 +1,6 @@
 # Task board
 
-The starting baseline is `0d2d8b7`. M0–M2 are verified. M3 is in progress. M4–M9 preparation runs in parallel under the [owner's execution plan](EXECUTION_PLAN.md). Milestone acceptance follows [the master specification](../SPEC.md) and [the M5 specification](../M5_DESKTOP_SPEC.md).
+The starting baseline is `0d2d8b7`. M0–M3 are verified. Native M4 work and later portable preparation run in parallel under the [owner's execution plan](EXECUTION_PLAN.md). Milestone acceptance follows [the master specification](../SPEC.md) and [the M5 specification](../M5_DESKTOP_SPEC.md).
 
 | Task | Owner | State | Writable paths and acceptance |
 | --- | --- | --- | --- |
@@ -49,5 +49,31 @@ The starting baseline is `0d2d8b7`. M0–M2 are verified. M3 is in progress. M4�
 | Q-612 | 06 | VERIFIED REVIEW | Independent two-CPU IPC replay and owner/queue validation review at `1c9a427`. |
 | Q-613 | 06 | VERIFIED REVIEW | Independent two-CPU native spawn replay and admission review at `f4c886b`. |
 | Q-614 | 06 | VERIFIED REVIEW | Independent two-CPU argument snapshot checks and real child shell replay at `f19e015`. |
+| P-410 | 04 | VERIFIED COMPONENT | Checked PCI BAR adapter and bounded stable VirtIO block configuration reads at `35f8086`. The platform suites passed 28 tests after integration. Native I/O is pending. |
+| D-511 / D-512 | 03 | VERIFIED COMPONENT | Stride-aware RGB output and end-to-end dirty scene composition through `baab280`. All 29 renderer host tests passed, including full-frame comparisons. Native display is pending. |
+| A-507 | 05 | VERIFIED COMPONENT | Bounded Task Monitor samples and checked CPU deltas at `19b6dfe`. Four host cases passed. Native counters and GUI wiring are pending. |
+| P-411 | 04 | VERIFIED COMPONENT | Verified portable VirtIO split-queue register sequencing and readback at `05a3f04`. Fifteen PCI tests passed. |
+| D-513 | 03 | VERIFIED COMPONENT | Bounded keyboard and pointer event framing and transition validation at `70e9036`. Twenty GUI protocol cases passed. |
+| A-508 | 05 | VERIFIED COMPONENT | Bounded Terminal command history at `f935dda`. Eight Terminal model cases passed. |
+| K-315 | 02 | VERIFIED PRODUCTION SLICE | `629332a` packages a native init supervisor, authorized archived spawn/wait, and real child output. Both production CPU profiles passed and QA independently replayed the same commit. |
+| K-316 | 02 | VERIFIED PRODUCTION SLICE | `d0f95d8` adds a production interactive shell. Both CPU models read 27 real bytes with idle PIT progress, reaped child status 23, and recovered both roots. |
+| Q-615 / Q-616 | 06 | VERIFIED REVIEW | Independent production replay and correction of the host verdict for successful sessions with zero foreground preemptions. Evidence at `b13a6b3` and `839a856`. |
+| K-317 / Q-617 | 02 / 06 | VERIFIED VM SLICE | Two hardware timer IRQs interrupt the same native syscall under both QEMU CPU models. QA required a complete five-word hardware-frame check at `68270c7` and independently replayed `0ca645d`. |
+| K-318 / Q-618 | 02 / 06 | VERIFIED PRODUCTION SLICE | `7163ee1` verifies real directional IPC before opening the console. Independent QA replayed production, IPC and nested-syscall on both models at `c3a197e`. |
+| P-412 | 04 | VERIFIED COMPONENT | Bounded VirtIO queue execution and reset-required handling at `a4954de`. Eighteen PCI tests passed. Actual QEMU disk data remains a native integration task. |
+| K-401 / Q-620 | 02 / 06 | VERIFIED VM SLICE | `f71f99c` verifies bounded Limine AP rendezvous and guarded per-CPU state on `qemu64` and `max` at 1/2/4 vCPUs. The worker also exercised 8. QA replay is recorded at `4312e16`. |
+| P-413 / Q-619 | 04 / 06 | VERIFIED VM SLICE | `d00d47f` detects a real modern VirtIO PCI function and verifies its absence in a control guest. QA replay is recorded at `7d6f7de`. |
+| P-414 | 04 | VERIFIED COMPONENT | `81aa6de` validates 32/64-bit BAR assignments and independently supplied resource apertures. No BAR is mapped or sized by this decoder. |
+| D-514 | 03 | VERIFIED COMPONENT | `bcfd41d` rejects stale input and requires client-state resynchronization after queue overflow. Twenty-five protocol tests passed. |
+| K-402 | 02 | VERIFIED VM SLICE | `67553cb` verifies hardware fixed-vector xAPIC IPI with supervisor UC mapping and local EOI on two CPU models at 2/4 vCPUs. |
+| K-403 | 02 | VERIFIED VM SLICE | `658ebb1` observes stale AP translations, invalidates one fixed VA, verifies the replacement and restores both backing frames after all acknowledgements. General-purpose shootdown is pending. |
+| P-415 / P-416 | 04 / 06 | VERIFIED VM SLICE | The cold probe refused OVMF-enabled bus mastering. `224ccb7` uses a separate late QMP attachment and verifies restoration of 32-bit and 64-bit unassigned BARs, plus the absence case. |
+| P-417 / P-418 | 04 | VERIFIED VM SLICE | `1b7199a` verifies restored BAR assignments in QEMU with the firmware's low and above-4-GiB windows. Closing the non-prefetchable window refuses assignment. |
+| K-404 | 02 | VERIFIED VM SLICE | `dcc46e5` proves genuine contention and known-checksum shared writes on 2/4 vCPUs, and tests restoration of each CPU's interrupt state. |
+| K-405 | 02 | VERIFIED VM SLICE | `4958e84` verifies one AP-local CPL3 context, a private completion gate on guarded AP RSP0, restoration of CR3 and exact frame recovery. AP scheduling and production syscalls remain open. |
+| P-419 | 02 / 04 | VERIFIED VM SLICE | `bf5d7df` reads live VirtIO common registers through a checked UC/NX MMIO lease, verifies reset and restores BAR and kernel frame state. |
+| P-420 | 01 / 04 | IN PROGRESS | Known-sector read with a temporary three-BAR-page mapping, explicit DMA32 ownership and bounded reset. Keep probe-only code on its work branch until positive and absent guests pass. |
+| D-515 | 03 | VERIFIED COMPONENT | `e2cc5b8` adds a bounded software cursor and clipped old/new scene damage with an odd-stride reference test. |
+| A-509 | 05 | VERIFIED COMPONENT | `3bbf764` verifies bounded Files pane navigation with confirmed directory opens. No VFS or GUI wiring is implied. |
 
-Next, wire resumable per-thread state and the K-302 queue to the BSP timer, then verify real preemption and independent processes. Platform's next eligible integration is the first real VirtIO storage read through the portable block interface after M3 acceptance. Desktop can design bounded surface descriptors independently before the M5 entry gate. Keep native integration behind the corresponding milestone requirements.
+Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kernel share the scoped MMIO contract for the first live VirtIO register reads. Desktop and Apps can continue verifying the software scene and application data models while the M4 gate is open.

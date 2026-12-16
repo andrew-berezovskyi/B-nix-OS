@@ -48,6 +48,140 @@ pub fn exit(status: u32) -> ! {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessError {
+    TooManyArguments,
+    Kernel(i64),
+    InvalidResult,
+}
+
+/// Read one byte from the console assigned to the calling process.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn read_console_byte() -> Result<u8, ProcessError> {
+    let mut byte = 0u8;
+    let result: i64;
+    // SAFETY: The writable byte remains live across the blocking call. The
+    // kernel validates the current process's destination before copying.
+    unsafe {
+        asm!("syscall", inlateout("rax") bnix_abi::syscall::READ => result,
+            in("rdi") bnix_abi::CONSOLE, in("rsi") &mut byte as *mut u8, in("rdx") 1_u64,
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    match result {
+        1 => Ok(byte),
+        result if result < 0 => Err(ProcessError::Kernel(result)),
+        _ => Err(ProcessError::InvalidResult),
+    }
+}
+
+/// Copy one message to the configured peer mailbox.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn send_message(peer: u64, message: &[u8]) -> Result<(), ProcessError> {
+    let result: i64;
+    // SAFETY: The kernel snapshots the immutable source during the call.
+    unsafe {
+        asm!("syscall", inlateout("rax") bnix_abi::syscall::SEND => result,
+            in("rdi") peer, in("rsi") message.as_ptr(), in("rdx") message.len(),
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    match usize::try_from(result) {
+        Ok(count) if count == message.len() && count != 0 => Ok(()),
+        Ok(_) => Err(ProcessError::InvalidResult),
+        Err(_) => Err(ProcessError::Kernel(result)),
+    }
+}
+
+/// Read one complete message from the configured peer mailbox.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn receive_message(peer: u64, destination: &mut [u8]) -> Result<usize, ProcessError> {
+    let result: i64;
+    // SAFETY: The destination remains exclusively borrowed until this call
+    // resumes, including any period when the kernel parks the caller.
+    unsafe {
+        asm!("syscall", inlateout("rax") bnix_abi::syscall::RECEIVE => result,
+            in("rdi") peer, in("rsi") destination.as_mut_ptr(), in("rdx") destination.len(),
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    match usize::try_from(result) {
+        Ok(count) if count != 0 && count <= destination.len() => Ok(count),
+        Ok(_) => Err(ProcessError::InvalidResult),
+        Err(_) => Err(ProcessError::Kernel(result)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChildStatus {
+    Exited(u32),
+    Fault { vector: u8, error: u32 },
+    InvalidReturn,
+}
+
+/// Start an authorized program from the boot archive. The path supplies argv[0].
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn spawn(path: &[u8], arguments: &[&[u8]]) -> Result<u64, ProcessError> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Argument {
+        address: u64,
+        length: u64,
+    }
+
+    let mut vector = [Argument {
+        address: 0,
+        length: 0,
+    }; bnix_abi::MAX_SPAWN_ARGS];
+    if arguments.len() > vector.len() {
+        return Err(ProcessError::TooManyArguments);
+    }
+    for (descriptor, bytes) in vector.iter_mut().zip(arguments) {
+        *descriptor = Argument {
+            address: bytes.as_ptr().addr() as u64,
+            length: bytes.len() as u64,
+        };
+    }
+    let result: i64;
+    // SAFETY: Path, vector and the strings remain borrowed through the call.
+    // The kernel copies and validates them before returning.
+    unsafe {
+        asm!("syscall", inlateout("rax") bnix_abi::syscall::SPAWN => result,
+            in("rdi") path.as_ptr(), in("rsi") path.len(), in("rdx") vector.as_ptr(),
+            in("r10") arguments.len(), lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    match result {
+        ..0 => Err(ProcessError::Kernel(result)),
+        0 => Err(ProcessError::InvalidResult),
+        _ => Ok(result as u64),
+    }
+}
+
+/// Wait for and reap one child of the calling process.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn wait(pid: u64) -> Result<ChildStatus, ProcessError> {
+    let result: i64;
+    // SAFETY: The call takes a scalar PID and preserves the user stack.
+    unsafe {
+        asm!("syscall", inlateout("rax") bnix_abi::syscall::WAIT => result,
+            in("rdi") pid, lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    decode_wait(result)
+}
+
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+fn decode_wait(result: i64) -> Result<ChildStatus, ProcessError> {
+    let value = u64::try_from(result).map_err(|_| ProcessError::Kernel(result))?;
+    let kind = value >> bnix_abi::WAIT_KIND_SHIFT;
+    let payload = value & ((1 << bnix_abi::WAIT_KIND_SHIFT) - 1);
+    match kind {
+        0 if payload <= u64::from(u32::MAX) => Ok(ChildStatus::Exited(payload as u32)),
+        1 if payload >> 40 == 0 => Ok(ChildStatus::Fault {
+            vector: (payload >> 32) as u8,
+            error: payload as u32,
+        }),
+        2 if payload == 0 => Ok(ChildStatus::InvalidReturn),
+        _ => Err(ProcessError::InvalidResult),
+    }
+}
+
 #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
 fn write_with(
     mut remaining: &[u8],
@@ -77,6 +211,27 @@ mod tests {
     use self::std::vec::Vec;
 
     use super::*;
+
+    #[test]
+    fn decodes_only_defined_wait_results() {
+        let kind = 1_i64 << bnix_abi::WAIT_KIND_SHIFT;
+        assert_eq!(
+            decode_wait(i64::from(u32::MAX)),
+            Ok(ChildStatus::Exited(u32::MAX))
+        );
+        assert_eq!(
+            decode_wait(kind | (14 << 32) | 5),
+            Ok(ChildStatus::Fault {
+                vector: 14,
+                error: 5
+            })
+        );
+        assert_eq!(decode_wait(2 * kind), Ok(ChildStatus::InvalidReturn));
+        assert_eq!(decode_wait(-10), Err(ProcessError::Kernel(-10)));
+        for invalid in [1 << 32, kind | (1 << 40), 2 * kind + 1, 3 * kind] {
+            assert_eq!(decode_wait(invalid), Err(ProcessError::InvalidResult));
+        }
+    }
 
     #[test]
     fn splits_and_retries_without_discarding_or_repeating_bytes() {

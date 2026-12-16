@@ -5,8 +5,10 @@ use core::arch::global_asm;
 use core::panic::PanicInfo;
 use core::ptr::with_exposed_provenance;
 
-use bnix_runtime::{exit, write_console};
-use bnix_shell::{Command, CommandError, MAX_COMMAND_BYTES, parse};
+use bnix_runtime::{
+    ProcessError, WriteError, exit, read_console_byte, receive_message, send_message, write_console,
+};
+use bnix_shell::{Command, CommandError, LineEvent, LineInput, MAX_COMMAND_BYTES, parse};
 
 global_asm!(
     r#".section .text.entry,"ax""#,
@@ -24,12 +26,17 @@ const HELP: &[u8] = b"commands: help, echo TEXT, exit [STATUS]\n";
 extern "C" fn shell_main(stack: *const usize) -> ! {
     let mut line = [0; MAX_COMMAND_BYTES + 1];
     // SAFETY: _start forwards the initial stack from the native ELF loader.
-    // A matching argc gives access to argv[1], argv[2] and the null slot.
-    // The pointed-to arguments have a readable NUL terminator.
+    // A matching argc gives access to each required argument and the null
+    // slot. Each pointed-to argument has a readable NUL terminator.
     let args = unsafe {
-        if !stack.addr().is_multiple_of(16) || *stack != 3 || *stack.add(4) != 0 {
+        let aligned = stack.addr().is_multiple_of(16);
+        if aligned && *stack == 2 && *stack.add(3) == 0 {
+            let flag = with_exposed_provenance(*stack.add(2));
+            if copy_argument(flag, &mut [0; 14]) == Some(b"--interactive".as_slice()) {
+                exit(interactive());
+            }
             None
-        } else {
+        } else if aligned && *stack == 3 && *stack.add(4) == 0 {
             let flag = with_exposed_provenance(*stack.add(2));
             let command = with_exposed_provenance(*stack.add(3));
             let mut flag_buffer = [0; 3];
@@ -38,29 +45,93 @@ extern "C" fn shell_main(stack: *const usize) -> ! {
             } else {
                 None
             }
+        } else {
+            None
         }
     };
-    let status = match args {
-        None => report(USAGE, 2),
-        Some(line) => match parse(line) {
-            Ok(Command::Empty) => 0,
-            Ok(Command::Help) => report(HELP, 0),
-            Ok(Command::Echo(text)) => {
-                if write_console(text.as_bytes())
-                    .and_then(|()| write_console(b"\n"))
-                    .is_ok()
-                {
-                    0
-                } else {
-                    1
+    let Some(line) = args else {
+        exit(write_console(USAGE).map_or(1, |()| 2));
+    };
+    exit(execute(line).map_or(1, |result| match result {
+        LineResult::Continue(status) | LineResult::Exit(status) => status,
+    }));
+}
+
+enum LineResult {
+    Continue(u32),
+    Exit(u32),
+}
+
+fn interactive() -> u32 {
+    const INIT: u64 = 1;
+    let mut short = [0u8; 4];
+    let mut message = [0u8; 32];
+    if read_console_byte() != Err(ProcessError::Kernel(-13))
+        || send_message(INIT, b"reverse") != Err(ProcessError::Kernel(-13))
+        || receive_message(INIT, &mut short) != Err(ProcessError::Kernel(-90))
+        || short != [0; 4]
+        || !matches!(receive_message(INIT, &mut message), Ok(len) if &message[..len] == b"console-ready")
+        || write_console(b"shell: init channel ready\n").is_err()
+    {
+        return 1;
+    }
+    let mut input = LineInput::default();
+    loop {
+        if write_console(b"bnix> ").is_err() {
+            return 1;
+        }
+        let line = loop {
+            let Ok(byte) = read_console_byte() else {
+                let _ = write_console(b"shell: console read failed\n");
+                return 1;
+            };
+            match input.push(byte) {
+                LineEvent::Pending => {}
+                event => break event,
+            }
+        };
+        if write_console(b"\n").is_err() {
+            return 1;
+        }
+        match line {
+            LineEvent::Ready(bytes) => match execute(bytes) {
+                Ok(LineResult::Exit(status)) => return status,
+                Ok(LineResult::Continue(_)) => {}
+                Err(_) => return 1,
+            },
+            LineEvent::TooLong => {
+                if write_console(b"shell: line too long\n").is_err() {
+                    return 1;
                 }
             }
-            Ok(Command::Exit(status)) => u32::from(status),
-            Err(CommandError::Unknown) => report(b"shell: unknown command\n", 127),
-            Err(_) => report(b"shell: invalid command\n", 2),
-        },
+            LineEvent::Pending => unreachable!("a complete input line is required"),
+        }
+    }
+}
+
+fn execute(line: &[u8]) -> Result<LineResult, WriteError> {
+    let status = match parse(line) {
+        Ok(Command::Empty) => 0,
+        Ok(Command::Help) => {
+            write_console(HELP)?;
+            0
+        }
+        Ok(Command::Echo(text)) => {
+            write_console(text.as_bytes())?;
+            write_console(b"\n")?;
+            0
+        }
+        Ok(Command::Exit(status)) => return Ok(LineResult::Exit(u32::from(status))),
+        Err(CommandError::Unknown) => {
+            write_console(b"shell: unknown command\n")?;
+            127
+        }
+        Err(_) => {
+            write_console(b"shell: invalid command\n")?;
+            2
+        }
     };
-    exit(status);
+    Ok(LineResult::Continue(status))
 }
 
 /// The source must point to a valid NUL-terminated argument supplied by the loader.
@@ -75,14 +146,6 @@ unsafe fn copy_argument(source: *const u8, buffer: &mut [u8]) -> Option<&[u8]> {
         *byte = next;
     }
     None
-}
-
-fn report(message: &[u8], status: u32) -> u32 {
-    if write_console(message).is_ok() {
-        status
-    } else {
-        1
-    }
 }
 
 #[panic_handler]

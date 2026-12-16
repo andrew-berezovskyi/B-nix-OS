@@ -39,3 +39,29 @@ The D-509 alignment follow-up reran the same pinned checks with exact scale endp
 The independent `crates/bnix-files-path` library validates and normalizes absolute UTF-8 paths for the Files interface. Input is bounded to 4096 bytes and each component to 255 bytes, even if an accepted dot-dot would later remove it. ASCII slash separates components. Duplicate and trailing separators and dot components are removed, dot-dot pops a component, and attempts to pop the root fail. Invalid UTF-8, NUL and relative paths fail explicitly. Component spelling and case are preserved. The lexical policy cannot resolve symbolic links, credentials, mount crossings or access checks. Those operations require the native VFS.
 
 Pinned Rust 1.88.0 under WSL2 passed formatting, four reference tests, strict host and bare-metal Clippy, and a freestanding build for `x86_64-unknown-none` in a disposable standalone copy. All commands exited zero. See `target/apps-a506/validation.log`. Drive and directory operations, persistence, and native QEMU testing remain open. Keep this model limited to lexical presentation and validate actual Files operations through the VFS once native handles are available.
+
+## A-507 Task Monitor sample validation
+
+The independent `crates/bnix-task-monitor` library validates an internal portable snapshot with at most 256 sorted process records. It bounds the exact length and record count and rejects unknown flags, nonzero reserved bytes, duplicate or unordered PIDs and absent metrics with nonzero payloads. Nonzero PID and generation values identify a process across snapshots. CPU and resident memory values are optional and valid zero values remain distinct from missing data.
+
+CPU usage uses checked differences of monotonic wall time and aggregate process runtime and reports basis points of one logical CPU. Multiple simultaneous threads can legitimately exceed 100 percent. Missing metrics, reused PIDs, counter resets and non-increasing timestamps produce no usage value. Wide intermediates preserve exact whole basis points for the full counter range. The caller must use snapshots from the same boot and clock domain.
+
+Pinned Rust 1.88.0 under WSL2 passed formatting, four reference tests, strict host and bare-metal Clippy, and the offline build for `x86_64-unknown-none` from a disposable standalone copy. All commands exited zero. See `target/apps-a507/validation.log`. The record layout is an internal model and does not define a native telemetry ABI. Process discovery, authorization, native counter sourcing, rendering and QEMU evidence remain open. Integrate only after a reviewed kernel or service observation contract exists and verify samples against actual process lifetime and resource accounting.
+
+## A-508 Terminal command recall
+
+The `history` module in `crates/bnix-terminal-model` stores a fixed number of explicitly submitted commands with a per-entry UTF-8 byte cap. It evicts the oldest entry at capacity, ignores adjacent duplicates, and rejects blank, oversized or control-bearing inputs without mutating history or navigation. Older and newer traversal returns text for editing. A caller-owned draft is independent of the ring and the caller is responsible for omitting private commands. No history operation executes a command or accesses persistent storage.
+
+Rust 1.88.0 under WSL2 passed formatting, eight host tests (four new history cases and four prior decoder cases), strict host and freestanding Clippy, and a build for `x86_64-unknown-none` in a standalone copy with Cargo offline. All exited zero. See `target/apps-a508/validation.log`. Wire only accepted native submissions to history, retain the active draft outside the ring, and verify per-session recall and private-command policy in the native Terminal. Native keyboard, shell IO, persistent history and QEMU acceptance remain open.
+
+## A-509 Files pane navigation
+
+The `navigation` module in `crates/bnix-files-path` provides fixed-capacity history for one Files pane. Back and forward first return a candidate path. History moves only after the caller successfully opens the matching directory and confirms the result. Failed or mismatched opens leave the active path unchanged. A new successful visit truncates the forward branch, replaces the oldest entry when full and deduplicates the current path. The path model adds a lexical parent accessor for an Up request.
+
+Pinned Rust 1.88.0 on WSL2 passed formatting, eight host tests (four new), strict host and bare-metal Clippy and the offline freestanding build for `x86_64-unknown-none`. All commands exited zero from a disposable standalone copy. See `target/apps-a509/validation.log`. Native VFS, permission checks, GUI event integration and QEMU verification remain open. Connect each pane to its own history only after the directory-open path is available, then verify failed or denied opens leave the displayed directory and history unchanged.
+
+## A-510 Terminal visible viewport
+
+The `viewport` module in `crates/bnix-terminal-model` consumes allowlisted decoder events into a fixed grid of visible cells. It records per-cell foreground, background and bold attributes, clamps cursor movement, and delays wrapping until another character arrives. Scrolling recycles the oldest row in a fixed ring and preserves the column on line feed. The portable model stores one Unicode scalar per cell. It leaves grapheme width, font shaping, pixel rendering and scrollback to later layers.
+
+Pinned Rust 1.88.0 under WSL2 passed formatting, twelve host tests (four new viewport cases), strict host and target Clippy, and a freestanding `x86_64-unknown-none` build, all with exit zero from a disposable standalone copy. See `target/apps-a510/validation.log`. The Terminal now has a portable viewport between parsed output and the renderer. Native process IO, renderer integration, and guest verification remain open.

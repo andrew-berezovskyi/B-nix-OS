@@ -12,17 +12,20 @@ mod scheduler;
 use self::scheduler::{EnqueueError, ReadyQueue, ThreadId};
 #[cfg(not(test))]
 use super::scheduler;
+#[cfg(test)]
 use core::num::NonZeroU64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Event {
     ChildExited(ThreadId),
+    #[cfg(test)]
     InputReady(NonZeroU64),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Condition {
     Event(Event),
+    #[cfg(any(feature = "vm-test", test))]
     Deadline(u64),
 }
 
@@ -81,6 +84,7 @@ impl<const N: usize> WaitQueue<N> {
     /// Wake the oldest expired waiter. Repeat until no expired entry remains.
     /// Deadlines and now use the same monotonic unit. The caller bounds clock
     /// arithmetic and guarantees that the clock will not wrap within a wait.
+    #[cfg(any(feature = "vm-test", test))]
     pub(crate) fn expire<const M: usize>(
         &mut self,
         now: u64,
@@ -92,6 +96,7 @@ impl<const N: usize> WaitQueue<N> {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn cancel(&mut self, thread: ThreadId) -> bool {
         let Some(index) = self.find(|waiter| waiter.thread == thread) else {
             return false;

@@ -5,6 +5,8 @@ extern crate alloc;
 
 mod arch;
 mod boot;
+#[cfg(feature = "vm-test")]
+mod drivers;
 mod memory;
 mod process;
 
@@ -22,6 +24,7 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
 
     let cpu = arch::cpu::detect().unwrap_or_else(|error| panic!("{error}"));
     let info = boot::inspect(cpu.physical_bits).unwrap_or_else(|error| panic!("{error}"));
+    let multiprocessor = boot::mp::Boot::inspect().unwrap_or_else(|error| panic!("{error}"));
     arch::serial::line(format_args!(
         "BNIX_METADATA uefi64 revision={} hhdm={:#x} regions={} usable={} phys_bits={} virt_bits={} sse2={} xsave={}",
         boot::BASE_REVISION,
@@ -51,7 +54,13 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     // SAFETY: The BSP owns the allocator. Interrupts are disabled and Limine's
     // direct map is still active while the new tables and stack mapping are built.
     let mut tables = unsafe {
-        memory::paging::Tables::install(&info, &mut frames, cpu.physical_bits, limine_rsp)
+        memory::paging::Tables::install(
+            &info,
+            &mut frames,
+            cpu.physical_bits,
+            limine_rsp,
+            &multiprocessor,
+        )
     }
     .unwrap_or_else(|error| panic!("page table install: {error:?}"));
     tables
@@ -81,17 +90,81 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     ));
     let ticks = arch::timer::probe().unwrap_or_else(|error| panic!("{error}"));
     arch::serial::line(format_args!("BNIX_PIT ticks={ticks}"));
-    process::boot_init(&tables, &mut frames, init)
+    process::boot_init(&tables, &mut frames, init, &archive)
         .unwrap_or_else(|error| panic!("native init: {error:?}"));
     arch::serial::line(format_args!("BNIX_PMM_FREE frames={}", frames.available()));
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if let Some(profile) = option_env!("BNIX_VIRTIO_GPT_TEST") {
+            // SAFETY: This one-BSP VM owns the disposable read-only GPT disk,
+            // dedicated downstream apertures and DMA frame for the full probe.
+            unsafe { drivers::pci::probe_hotplug_virtio_gpt(&mut tables, &mut frames, profile) };
+            arch::finish(true);
+        }
+        if option_env!("BNIX_VIRTIO_READ_TEST") == Some("1") {
+            // SAFETY: The isolated one-BSP VM owns the read-only fixture,
+            // dedicated downstream apertures and its disposable DMA frame.
+            unsafe { drivers::pci::probe_hotplug_virtio_read(&mut tables, &mut frames) };
+            arch::finish(true);
+        }
+        if option_env!("BNIX_VIRTIO_MMIO_TEST") == Some("1") {
+            // SAFETY: The dedicated one-BSP VM owns the late-inserted device
+            // and its bridge apertures through the probe's decode lifetime.
+            unsafe { drivers::pci::probe_hotplug_virtio_mmio(&mut tables, &mut frames) };
+            arch::finish(true);
+        }
+        if option_env!("BNIX_PCI_ASSIGN_TEST") == Some("1") {
+            // SAFETY: This single-BSP QEMU fixture sets aside a dedicated
+            // bridge aperture and inserts only the unclaimed test endpoint.
+            unsafe { drivers::pci::probe_hotplug_bar_assignment() };
+            arch::finish(true);
+        }
+        if option_env!("BNIX_PCI_HOTPLUG_TEST") == Some("1") {
+            // SAFETY: The dedicated VM uses a single BSP and an exclusive
+            // root port. The host inserts its read-only fixture after READY.
+            unsafe { drivers::pci::probe_hotplug_bar_sizing() };
+            arch::finish(true);
+        }
+        if option_env!("BNIX_PCI_TEST") == Some("1") {
+            drivers::pci::probe();
+            arch::finish(true);
+        }
+        if arch::ap_ring3::ENABLED {
+            arch::ap_ring3::run_bsp(&tables, &mut frames, &multiprocessor)
+                .unwrap_or_else(|error| panic!("AP Ring 3: {error:?}"));
+            arch::finish(true);
+        }
+        if memory::paging::platform_mmio::PROBE {
+            memory::paging::platform_mmio::run_probe(&mut tables, &mut frames, &multiprocessor)
+                .unwrap_or_else(|error| panic!("scoped MMIO: {error:?}"));
+            arch::finish(true);
+        }
+        if arch::smp_lock_test::ENABLED {
+            arch::smp_lock_test::run_bsp(&multiprocessor)
+                .unwrap_or_else(|error| panic!("SMP IRQ lock: {error}"));
+            arch::finish(true);
+        }
+        if arch::apic::ENABLED {
+            if arch::apic::TLB_TEST {
+                tables
+                    .probe_remote_tlb(&mut frames, &multiprocessor)
+                    .unwrap_or_else(|error| panic!("xAPIC TLB: {error:?}"));
+            } else {
+                arch::apic::run_bsp(&multiprocessor, || Ok(()))
+                    .unwrap_or_else(|error| panic!("xAPIC IPI: {error}"));
+            }
+            arch::finish(true);
+        }
         if option_env!("BNIX_SHELL_TEST") == Some("1") {
             let shell = archive
                 .file("/bin/shell")
                 .expect("initramfs missing /bin/shell");
             process::shell_test::run(&tables, &mut frames, shell);
+            arch::finish(true);
+        }
+        if option_env!("BNIX_NESTED_SYSCALL_TEST") == Some("1") {
+            process::nested_test::run(&tables, &mut frames);
             arch::finish(true);
         }
         if option_env!("BNIX_SPAWN_ARGS_TEST") == Some("1") {

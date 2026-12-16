@@ -1,7 +1,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Incremental UTF-8 and an allowlisted subset of terminal output controls.
+//! Native Terminal stream decoding and local session models.
+
+pub mod history;
+pub mod viewport;
 
 const ESC: u8 = 0x1b;
 const MAX_PARAMETERS: usize = 8;

@@ -25,6 +25,30 @@ pub fn root() -> u64 {
     value & !0xfff
 }
 
+#[cfg(feature = "vm-test")]
+pub(crate) fn strong_uc_pat_slot() -> bool {
+    pat_low().is_some_and(|low| low >> 24 == 0)
+}
+
+#[cfg(feature = "vm-test")]
+pub(crate) fn write_back_pat_slot() -> bool {
+    pat_low().is_some_and(|low| low & 0xff == 6)
+}
+
+#[cfg(feature = "vm-test")]
+fn pat_low() -> Option<u32> {
+    // SAFETY: Long mode provides leaf 1. PAT CPUID support is required before RDMSR.
+    if unsafe { __cpuid(1).edx } & (1 << 16) == 0 {
+        return None;
+    }
+    let low: u32;
+    // SAFETY: CPUID confirmed IA32_PAT support and the current CPU runs at CPL0.
+    unsafe {
+        asm!("rdmsr", in("ecx") 0x277_u32, out("eax") low, out("edx") _, options(nomem, nostack, preserves_flags))
+    };
+    Some(low)
+}
+
 pub fn protections_enabled() -> bool {
     let cr0: u64;
     let low: u32;
@@ -37,7 +61,7 @@ pub fn protections_enabled() -> bool {
 }
 
 /// # Safety
-/// The BSP must be the only active CPU, with maskable interrupts disabled.
+/// The caller owns its CPU and must have maskable interrupts disabled.
 /// The new four-level root must map the live instruction, stack, descriptors,
 /// and fault handlers before CR3 changes. CPUID must have confirmed NX.
 pub unsafe fn activate(root: u64) -> Result<(), &'static str> {

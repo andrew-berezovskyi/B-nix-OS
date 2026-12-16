@@ -64,6 +64,31 @@ impl WindowStack {
         self.focused
     }
 
+    pub(crate) const fn output_extent(&self) -> (u32, u32) {
+        self.output
+    }
+
+    pub(crate) fn invalidate_output(&mut self) {
+        let (width, height) = self.output;
+        self.damage.mark(Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        });
+    }
+
+    pub(crate) fn invalidate_rect(&mut self, bounds: Rect) {
+        self.damage.mark(bounds);
+    }
+
+    /// Mark a window after its software content changes without moving.
+    pub fn invalidate(&mut self, id: WindowId) -> Result<(), StackError> {
+        let index = self.index(id)?;
+        self.mark_visible(self.windows[index]);
+        Ok(())
+    }
+
     /// Conservative output regions to repaint from the scene.
     pub fn damage(&self) -> &[Coverage] {
         self.damage.rectangles()

@@ -35,6 +35,17 @@ cargo xtask test --suite syscalls
 cargo xtask test --suite elf
 cargo xtask test --suite initramfs
 cargo xtask test --suite extended-state
+cargo xtask test --suite nested-syscall
+cargo xtask test --suite pci
+cargo xtask test --suite pci-hotplug
+cargo xtask test --suite pci-assign
+cargo xtask test --suite virtio-mmio
+cargo xtask test --suite smp
+cargo xtask test --suite smp-lock
+cargo xtask test --suite apic-ipi
+cargo xtask test --suite apic-tlb
+cargo xtask test --suite ap-ring3
+cargo xtask test --suite scoped-mmio
 cargo xtask test --suite shell
 cargo xtask test --suite scheduler
 cargo xtask test --suite wakeup
@@ -48,7 +59,7 @@ cargo xtask test --suite spawn
 cargo xtask test --suite spawn-args
 ```
 
-The normal kernel initializes memory, loads `/sbin/init` from the read-only Limine module, observes its successful Ring 3 exit, and stays in HLT after the boot checks. It draws a short indicator when a suitable framebuffer exists. Stop interactive `run` with Ctrl+C. The normal ISO, `initramfs.bnix`, and ELF report are in `target/bnix/normal/`.
+The normal kernel initializes memory and loads `/sbin/init` from the read-only Limine module. Init starts `/bin/shell --interactive` on the COM1 console. Enter `help`, `echo TEXT`, or `exit [STATUS]` at the serial prompt. The input loop uses no local echo. On shell exit, init collects the status, the kernel verifies cleanup and reports `BNIX_BOOT_OK`, and the BSP enters HLT. `BNIX_BOOT_SESSION_READY` marks the earlier point when the shell waits for its first serial byte. Stop QEMU with Ctrl+C. The normal ISO, `initramfs.bnix`, and ELF report are in `target/bnix/normal/`.
 
 The VM runner uses q35/TCG, qemu64, private OVMF VARS, a 25-second timeout per case, and no network. The boot suite runs five cases with one vCPU, five with two vCPUs, and one without VGA, all at 1024 MiB. The exception suite confirms #UD, #DE, injected #DF, and a real push into the BSP stack guard. The guard case requires #DF on IST1 and CR2 within the armed guard range. Passing cases require observed kernel identity, boot metadata, five verified stack guards and the retired Limine stack unmapped, two timer interrupts, the expected framebuffer and fault state, `BNIX_BOOT_OK`, and QEMU exit 33. Exit 35 indicates a kernel test failure.
 
@@ -93,6 +104,28 @@ Each profile writes serial, QEMU, and result logs under `target/bnix/<profile>/`
 
 The extended-state suite boots the same VM-test image with `qemu64` and `max`, each at 256 MiB with one vCPU. It checks reset x87/SSE data and control state, user register patterns across a returning syscall, zero state for a new process after exit and hardware CPL3 #UD, and exact frame recovery. Both guests verify FS/GS selector and base restoration. The `max` guest also verifies distinct nonzero bases through real FSGSBASE instructions and segment memory reads. The runner requires the correct feature status and QEMU exit 33 for both.
 
+The `nested-syscall` suite runs on the same two CPU models. A private probe opens a controlled interrupt window inside the native syscall handler and observes two successive PIT interrupts while the active process CR3 stays installed. The guest checks supervisor CS, the bounds of the full five-word hardware frame on guarded RSP0, separation from the native syscall frame, restored IF and AC policy, and intact register sentinels. Both guests must return through IRETQ, recover their frames and exit 33 without exceptions. The ordinary ELF excludes the probe. Normal syscalls keep maskable interrupts disabled during handling.
+
+The `pci` suite runs two single-BSP `qemu64` guests with a shared VM-test ISO and private OVMF VARS. One attaches a disposable 512-byte read-only raw image as a modern `virtio-blk-pci` function at `00:06.0`. It requires the guest to report `1af4:1042`, header type 0 and the capability-list bit. The control guest leaves that slot empty and requires the explicit absence marker. Both guests exit 33. The probe reads configuration dwords and restores the CF8 selector. Block transfers, BAR sizing, MMIO and DMA are outside this suite.
+
+The `pci-hotplug` suite boots with an empty PCIe root port. After the kernel confirms the downstream slot is empty, the host uses QMP to attach the disposable modern VirtIO block device. The kernel requires bus mastering and decoding to be off, measures implemented 32-bit and 64-bit memory BARs, restores their unassigned values and verifies configuration readback. An empty control VM reaches a bounded absence result. No address is assigned and no DMA or disk transfer occurs in this suite.
+
+The `pci-assign` profile gives the root port separate 1 MiB memory windows for non-prefetchable and prefetchable BARs. On the late-attached fixture, the guest temporarily assigns the 32-bit and 64-bit BARs, checks both programmed addresses and restores the original image while decode and bus mastering stay off. The control profile closes the non-prefetchable window and verifies that assignment is rejected. Both use the same QMP handshake.
+
+The `smp` suite runs the common boot image at 1, 2 and 4 vCPUs on both `qemu64` and `max`, with 256 MiB and private OVMF VARS for each case. It requires one exact pre-readiness summary with the advertised CPU count, the matching number of completed AP workloads and guarded primary stacks, followed by QEMU exit 33. The guest checks each AP's LAPIC ID, stack, descriptors, active CR3 and interrupt state before counting it.
+
+The `smp-lock` suite requires every AP to observe genuine contention against a BSP-owned lock before each CPU performs 256 writes to shared state. It checks per-CPU counts, the known checksum, and restoration of the prior interrupt flag. The tests run at 2 and 4 vCPUs on both CPU models. No allocator or scheduler state is shared in this fixture.
+
+The `apic-ipi` suite boots the dedicated fixed-vector image with 2 and 4 vCPUs on both CPU models. It requires the ordinary AP rendezvous and boot readiness, then an acknowledgement and verified local EOI from each AP. Each AP recognizes the hardware frame before acknowledging and returns to an interrupt-masked state. A kernel-only uncacheable mapping accesses xAPIC registers for this test. The ordinary release omits the IPI gate and handler. TLB invalidation and scheduler IPIs require separate tests.
+
+The `apic-tlb` suite uses the same two CPU models and vCPU counts. The BSP retains both physical frames while APs warm a fixed kernel test address. After the BSP replaces the mapping, each AP observes the old sentinel, invalidates that specific virtual address and observes the new sentinel. Every AP must acknowledge before the BSP releases either frame. The frame counts must match the starting baseline. General-purpose shootdown and concurrent production address-space changes remain outside this profile.
+
+The `ap-ring3` suite uses 2 and 4 vCPUs on both CPU models. One AP enters CPL3 with a private root and writes a witness to its user stack. Its DPL3 test gate validates the hardware frame on the AP's independent guarded RSP0. The BSP checks the witness after the AP restores its kernel root and then recovers all process frames. The probe uses a private completion gate. Scheduling and production syscalls on APs remain separate work.
+
+The `scoped-mmio` suite maps the BSP's hardware-identified xAPIC page and reads its local APIC identity through a supervisor RW/NX UC alias. The probe checks the leaf and revokes the alias before freeing its three private paging-structure frames. Both one-vCPU QEMU guests must report exact frame recovery. The kernel worker also verified that the same image refused the mapping on both two-vCPU CPU profiles.
+
+The `virtio-mmio` suite maps the late-attached device's common capability through the checked supervisor MMIO lease. The guest verifies one queue of size 8 and the `VERSION_1` feature, restores the selector, verifies a bounded reset, disables memory decoding, revokes the mapping and restores the original BARs and free-frame count. Bus mastering stays off throughout this probe. It never submits a VirtIO request.
+
 Portable graphics and storage fixtures continue to run separately from guest tests. Run `cargo test --locked -p bnix-render -p bnix-gui-protocol -p bnix-gpt` and build those packages for `x86_64-unknown-none`. The portable results cover reference pixel composition, damage, frame negotiation and read-only GPT parsing.
 
 The shell profile loads the separate `/bin/shell` executable from the image five times. It matches `echo` and `help` output, an explicit exit status, errors, and exact frame recovery. The scheduler profile uses `max`, 256 MiB and one vCPU. It requires real PIT preemption in each of 16 separately allocated Ring 3 roots, continued sibling completion after an attributed #UD, state preservation including guest AC isolation, and exact cleanup. Both are included in the default regression. The scheduler remains a VM test configuration.
@@ -101,7 +134,7 @@ The wakeup profiles use the same `max` platform. One parks a user continuation w
 
 The sleep profile exercises experimental syscall 2. It checks two blocking calls, six invalid delays, a noncanonical return RSP, peer progress, idle interrupts and cleanup. The ordinary syscall profile tests ENOSYS for call 2.
 
-The production profile boots the ordinary image on `qemu64` and `max` with 256 MiB and one vCPU. The host waits for real init output, scheduler and cleanup markers, and readiness, then stops the idle guest. The `max` CPU must have SMEP and SMAP active. Production tests use no debug-exit device.
+The production profile boots the ordinary image on `qemu64` and `max` with 256 MiB and one vCPU. The guest rejects pre-handshake console reads, reverse messages and a short receive buffer, then delivers the exact 13-byte startup message from init to the shell. The host waits for the blocked console marker and sends `echo tty-ok`, `help`, and `exit 23` in stages based on observed guest output. The verdict requires 27 real console bytes, at least one PIT wake from idle, one blocked parent wait, status 23 and frame recovery. Foreground preemption is separately required in the CPU-bound scheduler suite. The `max` CPU must have SMEP and SMAP active. The host stops the ready guest without a debug-exit device.
 
 Lifecycle and native wait run on both CPU models with 256 MiB. Lifecycle checks private roots, assigned PIDs, orphan adoption, reap authorization and post-fault parent progress. Wait uses the selected image's experimental syscall 3 to park a real Ring 3 parent and resume it with two child statuses. The host verifies a hardware CPL3 #UD, proper error returns, and exact frame recovery. Each positive guest must exit with code 33.
 

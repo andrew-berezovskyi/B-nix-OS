@@ -7,6 +7,10 @@ name = "bnix-abi"
 version = "0.1.0"
 
 [[package]]
+name = "bnix-acpi"
+version = "0.1.0"
+
+[[package]]
 name = "bnix-calculator"
 version = "0.1.0"
 
@@ -42,9 +46,11 @@ name = "bnix-kernel"
 version = "2.0.0-dev"
 dependencies = [
  "bnix-elf",
+ "bnix-gpt",
  "bnix-initramfs",
  "bnix-lifecycle",
  "bnix-memory",
+ "bnix-virtio-pci",
 ]
 
 [[package]]
@@ -76,6 +82,10 @@ version = "0.1.0"
 dependencies = [
  "bnix-runtime",
 ]
+
+[[package]]
+name = "bnix-task-monitor"
+version = "0.1.0"
 
 [[package]]
 name = "bnix-terminal-model"

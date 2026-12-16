@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/bnix-abi",
+    "crates/bnix-acpi",
     "crates/bnix-calculator",
     "crates/bnix-elf",
     "crates/bnix-files-path",
@@ -12,6 +13,7 @@ members = [
     "crates/bnix-preferences",
     "crates/bnix-render",
     "crates/bnix-runtime",
+    "crates/bnix-task-monitor",
     "crates/bnix-terminal-model",
     "crates/bnix-text-buffer",
     "crates/bnix-ui-focus",

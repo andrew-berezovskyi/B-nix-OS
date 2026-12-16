@@ -53,7 +53,6 @@ pub fn probe() -> Result<u64, &'static str> {
     Ok(ticks)
 }
 
-#[cfg(feature = "vm-test")]
 pub(crate) fn scheduled_ticks() -> u64 {
     BNIX_PIT_TICKS.load(Ordering::Relaxed)
 }
@@ -61,14 +60,12 @@ pub(crate) fn scheduled_ticks() -> u64 {
 pub(crate) struct PreemptionTimer(());
 
 impl PreemptionTimer {
-    #[cfg(feature = "vm-test")]
     pub(crate) fn ticks(&self) -> u64 {
         scheduled_ticks()
     }
 
     /// Sleep while the ready queue is empty. The caller owns scheduling state
     /// and checks that queue with interrupts masked before invoking this.
-    #[cfg(feature = "vm-test")]
     pub(crate) fn idle_until_tick(&self) -> u64 {
         assert!(super::paging::interrupts_disabled());
         let before = self.ticks();
@@ -104,4 +101,54 @@ impl Drop for PreemptionTimer {
         pic(0x21, 0xff);
         PIT_OWNED.store(false, Ordering::Release);
     }
+}
+
+#[cfg(feature = "vm-test")]
+#[unsafe(no_mangle)]
+static BNIX_NESTED_IRQ_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "vm-test")]
+#[unsafe(no_mangle)]
+static BNIX_NESTED_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "vm-test")]
+#[unsafe(no_mangle)]
+static BNIX_NESTED_IRQ_FRAME: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "vm-test")]
+#[unsafe(no_mangle)]
+static BNIX_NESTED_IRQ_CS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "vm-test")]
+pub(crate) fn test_nested_syscall_tick(syscall_frame: usize) {
+    use super::{paging, user};
+
+    fn flags() -> u64 {
+        let value: u64;
+        // SAFETY: Read the live flags on this kernel-owned RSP0 stack.
+        unsafe { asm!("pushfq", "pop {}", out(reg) value, options(preserves_flags)) };
+        value
+    }
+
+    const IF_AC: u64 = (1 << 9) | (1 << 18);
+    assert!(PIT_OWNED.load(Ordering::Acquire));
+    assert!(user::on_rsp0(syscall_frame, 20 * size_of::<u64>()));
+    assert_eq!(flags() & IF_AC, 0);
+    let root = paging::root();
+    let before = scheduled_ticks();
+    let recorded = BNIX_NESTED_IRQ_COUNT.load(Ordering::Acquire);
+    assert!(!BNIX_NESTED_IRQ_ARMED.swap(true, Ordering::AcqRel));
+    // SAFETY: The focused guest exclusively owns and has armed PIC IRQ0.
+    // Its installed CPL0 handler only records the frame, counts and
+    // acknowledges the IRQ. No user pointer is accessed while IF is set.
+    // Interrupt shadow closes the HLT race. CLI masks IRQs on resumption.
+    unsafe { asm!("sti", "hlt", "cli") };
+    BNIX_NESTED_IRQ_ARMED.store(false, Ordering::Release);
+    assert_eq!(scheduled_ticks() - before, 1);
+    assert_eq!(BNIX_NESTED_IRQ_COUNT.load(Ordering::Acquire) - recorded, 1);
+    assert_eq!(BNIX_NESTED_IRQ_CS.load(Ordering::Acquire), 0x08);
+    let nested = BNIX_NESTED_IRQ_FRAME.load(Ordering::Acquire) as usize;
+    // Long mode pushes SS and RSP even for an interrupt at the same CPL.
+    const IRQ_FRAME_BYTES: usize = 5 * size_of::<u64>();
+    assert!(user::on_rsp0(nested, IRQ_FRAME_BYTES));
+    assert!(nested + IRQ_FRAME_BYTES <= syscall_frame);
+    assert_eq!(paging::root(), root);
+    assert_eq!(flags() & IF_AC, 0);
 }

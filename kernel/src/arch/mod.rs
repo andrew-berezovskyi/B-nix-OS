@@ -1,11 +1,20 @@
-//! Bootstrap x86-64 HAL. Only the BSP is started.
+//! Bootstrap x86-64 HAL. The BSP owns devices and scheduling.
 
 use core::arch::asm;
 
+#[cfg(feature = "vm-test")]
+pub(crate) mod ap_ring3;
+#[cfg(feature = "vm-test")]
+pub(crate) mod apic;
 pub mod cpu;
 pub mod exceptions;
+#[cfg(feature = "vm-test")]
+mod irq_lock;
+pub(crate) mod mp;
 pub mod paging;
 pub mod serial;
+#[cfg(feature = "vm-test")]
+pub(crate) mod smp_lock_test;
 pub(crate) mod syscall;
 pub mod timer;
 pub(crate) mod user;
@@ -27,7 +36,7 @@ fn in8(port: u16) -> u8 {
 }
 
 pub fn disable_interrupts() {
-    // SAFETY: Executing on the bootstrap processor at CPL0.
+    // SAFETY: Executing at CPL0 on the current processor.
     unsafe { asm!("cli", options(nostack)) };
 }
 

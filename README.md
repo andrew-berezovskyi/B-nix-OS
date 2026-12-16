@@ -44,7 +44,7 @@ flowchart TD
 | Native syscall entry, process exit, and user fault teardown | Verified in QEMU with fixed user payloads |
 | Static ELF64 startup and guarded argument stack | Verified in the focused QEMU loader case |
 | Read-only initramfs and native `/sbin/init` | Verified in QEMU with malformed archive rejection |
-| Native scheduler and process lifecycle | Normal init runs under PIT scheduling. QEMU test profiles cover multiple private processes, parent waits, console reads, IPC and spawning a shell with checked arguments. |
+| Native scheduler and process lifecycle | On the normal image, init launches a separate Ring 3 shell and waits for its exit. The shell accepts `help`, `echo TEXT`, and `exit [STATUS]` over the serial console. QEMU test profiles also cover 16 private processes and bounded IPC. |
 | Native processes, storage, networking and desktop | Planned |
 | Linux and Windows application compatibility | Long-term research |
 
