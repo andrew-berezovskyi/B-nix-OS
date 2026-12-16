@@ -195,16 +195,16 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         parent: Pid,
         tables: &'kernel crate::memory::paging::Tables,
         archive: &bnix_initramfs::Archive<'_>,
-        path: &crate::process::SpawnPath,
+        request: &crate::process::spawn_input::SpawnInput,
         frames: &mut FrameAllocator<'_>,
     ) -> i64 {
         use crate::process::{BAD_ARGUMENT, elf};
 
-        let pathname = path.as_str();
+        let pathname = request.path();
         let Some(image) = archive.file(pathname) else {
             return -2; // ENOENT
         };
-        let task = match elf::load(tables, frames, image, &[pathname.as_bytes()], &[]) {
+        let task = match elf::load(tables, frames, image, request.arguments().as_slice(), &[]) {
             Ok(loaded) => loaded.into_native_task(),
             Err(elf::LoadError::Format(_)) => return -8, // ENOEXEC
             Err(elf::LoadError::Arguments) => return BAD_ARGUMENT,
