@@ -26,6 +26,7 @@ pub enum Profile {
     Initramfs,
     ExtendedState { fsgsbase: bool },
     Shell,
+    Scheduler,
 }
 
 impl Profile {
@@ -43,6 +44,7 @@ impl Profile {
             Self::Initramfs => "initramfs",
             Self::ExtendedState { .. } => "extended-state",
             Self::Shell => "shell",
+            Self::Scheduler => "scheduler",
         }
     }
 
@@ -83,6 +85,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_ELF_TEST")
         .env_remove("BNIX_EXTENDED_TEST")
         .env_remove("BNIX_SHELL_TEST")
+        .env_remove("BNIX_SCHEDULER_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
@@ -113,6 +116,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::Shell) {
         cargo.env("BNIX_SHELL_TEST", "1");
+    }
+    if matches!(profile, Profile::Scheduler) {
+        cargo.env("BNIX_SCHEDULER_TEST", "1");
     }
     run(&mut cargo)?;
     let programs = target_dir.join(TARGET).join("release");
@@ -396,13 +402,19 @@ pub fn test_shell() -> Result {
     test_case(profile, &iso, "shell-256m", 1, true, 256)
 }
 
+pub fn test_scheduler() -> Result {
+    let profile = Profile::Scheduler;
+    let iso = image(profile)?;
+    test_case(profile, &iso, "scheduler-256m", 1, true, 256)
+}
+
 fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory: u32) -> Result {
     let output = profile.output();
     let vars = copy_vars(&output, id)?;
     let serial_path = output.join(format!("{id}.serial.log"));
     let stderr_path = output.join(format!("{id}.qemu.log"));
     let cpu = match profile {
-        Profile::ExtendedState { fsgsbase: true } => "max",
+        Profile::ExtendedState { fsgsbase: true } | Profile::Scheduler => "max",
         Profile::User("address-spaces", _)
         | Profile::Native
         | Profile::Elf
@@ -533,8 +545,10 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
         .copied()
         .filter(|line| line.starts_with("BNIX_EXCEPTION "))
         .collect();
-    if matches!(profile, Profile::Native | Profile::Initramfs)
-        && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
+    if matches!(
+        profile,
+        Profile::Native | Profile::Initramfs | Profile::Shell | Profile::Scheduler
+    ) && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
     {
         return Err("missing SMEP/SMAP evidence".into());
     }
@@ -568,6 +582,13 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
             .and_then(|count| count.parse::<u64>().ok());
         return shell_verdict(after_ready, &exceptions, frames);
+    }
+    if matches!(profile, Profile::Scheduler) {
+        let frames = before_ready
+            .iter()
+            .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
+            .and_then(|count| count.parse::<u64>().ok());
+        return scheduler_verdict(after_ready, &exceptions, frames);
     }
     if let Profile::User(name, fault) = profile {
         if name == "address-spaces" {
@@ -736,6 +757,40 @@ fn shell_verdict(lines: &[&str], exceptions: &[&str], frames: Option<u64>) -> Re
             ]
     {
         return Err("missing shell output, exit statuses or exact resource recovery".into());
+    }
+    Ok(())
+}
+
+fn scheduler_verdict(lines: &[&str], exceptions: &[&str], frames: Option<u64>) -> Result {
+    let frames = frames
+        .filter(|&count| count != 0)
+        .ok_or("missing scheduler frame baseline")?;
+    let [fault] = exceptions else {
+        return Err("scheduler requires exactly one contained user fault".into());
+    };
+    let Some(result) = lines.last().and_then(|line| {
+        line.strip_prefix("BNIX_SCHEDULER_OK tasks=16 exits=15 faults=1 preemptions=")
+    }) else {
+        return Err("missing scheduler verdict".into());
+    };
+    let (counts, tail) = result
+        .split_once(" registers=preserved fpu=preserved tls=preserved ac=isolated roots=distinct ")
+        .ok_or("missing scheduler state-preservation evidence")?;
+    let counters = counts.split_once(" min=").and_then(|(total, minimum)| {
+        Some((total.parse::<u64>().ok()?, minimum.parse::<u64>().ok()?))
+    });
+    if !counters.is_some_and(|(total, minimum)| minimum > 0 && minimum <= total / 16)
+        || tail != format!("frames={frames} restored={frames}")
+        || !fault.starts_with("BNIX_EXCEPTION vector=6 error=0x0 ")
+        || !fault.split_whitespace().any(|field| field == "cs=0x23")
+        || !lines.contains(fault)
+        || lines
+            .iter()
+            .filter(|line| line.starts_with("BNIX_SCHEDULER_OK "))
+            .count()
+            != 1
+    {
+        return Err("missing preemption, contained CPL3 fault or exact frame recovery".into());
     }
     Ok(())
 }
@@ -972,6 +1027,21 @@ mod tests {
             extended_state_verdict(&supervisor_lines, &supervisor_lines[..1], Some(5000), true)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn scheduler_verdict_rejects_unproven_preemption_and_flag_isolation() {
+        let fault = "BNIX_EXCEPTION vector=6 error=0x0 rip=0x400082 cs=0x23";
+        let result = "BNIX_SCHEDULER_OK tasks=16 exits=15 faults=1 preemptions=96 min=6 registers=preserved fpu=preserved tls=preserved ac=isolated roots=distinct frames=5000 restored=5000";
+        assert!(scheduler_verdict(&[fault, result], &[fault], Some(5000)).is_ok());
+        for malformed in [
+            result.replace("min=6", "min=0"),
+            result.replace("min=6", "min=7"),
+            result.replace(" ac=isolated", ""),
+            result.replace("restored=5000", "restored=4999"),
+        ] {
+            assert!(scheduler_verdict(&[fault, &malformed], &[fault], Some(5000)).is_err());
+        }
     }
 
     #[test]

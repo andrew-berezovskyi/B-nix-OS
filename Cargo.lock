@@ -7,6 +7,10 @@ name = "bnix-abi"
 version = "0.1.0"
 
 [[package]]
+name = "bnix-calculator"
+version = "0.1.0"
+
+[[package]]
 name = "bnix-elf"
 version = "0.1.0"
 
@@ -59,6 +63,18 @@ version = "0.1.0"
 dependencies = [
  "bnix-runtime",
 ]
+
+[[package]]
+name = "bnix-ui-focus"
+version = "0.1.0"
+
+[[package]]
+name = "bnix-ui-theme"
+version = "0.1.0"
+
+[[package]]
+name = "bnix-virtio-block"
+version = "0.1.0"
 
 [[package]]
 name = "xtask"

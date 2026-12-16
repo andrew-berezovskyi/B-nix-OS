@@ -170,6 +170,11 @@ bnix_preempt_user:
         push \gpr
     .endr
     cld
+    /* Fail closed if a VM-test IRQ arrives without a continuation owner. */
+    cmp qword ptr [rip + .Lscheduled_frame], 0
+    je .Lpreemption_without_owner
+    cmp qword ptr [rip + .Lscheduled_extended], 0
+    je .Lpreemption_without_owner
     /* A CPL3 interrupt does not clear AC. Preserve it only in the saved
        IRET flags and close the SMAP window before resuming the BSP owner.
        The scheduler arms CPL3 IRQ0 only after verifying SMAP is enabled. */
@@ -188,4 +193,6 @@ bnix_preempt_user:
     mov al, 0x20
     out 0x20, al
     jmp bnix_resume_user_host
+.Lpreemption_without_owner:
+    ud2
 .endif
