@@ -1,9 +1,43 @@
 //! Bounded compositor window order and output-relative hit testing.
 
-use crate::{Coverage, Layout, Rect, damage::Damage};
+use crate::{Coverage, Layout, Rect, Surface, damage::Damage};
 
 pub const MAX_WINDOWS: usize = 32;
 pub const MAX_CLIENTS: usize = 16;
+
+/// Inclusive compositor-approved dimensions for a client resize.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResizeLimits {
+    min: (u32, u32),
+    max: (u32, u32),
+}
+
+impl ResizeLimits {
+    pub fn new(min: (u32, u32), max: (u32, u32)) -> Result<Self, StackError> {
+        if min.0 == 0 || min.1 == 0 || min.0 > max.0 || min.1 > max.1 {
+            return Err(StackError::ResizeLimits);
+        }
+        Ok(Self { min, max })
+    }
+
+    fn allows(self, (width, height): (u32, u32)) -> bool {
+        (self.min.0..=self.max.0).contains(&width) && (self.min.1..=self.max.1).contains(&height)
+    }
+}
+
+/// A one-shot local resize offer for a specific window and bitmap size.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResizeTicket {
+    window: WindowId,
+    serial: u64,
+    size: (u32, u32),
+}
+
+impl ResizeTicket {
+    pub const fn dimensions(self) -> (u32, u32) {
+        self.size
+    }
+}
 
 /// Local identity within one stack. Removed identities are never recycled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,6 +62,9 @@ pub enum StackError {
     CaptureBusy,
     NoCapture,
     PointerCoordinate,
+    ResizeLimits,
+    ResizeFrame,
+    StaleResize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,6 +73,7 @@ pub struct Window {
     pub bounds: Rect,
     pub visible: bool,
     owner: Option<ClientId>,
+    pending_resize: Option<ResizeTicket>,
 }
 
 /// A client-owned window and signed coordinates local to it.
@@ -54,6 +92,7 @@ pub struct WindowStack {
     next_id: u64,
     clients: [Option<ClientId>; MAX_CLIENTS],
     next_client: u64,
+    next_resize: u64,
     focused: Option<WindowId>,
     capture: Option<WindowId>,
     damage: Damage,
@@ -71,6 +110,7 @@ impl WindowStack {
             },
             visible: false,
             owner: None,
+            pending_resize: None,
         };
         Self {
             output: (output.width, output.height),
@@ -79,6 +119,7 @@ impl WindowStack {
             next_id: 1,
             clients: [None; MAX_CLIENTS],
             next_client: 1,
+            next_resize: 1,
             focused: None,
             capture: None,
             damage: Damage::new(output),
@@ -219,6 +260,7 @@ impl WindowStack {
             bounds,
             visible: true,
             owner,
+            pending_resize: None,
         };
         self.count += 1;
         self.damage.mark(bounds);
@@ -248,6 +290,7 @@ impl WindowStack {
         self.update_bounds(index, Rect { x, y, ..bounds })
     }
 
+    /// Direct compositor resize supersedes any pending offer.
     pub fn resize(&mut self, id: WindowId, width: u32, height: u32) -> Result<(), StackError> {
         let index = self.index(id)?;
         let bounds = self.windows[index].bounds;
@@ -258,7 +301,82 @@ impl WindowStack {
                 height,
                 ..bounds
             },
-        )
+        )?;
+        self.windows[index].pending_resize = None;
+        Ok(())
+    }
+
+    /// Offer a resize while retaining the current geometry and damage state.
+    /// An accepted new offer supersedes any prior one for this window.
+    pub fn request_resize(
+        &mut self,
+        client: ClientId,
+        window: WindowId,
+        size: (u32, u32),
+        limits: ResizeLimits,
+    ) -> Result<ResizeTicket, StackError> {
+        self.authorize(client, window)?;
+        if !limits.allows(size) {
+            return Err(StackError::ResizeLimits);
+        }
+        let index = self.index(window)?;
+        let serial = self.next_resize;
+        self.next_resize = serial.checked_add(1).ok_or(StackError::IdentityExhausted)?;
+        let ticket = ResizeTicket {
+            window,
+            serial,
+            size,
+        };
+        self.windows[index].pending_resize = Some(ticket);
+        Ok(ticket)
+    }
+
+    /// Commit only the current offer and an immutable replacement bitmap of
+    /// its exact size. Present that bitmap with the scene after success.
+    pub fn commit_resize(
+        &mut self,
+        client: ClientId,
+        ticket: ResizeTicket,
+        frame: &Surface<'_>,
+    ) -> Result<(), StackError> {
+        self.authorize(client, ticket.window)?;
+        let index = self.index(ticket.window)?;
+        if self.windows[index].pending_resize != Some(ticket) {
+            return Err(StackError::StaleResize);
+        }
+        if (frame.layout.width, frame.layout.height) != ticket.size {
+            return Err(StackError::ResizeFrame);
+        }
+        let (width, height) = ticket.size;
+        let bounds = self.windows[index].bounds;
+        self.update_bounds(
+            index,
+            Rect {
+                width,
+                height,
+                ..bounds
+            },
+        )?;
+        // An equal-size replacement updates content even without geometry damage.
+        if (bounds.width, bounds.height) == ticket.size {
+            self.mark_visible(self.windows[index]);
+        }
+        self.windows[index].pending_resize = None;
+        Ok(())
+    }
+
+    pub fn cancel_resize(
+        &mut self,
+        client: ClientId,
+        ticket: ResizeTicket,
+    ) -> Result<(), StackError> {
+        self.authorize(client, ticket.window)?;
+        let index = self.index(ticket.window)?;
+        if self.windows[index].pending_resize != Some(ticket) {
+            return Err(StackError::StaleResize);
+        }
+        self.windows[index].pending_resize = None;
+        Ok(())
     }
 
     pub fn set_visible(&mut self, id: WindowId, visible: bool) -> Result<(), StackError> {

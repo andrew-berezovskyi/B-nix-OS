@@ -165,3 +165,11 @@ The renderer window stack now grants capture only to the live owner of the topmo
 On WSL2 with pinned Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 37 host tests. Three new cases cover ownership and overlap, capture persistence through raising, hide/close/disconnect, replacement client isolation, compositor-owned hits, and checked signed-coordinate failures. Formatting, strict host and freestanding Clippy, and the locked `x86_64-unknown-none` build all exited 0. See `target/desktop-d518/validation.log`.
 
 This is compositor-local geometry and ownership policy. The session adapter must authenticate requests, supply genuine press events, and update the protocol router so queued deliveries remain generation-fenced. Platform input and QEMU display integration were outside this slice.
+
+## D-519 compositor resize negotiation
+
+The renderer now keeps one pending resize offer per client-owned window. The compositor supplies inclusive nonzero size constraints. A new offer replaces the previous generation, but claiming or cancelling that offer does not change the current geometry or damage. The exact live owner must commit the current ticket with a validated immutable software frame of the requested size. An accepted commit keeps the current window origin, marks old and new bounds, and consumes the ticket. Same-size replacement also marks the content dirty. Direct trusted resize, close and disconnect invalidate prior offers. Counter exhaustion preserves previously issued offers.
+
+On WSL2 with pinned Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 41 host tests. Four new cases verify stale and mismatched proposals, wrong-owner rejection, exact damage only after acceptance, cancellation and teardown, safe counter exhaustion, and pixel recovery when the scene keeps presenting the old frame until the replacement arrives. Formatting, strict host and freestanding Clippy, and the locked `x86_64-unknown-none` build all exited 0. See `target/desktop-d519/validation.log`.
+
+The component is a compositor-local contract. Stable buffer ownership, message delivery and passing the accepted bitmap to the next repaint remain session responsibilities. Native display and QEMU desktop acceptance were not exercised.
