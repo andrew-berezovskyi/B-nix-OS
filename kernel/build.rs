@@ -10,16 +10,30 @@ fn main() {
     if env::var_os("CARGO_FEATURE_VM_TEST").is_none() {
         return;
     }
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../userspace/elf-probe");
+    println!("cargo:rustc-check-cfg=cfg(bnix_ap_elf_fault)");
+    build_probe("elf-probe", "bnix_elf_probe");
+    if env::var_os("BNIX_AP_ELF_FAULT_TEST").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        println!("cargo:rustc-cfg=bnix_ap_elf_fault");
+        build_probe("ap-fault-probe", "bnix_ap_fault_probe");
+    }
+    println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_FAULT_TEST");
+}
+
+fn build_probe(program: &str, crate_name: &str) {
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../userspace")
+        .join(program);
     for file in ["main.rs", "../linker.ld"] {
         println!("cargo:rerun-if-changed={}", source.join(file).display());
     }
-    let executable = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("elf-probe.elf");
+    let executable =
+        PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join(format!("{program}.elf"));
     let status = Command::new(env::var_os("RUSTC").expect("RUSTC"))
         .current_dir(source)
         .args([
             "--edition=2024",
-            "--crate-name=bnix_elf_probe",
+            "--crate-name",
+            crate_name,
             "--target=x86_64-unknown-none",
             "-Cpanic=abort",
             "-Copt-level=s",
