@@ -52,3 +52,6 @@ impl<'kernel> Task<'kernel> {
         result
     }
 }
+
+#[cfg(feature = "vm-test")]
+pub(super) mod processes;
