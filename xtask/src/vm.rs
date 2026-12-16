@@ -64,7 +64,7 @@ pub enum Profile {
     ApWake { hardened: bool },
     ApOwner { hardened: bool },
     ApSyscall { hardened: bool },
-    ApElf { hardened: bool },
+    ApElf { hardened: bool, wake: bool },
     SmpLock { hardened: bool },
     Pci { attached: bool },
     PciHotplug { attached: bool },
@@ -119,7 +119,8 @@ impl Profile {
             Self::ApWake { .. } => "ap-wake",
             Self::ApOwner { .. } => "ap-owner",
             Self::ApSyscall { .. } => "ap-syscall",
-            Self::ApElf { .. } => "ap-elf",
+            Self::ApElf { wake: false, .. } => "ap-elf",
+            Self::ApElf { wake: true, .. } => "ap-elf-wake",
             Self::SmpLock { .. } => "smp-lock",
             Self::Pci { .. } => "pci",
             Self::PciHotplug { .. } => "pci-hotplug",
@@ -211,6 +212,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_AP_OWNERS_TEST")
         .env_remove("BNIX_AP_SYSCALL_TEST")
         .env_remove("BNIX_AP_ELF_TEST")
+        .env_remove("BNIX_AP_ELF_WAKE_TEST")
         .env_remove("BNIX_SMP_LOCK_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
@@ -351,8 +353,15 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     if matches!(profile, Profile::ApSyscall { .. }) {
         cargo.env("BNIX_AP_SYSCALL_TEST", "1");
     }
-    if matches!(profile, Profile::ApElf { .. }) {
-        cargo.env("BNIX_AP_ELF_TEST", "1");
+    if let Profile::ApElf { wake, .. } = profile {
+        cargo.env(
+            if wake {
+                "BNIX_AP_ELF_WAKE_TEST"
+            } else {
+                "BNIX_AP_ELF_TEST"
+            },
+            "1",
+        );
     }
     if matches!(profile, Profile::SmpLock { .. }) {
         cargo.env("BNIX_SMP_LOCK_TEST", "1");
@@ -1014,10 +1023,16 @@ pub fn test_ap_syscall() -> Result {
     )
 }
 
-pub fn test_ap_elf() -> Result {
+pub fn test_ap_elf(wake: bool) -> Result {
     test_apic_pair(
-        Profile::ApElf { hardened: false },
-        Profile::ApElf { hardened: true },
+        Profile::ApElf {
+            hardened: false,
+            wake,
+        },
+        Profile::ApElf {
+            hardened: true,
+            wake,
+        },
     )
 }
 
@@ -1133,7 +1148,7 @@ fn test_case_with_disk(
         | Profile::ApWake { hardened: true }
         | Profile::ApOwner { hardened: true }
         | Profile::ApSyscall { hardened: true }
-        | Profile::ApElf { hardened: true }
+        | Profile::ApElf { hardened: true, .. }
         | Profile::Vfs { hardened: true }
         | Profile::SmpLock { hardened: true }
         | Profile::ScopedMmio { hardened: true } => "max",
@@ -1494,13 +1509,21 @@ fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Resul
                 false,
             )
         }
-        Profile::ApElf { hardened } => {
+        Profile::ApElf { hardened, wake } => {
             hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
-            (
-                "BNIX_AP_ELF_OK ",
-                format!("BNIX_AP_ELF_OK cpus={cpus} ap_slot=1 elf=/bin/shell exit=23 if=masked root=restored frames=restored"),
-                false,
-            )
+            if wake {
+                (
+                    "BNIX_AP_ELF_WAKE_OK ",
+                    format!("BNIX_AP_ELF_WAKE_OK cpus={cpus} ap_slot=1 jobs=2 wakes=2 stale=1 exits=23,29 if=masked roots=restored frames=restored"),
+                    false,
+                )
+            } else {
+                (
+                    "BNIX_AP_ELF_OK ",
+                    format!("BNIX_AP_ELF_OK cpus={cpus} ap_slot=1 elf=/bin/shell exit=23 if=masked root=restored frames=restored"),
+                    false,
+                )
+            }
         }
         Profile::SmpLock { hardened } => {
             hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
@@ -1647,7 +1670,7 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::ApWake { hardened: true }
             | Profile::ApOwner { hardened: true }
             | Profile::ApSyscall { hardened: true }
-            | Profile::ApElf { hardened: true }
+            | Profile::ApElf { hardened: true, .. }
             | Profile::Vfs { hardened: true }
             | Profile::SmpLock { hardened: true }
             | Profile::ScopedMmio { hardened: true }
