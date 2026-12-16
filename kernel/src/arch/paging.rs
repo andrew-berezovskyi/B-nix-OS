@@ -27,16 +27,26 @@ pub fn root() -> u64 {
 
 #[cfg(feature = "vm-test")]
 pub(crate) fn strong_uc_pat_slot() -> bool {
+    pat_low().is_some_and(|low| low >> 24 == 0)
+}
+
+#[cfg(feature = "vm-test")]
+pub(crate) fn write_back_pat_slot() -> bool {
+    pat_low().is_some_and(|low| low & 0xff == 6)
+}
+
+#[cfg(feature = "vm-test")]
+fn pat_low() -> Option<u32> {
     // SAFETY: Long mode provides leaf 1. PAT CPUID support is required before RDMSR.
     if unsafe { __cpuid(1).edx } & (1 << 16) == 0 {
-        return false;
+        return None;
     }
     let low: u32;
     // SAFETY: CPUID confirmed IA32_PAT support and the current CPU runs at CPL0.
     unsafe {
         asm!("rdmsr", in("ecx") 0x277_u32, out("eax") low, out("edx") _, options(nomem, nostack, preserves_flags))
     };
-    (low >> 24) == 0
+    Some(low)
 }
 
 pub fn protections_enabled() -> bool {

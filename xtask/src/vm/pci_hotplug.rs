@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,6 +9,18 @@ use super::{Result, run};
 const READY: &str = "BNIX_PCI_HOTPLUG_READY ";
 const BAR: &str = "BNIX_PCI_HOTPLUG_BAR ";
 const SIZED: &str = "BNIX_PCI_HOTPLUG_SIZED ";
+const BLOCK_BYTES: usize = 512;
+const PROBE_LBA: u64 = 7;
+
+pub(super) fn write_readonly_probe_image(path: &Path) -> Result {
+    let mut disk = fs::File::create(path)?;
+    disk.set_len(2 * 1024 * 1024)?;
+    disk.seek(SeekFrom::Start(PROBE_LBA * BLOCK_BYTES as u64))?;
+    let sector: [u8; BLOCK_BYTES] =
+        core::array::from_fn(|index| (index as u8).wrapping_mul(31).wrapping_add(0x5a));
+    disk.write_all(&sector)?;
+    Ok(())
+}
 
 pub(super) struct Endpoint {
     directory: PathBuf,
@@ -139,6 +152,30 @@ pub(super) fn virtio_mmio_verdict(lines: &[&str], exceptions: &[&str]) -> Result
         return Ok(());
     }
     Err(format!("missing exact VirtIO MMIO and cleanup evidence {expected:?}").into())
+}
+
+pub(super) fn virtio_read_verdict(lines: &[&str], exceptions: &[&str], attached: bool) -> Result {
+    const PREFIX: &str = "BNIX_VIRTIO_READ ";
+    let mut evidence = lines
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with(READY) || line.starts_with(PREFIX));
+    let (bus, target) =
+        ready_target(evidence.next()).ok_or("missing VirtIO disk hotplug readiness")?;
+    let expected = if attached {
+        format!(
+            "{PREFIX}bdf={target} vendor=1af4 device=1042 queue=8 lba={PROBE_LBA} bytes={BLOCK_BYTES} matches=1 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+        )
+    } else {
+        format!("{PREFIX}target=absent bus={bus}")
+    };
+    if exceptions.is_empty()
+        && evidence.next() == Some(expected.as_str())
+        && evidence.next().is_none()
+    {
+        return Ok(());
+    }
+    Err(format!("missing exact VirtIO disk read and cleanup evidence {expected:?}").into())
 }
 
 #[cfg(test)]
