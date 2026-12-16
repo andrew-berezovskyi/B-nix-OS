@@ -67,7 +67,8 @@ fn dispatch() -> Result {
             vm::test_console_read()?;
             vm::test_ipc()?;
             vm::test_spawn()?;
-            vm::test_spawn_args()
+            vm::test_spawn_args()?;
+            vm::test_vfs()
         }
         ["test", "--suite", "boot"] => vm::test(true, false),
         ["test", "--suite", "exceptions"] => vm::test(false, true),
