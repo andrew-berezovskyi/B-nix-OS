@@ -79,11 +79,11 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::serial::line(format_args!(
         "BNIX_INITRAMFS_READY path=/sbin/init mapping=ro-nx"
     ));
+    let ticks = arch::timer::probe().unwrap_or_else(|error| panic!("{error}"));
+    arch::serial::line(format_args!("BNIX_PIT ticks={ticks}"));
     process::boot_init(&tables, &mut frames, init)
         .unwrap_or_else(|error| panic!("native init: {error:?}"));
     arch::serial::line(format_args!("BNIX_PMM_FREE frames={}", frames.available()));
-    let ticks = arch::timer::probe().unwrap_or_else(|error| panic!("{error}"));
-    arch::serial::line(format_args!("BNIX_PIT ticks={ticks}"));
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {

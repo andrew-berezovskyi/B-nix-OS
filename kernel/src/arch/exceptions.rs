@@ -4,7 +4,7 @@ use core::mem::size_of;
 
 use super::{disable_interrupts, finish, serial};
 
-global_asm!(include_str!("vectors.S"), scheduler = const cfg!(feature = "vm-test") as u8);
+global_asm!(include_str!("vectors.S"));
 
 const KERNEL_CODE: u16 = 0x08;
 const DOUBLE_FAULT: usize = 8;

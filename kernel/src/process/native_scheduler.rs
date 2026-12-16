@@ -1,0 +1,54 @@
+//! Single-BSP ownership of a resumable native task and its private root.
+
+use bnix_memory::FrameAllocator;
+
+use crate::{
+    arch::{paging, timer::PreemptionTimer, user::UserContinuation},
+    memory::paging::{Error, space::AddressSpace},
+};
+
+use super::{Outcome, Slice, run_scheduled};
+
+pub(super) struct Task<'kernel> {
+    pub(super) space: AddressSpace<'kernel>,
+    pub(super) continuation: UserContinuation,
+}
+
+impl<'kernel> Task<'kernel> {
+    pub(super) fn new(space: AddressSpace<'kernel>, entry: u64, stack: u64) -> Self {
+        Self {
+            space,
+            continuation: UserContinuation::new(entry, stack),
+        }
+    }
+
+    /// The current boot owner has one runnable task. Switch through real IRQ0
+    /// continuations until termination, then retire its private mappings.
+    pub(super) fn run_boot(
+        mut self,
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<(Outcome, u64), Error> {
+        let root = paging::root();
+        let timer = PreemptionTimer::unmask();
+        let mut preemptions = 0_u64;
+        let result = loop {
+            let slice = run_scheduled(&self.space, &mut self.continuation);
+            assert_eq!(paging::root(), root);
+            assert!(paging::interrupts_disabled());
+            match slice {
+                Ok(Slice::Preempted) => preemptions += 1,
+                Ok(Slice::Terminated(outcome)) => break Ok((outcome, preemptions)),
+                #[cfg(feature = "vm-test")]
+                Ok(Slice::Sleep(_)) => {
+                    break Err(Error::Control(
+                        "boot init cannot use the test sleep operation",
+                    ));
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        drop(timer);
+        self.space.destroy(frames);
+        result
+    }
+}

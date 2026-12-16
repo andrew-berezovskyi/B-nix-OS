@@ -3,13 +3,12 @@
 .balign 8
 .Luser_host_rsp:
     .quad 0
-.if {scheduler}
 .Lscheduled_frame:
     .quad 0
 .Lscheduled_extended:
     .quad 0
-.endif
 
+.if {vm_gate}
 /* The fresh FXSAVE64 image starts with masked exceptions and empty x87 tags.
    All physical x87 and XMM data slots are zero, including empty x87 entries. */
 .section .rodata
@@ -19,6 +18,7 @@
     .zero 22
     .long 0x1f80
     .zero 484
+.endif
 
 .section .text
 .macro save_base msr, offset, area=rsp
@@ -55,6 +55,7 @@
     save_base 0xc0000100, 512
     save_base 0xc0000101, 520
 .endm
+.if {vm_gate}
 .global bnix_enter_user
 bnix_enter_user:
     save_host_context
@@ -93,7 +94,6 @@ bnix_enter_user:
     xor r15d, r15d
     iretq
 
-.if {vm_gate}
 .global bnix_user_gate
 bnix_user_gate:
     cld
@@ -118,10 +118,8 @@ bnix_resume_user_host:
     /* An exit or terminal fault abandons the trap stack and resumes the BSP. */
     mov rsp, [rip + .Luser_host_rsp]
     mov qword ptr [rip + .Luser_host_rsp], 0
-.if {scheduler}
     mov qword ptr [rip + .Lscheduled_frame], 0
     mov qword ptr [rip + .Lscheduled_extended], 0
-.endif
     mov ax, 0x10
     mov ss, ax
     mov ds, ax
@@ -141,7 +139,6 @@ bnix_resume_user_host:
     pop rbp
     ret
 
-.if {scheduler}
 .global bnix_enter_scheduled
 bnix_enter_scheduled:
     /* The owner retains these aligned supervisor objects until this slice returns. */
@@ -172,19 +169,24 @@ bnix_preempt_user:
     cld
     /* A CPL3 interrupt does not clear AC. Preserve it only in the saved
        IRET flags and close the SMAP window before resuming the BSP owner.
-       The scheduler arms CPL3 IRQ0 only after verifying SMAP is enabled. */
-    clac
+       This flag operation works on CPUs without the CLAC instruction. */
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     call .Lsave_scheduled_context
     lock inc qword ptr [rip + BNIX_PIT_TICKS]
     mov al, 0x20
     out 0x20, al
     jmp bnix_resume_user_host
 
+.if {vm_gate}
 .global bnix_suspend_syscall
 bnix_suspend_syscall:
     /* FMASK cleared IF, DF and AC. Dispatch sanitized the complete frame. */
     call .Lsave_scheduled_context
     jmp bnix_resume_user_host
+
+.endif
 
 .Lsave_scheduled_context:
     mov r13, [rip + .Lscheduled_extended]
@@ -198,4 +200,3 @@ bnix_suspend_syscall:
     mov ecx, 20
     rep movsq
     ret
-.endif
