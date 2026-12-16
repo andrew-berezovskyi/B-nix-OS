@@ -64,6 +64,12 @@ pub(crate) fn run(tables: &Tables, frames: &mut FrameAllocator<'_>) {
         let outcome = run_slice(&task.space, &mut task.continuation).unwrap();
         assert_eq!(paging::root(), root);
         assert!(paging::interrupts_disabled());
+        let flags: u64;
+        // SAFETY: Read the live supervisor flags on the restored BSP stack.
+        unsafe {
+            core::arch::asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags));
+        }
+        assert_eq!(flags & (1 << 18), 0, "CPL3 AC leaked into the BSP");
         let Some(outcome) = outcome else {
             preemptions[index] += 1;
             ready.enqueue(id).unwrap();
@@ -96,7 +102,7 @@ pub(crate) fn run(tables: &Tables, frames: &mut FrameAllocator<'_>) {
     assert_eq!((exits, faults), (15, 1));
     assert_eq!(frames.available(), baseline);
     arch::serial::line(format_args!(
-        "BNIX_SCHEDULER_OK tasks=16 exits={exits} faults={faults} preemptions={} min={} registers=preserved fpu=preserved tls=preserved roots=distinct frames={baseline} restored={}",
+        "BNIX_SCHEDULER_OK tasks=16 exits={exits} faults={faults} preemptions={} min={} registers=preserved fpu=preserved tls=preserved ac=isolated roots=distinct frames={baseline} restored={}",
         preemptions.iter().sum::<u64>(),
         preemptions.iter().min().unwrap(),
         frames.available()

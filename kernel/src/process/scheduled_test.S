@@ -15,6 +15,10 @@ bnix_scheduled_start:
     cmp rax, -38
     jne .Lscheduled_failure
 
+    /* Ring 3 may legitimately set AC. Use only naturally aligned operands. */
+    pushfq
+    or qword ptr [rsp], 0x40000
+    popfq
     mov ecx, 20000000
     cmp r12, 16
     jne .Lscheduled_normal
@@ -34,6 +38,10 @@ bnix_scheduled_start:
     jne .Lscheduled_failure
     dec ecx
     jnz .Lscheduled_work
+    pushfq
+    pop rax
+    test eax, 0x40000
+    jz .Lscheduled_failure
     fistp qword ptr [rbx + 16]
     cmp r12, qword ptr [rbx + 16]
     jne .Lscheduled_failure

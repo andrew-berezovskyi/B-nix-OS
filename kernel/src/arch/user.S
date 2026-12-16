@@ -97,6 +97,11 @@ bnix_enter_user:
 .global bnix_user_gate
 bnix_user_gate:
     cld
+    /* The private gate can run on CPUs without CLAC. Keep AC only in
+       the saved IRET frame and close any supervisor access window now. */
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     mov rsi, rdi
     mov rdi, rsp
     /* The aligned TSS.RSP0 top minus the five-word CPU frame is 8 mod 16. */
@@ -165,6 +170,10 @@ bnix_preempt_user:
         push \gpr
     .endr
     cld
+    /* A CPL3 interrupt does not clear AC. Preserve it only in the saved
+       IRET flags and close the SMAP window before resuming the BSP owner.
+       The scheduler arms CPL3 IRQ0 only after verifying SMAP is enabled. */
+    clac
     mov r13, [rip + .Lscheduled_extended]
     fxsave64 [r13]
     mov word ptr [r13 + 528], fs

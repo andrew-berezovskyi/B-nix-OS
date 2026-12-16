@@ -107,6 +107,11 @@ bnix_load_gdt:
 
 .Lexception_common:
     cld
+    /* Hardware entry preserves AC. Clear it before any Rust executes.
+       This encoding also works before SMAP support has been detected. */
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     mov rdi, [rsp]
     mov rsi, [rsp + 8]
     mov rdx, [rsp + 16]
