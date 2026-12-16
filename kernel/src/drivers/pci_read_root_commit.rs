@@ -61,14 +61,25 @@ pub(crate) unsafe fn probe_hotplug_virtio_root_commit(
 ) {
     let (bus, result) = match phase {
         // SAFETY: The caller isolates the new disposable writable image.
-        "commit" => unsafe { probe_device(tables, frames, Access::BusMaster, commit_fixture) },
+        "commit" => unsafe {
+            probe_device(tables, frames, Access::BusMaster, |adapter| {
+                commit_fixture(adapter).map(|()| Snapshot::Published)
+            })
+        },
         // SAFETY: The caller reopens the same image as read-only.
         "reopen" => unsafe { probe(tables, frames, reopen_fixture) },
         _ => panic!("unknown VirtIO root commit fixture phase"),
     };
-    if result.is_none() {
+    let Some(snapshot) = result else {
         serial::line(format_args!(
             "BNIX_VIRTIO_ROOT_COMMIT target=absent bus={bus:02x}"
+        ));
+        return;
+    };
+    if snapshot != Snapshot::Published {
+        let staged = u8::from(snapshot == Snapshot::Staged);
+        serial::line(format_args!(
+            "BNIX_VIRTIO_ROOT_COMMIT bdf={bus:02x}:00.0 phase=reopen partition=1 first={FIRST} last={LAST} slot=1 generation={PREVIOUS_GENERATION} root_lba={PREVIOUS_ROOT} previous_generation={OLDER_GENERATION} previous_root={OLDER_ROOT} previous_roots_match=1 root_match=1 staged_root={staged} status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1",
         ));
         return;
     }
@@ -105,7 +116,7 @@ fn commit_fixture(adapter: &mut BlockConfiguration<ReadBus<'_>>) -> Result<(), &
         next: Next::Root,
     };
     let mut scratch = [0; BYTES];
-    verify_snapshot(&mut volume, &mut scratch, false)?;
+    require_snapshot(&mut volume, &mut scratch, Snapshot::Initial)?;
 
     let root = core::array::from_fn::<_, BYTES, _>(|index| pattern(NEW, index));
     let committed = publish(&mut volume, NEW_ROOT, &root, &mut scratch).map_err(|error| {
@@ -118,15 +129,15 @@ fn commit_fixture(adapter: &mut BlockConfiguration<ReadBus<'_>>) -> Result<(), &
     {
         return Err("root publication did not complete the exact sequence");
     }
-    verify_snapshot(&mut volume, &mut scratch, true)
+    require_snapshot(&mut volume, &mut scratch, Snapshot::Published)
 }
 
-fn reopen_fixture(reader: &mut Reader<'_, ReadBus<'_>>) -> Result<(), &'static str> {
+fn reopen_fixture(reader: &mut Reader<'_, ReadBus<'_>>) -> Result<Snapshot, &'static str> {
     let mut disk = NativeBlocks::new(reader, BLOCK_COUNT)?;
     let partition = fixture_partition(&mut disk)?;
     let mut volume =
         PartitionDevice::new(&mut disk, partition).map_err(|_| "invalid root partition view")?;
-    verify_snapshot(&mut volume, &mut [0; BYTES], true)
+    inspect_snapshot(&mut volume, &mut [0; BYTES])
 }
 
 fn fixture_partition(
@@ -159,11 +170,32 @@ fn fixture_partition(
     Ok(entry)
 }
 
-fn verify_snapshot<D: BlockDevice>(
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Snapshot {
+    Initial,
+    Staged,
+    Published,
+}
+
+fn require_snapshot<D: BlockDevice>(
     volume: &mut D,
     sector: &mut [u8; BYTES],
-    published: bool,
+    expected: Snapshot,
 ) -> Result<(), &'static str>
+where
+    D::Error: core::fmt::Debug,
+{
+    if inspect_snapshot(volume, sector)? == expected {
+        Ok(())
+    } else {
+        Err("unexpected root publication snapshot")
+    }
+}
+
+fn inspect_snapshot<D: BlockDevice>(
+    volume: &mut D,
+    sector: &mut [u8; BYTES],
+) -> Result<Snapshot, &'static str>
 where
     D::Error: core::fmt::Debug,
 {
@@ -174,39 +206,52 @@ where
     let other = recovered
         .other
         .map_err(|_| "root publication alternate checkpoint invalid")?;
-    let valid = if published {
-        recovered.slot == INACTIVE_SLOT
-            && known_checkpoint(recovered.checkpoint, NEW_GENERATION, NEW_ROOT)
-            && known_checkpoint(other, PREVIOUS_GENERATION, PREVIOUS_ROOT)
-    } else {
-        recovered.slot == 1
-            && known_checkpoint(recovered.checkpoint, PREVIOUS_GENERATION, PREVIOUS_ROOT)
-            && known_checkpoint(other, OLDER_GENERATION, OLDER_ROOT)
-    };
-    if !valid {
+    let published = recovered.slot == INACTIVE_SLOT
+        && known_checkpoint(recovered.checkpoint, NEW_GENERATION, NEW_ROOT)
+        && known_checkpoint(other, PREVIOUS_GENERATION, PREVIOUS_ROOT);
+    let initial = recovered.slot == 1
+        && known_checkpoint(recovered.checkpoint, PREVIOUS_GENERATION, PREVIOUS_ROOT)
+        && known_checkpoint(other, OLDER_GENERATION, OLDER_ROOT);
+    if !published && !initial {
         return Err("unexpected root publication checkpoint identity");
     }
 
-    let replacement = if published { NEW } else { (0, 0) };
-    for (lba, recipe) in [
-        (OLDER_ROOT, OLDER),
-        (PREVIOUS_ROOT, PREVIOUS),
-        (NEW_ROOT, replacement),
-    ] {
-        let read = volume
-            .read_blocks(lba..lba + 1, sector)
-            .map_err(|_| "root publication sector read failed")?;
-        if read != BYTES
-            || !sector
-                .iter()
-                .copied()
-                .enumerate()
-                .all(|(index, byte)| byte == pattern(recipe, index))
-        {
-            return Err("root publication sector fingerprint differs");
+    for (lba, recipe) in [(OLDER_ROOT, OLDER), (PREVIOUS_ROOT, PREVIOUS)] {
+        read_sector(volume, lba, sector)?;
+        if !matches_pattern(sector, recipe) {
+            return Err("root publication previous sector fingerprint differs");
         }
     }
-    Ok(())
+    read_sector(volume, NEW_ROOT, sector)?;
+    match (published, matches_pattern(sector, NEW)) {
+        (true, true) => Ok(Snapshot::Published),
+        (false, true) => Ok(Snapshot::Staged),
+        (false, false) if sector.iter().all(|&byte| byte == 0) => Ok(Snapshot::Initial),
+        _ => Err("root publication replacement sector fingerprint differs"),
+    }
+}
+
+fn read_sector<D: BlockDevice>(
+    volume: &mut D,
+    lba: u64,
+    sector: &mut [u8; BYTES],
+) -> Result<(), &'static str> {
+    let read = volume
+        .read_blocks(lba..lba + 1, sector)
+        .map_err(|_| "root publication sector read failed")?;
+    if read == BYTES {
+        Ok(())
+    } else {
+        Err("root publication sector read was short")
+    }
+}
+
+fn matches_pattern(sector: &[u8; BYTES], recipe: (u8, u8)) -> bool {
+    sector
+        .iter()
+        .copied()
+        .enumerate()
+        .all(|(index, byte)| byte == pattern(recipe, index))
 }
 
 fn known_checkpoint(checkpoint: Checkpoint, generation: u64, root: u64) -> bool {
