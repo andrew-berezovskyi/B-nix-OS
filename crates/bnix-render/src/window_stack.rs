@@ -1,6 +1,6 @@
 //! Bounded compositor window order and output-relative hit testing.
 
-use crate::{Coverage, Layout, Rect};
+use crate::{Coverage, Layout, Rect, damage::Damage};
 
 pub const MAX_WINDOWS: usize = 32;
 
@@ -30,6 +30,7 @@ pub struct WindowStack {
     count: usize,
     next_id: u64,
     focused: Option<WindowId>,
+    damage: Damage,
 }
 
 impl WindowStack {
@@ -50,6 +51,7 @@ impl WindowStack {
             count: 0,
             next_id: 1,
             focused: None,
+            damage: Damage::new(output),
         }
     }
 
@@ -60,6 +62,16 @@ impl WindowStack {
 
     pub const fn focused(&self) -> Option<WindowId> {
         self.focused
+    }
+
+    /// Conservative output regions to repaint from the scene.
+    pub fn damage(&self) -> &[Coverage] {
+        self.damage.rectangles()
+    }
+
+    /// Clear accumulated regions after successful presentation.
+    pub fn clear_damage(&mut self) {
+        self.damage.clear();
     }
 
     pub fn insert(&mut self, bounds: Rect) -> Result<WindowId, StackError> {
@@ -80,6 +92,7 @@ impl WindowStack {
             visible: true,
         };
         self.count += 1;
+        self.damage.mark(bounds);
         if self.focused.is_none() {
             self.focused = Some(id);
         }
@@ -92,35 +105,53 @@ impl WindowStack {
         if !self.windows[index].visible {
             return Err(StackError::Hidden);
         }
-        self.windows[index..self.count].rotate_left(1);
-        self.focused = Some(id);
+        if index + 1 != self.count {
+            self.damage.mark(self.windows[index].bounds);
+            self.windows[index..self.count].rotate_left(1);
+        }
+        self.set_focus(Some(id));
         Ok(())
     }
 
     pub fn move_to(&mut self, id: WindowId, x: i32, y: i32) -> Result<(), StackError> {
         let index = self.index(id)?;
-        let bounds = &mut self.windows[index].bounds;
-        bounds.x = x;
-        bounds.y = y;
-        Ok(())
+        let bounds = self.windows[index].bounds;
+        self.update_bounds(index, Rect { x, y, ..bounds })
+    }
+
+    pub fn resize(&mut self, id: WindowId, width: u32, height: u32) -> Result<(), StackError> {
+        let index = self.index(id)?;
+        let bounds = self.windows[index].bounds;
+        self.update_bounds(
+            index,
+            Rect {
+                width,
+                height,
+                ..bounds
+            },
+        )
     }
 
     pub fn set_visible(&mut self, id: WindowId, visible: bool) -> Result<(), StackError> {
         let index = self.index(id)?;
-        self.windows[index].visible = visible;
-        if self.focused == Some(id) && !visible {
-            self.focused = None;
+        let window = &mut self.windows[index];
+        if window.visible == visible {
+            return Ok(());
         }
-        self.restore_focus();
+        self.damage.mark(window.bounds);
+        window.visible = visible;
+        if self.focused == Some(id) && !visible || self.focused.is_none() {
+            self.restore_focus();
+        }
         Ok(())
     }
 
     pub fn close(&mut self, id: WindowId) -> Result<(), StackError> {
         let index = self.index(id)?;
+        self.mark_visible(self.windows[index]);
         self.windows.copy_within(index + 1..self.count, index);
         self.count -= 1;
         if self.focused == Some(id) {
-            self.focused = None;
             self.restore_focus();
         }
         Ok(())
@@ -154,14 +185,42 @@ impl WindowStack {
             .ok_or(StackError::Unknown)
     }
 
+    fn update_bounds(&mut self, index: usize, bounds: Rect) -> Result<(), StackError> {
+        if bounds.width == 0 || bounds.height == 0 {
+            return Err(StackError::EmptyBounds);
+        }
+        let window = &mut self.windows[index];
+        if window.bounds != bounds && window.visible {
+            self.damage.mark_transition(window.bounds, bounds);
+        }
+        window.bounds = bounds;
+        Ok(())
+    }
+
+    fn mark_visible(&mut self, window: Window) {
+        if window.visible {
+            self.damage.mark(window.bounds);
+        }
+    }
+
     fn restore_focus(&mut self) {
-        if self.focused.is_none() {
-            self.focused = self
-                .windows()
-                .iter()
-                .rev()
-                .find(|window| window.visible)
-                .map(|window| window.id);
+        let next = self
+            .windows()
+            .iter()
+            .rev()
+            .find(|window| window.visible)
+            .map(|window| window.id);
+        self.set_focus(next);
+    }
+
+    fn set_focus(&mut self, next: Option<WindowId>) {
+        if self.focused != next {
+            for id in [self.focused, next].into_iter().flatten() {
+                if let Ok(index) = self.index(id) {
+                    self.mark_visible(self.windows[index]);
+                }
+            }
+            self.focused = next;
         }
     }
 
