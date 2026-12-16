@@ -5,12 +5,13 @@ edition = "2024"
 publish = false
 
 [features]
-vm-test = []
+vm-test = ["dep:bnix-lifecycle"]
 
 [dependencies]
 bnix-elf = { path = "../crates/bnix-elf" }
 bnix-initramfs = { path = "../crates/bnix-initramfs" }
 bnix-memory = { path = "../crates/bnix-memory" }
+bnix-lifecycle = { path = "../crates/bnix-lifecycle", optional = true }
 
 [[bin]]
 name = "bnix-kernel"

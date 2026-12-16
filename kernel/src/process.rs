@@ -22,6 +22,8 @@ use crate::memory::paging::{Error, Tables, space::AddressSpace};
 pub(crate) mod elf;
 #[cfg(feature = "vm-test")]
 pub(crate) mod extended_test;
+#[cfg(feature = "vm-test")]
+pub(crate) mod lifecycle_test;
 mod native_scheduler;
 #[cfg(feature = "vm-test")]
 pub(crate) mod scheduled_test;
