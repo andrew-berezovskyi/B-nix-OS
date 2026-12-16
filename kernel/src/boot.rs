@@ -7,6 +7,8 @@ use core::ptr::{addr_of, read_volatile};
 use bnix_memory::FRAME_BYTES;
 
 mod framebuffer;
+#[cfg(feature = "vm-test")]
+mod memory_map_policy;
 pub(crate) mod mp;
 
 pub const BASE_REVISION: u64 = 3;
@@ -226,7 +228,13 @@ impl Info {
                 .map
                 .region(index)
                 .expect("validated immutable Limine entry");
-            region.base >= end || region.base + region.length <= physical || region.kind == 2
+            memory_map_policy::permits(
+                region.base,
+                region.base + region.length,
+                region.kind,
+                physical,
+                end,
+            )
         });
         admitted.then_some(BootMmioPage(physical))
     }
