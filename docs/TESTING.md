@@ -118,6 +118,10 @@ When QEMU closes the QMP socket before acknowledging a fully sent `device_add`, 
 
 `cargo xtask test --suite ap-queue` covers `qemu64` and `max` at 2 and 4 vCPUs. One hardware IPI wakes the target AP, which runs two independent CPL3 jobs with distinct roots, verifies kernel state after each return, then acknowledges cleanup.
 
+`cargo xtask test --suite ap-stress` repeats the AP handoff at 2, 4 and 8 vCPUs on both CPU models. It rotates through all available APs and checks an independent FS-relative TLS input and live XMM0 witness for each of two native jobs per AP. Both the AP transaction and kernel-only cleanup must complete before the BSP reclaims either process root.
+
+`cargo xtask test --suite virtio-fat32` builds a disposable 36 MiB GPT/ESP image with a fragmented 1,101-byte short-name file. One real guest compares every byte and checks the unused output tail. The other rejects an inconsistent mirrored FAT entry before copying any payload. Both guests verify reset, PCI decode, BAR restoration, scoped MMIO teardown and frame recovery.
+
 The `smp` suite runs the common boot image at 1, 2 and 4 vCPUs on both `qemu64` and `max`, with 256 MiB and private OVMF VARS for each case. It requires one exact pre-readiness summary with the advertised CPU count, the matching number of completed AP workloads and guarded primary stacks, followed by QEMU exit 33. The guest checks each AP's LAPIC ID, stack, descriptors, active CR3 and interrupt state before counting it.
 
 The `smp-lock` suite requires every AP to observe genuine contention against a BSP-owned lock before each CPU performs 256 writes to shared state. It checks per-CPU counts, the known checksum, and restoration of the prior interrupt flag. The tests run at 2 and 4 vCPUs on both CPU models. No allocator or scheduler state is shared in this fixture.
