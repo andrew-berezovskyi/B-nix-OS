@@ -54,20 +54,8 @@ pub(super) fn verdict(after_ready: &[&str], exceptions: &[&str], attached: bool)
             .iter()
             .any(|prefix| line.starts_with(prefix))
     });
-    let ready = evidence
-        .next()
-        .and_then(|line| line.strip_prefix(READY))
-        .and_then(|line| line.strip_prefix("bridge=00:06.0 bus="))
-        .ok_or("missing empty root port readiness")?;
-    let (bus, target) = ready
-        .split_once(" target=")
-        .ok_or("missing hotplug target")?;
-    if bus.len() != 2
-        || !u8::from_str_radix(bus, 16).is_ok_and(|value| value > 0)
-        || target != format!("{bus}:00.0")
-    {
-        return Err("invalid hotplug bridge or target bus".into());
-    }
+    let (bus, target) =
+        ready_target(evidence.next()).ok_or("missing valid empty root port readiness")?;
     let mut counts = [0u8; 2];
     let mut occupied = 0u8;
     let mut lines = evidence.peekable();
@@ -111,4 +99,19 @@ pub(super) fn verdict(after_ready: &[&str], exceptions: &[&str], attached: bool)
         return Err(format!("missing exact hotplug BAR result {expected:?}").into());
     }
     Ok(())
+}
+
+pub(super) fn ready_target(line: Option<&str>) -> Option<(&str, &str)> {
+    let ready = line?
+        .strip_prefix(READY)?
+        .strip_prefix("bridge=00:06.0 bus=")?;
+    let (bus, target) = ready.split_once(" target=")?;
+    if bus.len() == 2
+        && u8::from_str_radix(bus, 16).is_ok_and(|value| value > 0)
+        && target == format!("{bus}:00.0")
+    {
+        Some((bus, target))
+    } else {
+        None
+    }
 }

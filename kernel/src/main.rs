@@ -96,6 +96,12 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if option_env!("BNIX_PCI_ASSIGN_TEST") == Some("1") {
+            // SAFETY: This single-BSP QEMU fixture sets aside a dedicated
+            // bridge aperture and inserts only the unclaimed test endpoint.
+            unsafe { drivers::pci::probe_hotplug_bar_assignment() };
+            arch::finish(true);
+        }
         if option_env!("BNIX_PCI_HOTPLUG_TEST") == Some("1") {
             // SAFETY: The dedicated VM uses a single BSP and an exclusive
             // root port. The host inserts its read-only fixture after READY.

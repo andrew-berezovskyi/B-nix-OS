@@ -935,6 +935,7 @@ struct SizingFixture {
     masks: [u32; 6],
     reject_disable: bool,
     reject_restore: Option<u8>,
+    reject_assignment: Option<u8>,
     events: std::vec::Vec<SizingEvent>,
 }
 
@@ -949,6 +950,7 @@ impl SizingFixture {
             masks: [0, 0xffff_f000, 0, 0, 0xffff_c00c, u32::MAX],
             reject_disable: false,
             reject_restore: None,
+            reject_assignment: None,
             events: std::vec::Vec::new(),
         }
     }
@@ -981,6 +983,9 @@ impl SizingIo for SizingFixture {
     fn write_bar_word(&mut self, slot: u8, value: u32) {
         assert_eq!(self.command & 7, 0);
         self.events.push(SizingEvent::WriteBar(slot, value));
+        if self.reject_assignment == Some(slot) && value != self.initial[usize::from(slot)] {
+            return;
+        }
         if value == u32::MAX || self.reject_restore != Some(slot) {
             self.words[usize::from(slot)] = value;
         }
@@ -1084,14 +1089,16 @@ fn sizes_fresh_unassigned_memory_without_assigning_or_touching_io() {
         sized[1],
         Some(MemoryBarSize {
             width: Width::Bits32,
-            bytes: 4096
+            bytes: 4096,
+            prefetchable: false
         })
     );
     assert_eq!(
         sized[4],
         Some(MemoryBarSize {
             width: Width::Bits64,
-            bytes: 16384
+            bytes: 16384,
+            prefetchable: true
         })
     );
     for slot in [0, 2, 3, 5] {
@@ -1220,4 +1227,154 @@ fn bridge_preserves_upper_address_bits_and_rejects_width_mismatch_or_wrap() {
     );
     config[14] = 0;
     assert_eq!(crate::bridge::decode(&config), Err(BridgeError::Header));
+}
+
+use crate::bar::{
+    MemoryBarSize,
+    assignment::{self, Error as PlacementError, Placement},
+};
+
+fn unassigned_fixture(words: [u32; 6]) -> SizingFixture {
+    let mut fixture = SizingFixture::new();
+    fixture.command = 0;
+    fixture.words = words;
+    fixture.initial = words;
+    fixture
+}
+
+#[test]
+fn places_aligned_bars_by_type_and_restores_the_whole_configuration() {
+    let words = [0, 0, 0, 0, 12, 0];
+    let config = assigned(words);
+    let bridge =
+        crate::bridge::decode(&bridge_fixture(7, [0x8000_8000, 0x0001_0001, 0xc0, 0xc0])).unwrap();
+    let mut sizes = [None; 6];
+    sizes[0] = Some(MemoryBarSize {
+        width: Width::Bits32,
+        prefetchable: false,
+        bytes: 4096,
+    });
+    sizes[1] = Some(MemoryBarSize {
+        width: Width::Bits32,
+        prefetchable: false,
+        bytes: 65536,
+    });
+    sizes[4] = Some(MemoryBarSize {
+        width: Width::Bits64,
+        prefetchable: true,
+        bytes: 16384,
+    });
+    let mut fixture = unassigned_fixture(words);
+    let placed = assignment::verify_temporary(&mut fixture, &config, sizes, bridge).unwrap();
+    assert_eq!(
+        placed[1],
+        Some(Placement {
+            base: 0x8000_0000,
+            end: 0x8001_0000,
+            width: Width::Bits32
+        })
+    );
+    assert_eq!(
+        placed[0],
+        Some(Placement {
+            base: 0x8001_0000,
+            end: 0x8001_1000,
+            width: Width::Bits32
+        })
+    );
+    assert_eq!(
+        placed[4],
+        Some(Placement {
+            base: 0xc0_0000_0000,
+            end: 0xc0_0000_4000,
+            width: Width::Bits64
+        })
+    );
+    assert_eq!(placed[5], None);
+    assert_eq!(fixture.words, words);
+    assert_eq!(fixture.command, 0);
+    assert!(fixture.events.contains(&SizingEvent::WriteBar(5, 0xc0)));
+    assert!(fixture.events.contains(&SizingEvent::WriteBar(5, 0)));
+    assert!(
+        !fixture
+            .events
+            .iter()
+            .any(|event| matches!(event, SizingEvent::WriteCommand(_)))
+    );
+}
+
+#[test]
+fn rejects_closed_overfilled_or_wrong_class_windows_without_assignment_writes() {
+    let words = [0, 0, 0, 0, 12, 0];
+    let config = assigned(words);
+    let mut fixture = unassigned_fixture(words);
+    let mut sizes = [None; 6];
+    sizes[1] = Some(MemoryBarSize {
+        width: Width::Bits32,
+        prefetchable: false,
+        bytes: 2 << 20,
+    });
+    let closed =
+        crate::bridge::decode(&bridge_fixture(7, [0x0000_fff0, 0x0001_0001, 0xc0, 0xc0])).unwrap();
+    assert_eq!(
+        assignment::verify_temporary(&mut fixture, &config, sizes, closed),
+        Err(PlacementError::WindowUnavailable {
+            prefetchable: false
+        })
+    );
+    let small =
+        crate::bridge::decode(&bridge_fixture(7, [0x8000_8000, 0x0001_0001, 0xc0, 0xc0])).unwrap();
+    assert_eq!(
+        assignment::verify_temporary(&mut fixture, &config, sizes, small),
+        Err(PlacementError::OutsideWindow { slot: 1 })
+    );
+    sizes[1].as_mut().unwrap().prefetchable = true;
+    assert_eq!(
+        assignment::verify_temporary(&mut fixture, &config, sizes, small),
+        Err(PlacementError::InvalidSize { slot: 1 })
+    );
+    sizes[1] = None;
+    sizes[5] = Some(MemoryBarSize {
+        width: Width::Bits32,
+        prefetchable: false,
+        bytes: 4096,
+    });
+    assert_eq!(
+        assignment::verify_temporary(&mut fixture, &config, sizes, small),
+        Err(PlacementError::InvalidSize { slot: 5 })
+    );
+    assert!(fixture.events.is_empty());
+}
+
+#[test]
+fn restores_after_partial_64_bit_assignment_readback_failure() {
+    let words = [0, 0, 0, 0, 12, 0];
+    let config = assigned(words);
+    let mut fixture = unassigned_fixture(words);
+    fixture.reject_assignment = Some(5);
+    let mut sizes = [None; 6];
+    sizes[1] = Some(MemoryBarSize {
+        width: Width::Bits32,
+        prefetchable: false,
+        bytes: 4096,
+    });
+    sizes[4] = Some(MemoryBarSize {
+        width: Width::Bits64,
+        prefetchable: true,
+        bytes: 16384,
+    });
+    let bridge =
+        crate::bridge::decode(&bridge_fixture(7, [0x8000_8000, 0x0001_0001, 0xc0, 0xc0])).unwrap();
+    assert_eq!(
+        assignment::verify_temporary(&mut fixture, &config, sizes, bridge),
+        Err(PlacementError::Readback { slot: 5 })
+    );
+    assert_eq!(fixture.words, words);
+    assert_eq!(fixture.command, 0);
+    assert!(
+        fixture
+            .events
+            .contains(&SizingEvent::WriteBar(1, 0x8000_0000))
+    );
+    assert!(fixture.events.contains(&SizingEvent::WriteBar(1, 0)));
 }

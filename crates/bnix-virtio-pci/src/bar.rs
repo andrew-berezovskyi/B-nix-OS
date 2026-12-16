@@ -2,6 +2,8 @@
 
 use core::ops::Range;
 
+pub mod assignment;
+
 const BAR_START: usize = 0x10;
 const BAR_COUNT: usize = 6;
 
@@ -184,6 +186,7 @@ pub fn size_memory(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryBarSize {
     pub width: Width,
+    pub prefetchable: bool,
     pub bytes: u64,
 }
 
@@ -198,6 +201,7 @@ pub fn size_unassigned_memory(
             bar.map(|extent| MemoryBarSize {
                 width: extent.assignment.width,
                 bytes: extent.bytes,
+                prefetchable: extent.assignment.prefetchable,
             })
         })
     })
