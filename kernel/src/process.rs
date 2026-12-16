@@ -46,6 +46,8 @@ mod spawn_input;
 pub(crate) mod spawn_test;
 #[cfg(feature = "vm-test")]
 pub(crate) mod test;
+#[cfg(feature = "vm-test")]
+pub(crate) mod vfs_test;
 mod wait_queue;
 #[cfg(feature = "vm-test")]
 pub(crate) mod wait_test;

@@ -156,6 +156,10 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
             }
             arch::finish(true);
         }
+        if option_env!("BNIX_VFS_TEST") == Some("1") {
+            process::vfs_test::run(&tables, &mut frames, &archive);
+            arch::finish(true);
+        }
         if option_env!("BNIX_SHELL_TEST") == Some("1") {
             let shell = archive
                 .file("/bin/shell")
