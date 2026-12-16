@@ -31,12 +31,14 @@ jobs:
         run: |
           cargo fmt --all -- --check
           rustfmt --edition 2024 --check userspace/elf-probe/main.rs
-          cargo clippy --locked -p bnix-memory -p bnix-elf -p bnix-initramfs --all-targets -- -D warnings
+          cargo clippy --locked -p bnix-memory -p bnix-elf -p bnix-initramfs -p bnix-render --all-targets -- -D warnings
+          cargo clippy --locked -p bnix-gpt --all-targets -- -D warnings
+          cargo clippy --locked -p bnix-render -p bnix-gpt --target x86_64-unknown-none -- -D warnings
           cargo clippy --locked -p xtask --all-targets -- -D warnings
           cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none -- -D warnings
           cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features vm-test -- -D warnings
           cargo clippy --locked -p bnix-init --target x86_64-unknown-none -- -D warnings
-          cargo test --locked -p bnix-memory -p bnix-elf -p bnix-initramfs -p xtask
+          cargo test --locked -p bnix-memory -p bnix-elf -p bnix-initramfs -p bnix-render -p bnix-gpt -p xtask
       - name: Verify inputs and rebuild UEFI image
         run: |
           cargo xtask fetch
