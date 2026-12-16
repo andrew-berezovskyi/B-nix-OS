@@ -116,13 +116,14 @@ pub(crate) fn run(tables: &Tables, frames: &mut FrameAllocator<'_>) {
                 }
                 ready.enqueue(id).unwrap();
             }
-            Slice::Sleep(deadline) => {
+            Slice::Blocked(Blocking::Sleep(deadline)) => {
                 assert!(!woken[index]);
                 assert_eq!(deadline, timer.ticks() + DELAYS[index]);
                 deadlines[index] = Some((deadline, progress(task)));
                 waits.block(id, Condition::Deadline(deadline)).unwrap();
                 slept += 1;
             }
+            Slice::Blocked(Blocking::Wait { .. }) => panic!("unexpected child wait"),
             Slice::Terminated(outcome) => {
                 assert!(woken[index]);
                 assert_eq!(outcome, Outcome::Exited(id.get() as u32));

@@ -39,9 +39,9 @@ impl<'kernel> Task<'kernel> {
                 Ok(Slice::Preempted) => preemptions += 1,
                 Ok(Slice::Terminated(outcome)) => break Ok((outcome, preemptions)),
                 #[cfg(feature = "vm-test")]
-                Ok(Slice::Sleep(_)) => {
+                Ok(Slice::Blocked(_)) => {
                     break Err(Error::Control(
-                        "boot init cannot use the test sleep operation",
+                        "boot init cannot use test blocking operations",
                     ));
                 }
                 Err(error) => break Err(error),

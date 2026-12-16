@@ -94,6 +94,10 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
             process::shell_test::run(&tables, &mut frames, shell);
             arch::finish(true);
         }
+        if option_env!("BNIX_WAIT_TEST") == Some("1") {
+            process::wait_test::run(&tables, &mut frames);
+            arch::finish(true);
+        }
         if option_env!("BNIX_LIFECYCLE_TEST") == Some("1") {
             process::lifecycle_test::run(&tables, &mut frames);
             arch::finish(true);

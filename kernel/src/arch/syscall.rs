@@ -40,6 +40,7 @@ pub(crate) struct Frame {
 
 const _: () = {
     assert!(size_of::<Frame>() == 20 * size_of::<u64>());
+    assert!(core::mem::offset_of!(Frame, rax) == 14 * size_of::<u64>());
     assert!(core::mem::offset_of!(Frame, ip) == 15 * size_of::<u64>());
     assert!(core::mem::offset_of!(Frame, sp) == 18 * size_of::<u64>());
 };

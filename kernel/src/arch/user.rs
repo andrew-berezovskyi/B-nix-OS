@@ -133,6 +133,13 @@ impl UserContinuation {
         }
     }
 
+    #[cfg(feature = "vm-test")]
+    pub(crate) fn set_syscall_result(&mut self, result: i64) {
+        // The architectural frame stores RAX immediately before the five
+        // IRET words. Only a blocked syscall owner sets this result.
+        self.frame[14] = result as u64;
+    }
+
     pub(crate) fn ip_sp(&self) -> (u64, u64) {
         (self.frame[15], self.frame[18])
     }
