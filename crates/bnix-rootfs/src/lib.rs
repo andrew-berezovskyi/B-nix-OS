@@ -3,6 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod space;
+
 use bnix_gpt::{Geometry, block::BlockDevice};
 use bnix_initramfs::crc32;
 use core::num::NonZeroU64;
