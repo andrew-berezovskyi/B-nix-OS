@@ -1,10 +1,22 @@
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{Profile, READY, Result, TIMEOUT, copy_vars, image, qemu};
+
+const BLOCKED: &str = "BNIX_BOOT_SESSION_READY console=blocked";
+const IPC_DELIVERED: &str = "BNIX_BOOT_IPC delivered=1 bytes=13";
+const IPC_READY: &str = "shell: init channel ready";
+const ECHO: &str = "tty-ok";
+const HELP: &str = "commands: help, echo TEXT, exit [STATUS]";
+const COMMANDS: [(&str, &[u8]); 3] = [
+    (BLOCKED, b"echo tty-ok\r\n"),
+    (ECHO, b"help\r\n"),
+    (HELP, b"exit 23\r"),
+];
 
 pub(crate) fn smoke() -> Result {
     let iso = image(Profile::Normal)?;
@@ -22,12 +34,17 @@ fn boot_case(iso: &Path, cpu: &str) -> Result {
     let stderr_path = output.join(format!("{id}.qemu.log"));
     let mut guest = qemu(iso, &vars, 256, 1, true, cpu)
         .args(["-serial", "stdio"])
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(File::create(&serial_path)?)
         .stderr(File::create(&stderr_path)?)
         .spawn()?;
     let started = Instant::now();
     let result = (|| {
+        let mut input = guest
+            .stdin
+            .take()
+            .ok_or("missing production serial input")?;
+        let mut sent = 0;
         loop {
             let bytes = fs::read(&serial_path)?;
             let log = String::from_utf8_lossy(&bytes);
@@ -39,7 +56,17 @@ fn boot_case(iso: &Path, cpu: &str) -> Result {
                     format!("production guest exited before stop request ({status})").into(),
                 );
             }
+            if let Some((required, command)) = COMMANDS.get(sent) {
+                if log.lines().any(|line| line == *required) {
+                    input.write_all(command)?;
+                    input.flush()?;
+                    sent += 1;
+                }
+            }
             if log.lines().any(|line| line == READY) {
+                if sent != COMMANDS.len() {
+                    return Err("production guest completed before all CLI input".into());
+                }
                 return ready_verdict(&log, cpu == "max");
             }
             if started.elapsed() >= TIMEOUT {
@@ -65,13 +92,35 @@ fn boot_case(iso: &Path, cpu: &str) -> Result {
 fn ready_verdict(log: &str, expect_smap: bool) -> Result {
     let lines: Vec<_> = log.lines().collect();
     let scheduler = lines.iter().position(|line| {
-        line.strip_prefix("BNIX_BOOT_SCHEDULER tasks=1 preemptions=")
+        line.strip_prefix("BNIX_BOOT_SCHEDULER tasks=2 preemptions=")
             .and_then(|value| value.strip_suffix(" frames=restored"))
             .is_some_and(|count| count.parse::<u64>().is_ok())
     });
     let output = lines
         .iter()
         .position(|&line| line == "init: native userspace started");
+    let prompt = lines.iter().position(|&line| line == "bnix> ");
+    let ipc_delivered = lines.iter().position(|&line| line == IPC_DELIVERED);
+    let ipc_ready = lines.iter().position(|&line| line == IPC_READY);
+    let blocked = lines.iter().position(|&line| line == BLOCKED);
+    let echoed = lines.iter().position(|&line| line == ECHO);
+    let help = lines.iter().position(|&line| line == HELP);
+    let reaped = lines
+        .iter()
+        .position(|&line| line == "init: native child reaped status=23");
+    let lifecycle = lines
+        .iter()
+        .position(|&line| line == "BNIX_BOOT_LIFECYCLE spawned=1 reaped=1");
+    let waited = lines
+        .iter()
+        .position(|&line| line == "BNIX_BOOT_WAIT parked=1");
+    let byte_count: usize = COMMANDS.iter().map(|(_, bytes)| bytes.len()).sum();
+    let console_prefix =
+        format!("BNIX_BOOT_CONSOLE reads={byte_count} bytes={byte_count} idle_ticks=");
+    let console = lines.iter().position(|line| {
+        line.strip_prefix(&console_prefix)
+            .is_some_and(|ticks| ticks.parse::<u64>().is_ok_and(|ticks| ticks > 0))
+    });
     let init_exit = lines
         .iter()
         .position(|&line| line == "BNIX_INIT_READY abi=1 exit=0 frames=restored");
@@ -79,11 +128,29 @@ fn ready_verdict(log: &str, expect_smap: bool) -> Result {
     if expect_smap && !lines.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1") {
         return Err("missing SMEP and SMAP on the max CPU".into());
     }
-    if !matches!((output, scheduler, init_exit, ready),
-        (Some(output), Some(scheduler), Some(exit), Some(ready))
-            if output < scheduler && output < exit && scheduler < ready && exit < ready)
+    if ![
+        output,
+        ipc_delivered,
+        ipc_ready,
+        prompt,
+        blocked,
+        echoed,
+        help,
+        reaped,
+        lifecycle,
+        scheduler,
+        init_exit,
+        ready,
+    ]
+    .into_iter()
+    .collect::<Option<Vec<_>>>()
+    .is_some_and(|markers| markers.windows(2).all(|pair| pair[0] < pair[1]))
     {
         return Err("missing ordered production init, scheduler and boot evidence".into());
+    }
+    if !matches!((reaped, console, waited, init_exit), (Some(reaped), Some(console), Some(waited), Some(exit)) if reaped < console && console < exit && reaped < waited && waited < exit)
+    {
+        return Err("missing complete UART reads and idle ticks".into());
     }
     Ok(())
 }
@@ -94,10 +161,22 @@ mod tests {
 
     #[test]
     fn production_ready_requires_native_output_and_scheduler_marker() {
-        let boot = "BNIX_USER_PROTECTIONS smep=1 smap=1\ninit: native userspace started\nBNIX_BOOT_SCHEDULER tasks=1 preemptions=1 frames=restored\nBNIX_INIT_READY abi=1 exit=0 frames=restored\nBNIX_BOOT_OK\n";
+        let boot = "BNIX_USER_PROTECTIONS smep=1 smap=1\ninit: native userspace started\nBNIX_BOOT_IPC delivered=1 bytes=13\nshell: init channel ready\nbnix> \nBNIX_BOOT_SESSION_READY console=blocked\ntty-ok\ncommands: help, echo TEXT, exit [STATUS]\ninit: native child reaped status=23\nBNIX_BOOT_CONSOLE reads=27 bytes=27 idle_ticks=10\nBNIX_BOOT_LIFECYCLE spawned=1 reaped=1\nBNIX_BOOT_WAIT parked=1\nBNIX_BOOT_SCHEDULER tasks=2 preemptions=1 frames=restored\nBNIX_INIT_READY abi=1 exit=0 frames=restored\nBNIX_BOOT_OK\n";
         assert!(ready_verdict(boot, true).is_ok());
         assert!(ready_verdict(&boot.replace("smep=1", "smep=0"), true).is_err());
         assert!(ready_verdict(&boot.replace("BNIX_BOOT_SCHEDULER", "other"), true).is_err());
         assert!(ready_verdict(&boot.replace("native userspace started", "skipped"), true).is_err());
+        assert!(ready_verdict(&boot.replace("native child reaped", "skipped"), true).is_err());
+        assert!(ready_verdict(&boot.replace("preemptions=1", "preemptions=0"), true).is_ok());
+        assert!(
+            ready_verdict(&boot.replace("preemptions=1", "preemptions=unknown"), true).is_err()
+        );
+        assert!(ready_verdict(&boot.replace(BLOCKED, "missing"), true).is_err());
+        assert!(ready_verdict(&boot.replace("status=23", "status=0"), true).is_err());
+        assert!(ready_verdict(&boot.replace("bytes=27", "bytes=26"), true).is_err());
+        assert!(ready_verdict(&boot.replace("idle_ticks=10", "idle_ticks=0"), true).is_err());
+        assert!(ready_verdict(&boot.replace("parked=1", "parked=0"), true).is_err());
+        assert!(ready_verdict(&boot.replace(IPC_DELIVERED, "missing"), true).is_err());
+        assert!(ready_verdict(&boot.replace(IPC_READY, "missing"), true).is_err());
     }
 }

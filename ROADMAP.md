@@ -15,7 +15,7 @@
 | M10 | SDK, development tools, and AI assistant |
 | M11 | Linux and Windows compatibility |
 
-M0 through M2 are verified in QEMU. M3 is in progress. Normal init runs in the production scheduler. VM profiles verify hardware preemption of 16 separate Ring 3 contexts, non-interactive shell commands, idle wakeup and experimental blocking sleep. Next are persistent multi-process ownership, interactive input, wait/reap and IPC. See the [kernel handoff](docs/RESUME_KERNEL.md) for the verification sequence.
+M0 through M3 are verified in QEMU. M4 starts with multiprocessor rendezvous and bounded PCI discovery. The single-CPU normal image runs a native interactive shell with a directional startup mailbox, and standalone VM profiles verify preemption, nested IRQs, timer wakeups and process isolation. See the [kernel handoff](docs/RESUME_KERNEL.md) for the verification sequence.
 
 [Status and evidence](docs/STATUS.md) · [Acceptance criteria](docs/SPEC.md)
 

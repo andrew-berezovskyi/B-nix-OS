@@ -3,3 +3,6 @@ name = "bnix-virtio-pci"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[dependencies]
+bnix-virtio-block = { path = "../bnix-virtio-block" }

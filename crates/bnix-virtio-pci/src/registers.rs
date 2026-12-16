@@ -29,11 +29,11 @@ pub struct Register<T, A> {
 }
 
 impl<T, A> Register<T, A> {
-    pub fn bar(self) -> u8 {
+    pub fn bar(&self) -> u8 {
         self.bar
     }
 
-    pub fn offset(self) -> u64 {
+    pub fn offset(&self) -> u64 {
         self.offset
     }
 

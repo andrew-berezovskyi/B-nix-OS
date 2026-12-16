@@ -35,13 +35,54 @@ extern "C" fn init(stack: *const usize) -> ! {
     if !valid {
         exit(2);
     }
-    exit(
-        if write_console(b"init: native userspace started\n").is_ok() {
-            0
-        } else {
-            3
-        },
-    );
+    if write_console(b"init: native userspace started\n").is_err() {
+        exit(3);
+    }
+    #[cfg(feature = "supervisor")]
+    supervise();
+    exit(0);
+}
+
+#[cfg(feature = "supervisor")]
+fn supervise() {
+    use bnix_runtime::{ChildStatus, ProcessError, read_console_byte, send_message, spawn, wait};
+
+    if spawn(b"/sbin/init", &[]) != Err(ProcessError::Kernel(-13)) {
+        exit(8);
+    }
+    if read_console_byte() != Err(ProcessError::Kernel(-13)) {
+        exit(9);
+    }
+    let Ok(child) = spawn(b"/bin/shell", &[b"--interactive"]) else {
+        exit(5);
+    };
+    if send_message(child, b"console-ready").is_err() {
+        exit(10);
+    }
+    let Ok(ChildStatus::Exited(status)) = wait(child) else {
+        exit(6);
+    };
+    if wait(child) != Err(ProcessError::Kernel(-10)) {
+        exit(6);
+    }
+    let mut decimal = [0u8; 10];
+    let mut first = decimal.len();
+    let mut remainder = status;
+    loop {
+        first -= 1;
+        decimal[first] = b'0' + (remainder % 10) as u8;
+        remainder /= 10;
+        if remainder == 0 {
+            break;
+        }
+    }
+    if write_console(b"init: native child reaped status=")
+        .and_then(|()| write_console(&decimal[first..]))
+        .and_then(|()| write_console(b"\n"))
+        .is_err()
+    {
+        exit(7);
+    }
 }
 
 #[panic_handler]

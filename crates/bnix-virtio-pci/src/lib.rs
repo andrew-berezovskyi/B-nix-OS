@@ -5,6 +5,8 @@
 
 use core::ops::Range;
 
+pub mod block;
+pub mod read;
 pub mod registers;
 
 const CONFIG_BYTES: usize = 256;

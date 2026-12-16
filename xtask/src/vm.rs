@@ -10,6 +10,7 @@ mod console_input;
 mod initramfs;
 mod ipc;
 mod lifecycle;
+mod nested_syscall;
 pub(crate) mod production;
 mod sleep;
 mod spawn;
@@ -42,6 +43,7 @@ pub enum Profile {
     ConsoleRead { hardened: bool },
     Ipc { hardened: bool },
     Spawn { hardened: bool, args: bool },
+    NestedSyscall { hardened: bool },
 }
 
 impl Profile {
@@ -69,6 +71,7 @@ impl Profile {
             Self::Ipc { .. } => "ipc",
             Self::Spawn { args: false, .. } => "spawn",
             Self::Spawn { args: true, .. } => "spawn-args",
+            Self::NestedSyscall { .. } => "nested-syscall",
         }
     }
 
@@ -119,9 +122,12 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_IPC_TEST")
         .env_remove("BNIX_SPAWN_TEST")
         .env_remove("BNIX_SPAWN_ARGS_TEST")
+        .env_remove("BNIX_NESTED_SYSCALL_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
+    } else {
+        cargo.args(["--features", "bnix-init/supervisor"]);
     }
     if let Profile::Fault(name, _) = profile {
         cargo.env("BNIX_FAULT", name);
@@ -165,6 +171,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::Sleep) {
         cargo.env("BNIX_SLEEP_TEST", "1");
+    }
+    if matches!(profile, Profile::NestedSyscall { .. }) {
+        cargo.env("BNIX_NESTED_SYSCALL_TEST", "1");
     }
     if let Profile::Lifecycle { syscall, .. } = profile {
         cargo.env(
@@ -560,6 +569,13 @@ pub fn test_spawn_args() -> Result {
     test_spawn_profiles(true)
 }
 
+pub fn test_nested_syscall() -> Result {
+    test_cpu_pair(
+        Profile::NestedSyscall { hardened: false },
+        Profile::NestedSyscall { hardened: true },
+    )
+}
+
 fn test_spawn_profiles(args: bool) -> Result {
     test_cpu_pair(
         Profile::Spawn {
@@ -606,7 +622,8 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         | Profile::Lifecycle { hardened: true, .. }
         | Profile::ConsoleRead { hardened: true }
         | Profile::Ipc { hardened: true }
-        | Profile::Spawn { hardened: true, .. } => "max",
+        | Profile::Spawn { hardened: true, .. }
+        | Profile::NestedSyscall { hardened: true } => "max",
         Profile::User("address-spaces", _)
         | Profile::Native
         | Profile::Elf
@@ -768,6 +785,7 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::ConsoleRead { hardened: true }
             | Profile::Ipc { hardened: true }
             | Profile::Spawn { hardened: true, .. }
+            | Profile::NestedSyscall { hardened: true }
     ) && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
     {
         return Err("missing SMEP/SMAP evidence".into());
@@ -795,6 +813,13 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
             .and_then(|count| count.parse::<u64>().ok());
         return extended_state_verdict(after_ready, &exceptions, frames, fsgsbase);
+    }
+    if matches!(profile, Profile::NestedSyscall { .. }) {
+        let frames = before_ready
+            .iter()
+            .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
+            .and_then(|count| count.parse::<u64>().ok());
+        return nested_syscall::verdict(after_ready, &exceptions, frames);
     }
     if matches!(profile, Profile::Shell) {
         let frames = before_ready

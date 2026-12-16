@@ -212,3 +212,624 @@ fn fails_before_exposing_common_registers_when_last_dword_is_truncated() {
     transport.common.offset += 2;
     assert_eq!(Registers::new(transport), Err(RegisterError::Alignment));
 }
+
+extern crate std;
+
+use bnix_virtio_block::init::{self, ConfigurationIo};
+
+use crate::block::{BarIo, BlockConfiguration, Error as AdapterError};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Access {
+    Read8(u64),
+    Read16(u64),
+    Read32(u64),
+    Write8(u64, u8),
+    Write16(u64, u16),
+    Write32(u64, u32),
+    Publish(u16, u16),
+    UsedIndex(u16),
+    UsedElement(u16),
+    RequestStatus,
+    CopyPayload,
+}
+
+struct Bus {
+    status: u8,
+    offered_low: u32,
+    selector: u32,
+    generation: u8,
+    reads_of_generation: usize,
+    mode: u8,
+    queue_enable: u16,
+    queue_size: u16,
+    ring_words: [u32; 6],
+    notify_offset: u16,
+    ignore_write: Option<u64>,
+    behavior: RequestBehavior,
+    issued: bool,
+    used: u16,
+    completion_delay: u8,
+    trace: std::vec::Vec<Access>,
+}
+
+impl Bus {
+    fn new(mode: u8) -> Self {
+        Self {
+            status: 0,
+            offered_low: 0x66,
+            selector: 0,
+            generation: 4,
+            reads_of_generation: 0,
+            mode,
+            queue_enable: 0,
+            queue_size: 16,
+            ring_words: [0; 6],
+            notify_offset: 3,
+            ignore_write: None,
+            behavior: RequestBehavior::Good,
+            issued: false,
+            used: 0,
+            completion_delay: 1,
+            trace: std::vec::Vec::new(),
+        }
+    }
+}
+
+impl BarIo for Bus {
+    type Error = ();
+
+    fn read_u8(&mut self, bar: u8, offset: u64) -> Result<u8, ()> {
+        assert_eq!(bar, 1);
+        self.trace.push(Access::Read8(offset));
+        match offset {
+            0x114 => Ok(self.status),
+            0x115 => {
+                self.reads_of_generation += 1;
+                if self.mode == 2 || (self.mode == 1 && self.reads_of_generation == 2) {
+                    self.generation += 1;
+                }
+                Ok(self.generation)
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn read_le16(&mut self, bar: u8, offset: u64) -> Result<u16, ()> {
+        assert_eq!(bar, 1);
+        self.trace.push(Access::Read16(offset));
+        match offset {
+            0x112 => Ok(1),
+            0x118 => Ok(self.queue_size),
+            0x11c => Ok(self.queue_enable),
+            0x11e => Ok(self.notify_offset),
+            _ => Err(()),
+        }
+    }
+
+    fn read_le32(&mut self, bar: u8, offset: u64) -> Result<u32, ()> {
+        assert_eq!(bar, 1);
+        self.trace.push(Access::Read32(offset));
+        match offset {
+            0x120..=0x134 => Ok(self.ring_words[(offset as usize - 0x120) / 4]),
+            0x104 if self.selector == 0 => Ok(self.offered_low),
+            0x104 if self.selector == 1 => Ok(1),
+            0x300 if self.mode == 1 && self.reads_of_generation == 1 => Ok(2048),
+            0x300 => Ok(1024),
+            0x304 => Ok(1),
+            0x308 => Ok(8192),
+            0x30c => Ok(1),
+            0x314 => Ok(4096),
+            _ => Err(()),
+        }
+    }
+
+    fn write_u8(&mut self, bar: u8, offset: u64, value: u8) -> Result<(), ()> {
+        assert_eq!((bar, offset), (1, 0x114));
+        self.trace.push(Access::Write8(offset, value));
+        self.status = value;
+        Ok(())
+    }
+
+    fn write_le16(&mut self, bar: u8, offset: u64, value: u16) -> Result<(), ()> {
+        assert_eq!(bar, 1);
+        self.trace.push(Access::Write16(offset, value));
+        if self.ignore_write == Some(offset) {
+            return Ok(());
+        }
+        match offset {
+            0x116 if value == 0 => Ok(()),
+            0x118 => {
+                self.queue_size = value;
+                Ok(())
+            }
+            0x40c if value == 0 && self.behavior != RequestBehavior::FailedNotify => Ok(()),
+            0x11c => {
+                self.queue_enable = value;
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn write_le32(&mut self, bar: u8, offset: u64, value: u32) -> Result<(), ()> {
+        assert_eq!(bar, 1);
+        self.trace.push(Access::Write32(offset, value));
+        if self.ignore_write == Some(offset) {
+            return Ok(());
+        }
+        match offset {
+            0x100 => {
+                self.selector = value;
+                Ok(())
+            }
+            0x108 | 0x10c => Ok(()),
+            0x120..=0x134 => {
+                self.ring_words[(offset as usize - 0x120) / 4] = value;
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+}
+
+fn block_fixture(config_len: u32) -> [u8; CONFIG_BYTES] {
+    let mut config = valid();
+    config[2..4].copy_from_slice(&0x1042_u16.to_le_bytes());
+    config[0xac..0xb0].copy_from_slice(&config_len.to_le_bytes());
+    config
+}
+
+#[test]
+fn block_adapter_spans_discovery_register_access_and_modern_initialization() {
+    use Access::*;
+    let config = block_fixture(24);
+    let mut io =
+        BlockConfiguration::discover(&config, BARS, Bus::new(1), 2.try_into().unwrap()).unwrap();
+    assert!(io.bus_mut().trace.is_empty());
+    assert_eq!(
+        ConfigurationIo::read_device_features(&mut io, 2),
+        Err(AdapterError::FeaturePage)
+    );
+    assert!(io.bus_mut().trace.is_empty());
+    let ready = init::initialize(&mut io, 1.try_into().unwrap(), |io, ready| {
+        assert_eq!(io.bus_mut().status, 11);
+        let registers = io.registers();
+        let queue = registers.common.select(0, 1).unwrap();
+        let notify = registers.notify(queue, 3).unwrap();
+        assert_eq!(
+            (notify.register.bar(), notify.register.offset()),
+            (1, 0x40c)
+        );
+        assert_eq!(ready.block.block_count(), ((1_u64 << 32) + 1024) / 8);
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert_eq!(ready.features.bits(), 0x1_0000_0066);
+    let trace = &io.bus_mut().trace;
+    assert_eq!(
+        &trace[..12],
+        [
+            Write8(0x114, 0),
+            Read8(0x114),
+            Write8(0x114, 1),
+            Read8(0x114),
+            Write8(0x114, 3),
+            Read8(0x114),
+            Write32(0x100, 0),
+            Read32(0x104),
+            Write32(0x100, 1),
+            Read32(0x104),
+            Write32(0x108, 0),
+            Write32(0x10c, 0x66),
+        ]
+    );
+    let snapshot = [
+        Read8(0x115),
+        Read32(0x300),
+        Read32(0x304),
+        Read32(0x308),
+        Read32(0x30c),
+        Read32(0x314),
+        Read8(0x115),
+    ];
+    assert_eq!(&trace[17..24], snapshot);
+    assert_eq!(&trace[24..31], snapshot);
+    assert_eq!(trace.last(), Some(&Read8(0x114)));
+    assert_eq!(io.bus_mut().status, 15);
+}
+
+#[test]
+fn block_adapter_skips_unnegotiated_fields_and_refuses_truncated_negotiated_fields() {
+    let config = block_fixture(8);
+    let mut bus = Bus::new(0);
+    bus.offered_low = 0;
+    let mut adapter =
+        BlockConfiguration::discover(&config, BARS, bus, 1.try_into().unwrap()).unwrap();
+    let ready =
+        init::initialize(&mut adapter, 1.try_into().unwrap(), |_, _| Ok::<_, ()>(())).unwrap();
+    assert_eq!(ready.block.block_count(), (1_u64 << 32) + 1024);
+
+    let mut adapter =
+        BlockConfiguration::discover(&config, BARS, Bus::new(0), 1.try_into().unwrap()).unwrap();
+    let result = init::initialize(
+        &mut adapter,
+        1.try_into().unwrap(),
+        |_, _| -> Result<(), ()> { panic!("invalid metadata") },
+    );
+    assert_eq!(
+        result,
+        Err(init::Error::Transport(AdapterError::Register(
+            RegisterError::Bounds
+        )))
+    );
+    assert!(!adapter.bus_mut().trace.contains(&Access::Read32(0x300)));
+}
+
+#[test]
+fn block_adapter_bounds_unstable_snapshots_and_requires_actual_block_endpoint() {
+    let mut config = block_fixture(24);
+    let mut adapter =
+        BlockConfiguration::discover(&config, BARS, Bus::new(2), 2.try_into().unwrap()).unwrap();
+    let result = init::initialize(
+        &mut adapter,
+        1.try_into().unwrap(),
+        |_, _| -> Result<(), ()> { panic!("unstable metadata") },
+    );
+    assert_eq!(
+        result,
+        Err(init::Error::Transport(AdapterError::UnstableConfig))
+    );
+    assert_eq!(adapter.bus_mut().reads_of_generation, 4);
+    assert_eq!(adapter.bus_mut().status, 139);
+
+    config[2] = 0x41;
+    assert!(matches!(
+        BlockConfiguration::discover(&config, BARS, Bus::new(0), 1.try_into().unwrap()),
+        Err(AdapterError::BlockDeviceId)
+    ));
+}
+
+const QUEUE_RINGS: [u64; 3] = [0x1_0000_1000, 0x1_0000_2000, 0x1_0000_3000];
+const QUEUE_APERTURE: Range<u64> = 0x1_0000_1000..0x1_0000_5000;
+
+#[test]
+fn pci_initialization_programs_and_reads_back_queue_before_driver_ok() {
+    use Access::*;
+    let config = block_fixture(24);
+    let mut adapter =
+        BlockConfiguration::discover(&config, BARS, Bus::new(0), 1.try_into().unwrap()).unwrap();
+    let mut queue = None;
+    let ready = init::initialize(&mut adapter, 1.try_into().unwrap(), |io, _| {
+        queue = Some(io.configure_split_queue::<2>(8, QUEUE_RINGS, QUEUE_APERTURE)?);
+        Ok::<_, AdapterError<()>>(())
+    })
+    .unwrap();
+    let mut queue = queue.unwrap();
+    assert_eq!(
+        (
+            queue.notification.register.offset(),
+            queue.notification.value
+        ),
+        (0x40c, 0)
+    );
+    let submitted = queue
+        .state
+        .submit(
+            ready.block.read(0..1).unwrap(),
+            [0x1_0000_3100, 0x1_0000_3500, 0x1_0000_4500],
+        )
+        .unwrap();
+    assert_eq!(submitted.descriptors, [0, 1, 2]);
+
+    let bus = adapter.bus_mut();
+    assert_eq!(bus.trace[..2], [Write8(0x114, 0), Read8(0x114)]);
+    let select = bus
+        .trace
+        .iter()
+        .position(|entry| *entry == Write16(0x116, 0))
+        .unwrap();
+    assert_eq!(
+        bus.trace[select - 2..],
+        [
+            Read8(0x114),
+            Read16(0x112),
+            Write16(0x116, 0),
+            Read16(0x11c),
+            Read16(0x118),
+            Read16(0x11e),
+            Write16(0x118, 8),
+            Read16(0x118),
+            Write32(0x120, 0x1000),
+            Write32(0x124, 1),
+            Write32(0x128, 0x2000),
+            Write32(0x12c, 1),
+            Write32(0x130, 0x3000),
+            Write32(0x134, 1),
+            Read32(0x120),
+            Read32(0x124),
+            Read32(0x128),
+            Read32(0x12c),
+            Read32(0x130),
+            Read32(0x134),
+            Read16(0x11e),
+            Read8(0x114),
+            Write16(0x11c, 1),
+            Read16(0x11c),
+            Read8(0x114),
+            Write8(0x114, 15),
+            Read8(0x114),
+        ]
+    );
+}
+
+#[test]
+fn invalid_queue_contract_never_enables_or_marks_device_live() {
+    use Access::*;
+    let config = block_fixture(24);
+    for (requested, addresses, notify, ignored, expected) in [
+        (
+            32,
+            QUEUE_RINGS,
+            3,
+            None,
+            AdapterError::Queue(bnix_virtio_block::queue::QueueError::Block(
+                bnix_virtio_block::Error::QueueSize,
+            )),
+        ),
+        (
+            8,
+            [QUEUE_RINGS[0], QUEUE_RINGS[0], QUEUE_RINGS[2]],
+            3,
+            None,
+            AdapterError::Queue(bnix_virtio_block::queue::QueueError::Block(
+                bnix_virtio_block::Error::DmaOverlap,
+            )),
+        ),
+        (
+            8,
+            QUEUE_RINGS,
+            4,
+            None,
+            AdapterError::Register(RegisterError::Notify),
+        ),
+        (8, QUEUE_RINGS, 3, Some(0x124), AdapterError::QueueReadback),
+        (8, QUEUE_RINGS, 3, Some(0x11c), AdapterError::QueueReadback),
+    ] {
+        let mut bus = Bus::new(0);
+        bus.notify_offset = notify;
+        bus.ignore_write = ignored;
+        let mut adapter =
+            BlockConfiguration::discover(&config, BARS, bus, 1.try_into().unwrap()).unwrap();
+        let result = init::initialize(&mut adapter, 1.try_into().unwrap(), |io, _| {
+            io.configure_split_queue::<2>(requested, addresses, QUEUE_APERTURE)
+                .map(|_| ())
+        });
+        assert_eq!(result, Err(init::Error::Setup(expected)));
+        let bus = adapter.bus_mut();
+        if ignored != Some(0x11c) {
+            assert!(!bus.trace.contains(&Write16(0x11c, 1)));
+        }
+        assert!(!bus.trace.contains(&Write8(0x114, 15)));
+        assert_eq!(bus.status, 139);
+    }
+}
+
+use crate::read::{Error as ReadError, Layout, Reader, RequestBus};
+use bnix_virtio_block::queue::{QueueError, Submission};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RequestBehavior {
+    Good,
+    Timeout,
+    WrongHead,
+    Io,
+    FailedNotify,
+    Short,
+}
+
+const READ_BUFFERS: [u64; 3] = [0x1_0000_3100, 0x1_0000_3500, 0x1_0000_4500];
+
+impl RequestBus for Bus {
+    fn publish(
+        &mut self,
+        submission: &Submission,
+        header_address: u64,
+        header: [u8; 16],
+        status_address: u64,
+        pending_status: u8,
+    ) -> Result<(), ()> {
+        assert_eq!(
+            (header_address, status_address),
+            (READ_BUFFERS[0], READ_BUFFERS[2])
+        );
+        assert_eq!(pending_status, 0xff);
+        assert_eq!(header[..8], [0; 8]);
+        assert_eq!(u64::from_le_bytes(header[8..].try_into().unwrap()), 0);
+        assert_eq!(submission.descriptors, [0, 1, 2]);
+        assert_eq!(submission.available_slot, self.used % 8);
+        assert_eq!(submission.next_available_index, self.used.wrapping_add(1));
+        assert_eq!(&submission.encoded[1][..8], &READ_BUFFERS[1].to_le_bytes());
+        assert_eq!(&submission.encoded[1][8..12], &4096_u32.to_le_bytes());
+        self.trace.push(Access::Publish(
+            submission.available_slot,
+            submission.next_available_index,
+        ));
+        self.issued = true;
+        Ok(())
+    }
+
+    fn used_index(&mut self) -> Result<u16, ()> {
+        if self.issued && self.behavior != RequestBehavior::Timeout {
+            if self.completion_delay == 0 {
+                self.issued = false;
+                self.used += 1;
+            } else {
+                self.completion_delay -= 1;
+            }
+        }
+        self.trace.push(Access::UsedIndex(self.used));
+        Ok(self.used)
+    }
+
+    fn used_element(&mut self, slot: u16) -> Result<[u8; 8], ()> {
+        self.trace.push(Access::UsedElement(slot));
+        assert_eq!(slot, (self.used - 1) % 8);
+        let (head, length): (u32, u32) = match self.behavior {
+            RequestBehavior::WrongHead => (3, 4097),
+            RequestBehavior::Short => (0, 4096),
+            RequestBehavior::Io => (0, 1),
+            _ => (0, 4097),
+        };
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&head.to_le_bytes());
+        bytes[4..].copy_from_slice(&length.to_le_bytes());
+        Ok(bytes)
+    }
+
+    fn request_status(&mut self, address: u64) -> Result<u8, ()> {
+        self.trace.push(Access::RequestStatus);
+        assert_eq!(address, READ_BUFFERS[2]);
+        Ok(u8::from(self.behavior == RequestBehavior::Io))
+    }
+
+    fn copy_payload(&mut self, address: u64, output: &mut [u8]) -> Result<(), ()> {
+        self.trace.push(Access::CopyPayload);
+        assert_eq!((address, output.len()), (READ_BUFFERS[1], 4096));
+        output.fill(0xa5);
+        Ok(())
+    }
+}
+
+fn reader_layout() -> Layout {
+    Layout {
+        queue_size: 8,
+        ring_addresses: QUEUE_RINGS,
+        request_addresses: READ_BUFFERS,
+        aperture: QUEUE_APERTURE,
+    }
+}
+
+#[test]
+fn pci_reader_checks_buffers_and_copies_only_after_acknowledged_completion() {
+    use Access::*;
+    let mut adapter =
+        BlockConfiguration::discover(&block_fixture(24), BARS, Bus::new(0), 1.try_into().unwrap())
+            .unwrap();
+    let mut reader = Reader::start(
+        &mut adapter,
+        reader_layout(),
+        1.try_into().unwrap(),
+        2.try_into().unwrap(),
+    )
+    .unwrap();
+    let mut output = [0; 4096];
+    assert_eq!(
+        reader.read(0..1, &mut output[..4095]),
+        Err(ReadError::BufferLength)
+    );
+    assert_eq!(reader.read(0..1, &mut output), Ok(4096));
+    assert_eq!(output, [0xa5; 4096]);
+    assert_eq!(reader.read(0..1, &mut output), Ok(4096));
+    let trace = &adapter.bus_mut().trace;
+    let end_init = trace
+        .iter()
+        .position(|event| *event == Write8(0x114, 15))
+        .unwrap();
+    assert_eq!(
+        &trace[end_init + 1..end_init + 14],
+        [
+            Read8(0x114),
+            Read8(0x114),
+            UsedIndex(0),
+            Publish(0, 1),
+            Write16(0x40c, 0),
+            Read8(0x114),
+            UsedIndex(0),
+            Read8(0x114),
+            UsedIndex(1),
+            UsedElement(0),
+            RequestStatus,
+            Read8(0x114),
+            CopyPayload,
+        ]
+    );
+}
+
+#[test]
+fn pci_reader_freezes_ambiguous_failures_without_touching_destination() {
+    for (behavior, expected) in [
+        (RequestBehavior::Timeout, ReadError::Timeout),
+        (RequestBehavior::FailedNotify, ReadError::Bus(())),
+        (
+            RequestBehavior::WrongHead,
+            ReadError::Queue(QueueError::UsedHead),
+        ),
+        (
+            RequestBehavior::Short,
+            ReadError::Queue(QueueError::Block(
+                bnix_virtio_block::Error::CompletionLength,
+            )),
+        ),
+    ] {
+        let mut bus = Bus::new(0);
+        bus.behavior = behavior;
+        let mut adapter =
+            BlockConfiguration::discover(&block_fixture(24), BARS, bus, 1.try_into().unwrap())
+                .unwrap();
+        let mut reader = Reader::start(
+            &mut adapter,
+            reader_layout(),
+            1.try_into().unwrap(),
+            2.try_into().unwrap(),
+        )
+        .unwrap();
+        let mut output = [0xaa; 4096];
+        assert_eq!(reader.read(0..1, &mut output), Err(expected));
+        assert_eq!(output, [0xaa; 4096]);
+        assert_eq!(
+            reader.read(0..1, &mut output),
+            Err(ReadError::ResetRequired)
+        );
+        let trace = &adapter.bus_mut().trace;
+        if behavior == RequestBehavior::Timeout {
+            assert_eq!(
+                trace
+                    .iter()
+                    .filter(|event| matches!(event, Access::UsedIndex(_)))
+                    .count(),
+                3
+            );
+        }
+        assert!(!trace.contains(&Access::CopyPayload));
+        if behavior == RequestBehavior::WrongHead {
+            assert!(!trace.contains(&Access::RequestStatus));
+        }
+    }
+}
+
+#[test]
+fn pci_reader_permits_reuse_after_explicit_device_io_error() {
+    let mut bus = Bus::new(0);
+    bus.behavior = RequestBehavior::Io;
+    let mut adapter =
+        BlockConfiguration::discover(&block_fixture(24), BARS, bus, 1.try_into().unwrap()).unwrap();
+    let mut reader = Reader::start(
+        &mut adapter,
+        reader_layout(),
+        1.try_into().unwrap(),
+        2.try_into().unwrap(),
+    )
+    .unwrap();
+    let mut output = [0xaa; 4096];
+    for _ in 0..2 {
+        assert_eq!(
+            reader.read(0..1, &mut output),
+            Err(ReadError::Request(bnix_virtio_block::Error::Io))
+        );
+    }
+    assert_eq!(output, [0xaa; 4096]);
+    let trace = &adapter.bus_mut().trace;
+    assert!(trace.contains(&Access::Publish(1, 2)));
+    assert!(!trace.contains(&Access::CopyPayload));
+}

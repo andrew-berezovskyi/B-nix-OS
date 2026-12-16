@@ -33,6 +33,7 @@ cargo xtask test --suite syscalls
 cargo xtask test --suite elf
 cargo xtask test --suite initramfs
 cargo xtask test --suite extended-state
+cargo xtask test --suite nested-syscall
 cargo xtask test --suite shell
 cargo xtask test --suite scheduler
 cargo xtask test --suite wakeup
@@ -46,7 +47,7 @@ cargo xtask test --suite spawn
 cargo xtask test --suite spawn-args
 ```
 
-The normal kernel initializes memory, loads `/sbin/init` from the read-only Limine module, observes its successful Ring 3 exit, and stays in HLT after the boot checks. It draws a short indicator when a suitable framebuffer exists. Stop interactive `run` with Ctrl+C. The normal ISO, `initramfs.bnix`, and ELF report are in `target/bnix/normal/`.
+The normal kernel initializes memory and loads `/sbin/init` from the read-only Limine module. Init starts `/bin/shell --interactive` on the COM1 console. Enter `help`, `echo TEXT`, or `exit [STATUS]` at the serial prompt. The input loop uses no local echo. On shell exit, init collects the status, the kernel verifies cleanup and reports `BNIX_BOOT_OK`, and the BSP enters HLT. `BNIX_BOOT_SESSION_READY` marks the earlier point when the shell waits for its first serial byte. Stop QEMU with Ctrl+C. The normal ISO, `initramfs.bnix`, and ELF report are in `target/bnix/normal/`.
 
 The VM runner uses q35/TCG, qemu64, private OVMF VARS, a 25-second timeout per case, and no network. The boot suite runs five cases with one vCPU, five with two vCPUs, and one without VGA, all at 1024 MiB. The exception suite confirms #UD, #DE, injected #DF, and a real push into the BSP stack guard. The guard case requires #DF on IST1 and CR2 within the armed guard range. Passing cases require observed kernel identity, boot metadata, five verified stack guards and the retired Limine stack unmapped, two timer interrupts, the expected framebuffer and fault state, `BNIX_BOOT_OK`, and QEMU exit 33. Exit 35 indicates a kernel test failure.
 
@@ -91,6 +92,8 @@ Each profile writes serial, QEMU, and result logs under `target/bnix/<profile>/`
 
 The extended-state suite boots the same VM-test image with `qemu64` and `max`, each at 256 MiB with one vCPU. It checks reset x87/SSE data and control state, user register patterns across a returning syscall, zero state for a new process after exit and hardware CPL3 #UD, and exact frame recovery. Both guests verify FS/GS selector and base restoration. The `max` guest also verifies distinct nonzero bases through real FSGSBASE instructions and segment memory reads. The runner requires the correct feature status and QEMU exit 33 for both.
 
+The `nested-syscall` suite runs on the same two CPU models. A private probe opens a controlled interrupt window inside the native syscall handler and observes two successive PIT interrupts while the active process CR3 stays installed. The guest checks supervisor CS, the bounds of the full five-word hardware frame on guarded RSP0, separation from the native syscall frame, restored IF and AC policy, and intact register sentinels. Both guests must return through IRETQ, recover their frames and exit 33 without exceptions. The ordinary ELF excludes the probe. Normal syscalls keep maskable interrupts disabled during handling.
+
 Portable graphics and storage fixtures continue to run separately from guest tests. Run `cargo test --locked -p bnix-render -p bnix-gui-protocol -p bnix-gpt` and build those packages for `x86_64-unknown-none`. The portable results cover reference pixel composition, damage, frame negotiation and read-only GPT parsing.
 
 The shell profile loads the separate `/bin/shell` executable from the image five times. It matches `echo` and `help` output, an explicit exit status, errors, and exact frame recovery. The scheduler profile uses `max`, 256 MiB and one vCPU. It requires real PIT preemption in each of 16 separately allocated Ring 3 roots, continued sibling completion after an attributed #UD, state preservation including guest AC isolation, and exact cleanup. Both are included in the default regression. The scheduler remains a VM test configuration.
@@ -99,7 +102,7 @@ The wakeup profiles use the same `max` platform. One parks a user continuation w
 
 The sleep profile exercises experimental syscall 2. It checks two blocking calls, six invalid delays, a noncanonical return RSP, peer progress, idle interrupts and cleanup. The ordinary syscall profile tests ENOSYS for call 2.
 
-The production profile boots the ordinary image on `qemu64` and `max` with 256 MiB and one vCPU. The host waits for real init output, scheduler and cleanup markers, and readiness, then stops the idle guest. The `max` CPU must have SMEP and SMAP active. Production tests use no debug-exit device.
+The production profile boots the ordinary image on `qemu64` and `max` with 256 MiB and one vCPU. The guest rejects pre-handshake console reads, reverse messages and a short receive buffer, then delivers the exact 13-byte startup message from init to the shell. The host waits for the blocked console marker and sends `echo tty-ok`, `help`, and `exit 23` in stages based on observed guest output. The verdict requires 27 real console bytes, at least one PIT wake from idle, one blocked parent wait, status 23 and frame recovery. Foreground preemption is separately required in the CPU-bound scheduler suite. The `max` CPU must have SMEP and SMAP active. The host stops the ready guest without a debug-exit device.
 
 Lifecycle and native wait run on both CPU models with 256 MiB. Lifecycle checks private roots, assigned PIDs, orphan adoption, reap authorization and post-fault parent progress. Wait uses the selected image's experimental syscall 3 to park a real Ring 3 parent and resume it with two child statuses. The host verifies a hardware CPL3 #UD, proper error returns, and exact frame recovery. Each positive guest must exit with code 33.
 
