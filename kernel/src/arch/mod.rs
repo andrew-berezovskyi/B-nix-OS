@@ -21,6 +21,8 @@ pub mod serial;
 pub(crate) mod smp_lock_test;
 pub(crate) mod syscall;
 pub mod timer;
+#[cfg(feature = "vm-test")]
+pub(crate) mod tlb_shootdown;
 pub(crate) mod user;
 
 fn out8(port: u16, value: u8) {
