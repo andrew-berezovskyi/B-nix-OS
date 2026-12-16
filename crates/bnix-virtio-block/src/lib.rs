@@ -5,6 +5,7 @@
 
 use core::ops::Range;
 
+pub mod init;
 pub mod queue;
 
 const SECTOR_BYTES: u64 = 512;

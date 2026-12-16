@@ -237,3 +237,202 @@ fn split_queue_requires_reset_on_invalid_indices_heads_and_lengths() {
         );
     }
 }
+
+extern crate std;
+
+use crate::init::{BlockSnapshot, ConfigurationIo, Features, initialize};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum InitEvent {
+    StatusWrite(u8),
+    StatusRead(u8),
+    DeviceFeatures(u32),
+    DriverFeatures(u32, u32),
+    Config,
+    Setup,
+}
+
+struct InitFixture {
+    status: u8,
+    offered: [u32; 2],
+    snapshot: BlockSnapshot,
+    reject_status: Option<(u8, u8)>,
+    reset_delays: u16,
+    events: std::vec::Vec<InitEvent>,
+}
+
+impl InitFixture {
+    fn new() -> Self {
+        Self {
+            status: 0xff,
+            offered: [u32::MAX, u32::MAX],
+            snapshot: BlockSnapshot {
+                capacity_sectors: 1024,
+                segment_size: Some(8192),
+                segment_count: Some(1),
+                block_size: Some(4096),
+            },
+            reject_status: None,
+            reset_delays: 0,
+            events: std::vec::Vec::new(),
+        }
+    }
+}
+
+impl ConfigurationIo for InitFixture {
+    type Error = u8;
+
+    fn read_status(&mut self) -> Result<u8, u8> {
+        let status = if self.status == 0 && self.reset_delays != 0 {
+            self.reset_delays -= 1;
+            0x40
+        } else {
+            self.status
+        };
+        self.events.push(InitEvent::StatusRead(status));
+        Ok(status)
+    }
+
+    fn write_status(&mut self, value: u8) -> Result<(), u8> {
+        self.events.push(InitEvent::StatusWrite(value));
+        self.status = match self.reject_status {
+            Some((stage, failure)) if stage == value => failure,
+            _ => value,
+        };
+        Ok(())
+    }
+
+    fn read_device_features(&mut self, page: u32) -> Result<u32, u8> {
+        self.events.push(InitEvent::DeviceFeatures(page));
+        Ok(self.offered[page as usize])
+    }
+
+    fn write_driver_features(&mut self, page: u32, bits: u32) -> Result<(), u8> {
+        self.events.push(InitEvent::DriverFeatures(page, bits));
+        Ok(())
+    }
+
+    fn read_block_snapshot(&mut self, _: Features) -> Result<BlockSnapshot, u8> {
+        self.events.push(InitEvent::Config);
+        Ok(self.snapshot)
+    }
+}
+
+fn fixture_setup(io: &mut InitFixture, _: init::Ready) -> Result<(), u8> {
+    io.events.push(InitEvent::Setup);
+    Ok(())
+}
+
+#[test]
+fn modern_initialization_only_accepts_supported_features_in_spec_order() {
+    use InitEvent::*;
+    let mut io = InitFixture::new();
+    io.reset_delays = 1;
+    let result = initialize(&mut io, 2.try_into().unwrap(), fixture_setup).unwrap();
+    assert_eq!(result.features.bits(), 0x1_0000_0066);
+    assert!(result.features.device_read_only());
+    assert_eq!(result.block.block_count(), 128);
+    assert_eq!(result.block.read(0..3), Err(Error::TransferSize));
+    assert_eq!(result.block.read(0..2).unwrap().bytes(), 8192);
+    assert_eq!(
+        io.events,
+        [
+            StatusWrite(0),
+            StatusRead(64),
+            StatusRead(0),
+            StatusWrite(1),
+            StatusRead(1),
+            StatusWrite(3),
+            StatusRead(3),
+            DeviceFeatures(0),
+            DeviceFeatures(1),
+            DriverFeatures(0, 0x66),
+            DriverFeatures(1, 1),
+            StatusRead(3),
+            StatusWrite(11),
+            StatusRead(11),
+            Config,
+            StatusRead(11),
+            Setup,
+            StatusRead(11),
+            StatusWrite(15),
+            StatusRead(15),
+        ]
+    );
+}
+
+#[test]
+fn initialization_requires_modern_device_and_checks_status_before_setup_and_after_ready() {
+    let mut io = InitFixture::new();
+    io.offered[1] = 0;
+    assert_eq!(
+        initialize(&mut io, 1.try_into().unwrap(), fixture_setup),
+        Err(init::Error::MissingVersion1)
+    );
+    assert_eq!(io.events.last(), Some(&InitEvent::StatusWrite(131)));
+    assert!(
+        !io.events
+            .iter()
+            .any(|event| matches!(event, InitEvent::DriverFeatures(_, _) | InitEvent::Setup))
+    );
+
+    for (stage, actual, saw_setup) in [(11, 3, false), (11, 75, false), (15, 79, true)] {
+        let mut io = InitFixture::new();
+        io.reject_status = Some((stage, actual));
+        assert_eq!(
+            initialize(&mut io, 1.try_into().unwrap(), fixture_setup),
+            Err(init::Error::UnexpectedStatus {
+                expected: stage,
+                actual
+            })
+        );
+        assert_eq!(io.events.contains(&InitEvent::Setup), saw_setup);
+        assert_eq!(
+            io.events.last(),
+            Some(&InitEvent::StatusWrite(actual | 128))
+        );
+    }
+}
+
+#[test]
+fn initialization_is_bounded_and_does_not_make_failed_queue_setup_live() {
+    use InitEvent::*;
+    let mut io = InitFixture::new();
+    io.reset_delays = 3;
+    assert_eq!(
+        initialize(&mut io, 2.try_into().unwrap(), fixture_setup),
+        Err(init::Error::ResetTimeout)
+    );
+    assert_eq!(io.events, [StatusWrite(0), StatusRead(64), StatusRead(64)]);
+
+    let mut io = InitFixture::new();
+    assert_eq!(
+        initialize(&mut io, 1.try_into().unwrap(), |_, _| Err(9)),
+        Err(init::Error::Setup(9))
+    );
+    assert!(!io.events.contains(&StatusWrite(15)));
+    assert_eq!(io.events.last(), Some(&StatusWrite(139)));
+}
+
+#[test]
+fn optional_block_config_is_read_only_when_accepted_and_supports_one_segment() {
+    let mut io = InitFixture::new();
+    io.offered = [0, 1];
+    let ready = initialize(&mut io, 1.try_into().unwrap(), fixture_setup).unwrap();
+    assert_eq!(ready.block.block_count(), 1024);
+    assert!(!ready.features.device_read_only());
+
+    let mut io = InitFixture::new();
+    io.snapshot.segment_size = None;
+    assert_eq!(
+        initialize(&mut io, 1.try_into().unwrap(), fixture_setup),
+        Err(init::Error::MissingConfig)
+    );
+    let mut io = InitFixture::new();
+    io.snapshot.segment_count = Some(0);
+    assert_eq!(
+        initialize(&mut io, 1.try_into().unwrap(), fixture_setup),
+        Err(init::Error::NoDataSegment)
+    );
+    assert!(!io.events.contains(&InitEvent::Setup));
+}
