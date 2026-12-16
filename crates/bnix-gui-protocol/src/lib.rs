@@ -2,6 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod buffer_pool;
 pub mod damage;
 pub mod input;
 pub mod input_router;
