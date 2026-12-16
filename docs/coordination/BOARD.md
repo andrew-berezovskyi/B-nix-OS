@@ -89,7 +89,7 @@ The starting baseline is `0d2d8b7`. M0–M3 are verified. Native M4 work and lat
 | K-409 | 02 | VERIFIED COMPONENT | `4164d49` verifies one run owner, bounded migration, stale-grant rejection and FIFO rollback in host tests. Production AP ownership remains open. |
 | K-410 / Q-639 | 01 / 02 / 06 | VERIFIED VM SLICE | `462d217` validates exact AP grant claims, rejection of the wrong CPU and duplicate claims, and frame retention until acknowledgement. |
 | K-411 / Q-641 | 01 / 02 / 06 | VERIFIED VM SLICE | `9a725d7` verifies two real TLB shootdown epochs, rejection of stale acknowledgements and frame retention on 2/4/8 vCPUs. |
-| K-412 | 02 | VERIFIED WORKER SLICE | `9afae3a` validates per-AP native SYSCALL scratch and concurrent first handlers in four dedicated guests. Shared runner integration is next. |
+| K-412 / Q-643 | 01 / 02 / 06 | VERIFIED VM SLICE | `c1f329d` verifies four dedicated per-AP hardware SYSCALL guests and overlapping first handlers with independent replay. |
 | V-401 / Q-631 | 01 / 06 | VERIFIED COMPONENT | `743b9ac` provides process-local descriptor tables and checked read offsets. The read-only archive adapter is verified in isolation at `10234a0`. Native copy rollback and lifecycle remain next. |
 | V-402 / Q-633 / Q-634 | 01 / 02 / 06 | VERIFIED VM SLICE | `1be5362` passes production `cat` and dedicated two-process VFS isolation, user destination, cursor and cleanup checks in a complete 122-guest regression. |
 | D-515 | 03 | VERIFIED COMPONENT | `e2cc5b8` adds a bounded software cursor and clipped old/new scene damage with an odd-stride reference test. |
@@ -101,6 +101,10 @@ The starting baseline is `0d2d8b7`. M0–M3 are verified. Native M4 work and lat
 | P-431 | 04 | VERIFIED COMPONENT | `e6f1761` validates inode layout, file length, permissions and ordered extents. The 32 MiB case at this checkpoint checks metadata. |
 | P-432 | 01 | VERIFIED COMPONENT | `ffcfc67` reads a complete directory across fragmented blocks in a fresh reopened host image and rejects ownership or ordering errors. |
 | P-433 | 04 | VERIFIED COMPONENT | `0a6232c` reads 32 MiB from a reopened disposable image, checks every byte and guard, and denies unauthorized reads before device I/O. Native file and mount checks remain open. |
+| P-434 / Q-643 | 01 / 04 / 06 | VERIFIED VM SLICE | `c1f329d` reads 32 MiB through native VirtIO, checks the full checksum, and rejects unauthorized reads without touching disk. Namespace integration remains separate. |
+| P-435 / Q-644 | 01 / 04 / 06 | IN PROGRESS | The portable checked volume reader and its independent host replay are ready. The native matched and metadata-alias profiles are under integration. |
+| K-415 | 02 | IN PROGRESS | Reserve and validate dense native CPU identities and guarded entry stacks before scheduling production work on APs. |
+| Q-645 | 06 | IN PROGRESS | Build and verify a userspace virtual block server to distinguish volatile writes from completed flushes during QEMU recovery tests. |
 | A-513 | 05 | VERIFIED COMPONENT | `3988063` preserves applied preferences on backend refusal and retains the draft for retry. Native preferences persistence remains open. |
 | D-518 | 03 | VERIFIED COMPONENT | `f3aa2da` verifies pointer capture for the authenticated topmost window owner, including cancellation and occlusion behavior. |
 | D-517 | 03 | VERIFIED COMPONENT | `b65578a` removes a disconnected client's windows, preserves survivor paint order and restores focus. The exposed-pixel reference passed. |
