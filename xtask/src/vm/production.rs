@@ -92,7 +92,7 @@ fn ready_verdict(log: &str, expect_smap: bool) -> Result {
     let scheduler = lines.iter().position(|line| {
         line.strip_prefix("BNIX_BOOT_SCHEDULER tasks=2 preemptions=")
             .and_then(|value| value.strip_suffix(" frames=restored"))
-            .is_some_and(|count| count.parse::<u64>().is_ok_and(|count| count > 0))
+            .is_some_and(|count| count.parse::<u64>().is_ok())
     });
     let output = lines
         .iter()
@@ -152,7 +152,10 @@ mod tests {
         assert!(ready_verdict(&boot.replace("BNIX_BOOT_SCHEDULER", "other"), true).is_err());
         assert!(ready_verdict(&boot.replace("native userspace started", "skipped"), true).is_err());
         assert!(ready_verdict(&boot.replace("native child reaped", "skipped"), true).is_err());
-        assert!(ready_verdict(&boot.replace("preemptions=1", "preemptions=0"), true).is_err());
+        assert!(ready_verdict(&boot.replace("preemptions=1", "preemptions=0"), true).is_ok());
+        assert!(
+            ready_verdict(&boot.replace("preemptions=1", "preemptions=unknown"), true).is_err()
+        );
         assert!(ready_verdict(&boot.replace(BLOCKED, "missing"), true).is_err());
         assert!(ready_verdict(&boot.replace("status=23", "status=0"), true).is_err());
         assert!(ready_verdict(&boot.replace("bytes=27", "bytes=26"), true).is_err());

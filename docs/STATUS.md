@@ -7,8 +7,14 @@ The multi-agent kernel work extends the initramfs baseline `0d2d8b7`. The [kerne
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
 | M1 | VERIFIED | Clean ELF64/UEFI build. Ten consecutive boots, headless boot, and three controlled exceptions passed. M2 changes passed the same regression suite. |
 | M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
-| M3 | IN PROGRESS | Normal init uses the native scheduler. Separate QEMU profiles cover 16-process preemption, a non-interactive shell and experimental sleep. Persistent multitask ownership, process wait/reap, interactive input, syscall nesting and IPC remain open. |
+| M3 | IN PROGRESS | Normal init supervises a native Ring 3 shell with real blocking serial input and parent wait/reap. The QEMU scheduler profile covers 16 independent processes. Nested IRQ verification and a production IPC endpoint are the remaining integration work. |
 | M4–M11 | PLANNED | Portable GPT, renderer and GUI framing have separate component evidence. Native integration and milestone acceptance remain gated by [SPEC.md](SPEC.md). |
+
+## M3 production supervisor and serial shell
+
+- Integration `629332a` launched a separate archived ELF under the ordinary process owner and reaped it after releasing its root. The clean archive passed strict Clippy, 168 host cases (including independent QA fixtures and Python tests), the default QEMU matrix and `memory-high` with 62 distinct VM cases. The 6 GiB guest still wrote and read back the allocated frame above 4 GiB. The case logs are indexed by `target/bnix/team-supervisor-{host,qemu}.log` and `target/bnix/team-supervisor-clean-path.txt`.
+- Integration `d0f95d8` attached an interactive shell to COM1. Both lead `cargo xtask test --suite production` guests passed on q35/TCG/OVMF, one vCPU, 256 MiB, `qemu64` and `max`. Both copied 27 real UART bytes, handled three commands, and reaped shell status 23 exactly once. The logs reported 67 and 49 idle ticks and recovered both roots before `BNIX_BOOT_OK`. The release ISO SHA-256 was `573d88b22335150e989d8ecae58fdd2878d6974a6be8f5f293445a6b8cd81e9a`. See `target/bnix/team-interactive-production.log` and `target/bnix/normal/production-{qemu64,max}.serial.log`.
+- Independent Q-616 observed a successful interactive guest with zero foreground timer preemptions. This exposed an overconstrained host verdict. The production check now accepts any measured foreground preemption count, while requiring positive idle IRQ progress, a truly blocked parent wait, all input bytes, the exit status and frame recovery. CPU-bound preemption retains its separate positive assertion in `scheduler`.
 
 ## M3 native command execution and PIT preemption
 

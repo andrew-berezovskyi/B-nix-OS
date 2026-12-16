@@ -52,5 +52,11 @@ The starting baseline is `0d2d8b7`. M0â€“M2 are verified. M3 is in progress. M4â
 | P-410 | 04 | VERIFIED COMPONENT | Checked PCI BAR adapter and bounded stable VirtIO block configuration reads at `35f8086`. The platform suites passed 28 tests after integration. Native I/O is pending. |
 | D-511 / D-512 | 03 | VERIFIED COMPONENT | Stride-aware RGB output and end-to-end dirty scene composition through `baab280`. All 29 renderer host tests passed, including full-frame comparisons. Native display is pending. |
 | A-507 | 05 | VERIFIED COMPONENT | Bounded Task Monitor samples and checked CPU deltas at `19b6dfe`. Four host cases passed. Native counters and GUI wiring are pending. |
+| P-411 | 04 | VERIFIED COMPONENT | Verified portable VirtIO split-queue register sequencing and readback at `05a3f04`. Fifteen PCI tests passed. |
+| D-513 | 03 | VERIFIED COMPONENT | Bounded keyboard and pointer event framing and transition validation at `70e9036`. Twenty GUI protocol cases passed. |
+| A-508 | 05 | VERIFIED COMPONENT | Bounded Terminal command history at `f935dda`. Eight Terminal model cases passed. |
+| K-315 | 02 | VERIFIED PRODUCTION SLICE | `629332a` packages a native init supervisor, authorized archived spawn/wait, and real child output. Both production CPU profiles passed and QA independently replayed the same commit. |
+| K-316 | 02 | VERIFIED PRODUCTION SLICE | `d0f95d8` adds a production interactive shell. Both CPU models read 27 real bytes with idle PIT progress, reaped child status 23, and recovered both roots. |
+| Q-615 / Q-616 | 06 | VERIFIED REVIEW | Independent production replay and correction of the host verdict for successful sessions with zero foreground preemptions. Evidence at `b13a6b3` and `839a856`. |
 
 Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform preparation can verify queue configuration with a register fixture before M3 acceptance. Desktop and Apps preparation can verify the software scene and application data models before the M5 entry gate.
