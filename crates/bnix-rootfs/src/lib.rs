@@ -15,6 +15,7 @@ pub mod directory_read;
 pub mod file;
 pub mod inode;
 pub mod inode_index;
+pub mod volume;
 
 const MAGIC: &[u8; 8] = b"BNIXROOT";
 const VERSION: u16 = 0;
