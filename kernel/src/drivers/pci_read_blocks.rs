@@ -16,6 +16,7 @@ pub(super) struct NativeBlocks<'borrow, 'configuration, 'dma> {
     reader: &'borrow mut Reader<'configuration, ReadBus<'dma>>,
     geometry: Geometry,
     reads: u64,
+    attempt: Option<&'borrow dyn Fn(u64)>,
 }
 
 impl<'borrow, 'configuration, 'dma> NativeBlocks<'borrow, 'configuration, 'dma> {
@@ -33,7 +34,13 @@ impl<'borrow, 'configuration, 'dma> NativeBlocks<'borrow, 'configuration, 'dma> 
             reader,
             geometry,
             reads: 0,
+            attempt: None,
         })
+    }
+
+    /// Observe each absolute sector immediately before attempting queue I/O.
+    pub(super) fn trace_attempts(&mut self, observe: &'borrow dyn Fn(u64)) {
+        self.attempt = Some(observe);
     }
 
     pub(super) fn reads(&self) -> u64 {
@@ -50,6 +57,9 @@ impl BlockDevice for NativeBlocks<'_, '_, '_> {
 
     fn read_blocks(&mut self, lbas: Range<u64>, data: &mut [u8]) -> Result<usize, Self::Error> {
         read_batch(self.geometry, lbas, data, |lba, sector| {
+            if let Some(observe) = self.attempt {
+                observe(lba);
+            }
             let actual = self.reader.read(lba..lba + 1, sector)?;
             if actual == BYTES {
                 self.reads += 1;
