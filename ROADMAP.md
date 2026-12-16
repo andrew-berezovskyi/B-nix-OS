@@ -19,6 +19,6 @@ M0 through M2 are verified in QEMU. M3 is in progress. Native init starts in Rin
 
 [Status and evidence](docs/STATUS.md) · [Acceptance criteria](docs/SPEC.md)
 
-[Parallel task board](docs/coordination/BOARD.md) · [Integration record](docs/coordination/INTEGRATION.md)
+[Six-role development plan](docs/coordination/PARALLEL_PLAN.md) · [Parallel task board](docs/coordination/BOARD.md) · [Integration record](docs/coordination/INTEGRATION.md)
 
 The official website and final logo are published. See [branding status](docs/BRANDING_STATUS.md) and the [branding handoff](docs/RESUME_BRANDING.md) for release and OS integration work.
