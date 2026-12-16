@@ -5,6 +5,8 @@
 
 use core::ops::Range;
 
+pub mod queue;
+
 const SECTOR_BYTES: u64 = 512;
 const MAX_REQUEST_BYTES: u64 = 128 * 1024;
 const HEADER_BYTES: u32 = 16;
