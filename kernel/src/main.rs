@@ -181,6 +181,11 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
                 .unwrap_or_else(|error| panic!("AP park/wake: {error}"));
             arch::finish(true);
         }
+        if arch::ap_syscall::elf::ENABLED {
+            arch::ap_syscall::elf::run_bsp(&tables, &mut frames, &multiprocessor, &archive)
+                .unwrap_or_else(|error| panic!("AP ELF: {error:?}"));
+            arch::finish(true);
+        }
         if arch::ap_syscall::ENABLED {
             arch::ap_syscall::run_bsp(&tables, &mut frames, &multiprocessor)
                 .unwrap_or_else(|error| panic!("AP SYSCALL: {error:?}"));

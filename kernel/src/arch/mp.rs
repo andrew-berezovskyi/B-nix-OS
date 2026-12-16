@@ -18,7 +18,8 @@ global_asm!(include_str!("mp.S"));
 
 const AP_COUNT: usize = MAX_CPUS - 1;
 #[cfg(feature = "vm-test")]
-const AP_RING3: bool = super::ap_ring3::ENABLED || super::ap_syscall::ENABLED;
+const AP_RING3: bool =
+    super::ap_ring3::ENABLED || super::ap_syscall::ENABLED || super::ap_syscall::elf::ENABLED;
 #[cfg(not(feature = "vm-test"))]
 const AP_RING3: bool = false;
 const STACKS_PER_AP: usize = 5;
@@ -52,6 +53,14 @@ pub(crate) fn native_bsp_slot() -> Option<NativeCpuSlot> {
     } else {
         None
     }
+}
+
+/// Check the hardware descriptor identity of the currently executing AP.
+#[cfg(feature = "vm-test")]
+pub(super) fn registered_ap(slot: usize, lapic_id: u32) -> bool {
+    slot != NATIVE_BSP.load(Ordering::Acquire)
+        && local_xapic_id(false) == Some(lapic_id)
+        && IDENTITIES.active(slot, current_gdtr().base)
 }
 
 fn current_gdtr() -> DescriptorPointer {
@@ -412,7 +421,9 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
         }
         phase.store(READY, Ordering::Release);
         #[cfg(feature = "vm-test")]
-        if super::ap_syscall::ENABLED {
+        if super::ap_syscall::elf::ENABLED {
+            super::ap_syscall::elf::run_ap(topology_slot, lapic_id, root, rsp0);
+        } else if super::ap_syscall::ENABLED {
             super::ap_syscall::run_ap(lapic_id, root, rsp0);
         } else if AP_RING3 {
             super::ap_ring3::run_ap(lapic_id, root, rsp0);
