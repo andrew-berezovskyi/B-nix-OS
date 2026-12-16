@@ -1,4 +1,9 @@
-//! Read-only PCI configuration enumeration for the single-BSP q35 VM probe.
+//! x86 PCI configuration reads and dedicated VM fixture probes.
+
+#[path = "pci_inventory.rs"]
+mod inventory;
+#[cfg(not(test))]
+pub(crate) use inventory::report_storage;
 
 #[cfg(not(test))]
 use core::arch::asm;
@@ -21,7 +26,9 @@ pub(crate) use read::{
 const ENABLE: u32 = 1 << 31;
 const NO_VENDOR: u16 = 0xffff;
 const MULTIFUNCTION: u8 = 1 << 7;
+#[cfg(any(test, feature = "vm-test"))]
 const CAPABILITY_LIST: u32 = 1 << 20;
+#[cfg(any(test, feature = "vm-test"))]
 const TARGET: Bdf = Bdf {
     bus: 0,
     device: 6,
@@ -50,6 +57,7 @@ impl Bdf {
     }
 }
 
+#[cfg(any(test, feature = "vm-test"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Endpoint {
     vendor: u16,
@@ -59,6 +67,7 @@ struct Endpoint {
 }
 
 /// Visit every present function reachable directly on the root bus.
+#[cfg(any(test, feature = "vm-test"))]
 fn scan_root(mut read: impl FnMut(Bdf, u8) -> u32) -> Option<Endpoint> {
     let mut target = None;
     for device in 0..32 {
@@ -136,6 +145,17 @@ impl Mechanism1 {
         value
     }
 
+    /// Restore and then verify the entire saved selector while the caller
+    /// still holds exclusion from other users of the port pair.
+    fn restore_verified(self) -> bool {
+        let expected = self.prior_selector;
+        drop(self);
+        // SAFETY: This transaction still runs under the claim's BSP/IRQ
+        // exclusion. No other code may use CONFIG_ADDRESS before readback.
+        let observed = unsafe { Self::in32(Self::ADDRESS) };
+        observed == expected
+    }
+
     unsafe fn in32(port: u16) -> u32 {
         let value;
         // SAFETY: The caller provides an owned PCI port and executes at CPL0.
@@ -163,7 +183,7 @@ impl Drop for Mechanism1 {
 }
 
 /// Run only in the one-vCPU PCI VM profile after the common boot checks.
-#[cfg(not(test))]
+#[cfg(all(not(test), feature = "vm-test"))]
 pub(crate) fn probe() {
     let rflags: u64;
     // SAFETY: The probe executes at CPL0 with a valid kernel stack.
