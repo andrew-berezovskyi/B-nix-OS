@@ -11,6 +11,7 @@ use core::num::NonZeroU64;
 
 pub mod commit;
 pub mod directory;
+pub mod file;
 pub mod inode;
 
 const MAGIC: &[u8; 8] = b"BNIXROOT";
