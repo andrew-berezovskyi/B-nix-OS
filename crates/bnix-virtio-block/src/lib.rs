@@ -114,14 +114,28 @@ impl Read {
         addresses: [u64; 3],
         aperture: Range<u64>,
     ) -> Result<[[u8; 16]; 3], Error> {
+        self.prepare(queue, indices, addresses, aperture)
+            .map(|(encoded, _)| encoded)
+    }
+
+    fn prepare(
+        self,
+        queue: SplitQueue,
+        indices: [u16; 3],
+        addresses: [u64; 3],
+        aperture: Range<u64>,
+    ) -> Result<([[u8; 16]; 3], DmaRegions), Error> {
         validate_indices(queue.entries, indices)?;
         let lengths = [HEADER_BYTES, self.bytes, STATUS_BYTES];
-        validate_regions(addresses, lengths, [1, 1, 1], aperture)?;
-        Ok([
-            descriptor(addresses[0], lengths[0], DESC_NEXT, indices[1]),
-            descriptor(addresses[1], lengths[1], DESC_NEXT | DESC_WRITE, indices[2]),
-            descriptor(addresses[2], lengths[2], DESC_WRITE, 0),
-        ])
+        let regions = validate_regions(addresses, lengths, [1, 1, 1], aperture)?;
+        Ok((
+            [
+                descriptor(addresses[0], lengths[0], DESC_NEXT, indices[1]),
+                descriptor(addresses[1], lengths[1], DESC_NEXT | DESC_WRITE, indices[2]),
+                descriptor(addresses[2], lengths[2], DESC_WRITE, 0),
+            ],
+            regions,
+        ))
     }
 
     /// Validate a completion already matched with this request's head.
@@ -168,6 +182,10 @@ impl SplitQueue {
     /// Check queue ring addresses within a caller-provided DMA aperture.
     /// This checks only arithmetic and layout, not mapping or ownership.
     pub fn validate_regions(self, addresses: [u64; 3], aperture: Range<u64>) -> Result<(), Error> {
+        self.regions(addresses, aperture).map(|_| ())
+    }
+
+    fn regions(self, addresses: [u64; 3], aperture: Range<u64>) -> Result<DmaRegions, Error> {
         validate_regions(addresses, self.region_bytes(), [16, 2, 4], aperture)
     }
 }
@@ -179,31 +197,53 @@ fn validate_indices(entries: u16, [a, b, c]: [u16; 3]) -> Result<(), Error> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct DmaRegions([DmaSpan; 3]);
+
+#[derive(Clone, Copy)]
+struct DmaSpan {
+    start: u64,
+    end: u64,
+}
+
+impl DmaSpan {
+    fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+}
+
+impl DmaRegions {
+    fn overlaps(self, other: Self) -> bool {
+        self.0
+            .iter()
+            .any(|span| other.0.iter().any(|&other| span.overlaps(other)))
+    }
+}
+
 fn validate_regions(
     addresses: [u64; 3],
     lengths: [u32; 3],
     alignments: [u64; 3],
     aperture: Range<u64>,
-) -> Result<(), Error> {
-    let mut ends = [0; 3];
+) -> Result<DmaRegions, Error> {
+    let mut spans = [DmaSpan { start: 0, end: 0 }; 3];
     for index in 0..3 {
         let start = addresses[index];
         if start < aperture.start || !start.is_multiple_of(alignments[index]) {
             return Err(Error::DmaAddress);
         }
-        ends[index] = start
+        let end = start
             .checked_add(u64::from(lengths[index]))
             .filter(|&end| end <= aperture.end)
             .ok_or(Error::DmaAddress)?;
-        for prior in 0..index {
-            if start < ends[prior] && addresses[prior] < ends[index] {
-                return Err(Error::DmaOverlap);
-            }
+        let span = DmaSpan { start, end };
+        if spans[..index].iter().any(|&prior| span.overlaps(prior)) {
+            return Err(Error::DmaOverlap);
         }
+        spans[index] = span;
     }
-    Ok(())
+    Ok(DmaRegions(spans))
 }
-
 fn descriptor(address: u64, len: u32, flags: u16, next: u16) -> [u8; 16] {
     let mut bytes = [0; 16];
     bytes[..8].copy_from_slice(&address.to_le_bytes());
