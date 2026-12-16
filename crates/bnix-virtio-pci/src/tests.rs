@@ -833,3 +833,89 @@ fn pci_reader_permits_reuse_after_explicit_device_io_error() {
     assert!(trace.contains(&Access::Publish(1, 2)));
     assert!(!trace.contains(&Access::CopyPayload));
 }
+
+use crate::bar::{Assignment, Error as BarError, Width, decode};
+
+fn assigned(words: [u32; 6]) -> [u8; CONFIG_BYTES] {
+    let mut config = valid();
+    for (index, word) in words.into_iter().enumerate() {
+        let start = 0x10 + index * 4;
+        config[start..start + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    config
+}
+
+#[test]
+fn firmware_bars_decode_exact_32_64_io_and_continuation_slots() {
+    let config = assigned([0xf000_2008, 0x0120_000c, 3, 0xc001, 4, 0]);
+    let bars = decode(&config).unwrap();
+    let Assignment::Memory(first) = bars[0] else {
+        panic!("expected 32-bit BAR")
+    };
+    assert_eq!(
+        (first.base(), first.width(), first.prefetchable()),
+        (0xf000_2000, Width::Bits32, true)
+    );
+    let Assignment::Memory(second) = bars[1] else {
+        panic!("expected 64-bit BAR")
+    };
+    assert_eq!(
+        (second.base(), second.width(), second.prefetchable()),
+        (0x3_0120_0000, Width::Bits64, true)
+    );
+    assert_eq!(bars[2], Assignment::Continuation { low_slot: 1 });
+    assert_eq!(bars[3], Assignment::Io { base: 0xc000 });
+    assert_eq!(bars[4], Assignment::Unassigned);
+    assert_eq!(bars[5], Assignment::Continuation { low_slot: 4 });
+
+    let bars = decode(&assigned([1, 8, 0, 0, 0, 0])).unwrap();
+    assert_eq!(bars, [Assignment::Unassigned; 6]);
+}
+
+#[test]
+fn malformed_bar_layouts_fail_before_a_mapping_can_be_planned() {
+    for (words, error) in [
+        ([3, 0, 0, 0, 0, 0], BarError::ReservedIo),
+        ([2, 0, 0, 0, 0, 0], BarError::LegacyMemoryType),
+        ([6, 0, 0, 0, 0, 0], BarError::ReservedMemoryType),
+        ([0, 0, 0, 0, 0, 4], BarError::MissingUpperWord),
+    ] {
+        assert_eq!(decode(&assigned(words)), Err(error));
+    }
+    let mut config = assigned([0; 6]);
+    assert_eq!(decode(&config[..39]), Err(BarError::Header));
+    config[14] = 1;
+    assert_eq!(decode(&config), Err(BarError::Header));
+}
+
+#[test]
+fn checked_bar_aperture_requires_owned_extent_and_rejects_wrapping_ranges() {
+    let bars = decode(&assigned([0xffff_f000, 0xffff_f004, u32::MAX, 0, 0, 0])).unwrap();
+    let Assignment::Memory(low) = bars[0] else {
+        panic!("expected 32-bit BAR")
+    };
+    let Assignment::Memory(high) = bars[1] else {
+        panic!("expected 64-bit BAR")
+    };
+    assert_eq!(
+        low.checked_aperture(4096, 0xffff_f000..0x1_0000_0000),
+        Ok(0xffff_f000..0x1_0000_0000)
+    );
+    assert_eq!(
+        low.checked_aperture(4096, 0xffff_f001..0x1_0000_0000),
+        Err(BarError::OutsideWindow)
+    );
+    assert_eq!(
+        low.checked_aperture(4096, 0..0xffff_ffff),
+        Err(BarError::OutsideWindow)
+    );
+    assert_eq!(low.checked_aperture(0, 0..u64::MAX), Err(BarError::Extent));
+    assert_eq!(
+        low.checked_aperture(8192, 0..u64::MAX),
+        Err(BarError::Extent)
+    );
+    assert_eq!(
+        high.checked_aperture(4096, 0..u64::MAX),
+        Err(BarError::AddressOverflow)
+    );
+}
