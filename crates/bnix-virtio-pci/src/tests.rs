@@ -212,3 +212,214 @@ fn fails_before_exposing_common_registers_when_last_dword_is_truncated() {
     transport.common.offset += 2;
     assert_eq!(Registers::new(transport), Err(RegisterError::Alignment));
 }
+
+extern crate std;
+
+use bnix_virtio_block::init::{self, ConfigurationIo};
+
+use crate::block::{BarIo, BlockConfiguration, Error as AdapterError};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Access {
+    Read8(u64),
+    Read32(u64),
+    Write8(u64, u8),
+    Write32(u64, u32),
+}
+
+struct Bus {
+    status: u8,
+    offered_low: u32,
+    selector: u32,
+    generation: u8,
+    reads_of_generation: usize,
+    mode: u8,
+    trace: std::vec::Vec<Access>,
+}
+
+impl Bus {
+    fn new(mode: u8) -> Self {
+        Self {
+            status: 0,
+            offered_low: 0x66,
+            selector: 0,
+            generation: 4,
+            reads_of_generation: 0,
+            mode,
+            trace: std::vec::Vec::new(),
+        }
+    }
+}
+
+impl BarIo for Bus {
+    type Error = ();
+
+    fn read_u8(&mut self, bar: u8, offset: u64) -> Result<u8, ()> {
+        assert_eq!(bar, 1);
+        self.trace.push(Access::Read8(offset));
+        match offset {
+            0x114 => Ok(self.status),
+            0x115 => {
+                self.reads_of_generation += 1;
+                if self.mode == 2 || (self.mode == 1 && self.reads_of_generation == 2) {
+                    self.generation += 1;
+                }
+                Ok(self.generation)
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn read_le32(&mut self, bar: u8, offset: u64) -> Result<u32, ()> {
+        assert_eq!(bar, 1);
+        self.trace.push(Access::Read32(offset));
+        match offset {
+            0x104 if self.selector == 0 => Ok(self.offered_low),
+            0x104 if self.selector == 1 => Ok(1),
+            0x300 if self.mode == 1 && self.reads_of_generation == 1 => Ok(2048),
+            0x300 => Ok(1024),
+            0x304 => Ok(1),
+            0x308 => Ok(8192),
+            0x30c => Ok(1),
+            0x314 => Ok(4096),
+            _ => Err(()),
+        }
+    }
+
+    fn write_u8(&mut self, bar: u8, offset: u64, value: u8) -> Result<(), ()> {
+        assert_eq!((bar, offset), (1, 0x114));
+        self.trace.push(Access::Write8(offset, value));
+        self.status = value;
+        Ok(())
+    }
+
+    fn write_le32(&mut self, bar: u8, offset: u64, value: u32) -> Result<(), ()> {
+        assert_eq!(bar, 1);
+        self.trace.push(Access::Write32(offset, value));
+        match offset {
+            0x100 => {
+                self.selector = value;
+                Ok(())
+            }
+            0x108 | 0x10c => Ok(()),
+            _ => Err(()),
+        }
+    }
+}
+
+fn block_fixture(config_len: u32) -> [u8; CONFIG_BYTES] {
+    let mut config = valid();
+    config[2..4].copy_from_slice(&0x1042_u16.to_le_bytes());
+    config[0xac..0xb0].copy_from_slice(&config_len.to_le_bytes());
+    config
+}
+
+#[test]
+fn block_adapter_spans_discovery_register_access_and_modern_initialization() {
+    use Access::*;
+    let config = block_fixture(24);
+    let mut io =
+        BlockConfiguration::discover(&config, BARS, Bus::new(1), 2.try_into().unwrap()).unwrap();
+    assert!(io.bus_mut().trace.is_empty());
+    assert_eq!(
+        ConfigurationIo::read_device_features(&mut io, 2),
+        Err(AdapterError::FeaturePage)
+    );
+    assert!(io.bus_mut().trace.is_empty());
+    let ready = init::initialize(&mut io, 1.try_into().unwrap(), |io, ready| {
+        assert_eq!(io.bus_mut().status, 11);
+        let registers = io.registers();
+        let queue = registers.common.select(0, 1).unwrap();
+        let notify = registers.notify(queue, 3).unwrap();
+        assert_eq!(
+            (notify.register.bar(), notify.register.offset()),
+            (1, 0x40c)
+        );
+        assert_eq!(ready.block.block_count(), ((1_u64 << 32) + 1024) / 8);
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert_eq!(ready.features.bits(), 0x1_0000_0066);
+    let trace = &io.bus_mut().trace;
+    assert_eq!(
+        &trace[..12],
+        [
+            Write8(0x114, 0),
+            Read8(0x114),
+            Write8(0x114, 1),
+            Read8(0x114),
+            Write8(0x114, 3),
+            Read8(0x114),
+            Write32(0x100, 0),
+            Read32(0x104),
+            Write32(0x100, 1),
+            Read32(0x104),
+            Write32(0x108, 0),
+            Write32(0x10c, 0x66),
+        ]
+    );
+    let snapshot = [
+        Read8(0x115),
+        Read32(0x300),
+        Read32(0x304),
+        Read32(0x308),
+        Read32(0x30c),
+        Read32(0x314),
+        Read8(0x115),
+    ];
+    assert_eq!(&trace[17..24], snapshot);
+    assert_eq!(&trace[24..31], snapshot);
+    assert_eq!(trace.last(), Some(&Read8(0x114)));
+    assert_eq!(io.bus_mut().status, 15);
+}
+
+#[test]
+fn block_adapter_skips_unnegotiated_fields_and_refuses_truncated_negotiated_fields() {
+    let config = block_fixture(8);
+    let mut bus = Bus::new(0);
+    bus.offered_low = 0;
+    let mut adapter =
+        BlockConfiguration::discover(&config, BARS, bus, 1.try_into().unwrap()).unwrap();
+    let ready =
+        init::initialize(&mut adapter, 1.try_into().unwrap(), |_, _| Ok::<_, ()>(())).unwrap();
+    assert_eq!(ready.block.block_count(), (1_u64 << 32) + 1024);
+
+    let mut adapter =
+        BlockConfiguration::discover(&config, BARS, Bus::new(0), 1.try_into().unwrap()).unwrap();
+    let result = init::initialize(
+        &mut adapter,
+        1.try_into().unwrap(),
+        |_, _| -> Result<(), ()> { panic!("invalid metadata") },
+    );
+    assert_eq!(
+        result,
+        Err(init::Error::Transport(AdapterError::Register(
+            RegisterError::Bounds
+        )))
+    );
+    assert!(!adapter.bus_mut().trace.contains(&Access::Read32(0x300)));
+}
+
+#[test]
+fn block_adapter_bounds_unstable_snapshots_and_requires_actual_block_endpoint() {
+    let mut config = block_fixture(24);
+    let mut adapter =
+        BlockConfiguration::discover(&config, BARS, Bus::new(2), 2.try_into().unwrap()).unwrap();
+    let result = init::initialize(
+        &mut adapter,
+        1.try_into().unwrap(),
+        |_, _| -> Result<(), ()> { panic!("unstable metadata") },
+    );
+    assert_eq!(
+        result,
+        Err(init::Error::Transport(AdapterError::UnstableConfig))
+    );
+    assert_eq!(adapter.bus_mut().reads_of_generation, 4);
+    assert_eq!(adapter.bus_mut().status, 139);
+
+    config[2] = 0x41;
+    assert!(matches!(
+        BlockConfiguration::discover(&config, BARS, Bus::new(0), 1.try_into().unwrap()),
+        Err(AdapterError::BlockDeviceId)
+    ));
+}
