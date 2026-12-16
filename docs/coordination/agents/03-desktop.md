@@ -97,3 +97,11 @@ The allocation-free `bnix_render::scale` module converts between physical pixels
 Point conversion floors each axis and rejects points outside the source extent. Fractional transforms are lossy. Both damage transforms clip to the source, round the leading edges down and trailing edges up, and clip again to the destination. Adjacent rectangles may share a boundary pixel. These coverage rules serve repainting, while point sampling serves hit testing. The caller owns output selection and translation to the output-local origin.
 
 On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 22 host tests, including four new scale tests covering mixed-scale outputs, fractional and clipped coverage, invalid ratios, and coordinate edge cases. Rustfmt, strict host and target Clippy, and the freestanding build all exited 0. See `target/desktop-d509/validation.log`. The fixtures do not exercise native input or real multi-output presentation.
+
+## D-510 surface attachment generations
+
+The allocation-free `bnix_gui_protocol::surface_registry` manages up to 32 validated descriptors per registry. Attaching a surface gives it a local slot and a monotonic generation. Detach retires the key. Replacement always assigns a fresh generation, including resize and replacement with equal dimensions. Generation exhaustion is permanent for that registry, preserving existing attachments when a replacement fails. A compositor must retain keys and any queued damage under the same owning registry.
+
+Damage decoding uses the live descriptor. The queued damage type retains the generation and consumers recheck it immediately before borrowing the rectangles. Stale keys fail even when old rectangles happen to fit the new dimensions. The codec fields and native IPC are unchanged. Key routing and authority remain compositor and transport responsibilities.
+
+On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-gui-protocol -p bnix-render` passed 38 host tests, including four new cases for invalid damage, valid retries, stale queued damage after replacement or detach, slot reuse, and generation exhaustion. Rustfmt, strict host and bare-metal Clippy, and the freestanding GUI protocol build all exited 0. See `target/desktop-d510/validation.log`. No native IPC or QEMU graphics tests were run.
