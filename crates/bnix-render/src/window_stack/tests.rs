@@ -296,3 +296,125 @@ fn client_slot_reuse_does_not_authorize_stale_or_foreign_requests() {
     assert_eq!(stack.connect_client(), Err(StackError::IdentityExhausted));
     assert_eq!(stack.authorize(other, foreign), Ok(()));
 }
+
+fn target(client: ClientId, window: WindowId, x: i32, y: i32) -> Option<PointerTarget> {
+    Some(PointerTarget {
+        client,
+        window,
+        x,
+        y,
+    })
+}
+
+#[test]
+fn capture_requires_the_live_owner_of_the_topmost_press_target() {
+    let mut stack = stack();
+    let back_client = stack.connect_client().unwrap();
+    let front_client = stack.connect_client().unwrap();
+    let back = stack.insert_owned(back_client, rect(0, 0, 8, 8)).unwrap();
+    let front = stack.insert_owned(front_client, rect(2, 2, 6, 6)).unwrap();
+    assert_eq!(
+        stack.pointer_target(3, 3),
+        Ok(target(front_client, front, 1, 1))
+    );
+    assert_eq!(
+        stack.capture_pointer(back_client, back, (3, 3)),
+        Err(StackError::NotPointerTarget)
+    );
+    assert_eq!(
+        stack.capture_pointer(back_client, front, (3, 3)),
+        Err(StackError::ForeignWindow)
+    );
+    assert_eq!(
+        stack.capture_pointer(front_client, front, (8, 3)),
+        Err(StackError::NotPointerTarget)
+    );
+
+    stack.capture_pointer(front_client, front, (3, 3)).unwrap();
+    stack.focus(back).unwrap();
+    assert_eq!(stack.hit_test(3, 3), Some(back));
+    assert_eq!(
+        stack.pointer_target(3, 3),
+        Ok(target(front_client, front, 1, 1))
+    );
+    assert_eq!(
+        stack.pointer_target(-3, 12),
+        Ok(target(front_client, front, -5, 10))
+    );
+    assert_eq!(
+        stack.capture_pointer(back_client, back, (3, 3)),
+        Err(StackError::CaptureBusy)
+    );
+    assert_eq!(
+        stack.release_pointer(back_client, front),
+        Err(StackError::ForeignWindow)
+    );
+    assert_eq!(
+        stack.release_pointer(back_client, back),
+        Err(StackError::NoCapture)
+    );
+    stack.release_pointer(front_client, front).unwrap();
+    assert_eq!(
+        stack.pointer_target(3, 3),
+        Ok(target(back_client, back, 3, 3))
+    );
+    assert_eq!(stack.pointer_target(-3, 12), Ok(None));
+}
+
+#[test]
+fn teardown_and_hide_cancel_capture_without_migrating_it_to_a_replacement() {
+    let mut stack = stack();
+    let owner = stack.connect_client().unwrap();
+    let survivor = stack.connect_client().unwrap();
+    let back = stack.insert_owned(survivor, rect(0, 0, 9, 9)).unwrap();
+    let first = stack.insert_owned(owner, rect(2, 2, 4, 4)).unwrap();
+    stack.capture_pointer(owner, first, (3, 3)).unwrap();
+    stack.set_visible(first, false).unwrap();
+    assert_eq!(stack.pointer_target(3, 3), Ok(target(survivor, back, 3, 3)));
+    stack.set_visible(first, true).unwrap();
+    assert_eq!(stack.pointer_target(-1, 3), Ok(None));
+    stack.capture_pointer(owner, first, (3, 3)).unwrap();
+    stack.close(first).unwrap();
+    assert_eq!(stack.pointer_target(3, 3), Ok(target(survivor, back, 3, 3)));
+    let next = stack.insert_owned(owner, rect(4, 4, 4, 4)).unwrap();
+    stack.capture_pointer(owner, next, (4, 4)).unwrap();
+    assert_eq!(stack.disconnect_client(owner), Ok(1));
+    let replacement = stack.connect_client().unwrap();
+    assert_eq!(
+        stack.release_pointer(owner, next),
+        Err(StackError::UnknownClient)
+    );
+    let window = stack.insert_owned(replacement, rect(4, 4, 4, 4)).unwrap();
+    assert_eq!(stack.pointer_target(-1, 4), Ok(None));
+    assert_eq!(
+        stack.pointer_target(4, 4),
+        Ok(target(replacement, window, 0, 0))
+    );
+    stack.capture_pointer(replacement, window, (4, 4)).unwrap();
+    stack.cancel_pointer_capture();
+    assert_eq!(stack.pointer_target(-1, 4), Ok(None));
+}
+
+#[test]
+fn compositor_windows_block_hits_and_captured_coordinate_overflow_fails() {
+    let mut stack = stack();
+    let client = stack.connect_client().unwrap();
+    let window = stack.insert_owned(client, rect(0, 0, 8, 8)).unwrap();
+    let system = stack.insert(rect(0, 0, 2, 2)).unwrap();
+    assert_eq!(stack.hit_test(1, 1), Some(system));
+    assert_eq!(stack.pointer_target(1, 1), Ok(None));
+    assert_eq!(
+        stack.capture_pointer(client, window, (1, 1)),
+        Err(StackError::NotPointerTarget)
+    );
+    stack.capture_pointer(client, window, (3, 3)).unwrap();
+    stack.move_to(window, i32::MIN, 0).unwrap();
+    assert_eq!(
+        stack.pointer_target(i32::MAX, 0),
+        Err(StackError::PointerCoordinate)
+    );
+    assert_eq!(
+        stack.pointer_target(i32::MIN, 0),
+        Ok(target(client, window, 0, 0))
+    );
+}
