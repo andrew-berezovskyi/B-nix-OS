@@ -191,6 +191,30 @@ pub(super) fn virtio_read_verdict(lines: &[&str], exceptions: &[&str], attached:
     Err(format!("missing exact VirtIO disk read and cleanup evidence {expected:?}").into())
 }
 
+pub(super) fn virtio_flush_verdict(lines: &[&str], exceptions: &[&str], readonly: bool) -> Result {
+    const PREFIX: &str = "BNIX_VIRTIO_FLUSH ";
+    let mut evidence = lines
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with(READY) || line.starts_with(PREFIX));
+    let (_, target) = ready_target(evidence.next()).ok_or("missing VirtIO FLUSH readiness")?;
+    let result = if readonly {
+        "result=read-only queue_inactive=1"
+    } else {
+        "result=complete queue=8 used_status=0"
+    };
+    let expected = format!(
+        "{PREFIX}bdf={target} {result} sector_writes=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+    );
+    if exceptions.is_empty()
+        && evidence.next() == Some(expected.as_str())
+        && evidence.next().is_none()
+    {
+        return Ok(());
+    }
+    Err(format!("missing exact VirtIO FLUSH and cleanup evidence {expected:?}").into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -14,7 +14,8 @@ pub(crate) const TLB_TEST: bool = match option_env!("BNIX_APIC_TLB_TEST") {
     Some(value) => matches!(value.as_bytes(), [b'1']),
     None => false,
 };
-pub(crate) const ENABLED: bool = super::ap_ring3::QUEUE_TEST
+pub(crate) const ENABLED: bool = super::ap_wake::ENABLED
+    || super::ap_ring3::QUEUE_TEST
     || TLB_TEST
     || match option_env!("BNIX_APIC_IPI_TEST") {
         Some(value) => matches!(value.as_bytes(), [b'1']),
@@ -87,13 +88,13 @@ pub(crate) fn publish_base(physical: u64) {
     BASE.store(physical, Ordering::Release);
 }
 
-struct Lapic;
+pub(super) struct Lapic;
 
 impl Lapic {
     /// # Safety
     /// The active root must map the admitted xAPIC page RW/NX/UC and the
     /// current CPU's APIC base and PAT slot must match that mapping.
-    unsafe fn new() -> Self {
+    pub(super) unsafe fn new() -> Self {
         Self
     }
 
@@ -113,11 +114,21 @@ impl Lapic {
         }
     }
 
-    fn id(&self) -> u32 {
+    pub(super) fn id(&self) -> u32 {
         self.read(ID) >> 24
     }
 
-    fn send(&self, id: u32) -> Result<(), &'static str> {
+    pub(super) fn probe_pending(&self) -> bool {
+        self.read(0x200 + (VECTOR as usize / 32) * 0x10) & ISR_MASK != 0
+    }
+
+    pub(super) fn acknowledge_probe(&self) -> bool {
+        let in_service = self.read(ISR) & ISR_MASK != 0;
+        self.write(EOI, 0);
+        in_service && self.read(ISR) & ISR_MASK == 0
+    }
+
+    pub(super) fn send(&self, id: u32) -> Result<(), &'static str> {
         for _ in 0..WAIT_SPINS {
             if self.read(ICR_LOW) & (1 << 12) == 0 {
                 self.write(ICR_HIGH, id << 24);
@@ -130,7 +141,7 @@ impl Lapic {
     }
 }
 
-fn with_bsp_lapic(
+pub(super) fn with_bsp_lapic(
     boot: &Boot,
     run: impl FnOnce(&Lapic) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
@@ -223,15 +234,11 @@ pub(crate) fn run_ap(id: u32) -> bool {
     if !wait_for_request(state) {
         return false;
     }
-    let physical = BASE.load(Ordering::Acquire);
-    if physical == 0 || local_base(false) != Ok(physical) {
+    let Ok(lapic) = local_ap(id) else {
         state.store(FAILED, Ordering::Release);
         return false;
-    }
-    // SAFETY: This AP verified the active boot root before reaching the probe
-    // and just checked local xAPIC mode, base and PAT.
-    let lapic = unsafe { Lapic::new() };
-    if lapic.id() != id || !prepare_ap(&lapic) {
+    };
+    if !prepare_ap(&lapic) {
         state.store(FAILED, Ordering::Release);
         return false;
     }
@@ -268,7 +275,21 @@ fn wait_for_request(state: &AtomicU8) -> bool {
     state.compare_exchange(0, FAILED, Ordering::AcqRel, Ordering::Acquire) == Err(REQUESTED)
 }
 
-fn prepare_ap(lapic: &Lapic) -> bool {
+pub(super) fn local_ap(id: u32) -> Result<Lapic, &'static str> {
+    let physical = BASE.load(Ordering::Acquire);
+    if physical == 0 || local_base(false) != Ok(physical) {
+        return Err("xAPIC AP physical base or PAT changed");
+    }
+    // SAFETY: This parked AP entered the verified kernel root and confirmed
+    // local mode, APIC base and uncacheable PAT before MMIO.
+    let lapic = unsafe { Lapic::new() };
+    if lapic.id() != id {
+        return Err("xAPIC AP ID disagrees with the boot topology");
+    }
+    Ok(lapic)
+}
+
+pub(super) fn prepare_ap(lapic: &Lapic) -> bool {
     let last_lvt = (lapic.read(VERSION) >> 16) & 0xff;
     if last_lvt < 5 {
         return false;
@@ -297,14 +318,11 @@ extern "C" fn bnix_apic_probe_irq(cs: u64, flags: u64) {
     // SAFETY: The private gate is reachable only after this AP established
     // its mapping and hardware preconditions, and opened its IF window.
     let lapic = unsafe { Lapic::new() };
-    let in_service = lapic.read(ISR) & ISR_MASK != 0;
+    let completed = lapic.acknowledge_probe();
     let state = STATE.get(lapic.id() as usize);
-    lapic.write(EOI, 0);
-    let retired = lapic.read(ISR) & ISR_MASK == 0;
     if let Some(state) = state {
         let from_maskable_window = cs == 0x08 && flags & (1 << 9) != 0;
-        let expected =
-            from_maskable_window && in_service && retired && state.load(Ordering::Relaxed) == ARMED;
+        let expected = from_maskable_window && completed && state.load(Ordering::Relaxed) == ARMED;
         let result = if expected && (!TLB_TEST || verify_remote_translation()) {
             DELIVERED
         } else {

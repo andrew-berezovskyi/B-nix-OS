@@ -65,3 +65,9 @@ Pinned Rust 1.88.0 on WSL2 passed formatting, eight host tests (four new), stric
 The `viewport` module in `crates/bnix-terminal-model` consumes allowlisted decoder events into a fixed grid of visible cells. It records per-cell foreground, background and bold attributes, clamps cursor movement, and delays wrapping until another character arrives. Scrolling recycles the oldest row in a fixed ring and preserves the column on line feed. The portable model stores one Unicode scalar per cell. It leaves grapheme width, font shaping, pixel rendering and scrollback to later layers.
 
 Pinned Rust 1.88.0 under WSL2 passed formatting, twelve host tests (four new viewport cases), strict host and target Clippy, and a freestanding `x86_64-unknown-none` build, all with exit zero from a disposable standalone copy. See `target/apps-a510/validation.log`. The Terminal now has a portable viewport between parsed output and the renderer. Native process IO, renderer integration, and guest verification remain open.
+
+## A-511 Text Editor line and deletion actions
+
+The existing `crates/bnix-text-buffer` library now moves the cursor or its active selection edge to the start or end of a logical line. LF delimits lines and an adjacent CR belongs to the CRLF separator. Movement does not rewrite the input. Deleting a selection removes the validated byte range, while an unselected delete removes one adjacent Unicode scalar and reports a no-op at the document boundary. Both actions reuse the existing scalar-boundary and range replacement invariants.
+
+Pinned Rust 1.88.0 on WSL2 passed formatting, six host tests, strict Clippy on host and `x86_64-unknown-none`, and the freestanding build. Cargo ran `--locked --offline` after generating the standalone fixture lockfile offline. Every command exited zero. See `target/apps-a511/validation.log`. Native input dispatch, undo, grapheme-aware editing and persistence remain open.

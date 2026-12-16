@@ -77,11 +77,15 @@ The starting baseline is `0d2d8b7`. M0–M3 are verified. Native M4 work and lat
 | K-406 | 01 / 02 | VERIFIED VM SLICE | `c96001a` exercised two isolated jobs after a hardware IPI. Four dedicated profiles and the preceding AP, IPI, TLB and interactive profiles passed. |
 | Q-627 / Q-628 | 01 / 06 | VERIFIED REVIEW | Twelve repeats of `605c12f` passed. A controlled QMP reply loss passed after real attachment and failed without it, despite unforced guest exit 33 in both cases. |
 | P-422 | 04 | VERIFIED COMPONENT | `e71470f` passed bounded FAT32 and GPT tests and read 73,123 bytes from an independently formatted ESP. Native use remains in P-423. |
-| P-423 | 01 / 04 | IN PROGRESS | Read a known FAT32 root file over native VirtIO with a damaged FAT mirror control. |
-| K-407 | 02 | IN PROGRESS | Rotate independent native jobs through APs and verify real TLS and FPU state at each handoff. |
+| P-423 / Q-630 | 01 / 04 / 06 | VERIFIED VM SLICE | `42c56bf` reads a complete fragmented ESP root file through native VirtIO and rejects mirror damage, with unchanged disks and recovered mappings. |
+| P-424 | 04 | IN PROGRESS | Negotiate and validate the portable VirtIO block FLUSH request before any writable device path. |
+| K-407 | 02 | VERIFIED VM SLICE | `42c56bf` verifies 14 Ring 3 jobs across seven APs at 8 vCPUs, including TLS, SIMD and exact frame recovery. |
+| K-408 | 02 | VERIFIED WORKER SLICE | `ae7497e` verifies real AP park/wake with IPI, saved HLT return address and two acknowledged payloads per AP. Shared runner integration is next. |
+| V-401 / Q-631 | 01 / 06 | VERIFIED COMPONENT | `743b9ac` provides process-local descriptor tables and checked read offsets. The read-only archive adapter is verified in isolation at `10234a0`. Native copy rollback and lifecycle remain next. |
 | D-515 | 03 | VERIFIED COMPONENT | `e2cc5b8` adds a bounded software cursor and clipped old/new scene damage with an odd-stride reference test. |
 | A-509 | 05 | VERIFIED COMPONENT | `3bbf764` verifies bounded Files pane navigation with confirmed directory opens. No VFS or GUI wiring is implied. |
 | A-510 | 05 | VERIFIED COMPONENT | `aacf3a3` renders terminal decoder events into bounded viewport state. Host tests and freestanding checks passed. |
+| A-511 | 05 | VERIFIED COMPONENT | `51aa5e2` verifies bounded UTF-8 deletion and LF/CRLF line movement. Native text input remains pending. |
 | D-516 | 03 | VERIFIED COMPONENT | `f7a96b8` verifies portable buffer generations and exact commit/read completion ownership. Native compositor mappings remain open. |
 
 Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kernel share the scoped MMIO contract for the first live VirtIO register reads. Desktop and Apps can continue verifying the software scene and application data models while the M4 gate is open.

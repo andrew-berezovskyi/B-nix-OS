@@ -124,3 +124,98 @@ fn supports_empty_buffers_and_exact_capacity() {
     assert_eq!(buffer.text(), "\u{1f642}");
     assert_eq!(buffer.selection().cursor, 4);
 }
+
+#[test]
+fn line_edges_respect_lf_crlf_final_lines_and_multibyte_content() {
+    let text = "a\u{0416}\r\n\u{1f642}z\n\nlast\r";
+    let mut buffer = TextBuffer::<32>::from_utf8(text.as_bytes()).unwrap();
+    buffer.move_to_line_edge(Direction::Later, false);
+    assert_eq!(buffer.selection().cursor, 3);
+    buffer
+        .set_selection(Selection {
+            anchor: 4,
+            cursor: 4,
+        })
+        .unwrap();
+    buffer.move_to_line_edge(Direction::Later, false);
+    assert_eq!(buffer.selection().cursor, 3);
+    buffer
+        .set_selection(Selection {
+            anchor: 9,
+            cursor: 9,
+        })
+        .unwrap();
+    buffer.move_to_line_edge(Direction::Earlier, true);
+    assert_eq!(
+        buffer.selection(),
+        Selection {
+            anchor: 9,
+            cursor: 5
+        }
+    );
+    buffer.move_to_line_edge(Direction::Later, true);
+    assert_eq!(
+        buffer.selection(),
+        Selection {
+            anchor: 9,
+            cursor: 10
+        }
+    );
+    buffer
+        .set_selection(Selection {
+            anchor: 11,
+            cursor: 11,
+        })
+        .unwrap();
+    buffer.move_to_line_edge(Direction::Later, false);
+    assert_eq!(buffer.selection().cursor, 11);
+    buffer
+        .set_selection(Selection {
+            anchor: 12,
+            cursor: 12,
+        })
+        .unwrap();
+    buffer.move_to_line_edge(Direction::Later, false);
+    assert_eq!(buffer.selection().cursor, text.len());
+    assert_eq!(buffer.text(), text);
+}
+
+#[test]
+fn deletes_whole_multibyte_selection_or_adjacent_scalar() {
+    let mut buffer = TextBuffer::<16>::from_utf8("a\u{0416}\u{1f642}z".as_bytes()).unwrap();
+    assert!(!buffer.delete(Direction::Earlier));
+    buffer
+        .set_selection(Selection {
+            anchor: 7,
+            cursor: 3,
+        })
+        .unwrap();
+    assert!(buffer.delete(Direction::Earlier));
+    assert_eq!(buffer.text(), "a\u{0416}z");
+    assert_eq!(
+        buffer.selection(),
+        Selection {
+            anchor: 3,
+            cursor: 3
+        }
+    );
+    assert!(buffer.delete(Direction::Earlier));
+    assert_eq!(buffer.text(), "az");
+    assert_eq!(
+        buffer.selection(),
+        Selection {
+            anchor: 1,
+            cursor: 1
+        }
+    );
+    assert!(buffer.delete(Direction::Later));
+    assert_eq!(buffer.text(), "a");
+    assert!(!buffer.delete(Direction::Later));
+    assert_eq!(
+        buffer.selection(),
+        Selection {
+            anchor: 1,
+            cursor: 1
+        }
+    );
+}

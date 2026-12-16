@@ -112,6 +112,10 @@ name = "bnix-ui-theme"
 version = "0.1.0"
 
 [[package]]
+name = "bnix-vfs"
+version = "0.1.0"
+
+[[package]]
 name = "bnix-virtio-block"
 version = "0.1.0"
 
