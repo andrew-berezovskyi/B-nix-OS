@@ -13,6 +13,22 @@ cargo xtask doctor
 
 Run `bash tools/qa/host-checks.sh` to reproduce the GitHub Actions locked host and freestanding checks from the repository root.
 
+## Offline root metadata inspection
+
+With the image disconnected from QEMU and all writers stopped, run
+`cargo xtask root-check RAW SECTOR PARTITION_ID VOLUME_ID` under Linux or WSL2.
+Supply both IDs as 32 hexadecimal digits in on-disk byte order. The command
+opens a pinned regular file read-only, refuses symbolic links and reports GPT
+and checkpoint copy health. Use a disposable image for development checks.
+
+The checker walks every directory entry, inode index entry and file extent
+in the selected shallow root. It checks identity, cross-sector ordering,
+unreferenced records and global overlap among all selected metadata and
+data ranges. It bounds the scan to 4,096 directory/index sectors and 8,192
+files, and rejects child directories pending checker support. The report
+covers metadata and allocation bounds. File payload checksums, validation
+of the older snapshot's entire tree and repair remain separate work.
+
 After editing workspace membership or dependency manifests, regenerate `Cargo.lock` with the pinned toolchain and commit it on the same branch as the manifest change. `bash tools/qa/check-lock.sh` checks the working tree. `bash tools/qa/check-lock.sh --ref HEAD` verifies the exact committed snapshot. Install `bash tools/qa/install-lock-hook.sh` once on each clone from Linux or Git Bash. The installed pre-push hook checks each outgoing commit tip in a temporary source archive and uses WSL2 when Git runs on Windows. CI runs the same Cargo metadata check before linting and keeps `--locked` on build and test commands.
 
 ```bash
