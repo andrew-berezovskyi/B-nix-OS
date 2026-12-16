@@ -46,6 +46,7 @@ pub enum Profile {
     ConsoleRead { hardened: bool },
     Ipc { hardened: bool },
     Spawn { hardened: bool, args: bool },
+    Vfs { hardened: bool },
     NestedSyscall { hardened: bool },
     Smp { hardened: bool },
     ApicIpi { hardened: bool },
@@ -87,6 +88,7 @@ impl Profile {
             Self::Ipc { .. } => "ipc",
             Self::Spawn { args: false, .. } => "spawn",
             Self::Spawn { args: true, .. } => "spawn-args",
+            Self::Vfs { .. } => "vfs",
             Self::NestedSyscall { .. } => "nested-syscall",
             Self::Smp { .. } => "smp",
             Self::ApicIpi { .. } => "apic-ipi",
@@ -158,6 +160,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_VIRTIO_MMIO_TEST")
         .env_remove("BNIX_VIRTIO_READ_TEST")
         .env_remove("BNIX_VIRTIO_GPT_TEST")
+        .env_remove("BNIX_VFS_TEST")
         .env_remove("BNIX_SCOPED_MMIO_TEST")
         .env_remove("BNIX_APIC_IPI_TEST")
         .env_remove("BNIX_APIC_TLB_TEST")
@@ -215,6 +218,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::NestedSyscall { .. }) {
         cargo.env("BNIX_NESTED_SYSCALL_TEST", "1");
+    }
+    if matches!(profile, Profile::Vfs { .. }) {
+        cargo.env("BNIX_VFS_TEST", "1");
     }
     if matches!(profile, Profile::Pci { .. }) {
         cargo.env("BNIX_PCI_TEST", "1");
@@ -766,6 +772,13 @@ pub fn test_ap_queue() -> Result {
     )
 }
 
+pub fn test_vfs() -> Result {
+    test_cpu_pair(
+        Profile::Vfs { hardened: false },
+        Profile::Vfs { hardened: true },
+    )
+}
+
 pub fn test_smp_lock() -> Result {
     test_apic_pair(
         Profile::SmpLock { hardened: false },
@@ -843,6 +856,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         | Profile::ApicTlb { hardened: true }
         | Profile::ApRing3 { hardened: true }
         | Profile::ApQueue { hardened: true }
+        | Profile::Vfs { hardened: true }
         | Profile::SmpLock { hardened: true }
         | Profile::ScopedMmio { hardened: true } => "max",
         Profile::User("address-spaces", _)
@@ -1196,6 +1210,7 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::ApicTlb { hardened: true }
             | Profile::ApRing3 { hardened: true }
             | Profile::ApQueue { hardened: true }
+            | Profile::Vfs { hardened: true }
             | Profile::SmpLock { hardened: true }
             | Profile::ScopedMmio { hardened: true }
     ) && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
@@ -1247,6 +1262,17 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     }
     if let Profile::VirtioGpt(copies) = profile {
         return virtio_gpt::verdict(after_ready, &exceptions, copies);
+    }
+    if matches!(profile, Profile::Vfs { .. }) {
+        let mut evidence = after_ready
+            .iter()
+            .copied()
+            .filter(|line| line.starts_with("BNIX_VFS_OK "));
+        let expected = "BNIX_VFS_OK processes=2 roots=distinct file_returns=16 fd_isolation=1 bad_destinations=2 cursor=unchanged reads=verified seek=verified eof=verified close=verified frames=restored";
+        if exceptions.is_empty() && evidence.next() == Some(expected) && evidence.next().is_none() {
+            return Ok(());
+        }
+        return Err("missing exact native file descriptor and frame recovery evidence".into());
     }
     if matches!(profile, Profile::Shell) {
         let frames = before_ready
