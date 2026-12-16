@@ -72,8 +72,16 @@ The starting baseline is `0d2d8b7`. M0–M3 are verified. Native M4 work and lat
 | K-404 | 02 | VERIFIED VM SLICE | `dcc46e5` proves genuine contention and known-checksum shared writes on 2/4 vCPUs, and tests restoration of each CPU's interrupt state. |
 | K-405 | 02 | VERIFIED VM SLICE | `4958e84` verifies one AP-local CPL3 context, a private completion gate on guarded AP RSP0, restoration of CR3 and exact frame recovery. AP scheduling and production syscalls remain open. |
 | P-419 | 02 / 04 | VERIFIED VM SLICE | `bf5d7df` reads live VirtIO common registers through a checked UC/NX MMIO lease, verifies reset and restores BAR and kernel frame state. |
-| P-420 | 01 / 04 | IN PROGRESS | Known-sector read with a temporary three-BAR-page mapping, explicit DMA32 ownership and bounded reset. Keep probe-only code on its work branch until positive and absent guests pass. |
+| P-420 / Q-626 | 01 / 04 / 06 | VERIFIED VM SLICE | `79cc6dd` passed independent positive and absent QEMU cases with exact DMA and mapping cleanup. The backing disk remained byte-identical. |
+| P-421 | 01 / 04 | VERIFIED VM SLICE | `0726927` verified matching GPT copies, backup recovery and rejection of both CRC failures in physical VirtIO reads. Broader integration evidence is tracked in [STATUS.md](../STATUS.md). |
+| K-406 | 01 / 02 | VERIFIED VM SLICE | `c96001a` exercised two isolated jobs after a hardware IPI. Four dedicated profiles and the preceding AP, IPI, TLB and interactive profiles passed. |
+| Q-627 / Q-628 | 01 / 06 | VERIFIED REVIEW | Twelve repeats of `605c12f` passed. A controlled QMP reply loss passed after real attachment and failed without it, despite unforced guest exit 33 in both cases. |
+| P-422 | 04 | VERIFIED COMPONENT | `e71470f` passed bounded FAT32 and GPT tests and read 73,123 bytes from an independently formatted ESP. Native use remains in P-423. |
+| P-423 | 01 / 04 | IN PROGRESS | Read a known FAT32 root file over native VirtIO with a damaged FAT mirror control. |
+| K-407 | 02 | IN PROGRESS | Rotate independent native jobs through APs and verify real TLS and FPU state at each handoff. |
 | D-515 | 03 | VERIFIED COMPONENT | `e2cc5b8` adds a bounded software cursor and clipped old/new scene damage with an odd-stride reference test. |
 | A-509 | 05 | VERIFIED COMPONENT | `3bbf764` verifies bounded Files pane navigation with confirmed directory opens. No VFS or GUI wiring is implied. |
+| A-510 | 05 | VERIFIED COMPONENT | `aacf3a3` renders terminal decoder events into bounded viewport state. Host tests and freestanding checks passed. |
+| D-516 | 03 | VERIFIED COMPONENT | `f7a96b8` verifies portable buffer generations and exact commit/read completion ownership. Native compositor mappings remain open. |
 
 Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kernel share the scoped MMIO contract for the first live VirtIO register reads. Desktop and Apps can continue verifying the software scene and application data models while the M4 gate is open.
