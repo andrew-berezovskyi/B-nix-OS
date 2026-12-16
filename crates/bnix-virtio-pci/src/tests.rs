@@ -222,8 +222,10 @@ use crate::block::{BarIo, BlockConfiguration, Error as AdapterError};
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Access {
     Read8(u64),
+    Read16(u64),
     Read32(u64),
     Write8(u64, u8),
+    Write16(u64, u16),
     Write32(u64, u32),
 }
 
@@ -234,6 +236,11 @@ struct Bus {
     generation: u8,
     reads_of_generation: usize,
     mode: u8,
+    queue_enable: u16,
+    queue_size: u16,
+    ring_words: [u32; 6],
+    notify_offset: u16,
+    ignore_write: Option<u64>,
     trace: std::vec::Vec<Access>,
 }
 
@@ -246,6 +253,11 @@ impl Bus {
             generation: 4,
             reads_of_generation: 0,
             mode,
+            queue_enable: 0,
+            queue_size: 16,
+            ring_words: [0; 6],
+            notify_offset: 3,
+            ignore_write: None,
             trace: std::vec::Vec::new(),
         }
     }
@@ -270,10 +282,23 @@ impl BarIo for Bus {
         }
     }
 
+    fn read_le16(&mut self, bar: u8, offset: u64) -> Result<u16, ()> {
+        assert_eq!(bar, 1);
+        self.trace.push(Access::Read16(offset));
+        match offset {
+            0x112 => Ok(1),
+            0x118 => Ok(self.queue_size),
+            0x11c => Ok(self.queue_enable),
+            0x11e => Ok(self.notify_offset),
+            _ => Err(()),
+        }
+    }
+
     fn read_le32(&mut self, bar: u8, offset: u64) -> Result<u32, ()> {
         assert_eq!(bar, 1);
         self.trace.push(Access::Read32(offset));
         match offset {
+            0x120..=0x134 => Ok(self.ring_words[(offset as usize - 0x120) / 4]),
             0x104 if self.selector == 0 => Ok(self.offered_low),
             0x104 if self.selector == 1 => Ok(1),
             0x300 if self.mode == 1 && self.reads_of_generation == 1 => Ok(2048),
@@ -293,15 +318,42 @@ impl BarIo for Bus {
         Ok(())
     }
 
+    fn write_le16(&mut self, bar: u8, offset: u64, value: u16) -> Result<(), ()> {
+        assert_eq!(bar, 1);
+        self.trace.push(Access::Write16(offset, value));
+        if self.ignore_write == Some(offset) {
+            return Ok(());
+        }
+        match offset {
+            0x116 if value == 0 => Ok(()),
+            0x118 => {
+                self.queue_size = value;
+                Ok(())
+            }
+            0x11c => {
+                self.queue_enable = value;
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+
     fn write_le32(&mut self, bar: u8, offset: u64, value: u32) -> Result<(), ()> {
         assert_eq!(bar, 1);
         self.trace.push(Access::Write32(offset, value));
+        if self.ignore_write == Some(offset) {
+            return Ok(());
+        }
         match offset {
             0x100 => {
                 self.selector = value;
                 Ok(())
             }
             0x108 | 0x10c => Ok(()),
+            0x120..=0x134 => {
+                self.ring_words[(offset as usize - 0x120) / 4] = value;
+                Ok(())
+            }
             _ => Err(()),
         }
     }
@@ -422,4 +474,129 @@ fn block_adapter_bounds_unstable_snapshots_and_requires_actual_block_endpoint() 
         BlockConfiguration::discover(&config, BARS, Bus::new(0), 1.try_into().unwrap()),
         Err(AdapterError::BlockDeviceId)
     ));
+}
+
+const QUEUE_RINGS: [u64; 3] = [0x1_0000_1000, 0x1_0000_2000, 0x1_0000_3000];
+const QUEUE_APERTURE: Range<u64> = 0x1_0000_1000..0x1_0000_5000;
+
+#[test]
+fn pci_initialization_programs_and_reads_back_queue_before_driver_ok() {
+    use Access::*;
+    let config = block_fixture(24);
+    let mut adapter =
+        BlockConfiguration::discover(&config, BARS, Bus::new(0), 1.try_into().unwrap()).unwrap();
+    let mut queue = None;
+    let ready = init::initialize(&mut adapter, 1.try_into().unwrap(), |io, _| {
+        queue = Some(io.configure_split_queue::<2>(8, QUEUE_RINGS, QUEUE_APERTURE)?);
+        Ok::<_, AdapterError<()>>(())
+    })
+    .unwrap();
+    let mut queue = queue.unwrap();
+    assert_eq!(
+        (
+            queue.notification.register.offset(),
+            queue.notification.value
+        ),
+        (0x40c, 0)
+    );
+    let submitted = queue
+        .state
+        .submit(
+            ready.block.read(0..1).unwrap(),
+            [0x1_0000_3100, 0x1_0000_3500, 0x1_0000_4500],
+        )
+        .unwrap();
+    assert_eq!(submitted.descriptors, [0, 1, 2]);
+
+    let bus = adapter.bus_mut();
+    assert_eq!(bus.trace[..2], [Write8(0x114, 0), Read8(0x114)]);
+    let select = bus
+        .trace
+        .iter()
+        .position(|entry| *entry == Write16(0x116, 0))
+        .unwrap();
+    assert_eq!(
+        bus.trace[select - 2..],
+        [
+            Read8(0x114),
+            Read16(0x112),
+            Write16(0x116, 0),
+            Read16(0x11c),
+            Read16(0x118),
+            Read16(0x11e),
+            Write16(0x118, 8),
+            Read16(0x118),
+            Write32(0x120, 0x1000),
+            Write32(0x124, 1),
+            Write32(0x128, 0x2000),
+            Write32(0x12c, 1),
+            Write32(0x130, 0x3000),
+            Write32(0x134, 1),
+            Read32(0x120),
+            Read32(0x124),
+            Read32(0x128),
+            Read32(0x12c),
+            Read32(0x130),
+            Read32(0x134),
+            Read16(0x11e),
+            Read8(0x114),
+            Write16(0x11c, 1),
+            Read16(0x11c),
+            Read8(0x114),
+            Write8(0x114, 15),
+            Read8(0x114),
+        ]
+    );
+}
+
+#[test]
+fn invalid_queue_contract_never_enables_or_marks_device_live() {
+    use Access::*;
+    let config = block_fixture(24);
+    for (requested, addresses, notify, ignored, expected) in [
+        (
+            32,
+            QUEUE_RINGS,
+            3,
+            None,
+            AdapterError::Queue(bnix_virtio_block::queue::QueueError::Block(
+                bnix_virtio_block::Error::QueueSize,
+            )),
+        ),
+        (
+            8,
+            [QUEUE_RINGS[0], QUEUE_RINGS[0], QUEUE_RINGS[2]],
+            3,
+            None,
+            AdapterError::Queue(bnix_virtio_block::queue::QueueError::Block(
+                bnix_virtio_block::Error::DmaOverlap,
+            )),
+        ),
+        (
+            8,
+            QUEUE_RINGS,
+            4,
+            None,
+            AdapterError::Register(RegisterError::Notify),
+        ),
+        (8, QUEUE_RINGS, 3, Some(0x124), AdapterError::QueueReadback),
+        (8, QUEUE_RINGS, 3, Some(0x11c), AdapterError::QueueReadback),
+    ] {
+        let mut bus = Bus::new(0);
+        bus.notify_offset = notify;
+        bus.ignore_write = ignored;
+        let mut adapter =
+            BlockConfiguration::discover(&config, BARS, bus, 1.try_into().unwrap()).unwrap();
+        let result = init::initialize(&mut adapter, 1.try_into().unwrap(), |io, _| {
+            io.configure_split_queue::<2>(requested, addresses, QUEUE_APERTURE)
+                .map(|_| ())
+        });
+        assert_eq!(result, Err(init::Error::Setup(expected)));
+        let bus = adapter.bus_mut();
+        if ignored != Some(0x11c) {
+            assert!(!bus.trace.contains(&Write16(0x11c, 1)));
+        }
+        assert!(!bus.trace.contains(&Write8(0x114, 15)));
+        assert_eq!(bus.status, 139);
+    }
 }
