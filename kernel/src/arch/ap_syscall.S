@@ -65,6 +65,24 @@ bnix_ap_syscall_entry:
     swapgs
     iretq
 
+.global bnix_ap_elf_ud_gate
+bnix_ap_elf_ud_gate:
+    /* #UD has no hardware error word. Reject a supervisor frame before
+       inspecting the rest of the frame or selecting alternate GS. */
+    cmp qword ptr [rsp + 8], {user_cs}
+    jne bnix_mp_stop
+    cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
+    swapgs
+    lfence
+    mov rdi, rsp
+    mov rsi, gs:[{self_pointer}]
+    sub rsp, 8
+    call bnix_ap_elf_fault
+    test eax, eax
+    jz bnix_mp_stop
 .Lap_sys_terminal:
     fxrstor64 [rip + .Lsys_clean_fx]
     mov rdx, gs:[{supervisor_root}]

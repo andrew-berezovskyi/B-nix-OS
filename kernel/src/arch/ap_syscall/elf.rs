@@ -20,13 +20,17 @@ pub(crate) const ENABLED: bool = match option_env!("BNIX_AP_ELF_TEST") {
     None => false,
 };
 
-pub(crate) const WAKE_ENABLED: bool = match option_env!("BNIX_AP_ELF_WAKE_TEST") {
-    Some(value) => matches!(value.as_bytes(), [b'1']),
-    None => false,
-};
+pub(crate) const FAULT_ENABLED: bool = cfg!(bnix_ap_elf_fault);
+pub(crate) const WAKE_ENABLED: bool = FAULT_ENABLED
+    || match option_env!("BNIX_AP_ELF_WAKE_TEST") {
+        Some(value) => matches!(value.as_bytes(), [b'1']),
+        None => false,
+    };
 
 const PATH: &str = "/bin/shell";
 const EXIT_STATUS: u32 = 23;
+const USER_UD: u32 = 6;
+const FAULT_TERMINAL: u32 = 3;
 const EMPTY: u8 = 0;
 const PUBLISHED: u8 = 1;
 const RUNNING: u8 = 2;
@@ -48,6 +52,7 @@ struct Request {
     stack: AtomicU64,
     rsp0: AtomicU64,
     exit: AtomicU32,
+    exception: AtomicU32,
     acknowledged_root: AtomicU64,
     rejected: AtomicUsize,
     scratch: UnsafeCell<EntryScratch>,
@@ -70,6 +75,7 @@ static REQUEST: Request = Request {
     stack: AtomicU64::new(0),
     rsp0: AtomicU64::new(0),
     exit: AtomicU32::new(u32::MAX),
+    exception: AtomicU32::new(0),
     acknowledged_root: AtomicU64::new(0),
     rejected: AtomicUsize::new(0),
     scratch: UnsafeCell::new(EntryScratch::new(0, 0)),
@@ -90,6 +96,7 @@ impl Request {
         self.entry.store(entry, Ordering::Relaxed);
         self.stack.store(stack, Ordering::Relaxed);
         self.exit.store(u32::MAX, Ordering::Relaxed);
+        self.exception.store(0, Ordering::Relaxed);
         self.phase.store(PUBLISHED, Ordering::Release);
     }
 
@@ -251,7 +258,7 @@ fn run_claimed(slot: usize, lapic: u32, root: u64, rsp0: u64, generation: u8) ->
         }
         result
     };
-    if terminal == 1
+    if matches!(terminal, 1 | FAULT_TERMINAL)
         && paging::root() == root
         && paging::interrupts_disabled()
         && mp::registered_ap(slot, lapic)
@@ -369,6 +376,15 @@ pub(crate) fn run_wake_bsp(
         load_ap_probe(tables, frames, file, &[PATH.as_bytes(), b"-c", command])
             .map_err(|_| Error::Control("AP ELF wake loader rejected /bin/shell"))
     };
+    #[cfg(bnix_ap_elf_fault)]
+    let (first, first_ip, first_sp) = load_ap_probe(
+        tables,
+        frames,
+        include_bytes!(concat!(env!("OUT_DIR"), "/ap-fault-probe.elf")),
+        &[b"ap-fault-probe"],
+    )
+    .map_err(|_| Error::Control("AP fault probe ELF rejected"))?;
+    #[cfg(not(bnix_ap_elf_fault))]
     let (first, first_ip, first_sp) = load(frames, b"exit 23")?;
     let (second, second_ip, second_sp) = match load(frames, b"exit 29") {
         Ok(second) => second,
@@ -400,7 +416,13 @@ pub(crate) fn run_wake_bsp(
     // until the two exact terminal and wake acknowledgements have arrived.
     apic::with_bsp_lapic(boot, |device| {
         for (generation, root, ip, sp, exit) in [
-            (1, first_root, first_ip, first_sp, 23),
+            (
+                1,
+                first_root,
+                first_ip,
+                first_sp,
+                if FAULT_ENABLED { u32::MAX } else { 23 },
+            ),
             (2, second_root, second_ip, second_sp, 29),
         ] {
             if generation == 2 && REQUEST.completed(generation, first_root) {
@@ -410,6 +432,12 @@ pub(crate) fn run_wake_bsp(
             ap_wake::send_generation(device, lapic, generation)?;
             if !REQUEST.completed(generation, root)
                 || REQUEST.exit.load(Ordering::Relaxed) != exit
+                || REQUEST.exception.load(Ordering::Relaxed)
+                    != if FAULT_ENABLED && generation == 1 {
+                        USER_UD
+                    } else {
+                        0
+                    }
                 || paging::root() != kernel_root
                 || !paging::interrupts_disabled()
                 || frames.available() != retained
@@ -425,8 +453,64 @@ pub(crate) fn run_wake_bsp(
     if frames.available() != baseline {
         return Err(Error::Control("AP ELF wake frames were not all returned"));
     }
+    if FAULT_ENABLED {
+        serial::line(format_args!(
+            "BNIX_AP_ELF_FAULT_OK cpus={cpus} ap_slot={owner} jobs=2 wakes=2 fault=ud exit=29 if=masked roots=restored frames=restored"
+        ));
+        return Ok(());
+    }
     serial::line(format_args!(
         "BNIX_AP_ELF_WAKE_OK cpus={cpus} ap_slot={owner} jobs=2 wakes=2 stale=1 exits=23,29 if=masked roots=restored frames=restored"
     ));
     Ok(())
+}
+
+// The CPU pushes these five words when #UD transitions from CPL3 to RSP0.
+#[repr(C)]
+struct FaultFrame {
+    ip: u64,
+    cs: u64,
+    flags: u64,
+    sp: u64,
+    ss: u64,
+}
+
+unsafe extern "C" {
+    pub(in crate::arch) fn bnix_ap_elf_ud_gate();
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn bnix_ap_elf_fault(frame: *const FaultFrame, scratch: *const EntryScratch) -> u32 {
+    if !FAULT_ENABLED
+        || !paging::interrupts_disabled()
+        || REQUEST.phase.load(Ordering::Acquire) != RUNNING
+        || REQUEST.generation.load(Ordering::Relaxed) != 1
+        || !core::ptr::eq(REQUEST.scratch.get(), scratch)
+        || !mp::registered_ap(
+            REQUEST.owner.load(Ordering::Relaxed),
+            REQUEST.lapic.load(Ordering::Relaxed),
+        )
+        || paging::root() != REQUEST.root.load(Ordering::Relaxed)
+        || REQUEST
+            .rsp0
+            .load(Ordering::Relaxed)
+            .checked_sub(size_of::<FaultFrame>() as u64)
+            != Some(frame.addr() as u64)
+    {
+        return 0;
+    }
+
+    // SAFETY: The complete hardware frame is at the verified AP's private
+    // RSP0 under the exact active root. The saved user addresses stay integers.
+    let frame = unsafe { &*frame };
+    if frame.cs != user::USER_CS
+        || frame.ss != user::USER_SS
+        || frame.flags & (1 << 9) != 0
+        || frame.ip != REQUEST.entry.load(Ordering::Relaxed)
+        || frame.sp != REQUEST.stack.load(Ordering::Relaxed)
+    {
+        return 0;
+    }
+    REQUEST.exception.store(USER_UD, Ordering::Relaxed);
+    FAULT_TERMINAL
 }
