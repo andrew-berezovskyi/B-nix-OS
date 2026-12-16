@@ -15,7 +15,7 @@ global_asm!(include_str!("mp.S"));
 
 const AP_COUNT: usize = MAX_CPUS - 1;
 #[cfg(feature = "vm-test")]
-const AP_RING3: bool = super::ap_ring3::ENABLED;
+const AP_RING3: bool = super::ap_ring3::ENABLED || super::ap_syscall::ENABLED;
 #[cfg(not(feature = "vm-test"))]
 const AP_RING3: bool = false;
 const STACKS_PER_AP: usize = 4 + AP_RING3 as usize;
@@ -146,7 +146,7 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
         // SAFETY: The BSP finishes all gates before releasing any AP.
         unsafe {
             *probe = core::array::from_fn(parked_gate);
-            if AP_RING3 {
+            if super::ap_ring3::ENABLED {
                 (*probe)[super::ap_ring3::VECTOR] =
                     Gate::interrupt(super::ap_ring3::bnix_ap_ring3_gate, 0, 3);
             }
@@ -183,7 +183,7 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
         // SAFETY: Only this BSP writes this slot before publication, with IRQs off.
         unsafe { provision(slot_state, idtr, stack_tops, root, lapic_id) };
         #[cfg(feature = "vm-test")]
-        if AP_RING3 && ap_index == 0 {
+        if super::ap_ring3::ENABLED && ap_index == 0 {
             super::ap_ring3::designate(lapic_id);
         }
         // SAFETY: The loader root still maps the launch record, assembly entry,
@@ -338,7 +338,10 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
         }
         phase.store(READY, Ordering::Release);
         #[cfg(feature = "vm-test")]
-        if AP_RING3 {
+        if super::ap_syscall::ENABLED {
+            // SAFETY: The current AP owns its verified TSS and guarded RSP0.
+            super::ap_syscall::run_ap(lapic_id, root, unsafe { (*cpu).rsp0 });
+        } else if AP_RING3 {
             // SAFETY: This CPU's descriptors and independent guarded RSP0 are live.
             super::ap_ring3::run_ap(lapic_id, root, unsafe { (*cpu).rsp0 });
         }

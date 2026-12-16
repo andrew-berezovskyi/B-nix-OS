@@ -96,6 +96,20 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if option_env!("BNIX_VIRTIO_FILE_TEST") == Some("1") {
+            // SAFETY: The disposable one-BSP fixture owns the read-only disk,
+            // checked bridge apertures and scoped DMA frame until reset.
+            unsafe { drivers::pci::probe_hotplug_virtio_file_read(&mut tables, &mut frames) };
+            arch::finish(true);
+        }
+        if let Some(phase) = option_env!("BNIX_VIRTIO_ROOT_COMMIT_TEST") {
+            // SAFETY: This dedicated one-BSP fixture exclusively owns the
+            // new virtual disk, checked BAR windows and mapped DMA frame.
+            unsafe {
+                drivers::pci::probe_hotplug_virtio_root_commit(&mut tables, &mut frames, phase)
+            };
+            arch::finish(true);
+        }
         if let Some(profile) = option_env!("BNIX_VIRTIO_ROOT_TEST") {
             // SAFETY: This one-BSP fixture owns its disposable read-only
             // endpoint, bridge windows, and DMA frame until reset.
@@ -159,6 +173,11 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
         if arch::ap_wake::ENABLED {
             arch::ap_wake::run_bsp(&multiprocessor)
                 .unwrap_or_else(|error| panic!("AP park/wake: {error}"));
+            arch::finish(true);
+        }
+        if arch::ap_syscall::ENABLED {
+            arch::ap_syscall::run_bsp(&tables, &mut frames, &multiprocessor)
+                .unwrap_or_else(|error| panic!("AP SYSCALL: {error:?}"));
             arch::finish(true);
         }
         if arch::ap_ring3::ENABLED {

@@ -1,4 +1,4 @@
-//! Bounded native block and GPT views over the one temporary read-only queue.
+//! Bounded native block and GPT views over the temporary VirtIO queue.
 
 use alloc::vec::Vec;
 use bnix_gpt::{
@@ -28,11 +28,8 @@ impl<'borrow, 'configuration, 'dma> NativeBlocks<'borrow, 'configuration, 'dma> 
         let first_block = config
             .read(0..1)
             .map_err(|_| "fixture block size unavailable")?;
-        let geometry = Geometry::new(first_block.bytes(), config.block_count())
-            .map_err(|_| "invalid fixture geometry")?;
-        if geometry.block_count() != expected_blocks || geometry.block_bytes() as usize != BYTES {
-            return Err("unexpected fixture geometry");
-        }
+        let geometry =
+            fixture_geometry(first_block.bytes(), config.block_count(), expected_blocks)?;
         Ok(Self {
             reader,
             geometry,
@@ -59,25 +56,51 @@ impl BlockDevice for NativeBlocks<'_, '_, '_> {
     }
 
     fn read_blocks(&mut self, lbas: Range<u64>, data: &mut [u8]) -> Result<usize, Self::Error> {
-        let sectors = lbas.end.saturating_sub(lbas.start);
-        if sectors == 0
-            || lbas.end > self.geometry.block_count()
-            || sectors > (GPT_ARRAY_BYTES / BYTES) as u64
-            || data.len() != sectors as usize * BYTES
-        {
-            return Err(ReadError::BufferLength);
-        }
-        for (lba, sector) in lbas.zip(data.chunks_exact_mut(BYTES)) {
+        read_batch(self.geometry, lbas, data, |lba, sector| {
             self.read_attempts += 1;
-            if self.reader.read(lba..lba + 1, sector)? != BYTES {
-                return Err(ReadError::BufferLength);
+            let actual = self.reader.read(lba..lba + 1, sector)?;
+            if actual == BYTES {
+                self.reads += 1;
             }
-            self.reads += 1;
-        }
-        Ok(data.len())
+            Ok(actual)
+        })
     }
 }
 
+pub(super) fn fixture_geometry(
+    block_bytes: u32,
+    block_count: u64,
+    expected_blocks: u64,
+) -> Result<Geometry, &'static str> {
+    let geometry =
+        Geometry::new(block_bytes, block_count).map_err(|_| "invalid fixture geometry")?;
+    if geometry.block_count() != expected_blocks || geometry.block_bytes() as usize != BYTES {
+        return Err("unexpected fixture geometry");
+    }
+    Ok(geometry)
+}
+
+pub(super) fn read_batch(
+    geometry: Geometry,
+    lbas: Range<u64>,
+    data: &mut [u8],
+    mut read_sector: impl FnMut(u64, &mut [u8]) -> Result<usize, ReadError<&'static str>>,
+) -> Result<usize, ReadError<&'static str>> {
+    let sectors = lbas.end.saturating_sub(lbas.start);
+    if sectors == 0
+        || lbas.end > geometry.block_count()
+        || sectors > (GPT_ARRAY_BYTES / BYTES) as u64
+        || data.len() != sectors as usize * BYTES
+    {
+        return Err(ReadError::BufferLength);
+    }
+    for (lba, sector) in lbas.zip(data.chunks_exact_mut(BYTES)) {
+        if read_sector(lba, sector)? != BYTES {
+            return Err(ReadError::BufferLength);
+        }
+    }
+    Ok(data.len())
+}
 pub(super) struct GptScratch {
     header: [u8; BYTES],
     primary: Vec<u8>,
@@ -95,7 +118,7 @@ impl GptScratch {
 
     pub(super) fn discover(
         &mut self,
-        device: &mut NativeBlocks<'_, '_, '_>,
+        device: &mut impl BlockDevice<Error = ReadError<&'static str>>,
     ) -> Result<Discovered<'_, ReadError<&'static str>>, DiscoveryError<ReadError<&'static str>>>
     {
         block::discover(

@@ -24,6 +24,10 @@ pub enum StackError {
     EmptyBounds,
     Unknown,
     Hidden,
+    NotPointerTarget,
+    CaptureBusy,
+    NoCapture,
+    PointerCoordinate,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,6 +38,15 @@ pub struct Window {
     owner: Option<ClientId>,
 }
 
+/// A client-owned window and signed coordinates local to it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PointerTarget {
+    pub client: ClientId,
+    pub window: WindowId,
+    pub x: i32,
+    pub y: i32,
+}
+
 pub struct WindowStack {
     output: (u32, u32),
     windows: [Window; MAX_WINDOWS],
@@ -42,6 +55,7 @@ pub struct WindowStack {
     clients: [Option<ClientId>; MAX_CLIENTS],
     next_client: u64,
     focused: Option<WindowId>,
+    capture: Option<WindowId>,
     damage: Damage,
 }
 
@@ -66,6 +80,7 @@ impl WindowStack {
             clients: [None; MAX_CLIENTS],
             next_client: 1,
             focused: None,
+            capture: None,
             damage: Damage::new(output),
         }
     }
@@ -141,6 +156,7 @@ impl WindowStack {
             if window.owner == Some(client) {
                 self.mark_visible(window);
                 lost_focus |= self.focused == Some(window.id);
+                self.cancel_capture_for(window.id);
             } else {
                 self.windows[survivor_count] = window;
                 survivor_count += 1;
@@ -253,6 +269,9 @@ impl WindowStack {
         }
         self.damage.mark(window.bounds);
         window.visible = visible;
+        if !visible {
+            self.cancel_capture_for(id);
+        }
         if self.focused == Some(id) && !visible || self.focused.is_none() {
             self.restore_focus();
         }
@@ -263,11 +282,82 @@ impl WindowStack {
         let index = self.index(id)?;
         self.mark_visible(self.windows[index]);
         self.windows.copy_within(index + 1..self.count, index);
+        self.cancel_capture_for(id);
         self.count -= 1;
         if self.focused == Some(id) {
             self.restore_focus();
         }
         Ok(())
+    }
+
+    /// Start capture for a compositor-observed press on the topmost window.
+    /// A live client may capture only a window it owns.
+    pub fn capture_pointer(
+        &mut self,
+        client: ClientId,
+        window: WindowId,
+        press: (u32, u32),
+    ) -> Result<(), StackError> {
+        self.authorize(client, window)?;
+        if self.capture.is_some() {
+            return Err(StackError::CaptureBusy);
+        }
+        if self.hit_test(press.0, press.1) != Some(window) {
+            return Err(StackError::NotPointerTarget);
+        }
+        self.capture = Some(window);
+        Ok(())
+    }
+
+    pub fn release_pointer(
+        &mut self,
+        client: ClientId,
+        window: WindowId,
+    ) -> Result<(), StackError> {
+        self.authorize(client, window)?;
+        if self.capture != Some(window) {
+            return Err(StackError::NoCapture);
+        }
+        self.capture = None;
+        Ok(())
+    }
+
+    /// Cancel capture after input reset or another compositor-owned event.
+    pub fn cancel_pointer_capture(&mut self) {
+        self.capture = None;
+    }
+
+    /// Route by capture first, then by current output hit. Captured points
+    /// may lie outside the output or window and remain signed.
+    pub fn pointer_target(&self, x: i32, y: i32) -> Result<Option<PointerTarget>, StackError> {
+        let target = self
+            .capture
+            .or_else(|| self.hit_test(u32::try_from(x).ok()?, u32::try_from(y).ok()?));
+        let Some(id) = target else {
+            return Ok(None);
+        };
+        let window = self.windows[self.index(id)?];
+        let Some(client) = window.owner else {
+            return Ok(None);
+        };
+        let x = x
+            .checked_sub(window.bounds.x)
+            .ok_or(StackError::PointerCoordinate)?;
+        let y = y
+            .checked_sub(window.bounds.y)
+            .ok_or(StackError::PointerCoordinate)?;
+        Ok(Some(PointerTarget {
+            client,
+            window: id,
+            x,
+            y,
+        }))
+    }
+
+    fn cancel_capture_for(&mut self, window: WindowId) {
+        if self.capture == Some(window) {
+            self.cancel_pointer_capture();
+        }
     }
 
     pub fn clipped_bounds(&self, id: WindowId) -> Result<Option<Coverage>, StackError> {

@@ -50,6 +50,10 @@ use queue::{BYTES, QUEUE_SIZE, RequestQueue};
 mod root;
 pub(crate) use root::probe_hotplug_virtio_root_recovery;
 
+#[path = "pci_read_root_commit.rs"]
+mod root_commit;
+pub(crate) use root_commit::probe_hotplug_virtio_root_commit;
+
 #[path = "pci_read_write.rs"]
 mod write;
 pub(crate) use write::probe_hotplug_virtio_write;

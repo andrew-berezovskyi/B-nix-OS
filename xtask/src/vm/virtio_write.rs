@@ -21,23 +21,34 @@ pub(super) struct Disk {
 
 impl Disk {
     pub(super) fn create(output: &Path) -> Result<Self> {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let directory = output.join(format!("disk-{}-{nonce}", process::id()));
-        fs::create_dir(&directory)?;
-        let path = directory.join("write-probe.raw");
         let mut original = vec![0; DISK_SECTORS * SECTOR];
         pattern(&mut original, 6, 17, 0x61);
         pattern(&mut original, DATA_LBA, 31, 0x72);
         pattern(&mut original, 8, 47, 0x83);
+        let mut committed = original.clone();
+        pattern(&mut committed, DATA_LBA, 53, 0x91);
+        Self::create_with_images(output, &original, committed)
+    }
+
+    pub(super) fn create_with_images(
+        output: &Path,
+        original: &[u8],
+        committed: Vec<u8>,
+    ) -> Result<Self> {
+        if original.len() != DISK_SECTORS * SECTOR || original.len() != committed.len() {
+            return Err("invalid disposable write fixture geometry".into());
+        }
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let directory = output.join(format!("disk-{}-{nonce}", process::id()));
+        fs::create_dir(&directory)?;
+        let path = directory.join("write-probe.raw");
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)?;
-        file.write_all(&original)?;
+        file.write_all(original)?;
         file.sync_all()?;
 
-        let mut committed = original;
-        pattern(&mut committed, DATA_LBA, 53, 0x91);
         Ok(Self { path, committed })
     }
 

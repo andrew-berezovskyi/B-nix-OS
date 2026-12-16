@@ -7,6 +7,8 @@ mod ap_owner;
 #[cfg(feature = "vm-test")]
 pub(crate) mod ap_ring3;
 #[cfg(feature = "vm-test")]
+pub(crate) mod ap_syscall;
+#[cfg(feature = "vm-test")]
 pub(crate) mod ap_wake;
 #[cfg(feature = "vm-test")]
 pub(crate) mod apic;
@@ -21,6 +23,8 @@ pub mod serial;
 pub(crate) mod smp_lock_test;
 pub(crate) mod syscall;
 pub mod timer;
+#[cfg(feature = "vm-test")]
+pub(crate) mod tlb_shootdown;
 pub(crate) mod user;
 
 fn out8(port: u16, value: u8) {
