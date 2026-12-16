@@ -49,3 +49,31 @@ pub fn probe() -> Result<u64, &'static str> {
     }
     Ok(ticks)
 }
+
+#[cfg(feature = "vm-test")]
+pub(crate) struct PreemptionTimer;
+
+#[cfg(feature = "vm-test")]
+impl PreemptionTimer {
+    pub(crate) fn ticks(&self) -> u64 {
+        BNIX_PIT_TICKS.load(Ordering::Relaxed)
+    }
+
+    /// Only the scheduler exposes IF in its CPL3 continuations.
+    pub(crate) fn unmask() -> Self {
+        assert!(super::paging::interrupts_disabled());
+        let divisor = 2386_u16.to_le_bytes(); // Approximately 500 Hz.
+        out8(0x43, 0x34);
+        out8(0x40, divisor[0]);
+        out8(0x40, divisor[1]);
+        pic(0x21, 0xfe);
+        Self
+    }
+}
+
+#[cfg(feature = "vm-test")]
+impl Drop for PreemptionTimer {
+    fn drop(&mut self) {
+        pic(0x21, 0xff);
+    }
+}

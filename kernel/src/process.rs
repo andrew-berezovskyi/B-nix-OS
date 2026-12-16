@@ -23,6 +23,10 @@ pub(crate) mod elf;
 #[cfg(feature = "vm-test")]
 pub(crate) mod extended_test;
 #[cfg(feature = "vm-test")]
+pub(crate) mod scheduled_test;
+#[cfg(feature = "vm-test")]
+mod scheduler;
+#[cfg(feature = "vm-test")]
 pub(crate) mod test;
 
 #[cfg(feature = "vm-test")]
@@ -75,6 +79,8 @@ pub(crate) enum Outcome {
 struct Context<'space, 'kernel> {
     space: &'space AddressSpace<'kernel>,
     outcome: Cell<Option<Outcome>>,
+    #[cfg(feature = "vm-test")]
+    preemptible: bool,
 }
 
 static ACTIVE: AtomicPtr<Context<'static, 'static>> = AtomicPtr::new(null_mut());
@@ -99,6 +105,8 @@ fn run(space: &AddressSpace<'_>, entry: u64, stack: u64) -> Result<Outcome, Erro
     let context = Context {
         space,
         outcome: Cell::new(None),
+        #[cfg(feature = "vm-test")]
+        preemptible: false,
     };
     let pointer = (&raw const context)
         .cast_mut()
@@ -209,6 +217,10 @@ pub(crate) fn dispatch(frame: &mut Frame) -> bool {
             WRITE => write(context.space, frame.rdi, frame.rsi, frame.rdx),
             _ => NOT_IMPLEMENTED,
         } as u64;
+        #[cfg(feature = "vm-test")]
+        if context.preemptible {
+            frame.enable_preemptible_return();
+        }
         false
     })
     .expect("native syscall without a process")
@@ -254,4 +266,33 @@ pub(crate) fn boot_init(
     }
     arch::serial::line(format_args!("BNIX_INIT_READY abi=1 exit=0 frames=restored"));
     Ok(())
+}
+
+#[cfg(feature = "vm-test")]
+fn run_slice(
+    space: &AddressSpace<'_>,
+    continuation: &mut user::UserContinuation,
+) -> Result<Option<Outcome>, Error> {
+    let (ip, sp) = continuation.ip_sp();
+    if !paging::interrupts_disabled() || !space.valid_return(ip, sp) {
+        return Err(Error::InvalidAddress);
+    }
+    let context = Context {
+        space,
+        outcome: Cell::new(None),
+        preemptible: true,
+    };
+    let pointer = (&raw const context)
+        .cast_mut()
+        .cast::<Context<'static, 'static>>();
+    ACTIVE
+        .compare_exchange(null_mut(), pointer, Ordering::AcqRel, Ordering::Acquire)
+        .map_err(|_| Error::Control("a native process already owns the BSP"))?;
+    // SAFETY: The continuation belongs exclusively to the validated space.
+    // The BSP and SYSCALL handlers keep interrupts disabled. Only a CPL3 IRQ0
+    // can suspend this slice, and native faults/exits return to this same owner.
+    let result = unsafe { space.with_active(|| continuation.run()) };
+    ACTIVE.store(null_mut(), Ordering::Release);
+    result?;
+    Ok(context.outcome.take())
 }

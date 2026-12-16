@@ -3,6 +3,12 @@
 .balign 8
 .Luser_host_rsp:
     .quad 0
+.if {scheduler}
+.Lscheduled_frame:
+    .quad 0
+.Lscheduled_extended:
+    .quad 0
+.endif
 
 /* The fresh FXSAVE64 image starts with masked exceptions and empty x87 tags.
    All physical x87 and XMM data slots are zero, including empty x87 entries. */
@@ -15,21 +21,20 @@
     .zero 484
 
 .section .text
-.macro save_base msr, offset
+.macro save_base msr, offset, area=rsp
     mov ecx, \msr
     rdmsr
-    mov [rsp + \offset], eax
-    mov [rsp + \offset + 4], edx
+    mov [\area + \offset], eax
+    mov [\area + \offset + 4], edx
 .endm
 
-.macro load_base msr, offset
+.macro load_base msr, offset, area=rsp
     mov ecx, \msr
-    mov eax, [rsp + \offset]
-    mov edx, [rsp + \offset + 4]
+    mov eax, [\area + \offset]
+    mov edx, [\area + \offset + 4]
     wrmsr
 .endm
-.global bnix_enter_user
-bnix_enter_user:
+.macro save_host_context
     /* Save the SysV callee-saved state on the current BSP stack. */
     push rbp
     push rbx
@@ -49,6 +54,10 @@ bnix_enter_user:
     mov word ptr [rsp + 530], gs
     save_base 0xc0000100, 512
     save_base 0xc0000101, 520
+.endm
+.global bnix_enter_user
+bnix_enter_user:
+    save_host_context
     /* FNINIT also clears pointers on CPUs where FXRSTOR can skip FIP/FDP. */
     fninit
     fxrstor64 [rip + .Luser_fx_initial]
@@ -104,6 +113,10 @@ bnix_resume_user_host:
     /* An exit or terminal fault abandons the trap stack and resumes the BSP. */
     mov rsp, [rip + .Luser_host_rsp]
     mov qword ptr [rip + .Luser_host_rsp], 0
+.if {scheduler}
+    mov qword ptr [rip + .Lscheduled_frame], 0
+    mov qword ptr [rip + .Lscheduled_extended], 0
+.endif
     mov ax, 0x10
     mov ss, ax
     mov ds, ax
@@ -122,3 +135,48 @@ bnix_resume_user_host:
     pop rbx
     pop rbp
     ret
+
+.if {scheduler}
+.global bnix_enter_scheduled
+bnix_enter_scheduled:
+    /* The owner retains these aligned supervisor objects until this slice returns. */
+    save_host_context
+    mov [rip + .Lscheduled_frame], r12
+    mov [rip + .Lscheduled_extended], r13
+    fninit
+    fxrstor64 [r13]
+    mov fs, word ptr [r13 + 528]
+    mov gs, word ptr [r13 + 530]
+    load_base 0xc0000100, 512, r13
+    load_base 0xc0000101, 520, r13
+    /* The complete fixed IRET frame lives in the owned supervisor buffer.
+       Maskable IRQs stay off until IRETQ, and critical exceptions have IST. */
+    mov rsp, r12
+    .irp gpr,r15,r14,r13,r12,r11,r10,r9,r8,rbp,rdi,rsi,rdx,rcx,rbx,rax
+        pop \gpr
+    .endr
+    iretq
+
+.global bnix_preempt_user
+bnix_preempt_user:
+    /* Called by a direct JMP from the IRQ gate, before scratch registers
+       are touched. RSP0 holds a five-word CPL3 hardware frame. */
+    .irp gpr,rax,rbx,rcx,rdx,rsi,rdi,rbp,r8,r9,r10,r11,r12,r13,r14,r15
+        push \gpr
+    .endr
+    cld
+    mov r13, [rip + .Lscheduled_extended]
+    fxsave64 [r13]
+    mov word ptr [r13 + 528], fs
+    mov word ptr [r13 + 530], gs
+    save_base 0xc0000100, 512, r13
+    save_base 0xc0000101, 520, r13
+    mov rdi, [rip + .Lscheduled_frame]
+    mov rsi, rsp
+    mov ecx, 20
+    rep movsq
+    lock inc qword ptr [rip + BNIX_PIT_TICKS]
+    mov al, 0x20
+    out 0x20, al
+    jmp bnix_resume_user_host
+.endif

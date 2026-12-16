@@ -5,7 +5,7 @@ use core::arch::{asm, global_asm};
 use core::mem::size_of;
 use core::ptr::addr_of;
 
-global_asm!(include_str!("user.S"), vm_gate = const cfg!(feature = "vm-test") as u8);
+global_asm!(include_str!("user.S"), vm_gate = const cfg!(feature = "vm-test") as u8, scheduler = const cfg!(feature = "vm-test") as u8);
 
 pub(crate) const USER_CS: u64 = 0x23;
 pub(crate) const USER_SS: u64 = 0x1b;
@@ -88,5 +88,68 @@ pub(crate) fn init_extended_state(fsgsbase: bool) {
         if low & EFER_FFXSR != 0 {
             asm!("wrmsr", in("ecx") EFER, in("eax") low & !EFER_FFXSR, in("edx") high, options(nostack, preserves_flags));
         }
+    }
+}
+
+#[cfg(feature = "vm-test")]
+#[repr(C, align(16))]
+pub(crate) struct UserContinuation {
+    frame: [u64; 20],
+    extended: Extended,
+}
+
+#[cfg(feature = "vm-test")]
+#[repr(C, align(16))]
+struct Extended {
+    fx: [u8; 512],
+    fs_base: u64,
+    gs_base: u64,
+    fs: u16,
+    gs: u16,
+}
+
+#[cfg(feature = "vm-test")]
+const _: () = {
+    assert!(core::mem::offset_of!(Extended, fs_base) == 512);
+    assert!(core::mem::offset_of!(Extended, gs_base) == 520);
+    assert!(core::mem::offset_of!(Extended, fs) == 528);
+    assert!(core::mem::offset_of!(Extended, gs) == 530);
+};
+
+#[cfg(feature = "vm-test")]
+impl UserContinuation {
+    pub(crate) fn new(entry: u64, stack: u64) -> Self {
+        let mut frame = [0; 20];
+        frame[15..].copy_from_slice(&[entry, USER_CS, 0x202, stack, USER_SS]);
+        let mut fx = [0; 512];
+        fx[0..2].copy_from_slice(&0x037f_u16.to_le_bytes());
+        fx[24..28].copy_from_slice(&0x1f80_u32.to_le_bytes());
+        Self {
+            frame,
+            extended: Extended {
+                fx,
+                fs_base: 0,
+                gs_base: 0,
+                fs: 0,
+                gs: 0,
+            },
+        }
+    }
+
+    pub(crate) fn ip_sp(&self) -> (u64, u64) {
+        (self.frame[15], self.frame[18])
+    }
+
+    /// # Safety
+    /// IRQs must be disabled and the matching process root active. The IRET
+    /// registers must be validated and the IRQ0 handler must own CPL3 ticks.
+    pub(crate) unsafe fn run(&mut self) {
+        unsafe extern "C" {
+            fn bnix_enter_scheduled(frame: *mut u64, extended: *mut Extended);
+        }
+        // SAFETY: The caller establishes processor ownership and the frame
+        // validity. Assembly borrows these stable, kernel-owned objects until
+        // the next timer preemption or synchronous terminal outcome.
+        unsafe { bnix_enter_scheduled(self.frame.as_mut_ptr(), &raw mut self.extended) };
     }
 }
