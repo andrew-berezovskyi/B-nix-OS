@@ -1,8 +1,8 @@
-//! Modern initialization for the single-queue read-only block policy.
+//! Modern single-queue initialization and explicit FLUSH negotiation.
 
 use core::num::NonZeroU16;
 
-use super::{BlockConfig, Error as BlockError};
+use super::{BlockConfig, Error as BlockError, Flush};
 
 const ACKNOWLEDGE: u8 = 1;
 const DRIVER: u8 = 2;
@@ -16,6 +16,8 @@ const F_SIZE_MAX: u64 = 1 << 1;
 const F_SEG_MAX: u64 = 1 << 2;
 const F_RO: u64 = 1 << 5;
 const F_BLK_SIZE: u64 = 1 << 6;
+// VirtIO 1.2 section 5.2.3 assigns bit 9 to VIRTIO_BLK_F_FLUSH.
+const F_FLUSH: u64 = 1 << 9;
 const F_VERSION_1: u64 = 1 << 32;
 const SUPPORTED: u64 = F_VERSION_1 | F_SIZE_MAX | F_SEG_MAX | F_RO | F_BLK_SIZE;
 
@@ -77,6 +79,8 @@ pub enum Error<E, S> {
     ResetTimeout,
     UnexpectedStatus { expected: u8, actual: u8 },
     MissingVersion1,
+    MissingFlush,
+    ReadOnlyDevice,
     MissingConfig,
     NoDataSegment,
     Block(BlockError),
@@ -97,12 +101,33 @@ pub fn initialize<T: ConfigurationIo, S>(
     reset_polls: NonZeroU16,
     setup: impl FnOnce(&mut T, Ready) -> Result<(), S>,
 ) -> Result<Ready, Error<T::Error, S>> {
+    initialize_policy(io, reset_polls, false, setup)
+}
+
+/// Require the cache-flush feature on a write-capable device. The returned
+/// request capability belongs to this initialization and must only be used
+/// with its transport until the device resets.
+pub fn initialize_with_flush<T: ConfigurationIo, S>(
+    io: &mut T,
+    reset_polls: NonZeroU16,
+    setup: impl FnOnce(&mut T, Ready) -> Result<(), S>,
+) -> Result<(Ready, Flush), Error<T::Error, S>> {
+    let ready = initialize_policy(io, reset_polls, true, setup)?;
+    Ok((ready, Flush(())))
+}
+
+fn initialize_policy<T: ConfigurationIo, S>(
+    io: &mut T,
+    reset_polls: NonZeroU16,
+    require_flush: bool,
+    setup: impl FnOnce(&mut T, Ready) -> Result<(), S>,
+) -> Result<Ready, Error<T::Error, S>> {
     io.write_status(0).map_err(Error::Transport)?;
     for _ in 0..reset_polls.get() {
         if io.read_status().map_err(Error::Transport)? != 0 {
             continue;
         }
-        let result = negotiate(io, setup);
+        let result = negotiate(io, require_flush, setup);
         if result.is_err()
             && let Ok(status) = io.read_status()
             && status != 0
@@ -120,6 +145,7 @@ pub fn initialize<T: ConfigurationIo, S>(
 
 fn negotiate<T: ConfigurationIo, S>(
     io: &mut T,
+    require_flush: bool,
     setup: impl FnOnce(&mut T, Ready) -> Result<(), S>,
 ) -> Result<Ready, Error<T::Error, S>> {
     io.write_status(ACKNOWLEDGE).map_err(Error::Transport)?;
@@ -134,7 +160,18 @@ fn negotiate<T: ConfigurationIo, S>(
     if offered & F_VERSION_1 == 0 {
         return Err(Error::MissingVersion1);
     }
-    let features = Features(offered & SUPPORTED);
+    let supported = if require_flush {
+        if offered & F_RO != 0 {
+            return Err(Error::ReadOnlyDevice);
+        }
+        if offered & F_FLUSH == 0 {
+            return Err(Error::MissingFlush);
+        }
+        SUPPORTED | F_FLUSH
+    } else {
+        SUPPORTED
+    };
+    let features = Features(offered & supported);
     io.write_driver_features(0, features.0 as u32)
         .map_err(Error::Transport)?;
     io.write_driver_features(1, (features.0 >> 32) as u32)

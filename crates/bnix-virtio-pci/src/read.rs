@@ -3,7 +3,7 @@
 use core::{num::NonZeroU16, ops::Range};
 
 use bnix_virtio_block::{
-    BlockConfig, Error as BlockError, STATUS_PENDING,
+    BlockConfig, Error as BlockError, Flush, STATUS_PENDING,
     init::{self, ConfigurationIo},
     queue::{QueueError, Used},
 };
@@ -39,6 +39,18 @@ pub trait RequestBus: BarIo {
     fn copy_payload(&mut self, address: u64, output: &mut [u8]) -> Result<(), Self::Error>;
 }
 
+/// A transport that can stage a two-descriptor FLUSH. It must synchronize
+/// DMA publication exactly as RequestBus does for reads.
+pub trait FlushBus: RequestBus {
+    fn publish_flush(
+        &mut self,
+        submission: &Submission<2>,
+        header_address: u64,
+        header: [u8; 16],
+        status_address: u64,
+        pending_status: u8,
+    ) -> Result<(), Self::Error>;
+}
 pub struct Layout {
     pub queue_size: u16,
     pub ring_addresses: [u64; 3],
@@ -47,6 +59,13 @@ pub struct Layout {
     pub aperture: Range<u64>,
 }
 
+pub struct FlushLayout {
+    pub queue_size: u16,
+    pub ring_addresses: [u64; 3],
+    /// Header and status addresses. FLUSH has no data descriptor.
+    pub request_addresses: [u64; 2],
+    pub aperture: Range<u64>,
+}
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error<E> {
     Transport(block::Error<E>),
@@ -62,14 +81,24 @@ pub enum Error<E> {
 pub type StartError<E> = init::Error<block::Error<E>, block::Error<E>>;
 
 pub struct Reader<'a, B> {
-    configuration: &'a mut BlockConfiguration<B>,
-    queue: ConfiguredQueue<1>,
+    session: QueueSession<'a, B>,
     block: BlockConfig,
     addresses: [u64; 3],
+}
+
+/// Exclusive polling session with FLUSH negotiated on this same device.
+pub struct Flusher<'a, B> {
+    session: QueueSession<'a, B>,
+    request: Flush,
+    addresses: [u64; 2],
+}
+
+struct QueueSession<'a, B> {
+    configuration: &'a mut BlockConfiguration<B>,
+    queue: ConfiguredQueue<1>,
     poll_attempts: NonZeroU16,
     reset_required: bool,
 }
-
 impl<'a, B: RequestBus> Reader<'a, B> {
     /// Retain the supplied device configuration and DMA ownership even on
     /// initialization failure. After dropping a reader, the owner must
@@ -114,12 +143,14 @@ impl<'a, B: RequestBus> Reader<'a, B> {
             Ok(())
         })?;
         Ok(Self {
-            configuration,
-            queue: queue.expect("successful initialization configured the queue"),
+            session: QueueSession {
+                configuration,
+                queue: queue.expect("successful initialization configured the queue"),
+                poll_attempts,
+                reset_required: false,
+            },
             block: ready.block,
             addresses: layout.request_addresses,
-            poll_attempts,
-            reset_required: false,
         })
     }
 
@@ -129,18 +160,16 @@ impl<'a, B: RequestBus> Reader<'a, B> {
 
     /// Read exactly one bounded request without exposing incomplete data.
     pub fn read(&mut self, lbas: Range<u64>, output: &mut [u8]) -> Result<usize, Error<B::Error>> {
-        if self.reset_required {
+        if self.session.reset_required {
             return Err(Error::ResetRequired);
         }
         let read = self.block.read(lbas).map_err(Error::Request)?;
         if output.len() != read.bytes() as usize {
             return Err(Error::BufferLength);
         }
-        if let Err(error) = self.check_status().and_then(|()| self.check_idle()) {
-            self.reset_required = true;
-            return Err(error);
-        }
+        self.session.prepare()?;
         let submission = self
+            .session
             .queue
             .state
             .submit(read, self.addresses)
@@ -152,7 +181,7 @@ impl<'a, B: RequestBus> Reader<'a, B> {
                 Error::Request(BlockError::Io | BlockError::Unsupported)
             )
         {
-            self.reset_required = true;
+            self.session.reset_required = true;
         }
         result
     }
@@ -164,22 +193,117 @@ impl<'a, B: RequestBus> Reader<'a, B> {
         output: &mut [u8],
     ) -> Result<usize, Error<B::Error>> {
         let [header_address, data_address, status_address] = self.addresses;
-        let bus = self.configuration.bus_mut();
-        bus.publish(
-            &submission,
-            header_address,
-            header,
-            status_address,
-            STATUS_PENDING,
-        )
-        .map_err(Error::Bus)?;
+        self.session
+            .configuration
+            .bus_mut()
+            .publish(
+                &submission,
+                header_address,
+                header,
+                status_address,
+                STATUS_PENDING,
+            )
+            .map_err(Error::Bus)?;
+        self.session
+            .notify_and_wait(submission.descriptors[0], status_address)?;
+        self.session
+            .configuration
+            .bus_mut()
+            .copy_payload(data_address, output)
+            .map_err(Error::Bus)?;
+        Ok(output.len())
+    }
+}
+
+impl<'a, B: FlushBus> Flusher<'a, B> {
+    /// Enable FLUSH only on a device that offered it and accepted it.
+    /// The owner must hold this queue's initialized DMA storage through
+    /// success, failure, and subsequent acknowledged device reset.
+    pub fn start(
+        configuration: &'a mut BlockConfiguration<B>,
+        layout: FlushLayout,
+        reset_attempts: NonZeroU16,
+        poll_attempts: NonZeroU16,
+    ) -> Result<Self, StartError<B::Error>> {
+        let mut queue = None;
+        let (_, request) = init::initialize_with_flush(configuration, reset_attempts, |io, _| {
+            queue = Some(io.configure_split_queue(
+                layout.queue_size,
+                layout.ring_addresses,
+                layout.aperture,
+            )?);
+            Ok(())
+        })?;
+        Ok(Self {
+            session: QueueSession {
+                configuration,
+                queue: queue.expect("successful initialization configured the queue"),
+                poll_attempts,
+                reset_required: false,
+            },
+            request,
+            addresses: layout.request_addresses,
+        })
+    }
+
+    /// Flush completed writes. The owner must first wait for every covered
+    /// write to finish and fence concurrent writers for this operation.
+    /// After any publication or completion error, reset and recover before
+    /// reusing this queue, with no assumption about the affected writes.
+    pub fn flush(&mut self) -> Result<(), Error<B::Error>> {
+        self.session.prepare()?;
+        let submission = self
+            .session
+            .queue
+            .state
+            .submit_flush(self.request, self.addresses)
+            .map_err(Error::Queue)?;
+        let [header, status] = self.addresses;
+        let result = self
+            .session
+            .configuration
+            .bus_mut()
+            .publish_flush(
+                &submission,
+                header,
+                self.request.header(),
+                status,
+                STATUS_PENDING,
+            )
+            .map_err(Error::Bus)
+            .and_then(|()| {
+                self.session
+                    .notify_and_wait(submission.descriptors[0], status)
+            });
+        if result.is_err() {
+            self.session.reset_required = true;
+        }
+        result
+    }
+}
+
+impl<B: RequestBus> QueueSession<'_, B> {
+    fn prepare(&mut self) -> Result<(), Error<B::Error>> {
+        if self.reset_required {
+            return Err(Error::ResetRequired);
+        }
+        let result = self.check_status().and_then(|()| self.check_idle());
+        if result.is_err() {
+            self.reset_required = true;
+        }
+        result
+    }
+
+    fn notify_and_wait(&mut self, head: u16, status_address: u64) -> Result<(), Error<B::Error>> {
         let notify = self.queue.notification;
-        bus.write_le16(
-            notify.register.bar(),
-            notify.register.offset(),
-            notify.value,
-        )
-        .map_err(Error::Bus)?;
+        self.configuration
+            .bus_mut()
+            .write_le16(
+                notify.register.bar(),
+                notify.register.offset(),
+                notify.value,
+            )
+            .map_err(Error::Bus)?;
 
         for _ in 0..self.poll_attempts.get() {
             self.check_status()?;
@@ -191,7 +315,7 @@ impl<'a, B: RequestBus> Reader<'a, B> {
                 Err(error) => return Err(Error::Queue(error)),
             };
             let used = Used::from_le_bytes(bus.used_element(slot).map_err(Error::Bus)?);
-            if used.head != u32::from(submission.descriptors[0]) {
+            if used.head != u32::from(head) {
                 return Err(Error::Queue(QueueError::UsedHead));
             }
             let status = bus.request_status(status_address).map_err(Error::Bus)?;
@@ -202,15 +326,10 @@ impl<'a, B: RequestBus> Reader<'a, B> {
                 .result
                 .map_err(Error::Request)?;
             self.check_status()?;
-            self.configuration
-                .bus_mut()
-                .copy_payload(data_address, output)
-                .map_err(Error::Bus)?;
-            return Ok(output.len());
+            return Ok(());
         }
         Err(Error::Timeout)
     }
-
     fn check_status(&mut self) -> Result<(), Error<B::Error>> {
         let status = self.configuration.read_status().map_err(Error::Transport)?;
         // ACKNOWLEDGE, DRIVER, FEATURES_OK and DRIVER_OK are set.
