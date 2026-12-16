@@ -298,6 +298,8 @@ For each milestone, check prerequisites, implement a small working slice, add te
 
 ### M5 — Native graphical desktop and first desktop alpha
 
+The [owner-approved M5 desktop specification](M5_DESKTOP_SPEC.md) adds design decisions and acceptance tests to this milestone. The [multi-agent execution plan](coordination/EXECUTION_PLAN.md) assigns implementation ownership and preserves the milestone order.
+
 **Work.** Provide a Ring 3 compositor, GUI IPC and toolkit, shell, dock and panel, login and authentication, terminal, file manager, calculator, text editor, settings, task monitor, locales, themes, and persistent preferences. Use software rendering as the baseline.
 
 **Acceptance.** Boot to login or desktop and create the first user without a default password. Launch windows in independent processes. Exercise move/resize/focus/close, keyboard, mouse, scrolling, app launch and termination, file read/write, settings persistence after reboot, both language packs and both themes. Test 1280×720, 1920×1080, odd stride and pixel format fixtures, and headless fallback. Reject invalid surfaces and images without a kernel crash. Keep the desktop running after an app crash and demonstrate documented compositor recovery. Use QMP input and screenshots alongside functional assertions. Task Monitor and Settings show real data.
