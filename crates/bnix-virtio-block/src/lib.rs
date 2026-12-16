@@ -1,0 +1,216 @@
+#![no_std]
+#![forbid(unsafe_code)]
+
+//! Portable modern VirtIO block read and split-queue layouts.
+
+use core::ops::Range;
+
+pub mod queue;
+
+const SECTOR_BYTES: u64 = 512;
+const MAX_REQUEST_BYTES: u64 = 128 * 1024;
+const HEADER_BYTES: u32 = 16;
+const STATUS_BYTES: u32 = 1;
+const DESC_NEXT: u16 = 1;
+const DESC_WRITE: u16 = 2;
+pub const STATUS_PENDING: u8 = 0xff;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    BlockSize,
+    Capacity,
+    ReadRange,
+    TransferSize,
+    QueueSize,
+    DescriptorIndex,
+    DmaAddress,
+    DmaOverlap,
+    CompletionLength,
+    Io,
+    Unsupported,
+    Status,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlockConfig {
+    capacity_sectors: u64,
+    sectors_per_block: u64,
+    max_read_bytes: u64,
+}
+
+impl BlockConfig {
+    /// Capacity uses VirtIO's 512-byte units. The block size and optional
+    /// negotiated per-segment size limit come from a stable config snapshot.
+    pub fn new(
+        capacity_sectors: u64,
+        block_bytes: u32,
+        segment_limit: Option<u32>,
+    ) -> Result<Self, Error> {
+        if !(512..=4096).contains(&block_bytes) || !block_bytes.is_power_of_two() {
+            return Err(Error::BlockSize);
+        }
+        let sectors_per_block = u64::from(block_bytes) / SECTOR_BYTES;
+        if capacity_sectors == 0 || !capacity_sectors.is_multiple_of(sectors_per_block) {
+            return Err(Error::Capacity);
+        }
+        let max_read_bytes = MAX_REQUEST_BYTES.min(u64::from(segment_limit.unwrap_or(u32::MAX)));
+        if max_read_bytes < u64::from(block_bytes) {
+            return Err(Error::TransferSize);
+        }
+        Ok(Self {
+            capacity_sectors,
+            sectors_per_block,
+            max_read_bytes,
+        })
+    }
+
+    pub fn block_count(self) -> u64 {
+        self.capacity_sectors / self.sectors_per_block
+    }
+
+    /// Prepare one read into one contiguous data segment.
+    pub fn read(self, lbas: Range<u64>) -> Result<Read, Error> {
+        if lbas.start >= lbas.end || lbas.end > self.block_count() {
+            return Err(Error::ReadRange);
+        }
+        let blocks = lbas.end - lbas.start;
+        let bytes = blocks
+            .checked_mul(self.sectors_per_block * SECTOR_BYTES)
+            .filter(|&bytes| bytes <= self.max_read_bytes)
+            .ok_or(Error::TransferSize)?;
+        Ok(Read {
+            sector: lbas.start * self.sectors_per_block,
+            bytes: bytes as u32,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Read {
+    sector: u64,
+    bytes: u32,
+}
+
+impl Read {
+    pub fn bytes(self) -> u32 {
+        self.bytes
+    }
+
+    /// VirtIO block type zero and the reserved field both encode as zero.
+    pub fn header(self) -> [u8; HEADER_BYTES as usize] {
+        let mut header = [0; HEADER_BYTES as usize];
+        header[8..].copy_from_slice(&self.sector.to_le_bytes());
+        header
+    }
+
+    /// Prepare descriptors for the readable header, writable data and
+    /// writable status byte. The device must be unable to modify the header.
+    /// The caller owns the mappings and keeps all three buffers live.
+    pub fn descriptors(
+        self,
+        queue: SplitQueue,
+        indices: [u16; 3],
+        addresses: [u64; 3],
+        aperture: Range<u64>,
+    ) -> Result<[[u8; 16]; 3], Error> {
+        validate_indices(queue.entries, indices)?;
+        let lengths = [HEADER_BYTES, self.bytes, STATUS_BYTES];
+        validate_regions(addresses, lengths, [1, 1, 1], aperture)?;
+        Ok([
+            descriptor(addresses[0], lengths[0], DESC_NEXT, indices[1]),
+            descriptor(addresses[1], lengths[1], DESC_NEXT | DESC_WRITE, indices[2]),
+            descriptor(addresses[2], lengths[2], DESC_WRITE, 0),
+        ])
+    }
+
+    /// Validate a completion already matched with this request's head.
+    /// Caller must acquire the device writes before reading status or data.
+    pub fn complete(self, used_bytes: u32, status: u8) -> Result<(), Error> {
+        let full = self.bytes + STATUS_BYTES;
+        if !(STATUS_BYTES..=full).contains(&used_bytes) {
+            return Err(Error::CompletionLength);
+        }
+        match status {
+            0 if used_bytes == full => Ok(()),
+            0 => Err(Error::CompletionLength),
+            1 => Err(Error::Io),
+            2 => Err(Error::Unsupported),
+            _ => Err(Error::Status),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SplitQueue {
+    entries: u16,
+}
+
+impl SplitQueue {
+    /// Modern split rings, with space reserved for both event fields.
+    pub fn new(device_max: u16, entries: u16) -> Result<Self, Error> {
+        if !(4..=32768).contains(&entries) || !entries.is_power_of_two() || entries > device_max {
+            return Err(Error::QueueSize);
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn entries(self) -> u16 {
+        self.entries
+    }
+
+    /// Descriptor table, available ring, and used ring byte sizes.
+    pub fn region_bytes(self) -> [u32; 3] {
+        let n = u32::from(self.entries);
+        [16 * n, 6 + 2 * n, 6 + 8 * n]
+    }
+
+    /// Check queue ring addresses within a caller-provided DMA aperture.
+    /// This checks only arithmetic and layout, not mapping or ownership.
+    pub fn validate_regions(self, addresses: [u64; 3], aperture: Range<u64>) -> Result<(), Error> {
+        validate_regions(addresses, self.region_bytes(), [16, 2, 4], aperture)
+    }
+}
+
+fn validate_indices(entries: u16, [a, b, c]: [u16; 3]) -> Result<(), Error> {
+    if a >= entries || b >= entries || c >= entries || a == b || a == c || b == c {
+        return Err(Error::DescriptorIndex);
+    }
+    Ok(())
+}
+
+fn validate_regions(
+    addresses: [u64; 3],
+    lengths: [u32; 3],
+    alignments: [u64; 3],
+    aperture: Range<u64>,
+) -> Result<(), Error> {
+    let mut ends = [0; 3];
+    for index in 0..3 {
+        let start = addresses[index];
+        if start < aperture.start || !start.is_multiple_of(alignments[index]) {
+            return Err(Error::DmaAddress);
+        }
+        ends[index] = start
+            .checked_add(u64::from(lengths[index]))
+            .filter(|&end| end <= aperture.end)
+            .ok_or(Error::DmaAddress)?;
+        for prior in 0..index {
+            if start < ends[prior] && addresses[prior] < ends[index] {
+                return Err(Error::DmaOverlap);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn descriptor(address: u64, len: u32, flags: u16, next: u16) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&address.to_le_bytes());
+    bytes[8..12].copy_from_slice(&len.to_le_bytes());
+    bytes[12..14].copy_from_slice(&flags.to_le_bytes());
+    bytes[14..].copy_from_slice(&next.to_le_bytes());
+    bytes
+}
+
+#[cfg(test)]
+mod tests;

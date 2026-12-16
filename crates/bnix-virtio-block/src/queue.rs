@@ -1,0 +1,161 @@
+//! Software-owned bookkeeping for directly chained split-ring reads.
+
+use core::ops::Range;
+
+use super::{Error, Read, SplitQueue};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueueError {
+    Slots,
+    Full,
+    Empty,
+    UsedIndex,
+    UsedHead,
+    Block(Error),
+    ResetRequired,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Submission {
+    pub descriptors: [u16; 3],
+    pub encoded: [[u8; 16]; 3],
+    pub available_slot: u16,
+    pub next_available_index: u16,
+}
+
+/// One device-owned used ring element after an acquire operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Used {
+    pub head: u32,
+    pub written: u32,
+}
+
+impl Used {
+    pub fn from_le_bytes(entry: [u8; 8]) -> Self {
+        Self {
+            head: u32::from_le_bytes(entry[..4].try_into().unwrap()),
+            written: u32::from_le_bytes(entry[4..].try_into().unwrap()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Completion {
+    pub head: u16,
+    pub result: Result<(), Error>,
+}
+
+/// Exclusive software state for one fresh split queue. The driver must
+/// serialize access, submit prepared descriptors in returned ring order,
+/// and use the transport's acquire/release operations around DMA rings.
+/// A device reset must finish before discarding poisoned state, reclaiming
+/// device-visible memory, or starting a new tracker.
+pub struct SplitState<const SLOTS: usize> {
+    queue: SplitQueue,
+    active: [Option<Read>; SLOTS],
+    available_index: u16,
+    used_index: u16,
+    in_flight: u16,
+    poisoned: bool,
+}
+
+impl<const SLOTS: usize> SplitState<SLOTS> {
+    pub fn new(queue: SplitQueue) -> Result<Self, QueueError> {
+        if SLOTS == 0 || SLOTS > usize::from(queue.entries()) / 3 {
+            return Err(QueueError::Slots);
+        }
+        Ok(Self {
+            queue,
+            active: [None; SLOTS],
+            available_index: 0,
+            used_index: 0,
+            in_flight: 0,
+            poisoned: false,
+        })
+    }
+
+    /// Assign a disjoint direct chain. The driver supplies validated DMA
+    /// storage before starting submission and publishes only complete chains.
+    pub fn submit(
+        &mut self,
+        read: Read,
+        addresses: [u64; 3],
+        aperture: Range<u64>,
+    ) -> Result<Submission, QueueError> {
+        if self.poisoned {
+            return Err(QueueError::ResetRequired);
+        }
+        let lane = self
+            .active
+            .iter()
+            .position(Option::is_none)
+            .ok_or(QueueError::Full)?;
+        let head = (lane * 3) as u16;
+        let descriptors = [head, head + 1, head + 2];
+        let encoded = read
+            .descriptors(self.queue, descriptors, addresses, aperture)
+            .map_err(QueueError::Block)?;
+        self.active[lane] = Some(read);
+        let available_slot = self.ring_slot(self.available_index);
+        self.available_index = self.available_index.wrapping_add(1);
+        self.in_flight += 1;
+        Ok(Submission {
+            descriptors,
+            encoded,
+            available_slot,
+            next_available_index: self.available_index,
+        })
+    }
+
+    /// Compute the next used slot after acquiring one observed device index.
+    pub fn next_used_slot(&mut self, device_index: u16) -> Result<u16, QueueError> {
+        if self.poisoned {
+            return Err(QueueError::ResetRequired);
+        }
+        let pending = device_index.wrapping_sub(self.used_index);
+        if pending == 0 {
+            return Err(QueueError::Empty);
+        }
+        if pending > self.in_flight {
+            return self.poison(QueueError::UsedIndex);
+        }
+        Ok(self.ring_slot(self.used_index))
+    }
+
+    /// Complete the entry from the next used slot with that chain's acquired
+    /// status fetched only after its head is validated. Malformed completion metadata poisons the queue; device I/O
+    /// errors release the chain but do not authorize exposing the data.
+    pub fn complete(
+        &mut self,
+        device_index: u16,
+        used: Used,
+        status: impl FnOnce(u16) -> u8,
+    ) -> Result<Completion, QueueError> {
+        self.next_used_slot(device_index)?;
+        let lane = (used.head / 3) as usize;
+        let read = self.active.get(lane).copied().flatten();
+        let Some(read) = read.filter(|_| used.head.is_multiple_of(3)) else {
+            return self.poison(QueueError::UsedHead);
+        };
+        let result = read.complete(used.written, status(used.head as u16));
+        if let Err(error @ (Error::CompletionLength | Error::Status)) = result {
+            return self.poison(QueueError::Block(error));
+        }
+        self.active[lane] = None;
+        self.in_flight -= 1;
+        self.used_index = self.used_index.wrapping_add(1);
+        Ok(Completion {
+            head: used.head as u16,
+            result,
+        })
+    }
+
+    fn ring_slot(&self, index: u16) -> u16 {
+        index & (self.queue.entries() - 1)
+    }
+
+    fn poison<T>(&mut self, error: QueueError) -> Result<T, QueueError> {
+        self.poisoned = true;
+        Err(error)
+    }
+}
