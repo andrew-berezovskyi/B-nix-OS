@@ -73,3 +73,13 @@ On WSL2 with Rust 1.88.0, the isolated crate passed four host tests covering exa
 The tests used a disposable copy of the crate until workspace registration. `cargo +1.88.0 test --offline`, rustfmt, strict host and `x86_64-unknown-none` Clippy, and `cargo +1.88.0 build --offline --target x86_64-unknown-none` exited 0. Log and build artifacts are under `target/desktop-d506/`. These measurements cover the specified opaque colors. Native rendering, focus visibility, and accessible behavior require separate guest verification.
 
 Next independent slice: a bounded focus-order model for visible and enabled controls, including forward/backward traversal, removal, and modal scope. Agree with the lead on logical tree and widget ID ownership before adding it.
+
+## D-507 compositor window stack
+
+The allocation-free `bnix_render::window_stack` module tracks at most 32 windows on one output. IDs are local to a stack and are monotonic for its lifetime. Closing a window frees its slot without making the old ID valid again. New windows appear at the front without taking existing focus. Explicit focus raises a visible window and preserves sibling order. Hiding or closing the focused window falls back to the frontmost remaining visible window.
+
+Hit testing uses front-to-back rectangular bounds with exclusive right and bottom edges. It excludes hidden windows and points outside the output. Clipped bounds use wide-coordinate arithmetic for partial and fully off-screen windows. Moving changes geometry without changing identity or order. This slice does not route input or authorize any caller. It models one output and rectangular hit regions. Alpha-based hit regions, resize negotiation and compositor event delivery remain separate.
+
+On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 14 host tests including four new window-stack cases. Rustfmt, strict host and bare-metal Clippy, and `cargo build --locked --offline -p bnix-render --target x86_64-unknown-none` exited 0. See `target/desktop-d507/validation.log`. Native input and QEMU display were outside this component check.
+
+A next independent compositor slice can attach output damage to move, visibility, close and z-order transitions, with a reference scene test for the pixels uncovered by a window move.
