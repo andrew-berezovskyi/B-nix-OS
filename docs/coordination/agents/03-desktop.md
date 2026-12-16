@@ -47,3 +47,11 @@ Experimental opcode 1 offers an inclusive minimum and maximum as two nonzero u16
 Rust 1.88.0 under WSL2 passed formatting, four standalone host tests, strict Clippy for host and bare metal, and `cargo build --offline --target x86_64-unknown-none`, all with exit 0. Tests use fixed reference bytes, both version negotiation outcomes, and malformed frame mutations. The full log is `target/desktop-d503/validation.log`. Registration and CI integration remain with the lead. No transport, native guest connection or QEMU display gate is claimed.
 
 A useful next independent surface task is to validate logical dimensions, pixel stride and checked byte budgets separately from handle ownership construction. Agree with the lead on budget policy and whether to keep it separate from experimental wire message IDs.
+
+## D-504 checked GUI surface descriptors
+
+The desktop branch fast-forwarded to `a932d6e` before this slice. Experimental opcode 3 uses the existing frame header and a 24-byte payload with LE u32 width, height, pitch, format, and LE u64 declared backing extent. Formats 1 and 2 are premultiplied RGBA8888 and BGRA8888. The parser applies caller-specific caps plus absolute limits of 16,384 pixels per axis, 256 KiB pitch, and 512 MiB backing. The final visible row must fit in the declared extent, which must itself fit the independently reported allocation. Padding after the last visible row is optional. Only validated descriptors can be encoded.
+
+On WSL2 with pinned Rust 1.88.0, `cargo test --locked --offline -p bnix-gui-protocol` passed eight tests. Rustfmt, strict Clippy for host and bare metal, and `cargo build --locked --offline -p bnix-gui-protocol --target x86_64-unknown-none` exited 0. See `target/desktop-d504/validation.log`. This slice does not map backing storage or establish peer authority.
+
+Next, validate bounded per-surface damage rectangles in a separate experimental payload.

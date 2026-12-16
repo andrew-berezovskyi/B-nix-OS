@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod surface;
+
 const MAGIC: [u8; 4] = *b"BNXG";
 const FRAMING_VERSION: u16 = 1;
 const HEADER_BYTES: usize = 16;
@@ -69,29 +71,7 @@ pub enum Handshake {
 impl Handshake {
     /// Decode exactly one complete frame. The caller owns delivery and peer identity.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() > MAX_FRAME_BYTES {
-            return Err(Error::Limit);
-        }
-        let (header, payload) = bytes
-            .split_at_checked(HEADER_BYTES)
-            .ok_or(Error::Truncated)?;
-        if header[0..4] != MAGIC {
-            return Err(Error::Magic);
-        }
-        if u16::from_le_bytes([header[4], header[5]]) != FRAMING_VERSION {
-            return Err(Error::FramingVersion);
-        }
-        let length = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
-        if length > MAX_FRAME_BYTES as u32 {
-            return Err(Error::Limit);
-        }
-        if length as usize != bytes.len() {
-            return Err(Error::Length);
-        }
-        if header[12..16] != [0; 4] {
-            return Err(Error::Reserved);
-        }
-        let opcode = u16::from_le_bytes([header[6], header[7]]);
+        let (opcode, payload) = decode_frame(bytes)?;
         if opcode != OFFER && opcode != ACCEPT {
             return Err(Error::UnknownOpcode);
         }
@@ -116,14 +96,46 @@ impl Handshake {
             Self::Accept(selected) => (ACCEPT, selected, 0),
         };
         let mut bytes = [0; HANDSHAKE_BYTES];
-        bytes[0..4].copy_from_slice(&MAGIC);
-        bytes[4..6].copy_from_slice(&FRAMING_VERSION.to_le_bytes());
-        bytes[6..8].copy_from_slice(&opcode.to_le_bytes());
-        bytes[8..12].copy_from_slice(&(HANDSHAKE_BYTES as u32).to_le_bytes());
+        frame_header(&mut bytes, opcode);
         bytes[16..18].copy_from_slice(&first.to_le_bytes());
         bytes[18..20].copy_from_slice(&second.to_le_bytes());
         Ok(bytes)
     }
+}
+
+fn decode_frame(bytes: &[u8]) -> Result<(u16, &[u8]), Error> {
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(Error::Limit);
+    }
+    let (header, payload) = bytes
+        .split_at_checked(HEADER_BYTES)
+        .ok_or(Error::Truncated)?;
+    if header[0..4] != MAGIC {
+        return Err(Error::Magic);
+    }
+    if u16::from_le_bytes([header[4], header[5]]) != FRAMING_VERSION {
+        return Err(Error::FramingVersion);
+    }
+    let length = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+    if length > MAX_FRAME_BYTES as u32 {
+        return Err(Error::Limit);
+    }
+    if length as usize != bytes.len() {
+        return Err(Error::Length);
+    }
+    if header[12..16] != [0; 4] {
+        return Err(Error::Reserved);
+    }
+    let opcode = u16::from_le_bytes([header[6], header[7]]);
+    Ok((opcode, payload))
+}
+
+fn frame_header(bytes: &mut [u8], opcode: u16) {
+    let length = bytes.len() as u32;
+    bytes[0..4].copy_from_slice(&MAGIC);
+    bytes[4..6].copy_from_slice(&FRAMING_VERSION.to_le_bytes());
+    bytes[6..8].copy_from_slice(&opcode.to_le_bytes());
+    bytes[8..12].copy_from_slice(&length.to_le_bytes());
 }
 
 #[cfg(test)]
