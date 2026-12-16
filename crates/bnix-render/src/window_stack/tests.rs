@@ -418,3 +418,142 @@ fn compositor_windows_block_hits_and_captured_coordinate_overflow_fails() {
         Ok(target(client, window, 0, 0))
     );
 }
+
+fn limits() -> ResizeLimits {
+    ResizeLimits::new((1, 1), (6, 6)).unwrap()
+}
+
+fn resize_frame(width: u32, height: u32, bytes: &[u8]) -> Surface<'_> {
+    let layout = Layout::new(
+        width,
+        height,
+        width as usize * 4,
+        crate::PixelFormat::Rgba8888,
+    )
+    .unwrap();
+    Surface::new(layout, bytes).unwrap()
+}
+
+#[test]
+fn resize_offer_preserves_geometry_until_exact_owned_frame_is_committed() {
+    let mut stack = stack();
+    let actor = stack.connect_client().unwrap();
+    let foreign = stack.connect_client().unwrap();
+    let window = stack.insert_owned(actor, rect(1, 2, 2, 2)).unwrap();
+    stack.clear_damage();
+    let old = stack
+        .request_resize(actor, window, (3, 3), limits())
+        .unwrap();
+    let current = stack
+        .request_resize(actor, window, (4, 3), limits())
+        .unwrap();
+    assert_eq!(current.dimensions(), (4, 3));
+    assert_eq!(
+        stack.request_resize(actor, window, (7, 3), limits()),
+        Err(StackError::ResizeLimits)
+    );
+    assert_eq!(
+        stack.commit_resize(actor, old, &resize_frame(3, 3, &[0; 36])),
+        Err(StackError::StaleResize)
+    );
+    assert_eq!(
+        stack.commit_resize(actor, current, &resize_frame(3, 3, &[0; 36])),
+        Err(StackError::ResizeFrame)
+    );
+    assert_eq!(
+        stack.commit_resize(foreign, current, &resize_frame(4, 3, &[0; 48])),
+        Err(StackError::ForeignWindow)
+    );
+    assert_eq!(stack.windows()[0].bounds, rect(1, 2, 2, 2));
+    assert!(stack.damage().is_empty());
+
+    stack.move_to(window, 2, 3).unwrap();
+    stack.clear_damage();
+    let replacement = resize_frame(4, 3, &[0; 48]);
+    assert_eq!(stack.commit_resize(actor, current, &replacement), Ok(()));
+    assert_eq!(stack.windows()[0].bounds, rect(2, 3, 4, 3));
+    assert_eq!(
+        stack.damage(),
+        &[coverage(2, 3, 2, 2), coverage(2, 3, 4, 3)]
+    );
+    assert_eq!(
+        stack.commit_resize(actor, current, &replacement),
+        Err(StackError::StaleResize)
+    );
+}
+
+#[test]
+fn cancelled_direct_and_removed_window_resizes_do_not_reactivate_tickets() {
+    let mut stack = stack();
+    let client = stack.connect_client().unwrap();
+    let window = stack.insert_owned(client, rect(1, 2, 2, 2)).unwrap();
+    let frame = resize_frame(2, 2, &[0; 16]);
+    let cancelled = stack
+        .request_resize(client, window, (2, 2), limits())
+        .unwrap();
+    stack.cancel_resize(client, cancelled).unwrap();
+    assert_eq!(
+        stack.commit_resize(client, cancelled, &frame),
+        Err(StackError::StaleResize)
+    );
+
+    let direct = stack
+        .request_resize(client, window, (2, 2), limits())
+        .unwrap();
+    stack.resize(window, 2, 2).unwrap();
+    assert_eq!(
+        stack.commit_resize(client, direct, &frame),
+        Err(StackError::StaleResize)
+    );
+    let same_size = stack
+        .request_resize(client, window, (2, 2), limits())
+        .unwrap();
+    stack.clear_damage();
+    assert_eq!(stack.commit_resize(client, same_size, &frame), Ok(()));
+    assert_eq!(stack.damage(), &[coverage(1, 2, 2, 2)]);
+
+    let orphan = stack
+        .request_resize(client, window, (2, 2), limits())
+        .unwrap();
+    stack.disconnect_client(client).unwrap();
+    let new = stack.connect_client().unwrap();
+    stack.insert_owned(new, rect(1, 2, 2, 2)).unwrap();
+    assert_eq!(
+        stack.commit_resize(client, orphan, &frame),
+        Err(StackError::UnknownClient)
+    );
+    assert_eq!(
+        stack.commit_resize(new, orphan, &frame),
+        Err(StackError::Unknown)
+    );
+}
+
+#[test]
+fn resize_counter_exhaustion_preserves_a_pending_offer_and_valid_recovery() {
+    assert_eq!(
+        ResizeLimits::new((0, 1), (2, 2)),
+        Err(StackError::ResizeLimits)
+    );
+    assert_eq!(
+        ResizeLimits::new((3, 2), (2, 2)),
+        Err(StackError::ResizeLimits)
+    );
+    let mut stack = stack();
+    let client = stack.connect_client().unwrap();
+    let window = stack.insert_owned(client, rect(1, 2, 2, 2)).unwrap();
+    let current = stack
+        .request_resize(client, window, (1, 1), limits())
+        .unwrap();
+    stack.next_resize = u64::MAX;
+    stack.clear_damage();
+    assert_eq!(
+        stack.request_resize(client, window, (2, 2), limits()),
+        Err(StackError::IdentityExhausted)
+    );
+    assert!(stack.damage().is_empty());
+    assert_eq!(
+        stack.commit_resize(client, current, &resize_frame(1, 1, &[0; 4])),
+        Ok(())
+    );
+    assert_eq!(stack.windows()[0].bounds, rect(1, 2, 1, 1));
+}

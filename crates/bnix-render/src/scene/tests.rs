@@ -368,3 +368,70 @@ fn disconnect_repaints_the_exposed_pixels_of_the_surviving_scene() {
         reference(&[(back_bounds, &BASE), (front_bounds, &TOP)])
     );
 }
+
+#[test]
+fn old_scene_remains_renderable_until_a_replacement_resize_frame_arrives() {
+    use crate::window_stack::{ResizeLimits, StackError};
+
+    let mut scene = Scene::new(scratch_layout(), BG).unwrap();
+    let client = scene.windows().connect_client().unwrap();
+    let window = scene.windows().insert_owned(client, bounds(1, 1)).unwrap();
+    let old = frame(&BASE);
+    let mut scratch = [0xa5; SCRATCH_PITCH * HEIGHT as usize];
+    let mut target = [0x5a; OUTPUT_PITCH * HEIGHT as usize];
+    repaint(
+        &mut scene,
+        &[Layer {
+            window,
+            surface: old,
+        }],
+        &mut scratch,
+        &mut target,
+    )
+    .unwrap();
+    let original = target;
+    let limits = ResizeLimits::new((1, 1), (4, 4)).unwrap();
+    let ticket = scene
+        .windows()
+        .request_resize(client, window, (1, 1), limits)
+        .unwrap();
+    assert_eq!(
+        scene.windows().commit_resize(client, ticket, &old),
+        Err(StackError::ResizeFrame)
+    );
+    repaint(
+        &mut scene,
+        &[Layer {
+            window,
+            surface: old,
+        }],
+        &mut scratch,
+        &mut target,
+    )
+    .unwrap();
+    assert_eq!(target, original);
+
+    let replacement = Surface::new(
+        Layout::new(1, 1, 4, PixelFormat::Rgba8888).unwrap(),
+        &[9, 30, 84, 255],
+    )
+    .unwrap();
+    scene
+        .windows()
+        .commit_resize(client, ticket, &replacement)
+        .unwrap();
+    repaint(
+        &mut scene,
+        &[Layer {
+            window,
+            surface: replacement,
+        }],
+        &mut scratch,
+        &mut target,
+    )
+    .unwrap();
+    let mut expected = reference(&[]);
+    let start = OUTPUT_PITCH + 4;
+    expected[start..start + 4].copy_from_slice(&[84, 30, 9, 0]);
+    assert_eq!(target, expected);
+}
