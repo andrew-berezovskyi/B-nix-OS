@@ -21,3 +21,5 @@ Review and test desktop and platform preparation as freestanding libraries. Inte
 | K-302 | `1dca8f5224cf196dd95c4b1fe92071f10fab4d74` | Worker checkpoint only. Four host tests and a standalone bare-metal compile passed. The implementation is waiting for a real timer and context owner. |
 
 On the lead worktree, `cargo xtask fetch`, `cargo xtask doctor`, and `cargo xtask test --suite initramfs` exited zero against the starting kernel. All eight QEMU cases passed in the 256 MiB, one-vCPU OVMF profile. See `target/bnix/team-baseline.log`.
+
+Integration checkpoint `ae82e1ca6e66c12ecddd6f38af9c01138225de20` passed formatting, strict Clippy, 45 host tests, a production VM boot, and all 43 distinct QEMU regression cases. Clean-source ISO, initramfs and kernel hashes matched. [Kernel CI](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49864714927) and [website CI](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49864714908) completed successfully. The pushed K-302 checkpoint stays on `codex/team-kernel` for timer integration. It is outside the accepted integration commit.

@@ -16,6 +16,12 @@ The HAL initializes kernel-owned FS/GS selectors and gates FSGSBASE through CPUI
 
 `cargo xtask test --suite extended-state` exited zero. Both 256 MiB OVMF/q35 TCG one-vCPU cases required a CPL3 #UD with selector `0x23` followed by exact recovery. `qemu64` restored 53,415 frames with FSGSBASE disabled. `max` restored 54,441 frames with FSGSBASE, SMEP and SMAP enabled. See `target/bnix/extended-state/*.serial.log` and `target/bnix/team-combined-qemu.log`.
 
+The production 256 MiB, one-vCPU ISO ran native init and reached `BNIX_BOOT_OK` before an external timeout returned 124. A clean Git archive of `ae82e1c` rebuilt in a separate source directory and matched the ISO, initramfs, and kernel hashes. The normal ISO hash is `aea12af8f047ed5932eb207aa02b8382ae141e711e6eb585bc9a24be904d39f0`. See `target/bnix/team-production.log`, `target/bnix/team-repro.log`, and `target/bnix/team-sha256.txt`.
+
+Formatting, strict host and bare-metal Clippy, and 45 host tests passed on the integrated branch. Those tests include 10 renderer cases, 9 GPT cases and 4 experimental GUI framing cases. See `target/bnix/team-final-host.log` and the [component records](coordination/INTEGRATION.md).
+
+`cargo xtask test` and `cargo xtask test --suite memory-high` both exited zero. The combined regression passed 43 distinct cases across 256 MiB, 1 GiB and 6 GiB, with debug exit 33 for 36 cases and expected exit 35 for seven malformed initramfs cases. The 6 GiB VM read back `0xface4badf00dcafe` from physical frame `0x100001000`. See `target/bnix/team-combined-qemu.log` and the [kernel CI run](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49864714927).
+
 ## M3 read-only initramfs and native init
 
 The Limine boot contract now requires one bounded archive module. The kernel checks its page-rounded physical range against the memory map and kernel image, keeps those frames reserved, and reads back the supervisor R/NX leaves before switching CR3. `bnix-initramfs` checks the CRC, complete records, canonical paths, ordering, and uniqueness before exposing immutable slices. The normal image packages the separately linked native `/sbin/init` and passes its bytes to the existing static ELF64 loader.

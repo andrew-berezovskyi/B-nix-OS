@@ -4,7 +4,7 @@ The starting baseline is `0d2d8b7`. M0â€“M2 are verified. M3 is in progress. M4â
 
 | Task | Owner | State | Writable paths and acceptance |
 | --- | --- | --- | --- |
-| I-301 | 01 | IN PROGRESS | Coordination docs, shared workspace, CI and VM runner. Review worker changes and validate the combined build and prior QEMU cases before main integration. |
+| I-301 | 01 | VERIFIED SLICE | Coordination docs, shared workspace, CI and VM runner. The combined implementation at `ae82e1c` passed 45 host tests, 43 distinct QEMU cases and clean-source reproducibility. |
 | K-301 | 02 | VERIFIED SLICE | `kernel/**`, `agents/02-kernel.md`. Both focused QEMU CPU models checked isolated x87/SSE and FS/GS state and process cleanup at `725e51a`. |
 | K-302 | 02 | CHECKPOINTED | The bounded ready queue passed four host tests and a freestanding compile at `1dca8f5`. It remains on `codex/team-kernel` until a production timer and resumable context use it. |
 | P-401 | 04 | VERIFIED COMPONENT | `crates/bnix-gpt/**`, `agents/04-platform.md`. Six cases and an independently generated regular-file image verified bounded GPT decoding at `5b17813`. Native device integration is pending. |
