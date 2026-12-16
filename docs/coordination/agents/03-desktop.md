@@ -157,3 +157,11 @@ The compositor window stack now issues local, non-recycled client IDs for up to 
 Disconnect removes all windows owned by that client in a single bounded pass, retains the surviving painter order, marks the exposed regions, and restores focus only after the removal pass. Hidden windows do not add damage. New clients can use freed client slots while retired IDs stay invalid. This slice changes the local renderer model and leaves endpoint, I/O, buffer teardown, and native process lifecycle to later integration.
 
 On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 34 host tests. Three new cases verify ownership and stale clients, retained order and focus, and pixel-for-pixel comparison of a repaint after disconnect against a full reference of the surviving scene. Rustfmt, strict host and target Clippy, and the freestanding renderer build all exited 0. See `target/desktop-d517/validation.log`. Native display and IPC were not exercised.
+
+## D-518 compositor window pointer capture
+
+The renderer window stack now grants capture only to the live owner of the topmost window at a compositor-observed press. Capture routes all subsequent pointer positions to that exact window with signed, checked window-local coordinates, even outside the window or when another window is raised. Other clients cannot acquire or release its capture. Release, compositor input reset, hidden or removed windows, and client disconnect clear capture. Without capture, normal topmost hits apply. Compositor-owned windows can block pointer delivery to clients beneath them.
+
+On WSL2 with pinned Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 37 host tests. Three new cases cover ownership and overlap, capture persistence through raising, hide/close/disconnect, replacement client isolation, compositor-owned hits, and checked signed-coordinate failures. Formatting, strict host and freestanding Clippy, and the locked `x86_64-unknown-none` build all exited 0. See `target/desktop-d518/validation.log`.
+
+This is compositor-local geometry and ownership policy. The session adapter must authenticate requests, supply genuine press events, and update the protocol router so queued deliveries remain generation-fenced. Platform input and QEMU display integration were outside this slice.
