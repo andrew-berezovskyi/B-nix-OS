@@ -94,6 +94,10 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
             process::shell_test::run(&tables, &mut frames, shell);
             arch::finish(true);
         }
+        if option_env!("BNIX_NESTED_SYSCALL_TEST") == Some("1") {
+            process::nested_test::run(&tables, &mut frames);
+            arch::finish(true);
+        }
         if option_env!("BNIX_SPAWN_ARGS_TEST") == Some("1") {
             process::spawn_args_test::run(&tables, &mut frames, &archive);
             arch::finish(true);

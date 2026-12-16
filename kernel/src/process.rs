@@ -30,6 +30,8 @@ pub(crate) mod ipc_test;
 pub(crate) mod lifecycle_test;
 mod native_scheduler;
 #[cfg(feature = "vm-test")]
+pub(crate) mod nested_test;
+#[cfg(feature = "vm-test")]
 pub(crate) mod scheduled_test;
 mod scheduler;
 #[cfg(feature = "vm-test")]
@@ -374,6 +376,14 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                     }
                     Err(error) => error,
                 }
+            }
+            #[cfg(feature = "vm-test")]
+            nested_test::PROBE_CALL
+                if option_env!("BNIX_NESTED_SYSCALL_TEST") == Some("1") && !context.preemptible =>
+            {
+                arch::timer::test_nested_syscall_tick((frame as *const Frame).addr());
+                arch::timer::test_nested_syscall_tick((frame as *const Frame).addr());
+                nested_test::REPLY
             }
             WRITE => write(context.space, frame.rdi, frame.rsi, frame.rdx),
             _ => NOT_IMPLEMENTED,

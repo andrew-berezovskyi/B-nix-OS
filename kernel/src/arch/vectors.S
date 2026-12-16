@@ -127,6 +127,18 @@ bnix_timer_irq:
     test byte ptr [rsp + 8], 3
     jnz bnix_preempt_user
     push rax
+.if {vm_probe}
+    cmp byte ptr [rip + BNIX_NESTED_IRQ_ARMED], 0
+    je .Lirq0_unrecorded
+    /* Saved RIP begins eight bytes above the scratch rax. Capture the
+       hardware CPL0 frame before acknowledging this nested timer tick. */
+    lea rax, [rsp + 8]
+    mov [rip + BNIX_NESTED_IRQ_FRAME], rax
+    mov rax, [rsp + 16]
+    mov [rip + BNIX_NESTED_IRQ_CS], rax
+    lock inc qword ptr [rip + BNIX_NESTED_IRQ_COUNT]
+.Lirq0_unrecorded:
+.endif
     lock inc qword ptr [rip + BNIX_PIT_TICKS]
     mov al, 0x20
     out 0x20, al
