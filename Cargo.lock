@@ -7,6 +7,10 @@ name = "bnix-abi"
 version = "0.1.0"
 
 [[package]]
+name = "bnix-acpi"
+version = "0.1.0"
+
+[[package]]
 name = "bnix-calculator"
 version = "0.1.0"
 

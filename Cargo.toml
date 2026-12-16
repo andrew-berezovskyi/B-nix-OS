@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/bnix-abi",
+    "crates/bnix-acpi",
     "crates/bnix-calculator",
     "crates/bnix-elf",
     "crates/bnix-files-path",
