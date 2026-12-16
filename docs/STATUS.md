@@ -22,6 +22,8 @@ Formatting, strict Clippy for the host crates, normal and VM-test kernels, and n
 
 A clean staged Git archive built from a separate WSL source directory with the same verified inputs. `sha256sum -c` matched the ISO, archive and kernel. See `target/bnix/m3-initramfs-repro.log`.
 
+The full `cargo xtask test` and `cargo xtask test --suite memory-high` regression exited 0 on Ubuntu 24.04 under WSL2. All 41 QEMU cases passed across 256 MiB, 1 GiB, and 6 GiB. Thirty-four returned QEMU exit 33 and seven planned initramfs refusals returned 35. The 6 GiB VM verified write and readback at physical frame `0x100001000`. The ELF and native syscall regressions recovered 53,401 and 53,410 frames respectively. See `target/bnix/m3-initramfs-regression.log`.
+
 ## M3 static ELF64 and initial stack
 
 `crates/bnix-elf` validates static little-endian x86-64 `ET_EXEC` images before allocation. The loader checks headers, file and virtual ranges, page alignment congruence, segment-page overlap, stack collision, W^X, mapped-page budget, and entry in file-backed executable bytes. The process mapper initializes the file bytes in writable NX pages, keeps BSS and padding zero, then installs final segment permissions. Failed mapping consumes the incomplete root through the existing teardown path.
@@ -36,7 +38,7 @@ The first fixture build failed because the inline assembly section declaration d
 
 ## M3 native syscalls and process teardown baseline
 
-The normal boot image executes one fixed Ring 3 process that issues native `exit`. The syscall VM also tests bounded COM1 writes through checked copies, valid cross-page reads, five invalid pointer cases, an oversized length, an invalid handle, and an unsupported call. The user test checks preserved registers and flags on return. The kernel rejects a noncanonical return RSP and handles hardware `#PF` and `#UD` as process-local outcomes. An independently allocated sibling exits successfully after those faults.
+At this checkpoint the normal boot image executed one fixed Ring 3 process that issued native `exit`. The syscall VM tests bounded COM1 writes through checked copies, valid cross-page reads, five invalid pointer cases, an oversized length, an invalid handle, and an unsupported call. The user test checks preserved registers and flags on return. The kernel rejects a noncanonical return RSP and handles hardware `#PF` and `#UD` as process-local outcomes. An independently allocated sibling exits successfully after those faults.
 
 The first focused run exited QEMU with 33, but the host verdict used the wrong expected CR2 for the unmapped page. The test now requires observed CR2 `0x602000` and has a host regression for hardware privilege and frame recovery evidence.
 
@@ -46,7 +48,7 @@ The first focused run exited QEMU with 33, but the host verdict used the wrong e
 
 `cargo xtask test` and `cargo xtask test --suite memory-high` exited 0 under Ubuntu 24.04 WSL2 with q35/TCG and OVMF. All 32 regression cases returned QEMU exit 33. The native case restored all 53,437 available frames. The separate 6 GiB case verified readback at physical frame `0x100001000`. The command transcript is `target/bnix/m3-native-validation.log`.
 
-The next M3 slice is checked ELF64 loading and construction of the native entry stack, using the existing address-space owner and termination path.
+This baseline preceded checked ELF64 loading and construction of the native entry stack.
 
 ## M3 process address-space verification baseline
 
