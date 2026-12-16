@@ -94,6 +94,11 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if arch::apic::ENABLED {
+            arch::apic::run_bsp(&multiprocessor)
+                .unwrap_or_else(|error| panic!("xAPIC IPI: {error}"));
+            arch::finish(true);
+        }
         if option_env!("BNIX_SHELL_TEST") == Some("1") {
             let shell = archive
                 .file("/bin/shell")

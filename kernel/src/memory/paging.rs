@@ -177,6 +177,16 @@ impl Tables {
             return Err(Error::InvalidBootMapping);
         }
 
+        #[cfg(feature = "vm-test")]
+        if arch::apic::ENABLED {
+            let physical = arch::apic::bsp_base().map_err(Error::Control)?;
+            let aperture = info
+                .mmio_page(physical, tables.physical_limit)
+                .ok_or(Error::InvalidBootMapping)?;
+            tables.map_uc_mmio_page(arch::apic::VIRTUAL_PAGE, aperture, frames)?;
+            arch::apic::publish_base(physical);
+        }
+
         // SAFETY: The root maps all AP stacks except their guards and retains
         // immutable kernel image mappings. The BSP still has the Limine root.
         unsafe { arch::mp::rendezvous(multiprocessor, tables.root) }.map_err(Error::Rendezvous)?;
@@ -320,6 +330,38 @@ impl Tables {
         permissions: Permissions,
         frames: &mut FrameAllocator<'_>,
     ) -> Result<(), Error> {
+        self.map_boot_leaf(page, physical, permissions.leaf(physical)?, frames)
+    }
+
+    #[cfg(feature = "vm-test")]
+    fn map_uc_mmio_page(
+        &self,
+        page: u64,
+        aperture: boot::BootMmioPage,
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<(), Error> {
+        const PWT_PCD: u64 = (1 << 3) | (1 << 4);
+        const PAT: u64 = 1 << 7;
+        let physical = aperture.physical();
+        if self.lookup(self.direct(physical)?) != Err(Error::NotMapped) {
+            return Err(Error::InvalidBootMapping);
+        }
+        let leaf = RW.leaf(physical)? | PWT_PCD;
+        self.map_boot_leaf(page, physical, leaf, frames)?;
+        if self.lookup(page)?.1 & (ADDRESS | PRESENT | WRITABLE | USER | NX | PAT | PWT_PCD) != leaf
+        {
+            return Err(Error::InvalidBootMapping);
+        }
+        Ok(())
+    }
+
+    fn map_boot_leaf(
+        &self,
+        page: u64,
+        physical: u64,
+        leaf: u64,
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<(), Error> {
         if (WINDOW..WINDOW_END).contains(&page)
             || (HEAP_START - FRAME_BYTES..=HEAP_END).contains(&page)
             || !physical.is_multiple_of(FRAME_BYTES)
@@ -332,7 +374,7 @@ impl Tables {
         if self.read(table, indices[3]) & PRESENT != 0 {
             return Err(Error::AlreadyMapped);
         }
-        self.write(table, indices[3], permissions.leaf(physical)?);
+        self.write(table, indices[3], leaf);
         Ok(())
     }
 
