@@ -20,6 +20,10 @@ The scheduler VM uses real PIT IRQ0 ticks to switch across 16 simultaneously res
 
 The integration passed 82 host tests, format and bare-metal Clippy checks, a clean-source reproduction of the ISO, initramfs and kernel hashes, and 45 distinct QEMU cases from `cargo xtask test` plus `cargo xtask test --suite memory-high`. See [the integration record](coordination/INTEGRATION.md) and `target/bnix/team-six-qemu.log`.
 
+## M3 deadline and idle wakeup
+
+`cargo xtask test --suite wakeup` exercised two guest profiles under QEMU `max`, 256 MiB and one vCPU. One suspended a user context while an independent sibling made progress. The other parked both contexts and waited for PIT IRQ0 on the BSP using a contiguous `sti; hlt; cli` sequence. Both rejected early wakes and resumed the saved contexts at the serviced-tick deadline. Both focused runs exited 33 and restored 54,423 and 54,413 frames. See `target/bnix/deadline/`, `target/bnix/idle-wake/`, and [independent QA](coordination/agents/06-qa.md).
+
 ## M3 synchronous extended state
 
 The HAL initializes kernel-owned FS/GS selectors and gates FSGSBASE through CPUID. The synchronous Ring 3 transition resets legacy state for each new context, preserves it across returning syscalls, and restores the owner after an exit or user fault. XSAVE and AVX remain disabled. The first VM run exposed inherited Limine selectors referencing the retired GDT. The HAL now initializes its selectors and bases before first user entry. See [ADR 012](DECISIONS.md#adr-012--eager-legacy-state-isolation-at-the-synchronous-ring-3-boundary).

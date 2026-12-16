@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::{Result, firmware, limine_directory, run, verify_limine};
 
 mod initramfs;
+mod wakeup;
 
 const TARGET: &str = "x86_64-unknown-none";
 const READY: &str = "BNIX_BOOT_OK";
@@ -27,6 +28,7 @@ pub enum Profile {
     ExtendedState { fsgsbase: bool },
     Shell,
     Scheduler,
+    Wakeup { idle: bool },
 }
 
 impl Profile {
@@ -45,6 +47,8 @@ impl Profile {
             Self::ExtendedState { .. } => "extended-state",
             Self::Shell => "shell",
             Self::Scheduler => "scheduler",
+            Self::Wakeup { idle: false } => "deadline",
+            Self::Wakeup { idle: true } => "idle-wake",
         }
     }
 
@@ -86,6 +90,8 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_EXTENDED_TEST")
         .env_remove("BNIX_SHELL_TEST")
         .env_remove("BNIX_SCHEDULER_TEST")
+        .env_remove("BNIX_DEADLINE_TEST")
+        .env_remove("BNIX_IDLE_WAKE_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
@@ -119,6 +125,16 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::Scheduler) {
         cargo.env("BNIX_SCHEDULER_TEST", "1");
+    }
+    if let Profile::Wakeup { idle } = profile {
+        cargo.env(
+            if idle {
+                "BNIX_IDLE_WAKE_TEST"
+            } else {
+                "BNIX_DEADLINE_TEST"
+            },
+            "1",
+        );
     }
     run(&mut cargo)?;
     let programs = target_dir.join(TARGET).join("release");
@@ -408,13 +424,31 @@ pub fn test_scheduler() -> Result {
     test_case(profile, &iso, "scheduler-256m", 1, true, 256)
 }
 
+pub fn test_wakeup() -> Result {
+    for idle in [false, true] {
+        let profile = Profile::Wakeup { idle };
+        let iso = image(profile)?;
+        test_case(
+            profile,
+            &iso,
+            &format!("{}-256m", profile.name()),
+            1,
+            true,
+            256,
+        )?;
+    }
+    Ok(())
+}
+
 fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory: u32) -> Result {
     let output = profile.output();
     let vars = copy_vars(&output, id)?;
     let serial_path = output.join(format!("{id}.serial.log"));
     let stderr_path = output.join(format!("{id}.qemu.log"));
     let cpu = match profile {
-        Profile::ExtendedState { fsgsbase: true } | Profile::Scheduler => "max",
+        Profile::ExtendedState { fsgsbase: true } | Profile::Scheduler | Profile::Wakeup { .. } => {
+            "max"
+        }
         Profile::User("address-spaces", _)
         | Profile::Native
         | Profile::Elf
@@ -547,7 +581,11 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
         .collect();
     if matches!(
         profile,
-        Profile::Native | Profile::Initramfs | Profile::Shell | Profile::Scheduler
+        Profile::Native
+            | Profile::Initramfs
+            | Profile::Shell
+            | Profile::Scheduler
+            | Profile::Wakeup { .. }
     ) && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
     {
         return Err("missing SMEP/SMAP evidence".into());
@@ -589,6 +627,17 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
             .and_then(|count| count.parse::<u64>().ok());
         return scheduler_verdict(after_ready, &exceptions, frames);
+    }
+    if let Profile::Wakeup { idle } = profile {
+        let frames = before_ready
+            .iter()
+            .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
+            .and_then(|count| count.parse::<u64>().ok());
+        return if idle {
+            wakeup::idle_verdict(after_ready, &exceptions, frames)
+        } else {
+            wakeup::deadline_verdict(after_ready, &exceptions, frames)
+        };
     }
     if let Profile::User(name, fault) = profile {
         if name == "address-spaces" {

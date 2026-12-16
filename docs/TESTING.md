@@ -35,6 +35,7 @@ cargo xtask test --suite initramfs
 cargo xtask test --suite extended-state
 cargo xtask test --suite shell
 cargo xtask test --suite scheduler
+cargo xtask test --suite wakeup
 ```
 
 The normal kernel initializes memory, loads `/sbin/init` from the read-only Limine module, observes its successful Ring 3 exit, and stays in HLT after the boot checks. It draws a short indicator when a suitable framebuffer exists. Stop interactive `run` with Ctrl+C. The normal ISO, `initramfs.bnix`, and ELF report are in `target/bnix/normal/`.
@@ -85,5 +86,7 @@ The extended-state suite boots the same VM-test image with `qemu64` and `max`, e
 Portable graphics and storage fixtures continue to run separately from guest tests. Run `cargo test --locked -p bnix-render -p bnix-gui-protocol -p bnix-gpt` and build those packages for `x86_64-unknown-none`. The portable results cover reference pixel composition, damage, frame negotiation and read-only GPT parsing.
 
 The shell profile loads the separate `/bin/shell` executable from the image five times. It matches `echo` and `help` output, an explicit exit status, errors, and exact frame recovery. The scheduler profile uses `max`, 256 MiB and one vCPU. It requires real PIT preemption in each of 16 separately allocated Ring 3 roots, continued sibling completion after an attributed #UD, state preservation including guest AC isolation, and exact cleanup. Both are included in the default regression. The scheduler remains a VM test configuration.
+
+The wakeup profiles use the same `max` platform. One parks a user continuation while a sibling progresses, then resumes it on the fifth serviced PIT interrupt. The other parks both contexts and enters the guarded BSP idle path with only IRQ0 unmasked. The runner requires four early checks, both resumed tasks and frame recovery. Both profiles are part of the default regression.
 
 `bash tools/qa/compare-images.test.sh` checks the artifact comparison utility. `bash tools/qa/compare-images.sh FIRST_BUILD_ROOT SECOND_BUILD_ROOT` compares the ISO, kernel, and initramfs after two clean builds.

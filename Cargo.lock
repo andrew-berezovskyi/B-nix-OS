@@ -65,6 +65,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bnix-terminal-model"
+version = "0.1.0"
+
+[[package]]
 name = "bnix-ui-focus"
 version = "0.1.0"
 
@@ -74,6 +78,10 @@ version = "0.1.0"
 
 [[package]]
 name = "bnix-virtio-block"
+version = "0.1.0"
+
+[[package]]
+name = "bnix-virtio-pci"
 version = "0.1.0"
 
 [[package]]
