@@ -38,7 +38,9 @@ cargo xtask test --suite extended-state
 cargo xtask test --suite nested-syscall
 cargo xtask test --suite pci
 cargo xtask test --suite pci-hotplug
+cargo xtask test --suite pci-assign
 cargo xtask test --suite smp
+cargo xtask test --suite smp-lock
 cargo xtask test --suite apic-ipi
 cargo xtask test --suite apic-tlb
 cargo xtask test --suite shell
@@ -105,7 +107,11 @@ The `pci` suite runs two single-BSP `qemu64` guests with a shared VM-test ISO an
 
 The `pci-hotplug` suite boots with an empty PCIe root port. After the kernel confirms the downstream slot is empty, the host uses QMP to attach the disposable modern VirtIO block device. The kernel requires bus mastering and decoding to be off, measures implemented 32-bit and 64-bit memory BARs, restores their unassigned values and verifies configuration readback. An empty control VM reaches a bounded absence result. No address is assigned and no DMA or disk transfer occurs in this suite.
 
+The `pci-assign` profile gives the root port separate 1 MiB memory windows for non-prefetchable and prefetchable BARs. On the late-attached fixture, the guest temporarily assigns the 32-bit and 64-bit BARs, checks both programmed addresses and restores the original image while decode and bus mastering stay off. The control profile closes the non-prefetchable window and verifies that assignment is rejected. Both use the same QMP handshake.
+
 The `smp` suite runs the common boot image at 1, 2 and 4 vCPUs on both `qemu64` and `max`, with 256 MiB and private OVMF VARS for each case. It requires one exact pre-readiness summary with the advertised CPU count, the matching number of completed AP workloads and guarded primary stacks, followed by QEMU exit 33. The guest checks each AP's LAPIC ID, stack, descriptors, active CR3 and interrupt state before counting it.
+
+The `smp-lock` suite requires every AP to observe genuine contention against a BSP-owned lock before each CPU performs 256 writes to shared state. It checks per-CPU counts, the known checksum, and restoration of the prior interrupt flag. The tests run at 2 and 4 vCPUs on both CPU models. No allocator or scheduler state is shared in this fixture.
 
 The `apic-ipi` suite boots the dedicated fixed-vector image with 2 and 4 vCPUs on both CPU models. It requires the ordinary AP rendezvous and boot readiness, then an acknowledgement and verified local EOI from each AP. Each AP recognizes the hardware frame before acknowledging and returns to an interrupt-masked state. A kernel-only uncacheable mapping accesses xAPIC registers for this test. The ordinary release omits the IPI gate and handler. TLB invalidation and scheduler IPIs require separate tests.
 

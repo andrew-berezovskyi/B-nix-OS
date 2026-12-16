@@ -58,6 +58,8 @@ jobs:
           target/mp-topology-host-tests
           rustc --edition 2024 --test -D warnings kernel/src/boot/memory_map_policy.rs -o target/memory-map-policy-host-tests
           target/memory-map-policy-host-tests
+          rustc --edition 2024 --test -D warnings kernel/src/arch/irq_lock.rs -o target/irq-lock-host-tests
+          target/irq-lock-host-tests
           bash tools/qa/compare-images.test.sh
           bash tools/qa/portable-boundaries.sh . .
           python3 -m unittest discover -s tools/qa -p test_boot_summary.py

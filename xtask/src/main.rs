@@ -46,7 +46,9 @@ fn dispatch() -> Result {
             vm::test_nested_syscall()?;
             vm::test_pci()?;
             vm::test_pci_hotplug()?;
+            vm::test_pci_assign()?;
             vm::test_smp()?;
+            vm::test_smp_lock()?;
             vm::test_apic_ipi()?;
             vm::test_apic_tlb()?;
             vm::test_shell()?;

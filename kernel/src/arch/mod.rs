@@ -6,9 +6,13 @@ use core::arch::asm;
 pub(crate) mod apic;
 pub mod cpu;
 pub mod exceptions;
+#[cfg(feature = "vm-test")]
+mod irq_lock;
 pub(crate) mod mp;
 pub mod paging;
 pub mod serial;
+#[cfg(feature = "vm-test")]
+pub(crate) mod smp_lock_test;
 pub(crate) mod syscall;
 pub mod timer;
 pub(crate) mod user;
