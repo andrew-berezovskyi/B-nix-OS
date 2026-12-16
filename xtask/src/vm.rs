@@ -11,6 +11,7 @@ mod initramfs;
 mod ipc;
 mod lifecycle;
 mod nested_syscall;
+mod pci_bar;
 pub(crate) mod production;
 mod sleep;
 mod spawn;
@@ -45,7 +46,9 @@ pub enum Profile {
     Spawn { hardened: bool, args: bool },
     NestedSyscall { hardened: bool },
     Smp { hardened: bool },
+    ApicIpi { hardened: bool },
     Pci { attached: bool },
+    PciBar { attached: bool },
 }
 
 impl Profile {
@@ -75,7 +78,9 @@ impl Profile {
             Self::Spawn { args: true, .. } => "spawn-args",
             Self::NestedSyscall { .. } => "nested-syscall",
             Self::Smp { .. } => "smp",
+            Self::ApicIpi { .. } => "apic-ipi",
             Self::Pci { .. } => "pci",
+            Self::PciBar { .. } => "pci-bar",
         }
     }
 
@@ -128,6 +133,8 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_SPAWN_ARGS_TEST")
         .env_remove("BNIX_NESTED_SYSCALL_TEST")
         .env_remove("BNIX_PCI_TEST")
+        .env_remove("BNIX_APIC_IPI_TEST")
+        .env_remove("BNIX_PCI_BAR_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
@@ -182,6 +189,12 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::Pci { .. }) {
         cargo.env("BNIX_PCI_TEST", "1");
+    }
+    if matches!(profile, Profile::PciBar { .. }) {
+        cargo.env("BNIX_PCI_BAR_TEST", "1");
+    }
+    if matches!(profile, Profile::ApicIpi { .. }) {
+        cargo.env("BNIX_APIC_IPI_TEST", "1");
     }
     if let Profile::Lifecycle { syscall, .. } = profile {
         cargo.env(
@@ -610,6 +623,32 @@ pub fn test_pci() -> Result {
     test_case(absent, &iso, "pci-virtio-absent", 1, true, 256)
 }
 
+pub fn test_pci_bar() -> Result {
+    let present = Profile::PciBar { attached: true };
+    let absent = Profile::PciBar { attached: false };
+    let iso = image(present)?;
+    test_case(present, &iso, "pci-bar-virtio-present", 1, true, 256)?;
+    test_case(absent, &iso, "pci-bar-virtio-absent", 1, true, 256)
+}
+
+pub fn test_apic_ipi() -> Result {
+    let iso = image(Profile::ApicIpi { hardened: false })?;
+    for (cpu, hardened) in [("qemu64", false), ("max", true)] {
+        let profile = Profile::ApicIpi { hardened };
+        for cpus in [2, 4] {
+            test_case(
+                profile,
+                &iso,
+                &format!("apic-ipi-{cpu}-{cpus}vcpu"),
+                cpus,
+                true,
+                256,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn test_spawn_profiles(args: bool) -> Result {
     test_cpu_pair(
         Profile::Spawn {
@@ -658,7 +697,8 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         | Profile::Ipc { hardened: true }
         | Profile::Spawn { hardened: true, .. }
         | Profile::NestedSyscall { hardened: true }
-        | Profile::Smp { hardened: true } => "max",
+        | Profile::Smp { hardened: true }
+        | Profile::ApicIpi { hardened: true } => "max",
         Profile::User("address-spaces", _)
         | Profile::Native
         | Profile::Elf
@@ -668,7 +708,10 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
     };
     let console_read = matches!(profile, Profile::ConsoleRead { .. });
     let mut qemu = qemu(iso, &vars, memory, cpus, vga, cpu);
-    if matches!(profile, Profile::Pci { attached: true }) {
+    if matches!(
+        profile,
+        Profile::Pci { attached: true } | Profile::PciBar { attached: true }
+    ) {
         let disk = output.join("virtio-probe.raw");
         File::create(&disk)?.set_len(512)?;
         let path = disk.to_string_lossy().replace(',', ",,");
@@ -754,6 +797,15 @@ fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Resul
                 "BNIX_SMP_ONLINE ",
                 format!("BNIX_SMP_ONLINE cpus={cpus} aps={aps} work={aps} guards={cpus}"),
                 true,
+            )
+        }
+        Profile::ApicIpi { hardened } => {
+            hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
+            let aps = cpus - 1;
+            (
+                "BNIX_APIC_IPI_OK ",
+                format!("BNIX_APIC_IPI_OK cpus={cpus} sent={aps} ack={aps} eoi={aps} if=masked"),
+                false,
             )
         }
         Profile::Pci { attached } => (
@@ -873,6 +925,7 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::Spawn { hardened: true, .. }
             | Profile::NestedSyscall { hardened: true }
             | Profile::Smp { hardened: true }
+            | Profile::ApicIpi { hardened: true }
     ) && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
     {
         return Err("missing SMEP/SMAP evidence".into());
@@ -907,6 +960,9 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
             .and_then(|count| count.parse::<u64>().ok());
         return nested_syscall::verdict(after_ready, &exceptions, frames);
+    }
+    if let Profile::PciBar { attached } = profile {
+        return pci_bar::verdict(after_ready, &exceptions, attached);
     }
     if matches!(profile, Profile::Shell) {
         let frames = before_ready
@@ -1375,6 +1431,10 @@ mod tests {
         let four_cpus = Profile::Smp { hardened: false };
         assert!(hardware_bootstrap_verdict(four_cpus, smp, 4).is_ok());
         assert!(hardware_bootstrap_verdict(four_cpus, smp, 2).is_err());
+        let ipi = format!("{smp}BNIX_APIC_IPI_OK cpus=4 sent=3 ack=3 eoi=3 if=masked\n");
+        let apic = Profile::ApicIpi { hardened: false };
+        assert!(hardware_bootstrap_verdict(apic, &ipi, 4).is_ok());
+        assert!(hardware_bootstrap_verdict(apic, &ipi.replace("ack=3", "ack=2"), 4).is_err());
         let present = "BNIX_BOOT_OK\nBNIX_PCI_BOOTSTRAP bdf=00:06.0 vendor=1af4 device=1042 header=00 caps=1\n";
         let absent = "BNIX_BOOT_OK\nBNIX_PCI_BOOTSTRAP target=absent\n";
         assert!(hardware_bootstrap_verdict(Profile::Pci { attached: true }, present, 1).is_ok());

@@ -96,6 +96,12 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if option_env!("BNIX_PCI_BAR_TEST") == Some("1") {
+            // SAFETY: The one-vCPU test fixture exclusively owns the injected
+            // read-only device. Production has no configuration writes here.
+            unsafe { drivers::pci::probe_bar_sizing() };
+            arch::finish(true);
+        }
         if option_env!("BNIX_PCI_TEST") == Some("1") {
             drivers::pci::probe();
             arch::finish(true);

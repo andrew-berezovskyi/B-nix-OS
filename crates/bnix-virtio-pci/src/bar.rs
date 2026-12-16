@@ -129,3 +129,166 @@ pub fn decode(config: &[u8]) -> Result<[Assignment; BAR_COUNT], Error> {
     }
     Ok(assignments)
 }
+
+// Command contains PCI I/O decode, memory decode, and bus mastering.
+const DECODE_AND_MASTER: u16 = 7;
+const BUS_MASTER: u16 = 4;
+
+/// Configuration access for one exclusive, quiescent fixture endpoint.
+/// The owner provides a stable snapshot of this same function and must
+/// ensure that BAR sizing cannot interfere with firmware or another driver.
+pub trait SizingIo {
+    fn command(&mut self) -> u16;
+
+    /// Implement as a 16-bit command-register access, separate from status.
+    fn write_command(&mut self, value: u16);
+
+    fn bar_word(&mut self, slot: u8) -> u32;
+
+    fn write_bar_word(&mut self, slot: u8, value: u32);
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SizingError {
+    Layout(Error),
+    NoAssignedMemory,
+    BusMasterEnabled,
+    StaleSnapshot,
+    DisableFailed,
+    InvalidMask { slot: u8 },
+    InvalidExtent { slot: u8, error: Error },
+    BarRestore { slot: u8 },
+    CommandRestore,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryExtent {
+    pub assignment: MemoryAssignment,
+    pub bytes: u64,
+}
+
+/// Temporarily size assigned memory BARs with decode disabled. Restore and
+/// read back the exact BAR image before allowing the old command again.
+/// A BAR restore failure leaves decode disabled for operator recovery.
+/// Endpoints that already have bus mastering enabled require a separate
+/// quiescence protocol and are refused before any write.
+pub fn size_memory(
+    io: &mut impl SizingIo,
+    config: &[u8],
+) -> Result<[Option<MemoryExtent>; BAR_COUNT], SizingError> {
+    let assignments = decode(config).map_err(SizingError::Layout)?;
+    if !assignments
+        .iter()
+        .any(|entry| matches!(entry, Assignment::Memory(_)))
+    {
+        return Err(SizingError::NoAssignedMemory);
+    }
+    let mut original_words = [0; BAR_COUNT];
+    for (slot, value) in original_words.iter_mut().enumerate() {
+        let offset = BAR_START + slot * 4;
+        *value = u32::from_le_bytes(config[offset..offset + 4].try_into().unwrap());
+        if io.bar_word(slot as u8) != *value {
+            return Err(SizingError::StaleSnapshot);
+        }
+    }
+
+    let command = io.command();
+    if command & BUS_MASTER != 0 {
+        return Err(SizingError::BusMasterEnabled);
+    }
+    let disabled = command & !DECODE_AND_MASTER;
+    io.write_command(disabled);
+    if io.command() != disabled {
+        restore_command(io, command, disabled)?;
+        return Err(SizingError::DisableFailed);
+    }
+
+    let mut extents = [None; BAR_COUNT];
+    let result = (|| {
+        for (slot, assignment) in assignments.into_iter().enumerate() {
+            let Assignment::Memory(assignment) = assignment else {
+                continue;
+            };
+            let slot = slot as u8;
+            let (mask_lo, mask_hi) = probe_words(io, slot, assignment.width, &original_words)?;
+            let bytes = mask_bytes(
+                mask_lo,
+                mask_hi,
+                assignment.width,
+                original_words[usize::from(slot)],
+            )
+            .ok_or(SizingError::InvalidMask { slot })?;
+            assignment
+                .checked_aperture(bytes, 0..u64::MAX)
+                .map_err(|error| SizingError::InvalidExtent { slot, error })?;
+            extents[usize::from(slot)] = Some(MemoryExtent { assignment, bytes });
+        }
+        Ok(extents)
+    })();
+    if matches!(result, Err(SizingError::BarRestore { .. })) {
+        return result;
+    }
+    for (slot, original) in original_words.into_iter().enumerate() {
+        if io.bar_word(slot as u8) != original {
+            return Err(SizingError::BarRestore { slot: slot as u8 });
+        }
+    }
+    restore_command(io, command, disabled)?;
+    result
+}
+
+fn probe_words(
+    io: &mut impl SizingIo,
+    slot: u8,
+    width: Width,
+    original_words: &[u32; BAR_COUNT],
+) -> Result<(u32, u32), SizingError> {
+    io.write_bar_word(slot, u32::MAX);
+    if width == Width::Bits64 {
+        io.write_bar_word(slot + 1, u32::MAX);
+    }
+    let low = io.bar_word(slot);
+    let high = if width == Width::Bits64 {
+        io.bar_word(slot + 1)
+    } else {
+        0
+    };
+    // Restore both halves before any readback or re-enabling decode.
+    if width == Width::Bits64 {
+        io.write_bar_word(slot + 1, original_words[usize::from(slot + 1)]);
+    }
+    io.write_bar_word(slot, original_words[usize::from(slot)]);
+    if io.bar_word(slot) != original_words[usize::from(slot)] {
+        return Err(SizingError::BarRestore { slot });
+    }
+    if width == Width::Bits64 && io.bar_word(slot + 1) != original_words[usize::from(slot + 1)] {
+        return Err(SizingError::BarRestore { slot: slot + 1 });
+    }
+    Ok((low, high))
+}
+
+fn mask_bytes(low: u32, high: u32, width: Width, original: u32) -> Option<u64> {
+    if low & 15 != original & 15 {
+        return None;
+    }
+    let low = low & !15;
+    let bytes = match width {
+        Width::Bits32 if low != 0 => u64::from((!low).wrapping_add(1)),
+        Width::Bits32 => return None,
+        Width::Bits64 => (!(u64::from(high) << 32 | u64::from(low))).checked_add(1)?,
+    };
+    (bytes >= 16 && bytes.is_power_of_two()).then_some(bytes)
+}
+
+fn restore_command(
+    io: &mut impl SizingIo,
+    original: u16,
+    disabled: u16,
+) -> Result<(), SizingError> {
+    io.write_command(original);
+    if io.command() == original {
+        return Ok(());
+    }
+    io.write_command(disabled);
+    Err(SizingError::CommandRestore)
+}
