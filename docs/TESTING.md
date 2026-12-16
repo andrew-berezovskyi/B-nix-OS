@@ -38,6 +38,7 @@ cargo xtask test --suite extended-state
 cargo xtask test --suite nested-syscall
 cargo xtask test --suite pci
 cargo xtask test --suite smp
+cargo xtask test --suite apic-ipi
 cargo xtask test --suite shell
 cargo xtask test --suite scheduler
 cargo xtask test --suite wakeup
@@ -101,6 +102,8 @@ The `nested-syscall` suite runs on the same two CPU models. A private probe open
 The `pci` suite runs two single-BSP `qemu64` guests with a shared VM-test ISO and private OVMF VARS. One attaches a disposable 512-byte read-only raw image as a modern `virtio-blk-pci` function at `00:06.0`. It requires the guest to report `1af4:1042`, header type 0 and the capability-list bit. The control guest leaves that slot empty and requires the explicit absence marker. Both guests exit 33. The probe reads configuration dwords and restores the CF8 selector. Block transfers, BAR sizing, MMIO and DMA are outside this suite.
 
 The `smp` suite runs the common boot image at 1, 2 and 4 vCPUs on both `qemu64` and `max`, with 256 MiB and private OVMF VARS for each case. It requires one exact pre-readiness summary with the advertised CPU count, the matching number of completed AP workloads and guarded primary stacks, followed by QEMU exit 33. The guest checks each AP's LAPIC ID, stack, descriptors, active CR3 and interrupt state before counting it.
+
+The `apic-ipi` suite boots the dedicated fixed-vector image with 2 and 4 vCPUs on both CPU models. It requires the ordinary AP rendezvous and boot readiness, then an acknowledgement and verified local EOI from each AP. Each AP recognizes the hardware frame before acknowledging and returns to an interrupt-masked state. A kernel-only uncacheable mapping accesses xAPIC registers for this test. The ordinary release omits the IPI gate and handler. TLB invalidation and scheduler IPIs require separate tests.
 
 Portable graphics and storage fixtures continue to run separately from guest tests. Run `cargo test --locked -p bnix-render -p bnix-gui-protocol -p bnix-gpt` and build those packages for `x86_64-unknown-none`. The portable results cover reference pixel composition, damage, frame negotiation and read-only GPT parsing.
 

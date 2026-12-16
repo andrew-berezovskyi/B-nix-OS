@@ -46,6 +46,7 @@ fn dispatch() -> Result {
             vm::test_nested_syscall()?;
             vm::test_pci()?;
             vm::test_smp()?;
+            vm::test_apic_ipi()?;
             vm::test_shell()?;
             vm::test_scheduler()?;
             vm::test_wakeup()?;
@@ -71,6 +72,7 @@ fn dispatch() -> Result {
         ["test", "--suite", "extended-state"] => vm::test_extended_state(),
         ["test", "--suite", "nested-syscall"] => vm::test_nested_syscall(),
         ["test", "--suite", "smp"] => vm::test_smp(),
+        ["test", "--suite", "apic-ipi"] => vm::test_apic_ipi(),
         ["test", "--suite", "pci"] => vm::test_pci(),
         ["test", "--suite", "shell"] => vm::test_shell(),
         ["test", "--suite", "scheduler"] => vm::test_scheduler(),
@@ -83,7 +85,7 @@ fn dispatch() -> Result {
         ["test", "--suite", "ipc"] => vm::test_ipc(),
         ["test", "--suite", "spawn"] => vm::test_spawn(),
         ["test", "--suite", "spawn-args"] => vm::test_spawn_args(),
-        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|pci|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args]>".into()),
+        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|apic-ipi|pci|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args]>".into()),
     }
 }
 

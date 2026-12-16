@@ -202,7 +202,35 @@ impl Initramfs {
     }
 }
 
+#[cfg(feature = "vm-test")]
+pub(crate) struct BootMmioPage(u64);
+
+#[cfg(feature = "vm-test")]
+impl BootMmioPage {
+    pub(crate) fn physical(&self) -> u64 {
+        self.0
+    }
+}
+
 impl Info {
+    /// Admit a hardware-identified page outside allocator and firmware RAM.
+    /// An omitted region or firmware's explicit Reserved type is eligible.
+    #[cfg(feature = "vm-test")]
+    pub(crate) fn mmio_page(&self, physical: u64, physical_limit: u64) -> Option<BootMmioPage> {
+        let end = physical.checked_add(FRAME_BYTES)?;
+        if physical == 0 || !page_aligned(physical) || end > physical_limit {
+            return None;
+        }
+        let admitted = (0..self.map.count as usize).all(|index| {
+            let region = self
+                .map
+                .region(index)
+                .expect("validated immutable Limine entry");
+            region.base >= end || region.base + region.length <= physical || region.kind == 2
+        });
+        admitted.then_some(BootMmioPage(physical))
+    }
+
     pub fn stack_region(&self, rsp: u64) -> Option<(u64, u64)> {
         let stack = rsp.checked_sub(self.hhdm)?;
         // Limine owns the incoming stack in bootloader-reclaimable memory.

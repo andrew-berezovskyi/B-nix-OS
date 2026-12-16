@@ -45,6 +45,7 @@ pub enum Profile {
     Spawn { hardened: bool, args: bool },
     NestedSyscall { hardened: bool },
     Smp { hardened: bool },
+    ApicIpi { hardened: bool },
     Pci { attached: bool },
 }
 
@@ -75,6 +76,7 @@ impl Profile {
             Self::Spawn { args: true, .. } => "spawn-args",
             Self::NestedSyscall { .. } => "nested-syscall",
             Self::Smp { .. } => "smp",
+            Self::ApicIpi { .. } => "apic-ipi",
             Self::Pci { .. } => "pci",
         }
     }
@@ -128,6 +130,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_SPAWN_ARGS_TEST")
         .env_remove("BNIX_NESTED_SYSCALL_TEST")
         .env_remove("BNIX_PCI_TEST")
+        .env_remove("BNIX_APIC_IPI_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
@@ -182,6 +185,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::Pci { .. }) {
         cargo.env("BNIX_PCI_TEST", "1");
+    }
+    if matches!(profile, Profile::ApicIpi { .. }) {
+        cargo.env("BNIX_APIC_IPI_TEST", "1");
     }
     if let Profile::Lifecycle { syscall, .. } = profile {
         cargo.env(
@@ -610,6 +616,24 @@ pub fn test_pci() -> Result {
     test_case(absent, &iso, "pci-virtio-absent", 1, true, 256)
 }
 
+pub fn test_apic_ipi() -> Result {
+    let iso = image(Profile::ApicIpi { hardened: false })?;
+    for (cpu, hardened) in [("qemu64", false), ("max", true)] {
+        let profile = Profile::ApicIpi { hardened };
+        for cpus in [2, 4] {
+            test_case(
+                profile,
+                &iso,
+                &format!("apic-ipi-{cpu}-{cpus}vcpu"),
+                cpus,
+                true,
+                256,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn test_spawn_profiles(args: bool) -> Result {
     test_cpu_pair(
         Profile::Spawn {
@@ -658,7 +682,8 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         | Profile::Ipc { hardened: true }
         | Profile::Spawn { hardened: true, .. }
         | Profile::NestedSyscall { hardened: true }
-        | Profile::Smp { hardened: true } => "max",
+        | Profile::Smp { hardened: true }
+        | Profile::ApicIpi { hardened: true } => "max",
         Profile::User("address-spaces", _)
         | Profile::Native
         | Profile::Elf
@@ -754,6 +779,15 @@ fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Resul
                 "BNIX_SMP_ONLINE ",
                 format!("BNIX_SMP_ONLINE cpus={cpus} aps={aps} work={aps} guards={cpus}"),
                 true,
+            )
+        }
+        Profile::ApicIpi { hardened } => {
+            hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
+            let aps = cpus - 1;
+            (
+                "BNIX_APIC_IPI_OK ",
+                format!("BNIX_APIC_IPI_OK cpus={cpus} sent={aps} ack={aps} eoi={aps} if=masked"),
+                false,
             )
         }
         Profile::Pci { attached } => (
@@ -873,6 +907,7 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::Spawn { hardened: true, .. }
             | Profile::NestedSyscall { hardened: true }
             | Profile::Smp { hardened: true }
+            | Profile::ApicIpi { hardened: true }
     ) && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
     {
         return Err("missing SMEP/SMAP evidence".into());

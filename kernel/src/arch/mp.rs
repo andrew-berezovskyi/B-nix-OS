@@ -98,6 +98,8 @@ static STACKS: Storage<[[GuardedStack; STACKS_PER_AP]; AP_COUNT]> = Storage(Unsa
 static CPUS: Storage<[Cpu; AP_COUNT]> =
     Storage(UnsafeCell::new([const { Cpu::empty() }; AP_COUNT]));
 static IDT: Storage<[Gate; 32]> = Storage(UnsafeCell::new([Gate::MISSING; 32]));
+#[cfg(feature = "vm-test")]
+static PROBE_IDT: Storage<[Gate; 256]> = Storage(UnsafeCell::new([Gate::MISSING; 256]));
 
 unsafe extern "C" {
     fn bnix_mp_enter();
@@ -124,19 +126,29 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
     // SAFETY: No AP can observe the 32 entries until the BSP releases it. Any
     // AP exception stops only that CPU, using its own IST when required.
     unsafe {
-        *idt = core::array::from_fn(|vector| {
-            let ist = match vector {
-                8 => 1,
-                2 => 2,
-                18 => 3,
-                _ => 0,
-            };
-            Gate::interrupt(bnix_mp_stop, ist, 0)
-        });
+        *idt = core::array::from_fn(parked_gate);
     }
     let idtr = DescriptorPointer {
         limit: (size_of::<[Gate; 32]>() - 1) as u16,
         base: idt.addr() as u64,
+    };
+    #[cfg(feature = "vm-test")]
+    let idtr = if super::apic::ENABLED {
+        let probe = PROBE_IDT.0.get();
+        // SAFETY: The BSP finishes all gates before releasing any AP.
+        unsafe {
+            *probe = core::array::from_fn(parked_gate);
+            (*probe)[super::apic::VECTOR as usize] =
+                Gate::interrupt(super::apic::bnix_apic_probe_gate, 0, 0);
+            (*probe)[super::apic::SPURIOUS_VECTOR as usize] =
+                Gate::interrupt(super::apic::bnix_apic_spurious_gate, 0, 0);
+        }
+        DescriptorPointer {
+            limit: (size_of::<[Gate; 256]>() - 1) as u16,
+            base: probe.addr() as u64,
+        }
+    } else {
+        idtr
     };
     let stacks = guarded_stacks();
     for (ap_index, (slot, &lapic_id)) in boot
@@ -184,6 +196,16 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
         "BNIX_SMP_ONLINE cpus={count} aps={aps} work={aps} guards={count}"
     ));
     Ok(())
+}
+
+fn parked_gate(vector: usize) -> Gate {
+    let ist = match vector {
+        8 => 1,
+        2 => 2,
+        18 => 3,
+        _ => 0,
+    };
+    Gate::interrupt(bnix_mp_stop, ist, 0)
 }
 
 /// Populate independent per-CPU descriptors while the BSP owns the slot.
@@ -289,6 +311,10 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
             work.fetch_add(1, Ordering::Relaxed);
         }
         phase.store(READY, Ordering::Release);
+        #[cfg(feature = "vm-test")]
+        if super::apic::ENABLED {
+            super::apic::run_ap(lapic_id);
+        }
     } else {
         phase.store(FAILED, Ordering::Release);
     }
