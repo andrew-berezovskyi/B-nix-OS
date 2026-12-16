@@ -7,7 +7,7 @@ const CYCLES: usize = 1_000;
 
 global_asm!(
     include_str!("test.S"),
-    exit = const EXIT, write = const WRITE, console = const CONSOLE,
+    exit = const EXIT, sleep = const SLEEP, write = const WRITE, console = const CONSOLE,
     bad_handle = const BAD_HANDLE, bad_address = const BAD_ADDRESS,
     bad_argument = const BAD_ARGUMENT, not_implemented = const NOT_IMPLEMENTED,
     data = const DATA, cross = const CROSS, gap = const GAP,

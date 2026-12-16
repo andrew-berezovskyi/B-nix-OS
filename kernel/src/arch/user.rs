@@ -149,7 +149,7 @@ impl UserContinuation {
         }
         // SAFETY: The caller establishes processor ownership and the frame
         // validity. Assembly borrows these stable, kernel-owned objects until
-        // the next timer preemption or synchronous terminal outcome.
+        // a timer preemption, blocking syscall, or terminal outcome.
         unsafe { bnix_enter_scheduled(self.frame.as_mut_ptr(), &raw mut self.extended) };
     }
 }

@@ -29,7 +29,9 @@ fixture calls
     expect_write {gap}-2, 4, {bad_address}
     expect_write {data}, 257, {bad_argument}
     expect_write {data}, 1, {bad_handle}, 2
-    mov eax, 0xffffffff
+    /* VM-only sleep remains unavailable to the ordinary native syscall case. */
+    mov eax, {sleep}
+    mov edi, 1
     syscall
     cmp rax, {not_implemented}
     jne .Lnative_failure
@@ -69,7 +71,9 @@ bnix_native_ud_end:
 
 fixture bad_stack
     movabs rsp, 0x0000800000000000
-    mov eax, 0xffffffff
+    /* VM-only sleep remains unavailable to the ordinary native syscall case. */
+    mov eax, {sleep}
+    mov edi, 1
     syscall
     ud2
 bnix_native_bad_stack_end:

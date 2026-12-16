@@ -29,6 +29,8 @@ mod scheduler;
 #[cfg(feature = "vm-test")]
 pub(crate) mod shell_test;
 #[cfg(feature = "vm-test")]
+pub(crate) mod sleep_test;
+#[cfg(feature = "vm-test")]
 pub(crate) mod test;
 #[cfg(feature = "vm-test")]
 #[expect(
@@ -89,6 +91,8 @@ struct Context<'space, 'kernel> {
     outcome: Cell<Option<Outcome>>,
     #[cfg(feature = "vm-test")]
     preemptible: bool,
+    #[cfg(feature = "vm-test")]
+    sleep_until: Cell<Option<u64>>,
 }
 
 static ACTIVE: AtomicPtr<Context<'static, 'static>> = AtomicPtr::new(null_mut());
@@ -115,6 +119,8 @@ fn run(space: &AddressSpace<'_>, entry: u64, stack: u64) -> Result<Outcome, Erro
         outcome: Cell::new(None),
         #[cfg(feature = "vm-test")]
         preemptible: false,
+        #[cfg(feature = "vm-test")]
+        sleep_until: Cell::new(None),
     };
     let pointer = (&raw const context)
         .cast_mut()
@@ -210,17 +216,43 @@ fn write(space: &AddressSpace<'_>, handle: u64, address: u64, count: u64) -> i64
     }
 }
 
-/// Return true to terminate the current process and resume its owner.
-pub(crate) fn dispatch(frame: &mut Frame) -> bool {
+pub(crate) enum Disposition {
+    Resume = 0,
+    Terminate = 1,
+    #[cfg(feature = "vm-test")]
+    Park = 2,
+}
+
+#[cfg(feature = "vm-test")]
+const SLEEP: u64 = 2;
+
+pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
     with_context(|context| {
         if !context.space.valid_return(frame.ip, frame.sp) {
             context.outcome.set(Some(Outcome::InvalidReturn));
-            return true;
+            return Disposition::Terminate;
         }
         frame.rax = match frame.rax {
             EXIT => {
                 context.outcome.set(Some(Outcome::Exited(frame.rdi as u32)));
-                return true;
+                return Disposition::Terminate;
+            }
+            #[cfg(feature = "vm-test")]
+            SLEEP if context.preemptible && option_env!("BNIX_SLEEP_TEST") == Some("1") => {
+                const MAX_TICKS: u64 = 32;
+                match (1..=MAX_TICKS)
+                    .contains(&frame.rdi)
+                    .then(|| arch::timer::scheduled_ticks().checked_add(frame.rdi))
+                    .flatten()
+                {
+                    Some(deadline) => {
+                        context.sleep_until.set(Some(deadline));
+                        frame.rax = 0;
+                        frame.enable_preemptible_return();
+                        return Disposition::Park;
+                    }
+                    None => BAD_ARGUMENT,
+                }
             }
             WRITE => write(context.space, frame.rdi, frame.rsi, frame.rdx),
             _ => NOT_IMPLEMENTED,
@@ -229,7 +261,7 @@ pub(crate) fn dispatch(frame: &mut Frame) -> bool {
         if context.preemptible {
             frame.enable_preemptible_return();
         }
-        false
+        Disposition::Resume
     })
     .expect("native syscall without a process")
 }
@@ -277,10 +309,17 @@ pub(crate) fn boot_init(
 }
 
 #[cfg(feature = "vm-test")]
-fn run_slice(
+enum Slice {
+    Preempted,
+    Terminated(Outcome),
+    Sleep(u64),
+}
+
+#[cfg(feature = "vm-test")]
+fn run_scheduled(
     space: &AddressSpace<'_>,
     continuation: &mut user::UserContinuation,
-) -> Result<Option<Outcome>, Error> {
+) -> Result<Slice, Error> {
     let (ip, sp) = continuation.ip_sp();
     if !paging::interrupts_disabled() || !space.valid_return(ip, sp) {
         return Err(Error::InvalidAddress);
@@ -289,6 +328,7 @@ fn run_slice(
         space,
         outcome: Cell::new(None),
         preemptible: true,
+        sleep_until: Cell::new(None),
     };
     let pointer = (&raw const context)
         .cast_mut()
@@ -297,10 +337,28 @@ fn run_slice(
         .compare_exchange(null_mut(), pointer, Ordering::AcqRel, Ordering::Acquire)
         .map_err(|_| Error::Control("a native process already owns the BSP"))?;
     // SAFETY: The continuation belongs exclusively to the validated space.
-    // The BSP and SYSCALL handlers keep interrupts disabled. Only a CPL3 IRQ0
-    // can suspend this slice, and native faults/exits return to this same owner.
+    // The BSP and SYSCALL handlers keep interrupts disabled. CPL3 IRQ0 and
+    // reviewed blocking syscalls may suspend a slice. Faults and exits
+    // resume this same owner without retaining its published context.
     let result = unsafe { space.with_active(|| continuation.run()) };
     ACTIVE.store(null_mut(), Ordering::Release);
     result?;
-    Ok(context.outcome.take())
+    Ok(match (context.outcome.take(), context.sleep_until.take()) {
+        (Some(outcome), None) => Slice::Terminated(outcome),
+        (None, Some(deadline)) => Slice::Sleep(deadline),
+        (None, None) => Slice::Preempted,
+        (Some(_), Some(_)) => return Err(Error::Control("ambiguous scheduled outcome")),
+    })
+}
+
+#[cfg(feature = "vm-test")]
+fn run_slice(
+    space: &AddressSpace<'_>,
+    continuation: &mut user::UserContinuation,
+) -> Result<Option<Outcome>, Error> {
+    match run_scheduled(space, continuation)? {
+        Slice::Preempted => Ok(None),
+        Slice::Terminated(outcome) => Ok(Some(outcome)),
+        Slice::Sleep(_) => Err(Error::Control("unexpected sleep outside the sleep profile")),
+    }
 }
