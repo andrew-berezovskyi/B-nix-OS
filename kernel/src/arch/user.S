@@ -4,7 +4,30 @@
 .Luser_host_rsp:
     .quad 0
 
+/* The fresh FXSAVE64 image starts with masked exceptions and empty x87 tags.
+   All physical x87 and XMM data slots are zero, including empty x87 entries. */
+.section .rodata
+.balign 16
+.Luser_fx_initial:
+    .word 0x037f
+    .zero 22
+    .long 0x1f80
+    .zero 484
+
 .section .text
+.macro save_base msr, offset
+    mov ecx, \msr
+    rdmsr
+    mov [rsp + \offset], eax
+    mov [rsp + \offset + 4], edx
+.endm
+
+.macro load_base msr, offset
+    mov ecx, \msr
+    mov eax, [rsp + \offset]
+    mov edx, [rsp + \offset + 4]
+    wrmsr
+.endm
 .global bnix_enter_user
 bnix_enter_user:
     /* Save the SysV callee-saved state on the current BSP stack. */
@@ -14,15 +37,37 @@ bnix_enter_user:
     push r13
     push r14
     push r15
+    /* Save the aligned FXSAVE64 area and both visible selectors/hidden bases
+       on the kernel stack. Only the transition itself uses FP or TLS state. */
+    sub rsp, 536
     mov [rip + .Luser_host_rsp], rsp
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    fxsave64 [rsp]
+    mov word ptr [rsp + 528], fs
+    mov word ptr [rsp + 530], gs
+    save_base 0xc0000100, 512
+    save_base 0xc0000101, 520
+    /* FNINIT also clears pointers on CPUs where FXRSTOR can skip FIP/FDP. */
+    fninit
+    fxrstor64 [rip + .Luser_fx_initial]
+    xor eax, eax
+    xor edx, edx
+    mov fs, ax
+    mov gs, ax
+    mov ecx, 0xc0000100
+    wrmsr
+    inc ecx
+    wrmsr
 
     /* IRETQ frame: SS, RSP, RFLAGS (IF and IOPL clear), CS, RIP. */
     push 0x1b
-    push rsi
+    push r13
     push 2
     push 0x23
-    push rdi
-    mov rdi, rdx
+    push r12
+    mov rdi, r14
     xor eax, eax
     xor ebx, ebx
     xor ecx, ecx
@@ -63,6 +108,13 @@ bnix_resume_user_host:
     mov ss, ax
     mov ds, ax
     mov es, ax
+    fninit
+    fxrstor64 [rsp]
+    mov fs, word ptr [rsp + 528]
+    mov gs, word ptr [rsp + 530]
+    load_base 0xc0000100, 512
+    load_base 0xc0000101, 520
+    add rsp, 536
     pop r15
     pop r14
     pop r13

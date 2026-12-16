@@ -67,6 +67,7 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     ));
     memory::paging::space::probe(&tables, &mut frames)
         .unwrap_or_else(|error| panic!("address space probe: {error:?}"));
+    arch::user::init_extended_state(cpu.fsgsbase);
     arch::syscall::init();
     // SAFETY: The kernel root preserves the reserved module at its original
     // HHDM address in supervisor read-only NX pages with no writable alias.
@@ -86,6 +87,10 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if option_env!("BNIX_EXTENDED_TEST") == Some("1") {
+            process::extended_test::run(&tables, &mut frames, cpu.fsgsbase);
+            arch::finish(true);
+        }
         if option_env!("BNIX_ELF_TEST") == Some("1") {
             process::elf::test::run(&tables, &mut frames);
             arch::finish(true);
