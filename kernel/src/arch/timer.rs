@@ -59,7 +59,25 @@ impl PreemptionTimer {
         BNIX_PIT_TICKS.load(Ordering::Relaxed)
     }
 
-    /// Only the scheduler exposes IF in its CPL3 continuations.
+    /// Sleep while the ready queue is empty. The caller owns scheduling state
+    /// and checks that queue with interrupts masked before invoking this.
+    pub(crate) fn idle_until_tick(&self) -> u64 {
+        assert!(super::paging::interrupts_disabled());
+        let before = self.ticks();
+        loop {
+            // SAFETY: This BSP timer owner has initialized the IDT/PIC and
+            // unmasked IRQ0 only. STI defers recognition until HLT, so an
+            // already pending timer is serviced without missing wakeup.
+            // CLI restores masked IRQs before examining scheduler state.
+            unsafe { asm!("sti", "hlt", "cli") };
+            let now = self.ticks();
+            if now != before {
+                return now;
+            }
+        }
+    }
+
+    /// Arm IRQ0 while the BSP remains masked. User slices and idle sleep control IF.
     pub(crate) fn unmask() -> Self {
         assert!(super::paging::interrupts_disabled());
         let divisor = 2386_u16.to_le_bytes(); // Approximately 500 Hz.

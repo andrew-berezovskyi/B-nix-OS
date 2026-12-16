@@ -30,6 +30,12 @@ mod scheduler;
 pub(crate) mod shell_test;
 #[cfg(feature = "vm-test")]
 pub(crate) mod test;
+#[cfg(feature = "vm-test")]
+#[expect(
+    dead_code,
+    reason = "only deadlines are wired into the early scheduler profile"
+)]
+mod wait_queue;
 
 #[cfg(feature = "vm-test")]
 const CODE: u64 = 0x0040_0000;
