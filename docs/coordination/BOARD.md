@@ -19,7 +19,8 @@ The starting baseline is `0d2d8b7`. M0â€“M2 are verified. M3 is in progress. M4â
 | K-308 | 02 | VERIFIED PRODUCTION SLICE | Scheduler-owned init at `edaf1fc` verified in normal `qemu64` and `max` images. |
 | K-309 | 02 | VERIFIED VM SLICE | Scheduler-owned VM processes, allocated IDs, parent-only reaping and orphan adoption at `646eeaf`. Worker and QA verified both CPU models. |
 | K-310 | 02 | VERIFIED VM SLICE | `c876913` parks a real Ring 3 parent and returns two child statuses; guest and independent QA passed both CPU models. |
-| K-311 | 02 | IN PROGRESS | Real blocking COM1 read through the selected native syscall. The host supplies bytes after the guest confirms it parked. |
+| K-311 | 02 | VERIFIED WORKER SLICE | Real blocking COM1 read at `444d5b2`. Worker and QA sent bytes only after the guest confirmed parking. Independent QA also verified the bounded no-input failure path. |
+| K-312 | 02 | IN PROGRESS | Authorized one-message IPC with a user sender and receiver, bounded copies, and preserved data on rejection. |
 | I-303 | 01 | VERIFIED COMPONENT | Bounded PID/reap policy at `f2ddc5c`; three host tests and a bare-metal compile passed. |
 | I-302 | 01 | VERIFIED VM SLICE | Native runtime and `/bin/shell -c` run through the existing ELF64 loader. QEMU checked five actual exits and exact frame recovery at `606b892`. |
 | P-403 / P-404 | 04 | VERIFIED COMPONENT | Read-only VirtIO block wire contract and split-ring ownership policy. Eight host tests at `a283f99` include 65,536 completion cycles. Native PCI and DMA remain open. |
@@ -34,10 +35,12 @@ The starting baseline is `0d2d8b7`. M0â€“M2 are verified. M3 is in progress. M4â
 | A-503 | 05 | VERIFIED COMPONENT | Terminal stream decoding at `82a8886` with bounded state and allowlisted terminal controls. Four host tests passed. |
 | A-504 | 05 | VERIFIED COMPONENT | UTF-8 text buffer `2fceec2` passed four host cases. Filesystem and UI integration are open. |
 | A-505 | 05 | VERIFIED COMPONENT | Versioned settings format with compositor-aligned scale range at `53f447c`. Four host tests passed, with no disk persistence yet. |
+| A-506 | 05 | CHECKPOINTED | Bounded lexical path normalization at `b3bfe6a`. It does not establish VFS or authorization semantics. |
 | D-508 / D-509 | 03 | VERIFIED COMPONENT | Window damage and rational output scaling at `770eb5e`; 22 renderer cases passed. |
 | Q-601 / Q-602 | 06 | VERIFIED REVIEW | Independent clean builds, memory-high, extended state and corrected scheduler VM evidence. QA handoff at `767a648`. |
 | Q-603 / Q-605 | 06 | VERIFIED REVIEW | Independent GUI and VirtIO boundary cases, exact idle wake replay, and an M3 acceptance matrix at `685a46c`. |
 | Q-606 / Q-607 | 06 | VERIFIED REVIEW | Direct sleep, ordinary syscall and two exact normal image replays at `8228d01`. |
 | Q-608 through Q-610 | 06 | VERIFIED REVIEW | Boot sample statistics and independent two-CPU lifecycle/wait reviews through `d9a96a3`. No timing benchmark is claimed. |
+| Q-611 | 06 | VERIFIED REVIEW | Independent two-CPU serial-input replay and no-input deadline case at `428b7ed`. |
 
 Next, wire resumable per-thread state and the K-302 queue to the BSP timer, then verify real preemption and independent processes. Platform's next eligible integration is the first real VirtIO storage read through the portable block interface after M3 acceptance. Desktop can design bounded surface descriptors independently before the M5 entry gate. Keep native integration behind the corresponding milestone requirements.
