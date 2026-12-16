@@ -64,6 +64,7 @@ pub enum Profile {
     ApWake { hardened: bool },
     ApOwner { hardened: bool },
     ApSyscall { hardened: bool },
+    ApElf { hardened: bool },
     SmpLock { hardened: bool },
     Pci { attached: bool },
     PciHotplug { attached: bool },
@@ -118,6 +119,7 @@ impl Profile {
             Self::ApWake { .. } => "ap-wake",
             Self::ApOwner { .. } => "ap-owner",
             Self::ApSyscall { .. } => "ap-syscall",
+            Self::ApElf { .. } => "ap-elf",
             Self::SmpLock { .. } => "smp-lock",
             Self::Pci { .. } => "pci",
             Self::PciHotplug { .. } => "pci-hotplug",
@@ -208,6 +210,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_AP_WAKE_TEST")
         .env_remove("BNIX_AP_OWNERS_TEST")
         .env_remove("BNIX_AP_SYSCALL_TEST")
+        .env_remove("BNIX_AP_ELF_TEST")
         .env_remove("BNIX_SMP_LOCK_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
@@ -347,6 +350,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::ApSyscall { .. }) {
         cargo.env("BNIX_AP_SYSCALL_TEST", "1");
+    }
+    if matches!(profile, Profile::ApElf { .. }) {
+        cargo.env("BNIX_AP_ELF_TEST", "1");
     }
     if matches!(profile, Profile::SmpLock { .. }) {
         cargo.env("BNIX_SMP_LOCK_TEST", "1");
@@ -1008,6 +1014,13 @@ pub fn test_ap_syscall() -> Result {
     )
 }
 
+pub fn test_ap_elf() -> Result {
+    test_apic_pair(
+        Profile::ApElf { hardened: false },
+        Profile::ApElf { hardened: true },
+    )
+}
+
 pub fn test_vfs() -> Result {
     test_cpu_pair(
         Profile::Vfs { hardened: false },
@@ -1120,6 +1133,7 @@ fn test_case_with_disk(
         | Profile::ApWake { hardened: true }
         | Profile::ApOwner { hardened: true }
         | Profile::ApSyscall { hardened: true }
+        | Profile::ApElf { hardened: true }
         | Profile::Vfs { hardened: true }
         | Profile::SmpLock { hardened: true }
         | Profile::ScopedMmio { hardened: true } => "max",
@@ -1373,6 +1387,20 @@ fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Resul
     let (prefix, expected, before_ready) = match profile {
         Profile::Smp { .. } => {
             let aps = cpus.checked_sub(1).ok_or("invalid SMP profile CPU count")?;
+            const REGISTRY: &str = "BNIX_CPU_REGISTRY_OK ";
+            let expected = format!(
+                "{REGISTRY}cpus={cpus} bsp_slot=0 registered={cpus} ap_rsp0={aps} native_owners=1"
+            );
+            let mut registered = serial.lines().filter(|line| line.starts_with(REGISTRY));
+            let (before_online, _) = serial
+                .split_once("BNIX_SMP_ONLINE ")
+                .ok_or("missing SMP online evidence")?;
+            if registered.next() != Some(expected.as_str())
+                || registered.next().is_some()
+                || !before_online.lines().any(|line| line == expected)
+            {
+                return Err(format!("missing ordered CPU registry evidence {expected:?}").into());
+            }
             (
                 "BNIX_SMP_ONLINE ",
                 format!("BNIX_SMP_ONLINE cpus={cpus} aps={aps} work={aps} guards={cpus}"),
@@ -1463,6 +1491,14 @@ fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Resul
             (
                 "BNIX_AP_SYSCALL_OK ",
                 format!("BNIX_AP_SYSCALL_OK cpus={cpus} aps={aps} calls={calls} returns={aps} overlap={overlap} fs=preserved gs=preserved xmm=preserved roots=restored frames=restored"),
+                false,
+            )
+        }
+        Profile::ApElf { hardened } => {
+            hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
+            (
+                "BNIX_AP_ELF_OK ",
+                format!("BNIX_AP_ELF_OK cpus={cpus} ap_slot=1 elf=/bin/shell exit=23 if=masked root=restored frames=restored"),
                 false,
             )
         }
@@ -1611,6 +1647,7 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::ApWake { hardened: true }
             | Profile::ApOwner { hardened: true }
             | Profile::ApSyscall { hardened: true }
+            | Profile::ApElf { hardened: true }
             | Profile::Vfs { hardened: true }
             | Profile::SmpLock { hardened: true }
             | Profile::ScopedMmio { hardened: true }
@@ -2159,7 +2196,10 @@ mod tests {
 
     #[test]
     fn hardware_profiles_require_matching_guest_diagnostics() {
-        let smp = "BNIX_SMP_ONLINE cpus=4 aps=3 work=3 guards=4\nBNIX_BOOT_OK\n";
+        let smp = concat!(
+            "BNIX_CPU_REGISTRY_OK cpus=4 bsp_slot=0 registered=4 ap_rsp0=3 native_owners=1\n",
+            "BNIX_SMP_ONLINE cpus=4 aps=3 work=3 guards=4\nBNIX_BOOT_OK\n",
+        );
         let four_cpus = Profile::Smp { hardened: false };
         assert!(hardware_bootstrap_verdict(four_cpus, smp, 4).is_ok());
         assert!(hardware_bootstrap_verdict(four_cpus, smp, 2).is_err());

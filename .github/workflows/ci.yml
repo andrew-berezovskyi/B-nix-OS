@@ -25,7 +25,7 @@ jobs:
       - name: Install host tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential binutils ca-certificates curl ovmf qemu-system-x86 xorriso
+          sudo apt-get install -y --no-install-recommends build-essential binutils ca-certificates curl ovmf qemu-system-x86 qemu-utils xorriso
           rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy --target x86_64-unknown-none
       - name: Verify the pinned Cargo lockfile
         run: bash tools/qa/check-lock.sh
@@ -53,6 +53,17 @@ jobs:
         run: cargo xtask test
       - name: Physical memory above 4 GiB
         run: cargo xtask test --suite memory-high
+      - name: Native storage checkpoint interruption and recovery
+        run: |
+          scratch=$(mktemp -d)
+          export evidence="$PWD/target/bnix/root-crash-evidence.tar"
+          trap '(cd "$scratch" && find . -type f \( -name "*.log" -o -name "*.jsonl" \) -print0 | tar --null -T - -cf "$evidence")' EXIT
+          python3 tools/qa/virtio_root_crash.py --prepare-dir "$scratch/media"
+          python3 tools/qa/virtio_root_crash.py \
+            --commit-iso "$scratch/media/commit.iso" \
+            --reopen-iso "$scratch/media/reopen.iso" \
+            --initial "$scratch/media/initial.raw" \
+            --run-dir "$scratch/matrix" | tee target/bnix/root-crash.result.txt
       - name: Upload build and QEMU evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -64,6 +75,7 @@ jobs:
             target/bnix/**/*.result.txt
             target/bnix/**/readelf.txt
             target/bnix/artifact-sha256.txt
+            target/bnix/root-crash-evidence.tar
             target/bnix/normal/bnix.iso
             target/bnix/normal/initramfs.bnix
             target/bnix/normal/cargo/x86_64-unknown-none/release/bnix-kernel

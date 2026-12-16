@@ -51,7 +51,10 @@ cp kernel/src/arch/tlb_shootdown/state.rs "$scheduler_dir/tlb_state.rs"
 printf 'mod tlb_state;\n' > "$scheduler_dir/tlb_harness.rs"
 rustc --edition 2024 --test -D warnings "$scheduler_dir/tlb_harness.rs" -o "$scheduler_dir/tlb-tests"
 "$scheduler_dir/tlb-tests"
+rustc --edition 2024 --test -D warnings kernel/src/arch/mp/registry.rs -o "$scheduler_dir/cpu-registry-tests"
+"$scheduler_dir/cpu-registry-tests"
 bash tools/qa/compare-images.test.sh
 bash tools/qa/portable-boundaries.sh . .
 python3 -m unittest discover -s tools/qa -p test_boot_summary.py
 python3 -m unittest discover -s tools/qa -p test_pci_hotplug.py
+python3 -m unittest discover -s tools/qa -p test_durability_nbd.py
