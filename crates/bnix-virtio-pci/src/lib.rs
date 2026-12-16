@@ -5,6 +5,8 @@
 
 use core::ops::Range;
 
+pub mod registers;
+
 const CONFIG_BYTES: usize = 256;
 const VIRTIO_VENDOR: u16 = 0x1af4;
 const VENDOR_CAPABILITY: u8 = 9;

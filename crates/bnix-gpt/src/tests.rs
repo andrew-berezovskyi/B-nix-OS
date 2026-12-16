@@ -152,7 +152,7 @@ fn rejects_corrupt_and_out_of_bounds_headers() {
         );
     }
     assert_eq!(Geometry::new(511, 4096), Err(Error::Geometry));
-    assert_eq!(Geometry::new(512, 1), Err(Error::Geometry));
+    assert_eq!(Geometry::new(512, 0), Err(Error::Geometry));
 }
 
 #[test]
@@ -344,4 +344,129 @@ fn discovery_stops_before_reads_without_sufficient_buffers() {
     );
     assert_eq!(disk.reads.len(), 1);
     assert_eq!(disk.reads[0], 1..2);
+}
+
+use block::{
+    TransferError,
+    partition::{Error as ViewError, PartitionDevice},
+};
+use core::cell::Cell;
+
+fn partition(first_lba: u64, last_lba: u64) -> Partition {
+    Partition {
+        slot: 1,
+        type_guid: [1; 16],
+        unique_guid: [2; 16],
+        first_lba,
+        last_lba,
+        attributes: 0,
+    }
+}
+
+#[test]
+fn partition_view_translates_first_and_last_sectors_without_escaping() {
+    let mut disk = FixtureDevice::new();
+    disk.bytes[100 * 512..101 * 512].fill(0xa1);
+    disk.bytes[102 * 512..103 * 512].fill(0xcb);
+    let mut view = PartitionDevice::new(&mut disk, partition(100, 102)).unwrap();
+    assert_eq!(view.geometry(), Geometry::new(512, 3).unwrap());
+    let mut buffer = [0; 512];
+    assert_eq!(view.read_blocks(0..1, &mut buffer), Ok(512));
+    assert_eq!(buffer, [0xa1; 512]);
+    assert_eq!(view.read_blocks(2..3, &mut buffer), Ok(512));
+    assert_eq!(buffer, [0xcb; 512]);
+    assert_eq!(
+        view.read_blocks(2..4, &mut buffer),
+        Err(ViewError::ReadRange)
+    );
+    assert_eq!(view.read_blocks(0..0, &mut []), Err(ViewError::ReadRange));
+    assert_eq!(
+        view.read_blocks(0..1, &mut [0; 511]),
+        Err(ViewError::BufferLength)
+    );
+    assert_eq!(
+        view.read_blocks(0..1, &mut [0; 513]),
+        Err(ViewError::BufferLength)
+    );
+    assert_eq!(disk.reads, [100..101, 102..103]);
+}
+
+#[test]
+fn partition_view_rejects_invalid_extents_and_retains_parent_errors() {
+    let mut disk = FixtureDevice::new();
+    assert!(matches!(
+        PartitionDevice::new(&mut disk, partition(18, 17)),
+        Err(ViewError::PartitionRange)
+    ));
+    assert!(matches!(
+        PartitionDevice::new(&mut disk, partition(1023, 1024)),
+        Err(ViewError::PartitionRange)
+    ));
+
+    disk.fail_at = Some(100);
+    let mut view = PartitionDevice::new(&mut disk, partition(100, 100)).unwrap();
+    assert_eq!(
+        view.read_blocks(0..1, &mut [0; 512]),
+        Err(ViewError::Transfer(TransferError::Read(9)))
+    );
+    disk.fail_at = None;
+    disk.short_at = Some(100);
+    let mut view = PartitionDevice::new(&mut disk, partition(100, 100)).unwrap();
+    assert_eq!(view.geometry().block_count(), 1);
+    assert_eq!(
+        view.read_blocks(0..1, &mut [0; 512]),
+        Err(ViewError::Transfer(TransferError::ReadLength {
+            expected: 512,
+            actual: 511
+        }))
+    );
+    assert_eq!(
+        discover(&mut view, &mut [0; 512], &mut [], &mut []).err(),
+        Some(DiscoveryError::Geometry)
+    );
+    assert_eq!(disk.reads, [100..101, 100..101]);
+}
+
+struct SparseDisk<'a> {
+    geometry: &'a Cell<Geometry>,
+    reads: std::vec::Vec<Range<u64>>,
+}
+
+impl BlockDevice for SparseDisk<'_> {
+    type Error = u8;
+
+    fn geometry(&self) -> Geometry {
+        self.geometry.get()
+    }
+
+    fn read_blocks(&mut self, lbas: Range<u64>, bytes: &mut [u8]) -> Result<usize, u8> {
+        self.reads.push(lbas);
+        bytes.fill(0);
+        Ok(bytes.len())
+    }
+}
+
+#[test]
+fn partition_view_handles_high_lbas_overflow_and_geometry_changes() {
+    let geometry = Cell::new(Geometry::new(4096, u64::MAX).unwrap());
+    let mut disk = SparseDisk {
+        geometry: &geometry,
+        reads: std::vec::Vec::new(),
+    };
+    let mut view = PartitionDevice::new(&mut disk, partition(u64::MAX - 4, u64::MAX - 1)).unwrap();
+    assert_eq!(view.read_blocks(3..4, &mut [0; 4096]), Ok(4096));
+    geometry.set(Geometry::new(512, u64::MAX).unwrap());
+    assert_eq!(
+        view.read_blocks(0..1, &mut [0; 4096]),
+        Err(ViewError::GeometryChanged)
+    );
+    assert_eq!(disk.reads.len(), 1);
+    assert_eq!(disk.reads[0], (u64::MAX - 1)..u64::MAX);
+
+    let mut view = PartitionDevice::new(&mut disk, partition(0, u64::MAX - 1)).unwrap();
+    assert_eq!(
+        view.read_blocks(0..u64::MAX, &mut []),
+        Err(ViewError::BufferLength)
+    );
+    assert_eq!(disk.reads.len(), 1);
 }
