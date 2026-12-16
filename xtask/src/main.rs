@@ -50,11 +50,13 @@ fn dispatch() -> Result {
             vm::test_scoped_mmio()?;
             vm::test_virtio_mmio()?;
             vm::test_virtio_read()?;
+            vm::test_virtio_gpt()?;
             vm::test_smp()?;
             vm::test_smp_lock()?;
             vm::test_apic_ipi()?;
             vm::test_apic_tlb()?;
             vm::test_ap_ring3()?;
+            vm::test_ap_queue()?;
             vm::test_shell()?;
             vm::test_scheduler()?;
             vm::test_wakeup()?;
@@ -84,6 +86,7 @@ fn dispatch() -> Result {
         ["test", "--suite", "apic-ipi"] => vm::test_apic_ipi(),
         ["test", "--suite", "apic-tlb"] => vm::test_apic_tlb(),
         ["test", "--suite", "ap-ring3"] => vm::test_ap_ring3(),
+        ["test", "--suite", "ap-queue"] => vm::test_ap_queue(),
         ["test", "--suite", "pci"] => vm::test_pci(),
         ["test", "--suite", "pci-hotplug"] => vm::test_pci_hotplug(),
         ["test", "--suite", "pci-assign"] => vm::test_pci_assign(),
@@ -102,7 +105,7 @@ fn dispatch() -> Result {
         ["test", "--suite", "ipc"] => vm::test_ipc(),
         ["test", "--suite", "spawn"] => vm::test_spawn(),
         ["test", "--suite", "spawn-args"] => vm::test_spawn_args(),
-        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|apic-ipi|apic-tlb|ap-ring3|scoped-mmio|pci|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args]>".into()),
+        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|apic-ipi|apic-tlb|ap-ring3|ap-queue|scoped-mmio|pci|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args]>".into()),
     }
 }
 
