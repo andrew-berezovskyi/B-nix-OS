@@ -70,7 +70,9 @@ The starting baseline is `0d2d8b7`. M0–M3 are verified. Native M4 work and lat
 | P-415 / P-416 | 04 / 06 | VERIFIED VM SLICE | The cold probe refused OVMF-enabled bus mastering. `224ccb7` uses a separate late QMP attachment and verifies restoration of 32-bit and 64-bit unassigned BARs, plus the absence case. |
 | P-417 / P-418 | 04 | VERIFIED VM SLICE | `1b7199a` verifies restored BAR assignments in QEMU with the firmware's low and above-4-GiB windows. Closing the non-prefetchable window refuses assignment. |
 | K-404 | 02 | VERIFIED VM SLICE | `dcc46e5` proves genuine contention and known-checksum shared writes on 2/4 vCPUs, and tests restoration of each CPU's interrupt state. |
-| P-419 | 02 / 04 | IN PROGRESS | Scoped checked UC/NX MMIO lease and common-register validation with device decode enabled only within the lease. |
+| P-419 | 02 / 04 | VERIFIED VM SLICE | `bf5d7df` reads live VirtIO common registers through a checked UC/NX MMIO lease, verifies reset and restores BAR and kernel frame state. |
+| P-420 | 01 / 04 | IN PROGRESS | Known-sector read with a temporary three-BAR-page mapping, explicit DMA32 ownership and bounded reset. Keep probe-only code on its work branch until positive and absent guests pass. |
+| D-515 | 03 | VERIFIED COMPONENT | `e2cc5b8` adds a bounded software cursor and clipped old/new scene damage with an odd-stride reference test. |
 | A-509 | 05 | VERIFIED COMPONENT | `3bbf764` verifies bounded Files pane navigation with confirmed directory opens. No VFS or GUI wiring is implied. |
 
 Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kernel share the scoped MMIO contract for the first live VirtIO register reads. Desktop and Apps can continue verifying the software scene and application data models while the M4 gate is open.
