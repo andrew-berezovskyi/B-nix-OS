@@ -7,13 +7,12 @@ use bnix_initramfs::crc32;
 
 use super::{Result, pci_hotplug};
 
-const SECTOR: usize = 512;
+pub(super) const SECTOR: usize = 512;
 const SECTORS: usize = 4096;
 const BACKUP: usize = SECTORS - 1;
 const ARRAY_BYTES: usize = 128 * 128;
 const ARRAY_SECTORS: usize = ARRAY_BYTES / SECTOR;
 const PRIMARY_ARRAY: usize = 2;
-const BACKUP_ARRAY: usize = BACKUP - ARRAY_SECTORS;
 const FIRST: u64 = 64;
 const LAST: u64 = 255;
 const RELATIVE: usize = 7;
@@ -76,43 +75,7 @@ pub(super) fn verdict(lines: &[&str], exceptions: &[&str], copies: Copies) -> Re
 }
 
 fn image_bytes(copies: Copies) -> Vec<u8> {
-    let mut disk = vec![0; SECTOR * SECTORS];
-    let mbr = &mut disk[446..462];
-    mbr[1..4].copy_from_slice(&[0, 2, 0]);
-    mbr[4] = 0xee;
-    mbr[5..8].fill(0xff);
-    put_u32(mbr, 8, 1);
-    put_u32(mbr, 12, BACKUP as u32);
-    disk[510..512].copy_from_slice(&[0x55, 0xaa]);
-
-    let mut entries = [0; ARRAY_BYTES];
-    entries[..16].copy_from_slice(&TYPE_GUID);
-    let mut partition_guid = DISK_GUID;
-    partition_guid[0] = 1;
-    entries[16..32].copy_from_slice(&partition_guid);
-    put_u64(&mut entries, 32, FIRST);
-    put_u64(&mut entries, 40, LAST);
-    let entries_crc = crc32(&entries);
-    for (header_lba, peer_lba, array_lba) in [(1, BACKUP, PRIMARY_ARRAY), (BACKUP, 1, BACKUP_ARRAY)]
-    {
-        let header = &mut disk[header_lba * SECTOR..(header_lba + 1) * SECTOR];
-        header[..8].copy_from_slice(b"EFI PART");
-        put_u32(header, 8, 0x0001_0000);
-        put_u32(header, 12, 92);
-        put_u64(header, 24, header_lba as u64);
-        put_u64(header, 32, peer_lba as u64);
-        put_u64(header, 40, (PRIMARY_ARRAY + ARRAY_SECTORS) as u64);
-        put_u64(header, 48, (BACKUP_ARRAY - 1) as u64);
-        header[56..72].copy_from_slice(&DISK_GUID);
-        put_u64(header, 72, array_lba as u64);
-        put_u32(header, 80, 128);
-        put_u32(header, 84, 128);
-        put_u32(header, 88, entries_crc);
-        let header_crc = crc32(&header[..92]);
-        put_u32(header, 16, header_crc);
-        let array_start = array_lba * SECTOR;
-        disk[array_start..array_start + ARRAY_BYTES].copy_from_slice(&entries);
-    }
+    let mut disk = partitioned_image(SECTORS, FIRST, LAST, DISK_GUID, TYPE_GUID);
     let data_start = (FIRST as usize + RELATIVE) * SECTOR;
     for (index, byte) in disk[data_start..data_start + SECTOR].iter_mut().enumerate() {
         *byte = (index as u8).wrapping_mul(37).wrapping_add(0xa7);
@@ -126,7 +89,56 @@ fn image_bytes(copies: Copies) -> Vec<u8> {
     disk
 }
 
-fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+pub(super) fn partitioned_image(
+    sectors: usize,
+    first: u64,
+    last: u64,
+    disk_guid: [u8; 16],
+    type_guid: [u8; 16],
+) -> Vec<u8> {
+    let backup = sectors - 1;
+    let backup_array = backup - ARRAY_SECTORS;
+    let mut disk = vec![0; SECTOR * sectors];
+    let mbr = &mut disk[446..462];
+    mbr[1..4].copy_from_slice(&[0, 2, 0]);
+    mbr[4] = 0xee;
+    mbr[5..8].fill(0xff);
+    put_u32(mbr, 8, 1);
+    put_u32(mbr, 12, backup as u32);
+    disk[510..512].copy_from_slice(&[0x55, 0xaa]);
+
+    let mut entries = [0; ARRAY_BYTES];
+    entries[..16].copy_from_slice(&type_guid);
+    let mut partition_guid = disk_guid;
+    partition_guid[0] = 1;
+    entries[16..32].copy_from_slice(&partition_guid);
+    put_u64(&mut entries, 32, first);
+    put_u64(&mut entries, 40, last);
+    let entries_crc = crc32(&entries);
+    for (header_lba, peer_lba, array_lba) in [(1, backup, PRIMARY_ARRAY), (backup, 1, backup_array)]
+    {
+        let header = &mut disk[header_lba * SECTOR..(header_lba + 1) * SECTOR];
+        header[..8].copy_from_slice(b"EFI PART");
+        put_u32(header, 8, 0x0001_0000);
+        put_u32(header, 12, 92);
+        put_u64(header, 24, header_lba as u64);
+        put_u64(header, 32, peer_lba as u64);
+        put_u64(header, 40, (PRIMARY_ARRAY + ARRAY_SECTORS) as u64);
+        put_u64(header, 48, (backup_array - 1) as u64);
+        header[56..72].copy_from_slice(&disk_guid);
+        put_u64(header, 72, array_lba as u64);
+        put_u32(header, 80, 128);
+        put_u32(header, 84, 128);
+        put_u32(header, 88, entries_crc);
+        let header_crc = crc32(&header[..92]);
+        put_u32(header, 16, header_crc);
+        let array_start = array_lba * SECTOR;
+        disk[array_start..array_start + ARRAY_BYTES].copy_from_slice(&entries);
+    }
+    disk
+}
+
+pub(super) fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 

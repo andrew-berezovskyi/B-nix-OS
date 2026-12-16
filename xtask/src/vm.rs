@@ -17,6 +17,7 @@ pub(crate) mod production;
 mod sleep;
 mod spawn;
 mod spawn_args;
+mod virtio_fat32;
 mod virtio_gpt;
 mod wait;
 mod wakeup;
@@ -59,6 +60,7 @@ pub enum Profile {
     VirtioMmio,
     VirtioRead { attached: bool },
     VirtioGpt(virtio_gpt::Copies),
+    VirtioFat32 { corrupt: bool },
     ScopedMmio { hardened: bool },
 }
 
@@ -100,6 +102,7 @@ impl Profile {
             Self::VirtioMmio => "virtio-mmio",
             Self::VirtioRead { .. } => "virtio-read",
             Self::VirtioGpt(_) => "virtio-gpt",
+            Self::VirtioFat32 { .. } => "virtio-fat32",
             Self::ScopedMmio { .. } => "scoped-mmio",
         }
     }
@@ -158,6 +161,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_VIRTIO_MMIO_TEST")
         .env_remove("BNIX_VIRTIO_READ_TEST")
         .env_remove("BNIX_VIRTIO_GPT_TEST")
+        .env_remove("BNIX_VIRTIO_FAT32_TEST")
         .env_remove("BNIX_SCOPED_MMIO_TEST")
         .env_remove("BNIX_APIC_IPI_TEST")
         .env_remove("BNIX_APIC_TLB_TEST")
@@ -233,6 +237,12 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if let Profile::VirtioGpt(copies) = profile {
         cargo.env("BNIX_VIRTIO_GPT_TEST", copies.name());
+    }
+    if let Profile::VirtioFat32 { corrupt } = profile {
+        cargo.env(
+            "BNIX_VIRTIO_FAT32_TEST",
+            if corrupt { "corrupt" } else { "valid" },
+        );
     }
     if matches!(profile, Profile::ScopedMmio { .. }) {
         cargo.env("BNIX_SCOPED_MMIO_TEST", "1");
@@ -727,6 +737,18 @@ pub fn test_virtio_gpt() -> Result {
     Ok(())
 }
 
+pub fn test_virtio_fat32() -> Result {
+    for (corrupt, name) in [
+        (false, "virtio-fat32-valid"),
+        (true, "virtio-fat32-corrupt"),
+    ] {
+        let profile = Profile::VirtioFat32 { corrupt };
+        let iso = image(profile)?;
+        test_case(profile, &iso, name, 1, true, 256)?;
+    }
+    Ok(())
+}
+
 pub fn test_scoped_mmio() -> Result {
     test_cpu_pair(
         Profile::ScopedMmio { hardened: false },
@@ -857,12 +879,14 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
             | Profile::VirtioMmio
             | Profile::VirtioRead { .. }
             | Profile::VirtioGpt(_)
+            | Profile::VirtioFat32 { .. }
     ) {
         let reserve = match profile {
             Profile::PciAssign { open: true }
             | Profile::VirtioMmio
             | Profile::VirtioRead { .. }
-            | Profile::VirtioGpt(_) => ",mem-reserve=1M,pref64-reserve=1M",
+            | Profile::VirtioGpt(_)
+            | Profile::VirtioFat32 { .. } => ",mem-reserve=1M,pref64-reserve=1M",
             Profile::PciAssign { open: false } => ",mem-reserve=0,pref64-reserve=0",
             _ => "",
         };
@@ -876,9 +900,12 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
             | Profile::VirtioMmio
             | Profile::VirtioRead { attached: true }
             | Profile::VirtioGpt(_)
+            | Profile::VirtioFat32 { .. }
     ) {
         let disk = output.join("virtio-probe.raw");
-        if let Profile::VirtioGpt(copies) = profile {
+        if let Profile::VirtioFat32 { corrupt } = profile {
+            virtio_fat32::write_image(&disk, corrupt)?;
+        } else if let Profile::VirtioGpt(copies) = profile {
             virtio_gpt::write_image(&disk, copies)?;
         } else if matches!(profile, Profile::VirtioRead { .. }) {
             pci_hotplug::write_readonly_probe_image(&disk)?;
@@ -904,6 +931,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
             | Profile::VirtioMmio
             | Profile::VirtioRead { attached: true }
             | Profile::VirtioGpt(_)
+            | Profile::VirtioFat32 { .. }
     ) {
         let endpoint = pci_hotplug::Endpoint::create()?;
         qemu.args(["-qmp", &endpoint.qemu_argument()]);
@@ -933,7 +961,10 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
             &serial_path,
             matches!(
                 profile,
-                Profile::VirtioMmio | Profile::VirtioRead { .. } | Profile::VirtioGpt(_)
+                Profile::VirtioMmio
+                    | Profile::VirtioRead { .. }
+                    | Profile::VirtioGpt(_)
+                    | Profile::VirtioFat32 { .. }
             ),
         ) {
             Ok(pci_hotplug::AttachReply::Confirmed) => {}
@@ -1243,6 +1274,9 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     }
     if let Profile::VirtioGpt(copies) = profile {
         return virtio_gpt::verdict(after_ready, &exceptions, copies);
+    }
+    if let Profile::VirtioFat32 { corrupt } = profile {
+        return virtio_fat32::verdict(after_ready, &exceptions, corrupt);
     }
     if matches!(profile, Profile::Shell) {
         let frames = before_ready

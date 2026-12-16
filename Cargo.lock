@@ -19,6 +19,13 @@ name = "bnix-elf"
 version = "0.1.0"
 
 [[package]]
+name = "bnix-fat32"
+version = "0.1.0"
+dependencies = [
+ "bnix-gpt",
+]
+
+[[package]]
 name = "bnix-files-path"
 version = "0.1.0"
 
@@ -46,6 +53,7 @@ name = "bnix-kernel"
 version = "2.0.0-dev"
 dependencies = [
  "bnix-elf",
+ "bnix-fat32",
  "bnix-gpt",
  "bnix-initramfs",
  "bnix-lifecycle",
