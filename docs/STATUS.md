@@ -41,6 +41,8 @@ Clean archive `bf5d7df` passed all 227 host cases and 91 distinct QEMU cases plu
 
 The clean builds matched the ISO SHA-256 `71e9ecb9a49ec41d1c4a264e1230642981f25277fa781f3b85693ebb4bf2ba`, initramfs `9950113d473766911fffd19dad50e49cca1a390c21de846fc9b4e82bf862189b`, and kernel ELF `942979a55c872a1e98c65d9150b41e2253f532287fed93d701e7b209df5e383a`. The next storage task uses a separate DMA fixture for a known LBA. There is no native disk I/O or VFS acceptance in this wave.
 
+The integrated `a0d1c9c` AP Ring 3 profile passed four QEMU cases (`qemu64` and `max` at 2/4 vCPUs). Each consumed a private user-stack witness, used the AP's guarded RSP0, restored the AP kernel root and recovered the process frames. Both ordinary interactive images passed afterward. Commands and serial evidence are indexed by `target/bnix/team-m4-ap-ring3.log`.
+
 ## Workspace lockfile regression
 
 P-410 added a path dependency from `bnix-virtio-pci` to `bnix-virtio-block`. Integration regenerated `Cargo.lock`, but the specialist branch retained the previous dependency graph, so `a4954de` and `81aa6de` failed the host CI step with Cargo exit 101. Platform repaired the missing edge at `926520e` without changing package versions. Independent QA checked 16 captured local and remote refs representing 12 unique snapshots. Only the two captured platform tips failed; the repaired snapshot passed on pinned Cargo 1.88.0. The platform worker also replayed its complete locked CI host step from an archive. [Failed GitHub Actions run](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49895823109) · [QA evidence](coordination/agents/06-qa.md)

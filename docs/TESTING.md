@@ -44,6 +44,7 @@ cargo xtask test --suite smp
 cargo xtask test --suite smp-lock
 cargo xtask test --suite apic-ipi
 cargo xtask test --suite apic-tlb
+cargo xtask test --suite ap-ring3
 cargo xtask test --suite scoped-mmio
 cargo xtask test --suite shell
 cargo xtask test --suite scheduler
@@ -118,6 +119,8 @@ The `smp-lock` suite requires every AP to observe genuine contention against a B
 The `apic-ipi` suite boots the dedicated fixed-vector image with 2 and 4 vCPUs on both CPU models. It requires the ordinary AP rendezvous and boot readiness, then an acknowledgement and verified local EOI from each AP. Each AP recognizes the hardware frame before acknowledging and returns to an interrupt-masked state. A kernel-only uncacheable mapping accesses xAPIC registers for this test. The ordinary release omits the IPI gate and handler. TLB invalidation and scheduler IPIs require separate tests.
 
 The `apic-tlb` suite uses the same two CPU models and vCPU counts. The BSP retains both physical frames while APs warm a fixed kernel test address. After the BSP replaces the mapping, each AP observes the old sentinel, invalidates that specific virtual address and observes the new sentinel. Every AP must acknowledge before the BSP releases either frame. The frame counts must match the starting baseline. General-purpose shootdown and concurrent production address-space changes remain outside this profile.
+
+The `ap-ring3` suite uses 2 and 4 vCPUs on both CPU models. One AP enters CPL3 with a private root and writes a witness to its user stack. Its DPL3 test gate validates the hardware frame on the AP's independent guarded RSP0. The BSP checks the witness after the AP restores its kernel root and then recovers all process frames. The probe uses a private completion gate. Scheduling and production syscalls on APs remain separate work.
 
 The `scoped-mmio` suite maps the BSP's hardware-identified xAPIC page and reads its local APIC identity through a supervisor RW/NX UC alias. The probe checks the leaf and revokes the alias before freeing its three private paging-structure frames. Both one-vCPU QEMU guests must report exact frame recovery. The kernel worker also verified that the same image refused the mapping on both two-vCPU CPU profiles.
 
