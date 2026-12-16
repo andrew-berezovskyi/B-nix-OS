@@ -140,3 +140,24 @@ pub(super) fn virtio_mmio_verdict(lines: &[&str], exceptions: &[&str]) -> Result
     }
     Err(format!("missing exact VirtIO MMIO and cleanup evidence {expected:?}").into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_real_device_registers_and_scoped_cleanup_evidence() {
+        let ready = "BNIX_PCI_HOTPLUG_READY bridge=00:06.0 bus=01 target=01:00.0";
+        let report = "BNIX_VIRTIO_MMIO bdf=01:00.0 vendor=1af4 device=1042 queues=1 size=8 version1=1 status=0 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+        assert!(virtio_mmio_verdict(&[ready, report], &[]).is_ok());
+        assert!(virtio_mmio_verdict(&[report, ready], &[]).is_err());
+        assert!(virtio_mmio_verdict(&[ready, report, report], &[]).is_err());
+        for (valid, invalid) in [
+            ("size=8", "size=256"),
+            ("frames_restored=1", "frames_restored=0"),
+            ("status=0", "status=1"),
+        ] {
+            assert!(virtio_mmio_verdict(&[ready, &report.replace(valid, invalid)], &[]).is_err());
+        }
+    }
+}

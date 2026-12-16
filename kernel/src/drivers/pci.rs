@@ -3,6 +3,11 @@
 #[cfg(not(test))]
 use core::arch::asm;
 
+#[cfg(all(not(test), feature = "vm-test"))]
+#[path = "pci_mmio.rs"]
+mod mmio;
+#[cfg(all(not(test), feature = "vm-test"))]
+pub(crate) use mmio::probe_hotplug_virtio_mmio;
 const ENABLE: u32 = 1 << 31;
 const NO_VENDOR: u16 = 0xffff;
 const MULTIFUNCTION: u8 = 1 << 7;
@@ -343,12 +348,79 @@ pub(crate) unsafe fn probe_hotplug_bar_assignment() {
 
 #[cfg(all(not(test), feature = "vm-test"))]
 unsafe fn probe_hotplug_bar(assign: bool) {
-    use crate::arch::{paging::interrupts_disabled, serial, timer::PreemptionTimer};
-    use bnix_virtio_pci::{
-        bar::{Width, assignment, size_unassigned_memory},
-        bridge,
-    };
+    use crate::arch::serial;
+    use bnix_virtio_pci::bar::{Width, assignment, size_unassigned_memory};
 
+    // SAFETY: The caller owns the isolated late-insertion fixture.
+    let (bus, fixture) = unsafe { wait_hotplug(assign) };
+    let Some(mut fixture) = fixture else {
+        if assign {
+            serial::line(format_args!(
+                "BNIX_PCI_HOTPLUG_ASSIGNED target=absent bus={bus:02x}"
+            ));
+        } else {
+            serial::line(format_args!(
+                "BNIX_PCI_HOTPLUG_SIZED target=absent bus={bus:02x}"
+            ));
+        }
+        return;
+    };
+    let mut config = SizingConfig {
+        io: &mut fixture.io,
+        address: fixture.address,
+    };
+    let sized = size_unassigned_memory(&mut config, &fixture.snapshot)
+        .unwrap_or_else(|error| panic!("PCI hotplug BAR sizing: {error:?}"));
+    if let Some(windows) = fixture.windows {
+        let placements =
+            assignment::verify_temporary(&mut config, &fixture.snapshot, sized, windows);
+        drop(fixture);
+        print_hotplug_assignment(bus, placements);
+        return;
+    }
+    drop(fixture);
+    let mut memory32 = 0;
+    let mut memory64 = 0;
+    for (slot, extent) in sized.iter().enumerate() {
+        let Some(extent) = extent else { continue };
+        let width = match extent.width {
+            Width::Bits32 => {
+                memory32 += 1;
+                32
+            }
+            Width::Bits64 => {
+                memory64 += 1;
+                64
+            }
+        };
+        serial::line(format_args!(
+            "BNIX_PCI_HOTPLUG_BAR slot={slot} width={width} bytes={}",
+            extent.bytes
+        ));
+    }
+    assert!(
+        memory32 > 0 && memory64 > 0,
+        "expected both memory BAR widths"
+    );
+    serial::line(format_args!(
+        "BNIX_PCI_HOTPLUG_SIZED bdf={bus:02x}:00.0 memory32={memory32} memory64={memory64} restored=1 unassigned=1"
+    ));
+}
+
+#[cfg(all(not(test), feature = "vm-test"))]
+struct HotplugFixture {
+    io: Mechanism1,
+    address: Bdf,
+    snapshot: [u8; 256],
+    windows: Option<bnix_virtio_pci::bridge::MemoryWindows>,
+}
+
+/// # Safety
+/// Same exclusive one-BSP late-QMP fixture contract as the public probes.
+#[cfg(all(not(test), feature = "vm-test"))]
+unsafe fn wait_hotplug(assign: bool) -> (u8, Option<HotplugFixture>) {
+    use crate::arch::{paging::interrupts_disabled, serial, timer::PreemptionTimer};
+    use bnix_virtio_pci::bridge;
     const ROOT_PORT: u32 = 0x000c_1b36;
     const MODERN_BLOCK: u32 = 0x1042_1af4;
     const WAIT_TICKS: u64 = 1_000;
@@ -421,7 +493,7 @@ unsafe fn probe_hotplug_bar(assign: bool) {
         let identity = io.read(address, 0);
         if identity as u16 != NO_VENDOR {
             assert_eq!(identity, MODERN_BLOCK, "unexpected PCI hotplug endpoint");
-            let mut snapshot = [0; 40];
+            let mut snapshot = [0; 256];
             for (index, dword) in snapshot.chunks_exact_mut(4).enumerate() {
                 dword.copy_from_slice(&io.read(address, (index * 4) as u8).to_le_bytes());
             }
@@ -430,54 +502,16 @@ unsafe fn probe_hotplug_bar(assign: bool) {
                 0,
                 "PCI hotplug endpoint requires capability list"
             );
-            let mut config = SizingConfig {
-                io: &mut io,
-                address,
-            };
-            let sized = size_unassigned_memory(&mut config, &snapshot);
-            let placements = match (windows, &sized) {
-                (Some(windows), Ok(sized)) => Some(assignment::verify_temporary(
-                    &mut config,
-                    &snapshot,
-                    *sized,
-                    windows,
-                )),
-                _ => None,
-            };
-            drop(io);
             drop(timer);
-            let sized = sized.unwrap_or_else(|error| panic!("PCI hotplug BAR sizing: {error:?}"));
-            if let Some(placements) = placements {
-                print_hotplug_assignment(bus, placements);
-                return;
-            }
-            let mut memory32 = 0;
-            let mut memory64 = 0;
-            for (slot, extent) in sized.iter().enumerate() {
-                let Some(extent) = extent else { continue };
-                let width = match extent.width {
-                    Width::Bits32 => {
-                        memory32 += 1;
-                        32
-                    }
-                    Width::Bits64 => {
-                        memory64 += 1;
-                        64
-                    }
-                };
-                serial::line(format_args!(
-                    "BNIX_PCI_HOTPLUG_BAR slot={slot} width={width} bytes={}",
-                    extent.bytes
-                ));
-            }
-            assert!(
-                memory32 > 0 && memory64 > 0,
-                "expected both memory BAR widths"
+            return (
+                bus,
+                Some(HotplugFixture {
+                    io,
+                    address,
+                    snapshot,
+                    windows,
+                }),
             );
-            serial::line(format_args!(
-                "BNIX_PCI_HOTPLUG_SIZED bdf={bus:02x}:00.0 memory32={memory32} memory64={memory64} restored=1 unassigned=1"
-            ));
-            return;
         }
         drop(io);
         if timer.ticks().wrapping_sub(start) >= WAIT_TICKS {
@@ -486,15 +520,7 @@ unsafe fn probe_hotplug_bar(assign: bool) {
         timer.idle_until_tick();
     }
     drop(timer);
-    if assign {
-        serial::line(format_args!(
-            "BNIX_PCI_HOTPLUG_ASSIGNED target=absent bus={bus:02x}"
-        ));
-    } else {
-        serial::line(format_args!(
-            "BNIX_PCI_HOTPLUG_SIZED target=absent bus={bus:02x}"
-        ));
-    }
+    (bus, None)
 }
 
 #[cfg(all(not(test), feature = "vm-test"))]

@@ -300,6 +300,7 @@ impl BarIo for Bus {
         self.trace.push(Access::Read16(offset));
         match offset {
             0x112 => Ok(1),
+            0x116 => Ok(0),
             0x118 => Ok(self.queue_size),
             0x11c => Ok(self.queue_enable),
             0x11e => Ok(self.notify_offset),
@@ -312,6 +313,8 @@ impl BarIo for Bus {
         self.trace.push(Access::Read32(offset));
         match offset {
             0x120..=0x134 => Ok(self.ring_words[(offset as usize - 0x120) / 4]),
+            0x100 => Ok(self.selector),
+            0x104 if self.mode == 3 => Err(()),
             0x104 if self.selector == 0 => Ok(self.offered_low),
             0x104 if self.selector == 1 => Ok(1),
             0x300 if self.mode == 1 && self.reads_of_generation == 1 => Ok(2048),
@@ -327,7 +330,11 @@ impl BarIo for Bus {
     fn write_u8(&mut self, bar: u8, offset: u64, value: u8) -> Result<(), ()> {
         assert_eq!((bar, offset), (1, 0x114));
         self.trace.push(Access::Write8(offset, value));
-        self.status = value;
+        self.status = if self.mode == 4 && value == 0 {
+            0x40
+        } else {
+            value
+        };
         Ok(())
     }
 
@@ -934,6 +941,7 @@ struct SizingFixture {
     initial: [u32; 6],
     masks: [u32; 6],
     reject_disable: bool,
+    allow_temporary_memory: bool,
     reject_restore: Option<u8>,
     reject_assignment: Option<u8>,
     events: std::vec::Vec<SizingEvent>,
@@ -949,6 +957,7 @@ impl SizingFixture {
             initial: SIZED_WORDS,
             masks: [0, 0xffff_f000, 0, 0, 0xffff_c00c, u32::MAX],
             reject_disable: false,
+            allow_temporary_memory: false,
             reject_restore: None,
             reject_assignment: None,
             events: std::vec::Vec::new(),
@@ -963,7 +972,7 @@ impl SizingIo for SizingFixture {
 
     fn write_command(&mut self, value: u16) {
         self.events.push(SizingEvent::WriteCommand(value));
-        if value & 7 != 0 {
+        if value & 7 != 0 && !self.allow_temporary_memory {
             assert_eq!(self.words, self.initial, "decode would cover damaged BARs");
         }
         if !self.reject_disable || value & 7 != 0 {
@@ -1377,4 +1386,115 @@ fn restores_after_partial_64_bit_assignment_readback_failure() {
             .contains(&SizingEvent::WriteBar(1, 0x8000_0000))
     );
     assert!(fixture.events.contains(&SizingEvent::WriteBar(1, 0)));
+}
+
+#[test]
+fn temporary_memory_decode_closes_and_restores_bars_even_when_operation_fails() {
+    use SizingEvent::*;
+    let words = [0, 0, 0, 0, 12, 0];
+    let mut fixture = unassigned_fixture(words);
+    fixture.allow_temporary_memory = true;
+    let mut sizes = [None; 6];
+    sizes[1] = Some(MemoryBarSize {
+        width: Width::Bits32,
+        prefetchable: false,
+        bytes: 4096,
+    });
+    let bridge =
+        crate::bridge::decode(&bridge_fixture(7, [0x8000_8000, 0x0001_0001, 0xc0, 0xc0])).unwrap();
+    let result = assignment::with_temporary(
+        &mut fixture,
+        &assigned(words),
+        sizes,
+        bridge,
+        |lease, ranges| {
+            assert_eq!(ranges[1].unwrap().base, 0x8000_0000);
+            lease.with_decode(|| Err::<(), _>("probe failed"))
+        },
+    );
+    assert_eq!(result, Ok(Ok(Err("probe failed"))));
+    assert_eq!(fixture.words, words);
+    assert_eq!(fixture.command, 0);
+    assert_eq!(
+        fixture.events,
+        [
+            WriteBar(1, 0x8000_0000),
+            WriteCommand(2),
+            WriteCommand(0),
+            WriteBar(1, 0)
+        ]
+    );
+}
+
+#[test]
+fn common_probe_verifies_widths_and_restores_selector_before_reset() {
+    use crate::common_probe;
+    use Access::*;
+    let registers = Registers::new(Transport::discover(&valid(), BARS).unwrap()).unwrap();
+    let mut bus = Bus::new(0);
+    bus.queue_size = 8;
+    let observed =
+        common_probe::inspect(&mut bus, registers.common, 1.try_into().unwrap()).unwrap();
+    assert_eq!(
+        (
+            observed.queues,
+            observed.queue_size,
+            observed.feature_page_one
+        ),
+        (1, 8, 1)
+    );
+    assert_eq!(
+        bus.trace,
+        [
+            Read8(0x114),
+            Read16(0x112),
+            Read16(0x116),
+            Read16(0x118),
+            Read16(0x11c),
+            Read32(0x100),
+            Write32(0x100, 1),
+            Read32(0x104),
+            Write32(0x100, 0),
+            Read32(0x100),
+            Write8(0x114, 0),
+            Read8(0x114)
+        ]
+    );
+}
+
+#[test]
+fn common_probe_closes_selector_and_resets_after_failure_with_bounded_polling() {
+    use crate::common_probe;
+    use Access::*;
+    let registers = Registers::new(Transport::discover(&valid(), BARS).unwrap()).unwrap();
+    let mut bus = Bus::new(3);
+    assert_eq!(
+        common_probe::inspect(&mut bus, registers.common, 2.try_into().unwrap()),
+        Err(common_probe::Error::Bus(()))
+    );
+    assert_eq!(
+        &bus.trace[bus.trace.len() - 4..],
+        [
+            Write32(0x100, 0),
+            Read32(0x100),
+            Write8(0x114, 0),
+            Read8(0x114)
+        ]
+    );
+    let mut bus = Bus::new(4);
+    assert_eq!(
+        common_probe::inspect(&mut bus, registers.common, 2.try_into().unwrap()),
+        Err(common_probe::Error::ResetTimeout)
+    );
+    assert_eq!(
+        &bus.trace[bus.trace.len() - 3..],
+        [Write8(0x114, 0), Read8(0x114), Read8(0x114)]
+    );
+    let mut bus = Bus::new(0);
+    bus.status = 15;
+    assert_eq!(
+        common_probe::inspect(&mut bus, registers.common, 1.try_into().unwrap()),
+        Err(common_probe::Error::InitialStatus(15))
+    );
+    assert_eq!(bus.trace, [Read8(0x114)]);
 }

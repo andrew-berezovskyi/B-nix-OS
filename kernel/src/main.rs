@@ -96,6 +96,12 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if option_env!("BNIX_VIRTIO_MMIO_TEST") == Some("1") {
+            // SAFETY: The dedicated one-BSP VM owns the late-inserted device
+            // and its bridge apertures through the probe's decode lifetime.
+            unsafe { drivers::pci::probe_hotplug_virtio_mmio(&mut tables, &mut frames) };
+            arch::finish(true);
+        }
         if option_env!("BNIX_PCI_ASSIGN_TEST") == Some("1") {
             // SAFETY: This single-BSP QEMU fixture sets aside a dedicated
             // bridge aperture and inserts only the unclaimed test endpoint.

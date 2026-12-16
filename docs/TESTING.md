@@ -39,6 +39,7 @@ cargo xtask test --suite nested-syscall
 cargo xtask test --suite pci
 cargo xtask test --suite pci-hotplug
 cargo xtask test --suite pci-assign
+cargo xtask test --suite virtio-mmio
 cargo xtask test --suite smp
 cargo xtask test --suite smp-lock
 cargo xtask test --suite apic-ipi
@@ -119,6 +120,8 @@ The `apic-ipi` suite boots the dedicated fixed-vector image with 2 and 4 vCPUs o
 The `apic-tlb` suite uses the same two CPU models and vCPU counts. The BSP retains both physical frames while APs warm a fixed kernel test address. After the BSP replaces the mapping, each AP observes the old sentinel, invalidates that specific virtual address and observes the new sentinel. Every AP must acknowledge before the BSP releases either frame. The frame counts must match the starting baseline. General-purpose shootdown and concurrent production address-space changes remain outside this profile.
 
 The `scoped-mmio` suite maps the BSP's hardware-identified xAPIC page and reads its local APIC identity through a supervisor RW/NX UC alias. The probe checks the leaf and revokes the alias before freeing its three private paging-structure frames. Both one-vCPU QEMU guests must report exact frame recovery. The kernel worker also verified that the same image refused the mapping on both two-vCPU CPU profiles.
+
+The `virtio-mmio` suite maps the late-attached device's common capability through the checked supervisor MMIO lease. The guest verifies one queue of size 8 and the `VERSION_1` feature, restores the selector, verifies a bounded reset, disables memory decoding, revokes the mapping and restores the original BARs and free-frame count. Bus mastering stays off throughout this probe. It never submits a VirtIO request.
 
 Portable graphics and storage fixtures continue to run separately from guest tests. Run `cargo test --locked -p bnix-render -p bnix-gui-protocol -p bnix-gpt` and build those packages for `x86_64-unknown-none`. The portable results cover reference pixel composition, damage, frame negotiation and read-only GPT parsing.
 

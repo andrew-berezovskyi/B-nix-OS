@@ -47,6 +47,8 @@ fn dispatch() -> Result {
             vm::test_pci()?;
             vm::test_pci_hotplug()?;
             vm::test_pci_assign()?;
+            vm::test_scoped_mmio()?;
+            vm::test_virtio_mmio()?;
             vm::test_smp()?;
             vm::test_smp_lock()?;
             vm::test_apic_ipi()?;
