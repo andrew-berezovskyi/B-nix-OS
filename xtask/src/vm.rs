@@ -54,6 +54,7 @@ pub enum Profile {
     PciHotplug { attached: bool },
     PciAssign { open: bool },
     VirtioMmio,
+    VirtioRead { attached: bool },
     ScopedMmio { hardened: bool },
 }
 
@@ -91,6 +92,7 @@ impl Profile {
             Self::PciHotplug { .. } => "pci-hotplug",
             Self::PciAssign { .. } => "pci-assign",
             Self::VirtioMmio => "virtio-mmio",
+            Self::VirtioRead { .. } => "virtio-read",
             Self::ScopedMmio { .. } => "scoped-mmio",
         }
     }
@@ -147,6 +149,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_PCI_HOTPLUG_TEST")
         .env_remove("BNIX_PCI_ASSIGN_TEST")
         .env_remove("BNIX_VIRTIO_MMIO_TEST")
+        .env_remove("BNIX_VIRTIO_READ_TEST")
         .env_remove("BNIX_SCOPED_MMIO_TEST")
         .env_remove("BNIX_APIC_IPI_TEST")
         .env_remove("BNIX_APIC_TLB_TEST")
@@ -214,6 +217,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::VirtioMmio) {
         cargo.env("BNIX_VIRTIO_MMIO_TEST", "1");
+    }
+    if matches!(profile, Profile::VirtioRead { .. }) {
+        cargo.env("BNIX_VIRTIO_READ_TEST", "1");
     }
     if matches!(profile, Profile::ScopedMmio { .. }) {
         cargo.env("BNIX_SCOPED_MMIO_TEST", "1");
@@ -676,6 +682,14 @@ pub fn test_virtio_mmio() -> Result {
     test_case(profile, &iso, "virtio-mmio", 1, true, 256)
 }
 
+pub fn test_virtio_read() -> Result {
+    let present = Profile::VirtioRead { attached: true };
+    let absent = Profile::VirtioRead { attached: false };
+    let iso = image(present)?;
+    test_case(present, &iso, "virtio-read-present", 1, true, 256)?;
+    test_case(absent, &iso, "virtio-read-absent", 1, true, 256)
+}
+
 pub fn test_scoped_mmio() -> Result {
     test_cpu_pair(
         Profile::ScopedMmio { hardened: false },
@@ -785,12 +799,15 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
     let mut qemu = qemu(iso, &vars, memory, cpus, vga, cpu);
     if matches!(
         profile,
-        Profile::PciHotplug { .. } | Profile::PciAssign { .. } | Profile::VirtioMmio
+        Profile::PciHotplug { .. }
+            | Profile::PciAssign { .. }
+            | Profile::VirtioMmio
+            | Profile::VirtioRead { .. }
     ) {
         let reserve = match profile {
-            Profile::PciAssign { open: true } | Profile::VirtioMmio => {
-                ",mem-reserve=1M,pref64-reserve=1M"
-            }
+            Profile::PciAssign { open: true }
+            | Profile::VirtioMmio
+            | Profile::VirtioRead { .. } => ",mem-reserve=1M,pref64-reserve=1M",
             Profile::PciAssign { open: false } => ",mem-reserve=0,pref64-reserve=0",
             _ => "",
         };
@@ -802,9 +819,14 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
             | Profile::PciHotplug { attached: true }
             | Profile::PciAssign { .. }
             | Profile::VirtioMmio
+            | Profile::VirtioRead { attached: true }
     ) {
         let disk = output.join("virtio-probe.raw");
-        File::create(&disk)?.set_len(512)?;
+        if matches!(profile, Profile::VirtioRead { .. }) {
+            pci_hotplug::write_readonly_probe_image(&disk)?;
+        } else {
+            File::create(&disk)?.set_len(512)?;
+        }
         let path = disk.to_string_lossy().replace(',', ",,");
         qemu.args([
             "-drive",
@@ -819,7 +841,10 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
     }
     let qmp = if matches!(
         profile,
-        Profile::PciHotplug { attached: true } | Profile::PciAssign { .. } | Profile::VirtioMmio
+        Profile::PciHotplug { attached: true }
+            | Profile::PciAssign { .. }
+            | Profile::VirtioMmio
+            | Profile::VirtioRead { attached: true }
     ) {
         let endpoint = pci_hotplug::Endpoint::create()?;
         qemu.args(["-qmp", &endpoint.qemu_argument()]);
@@ -844,7 +869,10 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         .spawn()?;
     let start = Instant::now();
     if let Some(endpoint) = &qmp {
-        if let Err(error) = endpoint.attach(&serial_path, matches!(profile, Profile::VirtioMmio)) {
+        if let Err(error) = endpoint.attach(
+            &serial_path,
+            matches!(profile, Profile::VirtioMmio | Profile::VirtioRead { .. }),
+        ) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("{id}: {error}; see {}", serial_path.display()).into());
@@ -1114,6 +1142,9 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     }
     if matches!(profile, Profile::VirtioMmio) {
         return pci_hotplug::virtio_mmio_verdict(after_ready, &exceptions);
+    }
+    if let Profile::VirtioRead { attached } = profile {
+        return pci_hotplug::virtio_read_verdict(after_ready, &exceptions, attached);
     }
     if matches!(profile, Profile::Shell) {
         let frames = before_ready

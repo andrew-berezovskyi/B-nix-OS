@@ -85,6 +85,7 @@ fn dispatch() -> Result {
         ["test", "--suite", "pci-hotplug"] => vm::test_pci_hotplug(),
         ["test", "--suite", "pci-assign"] => vm::test_pci_assign(),
         ["test", "--suite", "virtio-mmio"] => vm::test_virtio_mmio(),
+        ["test", "--suite", "virtio-read"] => vm::test_virtio_read(),
         ["test", "--suite", "scoped-mmio"] => vm::test_scoped_mmio(),
         ["test", "--suite", "shell"] => vm::test_shell(),
         ["test", "--suite", "scheduler"] => vm::test_scheduler(),
