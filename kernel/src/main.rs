@@ -94,6 +94,11 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if arch::smp_lock_test::ENABLED {
+            arch::smp_lock_test::run_bsp(&multiprocessor)
+                .unwrap_or_else(|error| panic!("SMP IRQ lock: {error}"));
+            arch::finish(true);
+        }
         if arch::apic::ENABLED {
             if arch::apic::TLB_TEST {
                 tables

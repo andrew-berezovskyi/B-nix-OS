@@ -315,6 +315,10 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
         if super::apic::ENABLED {
             super::apic::run_ap(lapic_id);
         }
+        #[cfg(feature = "vm-test")]
+        if super::smp_lock_test::ENABLED {
+            super::smp_lock_test::run_ap(lapic_id);
+        }
     } else {
         phase.store(FAILED, Ordering::Release);
     }
