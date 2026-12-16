@@ -2,7 +2,7 @@
 
 ## Current baseline
 
-M0, M1, and M2 are verified. M3 is in progress. Native init, the non-interactive native shell and scoped timer-preempted contexts have QEMU evidence. Production scheduling, interactive input, IPC and process wait/reap remain open.
+M0, M1, and M2 are verified. M3 is in progress. Production init uses a resumable scheduler owner. The non-interactive native shell, multi-context preemption and experimental sleep have separate QEMU evidence. Persistent multi-process scheduling, interactive input, IPC, process wait/reap and syscall nesting remain open.
 
 | Completed work | Source and decisions |
 | --- | --- |
@@ -37,5 +37,5 @@ M0, M1, and M2 are verified. M3 is in progress. Native init, the non-interactive
 1. Verify `andrew-berezovskyi` under [AGENTS.md](../AGENTS.md), fetch `origin/main`, and inspect the active branch and worktrees. Keep the legacy and branding refs separate.
 2. Read the M3 gate in [SPEC.md](SPEC.md), the [ABI](ABI.md), and ADRs 009–011. Recheck `cargo xtask test --suite initramfs` and review [STATUS.md](STATUS.md).
 3. Rerun `cargo xtask test --suite extended-state`, `cargo xtask test --suite scheduler`, and `cargo xtask test --suite shell`. Read [the kernel worker handoff](coordination/agents/02-kernel.md) and [the independent QA handoff](coordination/agents/06-qa.md). Fetch `codex/team-kernel` and inspect its latest deadline and idle wake checkpoints.
-4. Move the verified IRQ and continuation ownership into the normal scheduler path. Replace fixed fixture identities with allocated process IDs and define typed wake causes, idle and return-state errors. Add guest tests for idle and simultaneous runnable tasks before exposing a native sleep or wait ABI.
+4. Recheck `cargo xtask test --suite production`, `wakeup`, and `sleep`. Connect scheduler-owned roots and continuations to the bounded PID/reap policy in `crates/bnix-lifecycle`. Preserve idle and simultaneous runnable task tests and add guest parent/child wait evidence. Keep the experimental sleep ID outside the production ABI until reviewed.
 5. Implement process wait/reap, blocking console input and basic IPC. Launch the ELF shell through the normal scheduler and verify interactive commands, sibling fault containment and resource reclamation. Keep later milestones gated on M3 acceptance.

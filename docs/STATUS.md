@@ -7,7 +7,7 @@ The multi-agent kernel work extends the initramfs baseline `0d2d8b7`. The [kerne
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
 | M1 | VERIFIED | Clean ELF64/UEFI build. Ten consecutive boots, headless boot, and three controlled exceptions passed. M2 changes passed the same regression suite. |
 | M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
-| M3 | IN PROGRESS | The native shell and 16-process PIT preemption passed in separate guest profiles. Production scheduling, an interactive shell, process wait/reap, input, and basic IPC remain open. |
+| M3 | IN PROGRESS | Normal init uses the native scheduler. Separate QEMU profiles cover 16-process preemption, a non-interactive shell and experimental sleep. Persistent multitask ownership, process wait/reap, interactive input, syscall nesting and IPC remain open. |
 | M4–M11 | PLANNED | Portable GPT, renderer and GUI framing have separate component evidence. Native integration and milestone acceptance remain gated by [SPEC.md](SPEC.md). |
 
 ## M3 native command execution and PIT preemption
@@ -16,13 +16,25 @@ The initramfs contains the separate freestanding ELF64 `/bin/shell` and `/sbin/i
 
 The scheduler VM uses real PIT IRQ0 ticks to switch across 16 simultaneously resident independent address spaces. The owner copies the whole CPL3 interrupt and general-register frame off the shared interrupt stack, saves x87/SSE and FS/GS, restores the kernel root and selects another continuation from a bounded FIFO. An independent review found that CPL3 AC survives the interrupt boundary. The fix clears it before supervisor execution while preserving the user's saved flags. The integrated guard refuses a preemption with missing context pointers. See [the QA handoff](coordination/agents/06-qa.md).
 
-`cargo xtask test --suite scheduler` passed on QEMU `max`, q35/TCG, OVMF, 256 MiB and one vCPU with SMEP and SMAP. One integrated run observed 865 hardware preemptions with a minimum of 14 for each task, one attributed CPL3 #UD, 15 native exits, and recovery of all 54,422 frames. QEMU exited 33. The fixture measures IRQ-driven user context switching. Production boot still starts native init synchronously. See `target/bnix/scheduler/scheduler-256m.serial.log`.
+`cargo xtask test --suite scheduler` passed on QEMU `max`, q35/TCG, OVMF, 256 MiB and one vCPU with SMEP and SMAP. One integrated run observed 865 hardware preemptions with a minimum of 14 for each task, one attributed CPL3 #UD, 15 native exits, and recovery of all 54,422 frames. QEMU exited 33. See `target/bnix/scheduler/scheduler-256m.serial.log`.
 
 The integration passed 82 host tests, format and bare-metal Clippy checks, a clean-source reproduction of the ISO, initramfs and kernel hashes, and 45 distinct QEMU cases from `cargo xtask test` plus `cargo xtask test --suite memory-high`. See [the integration record](coordination/INTEGRATION.md) and `target/bnix/team-six-qemu.log`.
 
 ## M3 deadline and idle wakeup
 
 `cargo xtask test --suite wakeup` exercised two guest profiles under QEMU `max`, 256 MiB and one vCPU. One suspended a user context while an independent sibling made progress. The other parked both contexts and waited for PIT IRQ0 on the BSP using a contiguous `sti; hlt; cli` sequence. Both rejected early wakes and resumed the saved contexts at the serviced-tick deadline. Both focused runs exited 33 and restored 54,423 and 54,413 frames. See `target/bnix/deadline/`, `target/bnix/idle-wake/`, and [independent QA](coordination/agents/06-qa.md).
+
+The wakeup integration passed 100 host tests and 47 distinct QEMU cases including physical readback above 4 GiB. See `target/bnix/team-wake-{host,qemu}.log`.
+
+## M3 native sleep and normal scheduler ownership
+
+The experimental sleep path saves the full IRET/GPR frame at syscall suspension and restores it after the deadline. A process with a bad return RSP terminates before it can park. Ordinary images retain ENOSYS for this call. `cargo xtask test --suite sleep`, `cargo xtask test --suite syscalls`, and `cargo xtask test --suite scheduler` all exited zero after the merge. See `target/bnix/team-sleep-qemu.log`.
+
+Normal images now load `/sbin/init` into the production scheduler owner after PIT setup. The guarded IRQ path clears live AC without requiring CLAC. Each guest at 256 MiB recorded one serviced user-timer preemption, completed init, and recovered its frames. The `max` guest reported active SMEP and SMAP. `cargo xtask test --suite production` exited zero after the host stopped both ready guests. See `target/bnix/normal/production-{qemu64,max}.serial.log`.
+
+The combined production checkpoint passed 117 Rust host tests, two independent QA cases, and strict Clippy. A clean rebuild of `20f3f5b` reproduced all three checksums. Normal ISO SHA-256 is `5fc34337cdeffe5473408b590fe1456b0ae63304f8a2bbe0e15798fd36b4bc6b`. See `target/bnix/team-production-{host,repro}.log`.
+
+The combined `cargo xtask test` and `cargo xtask test --suite memory-high` exited zero across 50 distinct QEMU cases. The 6 GiB VM verified a physical frame above 4 GiB. [GitHub kernel CI](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49874131131) passed for `20f3f5b`.
 
 ## M3 synchronous extended state
 

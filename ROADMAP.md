@@ -15,7 +15,7 @@
 | M10 | SDK, development tools, and AI assistant |
 | M11 | Linux and Windows compatibility |
 
-M0 through M2 are verified in QEMU. M3 is in progress. Native init, non-interactive shell commands, and hardware preemption of 16 separate Ring 3 processes have guest evidence. Next are production scheduling, interactive input, process wait/reap, and IPC. See the [kernel handoff](docs/RESUME_KERNEL.md) for the verification sequence.
+M0 through M2 are verified in QEMU. M3 is in progress. Normal init runs in the production scheduler. VM profiles verify hardware preemption of 16 separate Ring 3 contexts, non-interactive shell commands, idle wakeup and experimental blocking sleep. Next are persistent multi-process ownership, interactive input, wait/reap and IPC. See the [kernel handoff](docs/RESUME_KERNEL.md) for the verification sequence.
 
 [Status and evidence](docs/STATUS.md) · [Acceptance criteria](docs/SPEC.md)
 

@@ -36,6 +36,8 @@ cargo xtask test --suite extended-state
 cargo xtask test --suite shell
 cargo xtask test --suite scheduler
 cargo xtask test --suite wakeup
+cargo xtask test --suite sleep
+cargo xtask test --suite production
 ```
 
 The normal kernel initializes memory, loads `/sbin/init` from the read-only Limine module, observes its successful Ring 3 exit, and stays in HLT after the boot checks. It draws a short indicator when a suitable framebuffer exists. Stop interactive `run` with Ctrl+C. The normal ISO, `initramfs.bnix`, and ELF report are in `target/bnix/normal/`.
@@ -88,5 +90,9 @@ Portable graphics and storage fixtures continue to run separately from guest tes
 The shell profile loads the separate `/bin/shell` executable from the image five times. It matches `echo` and `help` output, an explicit exit status, errors, and exact frame recovery. The scheduler profile uses `max`, 256 MiB and one vCPU. It requires real PIT preemption in each of 16 separately allocated Ring 3 roots, continued sibling completion after an attributed #UD, state preservation including guest AC isolation, and exact cleanup. Both are included in the default regression. The scheduler remains a VM test configuration.
 
 The wakeup profiles use the same `max` platform. One parks a user continuation while a sibling progresses, then resumes it on the fifth serviced PIT interrupt. The other parks both contexts and enters the guarded BSP idle path with only IRQ0 unmasked. The runner requires four early checks, both resumed tasks and frame recovery. Both profiles are part of the default regression.
+
+The sleep profile exercises experimental syscall 2. It checks two blocking calls, six invalid delays, a noncanonical return RSP, peer progress, idle interrupts and cleanup. The ordinary syscall profile tests ENOSYS for call 2.
+
+The production profile boots the ordinary image on `qemu64` and `max` with 256 MiB and one vCPU. The host waits for real init output, scheduler and cleanup markers, and readiness, then stops the idle guest. The `max` CPU must have SMEP and SMAP active. Production tests use no debug-exit device.
 
 `bash tools/qa/compare-images.test.sh` checks the artifact comparison utility. `bash tools/qa/compare-images.sh FIRST_BUILD_ROOT SECOND_BUILD_ROOT` compares the ISO, kernel, and initramfs after two clean builds.
