@@ -18,6 +18,8 @@ const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 const ENTRIES: usize = 512;
 const WINDOW: u64 = 0xffff_fe00_0000_0000;
 const WINDOW_END: u64 = WINDOW + 2 * 1024 * 1024;
+pub(super) const HEAP_START: u64 = 0xffff_fe80_0000_0000;
+const HEAP_END: u64 = HEAP_START + super::heap::CAPACITY as u64;
 
 #[derive(Clone, Copy)]
 pub struct Permissions {
@@ -287,6 +289,7 @@ impl Tables {
         frames: &mut FrameAllocator<'_>,
     ) -> Result<(), Error> {
         if (WINDOW..WINDOW_END).contains(&page)
+            || (HEAP_START - FRAME_BYTES..=HEAP_END).contains(&page)
             || !physical.is_multiple_of(FRAME_BYTES)
             || physical >= self.physical_limit
         {
@@ -331,8 +334,18 @@ impl Tables {
         permissions: Permissions,
         frames: &mut FrameAllocator<'_>,
     ) -> Result<u64, Error> {
-        let leaf = permissions.leaf(0)?;
         let indices = Self::window_indices(page)?;
+        self.map_owned(page, indices, permissions, frames)
+    }
+
+    fn map_owned(
+        &mut self,
+        page: u64,
+        indices: [usize; 4],
+        permissions: Permissions,
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<u64, Error> {
+        let leaf = permissions.leaf(0)?;
         match self.lookup(page) {
             Ok(_) => return Err(Error::AlreadyMapped),
             Err(Error::NotMapped) => {}
@@ -375,6 +388,15 @@ impl Tables {
     /// through it. The direct mapping is restored before the frame is freed.
     pub fn unmap(&mut self, page: u64, frames: &mut FrameAllocator<'_>) -> Result<(), Error> {
         let indices = Self::window_indices(page)?;
+        self.unmap_owned(page, indices, frames)
+    }
+
+    fn unmap_owned(
+        &mut self,
+        page: u64,
+        indices: [usize; 4],
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<(), Error> {
         let path = self.path(indices)?;
         let entry = self.read(path[3], indices[3]);
         if entry & PRESENT == 0 {
@@ -405,6 +427,34 @@ impl Tables {
         self.write(direct_table, direct_indices[3], RW.leaf(frame)?);
         arch::paging::invalidate(direct);
         frames.free(frame).expect("window frame is owned");
+        Ok(())
+    }
+
+    pub(super) fn map_heap(&mut self, frames: &mut FrameAllocator<'_>) -> Result<(), Error> {
+        if self.lookup(HEAP_START - FRAME_BYTES) != Err(Error::NotMapped)
+            || self.lookup(HEAP_END) != Err(Error::NotMapped)
+        {
+            return Err(Error::InvalidBootMapping);
+        }
+        self.map_owned_range(HEAP_START, HEAP_END, frames)
+    }
+
+    fn map_owned_range(
+        &mut self,
+        start: u64,
+        end: u64,
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<(), Error> {
+        for page in (start..end).step_by(FRAME_BYTES as usize) {
+            let result =
+                Self::indices(page).and_then(|indices| self.map_owned(page, indices, RW, frames));
+            if let Err(error) = result {
+                for old in (start..page).step_by(FRAME_BYTES as usize) {
+                    self.unmap_owned(old, Self::indices(old)?, frames)?;
+                }
+                return Err(error);
+            }
+        }
         Ok(())
     }
 

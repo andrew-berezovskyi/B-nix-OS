@@ -4,14 +4,26 @@
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
 | M1 | VERIFIED | Clean ELF64/UEFI build. Ten consecutive boots, headless boot, and three controlled exceptions passed. M2 changes passed the same regression suite. |
-| M2 | IN PROGRESS | Physical frame allocation, BSP page-table ownership, and guarded BSP and exception stacks are verified. The kernel heap and its integration tests are pending. |
+| M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
 | M3–M11 | PLANNED | See [SPEC.md](SPEC.md) for prerequisites and acceptance criteria. |
 
-## M2 guarded stacks evidence
+## M2 kernel heap evidence
+
+The 256 KiB supervisor heap starts at `0xffff_fe80_0000_0000` and uses guarded RW/NX mappings. A buddy allocator with external metadata serves Rust `Layout` requests, coalesces blocks, and tracks live bytes, allocation count, and peak bytes.
+
+The 256 MiB `cargo xtask test --suite heap` case completed 10,000 varied allocation cycles, checked overlap and payloads, reached full exhaustion, rejected a fragmented allocation, and recovered a single zeroed 256 KiB block. QEMU returned 33. Final accounting reported zero live bytes, zero live allocations, and a 262,144-byte peak. See `target/bnix/heap/heap-256m.serial.log`.
+
+Formatting, Clippy with warnings denied for host and both kernel profiles, and all 12 host tests passed. A separate-source build matched the normal ISO SHA-256 `4a2f5cbd507ef018565edcd057d7f4366383e22f871c4bb6fc797a3743a699a3` and the ELF SHA-256 `00673fa8086a5212069263b2b3d0847ad9278f2bac29012612bf9a2dab3b689b`. See `target/bnix/heap-validation.log` and `target/bnix/heap-repro.log`.
+
+The production image booted at 256 MiB with one vCPU and emitted `BNIX_HEAP_READY` and `BNIX_BOOT_OK`. It ran until the external timeout returned 124. See `target/bnix/heap-normal-256m.log`.
+
+`cargo xtask test` and `cargo xtask test --suite memory-high` passed all 24 QEMU cases on the configuration below. Each case returned 33 and both host commands returned zero. The paging operations profile checked heap page permissions, absent aliases and guards, and recovery after failure partway through a range mapping. The 6144 MiB profile rejected a duplicate free, recovered from frame exhaustion, and wrote and read back `0xface4badf00dcafe` at physical frame `0x100001000`. The minimum verified VM size is 256 MiB. Next is the first M3 privilege-boundary test, a controlled Ring 3 transition and return through a kernel-owned entry point.
+
+## M2 guarded stacks baseline
 
 The kernel enters Rust on its own 64 KiB BSP stack and leaves the Limine stack unmapped in the new root. The BSP, RSP0, double fault, NMI, and machine-check stacks have one unmapped lower page each. Boot verifies the five guards and the RW/NX stack mappings before switching roots.
 
-`cargo xtask test --suite exceptions` passed four QEMU cases, including a push into the BSP guard that faulted at `0xffffffff8000fff8` in the armed range `0xffffffff8000f000..0xffffffff80010000`. The processor delivered double fault with error code zero on IST1 and the host accepted QEMU exit 33. The focused log is in `target/bnix/stack-guard/stack-guard.serial.log`. The next slice is the kernel heap.
+`cargo xtask test --suite exceptions` passed four QEMU cases, including a push into the BSP guard that faulted at `0xffffffff8000fff8` in the armed range `0xffffffff8000f000..0xffffffff80010000`. The processor delivered double fault with error code zero on IST1 and the host accepted QEMU exit 33. The case writes its serial log to `target/bnix/stack-guard/stack-guard.serial.log`.
 
 Formatting and Clippy passed for host, bare-metal, and VM-test profiles. `cargo test --locked -p bnix-memory -p xtask` passed 10 tests. `cargo xtask test` and `cargo xtask test --suite memory-high` passed 23 QEMU cases in total, each with exit 33, on the WSL2, q35/TCG, and OVMF configuration described below. `cargo xtask image` rebuilt the normal ISO and ELF with identical checksums in a separate source directory. The normal ISO SHA-256 is `991a6859c12c307c1db241d6d1e4380e4baa29e693a28e27c392761577c77f52`. The ELF SHA-256 is `82089c4ed490c4839f5a49afc9a315a3662e310707b74e193956ab5d17762969`. See `target/bnix/stack-validation.log` for commands and host output.
 

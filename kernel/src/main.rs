@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod arch;
 mod boot;
 mod memory;
@@ -54,12 +56,18 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     tables
         .probe(&mut frames)
         .unwrap_or_else(|error| panic!("page table probe: {error:?}"));
+    memory::heap::init(&mut tables, &mut frames)
+        .unwrap_or_else(|error| panic!("heap initialization: {error:?}"));
     arch::serial::line(format_args!("BNIX_PMM_FREE frames={}", frames.available()));
     let ticks = arch::timer::probe().unwrap_or_else(|error| panic!("{error}"));
     arch::serial::line(format_args!("BNIX_PIT ticks={ticks}"));
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if option_env!("BNIX_HEAP_TEST") == Some("1") {
+            memory::heap::self_test();
+            arch::finish(true);
+        }
         if let Some(case) = option_env!("BNIX_PAGING_TEST") {
             memory::paging::test::run(case, &mut tables, &mut frames);
             arch::finish(true);

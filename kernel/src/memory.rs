@@ -5,6 +5,7 @@ use bnix_memory::{Extent, FrameAllocator, Plan};
 
 use crate::{arch::serial, boot};
 
+pub(crate) mod heap;
 pub mod paging;
 
 /// # Safety

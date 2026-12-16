@@ -28,12 +28,13 @@ OVMF UEFI
 | Limine HHDM offset plus usable physical ranges, excluding frame zero | RW/NX for allocator frames, allocator metadata, and page tables |
 | Kernel-owned stacks and lower guard pages | RW/NX stacks, with unmapped lower guard pages |
 | `0xffff_fe00_0000_0000` through `0xffff_fe00_001f_ffff` | Initially absent. Reserved for owned kernel mappings with RW/NX, R/NX, or RX permissions |
+| `0xffff_fe80_0000_0000` through `0xffff_fe80_0003_ffff` | 256 KiB supervisor RW/NX kernel heap, with one unmapped page on each side |
 | `0xffff_ffff_8000_0000` plus the linked kernel image | R/NX handoff records, RX text, R/NX read-only data, and RW/NX data and BSS |
 
 The runtime HHDM excludes kernel physical frames, modules, MMIO, and bootloader-reclaimable ranges, including the retired Limine stack. The boot indicator is written while the firmware framebuffer mapping is still available. Other framebuffer access requires a future device mapping. The kernel ELF still gives the Limine request segment writable load permissions for handoff.
 
 Window mappings own whole frames. Mapping removes the frame's writable direct alias before publishing the window PTE. Protection changes reject simultaneous write and execute. Unmapping invalidates the window translation before restoring the direct alias and freeing the data frame. Empty window tables are reclaimed. Mapping allocation failure returns provisional frames and leaves existing translations intact. These operations use local INVLPG on one active BSP.
 
-The kernel heap and its integration tests remain M2 work. Ring 3 and per-process address spaces follow in M3. The desktop compositor, authentication, package service, and complex parsers are planned as isolated userspace components.
+The kernel heap owns a virtual arena backed by physical allocator frames. Its buddy tree lives outside the arena and coalesces free blocks up to 256 KiB. Rust's global allocator enforces `Layout` alignment, exposes allocation failure, and accounts for live blocks, charged bytes, and peak usage. The allocator is available after the page tables are active and the heap pages are published. Interrupt, exception, and panic paths use allocation-free code. Ring 3 and per-process address spaces follow in M3. The desktop compositor, authentication, package service, and complex parsers are planned as isolated userspace components.
 
 The Linux `xtask` validates the kernel ELF and QEMU's serial and exit status. The QEMU debug-exit device is confined to VM test profiles.
