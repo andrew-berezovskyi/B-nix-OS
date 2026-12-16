@@ -37,9 +37,8 @@ const banner = svg(1280, 320, `  <rect width="1280" height="320" fill="#121316"/
 ${paint(palette.white, [mark(112, 91, 1.08), letters(237, 120, 2.48)].join("\n"))}`);
 const social = svg(1280, 640, `  <rect width="1280" height="640" fill="#121316"/>
   <path d="M64 64H1216M64 576H1216M929 64V576" stroke="#2B2F36" fill="none"/>
-${paint(palette.white, letters(112, 234, 3.1))}
-${paint(palette["birch-mist"], mark(1005, 229, 1.42))}
-  <text x="116" y="389" fill="#C7D0C2" font-family="Arial, sans-serif" font-size="32">Independent x86-64 operating system</text>`);
+${paint(palette.white, letters(112, 270, 3.1))}
+${paint(palette["birch-mist"], mark(1005, 229, 1.42))}`);
 
 async function save(path, content) {
   const file = new URL(path, brand);

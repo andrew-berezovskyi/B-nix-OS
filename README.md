@@ -38,7 +38,7 @@ flowchart TD
 | x86-64 UEFI boot and COM1 | Verified in QEMU |
 | Physical frame allocation and NX/W^X paging | Verified in QEMU |
 | Guarded BSP and exception stacks | Verified in QEMU |
-| Kernel heap | In progress |
+| Guarded RW/NX kernel heap | Verified in QEMU |
 | Ring 3, storage, networking and desktop | Planned |
 | Linux and Windows application compatibility | Long-term research |
 

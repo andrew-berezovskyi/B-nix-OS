@@ -6,7 +6,7 @@ import { currentMilestone, page, source } from "../data/project";
   <section class="shell hero">
     <div class="hero-copy">
       {currentMilestone && (
-        <a class="stage" href={page("roadmap")}><span aria-hidden="true"></span> {currentMilestone.id} in development</a>
+        <a class="stage" href={page("roadmap")}><span aria-hidden="true"></span> {currentMilestone.id} {currentMilestone.state === "IN PROGRESS" ? "in development" : "next"}</a>
       )}
       <h1><i class="brand-mark" aria-hidden="true"></i><span>B-nix <b>OS</b></span></h1>
       <p class="lede">An independent x86-64 operating system built around its own modular Rust kernel.</p>
