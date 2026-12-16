@@ -8,15 +8,15 @@ bnix_ap_sys_enter:
     push r13
     push r14
     push r15
-    mov [rcx + 16], rsp
+    mov [rcx + {supervisor_sp}], rsp
     mov rax, cr3
-    mov [rcx + 24], rax
+    mov [rcx + {supervisor_root}], rax
     fxrstor64 [rip + .Lsys_clean_fx]
     mov cr3, rdx
-    push 0x1b
+    push {user_ss}
     push rsi
     push 2
-    push 0x23
+    push {user_cs}
     push rdi
     xor eax, eax
     xor ebx, ebx
@@ -41,18 +41,11 @@ bnix_ap_syscall_entry:
        accessing the scratch. Untrusted RSP is stored, never dereferenced. */
     swapgs
     lfence
-    mov gs:[0], rsp
-    mov rsp, gs:[8]
-    push 0x1b
-    push qword ptr gs:[0]
-    push r11
-    push 0x23
-    push rcx
-    .irp gpr,rax,rbx,rcx,rdx,rsi,rdi,rbp,r8,r9,r10,r11,r12,r13,r14,r15
-        push \gpr
-    .endr
+    mov gs:[{user_sp}], rsp
+    mov rsp, gs:[{rsp0}]
+    bnix_syscall_push_frame 1
     mov rdi, rsp
-    mov rsi, gs:[32]
+    mov rsi, gs:[{self_pointer}]
     movd r8d, xmm0
     mov ecx, 0xc0000100 /* user FS_BASE */
     rdmsr
@@ -68,17 +61,15 @@ bnix_ap_syscall_entry:
     call bnix_ap_sys_check
     test eax, eax
     jnz .Lap_sys_terminal
-    .irp gpr,r15,r14,r13,r12,r11,r10,r9,r8,rbp,rdi,rsi,rdx,rcx,rbx,rax
-        pop \gpr
-    .endr
+    bnix_syscall_pop_gprs
     swapgs
     iretq
 
 .Lap_sys_terminal:
     fxrstor64 [rip + .Lsys_clean_fx]
-    mov rdx, gs:[24]
+    mov rdx, gs:[{supervisor_root}]
     mov cr3, rdx
-    mov rsp, gs:[16]
+    mov rsp, gs:[{supervisor_sp}]
     swapgs
     pop r15
     pop r14
@@ -133,3 +124,6 @@ bnix_ap_sys_end_call:
     ud2
 .global bnix_ap_sys_code_end
 bnix_ap_sys_code_end:
+
+.purgem bnix_syscall_push_frame
+.purgem bnix_syscall_pop_gprs
