@@ -127,6 +127,11 @@ pub(crate) fn run_bsp(
     frames: &mut FrameAllocator<'_>,
     boot: &Boot,
 ) -> Result<(), Error> {
+    if super::mp::native_bsp_slot().map(super::mp::NativeCpuSlot::index) != Some(boot.bsp()) {
+        return Err(Error::Control(
+            "native BSP descriptor identity disagrees with topology",
+        ));
+    }
     let kernel_root = paging::root();
     let baseline = frames.available();
     let targets = boot
@@ -265,7 +270,12 @@ pub(super) fn run_ap(id: u32, root: u64, rsp0: u64) {
     else {
         return;
     };
-    if super::cpu::detect().is_err() || !paging::interrupts_disabled() || rsp0 == 0 {
+    if super::mp::native_bsp_slot().is_some()
+        || crate::process::record_fault(6, 0, 0)
+        || super::cpu::detect().is_err()
+        || !paging::interrupts_disabled()
+        || rsp0 == 0
+    {
         slot.status.store(FAILED, Ordering::Release);
         return;
     }

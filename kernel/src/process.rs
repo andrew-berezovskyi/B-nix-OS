@@ -107,16 +107,69 @@ struct Context<'space, 'kernel> {
     blocking: Cell<Option<Blocking>>,
 }
 
-static ACTIVE: AtomicPtr<Context<'static, 'static>> = AtomicPtr::new(null_mut());
+type ErasedContext = Context<'static, 'static>;
+
+static NATIVE_ACTIVE: [AtomicPtr<ErasedContext>; crate::boot::mp::MAX_CPUS] =
+    [const { AtomicPtr::new(null_mut()) }; crate::boot::mp::MAX_CPUS];
+
+fn current_native_slot() -> Option<arch::mp::NativeCpuSlot> {
+    if !paging::interrupts_disabled() {
+        return None;
+    }
+    arch::mp::native_bsp_slot()
+}
+
+struct ContextPublication<'context> {
+    slot: arch::mp::NativeCpuSlot,
+    pointer: *mut ErasedContext,
+    borrow: core::marker::PhantomData<&'context ()>,
+}
+
+impl<'context> ContextPublication<'context> {
+    fn new(context: &'context Context<'_, '_>) -> Result<Self, Error> {
+        let slot = current_native_slot().ok_or(Error::Control(
+            "native process publication requires its authorized CPU with IRQs masked",
+        ))?;
+        let pointer = core::ptr::from_ref(context)
+            .cast_mut()
+            .cast::<ErasedContext>();
+        NATIVE_ACTIVE[slot.index()]
+            .compare_exchange(null_mut(), pointer, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| Error::Control("a native process already owns this CPU slot"))?;
+        Ok(Self {
+            slot,
+            pointer,
+            borrow: core::marker::PhantomData,
+        })
+    }
+}
+
+impl Drop for ContextPublication<'_> {
+    fn drop(&mut self) {
+        assert_eq!(current_native_slot(), Some(self.slot));
+        assert!(
+            NATIVE_ACTIVE[self.slot.index()]
+                .compare_exchange(
+                    self.pointer,
+                    null_mut(),
+                    Ordering::Release,
+                    Ordering::Relaxed
+                )
+                .is_ok(),
+            "native CPU context changed during the active borrow"
+        );
+    }
+}
 
 fn with_context<T>(operation: impl FnOnce(&Context<'_, '_>) -> T) -> Option<T> {
-    let context = ACTIVE.load(Ordering::Acquire);
+    let slot = current_native_slot()?;
+    let context = NATIVE_ACTIVE[slot.index()].load(Ordering::Acquire);
     if context.is_null() {
         return None;
     }
-    // SAFETY: run publishes a live context only across its synchronous entry
-    // on the single BSP. Handlers use it with IRQs disabled and never retain
-    // the reference. The erased lifetimes do not outlive the current call.
+    // SAFETY: The hardware-authorized CPU published this pointer while
+    // holding a live, non-Send borrow. Lookups occur only on that CPU with
+    // IF clear and never return the pointer or an erased reference.
     let context = unsafe { &*context };
     assert_eq!(paging::root(), context.space.root());
     Some(operation(context))
@@ -134,18 +187,13 @@ fn run(space: &AddressSpace<'_>, entry: u64, stack: u64) -> Result<Outcome, Erro
         console_read: false,
         blocking: Cell::new(None),
     };
-    let pointer = (&raw const context)
-        .cast_mut()
-        .cast::<Context<'static, 'static>>();
-    ACTIVE
-        .compare_exchange(null_mut(), pointer, Ordering::AcqRel, Ordering::Acquire)
-        .map_err(|_| Error::Control("a native process already owns the BSP"))?;
+    let active = ContextPublication::new(&context)?;
     // SAFETY: The loader initialized the RX entry and guarded RW/NX
     // stack. The syscall MSRs and exception handlers are active. This single
     // BSP runs one process with IRQs masked. Its exit or fault
     // resumes this call before the process root and context can be released.
     let execution = unsafe { space.with_active(|| user::bnix_enter_user(entry, stack, 0)) };
-    ACTIVE.store(null_mut(), Ordering::Release);
+    drop(active);
     execution?;
     context
         .outcome
@@ -575,18 +623,13 @@ fn run_scheduled_with_console(
         console_read,
         blocking: Cell::new(None),
     };
-    let pointer = (&raw const context)
-        .cast_mut()
-        .cast::<Context<'static, 'static>>();
-    ACTIVE
-        .compare_exchange(null_mut(), pointer, Ordering::AcqRel, Ordering::Acquire)
-        .map_err(|_| Error::Control("a native process already owns the BSP"))?;
+    let active = ContextPublication::new(&context)?;
     // SAFETY: The continuation belongs exclusively to the validated space.
     // The BSP and SYSCALL handlers keep interrupts disabled. CPL3 IRQ0 and
     // reviewed blocking syscalls may suspend a slice. Faults and exits
     // resume this same owner without retaining its published context.
     let result = unsafe { space.with_active(|| continuation.run()) };
-    ACTIVE.store(null_mut(), Ordering::Release);
+    drop(active);
     result?;
     Ok(match (context.outcome.take(), context.blocking.take()) {
         (Some(outcome), None) => Slice::Terminated(outcome),

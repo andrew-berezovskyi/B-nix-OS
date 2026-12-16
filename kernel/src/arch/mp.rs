@@ -4,7 +4,7 @@ use core::arch::{asm, global_asm, x86_64::__cpuid};
 use core::cell::UnsafeCell;
 use core::mem::{offset_of, size_of};
 use core::ptr::{addr_of, addr_of_mut};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::boot::mp::{Boot, MAX_CPUS};
 
@@ -27,6 +27,36 @@ const TSS_BYTES: usize = 104;
 const TSS_SELECTOR: u16 = 0x28;
 const READY: u32 = 1;
 const FAILED: u32 = 2;
+const SLOT_MASK: u64 = MAX_CPUS as u64 - 1;
+const _: () = assert!(MAX_CPUS == 8);
+static NATIVE_BSP: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NativeCpuSlot(usize);
+
+impl NativeCpuSlot {
+    pub(crate) const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Native kernel context is enabled only on the verified BSP GDT. APs
+/// must register a separate descriptor identity before owning native work.
+pub(crate) fn native_bsp_slot() -> Option<NativeCpuSlot> {
+    let identity = NATIVE_BSP.load(Ordering::Acquire);
+    if identity != 0 && current_gdtr().base == identity & !SLOT_MASK {
+        Some(NativeCpuSlot((identity & SLOT_MASK) as usize))
+    } else {
+        None
+    }
+}
+
+fn current_gdtr() -> DescriptorPointer {
+    let mut descriptor = DescriptorPointer::EMPTY;
+    // SAFETY: SGDT runs at CPL0 and writes only this initialized descriptor.
+    unsafe { asm!("sgdt [{}]", in(reg) &mut descriptor, options(nostack, preserves_flags)) };
+    descriptor
+}
 
 #[repr(C, align(4096))]
 struct GuardedStack {
@@ -110,6 +140,7 @@ static IDT: Storage<[Gate; 32]> = Storage(UnsafeCell::new([Gate::MISSING; 32]));
 static PROBE_IDT: Storage<[Gate; 256]> = Storage(UnsafeCell::new([Gate::MISSING; 256]));
 
 unsafe extern "C" {
+    static bnix_gdt: u8;
     fn bnix_mp_enter();
     fn bnix_mp_stop();
 }
@@ -130,6 +161,22 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
     if local_xapic_id(true) != Some(boot.cpus()[boot.bsp()]) {
         return Err("BSP xAPIC identity disagrees with Limine");
     }
+    let gdt = current_gdtr();
+    let bsp_gdt = addr_of!(bnix_gdt).addr() as u64;
+    if gdt.base != bsp_gdt
+        || bsp_gdt & SLOT_MASK != 0
+        || gdt.limit != (size_of::<[u64; 7]>() - 1) as u16
+    {
+        return Err("BSP final GDT is not installed");
+    }
+    NATIVE_BSP
+        .compare_exchange(
+            0,
+            bsp_gdt | boot.bsp() as u64,
+            Ordering::Release,
+            Ordering::Relaxed,
+        )
+        .map_err(|_| "native BSP identity already published")?;
     let idt = IDT.0.get();
     // SAFETY: No AP can observe the 32 entries until the BSP releases it. Any
     // AP exception stops only that CPU, using its own IST when required.
