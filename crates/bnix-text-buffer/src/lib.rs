@@ -1,0 +1,152 @@
+#![no_std]
+#![forbid(unsafe_code)]
+
+//! Bounded UTF-8 editing state for a native text buffer.
+//!
+//! Positions are byte offsets on Unicode scalar boundaries. The model does
+//! not segment grapheme clusters or apply visual bidirectional cursor motion.
+
+use core::ops::Range;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    InvalidUtf8,
+    InvalidRange,
+    NonScalarBoundary,
+    Capacity,
+}
+
+/// The anchor is where selection began and the cursor is its moving edge.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Selection {
+    pub anchor: usize,
+    pub cursor: usize,
+}
+
+impl Selection {
+    pub fn range(self) -> Range<usize> {
+        self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Direction {
+    Earlier,
+    Later,
+}
+
+pub struct TextBuffer<const CAPACITY: usize> {
+    bytes: [u8; CAPACITY],
+    length: usize,
+    selection: Selection,
+}
+
+impl<const CAPACITY: usize> Default for TextBuffer<CAPACITY> {
+    fn default() -> Self {
+        Self {
+            bytes: [0; CAPACITY],
+            length: 0,
+            selection: Selection::default(),
+        }
+    }
+}
+
+impl<const CAPACITY: usize> TextBuffer<CAPACITY> {
+    /// Load text with the cursor at the start.
+    pub fn from_utf8(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() > CAPACITY {
+            return Err(Error::Capacity);
+        }
+        core::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)?;
+        let mut buffer = Self::default();
+        buffer.bytes[..bytes.len()].copy_from_slice(bytes);
+        buffer.length = bytes.len();
+        Ok(buffer)
+    }
+
+    pub fn text(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.length]).expect("validated text buffer")
+    }
+
+    pub const fn selection(&self) -> Selection {
+        self.selection
+    }
+
+    /// Keep both offsets on valid scalar boundaries. Failure preserves state.
+    pub fn set_selection(&mut self, selection: Selection) -> Result<(), Error> {
+        self.validate_range(&selection.range())?;
+        self.selection = selection;
+        Ok(())
+    }
+
+    /// Move in logical storage order. Without extension, a nonempty selection
+    /// collapses to the edge in the requested direction before further motion.
+    pub fn move_cursor(&mut self, direction: Direction, extend: bool) {
+        let Selection { anchor, cursor } = self.selection;
+        let text = self.text();
+        let next = match direction {
+            Direction::Earlier if !extend && anchor != cursor => anchor.min(cursor),
+            Direction::Later if !extend && anchor != cursor => anchor.max(cursor),
+            Direction::Earlier => text[..cursor]
+                .char_indices()
+                .next_back()
+                .map_or(cursor, |(offset, _)| offset),
+            Direction::Later => text[cursor..]
+                .chars()
+                .next()
+                .map_or(cursor, |scalar| cursor + scalar.len_utf8()),
+        };
+        self.selection = Selection {
+            anchor: if extend { anchor } else { next },
+            cursor: next,
+        };
+    }
+
+    /// Replace a byte range containing whole scalars. The cursor moves to the
+    /// end of the inserted text. Errors leave both text and selection intact.
+    pub fn replace(&mut self, range: Range<usize>, replacement: &str) -> Result<(), Error> {
+        self.validate_range(&range)?;
+        let remaining = self.length - (range.end - range.start);
+        let length = remaining
+            .checked_add(replacement.len())
+            .filter(|&length| length <= CAPACITY)
+            .ok_or(Error::Capacity)?;
+        let cursor = range.start + replacement.len();
+        self.bytes.copy_within(range.end..self.length, cursor);
+        self.bytes[range.start..cursor].copy_from_slice(replacement.as_bytes());
+        if length < self.length {
+            self.bytes[length..self.length].fill(0);
+        }
+        self.length = length;
+        self.selection = Selection {
+            anchor: cursor,
+            cursor,
+        };
+        Ok(())
+    }
+
+    /// Validate clipboard bytes before replacing the current selection.
+    pub fn paste(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let removed = self.selection.range();
+        let remaining = self.length - (removed.end - removed.start);
+        if bytes.len() > CAPACITY - remaining {
+            return Err(Error::Capacity);
+        }
+        let replacement = core::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)?;
+        self.replace(removed, replacement)
+    }
+
+    fn validate_range(&self, range: &Range<usize>) -> Result<(), Error> {
+        if range.start > range.end || range.end > self.length {
+            return Err(Error::InvalidRange);
+        }
+        let text = self.text();
+        if !text.is_char_boundary(range.start) || !text.is_char_boundary(range.end) {
+            return Err(Error::NonScalarBoundary);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
