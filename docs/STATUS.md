@@ -10,6 +10,12 @@ The multi-agent kernel work extends the initramfs baseline `0d2d8b7`. The [kerne
 | M3 | IN PROGRESS | Normal init uses the native scheduler. Separate QEMU profiles cover 16-process preemption, a non-interactive shell and experimental sleep. Persistent multitask ownership, process wait/reap, interactive input, syscall nesting and IPC remain open. |
 | M4–M11 | PLANNED | Portable GPT, renderer and GUI framing have separate component evidence. Native integration and milestone acceptance remain gated by [SPEC.md](SPEC.md). |
 
+## Workspace lockfile regression
+
+P-410 added a path dependency from `bnix-virtio-pci` to `bnix-virtio-block`. Integration regenerated `Cargo.lock`, but the specialist branch retained the previous dependency graph, so `a4954de` and `81aa6de` failed the host CI step with Cargo exit 101. Platform repaired the missing edge at `926520e` without changing package versions. Independent QA checked 16 captured local and remote refs representing 12 unique snapshots. Only the two captured platform tips failed; the repaired snapshot passed on pinned Cargo 1.88.0. The platform worker also replayed its complete locked CI host step from an archive. [Failed GitHub Actions run](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49895823109) · [QA evidence](coordination/agents/06-qa.md)
+
+CI now checks lockfile resolution before linting. The repository-local pre-push hook validates the exact outgoing Git snapshots, including branches whose working files have uncommitted fixes. The installed hook rejected `81aa6de` with exit 101 and accepted `926520e` with exit zero. See [TESTING.md](TESTING.md) for the repository-local setup and standalone check.
+
 ## M3 native command execution and PIT preemption
 
 The initramfs contains the separate freestanding ELF64 `/bin/shell` and `/sbin/init`. A userspace runtime provides bounded native console output and exit. The shell runs bounded `help`, `echo`, and `exit` commands via `-c`. The five guest invocations emitted real output, returned 0, 0, 37, 127 and 2, and restored 53,415 frames. `cargo xtask test --suite shell` exited zero. See `target/bnix/shell/shell-256m.serial.log`.
