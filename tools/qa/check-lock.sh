@@ -19,7 +19,6 @@ verify_tree() {
 
 verify_snapshot() (
     set -euo pipefail
-    local snapshot
     snapshot=$(mktemp -d)
     trap 'rm -r -- "$snapshot"' EXIT
     tar -xf - -C "$snapshot"
