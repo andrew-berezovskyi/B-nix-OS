@@ -22,6 +22,7 @@ mod virtio_file;
 mod virtio_gpt;
 mod virtio_root;
 mod virtio_root_commit;
+mod virtio_volume;
 mod virtio_write;
 mod wait;
 mod wakeup;
@@ -76,6 +77,7 @@ pub enum Profile {
     VirtioRoot(virtio_root::Copies),
     VirtioRootCommit { reopen: bool },
     VirtioFile,
+    VirtioVolume { alias: bool },
     ScopedMmio { hardened: bool },
 }
 
@@ -129,6 +131,7 @@ impl Profile {
             Self::VirtioRoot(_) => "virtio-root",
             Self::VirtioRootCommit { .. } => "virtio-root-commit",
             Self::VirtioFile => "virtio-file",
+            Self::VirtioVolume { .. } => "virtio-volume",
             Self::ScopedMmio { .. } => "scoped-mmio",
         }
     }
@@ -192,6 +195,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_VIRTIO_WRITE_TEST")
         .env_remove("BNIX_VIRTIO_ROOT_TEST")
         .env_remove("BNIX_VIRTIO_ROOT_COMMIT_TEST")
+        .env_remove("BNIX_VIRTIO_VOLUME_TEST")
         .env_remove("BNIX_VIRTIO_FILE_TEST")
         .env_remove("BNIX_VFS_TEST")
         .env_remove("BNIX_SCOPED_MMIO_TEST")
@@ -307,6 +311,12 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::VirtioFile) {
         cargo.env("BNIX_VIRTIO_FILE_TEST", "1");
+    }
+    if let Profile::VirtioVolume { alias } = profile {
+        cargo.env(
+            "BNIX_VIRTIO_VOLUME_TEST",
+            if alias { "alias" } else { "matched" },
+        );
     }
     if matches!(profile, Profile::ScopedMmio { .. }) {
         cargo.env("BNIX_SCOPED_MMIO_TEST", "1");
@@ -914,6 +924,20 @@ pub fn test_virtio_file() -> Result {
     test_case(profile, &iso, "virtio-file", 1, true, 256)
 }
 
+pub fn test_virtio_volume() -> Result {
+    for (alias, id) in [
+        (false, "virtio-volume-matched"),
+        (true, "virtio-volume-alias"),
+    ] {
+        let profile = Profile::VirtioVolume { alias };
+        let iso = image(profile)?;
+        let disk = virtio_volume::create_disk(&profile.output(), alias)?;
+        test_case_with_disk(profile, &iso, id, 1, true, 256, Some(&disk))?;
+        disk.verify_committed()?;
+    }
+    Ok(())
+}
+
 pub fn test_scoped_mmio() -> Result {
     test_cpu_pair(
         Profile::ScopedMmio { hardened: false },
@@ -1122,6 +1146,7 @@ fn test_case_with_disk(
             | Profile::VirtioRoot(_)
             | Profile::VirtioRootCommit { .. }
             | Profile::VirtioFile
+            | Profile::VirtioVolume { .. }
     ) {
         let reserve = match profile {
             Profile::PciAssign { open: true }
@@ -1133,7 +1158,8 @@ fn test_case_with_disk(
             | Profile::VirtioWrite { .. }
             | Profile::VirtioRoot(_)
             | Profile::VirtioRootCommit { .. }
-            | Profile::VirtioFile => ",mem-reserve=1M,pref64-reserve=1M",
+            | Profile::VirtioFile
+            | Profile::VirtioVolume { .. } => ",mem-reserve=1M,pref64-reserve=1M",
             Profile::PciAssign { open: false } => ",mem-reserve=0,pref64-reserve=0",
             _ => "",
         };
@@ -1205,6 +1231,14 @@ fn test_case_with_disk(
             &format!("if=none,id=pci-probe,format=raw,cache=writeback,werror=report,rerror=report{readonly},file={path}"),
         ]);
     }
+    if matches!(profile, Profile::VirtioVolume { .. }) {
+        let disk = write_disk.ok_or("missing disposable VirtIO volume disk")?;
+        let path = disk.path().to_string_lossy().replace(',', ",,");
+        qemu.args([
+            "-drive",
+            &format!("if=none,id=pci-probe,format=raw,readonly=on,file={path}"),
+        ]);
+    }
     let qmp = if matches!(
         profile,
         Profile::PciHotplug { attached: true }
@@ -1218,6 +1252,7 @@ fn test_case_with_disk(
             | Profile::VirtioRoot(_)
             | Profile::VirtioRootCommit { .. }
             | Profile::VirtioFile
+            | Profile::VirtioVolume { .. }
     ) {
         let endpoint = pci_hotplug::Endpoint::create()?;
         qemu.args(["-qmp", &endpoint.qemu_argument()]);
@@ -1256,6 +1291,7 @@ fn test_case_with_disk(
                     | Profile::VirtioRoot(_)
                     | Profile::VirtioRootCommit { .. }
                     | Profile::VirtioFile
+                    | Profile::VirtioVolume { .. }
             ),
         ) {
             Ok(pci_hotplug::AttachReply::Confirmed) => {}
@@ -1645,6 +1681,9 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     }
     if matches!(profile, Profile::VirtioFile) {
         return virtio_file::verdict(after_ready, &exceptions);
+    }
+    if let Profile::VirtioVolume { alias } = profile {
+        return virtio_volume::verdict(after_ready, &exceptions, alias);
     }
     if matches!(profile, Profile::Vfs { .. }) {
         let mut evidence = after_ready
