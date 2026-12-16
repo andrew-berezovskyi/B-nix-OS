@@ -42,7 +42,9 @@ pub struct Geometry {
 
 impl Geometry {
     pub fn new(block_bytes: u32, block_count: u64) -> Result<Self, Error> {
-        if !(512..=4096).contains(&block_bytes) || !block_bytes.is_power_of_two() || block_count < 6
+        if !(512..=4096).contains(&block_bytes)
+            || !block_bytes.is_power_of_two()
+            || block_count == 0
         {
             return Err(Error::Geometry);
         }
@@ -58,6 +60,10 @@ impl Geometry {
 
     pub fn block_count(self) -> u64 {
         self.block_count
+    }
+
+    fn supports_gpt(self) -> bool {
+        self.block_count >= 6
     }
 
     pub fn header_lba(self, location: CopyLocation) -> u64 {
@@ -82,6 +88,9 @@ pub struct Header {
 
 impl Header {
     pub fn parse(geometry: Geometry, location: CopyLocation, block: &[u8]) -> Result<Self, Error> {
+        if !geometry.supports_gpt() {
+            return Err(Error::Geometry);
+        }
         if block.len() != geometry.block_bytes as usize
             || &block[..8] != b"EFI PART"
             || u32_at(block, 8) != 0x0001_0000

@@ -3,6 +3,8 @@
 use super::{CopyLocation, Error, Geometry, Header, Table};
 use core::ops::Range;
 
+pub mod partition;
+
 pub trait BlockDevice {
     type Error;
 
@@ -24,6 +26,7 @@ pub enum CopyError<E> {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum DiscoveryError<E> {
+    Geometry,
     HeaderBuffer {
         required: usize,
     },
@@ -62,6 +65,9 @@ pub fn discover<'a, D: BlockDevice>(
     backup_array: &'a mut [u8],
 ) -> Result<Discovered<'a, D::Error>, DiscoveryError<D::Error>> {
     let geometry = device.geometry();
+    if !geometry.supports_gpt() {
+        return Err(DiscoveryError::Geometry);
+    }
     let block_bytes = geometry.block_bytes as usize;
     let header_block = header_block
         .get_mut(..block_bytes)
@@ -123,7 +129,7 @@ fn read_copy<'a, D: BlockDevice>(
 ) -> ReadCopy<'a, D::Error> {
     let lba = geometry.header_lba(location);
     if let Err(error) = read_exact(device, lba..lba + 1, header_block) {
-        return Ok(Err(error));
+        return Ok(Err(error.into()));
     }
     let header = match Header::parse(geometry, location, header_block) {
         Ok(header) => header,
@@ -138,7 +144,7 @@ fn read_copy<'a, D: BlockDevice>(
         .get_mut(..required)
         .ok_or(DiscoveryError::ArrayBuffer { location, required })?;
     if let Err(error) = read_exact(device, header.entry_lbas(), entries) {
-        return Ok(Err(error));
+        return Ok(Err(error.into()));
     }
     match header.partitions(entries) {
         Ok(table) => Ok(Ok((header, table))),
@@ -146,14 +152,31 @@ fn read_copy<'a, D: BlockDevice>(
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum TransferError<E> {
+    Read(E),
+    ReadLength { expected: usize, actual: usize },
+}
+
+impl<E> From<TransferError<E>> for CopyError<E> {
+    fn from(error: TransferError<E>) -> Self {
+        match error {
+            TransferError::Read(error) => Self::Read(error),
+            TransferError::ReadLength { expected, actual } => Self::ReadLength { expected, actual },
+        }
+    }
+}
+
 fn read_exact<D: BlockDevice>(
     device: &mut D,
     lbas: Range<u64>,
     buffer: &mut [u8],
-) -> Result<(), CopyError<D::Error>> {
-    let actual = device.read_blocks(lbas, buffer).map_err(CopyError::Read)?;
+) -> Result<(), TransferError<D::Error>> {
+    let actual = device
+        .read_blocks(lbas, buffer)
+        .map_err(TransferError::Read)?;
     if actual != buffer.len() {
-        return Err(CopyError::ReadLength {
+        return Err(TransferError::ReadLength {
             expected: buffer.len(),
             actual,
         });
