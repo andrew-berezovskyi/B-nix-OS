@@ -9,10 +9,15 @@ use bnix_memory::{FRAME_BYTES, FrameAllocator};
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-pub(crate) const QUEUE_TEST: bool = match option_env!("BNIX_AP_QUEUE_TEST") {
+pub(crate) const STRESS_TEST: bool = match option_env!("BNIX_AP_STRESS_TEST") {
     Some(value) => matches!(value.as_bytes(), [b'1']),
     None => false,
 };
+pub(crate) const QUEUE_TEST: bool = STRESS_TEST
+    || match option_env!("BNIX_AP_QUEUE_TEST") {
+        Some(value) => matches!(value.as_bytes(), [b'1']),
+        None => false,
+    };
 pub(crate) const ENABLED: bool = QUEUE_TEST
     || match option_env!("BNIX_AP_RING3_TEST") {
         Some(value) => matches!(value.as_bytes(), [b'1']),
@@ -30,6 +35,8 @@ const COMPLETE: u8 = 1;
 const FAILED: u8 = 2;
 
 static TARGET: AtomicU32 = AtomicU32::new(u32::MAX);
+static TURN: AtomicU32 = AtomicU32::new(u32::MAX);
+static EXPECTED_TLS: AtomicU64 = AtomicU64::new(0);
 static ROOT: AtomicU64 = AtomicU64::new(0);
 static ROOT_SECOND: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_ROOT: AtomicU64 = AtomicU64::new(0);
@@ -39,7 +46,7 @@ static STACK_TOP: AtomicU64 = AtomicU64::new(0);
 static STATUS: AtomicU8 = AtomicU8::new(0);
 
 global_asm!(include_str!("ap_ring3.S"), token = const TOKEN, vector = const VECTOR,
-    user_ss = const USER_SS, user_cs = const USER_CS);
+    user_ss = const USER_SS, user_cs = const USER_CS, stress = const STRESS_TEST as u8);
 
 unsafe extern "C" {
     static bnix_ap_ring3_code: u8;
@@ -48,7 +55,10 @@ unsafe extern "C" {
     static bnix_ap_queue_code: u8;
     static bnix_ap_queue_after_gate: u8;
     static bnix_ap_queue_end: u8;
-    fn bnix_ap_ring3_enter(entry: u64, sp: u64, root: u64) -> u32;
+    static bnix_ap_stress_code: u8;
+    static bnix_ap_stress_after_gate: u8;
+    static bnix_ap_stress_end: u8;
+    fn bnix_ap_ring3_enter(entry: u64, sp: u64, root: u64, tls: u64) -> u32;
     pub(crate) fn bnix_ap_ring3_gate();
 }
 
@@ -77,11 +87,45 @@ pub(crate) fn run_bsp(
             "AP Ring 3 requires a parked target and masked BSP",
         ));
     }
+    if STRESS_TEST {
+        for (slot, &id) in topology.cpus().iter().enumerate() {
+            if slot != topology.bsp() {
+                run_jobs(tables, frames, topology, id)?;
+            }
+        }
+        let cpus = topology.cpus().len();
+        let aps = cpus - 1;
+        let jobs = aps * 2;
+        serial::line(format_args!(
+            "BNIX_AP_STRESS_OK cpus={cpus} aps={aps} ipis={aps} jobs={jobs} tls=isolated fpu=isolated roots=restored frames=restored"
+        ));
+        return Ok(());
+    }
+    run_jobs(tables, frames, topology, id)
+}
+
+fn job_input(id: u32, index: usize) -> (u32, u64) {
+    if STRESS_TEST {
+        (
+            QUEUE_INPUTS[index] + (id << 8),
+            STACK + 0x40 * (index as u64 + 1),
+        )
+    } else {
+        (QUEUE_INPUTS[index], INITIAL_SP)
+    }
+}
+
+fn run_jobs(
+    tables: &Tables,
+    frames: &mut FrameAllocator<'_>,
+    topology: &Boot,
+    id: u32,
+) -> Result<(), Error> {
     let kernel_root = paging::root();
     let available = frames.available();
-    let first = prepare(tables, frames, QUEUE_TEST.then_some(QUEUE_INPUTS[0]))?;
+    let first = prepare(tables, frames, QUEUE_TEST.then_some(job_input(id, 0)))?;
     let second = if QUEUE_TEST {
-        match prepare(tables, frames, Some(QUEUE_INPUTS[1])) {
+        match prepare(tables, frames, Some(job_input(id, 1))) {
             Ok(space) => Some(space),
             Err(error) => {
                 first.destroy(frames);
@@ -97,7 +141,15 @@ pub(crate) fn run_bsp(
     }
     // Transfer only immutable root addresses. Keep ownership of all pages
     // until the AP has acknowledged both jobs from its kernel root.
+    if STRESS_TEST {
+        // The previous AP scrubbed and acknowledged from its kernel root.
+        STATUS.store(0, Ordering::Relaxed);
+        RETURNED.store(0, Ordering::Relaxed);
+    }
     ROOT.store(first.root(), Ordering::Release);
+    if STRESS_TEST {
+        TURN.store(id, Ordering::Release);
+    }
     if QUEUE_TEST {
         super::apic::wake_target(topology, id).map_err(Error::Control)?;
     }
@@ -116,14 +168,14 @@ pub(crate) fn run_bsp(
         ));
     }
     let first_token = if QUEUE_TEST {
-        TOKEN + QUEUE_INPUTS[0]
+        TOKEN + job_input(id, 0).0
     } else {
         TOKEN
     };
     let first_ok = witness(&first, first_token);
     let second_ok = second
         .as_ref()
-        .is_none_or(|space| witness(space, TOKEN + QUEUE_INPUTS[1]));
+        .is_none_or(|space| witness(space, TOKEN + job_input(id, 1).0));
     first.destroy(frames);
     if let Some(space) = second {
         space.destroy(frames);
@@ -134,6 +186,9 @@ pub(crate) fn run_bsp(
         ));
     }
     let cpus = topology.cpus().len();
+    if STRESS_TEST {
+        return Ok(());
+    }
     if QUEUE_TEST {
         serial::line(format_args!(
             "BNIX_AP_QUEUE_OK cpus={cpus} ap={id} ipis=1 jobs=2 roots=2 returns=2 isolated=1 frames=restored"
@@ -155,7 +210,7 @@ fn witness(space: &AddressSpace<'_>, expected: u32) -> bool {
 fn prepare<'a>(
     tables: &'a Tables,
     frames: &mut FrameAllocator<'_>,
-    input: Option<u32>,
+    input: Option<(u32, u64)>,
 ) -> Result<AddressSpace<'a>, Error> {
     let mut space = AddressSpace::new(tables, frames)?;
     if let Err(error) = prepare_space(&mut space, frames, input) {
@@ -168,7 +223,7 @@ fn prepare<'a>(
 fn prepare_space(
     space: &mut AddressSpace<'_>,
     frames: &mut FrameAllocator<'_>,
-    input: Option<u32>,
+    input: Option<(u32, u64)>,
 ) -> Result<(), Error> {
     let staging = Permissions {
         writable: true,
@@ -176,8 +231,15 @@ fn prepare_space(
     };
     space.map(ENTRY, staging, frames)?;
     space.map(STACK, staging, frames)?;
-    let (start, end) = if let Some(value) = input {
-        space.copy_to_user(INITIAL_SP, &value.to_le_bytes())?;
+    let (start, end) = if STRESS_TEST {
+        let (seed, tls) = input.ok_or(Error::InvalidBootMapping)?;
+        space.copy_to_user(tls, &seed.to_le_bytes())?;
+        (
+            core::ptr::addr_of!(bnix_ap_stress_code),
+            core::ptr::addr_of!(bnix_ap_stress_end),
+        )
+    } else if let Some((value, address)) = input {
+        space.copy_to_user(address, &value.to_le_bytes())?;
         (
             core::ptr::addr_of!(bnix_ap_queue_code),
             core::ptr::addr_of!(bnix_ap_queue_end),
@@ -211,10 +273,19 @@ fn prepare_space(
 struct Job {
     root: u64,
     token: u32,
+    tls: u64,
 }
 
 pub(crate) fn run_ap(id: u32, kernel_root: u64, rsp0: u64) {
-    if id != TARGET.load(Ordering::Acquire) {
+    if STRESS_TEST {
+        if wait_for(250_000_000, || {
+            (TURN.load(Ordering::Acquire) == id).then_some(())
+        })
+        .is_none()
+        {
+            return;
+        }
+    } else if id != TARGET.load(Ordering::Acquire) {
         return;
     }
     if QUEUE_TEST && !super::apic::run_ap(id) {
@@ -228,19 +299,29 @@ pub(crate) fn run_ap(id: u32, kernel_root: u64, rsp0: u64) {
         STATUS.store(FAILED, Ordering::Release);
         return;
     };
-    let single = [Job { root, token: TOKEN }];
+    let single = [Job {
+        root,
+        token: TOKEN,
+        tls: 0,
+    }];
     let queue = [
         Job {
             root,
-            token: TOKEN + QUEUE_INPUTS[0],
+            token: TOKEN + job_input(id, 0).0,
+            tls: job_input(id, 0).1,
         },
         Job {
             root: ROOT_SECOND.load(Ordering::Relaxed),
-            token: TOKEN + QUEUE_INPUTS[1],
+            token: TOKEN + job_input(id, 1).0,
+            tls: job_input(id, 1).1,
         },
     ];
     let jobs = if QUEUE_TEST { &queue[..] } else { &single[..] };
     STACK_TOP.store(rsp0, Ordering::Relaxed);
+    if STRESS_TEST && super::cpu::detect().is_err() {
+        STATUS.store(FAILED, Ordering::Release);
+        return;
+    }
     restrict_user_state();
     for job in jobs {
         if job.root == 0 || job.root == kernel_root {
@@ -249,10 +330,11 @@ pub(crate) fn run_ap(id: u32, kernel_root: u64, rsp0: u64) {
         }
         ACTIVE_ROOT.store(job.root, Ordering::Relaxed);
         EXPECTED_TOKEN.store(job.token, Ordering::Relaxed);
+        EXPECTED_TLS.store(job.tls, Ordering::Relaxed);
         // SAFETY: The BSP owns this immutable root with checked RX code, its
         // own RW/NX stack and supervisor mappings. This AP has a dedicated
         // GDT/TSS, RSP0, bootstrap stack and completion gate. IF remains clear.
-        let accepted = unsafe { bnix_ap_ring3_enter(ENTRY, INITIAL_SP, job.root) } == 1;
+        let accepted = unsafe { bnix_ap_ring3_enter(ENTRY, INITIAL_SP, job.root, job.tls) } == 1;
         if !accepted || paging::root() != kernel_root || !paging::interrupts_disabled() {
             STATUS.store(FAILED, Ordering::Release);
             return;
@@ -265,13 +347,21 @@ pub(crate) fn run_ap(id: u32, kernel_root: u64, rsp0: u64) {
 fn restrict_user_state() {
     let cr0: u64;
     let cr4: u64;
-    // SAFETY: The parked CPL0 AP owns all of its CPU-local registers. CR0.TS
-    // denies FP use, and the private profile offers no syscall or TLS ABI.
+    // SAFETY: The parked CPL0 AP owns its CPU registers. Non-stress fixtures
+    // deny FP use. Stress mode uses only the guarded assembly FP/TLS path
+    // after confirming the local CPU features. No mode exposes SYSCALL.
     unsafe {
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        asm!("mov cr0, {}", in(reg) cr0 | (1 << 3), options(nostack, preserves_flags));
-        asm!("mov cr4, {}", in(reg) cr4 & !((1 << 16) | (1 << 18)), options(nostack, preserves_flags));
+        let cr0 = if STRESS_TEST {
+            (cr0 & !((1 << 2) | (1 << 3))) | (1 << 1) | (1 << 5)
+        } else {
+            cr0 | (1 << 3)
+        };
+        let cr4 =
+            cr4 & !((1 << 16) | (1 << 18)) | if STRESS_TEST { (1 << 9) | (1 << 10) } else { 0 };
+        asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
+        asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
         asm!("mov fs, ax", "mov gs, ax", in("ax") 0_u16, options(nostack, preserves_flags));
         for register in [0xc000_0100_u32, 0xc000_0101, 0xc000_0102] {
             asm!("wrmsr", in("ecx") register, in("eax") 0_u32, in("edx") 0_u32, options(nostack, preserves_flags));
@@ -280,7 +370,7 @@ fn restrict_user_state() {
         let high: u32;
         asm!("rdmsr", in("ecx") 0xc000_0080_u32, out("eax") low, out("edx") high,
             options(nomem, nostack, preserves_flags));
-        asm!("wrmsr", in("ecx") 0xc000_0080_u32, in("eax") (low & !1), in("edx") high,
+        asm!("wrmsr", in("ecx") 0xc000_0080_u32, in("eax") (low & !(1 | (1 << 14))), in("edx") high,
             options(nostack, preserves_flags));
     }
 }
@@ -295,19 +385,34 @@ struct HardwareFrame {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn bnix_ap_ring3_verify(frame: *const HardwareFrame, token: u64) -> u32 {
+extern "C" fn bnix_ap_ring3_verify(
+    frame: *const HardwareFrame,
+    token: u64,
+    xmm: u32,
+    tls: u64,
+    residue: u32,
+) -> u32 {
     let stack = STACK_TOP.load(Ordering::Relaxed);
     if stack.checked_sub(size_of::<HardwareFrame>() as u64) != Some(frame.addr() as u64)
         || paging::root() != ACTIVE_ROOT.load(Ordering::Relaxed)
         || !paging::interrupts_disabled()
         || token != u64::from(EXPECTED_TOKEN.load(Ordering::Relaxed))
+        || (STRESS_TEST
+            && (u64::from(xmm) != token
+                || tls != EXPECTED_TLS.load(Ordering::Relaxed)
+                || residue != 0))
     {
         return 0;
     }
     // SAFETY: The dedicated cross-privilege gate received the CPU-built
     // five-word frame at the exact top of this AP's private RSP0 stack.
     let frame = unsafe { &*frame };
-    let (start, after) = if QUEUE_TEST {
+    let (start, after) = if STRESS_TEST {
+        (
+            core::ptr::addr_of!(bnix_ap_stress_code),
+            core::ptr::addr_of!(bnix_ap_stress_after_gate),
+        )
+    } else if QUEUE_TEST {
         (
             core::ptr::addr_of!(bnix_ap_queue_code),
             core::ptr::addr_of!(bnix_ap_queue_after_gate),
