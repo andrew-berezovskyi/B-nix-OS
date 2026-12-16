@@ -42,7 +42,8 @@ fn dispatch() -> Result {
             vm::test_syscalls()?;
             vm::test_elf()?;
             vm::test_initramfs()?;
-            vm::test_extended_state()
+            vm::test_extended_state()?;
+            vm::test_shell()
         }
         ["test", "--suite", "boot"] => vm::test(true, false),
         ["test", "--suite", "exceptions"] => vm::test(false, true),
@@ -55,7 +56,8 @@ fn dispatch() -> Result {
         ["test", "--suite", "elf"] => vm::test_elf(),
         ["test", "--suite", "initramfs"] => vm::test_initramfs(),
         ["test", "--suite", "extended-state"] => vm::test_extended_state(),
-        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state]>".into()),
+        ["test", "--suite", "shell"] => vm::test_shell(),
+        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|shell]>".into()),
     }
 }
 

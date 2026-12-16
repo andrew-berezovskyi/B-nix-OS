@@ -1,0 +1,13 @@
+#![no_std]
+#![forbid(unsafe_code)]
+
+//! Fixed-width values for the implemented B-nix native syscall ABI v1.
+
+pub const VERSION: u32 = 1;
+pub const CONSOLE: u64 = 1;
+pub const MAX_WRITE_BYTES: usize = 256;
+
+pub mod syscall {
+    pub const EXIT: u64 = 0;
+    pub const WRITE: u64 = 1;
+}

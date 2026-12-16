@@ -25,6 +25,7 @@ pub enum Profile {
     Elf,
     Initramfs,
     ExtendedState { fsgsbase: bool },
+    Shell,
 }
 
 impl Profile {
@@ -41,6 +42,7 @@ impl Profile {
             Self::Elf => "elf",
             Self::Initramfs => "initramfs",
             Self::ExtendedState { .. } => "extended-state",
+            Self::Shell => "shell",
         }
     }
 
@@ -66,6 +68,8 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             "bnix-kernel",
             "-p",
             "bnix-init",
+            "-p",
+            "bnix-shell",
             "--target",
             TARGET,
             "--target-dir",
@@ -78,6 +82,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_PROCESS_TEST")
         .env_remove("BNIX_ELF_TEST")
         .env_remove("BNIX_EXTENDED_TEST")
+        .env_remove("BNIX_SHELL_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
@@ -106,11 +111,15 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     if matches!(profile, Profile::ExtendedState { .. }) {
         cargo.env("BNIX_EXTENDED_TEST", "1");
     }
+    if matches!(profile, Profile::Shell) {
+        cargo.env("BNIX_SHELL_TEST", "1");
+    }
     run(&mut cargo)?;
     let programs = target_dir.join(TARGET).join("release");
     let elf = programs.join("bnix-kernel");
     let init = fs::read(programs.join("bnix-init"))?;
-    let archive = initramfs::pack(&[(b"sbin/init", &init)])?;
+    let shell = fs::read(programs.join("bnix-shell"))?;
+    let archive = initramfs::pack(&[(b"bin/shell", &shell), (b"sbin/init", &init)])?;
     fs::write(profile.output().join("initramfs.bnix"), archive)?;
     let header = Command::new("readelf")
         .args(["-h", "-l", "-W"])
@@ -381,6 +390,12 @@ pub fn test_extended_state() -> Result {
     test_case(modern, &iso, "extended-state-max", 1, true, 256)
 }
 
+pub fn test_shell() -> Result {
+    let profile = Profile::Shell;
+    let iso = image(profile)?;
+    test_case(profile, &iso, "shell-256m", 1, true, 256)
+}
+
 fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory: u32) -> Result {
     let output = profile.output();
     let vars = copy_vars(&output, id)?;
@@ -391,6 +406,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         Profile::User("address-spaces", _)
         | Profile::Native
         | Profile::Elf
+        | Profile::Shell
         | Profile::Initramfs => "qemu64,+smep,+smap",
         _ => "qemu64",
     };
@@ -546,6 +562,13 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             .and_then(|count| count.parse::<u64>().ok());
         return extended_state_verdict(after_ready, &exceptions, frames, fsgsbase);
     }
+    if matches!(profile, Profile::Shell) {
+        let frames = before_ready
+            .iter()
+            .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
+            .and_then(|count| count.parse::<u64>().ok());
+        return shell_verdict(after_ready, &exceptions, frames);
+    }
     if let Profile::User(name, fault) = profile {
         if name == "address-spaces" {
             if !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1") {
@@ -692,6 +715,27 @@ fn extended_state_verdict(
             != 1
     {
         return Err("missing user fault, extended state isolation, or exact frame recovery".into());
+    }
+    Ok(())
+}
+
+fn shell_verdict(lines: &[&str], exceptions: &[&str], frames: Option<u64>) -> Result {
+    let frames = frames
+        .filter(|&count| count != 0)
+        .ok_or("missing native shell frame baseline")?;
+    let result =
+        format!("BNIX_SHELL_OK cases=5 statuses=0,0,37,127,2 frames={frames} restored={frames}");
+    if !exceptions.is_empty()
+        || lines
+            != [
+                "shell: native command executed",
+                "commands: help, echo TEXT, exit [STATUS]",
+                "shell: unknown command",
+                "shell: invalid command",
+                &result,
+            ]
+    {
+        return Err("missing shell output, exit statuses or exact resource recovery".into());
     }
     Ok(())
 }

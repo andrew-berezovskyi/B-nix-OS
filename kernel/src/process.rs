@@ -23,6 +23,8 @@ pub(crate) mod elf;
 #[cfg(feature = "vm-test")]
 pub(crate) mod extended_test;
 #[cfg(feature = "vm-test")]
+pub(crate) mod shell_test;
+#[cfg(feature = "vm-test")]
 pub(crate) mod test;
 
 #[cfg(feature = "vm-test")]

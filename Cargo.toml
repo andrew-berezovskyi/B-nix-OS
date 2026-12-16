@@ -1,13 +1,16 @@
 [workspace]
 members = [
+    "crates/bnix-abi",
     "crates/bnix-elf",
     "crates/bnix-gpt",
     "crates/bnix-gui-protocol",
     "crates/bnix-initramfs",
     "crates/bnix-memory",
     "crates/bnix-render",
+    "crates/bnix-runtime",
     "kernel",
     "userspace/init",
+    "userspace/shell",
     "xtask",
 ]
 resolver = "3"

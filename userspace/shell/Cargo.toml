@@ -1,0 +1,15 @@
+[package]
+name = "bnix-shell"
+version = "0.1.0"
+edition = "2024"
+publish = false
+build = "../link-native.rs"
+
+[dependencies]
+bnix-runtime = { path = "../../crates/bnix-runtime" }
+
+[[bin]]
+name = "bnix-shell"
+path = "main.rs"
+test = false
+bench = false
