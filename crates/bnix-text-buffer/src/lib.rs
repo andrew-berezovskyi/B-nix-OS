@@ -83,10 +83,73 @@ impl<const CAPACITY: usize> TextBuffer<CAPACITY> {
     /// collapses to the edge in the requested direction before further motion.
     pub fn move_cursor(&mut self, direction: Direction, extend: bool) {
         let Selection { anchor, cursor } = self.selection;
-        let text = self.text();
         let next = match direction {
             Direction::Earlier if !extend && anchor != cursor => anchor.min(cursor),
             Direction::Later if !extend && anchor != cursor => anchor.max(cursor),
+            _ => self.scalar_neighbor(direction),
+        };
+        self.select_to(next, extend);
+    }
+
+    /// Move to the start (Earlier) or end (Later) of the cursor's logical
+    /// line. A line is separated by LF, and CR immediately before LF belongs
+    /// to the separator. This operation leaves the buffer bytes untouched.
+    pub fn move_to_line_edge(&mut self, direction: Direction, extend: bool) {
+        let cursor = self.selection.cursor;
+        let bytes = self.text().as_bytes();
+        let next = match direction {
+            Direction::Earlier => bytes[..cursor]
+                .iter()
+                .rposition(|&byte| byte == b'\n')
+                .map_or(0, |offset| offset + 1),
+            Direction::Later => match bytes[cursor..].iter().position(|&byte| byte == b'\n') {
+                None => self.length,
+                Some(offset) => {
+                    let lf = cursor + offset;
+                    if lf != 0 && bytes[lf - 1] == b'\r' {
+                        lf - 1
+                    } else {
+                        lf
+                    }
+                }
+            },
+        };
+        self.select_to(next, extend);
+    }
+
+    /// Delete the selection, or a single adjacent scalar when collapsed.
+    /// Returns false at the requested boundary when nothing can be deleted.
+    pub fn delete(&mut self, direction: Direction) -> bool {
+        let mut range = self.selection.range();
+        if range.is_empty() {
+            let neighbor = self.scalar_neighbor(direction);
+            match direction {
+                Direction::Earlier => range.start = neighbor,
+                Direction::Later => range.end = neighbor,
+            }
+            if range.is_empty() {
+                return false;
+            }
+        }
+        self.replace(range, "").expect("validated scalar deletion");
+        true
+    }
+
+    fn select_to(&mut self, cursor: usize, extend: bool) {
+        self.selection = Selection {
+            anchor: if extend {
+                self.selection.anchor
+            } else {
+                cursor
+            },
+            cursor,
+        };
+    }
+
+    fn scalar_neighbor(&self, direction: Direction) -> usize {
+        let cursor = self.selection.cursor;
+        let text = self.text();
+        match direction {
             Direction::Earlier => text[..cursor]
                 .char_indices()
                 .next_back()
@@ -95,11 +158,7 @@ impl<const CAPACITY: usize> TextBuffer<CAPACITY> {
                 .chars()
                 .next()
                 .map_or(cursor, |scalar| cursor + scalar.len_utf8()),
-        };
-        self.selection = Selection {
-            anchor: if extend { anchor } else { next },
-            cursor: next,
-        };
+        }
     }
 
     /// Replace a byte range containing whole scalars. The cursor moves to the
