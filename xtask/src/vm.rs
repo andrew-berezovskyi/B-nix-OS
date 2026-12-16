@@ -54,6 +54,7 @@ pub enum Profile {
     ApRing3 { hardened: bool },
     ApQueue { hardened: bool },
     ApStress { hardened: bool },
+    ApWake { hardened: bool },
     SmpLock { hardened: bool },
     Pci { attached: bool },
     PciHotplug { attached: bool },
@@ -97,6 +98,7 @@ impl Profile {
             Self::ApRing3 { .. } => "ap-ring3",
             Self::ApQueue { .. } => "ap-queue",
             Self::ApStress { .. } => "ap-stress",
+            Self::ApWake { .. } => "ap-wake",
             Self::SmpLock { .. } => "smp-lock",
             Self::Pci { .. } => "pci",
             Self::PciHotplug { .. } => "pci-hotplug",
@@ -170,6 +172,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_AP_RING3_TEST")
         .env_remove("BNIX_AP_QUEUE_TEST")
         .env_remove("BNIX_AP_STRESS_TEST")
+        .env_remove("BNIX_AP_WAKE_TEST")
         .env_remove("BNIX_SMP_LOCK_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
@@ -264,6 +267,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::ApStress { .. }) {
         cargo.env("BNIX_AP_STRESS_TEST", "1");
+    }
+    if matches!(profile, Profile::ApWake { .. }) {
+        cargo.env("BNIX_AP_WAKE_TEST", "1");
     }
     if matches!(profile, Profile::SmpLock { .. }) {
         cargo.env("BNIX_SMP_LOCK_TEST", "1");
@@ -797,6 +803,13 @@ pub fn test_ap_stress() -> Result {
     )
 }
 
+pub fn test_ap_wake() -> Result {
+    test_apic_pair(
+        Profile::ApWake { hardened: false },
+        Profile::ApWake { hardened: true },
+    )
+}
+
 pub fn test_smp_lock() -> Result {
     test_apic_pair(
         Profile::SmpLock { hardened: false },
@@ -806,7 +819,8 @@ pub fn test_smp_lock() -> Result {
 
 fn test_apic_pair(baseline: Profile, hardened: Profile) -> Result {
     let iso = image(baseline)?;
-    let cpu_counts: &[u8] = if matches!(baseline, Profile::ApStress { .. }) {
+    let cpu_counts: &[u8] = if matches!(baseline, Profile::ApStress { .. } | Profile::ApWake { .. })
+    {
         &[2, 4, 8]
     } else {
         &[2, 4]
@@ -880,6 +894,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         | Profile::ApRing3 { hardened: true }
         | Profile::ApQueue { hardened: true }
         | Profile::ApStress { hardened: true }
+        | Profile::ApWake { hardened: true }
         | Profile::SmpLock { hardened: true }
         | Profile::ScopedMmio { hardened: true } => "max",
         Profile::User("address-spaces", _)
@@ -1112,6 +1127,16 @@ fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Resul
                 false,
             )
         }
+        Profile::ApWake { hardened } => {
+            hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
+            let aps = cpus - 1;
+            let requests = aps * 2;
+            (
+                "BNIX_AP_WAKE_OK ",
+                format!("BNIX_AP_WAKE_OK cpus={cpus} aps={aps} rounds=2 requests={requests} wakes={requests} acks={requests} if=masked"),
+                false,
+            )
+        }
         Profile::SmpLock { hardened } => {
             hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
             let cpus = u32::from(cpus);
@@ -1253,6 +1278,7 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::ApRing3 { hardened: true }
             | Profile::ApQueue { hardened: true }
             | Profile::ApStress { hardened: true }
+            | Profile::ApWake { hardened: true }
             | Profile::SmpLock { hardened: true }
             | Profile::ScopedMmio { hardened: true }
     ) && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
