@@ -47,3 +47,29 @@ Experimental opcode 1 offers an inclusive minimum and maximum as two nonzero u16
 Rust 1.88.0 under WSL2 passed formatting, four standalone host tests, strict Clippy for host and bare metal, and `cargo build --offline --target x86_64-unknown-none`, all with exit 0. Tests use fixed reference bytes, both version negotiation outcomes, and malformed frame mutations. The full log is `target/desktop-d503/validation.log`. Registration and CI integration remain with the lead. No transport, native guest connection or QEMU display gate is claimed.
 
 A useful next independent surface task is to validate logical dimensions, pixel stride and checked byte budgets separately from handle ownership construction. Agree with the lead on budget policy and whether to keep it separate from experimental wire message IDs.
+
+## D-504 checked GUI surface descriptors
+
+The desktop branch fast-forwarded to `a932d6e` before this slice. Experimental opcode 3 uses the existing frame header and a 24-byte payload with LE u32 width, height, pitch, format, and LE u64 declared backing extent. Formats 1 and 2 are premultiplied RGBA8888 and BGRA8888. The parser applies caller-specific caps plus absolute limits of 16,384 pixels per axis, 256 KiB pitch, and 512 MiB backing. The final visible row must fit in the declared extent, which must itself fit the independently reported allocation. Padding after the last visible row is optional. Only validated descriptors can be encoded.
+
+On WSL2 with pinned Rust 1.88.0, `cargo test --locked --offline -p bnix-gui-protocol` passed eight tests. Rustfmt, strict Clippy for host and bare metal, and `cargo build --locked --offline -p bnix-gui-protocol --target x86_64-unknown-none` exited 0. See `target/desktop-d504/validation.log`. This slice does not map backing storage or establish peer authority.
+
+Next, validate bounded per-surface damage rectangles in a separate experimental payload.
+
+## D-505 bounded GUI damage framing
+
+This checkpoint follows `8198aeb`. Experimental opcode 4 carries LE u16 count, zero LE u16 reserved, and exactly count records containing LE u32 x, y, width and height. The reader applies caller and protocol caps (32 rectangles, 532 total bytes). Each rectangle has nonzero size and must fit within a validated surface. Out-of-bounds wire geometry is rejected before use. Internal renderer clipping for layout and output damage remains separate. Encoding writes one complete frame to a caller-owned slice without allocating or changing unused bytes.
+
+On WSL2 with pinned Rust 1.88.0, `cargo test --locked --offline -p bnix-gui-protocol -p bnix-render` passed 22 host tests, including four new damage frame cases. Rustfmt, strict Clippy for host and bare metal, and the freestanding protocol build exited 0. See `target/desktop-d505/validation.log`. Native IPC and display execution were not run.
+
+A further independent slice could establish a pure, host-tested Silver Birch theme token model and contrast assertions while display and native IPC prerequisites mature.
+
+## D-506 opaque Silver Birch theme tokens
+
+The dependency-free `bnix-ui-theme` crate provides opaque sRGB semantic tokens for light, dark, and dark-polarity high-contrast modes. The seven approved base colors are unchanged. Ordinary surfaces, text roles, status foregrounds, borders, accent and selection pairs, and focus colors have explicit values. Focus provides separate colors for normal surfaces and the interior of accent and selection fills. This slice does not apply theme settings or render text and focus rings.
+
+On WSL2 with Rust 1.88.0, the isolated crate passed four host tests covering exact approved RGB values, sRGB formula endpoints, normal and large text, status and disabled text, and focus, selection, and control-boundary contrast. The tests use an independent implementation of the W3C relative luminance formula. Minimum ratios are 4.5:1 for normal text and 3:1 for large text and control boundaries. High-contrast mode raises the text targets to 7:1 and 4.5:1. Disabled text is included in the local tests. [WCAG 2.2](https://www.w3.org/TR/WCAG22/#contrast-minimum)
+
+The tests used a disposable copy of the crate until workspace registration. `cargo +1.88.0 test --offline`, rustfmt, strict host and `x86_64-unknown-none` Clippy, and `cargo +1.88.0 build --offline --target x86_64-unknown-none` exited 0. Log and build artifacts are under `target/desktop-d506/`. These measurements cover the specified opaque colors. Native rendering, focus visibility, and accessible behavior require separate guest verification.
+
+Next independent slice: a bounded focus-order model for visible and enabled controls, including forward/backward traversal, removal, and modal scope. Agree with the lead on logical tree and widget ID ownership before adding it.
