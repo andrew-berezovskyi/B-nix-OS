@@ -57,6 +57,7 @@ fn dispatch() -> Result {
             vm::test_virtio_root()?;
             vm::test_virtio_root_commit()?;
             vm::test_virtio_volume()?;
+            vm::test_virtio_file()?;
             vm::test_smp()?;
             vm::test_smp_lock()?;
             vm::test_apic_ipi()?;

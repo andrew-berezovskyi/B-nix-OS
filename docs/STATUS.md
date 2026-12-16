@@ -81,6 +81,14 @@ Clean archive `9a725d7` passed 303 host cases and 141 distinct QEMU guests. The 
 
 The ISO, initramfs and kernel matched across clean builds. SHA-256 values were `05b74a25b27ecd1f81c8aa7ffe08fb676fa8a6824957dc7fa9699681039d9fa5`, `957a29abca417d7499a0372d956f141f68aaa9683ec1233d195ae74a67c68693` and `e107442e42b533a7da2bcea78b702b430f3d77f49a77b82a9e210b575d72565b`. See `target/bnix/team-root-commit-tlb-{host,qemu,repro}.log` in `codex/team-root-directory`. Native mounting, power-cut injection against real QEMU storage and production SMP scheduling remain open.
 
+## M4 native large-file reads and concurrent AP syscalls
+
+Clean source archive `c1f329d` passed 321 host cases and 146 distinct q35/TCG OVMF scenarios. The locked host step, default `cargo xtask test`, and `cargo xtask test --suite memory-high` returned zero. `virtio-file` read all 33,554,432 bytes through 65,536 native VirtIO commands, with the expected full CRC-32 `6a64d240` and all guard sectors. An unauthorized request issued zero reads. The disposable read-only image was byte-identical after the test. The verified path begins with a supplied inode, so this evidence leaves named-file volume mounting open.
+
+The four dedicated `ap-syscall` guests on qemu64 and max exercised private per-AP CR3, RSP0 and entry scratch. The 4-vCPU cases confirmed overlapping hardware syscall handlers on two APs, preservation of FS, GS and XMM state, and frame recovery. Normal production process scheduling remains on the BSP.
+
+Separate clean builds matched the ISO `9a0296b7bb479e960b7f24d29f97c67c00edceb1aba3b36aab2d20c4b463810f`, initramfs `957a29abca417d7499a0372d956f141f68aaa9683ec1233d195ae74a67c68693` and kernel ELF `32c01134cde1b4999e475eba262481cf9d61a46965d8059349b9b8c051bd6368`. See `target/bnix/team-native-file-ap-{host,qemu,repro}.log` in the `codex/team-root-directory-reader` worktree and [independent QA](coordination/agents/06-qa.md#q-643-native-32-mib-file-and-overlapping-ap-syscalls).
+
 ## Workspace lockfile regression
 
 P-410 added a path dependency from `bnix-virtio-pci` to `bnix-virtio-block`. Integration regenerated `Cargo.lock`, but the specialist branch retained the previous dependency graph, so `a4954de` and `81aa6de` failed the host CI step with Cargo exit 101. Platform repaired the missing edge at `926520e` without changing package versions. Independent QA checked 16 captured local and remote refs representing 12 unique snapshots. Only the two captured platform tips failed; the repaired snapshot passed on pinned Cargo 1.88.0. The platform worker also replayed its complete locked CI host step from an archive. [Failed GitHub Actions run](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49895823109) · [QA evidence](coordination/agents/06-qa.md)
