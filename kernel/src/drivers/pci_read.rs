@@ -23,6 +23,10 @@ use crate::{
 
 use super::{SizingConfig, wait_hotplug};
 
+#[path = "pci_read_gpt.rs"]
+mod gpt;
+pub(crate) use gpt::probe_hotplug_virtio_gpt;
+
 #[path = "pci_read_queue.rs"]
 mod queue;
 use queue::{BYTES, QUEUE_SIZE, RequestQueue};
@@ -69,10 +73,37 @@ pub(crate) unsafe fn probe_hotplug_virtio_read(
     frames: &mut FrameAllocator<'_>,
 ) {
     // SAFETY: The caller establishes the exclusive late-insertion contract.
-    let (bus, fixture) = unsafe { wait_hotplug(true) };
-    let Some(mut fixture) = fixture else {
+    let (bus, payload) = unsafe { probe(tables, frames, read_sector) };
+    let Some(payload) = payload else {
         serial::line(format_args!("BNIX_VIRTIO_READ target=absent bus={bus:02x}"));
         return;
+    };
+    assert!(
+        payload
+            .iter()
+            .copied()
+            .enumerate()
+            .all(|(index, byte)| byte == (index as u8).wrapping_mul(31).wrapping_add(0x5a)),
+        "VirtIO fixture sector differs"
+    );
+    serial::line(format_args!(
+        "BNIX_VIRTIO_READ bdf={bus:02x}:00.0 vendor=1af4 device=1042 queue={QUEUE_SIZE} lba={LBA} bytes={BYTES} matches=1 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1",
+    ));
+}
+
+/// Run one bounded workload on the scoped read-only queue.
+///
+/// # Safety
+/// The same exclusive QEMU fixture contract as the public probes applies.
+unsafe fn probe<T>(
+    tables: &mut Tables,
+    frames: &mut FrameAllocator<'_>,
+    operation: impl FnOnce(&mut Reader<'_, ReadBus<'_>>) -> Result<T, &'static str>,
+) -> (u8, Option<T>) {
+    // SAFETY: The caller establishes the exclusive late-insertion contract.
+    let (bus, fixture) = unsafe { wait_hotplug(true) };
+    let Some(mut fixture) = fixture else {
+        return (bus, None);
     };
     let windows = fixture.windows.expect("validated PCI bridge windows");
     let initial_frames = frames.available();
@@ -96,6 +127,7 @@ pub(crate) unsafe fn probe_hotplug_virtio_read(
                 placements,
                 &fixture.snapshot,
                 &mut dma,
+                operation,
             )
         },
     )
@@ -108,27 +140,18 @@ pub(crate) unsafe fn probe_hotplug_virtio_read(
     assert_eq!(frames.available(), initial_frames, "VirtIO leaked frames");
 
     let payload = result.unwrap_or_else(|error| panic!("VirtIO fixture read failed: {error}"));
-    assert!(
-        payload
-            .iter()
-            .copied()
-            .enumerate()
-            .all(|(index, byte)| byte == (index as u8).wrapping_mul(31).wrapping_add(0x5a)),
-        "VirtIO fixture sector differs"
-    );
-    serial::line(format_args!(
-        "BNIX_VIRTIO_READ bdf={bus:02x}:00.0 vendor=1af4 device=1042 queue={QUEUE_SIZE} lba={LBA} bytes={BYTES} matches=1 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1",
-    ));
+    (bus, Some(payload))
 }
 
-fn inspect(
+fn inspect<T>(
     tables: &mut Tables,
     frames: &mut FrameAllocator<'_>,
     lease: &mut Temporary<'_, SizingConfig<'_>>,
     placements: &[Option<Placement>; 6],
     snapshot: &[u8; 256],
     dma: &mut DmaFrame,
-) -> Result<Result<Payload, &'static str>, &'static str> {
+    operation: impl FnOnce(&mut Reader<'_, ReadBus<'_>>) -> Result<T, &'static str>,
+) -> Result<Result<T, &'static str>, &'static str> {
     let bars = placements.map(|entry| match entry {
         Some(placement) => Bar::Memory {
             bytes: placement.end - placement.base,
@@ -169,7 +192,7 @@ fn inspect(
             match lease.with_decode(|| adapter.bus_mut().read_u8(status.bar(), status.offset())) {
                 Ok(Ok(0)) => lease
                     .with_bus_master(|| {
-                        let payload = read_sector(&mut adapter);
+                        let payload = run_workload(&mut adapter, operation);
                         adapter
                             .reset(RESET_ATTEMPTS)
                             .map_err(|_| "device reset unacknowledged")?;
@@ -185,7 +208,10 @@ fn inspect(
     result
 }
 
-fn read_sector(adapter: &mut BlockConfiguration<ReadBus<'_>>) -> Result<Payload, &'static str> {
+fn run_workload<T>(
+    adapter: &mut BlockConfiguration<ReadBus<'_>>,
+    operation: impl FnOnce(&mut Reader<'_, ReadBus<'_>>) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
     let layout = adapter.bus_mut().queue.layout();
     let polls = NonZeroU16::new(u16::MAX).unwrap();
     let mut reader =
@@ -196,6 +222,10 @@ fn read_sector(adapter: &mut BlockConfiguration<ReadBus<'_>>) -> Result<Payload,
     if reader.block_config().block_count() != FIXTURE_BLOCK_COUNT {
         return Err("unexpected fixture geometry");
     }
+    operation(&mut reader)
+}
+
+fn read_sector(reader: &mut Reader<'_, ReadBus<'_>>) -> Result<Payload, &'static str> {
     let mut data = [0; BYTES];
     let bytes = reader.read(LBA..LBA + 1, &mut data).map_err(|error| {
         serial::line(format_args!("VirtIO transfer: {error:?}"));
