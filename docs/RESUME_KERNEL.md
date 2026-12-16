@@ -2,7 +2,7 @@
 
 ## Current baseline
 
-M0, M1, and M2 are verified. M3 is in progress. Initramfs and native init extend the static ELF64 baseline `407bd6e`. Next is extended CPU-state isolation and the single-core scheduler.
+M0, M1, and M2 are verified. M3 is in progress. Native init and synchronous extended-state isolation have QEMU evidence. Next is timer-driven scheduling with per-thread resumable state.
 
 | Completed work | Source and decisions |
 | --- | --- |
@@ -16,6 +16,7 @@ M0, M1, and M2 are verified. M3 is in progress. Initramfs and native init extend
 | Native syscalls and termination | `kernel/src/arch/syscall.{rs,S}` owns native entry and IRETQ return. `kernel/src/process.rs` owns synchronous execution, console writes, terminal outcomes, and address-space cleanup. See ADR 009 and the syscall ABI in [ABI.md](ABI.md). |
 | Static ELF64 and initial stack | `crates/bnix-elf/` owns the first-party parser and host tests. `kernel/src/process/elf.rs` and its test module own mapping, startup stack construction, and rollback checks. `kernel/build.rs` links `userspace/elf-probe/main.rs` with `userspace/linker.ld` for VM testing. |
 | Initramfs and native init | `boot/limine.conf`, `kernel/src/boot.rs`, and `kernel/src/memory/paging.rs` supply, validate, reserve, and preserve the archive module. `crates/bnix-initramfs/` validates its format without allocation. `xtask/src/vm/initramfs.rs` creates the archive and malformed ISO inputs. `userspace/init/` implements the separately built native program. `kernel/src/main.rs` and `kernel/src/process.rs` load it through the first-party ELF path and check teardown. |
+| Synchronous extended state | `kernel/src/arch/{cpu.rs,user.rs,user.S}` own feature gating and state transitions. `kernel/src/process/extended_test.{rs,S}` and `xtask/src/vm.rs` exercise reset and preservation in both QEMU CPU profiles. |
 | Verification and reference docs | The host allocator tests, kernel memory test modules, and `xtask/src/{main,vm}.rs` exercise the new code. [Architecture](ARCHITECTURE.md), [decisions](DECISIONS.md), [ABI](ABI.md), [security](SECURITY.md), [testing](TESTING.md), and [status](STATUS.md) record the accepted design. |
 
 ## Recorded results and limitations
@@ -35,6 +36,6 @@ M0, M1, and M2 are verified. M3 is in progress. Initramfs and native init extend
 
 1. Verify `andrew-berezovskyi` under [AGENTS.md](../AGENTS.md), fetch `origin/main`, and inspect the active branch and worktrees. Keep the legacy and branding refs separate.
 2. Read the M3 gate in [SPEC.md](SPEC.md), the [ABI](ABI.md), and ADRs 009–011. Recheck `cargo xtask test --suite initramfs` and review [STATUS.md](STATUS.md).
-3. Define and implement BSP ownership of FPU/SIMD and FS/GS/TLS state at user transitions, with tests that interleave independent process values and exercise exit and fault paths.
-4. Introduce scheduler-owned runnable contexts and the timer-driven single-core round-robin path. Verify preemption, at least 16 simultaneous independent processes, and resource reclamation.
+3. Rerun `cargo xtask test --suite extended-state`. Review [the worker handoff](coordination/agents/02-kernel.md) and fetch `codex/team-kernel` for the unlinked ready-queue checkpoint `1dca8f5`.
+4. Introduce scheduler-owned resumable contexts and the timer-driven single-core round-robin path. Verify x87/SSE and FS/GS across suspension, preemption, at least 16 simultaneous independent processes and resource reclamation.
 5. Build wait/reap, blocking input, basic IPC, and a native shell on scheduled processes. Keep later milestones gated on M3 acceptance.

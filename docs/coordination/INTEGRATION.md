@@ -15,5 +15,9 @@ Review and test desktop and platform preparation as freestanding libraries. Inte
 | D-501 | `95a65409c4d3299ba9554510849068de549ea41d` | Six renderer reference tests, formatting, host and freestanding Clippy, and `x86_64-unknown-none` library build exited zero in the desktop worktree. See [the desktop handoff](agents/03-desktop.md). |
 | D-502 | `d175a6cce5d394e3666b38e2b3802058ffe1be14` | Four additional damage tracking cases passed with host and freestanding builds. |
 | P-401 | `5b17813e301fc147457a36c061ca2f58c20ddf1e` | Six host cases, strict Clippy, freestanding build, and independently generated primary/backup GPT fixture passed. See [the platform handoff](agents/04-platform.md). |
+| K-301 | `725e51abc3d37bcd2dbc457b1c416857b998eabf` | Both integrated QEMU CPU profiles completed with exit 33. See [the kernel worker handoff](agents/02-kernel.md) and [project status](../STATUS.md). |
+| P-402 | `a1450ee2d6811faabd237c1f128dd28092e94e11` | Nine total GPT cases, strict Clippy, freestanding build, and independently generated regular-file image interoperability passed. The portable API does not change kernel boot. |
+| D-503 | `16e02cb40a5fd13ec50c0fdbceb8810e3371a6d3` | Four GUI handshake cases, strict Clippy and freestanding build passed. No desktop transport ships yet. |
+| K-302 | `1dca8f5224cf196dd95c4b1fe92071f10fab4d74` | Worker checkpoint only. Four host tests and a standalone bare-metal compile passed. The implementation is waiting for a real timer and context owner. |
 
 On the lead worktree, `cargo xtask fetch`, `cargo xtask doctor`, and `cargo xtask test --suite initramfs` exited zero against the starting kernel. All eight QEMU cases passed in the 256 MiB, one-vCPU OVMF profile. See `target/bnix/team-baseline.log`.

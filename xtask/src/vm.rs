@@ -24,6 +24,7 @@ pub enum Profile {
     Native,
     Elf,
     Initramfs,
+    ExtendedState { fsgsbase: bool },
 }
 
 impl Profile {
@@ -39,6 +40,7 @@ impl Profile {
             Self::Native => "syscalls",
             Self::Elf => "elf",
             Self::Initramfs => "initramfs",
+            Self::ExtendedState { .. } => "extended-state",
         }
     }
 
@@ -75,6 +77,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_USER_TEST")
         .env_remove("BNIX_PROCESS_TEST")
         .env_remove("BNIX_ELF_TEST")
+        .env_remove("BNIX_EXTENDED_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
@@ -99,6 +102,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::Elf) {
         cargo.env("BNIX_ELF_TEST", "1");
+    }
+    if matches!(profile, Profile::ExtendedState { .. }) {
+        cargo.env("BNIX_EXTENDED_TEST", "1");
     }
     run(&mut cargo)?;
     let programs = target_dir.join(TARGET).join("release");
@@ -367,18 +373,26 @@ pub fn test_initramfs() -> Result {
     initramfs::test_rejections(profile)
 }
 
+pub fn test_extended_state() -> Result {
+    let baseline = Profile::ExtendedState { fsgsbase: false };
+    let modern = Profile::ExtendedState { fsgsbase: true };
+    let iso = image(baseline)?;
+    test_case(baseline, &iso, "extended-state-qemu64", 1, true, 256)?;
+    test_case(modern, &iso, "extended-state-max", 1, true, 256)
+}
+
 fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory: u32) -> Result {
     let output = profile.output();
     let vars = copy_vars(&output, id)?;
     let serial_path = output.join(format!("{id}.serial.log"));
     let stderr_path = output.join(format!("{id}.qemu.log"));
-    let cpu = if matches!(
-        profile,
-        Profile::User("address-spaces", _) | Profile::Native | Profile::Elf | Profile::Initramfs
-    ) {
-        "qemu64,+smep,+smap"
-    } else {
-        "qemu64"
+    let cpu = match profile {
+        Profile::ExtendedState { fsgsbase: true } => "max",
+        Profile::User("address-spaces", _)
+        | Profile::Native
+        | Profile::Elf
+        | Profile::Initramfs => "qemu64,+smep,+smap",
+        _ => "qemu64",
     };
     let mut child = qemu(iso, &vars, memory, cpus, vga, cpu)
         .args([
@@ -525,6 +539,13 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             .and_then(|count| count.parse::<u64>().ok());
         return elf_verdict(after_ready, &exceptions, frames);
     }
+    if let Profile::ExtendedState { fsgsbase } = profile {
+        let frames = before_ready
+            .iter()
+            .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
+            .and_then(|count| count.parse::<u64>().ok());
+        return extended_state_verdict(after_ready, &exceptions, frames, fsgsbase);
+    }
     if let Profile::User(name, fault) = profile {
         if name == "address-spaces" {
             if !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1") {
@@ -642,6 +663,37 @@ fn elf_verdict(lines: &[&str], exceptions: &[&str], frames: Option<u64>) -> Resu
         return Ok(());
     }
     Err("missing malformed ELF rejection or exact frame recovery".into())
+}
+
+fn extended_state_verdict(
+    lines: &[&str],
+    exceptions: &[&str],
+    frames: Option<u64>,
+    fsgsbase: bool,
+) -> Result {
+    let frames = frames
+        .filter(|&count| count != 0)
+        .ok_or("missing extended state frame baseline")?;
+    let enabled = u8::from(fsgsbase);
+    let expected = format!(
+        "BNIX_EXTENDED_OK x87=isolated sse=isolated tls=isolated fsgsbase={enabled} syscall=preserved exit=0 fault=6 sibling=2 frames={frames} restored={frames}"
+    );
+    let [fault] = exceptions else {
+        return Err("extended state probe must cause exactly one user exception".into());
+    };
+    if !fault.starts_with("BNIX_EXCEPTION vector=6 error=0x0 ")
+        || !fault.split_whitespace().any(|field| field == "cs=0x23")
+        || !lines.contains(fault)
+        || lines.last() != Some(&expected.as_str())
+        || lines
+            .iter()
+            .filter(|line| line.starts_with("BNIX_EXTENDED_OK "))
+            .count()
+            != 1
+    {
+        return Err("missing user fault, extended state isolation, or exact frame recovery".into());
+    }
+    Ok(())
 }
 
 fn native_verdict(lines: &[&str], exceptions: &[&str], baseline: Option<u64>) -> Result {
@@ -859,6 +911,23 @@ mod tests {
         let mut fault = evidence;
         fault[2] = "BNIX_EXCEPTION vector=14 error=0x4 rip=0x400005 cs=0x8 frame=0xffff800000001000 df_ist=false cr2=0x602000";
         assert!(native_verdict(&fault, &[fault[2], ud], Some(5000)).is_err());
+    }
+
+    #[test]
+    fn extended_state_requires_expected_features_user_fault_and_frame_recovery() {
+        let fault = "BNIX_EXCEPTION vector=6 error=0x0 rip=0x410000 cs=0x23";
+        let result = "BNIX_EXTENDED_OK x87=isolated sse=isolated tls=isolated fsgsbase=1 syscall=preserved exit=0 fault=6 sibling=2 frames=5000 restored=5000";
+        let lines = [fault, result];
+        assert!(extended_state_verdict(&lines, &[fault], Some(5000), true).is_ok());
+        assert!(extended_state_verdict(&lines, &[fault], Some(5000), false).is_err());
+        assert!(extended_state_verdict(&lines, &[fault], Some(4999), true).is_err());
+        assert!(extended_state_verdict(&lines, &[], Some(5000), true).is_err());
+        let supervisor_fault = fault.replace("cs=0x23", "cs=0x8");
+        let supervisor_lines = [supervisor_fault.as_str(), result];
+        assert!(
+            extended_state_verdict(&supervisor_lines, &supervisor_lines[..1], Some(5000), true)
+                .is_err()
+        );
     }
 
     #[test]

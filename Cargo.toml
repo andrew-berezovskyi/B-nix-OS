@@ -2,6 +2,7 @@
 members = [
     "crates/bnix-elf",
     "crates/bnix-gpt",
+    "crates/bnix-gui-protocol",
     "crates/bnix-initramfs",
     "crates/bnix-memory",
     "crates/bnix-render",

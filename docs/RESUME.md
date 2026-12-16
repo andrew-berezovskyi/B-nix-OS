@@ -4,7 +4,7 @@ The kernel and presentation tracks have independent restart points.
 
 | Track | Current state | Resume documentation |
 | --- | --- | --- |
-| Kernel | M0–M2 verified in QEMU. M3 boots native init from the read-only initramfs. Next is extended CPU-state isolation. | [Kernel handoff](RESUME_KERNEL.md) · [Status](STATUS.md) · [Specification](SPEC.md) |
+| Kernel | M0–M2 verified in QEMU. M3 boots native init and isolates synchronous x87/SSE and FS/GS state. Next is timer-driven single-core scheduling. | [Kernel handoff](RESUME_KERNEL.md) · [Status](STATUS.md) · [Specification](SPEC.md) |
 | Branding and website | Final brand and GitHub Pages published. Verified draft release attachments and OS artwork integration remain open. | [Branding handoff](RESUME_BRANDING.md) · [Status](BRANDING_STATUS.md) · [Specification](BRANDING_SPEC.md) |
 
 1. Read [AGENTS.md](../AGENTS.md), verify the GitHub identity `andrew-berezovskyi`, and confirm `origin` is `https://github.com/andrew-berezovskyi/B-nix-OS.git`.

@@ -11,6 +11,10 @@ name = "bnix-gpt"
 version = "0.1.0"
 
 [[package]]
+name = "bnix-gui-protocol"
+version = "0.1.0"
+
+[[package]]
 name = "bnix-init"
 version = "0.1.0"
 
