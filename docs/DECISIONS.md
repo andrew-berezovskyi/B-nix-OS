@@ -25,3 +25,9 @@ The architecture reference is Intel SDM Volume 3, the paging and translation cac
 ## ADR 005 · Kernel-owned bootstrap and exception stacks
 
 Reserve page-aligned static stacks in kernel BSS so bootstrap does not depend on a heap. Switch to the BSP stack before the first Rust call. Leave the page below each downward-growing stack unmapped in the kernel root. Kernel physical frames are absent from the direct map, so guard backing does not gain a direct-map alias. The old Limine stack is absent from the kernel root and its physical region remains reserved. The existing independent double-fault IST provides a diagnostic when the exhausted BSP stack cannot receive a page-fault frame.
+
+## ADR 006 · Bounded kernel heap with external buddy metadata
+
+Map 256 KiB of supervisor RW/NX pages in a dedicated PML4 slot. The owned mapper removes writable direct aliases and rolls back frames and page tables if the full range cannot be assembled. Retain an unmapped page at each end. The initial fixed arena excludes demand mapping from allocation, which keeps the frame allocator and heap lock independent. Growth and reclaiming arena pages can use a later VM reservation design.
+
+Use a binary buddy tree with 16-byte minimum blocks. A power-of-two block covering both the requested size and alignment satisfies Rust `Layout` when the arena base is aligned to its capacity. The 8 KiB tree sits in kernel storage outside the arena and coalesces siblings when both are free. Internal fragmentation follows the block order. Accounting reports charged block bytes, peak bytes, and active allocations. Exhaustion returns null from `GlobalAlloc`. The allocator lock serializes metadata accesses. IRQ, exception, and panic paths must remain allocation-free. Assert those constraints again when the kernel adds APs and preemption.

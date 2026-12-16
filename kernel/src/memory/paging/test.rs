@@ -33,6 +33,19 @@ fn check_layout(tables: &Tables) {
     }
     assert_eq!(tables.lookup(0), Err(Error::NotMapped));
     assert_eq!(tables.lookup(tables.hhdm), Err(Error::NotMapped));
+    assert_eq!(
+        tables.lookup(HEAP_START - FRAME_BYTES),
+        Err(Error::NotMapped)
+    );
+    assert_eq!(tables.lookup(HEAP_END), Err(Error::NotMapped));
+    for page in (HEAP_START..HEAP_END).step_by(FRAME_BYTES as usize) {
+        expect_entry(tables, page, RW);
+        let physical = tables.lookup(page).unwrap().1 & ADDRESS;
+        assert_eq!(
+            tables.lookup(tables.direct(physical).unwrap()),
+            Err(Error::NotMapped)
+        );
+    }
 }
 
 fn write_code() {
@@ -117,18 +130,28 @@ pub fn run(case: &str, tables: &mut Tables, frames: &mut FrameAllocator<'_>) {
             tables.unmap(WINDOW, frames).unwrap();
             assert_eq!(frames.available(), available);
 
-            // Leave two frames free. Mounting a page in the empty window now
-            // runs out of frames precisely while creating the new branch.
-            let spare_a = frames.allocate().unwrap();
-            let spare_b = frames.allocate().unwrap();
+            // Leave two frames free to fail during table creation, then four to
+            // fail partway through the same range mapping used by heap startup.
+            let spare: [u64; 4] = core::array::from_fn(|_| frames.allocate().unwrap());
             while frames.allocate().is_some() {}
-            frames.free(spare_a).unwrap();
-            frames.free(spare_b).unwrap();
+            for &frame in &spare[..2] {
+                frames.free(frame).unwrap();
+            }
             assert_eq!(tables.map(WINDOW, RW, frames), Err(Error::OutOfFrames));
             assert_eq!(frames.available(), 2);
             assert_eq!(tables.lookup(WINDOW), Err(Error::NotMapped));
+            for &frame in &spare[2..] {
+                frames.free(frame).unwrap();
+            }
+            assert_eq!(
+                tables.map_owned_range(WINDOW, WINDOW + 2 * FRAME_BYTES, frames),
+                Err(Error::OutOfFrames)
+            );
+            assert_eq!(frames.available(), 4);
+            assert_eq!(tables.lookup(WINDOW), Err(Error::NotMapped));
+            assert_eq!(tables.lookup(WINDOW + FRAME_BYTES), Err(Error::NotMapped));
             arch::serial::line(format_args!(
-                "BNIX_VMM_OPS_OK mapped=1 protected=1 unmapped=1 wx_rejected=1 oom_rollback=1"
+                "BNIX_VMM_OPS_OK mapped=1 protected=1 unmapped=1 wx_rejected=1 oom_rollback=1 range_rollback=1"
             ));
             return;
         }

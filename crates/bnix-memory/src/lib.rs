@@ -5,6 +5,8 @@
 
 use core::alloc::Layout;
 
+pub mod heap;
+
 pub const FRAME_BYTES: u64 = 4096;
 const WORD_BITS: usize = u64::BITS as usize;
 

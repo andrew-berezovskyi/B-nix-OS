@@ -17,6 +17,7 @@ pub enum Profile {
     Fault(&'static str, u8),
     Memory,
     Paging(&'static str, Option<u8>),
+    Heap,
 }
 
 impl Profile {
@@ -27,6 +28,7 @@ impl Profile {
             Self::Fault(name, _) => name,
             Self::Memory => "memory",
             Self::Paging(name, _) => name,
+            Self::Heap => "heap",
         }
     }
 
@@ -57,7 +59,8 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .arg(&target_dir)
         .env_remove("BNIX_FAULT")
         .env_remove("BNIX_MEMORY_TEST")
-        .env_remove("BNIX_PAGING_TEST");
+        .env_remove("BNIX_PAGING_TEST")
+        .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "vm-test"]);
     }
@@ -69,6 +72,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if let Profile::Paging(name, _) = profile {
         cargo.env("BNIX_PAGING_TEST", name);
+    }
+    if matches!(profile, Profile::Heap) {
+        cargo.env("BNIX_HEAP_TEST", "1");
     }
     run(&mut cargo)?;
     let elf = target_dir.join(TARGET).join("release/bnix-kernel");
@@ -285,6 +291,12 @@ pub fn test_paging() -> Result {
     Ok(())
 }
 
+pub fn test_heap() -> Result {
+    let profile = Profile::Heap;
+    let iso = image(profile)?;
+    test_case(profile, &iso, "heap-256m", 1, true, 256)
+}
+
 fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory: u32) -> Result {
     let output = profile.output();
     let vars = copy_vars(&output, id)?;
@@ -386,6 +398,9 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     if !before_ready.contains(&"BNIX_STACKS_READY guards=5 limine=unmapped") {
         return Err("missing guarded-stack verification".into());
     }
+    if !before_ready.contains(&"BNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144") {
+        return Err("missing initialized kernel heap".into());
+    }
     let exceptions: Vec<_> = lines
         .iter()
         .copied()
@@ -396,7 +411,7 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             return paging_fault_verdict(name, error, after_ready, &exceptions);
         }
         if !after_ready.contains(
-            &"BNIX_VMM_OPS_OK mapped=1 protected=1 unmapped=1 wx_rejected=1 oom_rollback=1",
+            &"BNIX_VMM_OPS_OK mapped=1 protected=1 unmapped=1 wx_rejected=1 oom_rollback=1 range_rollback=1",
         ) {
             return Err(
                 "missing mapping, protection, unmap, W^X, or allocation rollback evidence".into(),
@@ -424,6 +439,13 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     }
     if !exceptions.is_empty() {
         return Err("unexpected exception after boot".into());
+    }
+    if matches!(profile, Profile::Heap)
+        && !after_ready.contains(
+            &"BNIX_HEAP_OK cycles=10000 live=0 allocations=0 peak=262144 oom=1 coalesced=1",
+        )
+    {
+        return Err("missing heap allocation, coalescing, or OOM evidence".into());
     }
     if matches!(profile, Profile::Memory) {
         let capacity = before_ready
@@ -516,7 +538,7 @@ fn stack_guard_verdict(lines: &[&str], exceptions: &[&str]) -> Result {
 mod tests {
     use super::*;
 
-    const BOOT: &str = "B-nix OS 2.0.0-dev x86_64\nBNIX_METADATA uefi64 fixture\nBNIX_VMM_READY root=0x2000 previous=0x1000 nxe=1 wp=1\nBNIX_STACKS_READY guards=5 limine=unmapped\nBNIX_PIT ticks=2\nBNIX_FB_OK 800x600\nBNIX_BOOT_OK\n";
+    const BOOT: &str = "B-nix OS 2.0.0-dev x86_64\nBNIX_METADATA uefi64 fixture\nBNIX_VMM_READY root=0x2000 previous=0x1000 nxe=1 wp=1\nBNIX_STACKS_READY guards=5 limine=unmapped\nBNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144\nBNIX_PIT ticks=2\nBNIX_FB_OK 800x600\nBNIX_BOOT_OK\n";
 
     #[test]
     fn requires_boot_evidence_and_success_exit() {
