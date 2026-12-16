@@ -41,4 +41,11 @@ M0 through M3 are verified. M3 acceptance tested `7163ee1`. Normal init uses a r
 5. Connect the ACPI byte decoder to a bounded read-only firmware mapping. Limine base revision 3 returns a physical RSDP and does not guarantee ACPI tables are present in the HHDM. Validate reserved firmware ranges and table sizes before borrowing bytes. Validate and record the live MADT before enabling interrupt routing based on its entries. [Limine boot protocol](https://github.com/limine-bootloader/limine-protocol/blob/42e836e30242c2c14f889fd76c6f9a57b0c18ec2/PROTOCOL.md)
 6. Keep renderer, GUI protocol and toolkit work portable until the M4 gate. Follow [M5_DESKTOP_SPEC.md](M5_DESKTOP_SPEC.md) for native desktop acceptance.
 
+## Active next integration
+
+- The native namespace worker `codex/team-root-native-namespace` contains the nested inventory and scoped replacement profiles. Five focused guests passed at the source checkpoint `7c57eb4`. Re-run the whole candidate before promotion, including AP user-fault and local-timer continuation profiles. Preserve the independent replacement and inventory worker refs.
+- Add the eight-operation replacement transaction to the older checkpoint interruption harness. Verify both old named contents and the complete new content after a fresh read-only reopen at every cut. Keep the existing positive generation-13 verdict strict.
+- Connect a normal boot PCI identity registry to an explicit read-only filesystem mount, with stable handles and process-local cursors. Follow with user-visible seek, rename, unlink, permission and error tests. The current fault and inventory profiles use dedicated guest authority.
+- Continue native AP work with a detached IRQ continuation and exact CPU/root/generation ownership. Verify interrupt ordering, resumption, resource accounting and cross-CPU scheduler/allocator/IPC behavior before ordinary AP task placement.
+
 The normal session uses PIT-backed UART polling while blocked. The boot handshake authorizes one directional mailbox and one interactive input owner. The 1,000-cycle process test exercises actual isolated roots and exit teardown through the synchronous test owner. It leaves production-supervisor stress testing for a subsequent profile.
