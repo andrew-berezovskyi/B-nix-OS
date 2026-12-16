@@ -149,3 +149,11 @@ The desktop branch fast-forwarded to `aecc689`. `bnix_gui_protocol::buffer_pool`
 These states define ordering, not memory ownership enforcement. The compositor must establish immutable content separately through a snapshot or a verified writable-mapping policy before submitting, and must stop all access before completing. Identity transport, GUI wire frames and native scanout are unchanged.
 
 On WSL2 with pinned Rust 1.88.0, `cargo test --locked --offline -p bnix-gui-protocol` passed 30 host tests, including five new cases for completion and duplicate rejection, stale events on reuse or replacement, exact cancellation, out-of-order completion across buffers, and safe drainage after exhaustion. Formatting, strict host/target Clippy and the freestanding build all exited 0. See `target/desktop-d516/validation.log`. No native QEMU display or mapping behavior was exercised.
+
+## D-517 bounded client/window teardown
+
+The compositor window stack now issues local, non-recycled client IDs for up to 16 clients and associates owned windows with those IDs. Authorization verifies the live client and exact window owner. The existing compositor-owned insert and mutation methods remain available for trusted scene operations. The future session adapter must bind a client ID to its authenticated endpoint and check authorization before applying a queued client request.
+
+Disconnect removes all windows owned by that client in a single bounded pass, retains the surviving painter order, marks the exposed regions, and restores focus only after the removal pass. Hidden windows do not add damage. New clients can use freed client slots while retired IDs stay invalid. This slice changes the local renderer model and leaves endpoint, I/O, buffer teardown, and native process lifecycle to later integration.
+
+On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 34 host tests. Three new cases verify ownership and stale clients, retained order and focus, and pixel-for-pixel comparison of a repaint after disconnect against a full reference of the surviving scene. Rustfmt, strict host and target Clippy, and the freestanding renderer build all exited 0. See `target/desktop-d517/validation.log`. Native display and IPC were not exercised.

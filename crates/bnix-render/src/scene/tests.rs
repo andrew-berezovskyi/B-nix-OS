@@ -305,3 +305,66 @@ fn cursor_rejects_invalid_geometry_and_handles_negative_origins() {
         bounds(-1, -1)
     );
 }
+
+#[test]
+fn disconnect_repaints_the_exposed_pixels_of_the_surviving_scene() {
+    let mut scene = Scene::new(scratch_layout(), BG).unwrap();
+    let surviving = scene.windows().connect_client().unwrap();
+    let departing = scene.windows().connect_client().unwrap();
+    let back_bounds = bounds(1, 0);
+    let departing_bounds = bounds(2, 1);
+    let front_bounds = bounds(3, 1);
+    let back = scene
+        .windows()
+        .insert_owned(surviving, back_bounds)
+        .unwrap();
+    let obscuring = scene
+        .windows()
+        .insert_owned(departing, departing_bounds)
+        .unwrap();
+    let front = scene
+        .windows()
+        .insert_owned(surviving, front_bounds)
+        .unwrap();
+    let layers = [
+        Layer {
+            window: front,
+            surface: frame(&TOP),
+        },
+        Layer {
+            window: back,
+            surface: frame(&BASE),
+        },
+        Layer {
+            window: obscuring,
+            surface: frame(&TOP),
+        },
+    ];
+    let mut scratch = [0xa5; SCRATCH_PITCH * HEIGHT as usize];
+    let mut target = [0x5a; OUTPUT_PITCH * HEIGHT as usize];
+    repaint(&mut scene, &layers, &mut scratch, &mut target).unwrap();
+    assert_eq!(
+        target,
+        reference(&[
+            (back_bounds, &BASE),
+            (departing_bounds, &TOP),
+            (front_bounds, &TOP)
+        ])
+    );
+
+    assert_eq!(scene.windows().disconnect_client(departing), Ok(1));
+    assert_eq!(
+        scene.windows().damage(),
+        &[Coverage {
+            x: 2,
+            y: 1,
+            width: 2,
+            height: 2
+        }]
+    );
+    repaint(&mut scene, &layers[..2], &mut scratch, &mut target).unwrap();
+    assert_eq!(
+        target,
+        reference(&[(back_bounds, &BASE), (front_bounds, &TOP)])
+    );
+}

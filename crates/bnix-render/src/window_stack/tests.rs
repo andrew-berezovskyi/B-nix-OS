@@ -224,3 +224,75 @@ fn repeated_geometry_changes_fall_back_to_full_output_damage() {
         &[coverage(16, 0, 1, 1), coverage(18, 0, 1, 1)]
     );
 }
+
+#[test]
+fn disconnect_removes_only_owned_windows_preserving_survivor_order_and_damage() {
+    let mut stack = stack();
+    let a = stack.connect_client().unwrap();
+    let b = stack.connect_client().unwrap();
+    let first = stack.insert_owned(b, rect(0, 0, 2, 2)).unwrap();
+    let doomed = stack.insert_owned(a, rect(-1, 1, 4, 3)).unwrap();
+    let last = stack.insert_owned(b, rect(6, 5, 4, 3)).unwrap();
+    let hidden = stack.insert_owned(a, rect(15, 0, 2, 2)).unwrap();
+    stack.set_visible(hidden, false).unwrap();
+    stack.focus(doomed).unwrap();
+    stack.clear_damage();
+
+    assert_eq!(stack.disconnect_client(a), Ok(2));
+    assert_eq!(stack.focused(), Some(last));
+    assert!(
+        stack
+            .windows()
+            .iter()
+            .map(|window| window.id)
+            .eq([first, last])
+    );
+    assert_eq!(
+        stack.damage(),
+        &[coverage(0, 1, 3, 3), coverage(6, 5, 4, 3)]
+    );
+    assert_eq!(stack.authorize(b, first), Ok(()));
+    assert_eq!(stack.authorize(b, last), Ok(()));
+    assert_eq!(stack.authorize(b, doomed), Err(StackError::Unknown));
+    assert_eq!(stack.authorize(a, first), Err(StackError::UnknownClient));
+}
+
+#[test]
+fn client_slot_reuse_does_not_authorize_stale_or_foreign_requests() {
+    let mut stack = stack();
+    let dropped = stack.connect_client().unwrap();
+    let other = stack.connect_client().unwrap();
+    let foreign = stack.insert_owned(other, rect(0, 0, 1, 1)).unwrap();
+    let system = stack.insert(rect(0, 0, 1, 1)).unwrap();
+    assert_eq!(
+        stack.authorize(dropped, foreign),
+        Err(StackError::ForeignWindow)
+    );
+    assert_eq!(
+        stack.authorize(other, system),
+        Err(StackError::ForeignWindow)
+    );
+    for _ in 2..MAX_CLIENTS {
+        stack.connect_client().unwrap();
+    }
+    assert_eq!(stack.connect_client(), Err(StackError::ClientCapacity));
+    assert_eq!(stack.disconnect_client(dropped), Ok(0));
+    let replacement = stack.connect_client().unwrap();
+    assert_ne!(dropped, replacement);
+    assert_eq!(
+        stack.disconnect_client(dropped),
+        Err(StackError::UnknownClient)
+    );
+    assert_eq!(
+        stack.insert_owned(dropped, rect(0, 0, 1, 1)),
+        Err(StackError::UnknownClient)
+    );
+    assert_eq!(
+        stack.authorize(replacement, foreign),
+        Err(StackError::ForeignWindow)
+    );
+    stack.disconnect_client(replacement).unwrap();
+    stack.next_client = u64::MAX;
+    assert_eq!(stack.connect_client(), Err(StackError::IdentityExhausted));
+    assert_eq!(stack.authorize(other, foreign), Ok(()));
+}
