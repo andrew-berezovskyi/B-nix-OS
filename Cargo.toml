@@ -13,6 +13,7 @@ members = [
     "crates/bnix-memory",
     "crates/bnix-preferences",
     "crates/bnix-render",
+    "crates/bnix-rootfs",
     "crates/bnix-runtime",
     "crates/bnix-task-monitor",
     "crates/bnix-terminal-model",

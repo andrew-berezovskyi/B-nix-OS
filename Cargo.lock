@@ -80,6 +80,14 @@ name = "bnix-render"
 version = "0.1.0"
 
 [[package]]
+name = "bnix-rootfs"
+version = "0.1.0"
+dependencies = [
+ "bnix-gpt",
+ "bnix-initramfs",
+]
+
+[[package]]
 name = "bnix-runtime"
 version = "0.1.0"
 dependencies = [
