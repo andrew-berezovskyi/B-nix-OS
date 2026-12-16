@@ -89,6 +89,14 @@ The four dedicated `ap-syscall` guests on qemu64 and max exercised private per-A
 
 Separate clean builds matched the ISO `9a0296b7bb479e960b7f24d29f97c67c00edceb1aba3b36aab2d20c4b463810f`, initramfs `957a29abca417d7499a0372d956f141f68aaa9683ec1233d195ae74a67c68693` and kernel ELF `32c01134cde1b4999e475eba262481cf9d61a46965d8059349b9b8c051bd6368`. See `target/bnix/team-native-file-ap-{host,qemu,repro}.log` in the `codex/team-root-directory-reader` worktree and [independent QA](coordination/agents/06-qa.md#q-643-native-32-mib-file-and-overlapping-ap-syscalls).
 
+## M4 named root reads and common syscall entry
+
+Clean archive `47632e4` passed 330 host cases and 148 distinct QEMU guests. `bash tools/qa/host-checks.sh`, `cargo xtask test` and `cargo xtask test --suite memory-high` returned zero. Both `virtio-volume` cases exited QEMU with status 33. The matched case resolved the name `report` through GPT, checkpoint 12, root directory, inode index and inode, then read 12 bytes spanning two physical fragments. Root search denial submitted zero commands. A missing name read only the directory. The CRC-valid aliased file extent was refused with zero fragment reads and an unchanged output buffer. Byte comparison verified that both disposable images remained unchanged.
+
+The BSP kernel owner now binds to a verified hardware CPU slot. The BSP and isolated AP entry paths share the aligned scratch and register-frame layout. Both normal console profiles and dedicated AP syscall, VFS, IPC and nested IRQ profiles passed. Applications remain scheduled on the BSP in normal images.
+
+The ISO `78273c0dd6a1370bd600a8604f4bc642a5ca5527c02f1ec3eb70b472848a61f3`, initramfs `957a29abca417d7499a0372d956f141f68aaa9683ec1233d195ae74a67c68693` and kernel `4632716f2646628684341fa3ac7f6be43d2d7c7589fdd41a9edd32ed6088e997` matched across separate clean builds. Evidence is under `target/bnix/team-volume-native-{host,qemu,repro}.log` in the `codex/team-root-volume-native` worktree. Persistent mounting, mutable namespaces and production AP scheduling keep M4 open.
+
 ## Workspace lockfile regression
 
 P-410 added a path dependency from `bnix-virtio-pci` to `bnix-virtio-block`. Integration regenerated `Cargo.lock`, but the specialist branch retained the previous dependency graph, so `a4954de` and `81aa6de` failed the host CI step with Cargo exit 101. Platform repaired the missing edge at `926520e` without changing package versions. Independent QA checked 16 captured local and remote refs representing 12 unique snapshots. Only the two captured platform tips failed; the repaired snapshot passed on pinned Cargo 1.88.0. The platform worker also replayed its complete locked CI host step from an archive. [Failed GitHub Actions run](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49895823109) · [QA evidence](coordination/agents/06-qa.md)
