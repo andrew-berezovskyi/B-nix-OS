@@ -1,0 +1,210 @@
+//! One-at-a-time bounded VirtIO block request execution.
+
+use core::{num::NonZeroU16, ops::Range};
+
+use bnix_virtio_block::{
+    BlockConfig, Error as BlockError, STATUS_PENDING,
+    init::{self, ConfigurationIo},
+    queue::{QueueError, Submission, Used},
+};
+
+use crate::block::{self, BarIo, BlockConfiguration, ConfiguredQueue};
+
+/// Ordered access to the queue memory owned by the same VirtIO PCI function.
+/// The implementation retains exclusive, initialized DMA storage until a
+/// valid completion or acknowledged device reset.
+pub trait RequestBus: BarIo {
+    /// Encode the header and pending status, stage descriptors and the
+    /// available slot, then publish the available index with release ordering.
+    /// A returned error may mean the request was already exposed.
+    fn publish(
+        &mut self,
+        submission: &Submission,
+        header_address: u64,
+        header: [u8; 16],
+        status_address: u64,
+        pending_status: u8,
+    ) -> Result<(), Self::Error>;
+
+    /// Acquire device writes before exposing the observed used index.
+    fn used_index(&mut self) -> Result<u16, Self::Error>;
+
+    fn used_element(&mut self, slot: u16) -> Result<[u8; 8], Self::Error>;
+
+    fn request_status(&mut self, address: u64) -> Result<u8, Self::Error>;
+
+    /// Copy the synchronized payload. An error must leave output unchanged.
+    fn copy_payload(&mut self, address: u64, output: &mut [u8]) -> Result<(), Self::Error>;
+}
+
+pub struct Layout {
+    pub queue_size: u16,
+    pub ring_addresses: [u64; 3],
+    /// Header, data, and status addresses.
+    pub request_addresses: [u64; 3],
+    pub aperture: Range<u64>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Error<E> {
+    Transport(block::Error<E>),
+    Bus(E),
+    Request(BlockError),
+    Queue(QueueError),
+    BufferLength,
+    DeviceStatus(u8),
+    Timeout,
+    ResetRequired,
+}
+
+pub type StartError<E> = init::Error<block::Error<E>, block::Error<E>>;
+
+pub struct Reader<'a, B> {
+    configuration: &'a mut BlockConfiguration<B>,
+    queue: ConfiguredQueue<1>,
+    block: BlockConfig,
+    addresses: [u64; 3],
+    poll_attempts: NonZeroU16,
+    reset_required: bool,
+}
+
+impl<'a, B: RequestBus> Reader<'a, B> {
+    /// Retain the supplied device configuration and DMA ownership even on
+    /// initialization failure. After dropping a reader, the owner must
+    /// acknowledge a device reset before reclaiming its device-visible rings.
+    pub fn start(
+        configuration: &'a mut BlockConfiguration<B>,
+        layout: Layout,
+        reset_attempts: NonZeroU16,
+        poll_attempts: NonZeroU16,
+    ) -> Result<Self, StartError<B::Error>> {
+        let mut queue = None;
+        let ready = init::initialize(configuration, reset_attempts, |io, _| {
+            queue = Some(io.configure_split_queue(
+                layout.queue_size,
+                layout.ring_addresses,
+                layout.aperture,
+            )?);
+            Ok(())
+        })?;
+        Ok(Self {
+            configuration,
+            queue: queue.expect("successful initialization configured the queue"),
+            block: ready.block,
+            addresses: layout.request_addresses,
+            poll_attempts,
+            reset_required: false,
+        })
+    }
+
+    pub fn block_config(&self) -> BlockConfig {
+        self.block
+    }
+
+    /// Read exactly one bounded request without exposing incomplete data.
+    pub fn read(&mut self, lbas: Range<u64>, output: &mut [u8]) -> Result<usize, Error<B::Error>> {
+        if self.reset_required {
+            return Err(Error::ResetRequired);
+        }
+        let read = self.block.read(lbas).map_err(Error::Request)?;
+        if output.len() != read.bytes() as usize {
+            return Err(Error::BufferLength);
+        }
+        if let Err(error) = self.check_status().and_then(|()| self.check_idle()) {
+            self.reset_required = true;
+            return Err(error);
+        }
+        let submission = self
+            .queue
+            .state
+            .submit(read, self.addresses)
+            .map_err(Error::Queue)?;
+        let result = self.execute(submission, read.header(), output);
+        if let Err(error) = &result
+            && !matches!(
+                error,
+                Error::Request(BlockError::Io | BlockError::Unsupported)
+            )
+        {
+            self.reset_required = true;
+        }
+        result
+    }
+
+    fn execute(
+        &mut self,
+        submission: Submission,
+        header: [u8; 16],
+        output: &mut [u8],
+    ) -> Result<usize, Error<B::Error>> {
+        let [header_address, data_address, status_address] = self.addresses;
+        let bus = self.configuration.bus_mut();
+        bus.publish(
+            &submission,
+            header_address,
+            header,
+            status_address,
+            STATUS_PENDING,
+        )
+        .map_err(Error::Bus)?;
+        let notify = self.queue.notification;
+        bus.write_le16(
+            notify.register.bar(),
+            notify.register.offset(),
+            notify.value,
+        )
+        .map_err(Error::Bus)?;
+
+        for _ in 0..self.poll_attempts.get() {
+            self.check_status()?;
+            let bus = self.configuration.bus_mut();
+            let index = bus.used_index().map_err(Error::Bus)?;
+            let slot = match self.queue.state.next_used_slot(index) {
+                Ok(slot) => slot,
+                Err(QueueError::Empty) => continue,
+                Err(error) => return Err(Error::Queue(error)),
+            };
+            let used = Used::from_le_bytes(bus.used_element(slot).map_err(Error::Bus)?);
+            if used.head != u32::from(submission.descriptors[0]) {
+                return Err(Error::Queue(QueueError::UsedHead));
+            }
+            let status = bus.request_status(status_address).map_err(Error::Bus)?;
+            self.queue
+                .state
+                .complete(index, used, |_| status)
+                .map_err(Error::Queue)?
+                .result
+                .map_err(Error::Request)?;
+            self.check_status()?;
+            self.configuration
+                .bus_mut()
+                .copy_payload(data_address, output)
+                .map_err(Error::Bus)?;
+            return Ok(output.len());
+        }
+        Err(Error::Timeout)
+    }
+
+    fn check_status(&mut self) -> Result<(), Error<B::Error>> {
+        let status = self.configuration.read_status().map_err(Error::Transport)?;
+        // ACKNOWLEDGE, DRIVER, FEATURES_OK and DRIVER_OK are set.
+        // FAILED and DEVICE_NEEDS_RESET are clear.
+        if status & 0xcf != 15 {
+            return Err(Error::DeviceStatus(status));
+        }
+        Ok(())
+    }
+
+    fn check_idle(&mut self) -> Result<(), Error<B::Error>> {
+        let used = self
+            .configuration
+            .bus_mut()
+            .used_index()
+            .map_err(Error::Bus)?;
+        match self.queue.state.next_used_slot(used) {
+            Err(QueueError::Empty) => Ok(()),
+            Err(error) => Err(Error::Queue(error)),
+            Ok(_) => Err(Error::Queue(QueueError::UsedIndex)),
+        }
+    }
+}

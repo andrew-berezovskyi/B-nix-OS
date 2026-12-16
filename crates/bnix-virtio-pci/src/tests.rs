@@ -227,6 +227,11 @@ enum Access {
     Write8(u64, u8),
     Write16(u64, u16),
     Write32(u64, u32),
+    Publish(u16, u16),
+    UsedIndex(u16),
+    UsedElement(u16),
+    RequestStatus,
+    CopyPayload,
 }
 
 struct Bus {
@@ -241,6 +246,10 @@ struct Bus {
     ring_words: [u32; 6],
     notify_offset: u16,
     ignore_write: Option<u64>,
+    behavior: RequestBehavior,
+    issued: bool,
+    used: u16,
+    completion_delay: u8,
     trace: std::vec::Vec<Access>,
 }
 
@@ -258,6 +267,10 @@ impl Bus {
             ring_words: [0; 6],
             notify_offset: 3,
             ignore_write: None,
+            behavior: RequestBehavior::Good,
+            issued: false,
+            used: 0,
+            completion_delay: 1,
             trace: std::vec::Vec::new(),
         }
     }
@@ -330,6 +343,7 @@ impl BarIo for Bus {
                 self.queue_size = value;
                 Ok(())
             }
+            0x40c if value == 0 && self.behavior != RequestBehavior::FailedNotify => Ok(()),
             0x11c => {
                 self.queue_enable = value;
                 Ok(())
@@ -599,4 +613,223 @@ fn invalid_queue_contract_never_enables_or_marks_device_live() {
         assert!(!bus.trace.contains(&Write8(0x114, 15)));
         assert_eq!(bus.status, 139);
     }
+}
+
+use crate::read::{Error as ReadError, Layout, Reader, RequestBus};
+use bnix_virtio_block::queue::{QueueError, Submission};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RequestBehavior {
+    Good,
+    Timeout,
+    WrongHead,
+    Io,
+    FailedNotify,
+    Short,
+}
+
+const READ_BUFFERS: [u64; 3] = [0x1_0000_3100, 0x1_0000_3500, 0x1_0000_4500];
+
+impl RequestBus for Bus {
+    fn publish(
+        &mut self,
+        submission: &Submission,
+        header_address: u64,
+        header: [u8; 16],
+        status_address: u64,
+        pending_status: u8,
+    ) -> Result<(), ()> {
+        assert_eq!(
+            (header_address, status_address),
+            (READ_BUFFERS[0], READ_BUFFERS[2])
+        );
+        assert_eq!(pending_status, 0xff);
+        assert_eq!(header[..8], [0; 8]);
+        assert_eq!(u64::from_le_bytes(header[8..].try_into().unwrap()), 0);
+        assert_eq!(submission.descriptors, [0, 1, 2]);
+        assert_eq!(submission.available_slot, self.used % 8);
+        assert_eq!(submission.next_available_index, self.used.wrapping_add(1));
+        assert_eq!(&submission.encoded[1][..8], &READ_BUFFERS[1].to_le_bytes());
+        assert_eq!(&submission.encoded[1][8..12], &4096_u32.to_le_bytes());
+        self.trace.push(Access::Publish(
+            submission.available_slot,
+            submission.next_available_index,
+        ));
+        self.issued = true;
+        Ok(())
+    }
+
+    fn used_index(&mut self) -> Result<u16, ()> {
+        if self.issued && self.behavior != RequestBehavior::Timeout {
+            if self.completion_delay == 0 {
+                self.issued = false;
+                self.used += 1;
+            } else {
+                self.completion_delay -= 1;
+            }
+        }
+        self.trace.push(Access::UsedIndex(self.used));
+        Ok(self.used)
+    }
+
+    fn used_element(&mut self, slot: u16) -> Result<[u8; 8], ()> {
+        self.trace.push(Access::UsedElement(slot));
+        assert_eq!(slot, (self.used - 1) % 8);
+        let (head, length): (u32, u32) = match self.behavior {
+            RequestBehavior::WrongHead => (3, 4097),
+            RequestBehavior::Short => (0, 4096),
+            RequestBehavior::Io => (0, 1),
+            _ => (0, 4097),
+        };
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&head.to_le_bytes());
+        bytes[4..].copy_from_slice(&length.to_le_bytes());
+        Ok(bytes)
+    }
+
+    fn request_status(&mut self, address: u64) -> Result<u8, ()> {
+        self.trace.push(Access::RequestStatus);
+        assert_eq!(address, READ_BUFFERS[2]);
+        Ok(u8::from(self.behavior == RequestBehavior::Io))
+    }
+
+    fn copy_payload(&mut self, address: u64, output: &mut [u8]) -> Result<(), ()> {
+        self.trace.push(Access::CopyPayload);
+        assert_eq!((address, output.len()), (READ_BUFFERS[1], 4096));
+        output.fill(0xa5);
+        Ok(())
+    }
+}
+
+fn reader_layout() -> Layout {
+    Layout {
+        queue_size: 8,
+        ring_addresses: QUEUE_RINGS,
+        request_addresses: READ_BUFFERS,
+        aperture: QUEUE_APERTURE,
+    }
+}
+
+#[test]
+fn pci_reader_checks_buffers_and_copies_only_after_acknowledged_completion() {
+    use Access::*;
+    let mut adapter =
+        BlockConfiguration::discover(&block_fixture(24), BARS, Bus::new(0), 1.try_into().unwrap())
+            .unwrap();
+    let mut reader = Reader::start(
+        &mut adapter,
+        reader_layout(),
+        1.try_into().unwrap(),
+        2.try_into().unwrap(),
+    )
+    .unwrap();
+    let mut output = [0; 4096];
+    assert_eq!(
+        reader.read(0..1, &mut output[..4095]),
+        Err(ReadError::BufferLength)
+    );
+    assert_eq!(reader.read(0..1, &mut output), Ok(4096));
+    assert_eq!(output, [0xa5; 4096]);
+    assert_eq!(reader.read(0..1, &mut output), Ok(4096));
+    let trace = &adapter.bus_mut().trace;
+    let end_init = trace
+        .iter()
+        .position(|event| *event == Write8(0x114, 15))
+        .unwrap();
+    assert_eq!(
+        &trace[end_init + 1..end_init + 14],
+        [
+            Read8(0x114),
+            Read8(0x114),
+            UsedIndex(0),
+            Publish(0, 1),
+            Write16(0x40c, 0),
+            Read8(0x114),
+            UsedIndex(0),
+            Read8(0x114),
+            UsedIndex(1),
+            UsedElement(0),
+            RequestStatus,
+            Read8(0x114),
+            CopyPayload,
+        ]
+    );
+}
+
+#[test]
+fn pci_reader_freezes_ambiguous_failures_without_touching_destination() {
+    for (behavior, expected) in [
+        (RequestBehavior::Timeout, ReadError::Timeout),
+        (RequestBehavior::FailedNotify, ReadError::Bus(())),
+        (
+            RequestBehavior::WrongHead,
+            ReadError::Queue(QueueError::UsedHead),
+        ),
+        (
+            RequestBehavior::Short,
+            ReadError::Queue(QueueError::Block(
+                bnix_virtio_block::Error::CompletionLength,
+            )),
+        ),
+    ] {
+        let mut bus = Bus::new(0);
+        bus.behavior = behavior;
+        let mut adapter =
+            BlockConfiguration::discover(&block_fixture(24), BARS, bus, 1.try_into().unwrap())
+                .unwrap();
+        let mut reader = Reader::start(
+            &mut adapter,
+            reader_layout(),
+            1.try_into().unwrap(),
+            2.try_into().unwrap(),
+        )
+        .unwrap();
+        let mut output = [0xaa; 4096];
+        assert_eq!(reader.read(0..1, &mut output), Err(expected));
+        assert_eq!(output, [0xaa; 4096]);
+        assert_eq!(
+            reader.read(0..1, &mut output),
+            Err(ReadError::ResetRequired)
+        );
+        let trace = &adapter.bus_mut().trace;
+        if behavior == RequestBehavior::Timeout {
+            assert_eq!(
+                trace
+                    .iter()
+                    .filter(|event| matches!(event, Access::UsedIndex(_)))
+                    .count(),
+                3
+            );
+        }
+        assert!(!trace.contains(&Access::CopyPayload));
+        if behavior == RequestBehavior::WrongHead {
+            assert!(!trace.contains(&Access::RequestStatus));
+        }
+    }
+}
+
+#[test]
+fn pci_reader_permits_reuse_after_explicit_device_io_error() {
+    let mut bus = Bus::new(0);
+    bus.behavior = RequestBehavior::Io;
+    let mut adapter =
+        BlockConfiguration::discover(&block_fixture(24), BARS, bus, 1.try_into().unwrap()).unwrap();
+    let mut reader = Reader::start(
+        &mut adapter,
+        reader_layout(),
+        1.try_into().unwrap(),
+        2.try_into().unwrap(),
+    )
+    .unwrap();
+    let mut output = [0xaa; 4096];
+    for _ in 0..2 {
+        assert_eq!(
+            reader.read(0..1, &mut output),
+            Err(ReadError::Request(bnix_virtio_block::Error::Io))
+        );
+    }
+    assert_eq!(output, [0xaa; 4096]);
+    let trace = &adapter.bus_mut().trace;
+    assert!(trace.contains(&Access::Publish(1, 2)));
+    assert!(!trace.contains(&Access::CopyPayload));
 }
