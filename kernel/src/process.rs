@@ -34,7 +34,7 @@ mod native_scheduler;
 pub(crate) mod nested_test;
 #[cfg(feature = "vm-test")]
 pub(crate) mod scheduled_test;
-mod scheduler;
+pub(crate) mod scheduler;
 #[cfg(feature = "vm-test")]
 pub(crate) mod shell_test;
 #[cfg(feature = "vm-test")]
