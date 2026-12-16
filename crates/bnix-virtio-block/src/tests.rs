@@ -528,3 +528,146 @@ fn split_queue_checks_dma_exclusive_end_without_wrapping() {
     );
     assert!(state.submit(read, [0x1000, 0x1100, u64::MAX - 1]).is_ok());
 }
+
+#[test]
+fn flush_requires_explicit_feature_acceptance_and_a_ready_writable_device() {
+    const FLUSH: u32 = 1 << 9;
+    const READ_ONLY: u32 = 1 << 5;
+    let once = 1.try_into().unwrap();
+    let mut missing = InitFixture::new();
+    missing.offered[0] &= !(FLUSH | READ_ONLY);
+    assert_eq!(
+        init::initialize_with_flush(&mut missing, once, fixture_setup),
+        Err(init::Error::MissingFlush)
+    );
+    assert!(!missing.events.contains(&InitEvent::Setup));
+
+    let mut read_only = InitFixture::new();
+    assert_eq!(
+        init::initialize_with_flush(&mut read_only, once, fixture_setup),
+        Err(init::Error::ReadOnlyDevice)
+    );
+    assert!(!read_only.events.contains(&InitEvent::Setup));
+
+    for (stage, status) in [(11, 3), (15, 11)] {
+        let mut reject = InitFixture::new();
+        reject.offered[0] &= !READ_ONLY;
+        reject.reject_status = Some((stage, status));
+        assert_eq!(
+            init::initialize_with_flush(&mut reject, once, fixture_setup),
+            Err(init::Error::UnexpectedStatus {
+                expected: stage,
+                actual: status
+            })
+        );
+    }
+    let mut io = InitFixture::new();
+    io.offered[0] &= !READ_ONLY;
+    let (ready, _) = init::initialize_with_flush(&mut io, once, fixture_setup).unwrap();
+    assert_eq!(ready.features.bits(), 0x1_0000_0246);
+    assert!(io.events.contains(&InitEvent::DriverFeatures(0, 0x246)));
+    assert_eq!(io.events.last(), Some(&InitEvent::StatusRead(15)));
+}
+
+#[test]
+fn flush_encodes_exact_status_only_chain_and_rejects_malformed_completion() {
+    let mut io = InitFixture::new();
+    io.offered[0] &= !(1 << 5);
+    let (_, flush) =
+        init::initialize_with_flush(&mut io, 1.try_into().unwrap(), fixture_setup).unwrap();
+    assert_eq!(
+        flush.header(),
+        [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+    let queue = SplitQueue::new(8, 8).unwrap();
+    let addresses = [0x1_0000_0010, 0x1_0000_0020];
+    let aperture = 0x1_0000_0000..0x1_0000_0021;
+    assert_eq!(
+        flush.descriptors(queue, [7, 2], addresses, aperture.clone()),
+        Ok([
+            [0x10, 0, 0, 0, 1, 0, 0, 0, 16, 0, 0, 0, 1, 0, 2, 0],
+            [0x20, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]
+        ])
+    );
+    assert_eq!(
+        flush.descriptors(queue, [7, 7], addresses, aperture.clone()),
+        Err(Error::DescriptorIndex)
+    );
+    assert_eq!(
+        flush.descriptors(
+            queue,
+            [7, 2],
+            [addresses[0], addresses[1] - 1],
+            aperture.clone()
+        ),
+        Err(Error::DmaOverlap)
+    );
+    assert_eq!(
+        flush.descriptors(queue, [7, 2], addresses, aperture.start..addresses[1]),
+        Err(Error::DmaAddress)
+    );
+    for (used, status, expected) in [
+        (1, 0, Ok(())),
+        (1, 1, Err(Error::Io)),
+        (1, 2, Err(Error::Unsupported)),
+        (1, STATUS_PENDING, Err(Error::Status)),
+        (0, 0, Err(Error::CompletionLength)),
+        (2, 1, Err(Error::CompletionLength)),
+    ] {
+        assert_eq!(flush.complete(used, status), expected);
+    }
+}
+
+#[test]
+fn split_flush_holds_exact_dma_reservation_and_poisoned_completion() {
+    let mut io = InitFixture::new();
+    io.offered[0] &= !(1 << 5);
+    let (_, flush) =
+        init::initialize_with_flush(&mut io, 1.try_into().unwrap(), fixture_setup).unwrap();
+    let queue = SplitQueue::new(8, 8).unwrap();
+    let mut state = SplitState::<2>::new(queue, rings(), 0x2000..0x9000).unwrap();
+    state
+        .submit(small_read(), [0x4000, 0x4100, 0x4300])
+        .unwrap();
+    for addresses in [[rings()[0], 0x4600], [0x4400, 0x4101]] {
+        assert_eq!(
+            state.submit_flush(flush, addresses),
+            Err(QueueError::Block(Error::DmaOverlap))
+        );
+    }
+    let submission = state.submit_flush(flush, [0x4400, 0x4600]).unwrap();
+    assert_eq!(submission.descriptors, [3, 4]);
+    assert_eq!(submission.available_slot, 1);
+    assert_eq!(submission.next_available_index, 2);
+    assert_eq!(
+        state
+            .complete(
+                1,
+                Used {
+                    head: 3,
+                    written: 1
+                },
+                |_| 0
+            )
+            .unwrap()
+            .result,
+        Ok(())
+    );
+    let reused = state.submit_flush(flush, [0x4400, 0x4600]).unwrap();
+    assert_eq!(reused.descriptors, [3, 4]);
+    assert_eq!(
+        state.complete(
+            2,
+            Used {
+                head: 3,
+                written: 2
+            },
+            |_| 0
+        ),
+        Err(QueueError::Block(Error::CompletionLength))
+    );
+    assert_eq!(
+        state.submit_flush(flush, [0x4700, 0x4800]),
+        Err(QueueError::ResetRequired)
+    );
+}

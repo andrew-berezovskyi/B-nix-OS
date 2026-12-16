@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Portable modern VirtIO block read and split-queue layouts.
+//! Portable modern VirtIO block requests and split-queue layouts.
 
 use core::ops::Range;
 
@@ -141,20 +141,72 @@ impl Read {
     /// Validate a completion already matched with this request's head.
     /// Caller must acquire the device writes before reading status or data.
     pub fn complete(self, used_bytes: u32, status: u8) -> Result<(), Error> {
-        let full = self.bytes + STATUS_BYTES;
-        if !(STATUS_BYTES..=full).contains(&used_bytes) {
-            return Err(Error::CompletionLength);
-        }
-        match status {
-            0 if used_bytes == full => Ok(()),
-            0 => Err(Error::CompletionLength),
-            1 => Err(Error::Io),
-            2 => Err(Error::Unsupported),
-            _ => Err(Error::Status),
-        }
+        complete_status(self.bytes + STATUS_BYTES, used_bytes, status)
     }
 }
 
+/// A payload-free FLUSH request authorized by completed feature negotiation.
+/// The transport binds this capability to its initialized device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Flush(());
+
+impl Flush {
+    /// VirtIO 1.2 section 5.2.6 assigns type 4 to VIRTIO_BLK_T_FLUSH.
+    /// Both reserved and sector fields are zero.
+    pub fn header(self) -> [u8; HEADER_BYTES as usize] {
+        let mut header = [0; HEADER_BYTES as usize];
+        header[..4].copy_from_slice(&4_u32.to_le_bytes());
+        header
+    }
+
+    /// Prepare only a device-readable header and a device-writable status.
+    pub fn descriptors(
+        self,
+        queue: SplitQueue,
+        indices: [u16; 2],
+        addresses: [u64; 2],
+        aperture: Range<u64>,
+    ) -> Result<[[u8; 16]; 2], Error> {
+        self.prepare(queue, indices, addresses, aperture)
+            .map(|(encoded, _)| encoded)
+    }
+
+    fn prepare(
+        self,
+        queue: SplitQueue,
+        indices: [u16; 2],
+        addresses: [u64; 2],
+        aperture: Range<u64>,
+    ) -> Result<([[u8; 16]; 2], DmaRegions), Error> {
+        validate_indices(queue.entries, indices)?;
+        let regions = validate_regions(addresses, [HEADER_BYTES, STATUS_BYTES], [1, 1], aperture)?;
+        Ok((
+            [
+                descriptor(addresses[0], HEADER_BYTES, DESC_NEXT, indices[1]),
+                descriptor(addresses[1], STATUS_BYTES, DESC_WRITE, 0),
+            ],
+            regions,
+        ))
+    }
+
+    /// Verify the device wrote exactly one status byte after acquiring it.
+    pub fn complete(self, used_bytes: u32, status: u8) -> Result<(), Error> {
+        complete_status(STATUS_BYTES, used_bytes, status)
+    }
+}
+
+fn complete_status(expected: u32, used_bytes: u32, status: u8) -> Result<(), Error> {
+    if !(STATUS_BYTES..=expected).contains(&used_bytes) {
+        return Err(Error::CompletionLength);
+    }
+    match status {
+        0 if used_bytes == expected => Ok(()),
+        0 => Err(Error::CompletionLength),
+        1 => Err(Error::Io),
+        2 => Err(Error::Unsupported),
+        _ => Err(Error::Status),
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SplitQueue {
     entries: u16,
@@ -190,15 +242,16 @@ impl SplitQueue {
     }
 }
 
-fn validate_indices(entries: u16, [a, b, c]: [u16; 3]) -> Result<(), Error> {
-    if a >= entries || b >= entries || c >= entries || a == b || a == c || b == c {
-        return Err(Error::DescriptorIndex);
+fn validate_indices<const N: usize>(entries: u16, indices: [u16; N]) -> Result<(), Error> {
+    for (index, &descriptor) in indices.iter().enumerate() {
+        if descriptor >= entries || indices[..index].contains(&descriptor) {
+            return Err(Error::DescriptorIndex);
+        }
     }
     Ok(())
 }
-
 #[derive(Clone, Copy)]
-struct DmaRegions([DmaSpan; 3]);
+struct DmaRegions([Option<DmaSpan>; 3]);
 
 #[derive(Clone, Copy)]
 struct DmaSpan {
@@ -216,18 +269,19 @@ impl DmaRegions {
     fn overlaps(self, other: Self) -> bool {
         self.0
             .iter()
-            .any(|span| other.0.iter().any(|&other| span.overlaps(other)))
+            .flatten()
+            .any(|span| other.0.iter().flatten().any(|&other| span.overlaps(other)))
     }
 }
 
-fn validate_regions(
-    addresses: [u64; 3],
-    lengths: [u32; 3],
-    alignments: [u64; 3],
+fn validate_regions<const N: usize>(
+    addresses: [u64; N],
+    lengths: [u32; N],
+    alignments: [u64; N],
     aperture: Range<u64>,
 ) -> Result<DmaRegions, Error> {
-    let mut spans = [DmaSpan { start: 0, end: 0 }; 3];
-    for index in 0..3 {
+    let mut spans = [None; 3];
+    for index in 0..N {
         let start = addresses[index];
         if start < aperture.start || !start.is_multiple_of(alignments[index]) {
             return Err(Error::DmaAddress);
@@ -237,10 +291,14 @@ fn validate_regions(
             .filter(|&end| end <= aperture.end)
             .ok_or(Error::DmaAddress)?;
         let span = DmaSpan { start, end };
-        if spans[..index].iter().any(|&prior| span.overlaps(prior)) {
+        if spans[..index]
+            .iter()
+            .flatten()
+            .any(|&prior| span.overlaps(prior))
+        {
             return Err(Error::DmaOverlap);
         }
-        spans[index] = span;
+        spans[index] = Some(span);
     }
     Ok(DmaRegions(spans))
 }

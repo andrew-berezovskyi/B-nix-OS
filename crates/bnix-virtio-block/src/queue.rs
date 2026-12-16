@@ -1,8 +1,11 @@
-//! Software-owned bookkeeping for directly chained split-ring reads.
+//! Software-owned bookkeeping for direct split-ring requests.
 
 use core::ops::Range;
 
-use super::{DmaRegions, Error, Read, SplitQueue};
+use super::{DmaRegions, Error, Flush, Read, STATUS_BYTES, SplitQueue, complete_status};
+
+// Reserve room for the longest implemented direct chain in each lane.
+const LANE_DESCRIPTORS: usize = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QueueError {
@@ -16,9 +19,9 @@ pub enum QueueError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Submission {
-    pub descriptors: [u16; 3],
-    pub encoded: [[u8; 16]; 3],
+pub struct Submission<const N: usize = LANE_DESCRIPTORS> {
+    pub descriptors: [u16; N],
+    pub encoded: [[u8; 16]; N],
     pub available_slot: u16,
     pub next_available_index: u16,
 }
@@ -47,7 +50,7 @@ pub struct Completion {
 
 #[derive(Clone, Copy)]
 struct Active {
-    read: Read,
+    completion_bytes: u32,
     dma: DmaRegions,
 }
 
@@ -75,7 +78,7 @@ impl<const SLOTS: usize> SplitState<SLOTS> {
         ring_addresses: [u64; 3],
         aperture: Range<u64>,
     ) -> Result<Self, QueueError> {
-        if SLOTS == 0 || SLOTS > usize::from(queue.entries()) / 3 {
+        if SLOTS == 0 || SLOTS > usize::from(queue.entries()) / LANE_DESCRIPTORS {
             return Err(QueueError::Slots);
         }
         let reserved = queue
@@ -96,6 +99,30 @@ impl<const SLOTS: usize> SplitState<SLOTS> {
     /// Assign a disjoint direct chain. The driver supplies validated DMA
     /// storage before starting submission and publishes only complete chains.
     pub fn submit(&mut self, read: Read, addresses: [u64; 3]) -> Result<Submission, QueueError> {
+        let (lane, head) = self.free_lane()?;
+        let descriptors = [head, head + 1, head + 2];
+        let (encoded, dma) = read
+            .prepare(self.queue, descriptors, addresses, self.aperture.clone())
+            .map_err(QueueError::Block)?;
+        self.reserve(lane, descriptors, encoded, dma, read.bytes() + STATUS_BYTES)
+    }
+
+    /// Reserve a FLUSH header and status in a direct two-descriptor chain.
+    /// The transport must serialize FLUSH after all writes it covers complete.
+    pub fn submit_flush(
+        &mut self,
+        flush: Flush,
+        addresses: [u64; 2],
+    ) -> Result<Submission<2>, QueueError> {
+        let (lane, head) = self.free_lane()?;
+        let descriptors = [head, head + 1];
+        let (encoded, dma) = flush
+            .prepare(self.queue, descriptors, addresses, self.aperture.clone())
+            .map_err(QueueError::Block)?;
+        self.reserve(lane, descriptors, encoded, dma, STATUS_BYTES)
+    }
+
+    fn free_lane(&self) -> Result<(usize, u16), QueueError> {
         if self.poisoned {
             return Err(QueueError::ResetRequired);
         }
@@ -104,11 +131,17 @@ impl<const SLOTS: usize> SplitState<SLOTS> {
             .iter()
             .position(Option::is_none)
             .ok_or(QueueError::Full)?;
-        let head = (lane * 3) as u16;
-        let descriptors = [head, head + 1, head + 2];
-        let (encoded, dma) = read
-            .prepare(self.queue, descriptors, addresses, self.aperture.clone())
-            .map_err(QueueError::Block)?;
+        Ok((lane, (lane * LANE_DESCRIPTORS) as u16))
+    }
+
+    fn reserve<const N: usize>(
+        &mut self,
+        lane: usize,
+        descriptors: [u16; N],
+        encoded: [[u8; 16]; N],
+        dma: DmaRegions,
+        completion_bytes: u32,
+    ) -> Result<Submission<N>, QueueError> {
         if dma.overlaps(self.reserved)
             || self
                 .active
@@ -118,7 +151,10 @@ impl<const SLOTS: usize> SplitState<SLOTS> {
         {
             return Err(QueueError::Block(Error::DmaOverlap));
         }
-        self.active[lane] = Some(Active { read, dma });
+        self.active[lane] = Some(Active {
+            completion_bytes,
+            dma,
+        });
         let available_slot = self.ring_slot(self.available_index);
         self.available_index = self.available_index.wrapping_add(1);
         self.in_flight += 1;
@@ -156,12 +192,17 @@ impl<const SLOTS: usize> SplitState<SLOTS> {
         status: impl FnOnce(u16) -> u8,
     ) -> Result<Completion, QueueError> {
         self.next_used_slot(device_index)?;
-        let lane = (used.head / 3) as usize;
+        let lane = (used.head / LANE_DESCRIPTORS as u32) as usize;
         let active = self.active.get(lane).copied().flatten();
-        let Some(active) = active.filter(|_| used.head.is_multiple_of(3)) else {
+        let Some(active) = active.filter(|_| used.head.is_multiple_of(LANE_DESCRIPTORS as u32))
+        else {
             return self.poison(QueueError::UsedHead);
         };
-        let result = active.read.complete(used.written, status(used.head as u16));
+        let result = complete_status(
+            active.completion_bytes,
+            used.written,
+            status(used.head as u16),
+        );
         if let Err(error @ (Error::CompletionLength | Error::Status)) = result {
             return self.poison(QueueError::Block(error));
         }
