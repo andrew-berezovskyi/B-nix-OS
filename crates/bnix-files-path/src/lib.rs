@@ -6,6 +6,8 @@
 //! Path normalization does not resolve links, mounts or permissions. Path
 //! lookup and confinement belong to the eventual VFS and its callers.
 
+pub mod navigation;
+
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_COMPONENT_BYTES: usize = 255;
 
@@ -64,6 +66,17 @@ impl AbsolutePath {
 
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.bytes[..self.length]).expect("validated path")
+    }
+
+    /// Return the lexical parent for an Up request. The VFS still decides
+    /// whether opening that path is allowed and which directory it names.
+    pub fn parent(&self) -> Option<&str> {
+        let path = self.as_str();
+        if path == "/" {
+            return None;
+        }
+        let (parent, _) = path.rsplit_once('/').expect("absolute path");
+        Some(if parent.is_empty() { "/" } else { parent })
     }
 
     fn pop(&mut self) -> Result<(), Error> {
