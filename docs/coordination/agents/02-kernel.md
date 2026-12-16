@@ -158,4 +158,6 @@ The `BNIX_NESTED_SYSCALL_TEST=1` VM profile enables a private probe call for the
 
 Both direct q35/TCG OVMF guests with one vCPU, 256 MiB, `qemu64` and `max`, private VARS and a 30-second timeout returned 33. No exception occurred. The qemu64 and max guests restored all 53,407 and 54,433 frames respectively. See `target/bnix/nested-syscall/{qemu64,max}.log` and `build.log`. The integrated `cargo xtask test --suite nested-syscall` profiles and the ordinary `--suite syscalls` test also returned guest 33. Both real interactive production boot profiles passed again and the production ELF contained neither the test frame recorder nor the private test payload. See `target/bnix/nested-syscall/integrated.log` and `production-symbols.log`. Formatting and strict Clippy for both kernel profiles passed.
 
+The follow-up bounds all five hardware words, including SS and RSP on the same-CPL interrupt. The integrated qemu64 and max profiles passed again with exit 33. See `target/bnix/nested-syscall/full-frame.log`. [Intel SDM, 64-bit mode stack frame](https://cdrdv2-public.intel.com/671294/252046-sdm-change-document.pdf#page=665)
+
 Next bind the existing bounded mailbox to PID 1 and its exact supervised interactive shell, then verify that the shell actually receives its startup payload before granting console session readiness.

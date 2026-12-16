@@ -145,8 +145,10 @@ pub(crate) fn test_nested_syscall_tick(syscall_frame: usize) {
     assert_eq!(BNIX_NESTED_IRQ_COUNT.load(Ordering::Acquire) - recorded, 1);
     assert_eq!(BNIX_NESTED_IRQ_CS.load(Ordering::Acquire), 0x08);
     let nested = BNIX_NESTED_IRQ_FRAME.load(Ordering::Acquire) as usize;
-    assert!(user::on_rsp0(nested, 3 * size_of::<u64>()));
-    assert!(nested + 3 * size_of::<u64>() <= syscall_frame);
+    // Long mode pushes SS and RSP even for an interrupt at the same CPL.
+    const IRQ_FRAME_BYTES: usize = 5 * size_of::<u64>();
+    assert!(user::on_rsp0(nested, IRQ_FRAME_BYTES));
+    assert!(nested + IRQ_FRAME_BYTES <= syscall_frame);
     assert_eq!(paging::root(), root);
     assert_eq!(flags() & IF_AC, 0);
 }
