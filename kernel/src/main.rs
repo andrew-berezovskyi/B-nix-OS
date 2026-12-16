@@ -6,6 +6,7 @@ extern crate alloc;
 mod arch;
 mod boot;
 mod memory;
+mod process;
 
 use core::panic::PanicInfo;
 
@@ -66,12 +67,19 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     ));
     memory::paging::space::probe(&tables, &mut frames)
         .unwrap_or_else(|error| panic!("address space probe: {error:?}"));
+    arch::syscall::init();
+    process::boot_probe(&tables, &mut frames)
+        .unwrap_or_else(|error| panic!("native process probe: {error:?}"));
     arch::serial::line(format_args!("BNIX_PMM_FREE frames={}", frames.available()));
     let ticks = arch::timer::probe().unwrap_or_else(|error| panic!("{error}"));
     arch::serial::line(format_args!("BNIX_PIT ticks={ticks}"));
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if option_env!("BNIX_PROCESS_TEST") == Some("1") {
+            process::test::run(&tables, &mut frames);
+            arch::finish(true);
+        }
         if let Some(case) = option_env!("BNIX_USER_TEST") {
             memory::paging::user_probe::run(case, &tables, &mut frames);
             arch::finish(true);

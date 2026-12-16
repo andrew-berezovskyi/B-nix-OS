@@ -1,0 +1,233 @@
+//! Synchronous native process lifetime on the single bootstrap processor.
+
+use core::arch::global_asm;
+use core::cell::Cell;
+use core::ptr::{addr_of, null_mut, with_exposed_provenance};
+use core::slice;
+use core::sync::atomic::{AtomicPtr, Ordering};
+
+use bnix_memory::{FRAME_BYTES, FrameAllocator};
+
+use crate::arch::{self, paging, syscall::Frame, user};
+use crate::memory::paging::{Error, Permissions, Tables, space::AddressSpace};
+
+#[cfg(feature = "vm-test")]
+pub(crate) mod test;
+
+const CODE: u64 = 0x0040_0000;
+const STACK: u64 = CODE + 2 * FRAME_BYTES;
+const STACK_TOP: u64 = STACK + FRAME_BYTES;
+const RW: Permissions = Permissions {
+    writable: true,
+    executable: false,
+};
+const RX: Permissions = Permissions {
+    writable: false,
+    executable: true,
+};
+
+const EXIT: u64 = 0;
+const WRITE: u64 = 1;
+const CONSOLE: u64 = 1;
+const WRITE_LIMIT: usize = 256;
+const BAD_HANDLE: i64 = -9;
+const BAD_ADDRESS: i64 = -14;
+const BAD_ARGUMENT: i64 = -22;
+const NOT_IMPLEMENTED: i64 = -38;
+const IO_ERROR: i64 = -5;
+
+global_asm!(include_str!("process/boot.S"), exit = const EXIT);
+
+unsafe extern "C" {
+    static bnix_native_boot_start: u8;
+    static bnix_native_boot_end: u8;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Exited(u32),
+    Fault {
+        vector: usize,
+        code: u64,
+        address: u64,
+    },
+    InvalidReturn,
+}
+
+struct Context<'space, 'kernel> {
+    space: &'space AddressSpace<'kernel>,
+    outcome: Cell<Option<Outcome>>,
+}
+
+static ACTIVE: AtomicPtr<Context<'static, 'static>> = AtomicPtr::new(null_mut());
+
+fn with_context<T>(operation: impl FnOnce(&Context<'_, '_>) -> T) -> Option<T> {
+    let context = ACTIVE.load(Ordering::Acquire);
+    if context.is_null() {
+        return None;
+    }
+    // SAFETY: run publishes a live context only across its synchronous entry
+    // on the single BSP. Handlers use it with IRQs disabled and never retain
+    // the reference. The erased lifetimes do not outlive the current call.
+    let context = unsafe { &*context };
+    assert_eq!(paging::root(), context.space.root());
+    Some(operation(context))
+}
+
+fn run(space: &AddressSpace<'_>) -> Result<Outcome, Error> {
+    if !paging::interrupts_disabled() || !space.valid_return(CODE, STACK_TOP) {
+        return Err(Error::InvalidAddress);
+    }
+    let context = Context {
+        space,
+        outcome: Cell::new(None),
+    };
+    let pointer = (&raw const context)
+        .cast_mut()
+        .cast::<Context<'static, 'static>>();
+    ACTIVE
+        .compare_exchange(null_mut(), pointer, Ordering::AcqRel, Ordering::Acquire)
+        .map_err(|_| Error::Control("a native process already owns the BSP"))?;
+    // SAFETY: The caller initialized the fixed RX entry and guarded RW/NX
+    // stack. The syscall MSRs and exception handlers are active. This single
+    // BSP runs the trusted in-tree payload with IRQs masked. Its exit or fault
+    // resumes this call before the process root and context can be released.
+    let execution = unsafe { space.with_active(|| user::bnix_enter_user(CODE, STACK_TOP, 0)) };
+    ACTIVE.store(null_mut(), Ordering::Release);
+    execution?;
+    context
+        .outcome
+        .take()
+        .ok_or(Error::Control("process returned without an outcome"))
+}
+
+fn load<'kernel>(
+    kernel: &'kernel Tables,
+    frames: &mut FrameAllocator<'_>,
+    code: &[u8],
+    prepare: impl FnOnce(&mut AddressSpace<'_>, &mut FrameAllocator<'_>) -> Result<(), Error>,
+) -> Result<AddressSpace<'kernel>, Error> {
+    if code.is_empty() || code.len() > FRAME_BYTES as usize {
+        return Err(Error::InvalidAddress);
+    }
+    let mut space = AddressSpace::new(kernel, frames)?;
+    let mapped = (|| {
+        space.map(CODE, RW, frames)?;
+        space.copy_to_user(CODE, code)?;
+        space.protect(CODE, RX)?;
+        space.map(STACK, RW, frames)?;
+        prepare(&mut space, frames)
+    })();
+    if let Err(error) = mapped {
+        space.destroy(frames);
+        return Err(error);
+    }
+    Ok(space)
+}
+
+fn run_owned(space: AddressSpace<'_>, frames: &mut FrameAllocator<'_>) -> Result<Outcome, Error> {
+    let outcome = run(&space);
+    // with_active restored the kernel root. Cleanup also covers partial maps.
+    space.destroy(frames);
+    outcome
+}
+
+fn run_program(
+    kernel: &Tables,
+    frames: &mut FrameAllocator<'_>,
+    code: &[u8],
+    prepare: impl FnOnce(&mut AddressSpace<'_>, &mut FrameAllocator<'_>) -> Result<(), Error>,
+) -> Result<Outcome, Error> {
+    let space = load(kernel, frames, code, prepare)?;
+    run_owned(space, frames)
+}
+
+fn write(space: &AddressSpace<'_>, handle: u64, address: u64, count: u64) -> i64 {
+    if handle != CONSOLE {
+        return BAD_HANDLE;
+    }
+    if count > WRITE_LIMIT as u64 {
+        return BAD_ARGUMENT;
+    }
+    let mut buffer = [0_u8; WRITE_LIMIT];
+    let bytes = &mut buffer[..count as usize];
+    match space.copy_from_user(address, bytes) {
+        Ok(()) => {}
+        Err(Error::InvalidAddress | Error::NotMapped | Error::AccessDenied) => return BAD_ADDRESS,
+        Err(error) => panic!("native user copy: {error:?}"),
+    }
+    let sent = arch::serial::write_bytes(bytes);
+    if sent == 0 && count != 0 {
+        IO_ERROR
+    } else {
+        sent as i64
+    }
+}
+
+/// Return true to terminate the current process and resume its owner.
+pub(crate) fn dispatch(frame: &mut Frame) -> bool {
+    with_context(|context| {
+        if !context.space.valid_return(frame.ip, frame.sp) {
+            context.outcome.set(Some(Outcome::InvalidReturn));
+            return true;
+        }
+        frame.rax = match frame.rax {
+            EXIT => {
+                context.outcome.set(Some(Outcome::Exited(frame.rdi as u32)));
+                return true;
+            }
+            WRITE => write(context.space, frame.rdi, frame.rsi, frame.rdx),
+            _ => NOT_IMPLEMENTED,
+        } as u64;
+        false
+    })
+    .expect("native syscall without a process")
+}
+
+pub(crate) fn record_fault(vector: usize, code: u64, cr2: u64) -> bool {
+    // Only synchronous faults attributable to the current user instruction
+    // are recoverable here. Critical faults retain the kernel fatal path.
+    if !matches!(vector, 0 | 1 | 3..=7 | 10..=14 | 16 | 17 | 19 | 21) {
+        return false;
+    }
+    with_context(|context| {
+        context.outcome.set(Some(Outcome::Fault {
+            vector,
+            code,
+            address: if vector == 14 { cr2 } else { 0 },
+        }));
+    })
+    .is_some()
+}
+
+/// # Safety
+/// The labels must bound a live immutable assembly blob in kernel .rodata.
+unsafe fn payload(start: *const u8, end: *const u8) -> &'static [u8] {
+    let length = end
+        .addr()
+        .checked_sub(start.addr())
+        .expect("ordered assembly labels");
+    // SAFETY: The caller guarantees the linker range and static lifetime.
+    unsafe { slice::from_raw_parts(with_exposed_provenance(start.addr()), length) }
+}
+
+pub(crate) fn boot_probe(kernel: &Tables, frames: &mut FrameAllocator<'_>) -> Result<(), Error> {
+    let before = frames.available();
+    // SAFETY: The labels enclose the fixed boot exit fixture in .rodata.
+    let code = unsafe {
+        payload(
+            addr_of!(bnix_native_boot_start),
+            addr_of!(bnix_native_boot_end),
+        )
+    };
+    let outcome = run_program(kernel, frames, code, |_, _| Ok(()))?;
+    if outcome != Outcome::Exited(0) || frames.available() != before {
+        return Err(Error::Control(
+            "native exit or process frame recovery failed",
+        ));
+    }
+    arch::serial::line(format_args!(
+        "BNIX_NATIVE_READY abi=1 exit=0 frames=restored"
+    ));
+    Ok(())
+}

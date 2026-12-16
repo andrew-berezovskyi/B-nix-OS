@@ -45,3 +45,10 @@ pub fn line(args: fmt::Arguments<'_>) {
     // No lock or allocation in the panic/exception path. Only the BSP writes.
     let _ = writeln!(Serial, "{args}");
 }
+
+pub(crate) fn write_bytes(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .take_while(|&&byte| Serial::byte(byte).is_ok())
+        .count()
+}

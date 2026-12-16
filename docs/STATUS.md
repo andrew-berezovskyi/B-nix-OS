@@ -1,16 +1,30 @@
 # B-nix OS 2.0 status
 
-The current M3 slice extends the Ring 3 baseline at `47e5ffd` with private process roots and checked user copies. The [kernel handoff](RESUME_KERNEL.md) records the next implementation and verification steps. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
+The current M3 slice extends the private process roots at `c57ddbc` with native syscall entry and synchronous process termination. The [kernel handoff](RESUME_KERNEL.md) records the next implementation and verification steps. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
 
 | Milestone | State | Evidence or next check |
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
 | M1 | VERIFIED | Clean ELF64/UEFI build. Ten consecutive boots, headless boot, and three controlled exceptions passed. M2 changes passed the same regression suite. |
 | M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
-| M3 | IN PROGRESS | The Ring 3 probe now exercises private process roots, checked user copies, and frame reclamation. Native syscall entry, process fault handling, ELF64, scheduling, and init remain open. |
+| M3 | IN PROGRESS | QEMU exercises private roots, checked copies, native syscalls, process exit, and local fault teardown. ELF64, scheduling, extended CPU state, and init remain open. |
 | M4–M11 | PLANNED | See [SPEC.md](SPEC.md) for prerequisites and acceptance criteria. |
 
-## M3 process address-space verification
+## M3 native syscalls and process teardown
+
+The normal boot image executes one fixed Ring 3 process that issues native `exit`. The syscall VM also tests bounded COM1 writes through checked copies, valid cross-page reads, five invalid pointer cases, an oversized length, an invalid handle, and an unsupported call. The user test checks preserved registers and flags on return. The kernel rejects a noncanonical return RSP and handles hardware `#PF` and `#UD` as process-local outcomes. An independently allocated sibling exits successfully after those faults.
+
+The first focused run exited QEMU with 33, but the host verdict used the wrong expected CR2 for the unmapped page. The test now requires observed CR2 `0x602000` and has a host regression for hardware privilege and frame recovery evidence.
+
+`cargo fmt --all -- --check`, host and kernel Clippy with warnings denied, `cargo test --locked -p bnix-memory -p xtask`, and `cargo xtask image` exited 0. All 15 host tests passed. The normal ISO SHA-256 is `beee2b0cd4cbb25f8f83fde65b306906a64dd75b487c4b07a64e8c1e7a0ec332` and ELF SHA-256 is `d1cae92f8f8605b761aac5efeac6dd26cfcfc3f4897a574ddf7d1b0efeff624a`. The normal 256 MiB VM emitted `BNIX_NATIVE_READY` and `BNIX_BOOT_OK`, and the external timeout returned 124. Its ELF contains the native entry and excludes the private VM gate. See `target/bnix/m3-native-normal.log`.
+
+`cargo xtask test --suite syscalls` exited 0 with QEMU exit 33, one vCPU, 256 MiB, and SMEP and SMAP active. Serial verification required the native call results, CPL3 `#PF` with error `0x04` and CR2 `0x602000`, CPL3 `#UD`, invalid-return cleanup, sibling exit 23, and exact frame accounting after 1,000 exit cycles and partial setup rollback. See `target/bnix/syscalls/syscalls-256m.serial.log`.
+
+`cargo xtask test` and `cargo xtask test --suite memory-high` exited 0 under Ubuntu 24.04 WSL2 with q35/TCG and OVMF. All 32 regression cases returned QEMU exit 33. The native case restored all 53,437 available frames. The separate 6 GiB case verified readback at physical frame `0x100001000`. The command transcript is `target/bnix/m3-native-validation.log`.
+
+The next M3 slice is checked ELF64 loading and construction of the native entry stack, using the existing address-space owner and termination path.
+
+## M3 process address-space verification baseline
 
 `kernel/src/memory/paging/space.rs` owns process roots and user frames, validates byte ranges and effective page permissions, and reclaims private mappings. The shared supervisor branches keep kernel code, stacks, and the physical direct map available. The BSP restores the kernel CR3 after each process probe or checked copy.
 
@@ -22,7 +36,7 @@ On Ubuntu 24.04 under WSL2 with q35/TCG and OVMF, `cargo xtask test` and `cargo 
 
 `cargo fmt --all -- --check`, Clippy with warnings denied for both kernel profiles and the host crates, `cargo test --locked -p bnix-memory -p xtask`, and `cargo xtask image` exited 0. The host suites passed 14 tests. Normal ISO SHA-256 is `cbb6ef00399ef164eba172d4bdce987da45e159f7af539e4f0a28eed50479a51`. ELF SHA-256 is `7ce7f09cb9711109c0c3c5f1226c7060d480479cf89ba2f614723a79e124af02`. The normal 256 MiB VM reached `BNIX_BOOT_OK` before its external timeout returned 124. Its ELF excludes the private test gate. See `target/bnix/m3-address-spaces-validation.log` and `target/bnix/m3-address-spaces-normal.log`.
 
-Next, define the native syscall entry and process-local exits and faults using the checked copy and explicit teardown interfaces.
+This baseline preceded native syscall entry and synchronous process fault handling.
 
 ## M3 Ring 3 hardware boundary baseline
 

@@ -2,7 +2,7 @@
 
 ## Current baseline
 
-M0, M1, and M2 are verified. M3 is in progress. The initial privilege-boundary implementation is in `47e5ffd`. The current slice adds private process roots and checked user copies on the BSP.
+M0, M1, and M2 are verified. M3 is in progress. The initial privilege boundary is in `47e5ffd` and the private process roots are in `c57ddbc`. The current slice adds native syscall entry, exit, and process-local faults on the BSP.
 
 | Completed work | Source and decisions |
 | --- | --- |
@@ -13,6 +13,7 @@ M0, M1, and M2 are verified. M3 is in progress. The initial privilege-boundary i
 | Kernel heap | `crates/bnix-memory/src/heap.rs` and `kernel/src/memory/heap.rs` provide a separate guarded 256 KiB RW/NX buddy arena with external metadata, coalescing, accounting, and recoverable exhaustion. See ADR 006. |
 | Ring 3 VM probe | `kernel/src/arch/user.{rs,S}`, `kernel/src/memory/paging/user_probe.{rs,S}`, the existing IDT and pager, and `xtask/src/{main,vm}.rs` implement the CPL3 round trip, hardware isolation checks, and frame recovery. See ADR 007 and the M3 evidence in [STATUS.md](STATUS.md). |
 | Process-owned address spaces | `kernel/src/memory/paging/space.rs` owns roots and private pages and validates complete user byte ranges before copy. The paging HAL switches CR3 and enables SMEP and SMAP where supported. See ADR 008 and the QEMU evidence in [STATUS.md](STATUS.md). |
+| Native syscalls and termination | `kernel/src/arch/syscall.{rs,S}` owns native entry and IRETQ return. `kernel/src/process.rs` owns synchronous execution, console writes, terminal outcomes, and address-space cleanup. See ADR 009 and the syscall ABI in [ABI.md](ABI.md). |
 | Verification and reference docs | The host allocator tests, kernel memory test modules, and `xtask/src/{main,vm}.rs` exercise the new code. [Architecture](ARCHITECTURE.md), [decisions](DECISIONS.md), [ABI](ABI.md), [security](SECURITY.md), [testing](TESTING.md), and [status](STATUS.md) record the accepted design. |
 
 ## Recorded results and limitations
@@ -22,11 +23,11 @@ M0, M1, and M2 are verified. M3 is in progress. The initial privilege-boundary i
 - The 6 GiB VM wrote and read `0xface4badf00dcafe` at physical `0x100001000`, rejected duplicate free, and recovered from exhaustion. Paging cases exercised mapping operations, faults, NX/W^X, and rollback. The BSP guard fault arrived on IST1 with the expected CR2. The heap recovered its entire arena after 10,000 cycles with zero live allocations.
 - The production 256 MiB VM emitted `BNIX_HEAP_READY` and `BNIX_BOOT_OK`. An external timeout ended the idle VM with exit 124. ISO and ELF hashes matched across separate source paths. Commands, profiles, hashes, and local log paths are in [STATUS.md](STATUS.md).
 - The original heap OOM test relied on an allocation call Rust could optimize away. The corrected probe exercises `GlobalAlloc` directly. Earlier image reproducibility issues from absolute debug paths and a random GPT GUID were corrected before acceptance.
-- The VM probe verifies the hardware boundary with fixed payloads. Native syscall entry, process fault recovery, extended CPU state, ELF64 loading, scheduling, task lifecycle, and init remain pending. The verified VM minimum is 256 MiB. Physical hardware and the project license remain open.
+- Fixed payloads verify the native boundary and synchronous process recovery. Extended CPU state, checked ELF64 loading, scheduling, full task lifecycle, and init remain pending. The verified VM minimum is 256 MiB. Physical hardware and the project license remain open.
 
 ## Resume sequence
 
 1. Verify the GitHub identity and remote under [AGENTS.md](../AGENTS.md), fetch `origin/main`, and inspect both worktrees for newer changes. Keep legacy refs separate.
 2. Read the M3 gate in [SPEC.md](SPEC.md) and review the current ABI, architecture, and ADRs. Use Linux or WSL2 and the pinned toolchain and boot assets in [TESTING.md](TESTING.md).
-3. Recheck the current boundary with `cargo xtask test --suite userspace`. Read ADRs 007 and 008. Design the native syscall entry and its kernel stack, saved registers, range checks, interrupt policy, and return path.
-4. Integrate checked user copies with the first syscall and design process-local exit and fault handling to consume the address-space owner. Verify unsupported calls, invalid buffers, and frame accounting before introducing ELF64 loading, task lifecycle, and scheduling. Run the previous regression suites before integrating each verified slice. Keep M3 open until its complete acceptance criteria pass.
+3. Recheck the boundary with `cargo xtask test --suite userspace` and `cargo xtask test --suite syscalls`. Read ADRs 008 and 009 and the native syscall ABI before extending the current process owner.
+4. Implement a checked static ELF64 loader with bounds, overflow, permission, entry, and BSS validation. Unwind partial image construction with the existing owner and test malformed ELF inputs before running the first loaded program. Define the native entry stack and isolate CPU state before admitting arbitrary applications. Scheduling, initramfs, and init follow within M3.

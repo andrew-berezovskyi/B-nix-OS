@@ -191,7 +191,7 @@ impl<'kernel> AddressSpace<'kernel> {
     /// The callback must stay on this BSP with interrupts disabled and
     /// return with the same root active. The borrowed kernel mappings and
     /// the process root must stay installed for the duration of the callback.
-    pub(super) unsafe fn with_active<T>(&self, operation: impl FnOnce() -> T) -> Result<T, Error> {
+    pub(crate) unsafe fn with_active<T>(&self, operation: impl FnOnce() -> T) -> Result<T, Error> {
         let previous = paging::root();
         if !paging::interrupts_disabled()
             || (previous != self.kernel.root && previous != self.tables.root)
@@ -260,9 +260,16 @@ impl<'kernel> AddressSpace<'kernel> {
         frames.free(table).expect("owned lower table frame");
     }
 
-    #[cfg(feature = "vm-test")]
-    pub(super) fn root(&self) -> u64 {
+    pub(crate) fn root(&self) -> u64 {
         self.tables.root
+    }
+
+    pub(crate) fn valid_return(&self, ip: u64, sp: u64) -> bool {
+        Self::user_range(ip, 1).is_ok()
+            && Self::user_range(sp, 0).is_ok()
+            && Self::user_indices(ip & !(FRAME_BYTES - 1))
+                .and_then(|indices| self.user_leaf(indices, false))
+                .is_ok_and(|(_, leaf)| leaf & super::NX == 0)
     }
 }
 

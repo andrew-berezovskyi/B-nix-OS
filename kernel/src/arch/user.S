@@ -1,7 +1,7 @@
-/* Private VM-test convention. The gate may clobber caller-saved registers. */
+/* Single-BSP IRETQ entry and return to the suspended kernel caller. */
 .section .bss
 .balign 8
-.Lprobe_kernel_rsp:
+.Luser_host_rsp:
     .quad 0
 
 .section .text
@@ -14,7 +14,7 @@ bnix_enter_user:
     push r13
     push r14
     push r15
-    mov [rip + .Lprobe_kernel_rsp], rsp
+    mov [rip + .Luser_host_rsp], rsp
 
     /* IRETQ frame: SS, RSP, RFLAGS (IF and IOPL clear), CS, RIP. */
     push 0x1b
@@ -39,6 +39,7 @@ bnix_enter_user:
     xor r15d, r15d
     iretq
 
+.if {vm_gate}
 .global bnix_user_gate
 bnix_user_gate:
     cld
@@ -49,12 +50,15 @@ bnix_user_gate:
     call bnix_user_gate_dispatch
     add rsp, 8
     test rax, rax
-    jz .Lresume_kernel
+    jz bnix_resume_user_host
     iretq
-.Lresume_kernel:
-    /* Dispatch validated the final user trap. Resume the original BSP call. */
-    mov rsp, [rip + .Lprobe_kernel_rsp]
-    mov qword ptr [rip + .Lprobe_kernel_rsp], 0
+.endif
+
+.global bnix_resume_user_host
+bnix_resume_user_host:
+    /* An exit or terminal fault abandons the trap stack and resumes the BSP. */
+    mov rsp, [rip + .Luser_host_rsp]
+    mov qword ptr [rip + .Luser_host_rsp], 0
     mov ax, 0x10
     mov ss, ax
     mov ds, ax

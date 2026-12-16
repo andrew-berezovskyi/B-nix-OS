@@ -16,9 +16,9 @@ pub fn detect() -> Result<Features, &'static str> {
         }
         (__cpuid(0x8000_0001), __cpuid(1), __cpuid(0x8000_0008))
     };
-    const LONG_MODE_AND_NX: u32 = (1 << 29) | (1 << 20);
-    if extended.edx & LONG_MODE_AND_NX != LONG_MODE_AND_NX {
-        return Err("CPU must support long mode and NX");
+    const REQUIRED: u32 = (1 << 29) | (1 << 20) | (1 << 11);
+    if extended.edx & REQUIRED != REQUIRED {
+        return Err("CPU must support long mode, NX, and SYSCALL");
     }
 
     let cr4: u64;

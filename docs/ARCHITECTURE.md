@@ -39,6 +39,8 @@ The kernel heap owns a virtual arena backed by physical allocator frames. Its bu
 
 Process roots own their lower-half mappings and borrow the higher-half kernel branches. The kernel temporarily selects a process CR3 for checked user copies. The mapper validates the entire range and every level of its user and write permissions before copying. The kernel restores its previous root after each copy. Process teardown releases the private tables, frames, and root. See [ADR 008](DECISIONS.md#adr-008--process-owned-roots-and-checked-user-copies).
 
-The M3 VM probe maps user RX code at `0x400000`, an unmapped guard at `0x401000`, and a user RW/NX stack at `0x402000` inside independent process roots. IRETQ enters CPL3 and the test gate switches to TSS.RSP0. The test interleaves two roots with different contents at the same user address, then checks recovery after destroying them. The scheduler and production syscall path remain M3 work.
+The current process layout uses user RX code at `0x400000`, an unmapped guard at `0x401000`, and a user RW/NX stack at `0x402000` inside independent process roots. IRETQ enters CPL3. The native SYSCALL entry switches off the user stack to guarded RSP0 and returns through a validated IRETQ frame. Exit and attributable user faults return to the suspended BSP owner, which restores the kernel root and reclaims the process mappings. The normal image self-checks the native exit path before reporting ready.
+
+The private VM gate still exercises the older hardware boundary cases with independent roots. Native VM tests use `SYSCALL` directly, validate its console and exit operations, and run a preserved sibling after process faults. See [ADR 009](DECISIONS.md#adr-009--native-syscall-entry-and-synchronous-process-termination). ELF loading and the scheduler remain M3 work.
 
 The Linux `xtask` validates the kernel ELF and QEMU's serial and exit status. The QEMU debug-exit device is confined to VM test profiles.

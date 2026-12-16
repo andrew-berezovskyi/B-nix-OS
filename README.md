@@ -41,6 +41,7 @@ flowchart TD
 | Guarded RW/NX kernel heap | Verified in QEMU |
 | Ring 3 hardware boundary | Verified in QEMU VM-test profiles |
 | Private process address spaces and checked user copies | Verified in QEMU VM-test profiles |
+| Native syscall entry, process exit, and user fault teardown | Verified in QEMU with fixed user payloads |
 | Native processes, storage, networking and desktop | Planned |
 | Linux and Windows application compatibility | Long-term research |
 

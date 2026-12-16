@@ -121,6 +121,15 @@ extern "C" fn bnix_exception(vector: usize, code: u64, ip: u64, frame: usize, cs
         "BNIX_EXCEPTION vector={vector} error={code:#x} rip={ip:#x} cs={cs:#x} frame={frame:#x} df_ist={on_double_fault_stack} cr2={cr2:#x}"
     ));
 
+    if cs == super::user::USER_CS
+        && super::user::on_rsp0(frame, 7 * size_of::<u64>())
+        && crate::process::record_fault(vector, code, cr2)
+    {
+        // SAFETY: A live process owner recorded the terminal outcome. This
+        // abandons the user exception frame and resumes its suspended BSP call.
+        unsafe { super::user::bnix_resume_user_host() };
+    }
+
     #[cfg(feature = "vm-test")]
     {
         if crate::memory::paging::user_probe::accept_fault(vector, code, ip, frame, cs, cr2) {

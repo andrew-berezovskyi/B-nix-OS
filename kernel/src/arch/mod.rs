@@ -6,8 +6,8 @@ pub mod cpu;
 pub mod exceptions;
 pub mod paging;
 pub mod serial;
+pub(crate) mod syscall;
 pub mod timer;
-#[cfg(feature = "vm-test")]
 pub(crate) mod user;
 
 fn out8(port: u16, value: u8) {

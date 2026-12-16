@@ -1,15 +1,17 @@
-//! Single-BSP privilege transition used by the disposable Ring 3 VM probe.
+//! Single-BSP user entry and return to the owning kernel call.
 
 use core::arch::global_asm;
+#[cfg(feature = "vm-test")]
 use core::mem::size_of;
 use core::ptr::addr_of;
 
-global_asm!(include_str!("user.S"));
+global_asm!(include_str!("user.S"), vm_gate = const cfg!(feature = "vm-test") as u8);
 
 pub(crate) const USER_CS: u64 = 0x23;
-const USER_SS: u64 = 0x1b;
+pub(crate) const USER_SS: u64 = 0x1b;
 
 #[repr(C)]
+#[cfg(feature = "vm-test")]
 pub(crate) struct Frame {
     pub(crate) ip: u64,
     cs: u64,
@@ -19,8 +21,10 @@ pub(crate) struct Frame {
 }
 
 unsafe extern "C" {
+    #[cfg(feature = "vm-test")]
     pub(crate) fn bnix_user_gate();
     pub(crate) fn bnix_enter_user(entry: u64, stack: u64, argument: u64);
+    pub(crate) fn bnix_resume_user_host() -> !;
     static bnix_rsp0_stack: u8;
     static bnix_rsp0_stack_top: u8;
 }
@@ -32,6 +36,7 @@ pub(crate) fn on_rsp0(address: usize, bytes: usize) -> bool {
 }
 
 #[unsafe(no_mangle)]
+#[cfg(feature = "vm-test")]
 extern "C" fn bnix_user_gate_dispatch(frame: *const Frame, request: u64) -> u64 {
     super::paging::clear_user_access();
     assert!(frame.is_aligned() && on_rsp0(frame.addr(), size_of::<Frame>()));

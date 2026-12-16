@@ -19,6 +19,7 @@ pub enum Profile {
     Paging(&'static str, Option<u8>),
     Heap,
     User(&'static str, Option<(u8, u8)>),
+    Native,
 }
 
 impl Profile {
@@ -31,6 +32,7 @@ impl Profile {
             Self::Paging(name, _) => name,
             Self::Heap => "heap",
             Self::User(name, _) => name,
+            Self::Native => "syscalls",
         }
     }
 
@@ -63,6 +65,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_MEMORY_TEST")
         .env_remove("BNIX_PAGING_TEST")
         .env_remove("BNIX_USER_TEST")
+        .env_remove("BNIX_PROCESS_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "vm-test"]);
@@ -81,6 +84,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if let Profile::User(name, _) = profile {
         cargo.env("BNIX_USER_TEST", name);
+    }
+    if matches!(profile, Profile::Native) {
+        cargo.env("BNIX_PROCESS_TEST", "1");
     }
     run(&mut cargo)?;
     let elf = target_dir.join(TARGET).join("release/bnix-kernel");
@@ -320,12 +326,21 @@ pub fn test_userspace() -> Result {
     Ok(())
 }
 
+pub fn test_syscalls() -> Result {
+    let profile = Profile::Native;
+    let iso = image(profile)?;
+    test_case(profile, &iso, "syscalls-256m", 1, true, 256)
+}
+
 fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory: u32) -> Result {
     let output = profile.output();
     let vars = copy_vars(&output, id)?;
     let serial_path = output.join(format!("{id}.serial.log"));
     let stderr_path = output.join(format!("{id}.qemu.log"));
-    let cpu = if matches!(profile, Profile::User("address-spaces", _)) {
+    let cpu = if matches!(
+        profile,
+        Profile::User("address-spaces", _) | Profile::Native
+    ) {
         "qemu64,+smep,+smap"
     } else {
         "qemu64"
@@ -434,6 +449,18 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
         .copied()
         .filter(|line| line.starts_with("BNIX_EXCEPTION "))
         .collect();
+    if matches!(profile, Profile::Native) {
+        if !before_ready.contains(&"BNIX_NATIVE_READY abi=1 exit=0 frames=restored")
+            || !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
+        {
+            return Err("missing native boot exit or SMEP/SMAP evidence".into());
+        }
+        let baseline = before_ready
+            .iter()
+            .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
+            .and_then(|count| count.parse::<u64>().ok());
+        return native_verdict(after_ready, &exceptions, baseline);
+    }
     if let Profile::User(name, fault) = profile {
         if name == "address-spaces" {
             if !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1") {
@@ -530,6 +557,37 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
         }
     }
     Ok(())
+}
+
+fn native_verdict(lines: &[&str], exceptions: &[&str], baseline: Option<u64>) -> Result {
+    let [
+        "native-console",
+        "BNIX_NATIVE_CALLS exit=42 rejected=8 flags=clean",
+        pf,
+        "BNIX_NATIVE_FAULT vector=14 frames=restored",
+        ud,
+        "BNIX_NATIVE_FAULT vector=6 frames=restored",
+        "BNIX_NATIVE_BAD_RETURN frames=restored",
+        "BNIX_NATIVE_SIBLING exit=23 frames=restored",
+        done,
+    ] = lines
+    else {
+        return Err("missing ordered syscall and process termination evidence".into());
+    };
+    if exceptions == [*pf, *ud]
+        && pf.starts_with("BNIX_EXCEPTION vector=14 error=0x4 ")
+        && pf.contains(" cs=0x23 ")
+        && pf.ends_with(" cr2=0x602000")
+        && ud.starts_with("BNIX_EXCEPTION vector=6 error=0x0 ")
+        && ud.contains(" cs=0x23 ")
+        && baseline.is_some_and(|count| {
+            *done
+                == format!("BNIX_NATIVE_OK cycles=1000 rollback=1 frames={count} restored={count}")
+        })
+    {
+        return Ok(());
+    }
+    Err("missing user fault evidence or exact frame recovery".into())
 }
 
 fn user_verdict(
@@ -693,6 +751,30 @@ mod tests {
     use super::*;
 
     const BOOT: &str = "B-nix OS 2.0.0-dev x86_64\nBNIX_METADATA uefi64 fixture\nBNIX_VMM_READY root=0x2000 previous=0x1000 nxe=1 wp=1\nBNIX_STACKS_READY guards=5 limine=unmapped\nBNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144\nBNIX_PIT ticks=2\nBNIX_FB_OK 800x600\nBNIX_BOOT_OK\n";
+
+    #[test]
+    fn native_verdict_requires_user_faults_and_exact_reclamation() {
+        let pf = "BNIX_EXCEPTION vector=14 error=0x4 rip=0x400005 cs=0x23 frame=0xffff800000001000 df_ist=false cr2=0x602000";
+        let ud = "BNIX_EXCEPTION vector=6 error=0x0 rip=0x400000 cs=0x23 frame=0xffff800000001000 df_ist=false cr2=0x0";
+        let evidence = [
+            "native-console",
+            "BNIX_NATIVE_CALLS exit=42 rejected=8 flags=clean",
+            pf,
+            "BNIX_NATIVE_FAULT vector=14 frames=restored",
+            ud,
+            "BNIX_NATIVE_FAULT vector=6 frames=restored",
+            "BNIX_NATIVE_BAD_RETURN frames=restored",
+            "BNIX_NATIVE_SIBLING exit=23 frames=restored",
+            "BNIX_NATIVE_OK cycles=1000 rollback=1 frames=5000 restored=5000",
+        ];
+        let exceptions = [pf, ud];
+        assert!(native_verdict(&evidence, &exceptions, Some(5000)).is_ok());
+        assert!(native_verdict(&evidence, &exceptions, Some(5001)).is_err());
+        assert!(native_verdict(&evidence, &[pf], Some(5000)).is_err());
+        let mut fault = evidence;
+        fault[2] = "BNIX_EXCEPTION vector=14 error=0x4 rip=0x400005 cs=0x8 frame=0xffff800000001000 df_ist=false cr2=0x602000";
+        assert!(native_verdict(&fault, &[fault[2], ud], Some(5000)).is_err());
+    }
 
     #[test]
     fn userspace_verdict_requires_a_hardware_fault_from_user_code() {

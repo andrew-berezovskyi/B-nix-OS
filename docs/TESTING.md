@@ -28,6 +28,7 @@ cargo xtask test --suite memory-high
 cargo xtask test --suite paging
 cargo xtask test --suite heap
 cargo xtask test --suite userspace
+cargo xtask test --suite syscalls
 ```
 
 The normal kernel initializes the frame allocator, page tables, and kernel heap, emits serial diagnostics, draws a short indicator when a suitable framebuffer exists, and stays in HLT. Stop interactive `run` with Ctrl+C. The normal ISO and ELF report are in `target/bnix/normal/`.
@@ -60,5 +61,9 @@ The `userspace` suite runs by default and uses 256 MiB and one vCPU per case. Th
 The fault cases require a saved Ring 3 selector and a frame on RSP0. Each ends its disposable VM after verifying the fault. These cases exercise hardware isolation before process-level fault recovery exists.
 
 The `address-spaces` case uses `qemu64,+smep,+smap` and requires both CR4 protections. It runs user code in root A, root B, and root A again at identical virtual addresses and checks independent values in both spaces. It also checks cross-page copies, missing pages, read-only and RX write rejection, invalid addresses and wrap, the last user byte, and unchanged bytes on validation failure. It destroys two coexisting roots in sequence, verifies zero-initialized pages on reuse, and checks exact frame recovery after 1,000 create/map/destroy cycles. An exhaustion phase checks root allocation failure and rollback with too few frames for a new three-level branch.
+
+The `syscalls` suite runs by default on q35/TCG with `qemu64,+smep,+smap`, 256 MiB RAM, and one vCPU. The fixed Ring 3 fixture invokes native `SYSCALL`. It checks five invalid pointers, an oversized request, a bad handle, and an unsupported call. A valid cross-page write emits exactly one `native-console` line. The fixture checks register and stack preservation and verifies that DF clears on return.
+
+The kernel verifies distinct CPL3 `#PF` and `#UD` outcomes, rejects a noncanonical return RSP, and runs an already allocated sibling after the faults. It checks partial setup rollback and exact frame recovery after 1,000 native spawn/exit cycles. The host requires ordered console, fault, termination, and frame evidence along with QEMU exit 33. The serial log is `target/bnix/syscalls/syscalls-256m.serial.log`.
 
 Each profile writes serial, QEMU, and result logs under `target/bnix/<profile>/`, alongside its ELF report and ISO. See [LEGACY_AUDIT.md](LEGACY_AUDIT.md) for v1 reproduction and [STATUS.md](STATUS.md) for results. Debug, bench, clean, and the security suite remain unimplemented.

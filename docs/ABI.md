@@ -1,6 +1,19 @@
 # ABI
 
-The active boot contract uses Limine base revision 3, EFI64, and the System V AMD64 kernel entry convention. Native executable ABI, userspace startup, system calls, and IPC have no public interface yet. Versioning begins with the native ABI work in M3.
+The active boot contract uses Limine base revision 3, EFI64, and the System V AMD64 kernel entry convention. Native executable format, userspace startup, and IPC are future M3 work.
+
+## Native syscall ABI v1
+
+Use the x86-64 `SYSCALL` instruction with the call number in `RAX`. Arguments use `RDI`, `RSI`, `RDX`, `R10`, `R8`, and `R9`. A returning call writes `RAX`, clobbers `RCX` and `R11`, and preserves the other general-purpose registers. IRETQ returns with arithmetic flags preserved and system flags, including IF, DF, and AC, cleared for the current single-BSP phase. No floating-point, SIMD, or TLS contract is available to applications yet.
+
+| Number | Call | Result |
+|---|---|---|
+| 0 | `exit(status)` | Records the low 32 bits of `RDI` as the exit status and returns to the kernel owner. |
+| 1 | `write(handle, address, length)` | Handle 1 writes bytes to the bootstrap COM1 console. The kernel validates and copies the whole range before emitting anything. The limit is 256 bytes per call. A successful call returns the number of bytes written. |
+
+Errors are negative signed values in `RAX`. `-5` is an I/O error before any byte is sent, `-9` is a bad handle, `-14` is inaccessible or invalid user memory, `-22` is an oversized request, and `-38` is an unsupported call number. A zero-length write validates the user address without reading any page. Invalid return RIP or noncanonical/non-user RSP terminates the current process instead of attempting IRETQ. A synchronous user fault returns a kernel-side outcome with its vector, error code, and CR2 for a page fault.
+
+The current implementation launches only in-tree payloads on the BSP. It has one running process at a time and explicitly destroys an address space after returning to the owner. A separately allocated inactive sibling can survive another process's exit or fault.
 
 The dedicated Ring 3 VM profiles enter with CS `0x23` and SS `0x1b`. The private interrupt vector `0x80` exists in the selected VM test profiles. It validates the CPU frame on TSS.RSP0, returns to Ring 3 once through IRETQ, then resumes the original BSP call on request. Its only input is a fixed request ID from the in-tree payload.
 
@@ -8,4 +21,6 @@ The serial test protocol reports `BNIX_METADATA`, `BNIX_PMM_READY`, `BNIX_VMM_RE
 
 The Ring 3 suite adds `BNIX_USER_ARMED`, ordered `BNIX_USER_GATE` and `BNIX_USER_OK` evidence, or a hardware `BNIX_EXCEPTION` followed by `BNIX_USER_FAULT_OK`.
 
-The process address-space tests add `BNIX_SPACE_ROOTS`, `BNIX_SPACE_FOREIGN`, and `BNIX_SPACE_OK`. The internal checked copy interface accepts byte slices and lower-half virtual addresses. Range validation happens before touching either buffer. A zero-length copy validates the address as a user address and accesses no page. The kernel's internal error types are separate from future syscall result codes.
+The process address-space tests add `BNIX_SPACE_ROOTS`, `BNIX_SPACE_FOREIGN`, and `BNIX_SPACE_OK`. The internal checked copy interface accepts byte slices and lower-half virtual addresses. Range validation happens before touching either buffer. A zero-length copy validates the address as a user address and accesses no page. The write syscall translates expected user-address errors into `-14`.
+
+The native boot smoke case emits `BNIX_NATIVE_READY` after a real Ring 3 exit and frame recovery. The syscall suite adds ordered call, fault, invalid-return, sibling, and teardown markers. See [TESTING.md](TESTING.md).
