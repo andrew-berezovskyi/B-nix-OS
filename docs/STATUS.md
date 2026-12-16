@@ -67,6 +67,14 @@ Clean archive `4e20aea` passed 268 host cases, strict Clippy, 124 distinct QEMU 
 
 Clean-build SHA-256 values are ISO `60921fd2e92aae50fc1c2ae80e43998a3f0131fcf02fa27f1c7d44330881c8b6`, initramfs `957a29abca417d7499a0372d956f141f68aaa9683ec1233d195ae74a67c68693`, and kernel `912e47733b8636a186e41980e3a2c4fe319bf3a14efc6a89d3052ad9ce4a3cab`. See `target/bnix/team-write-fresh-{host,qemu}.log` and `target/bnix/team-write-repro.log` in the `codex/team-virtio-write` worktree.
 
+## M4 checked root checkpoints and AP owners
+
+Clean archive `462d217` passed 293 host cases, 133 distinct QEMU guests and reproducible boot artifacts. Three `virtio-root` guests checked the selected root bytes, recovered the older root after checksum failure, and refused two damaged roots. Independent QA confirmed all raw disk images remained identical. Six `ap-owner` guests on `qemu64` and `max` at 2, 4 and 8 vCPUs proved one claim per grant, wrong-owner and duplicate rejection, and exact frame recovery after the final acknowledgement. The 4- and 8-vCPU cases exercised a different real AP as the wrong owner. [Independent QA](coordination/agents/06-qa.md)
+
+The experimental checkpoint package verifies two ordered flush barriers in a volatile/stable device model, including eight before/after cuts and 1,026 persisted-prefix cases. QA found that an unrecognized alternate record could be overwritten. The fix distinguishes unsupported versions, invalid layouts and mismatched geometry, and tests zero writes or flushes on these conditions. Actual native checkpoint writes and persistent mounts remain separate. See `target/bnix/team-rootfs-ap-{host,qemu,repro}.log` in `codex/team-rootfs`.
+
+Clean builds matched ISO `e581029e712276a524946b71bdaa990a39f0529e296d53b3b12d0baf4d54dbac`, initramfs `957a29abca417d7499a0372d956f141f68aaa9683ec1233d195ae74a67c68693`, and kernel ELF `5568462918f5008dad2730e76e857d737f362344a5ce76622b297e76eac1dad5`.
+
 ## Workspace lockfile regression
 
 P-410 added a path dependency from `bnix-virtio-pci` to `bnix-virtio-block`. Integration regenerated `Cargo.lock`, but the specialist branch retained the previous dependency graph, so `a4954de` and `81aa6de` failed the host CI step with Cargo exit 101. Platform repaired the missing edge at `926520e` without changing package versions. Independent QA checked 16 captured local and remote refs representing 12 unique snapshots. Only the two captured platform tips failed; the repaired snapshot passed on pinned Cargo 1.88.0. The platform worker also replayed its complete locked CI host step from an archive. [Failed GitHub Actions run](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49895823109) · [QA evidence](coordination/agents/06-qa.md)
