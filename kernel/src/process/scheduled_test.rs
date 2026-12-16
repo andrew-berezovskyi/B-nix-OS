@@ -5,6 +5,8 @@ use super::{
     *,
 };
 
+pub(crate) mod deadline;
+
 const THREADS: usize = 16;
 const DATA: u64 = 0x0060_0000;
 
