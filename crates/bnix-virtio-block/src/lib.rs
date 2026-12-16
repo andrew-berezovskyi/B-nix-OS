@@ -21,6 +21,7 @@ pub enum Error {
     BlockSize,
     Capacity,
     ReadRange,
+    WriteRange,
     TransferSize,
     QueueSize,
     DescriptorIndex,
@@ -36,7 +37,7 @@ pub enum Error {
 pub struct BlockConfig {
     capacity_sectors: u64,
     sectors_per_block: u64,
-    max_read_bytes: u64,
+    max_transfer_bytes: u64,
 }
 
 impl BlockConfig {
@@ -54,14 +55,15 @@ impl BlockConfig {
         if capacity_sectors == 0 || !capacity_sectors.is_multiple_of(sectors_per_block) {
             return Err(Error::Capacity);
         }
-        let max_read_bytes = MAX_REQUEST_BYTES.min(u64::from(segment_limit.unwrap_or(u32::MAX)));
-        if max_read_bytes < u64::from(block_bytes) {
+        let max_transfer_bytes =
+            MAX_REQUEST_BYTES.min(u64::from(segment_limit.unwrap_or(u32::MAX)));
+        if max_transfer_bytes < u64::from(block_bytes) {
             return Err(Error::TransferSize);
         }
         Ok(Self {
             capacity_sectors,
             sectors_per_block,
-            max_read_bytes,
+            max_transfer_bytes,
         })
     }
 
@@ -71,21 +73,22 @@ impl BlockConfig {
 
     /// Prepare one read into one contiguous data segment.
     pub fn read(self, lbas: Range<u64>) -> Result<Read, Error> {
+        let (sector, bytes) = self.transfer(lbas, Error::ReadRange)?;
+        Ok(Read { sector, bytes })
+    }
+
+    fn transfer(self, lbas: Range<u64>, range_error: Error) -> Result<(u64, u32), Error> {
         if lbas.start >= lbas.end || lbas.end > self.block_count() {
-            return Err(Error::ReadRange);
+            return Err(range_error);
         }
         let blocks = lbas.end - lbas.start;
         let bytes = blocks
             .checked_mul(self.sectors_per_block * SECTOR_BYTES)
-            .filter(|&bytes| bytes <= self.max_read_bytes)
+            .filter(|&bytes| bytes <= self.max_transfer_bytes)
             .ok_or(Error::TransferSize)?;
-        Ok(Read {
-            sector: lbas.start * self.sectors_per_block,
-            bytes: bytes as u32,
-        })
+        Ok((lbas.start * self.sectors_per_block, bytes as u32))
     }
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Read {
     sector: u64,
@@ -125,19 +128,8 @@ impl Read {
         addresses: [u64; 3],
         aperture: Range<u64>,
     ) -> Result<([[u8; 16]; 3], DmaRegions), Error> {
-        validate_indices(queue.entries, indices)?;
-        let lengths = [HEADER_BYTES, self.bytes, STATUS_BYTES];
-        let regions = validate_regions(addresses, lengths, [1, 1, 1], aperture)?;
-        Ok((
-            [
-                descriptor(addresses[0], lengths[0], DESC_NEXT, indices[1]),
-                descriptor(addresses[1], lengths[1], DESC_NEXT | DESC_WRITE, indices[2]),
-                descriptor(addresses[2], lengths[2], DESC_WRITE, 0),
-            ],
-            regions,
-        ))
+        data_chain(queue, indices, addresses, self.bytes, DESC_WRITE, aperture)
     }
-
     /// Validate a completion already matched with this request's head.
     /// Caller must acquire the device writes before reading status or data.
     pub fn complete(self, used_bytes: u32, status: u8) -> Result<(), Error> {
@@ -145,12 +137,70 @@ impl Read {
     }
 }
 
+/// A checked WRITE request for a negotiated writable device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Write {
+    sector: u64,
+    bytes: u32,
+}
+
+impl Write {
+    pub fn bytes(self) -> u32 {
+        self.bytes
+    }
+
+    /// VirtIO 1.2 section 5.2.6 assigns type 1 to VIRTIO_BLK_T_OUT.
+    pub fn header(self) -> [u8; HEADER_BYTES as usize] {
+        let mut header = [0; HEADER_BYTES as usize];
+        header[..4].copy_from_slice(&1_u32.to_le_bytes());
+        header[8..].copy_from_slice(&self.sector.to_le_bytes());
+        header
+    }
+
+    fn prepare(
+        self,
+        queue: SplitQueue,
+        indices: [u16; 3],
+        addresses: [u64; 3],
+        aperture: Range<u64>,
+    ) -> Result<([[u8; 16]; 3], DmaRegions), Error> {
+        data_chain(queue, indices, addresses, self.bytes, 0, aperture)
+    }
+}
+
+fn data_chain(
+    queue: SplitQueue,
+    indices: [u16; 3],
+    addresses: [u64; 3],
+    bytes: u32,
+    data_flags: u16,
+    aperture: Range<u64>,
+) -> Result<([[u8; 16]; 3], DmaRegions), Error> {
+    validate_indices(queue.entries, indices)?;
+    let lengths = [HEADER_BYTES, bytes, STATUS_BYTES];
+    let regions = validate_regions(addresses, lengths, [1, 1, 1], aperture)?;
+    Ok((
+        [
+            descriptor(addresses[0], lengths[0], DESC_NEXT, indices[1]),
+            descriptor(addresses[1], lengths[1], DESC_NEXT | data_flags, indices[2]),
+            descriptor(addresses[2], lengths[2], DESC_WRITE, 0),
+        ],
+        regions,
+    ))
+}
 /// A payload-free FLUSH request authorized by completed feature negotiation.
 /// The transport binds this capability to its initialized device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Flush(());
 
 impl Flush {
+    /// Prepare a payload-bearing write after negotiating a writable device
+    /// with the FLUSH feature. The transport owns authorization and ordering.
+    pub fn write(self, block: BlockConfig, lbas: Range<u64>) -> Result<Write, Error> {
+        let (sector, bytes) = block.transfer(lbas, Error::WriteRange)?;
+        Ok(Write { sector, bytes })
+    }
+
     /// VirtIO 1.2 section 5.2.6 assigns type 4 to VIRTIO_BLK_T_FLUSH.
     /// Both reserved and sector fields are zero.
     pub fn header(self) -> [u8; HEADER_BYTES as usize] {

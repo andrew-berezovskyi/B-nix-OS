@@ -51,6 +51,18 @@ pub trait FlushBus: RequestBus {
         pending_status: u8,
     ) -> Result<(), Self::Error>;
 }
+
+/// Stage WRITE data in DMA memory before release-publishing the chain.
+pub trait WriteBus: FlushBus {
+    fn publish_write(
+        &mut self,
+        submission: &Submission,
+        addresses: [u64; 3],
+        header: [u8; 16],
+        payload: &[u8],
+        pending_status: u8,
+    ) -> Result<(), Self::Error>;
+}
 pub struct Layout {
     pub queue_size: u16,
     pub ring_addresses: [u64; 3],
@@ -93,6 +105,11 @@ pub struct Flusher<'a, B> {
     addresses: [u64; 2],
 }
 
+/// An exclusive polling WRITE session whose requests include a FLUSH.
+pub struct Writer<'a, B> {
+    reader: Reader<'a, B>,
+    request: Flush,
+}
 struct QueueSession<'a, B> {
     configuration: &'a mut BlockConfiguration<B>,
     queue: ConfiguredQueue<1>,
@@ -225,63 +242,163 @@ impl<'a, B: FlushBus> Flusher<'a, B> {
         reset_attempts: NonZeroU16,
         poll_attempts: NonZeroU16,
     ) -> Result<Self, StartError<B::Error>> {
-        let mut queue = None;
-        let (_, request) = init::initialize_with_flush(configuration, reset_attempts, |io, _| {
-            queue = Some(io.configure_split_queue(
-                layout.queue_size,
-                layout.ring_addresses,
-                layout.aperture,
-            )?);
-            Ok(())
-        })?;
+        let (session, _, request) = start_flush_session(
+            configuration,
+            layout.queue_size,
+            layout.ring_addresses,
+            layout.aperture,
+            reset_attempts,
+            poll_attempts,
+        )?;
         Ok(Self {
-            session: QueueSession {
-                configuration,
-                queue: queue.expect("successful initialization configured the queue"),
-                poll_attempts,
-                reset_required: false,
-            },
+            session,
             request,
             addresses: layout.request_addresses,
         })
     }
-
     /// Flush completed writes. The owner must first wait for every covered
     /// write to finish and fence concurrent writers for this operation.
     /// After any publication or completion error, reset and recover before
     /// reusing this queue, with no assumption about the affected writes.
     pub fn flush(&mut self) -> Result<(), Error<B::Error>> {
-        self.session.prepare()?;
-        let submission = self
-            .session
+        self.session.flush(self.request, self.addresses)
+    }
+}
+
+impl<'a, B: WriteBus> Writer<'a, B> {
+    /// Require FLUSH on the same write-capable device that owns this queue.
+    /// The caller authorizes all LBAs and holds DMA through acknowledged reset.
+    pub fn start(
+        configuration: &'a mut BlockConfiguration<B>,
+        layout: Layout,
+        reset_attempts: NonZeroU16,
+        poll_attempts: NonZeroU16,
+    ) -> Result<Self, StartError<B::Error>> {
+        let (session, block, request) = start_flush_session(
+            configuration,
+            layout.queue_size,
+            layout.ring_addresses,
+            layout.aperture,
+            reset_attempts,
+            poll_attempts,
+        )?;
+        Ok(Self {
+            reader: Reader {
+                session,
+                block,
+                addresses: layout.request_addresses,
+            },
+            request,
+        })
+    }
+
+    pub fn block_config(&self) -> BlockConfig {
+        self.reader.block_config()
+    }
+
+    pub fn read(&mut self, lbas: Range<u64>, output: &mut [u8]) -> Result<usize, Error<B::Error>> {
+        self.reader.read(lbas, output)
+    }
+
+    /// Submit a WRITE and flush only after the matching successful WRITE
+    /// completion. Any failure after publication freezes this session for
+    /// reset and recovery. The owner must fence other writers to the device.
+    pub fn write_and_flush(
+        &mut self,
+        lbas: Range<u64>,
+        payload: &[u8],
+    ) -> Result<(), Error<B::Error>> {
+        let session = &mut self.reader.session;
+        if session.reset_required {
+            return Err(Error::ResetRequired);
+        }
+        let write = self
+            .request
+            .write(self.reader.block, lbas)
+            .map_err(Error::Request)?;
+        if payload.len() != write.bytes() as usize {
+            return Err(Error::BufferLength);
+        }
+        session.prepare()?;
+        let addresses = self.reader.addresses;
+        let submission = session
             .queue
             .state
-            .submit_flush(self.request, self.addresses)
+            .submit_write(write, addresses)
             .map_err(Error::Queue)?;
-        let [header, status] = self.addresses;
-        let result = self
-            .session
+        let [header, _, status] = addresses;
+        let result = session
             .configuration
             .bus_mut()
-            .publish_flush(
+            .publish_write(
                 &submission,
-                header,
-                self.request.header(),
-                status,
+                addresses,
+                write.header(),
+                payload,
                 STATUS_PENDING,
             )
             .map_err(Error::Bus)
-            .and_then(|()| {
-                self.session
-                    .notify_and_wait(submission.descriptors[0], status)
-            });
+            .and_then(|()| session.notify_and_wait(submission.descriptors[0], status))
+            .and_then(|()| session.flush(self.request, [header, status]));
         if result.is_err() {
-            self.session.reset_required = true;
+            session.reset_required = true;
         }
         result
     }
 }
 
+fn start_flush_session<B: FlushBus>(
+    configuration: &mut BlockConfiguration<B>,
+    queue_size: u16,
+    ring_addresses: [u64; 3],
+    aperture: Range<u64>,
+    reset_attempts: NonZeroU16,
+    poll_attempts: NonZeroU16,
+) -> Result<(QueueSession<'_, B>, BlockConfig, Flush), StartError<B::Error>> {
+    let mut queue = None;
+    let (ready, request) = init::initialize_with_flush(configuration, reset_attempts, |io, _| {
+        queue = Some(io.configure_split_queue(queue_size, ring_addresses, aperture)?);
+        Ok(())
+    })?;
+    Ok((
+        QueueSession {
+            configuration,
+            queue: queue.expect("successful initialization configured the queue"),
+            poll_attempts,
+            reset_required: false,
+        },
+        ready.block,
+        request,
+    ))
+}
+
+impl<B: FlushBus> QueueSession<'_, B> {
+    fn flush(&mut self, request: Flush, addresses: [u64; 2]) -> Result<(), Error<B::Error>> {
+        self.prepare()?;
+        let submission = self
+            .queue
+            .state
+            .submit_flush(request, addresses)
+            .map_err(Error::Queue)?;
+        let [header, status] = addresses;
+        let result = self
+            .configuration
+            .bus_mut()
+            .publish_flush(
+                &submission,
+                header,
+                request.header(),
+                status,
+                STATUS_PENDING,
+            )
+            .map_err(Error::Bus)
+            .and_then(|()| self.notify_and_wait(submission.descriptors[0], status));
+        if result.is_err() {
+            self.reset_required = true;
+        }
+        result
+    }
+}
 impl<B: RequestBus> QueueSession<'_, B> {
     fn prepare(&mut self) -> Result<(), Error<B::Error>> {
         if self.reset_required {

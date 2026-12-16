@@ -2,7 +2,7 @@
 
 use core::ops::Range;
 
-use super::{DmaRegions, Error, Flush, Read, STATUS_BYTES, SplitQueue, complete_status};
+use super::{DmaRegions, Error, Flush, Read, STATUS_BYTES, SplitQueue, Write, complete_status};
 
 // Reserve room for the longest implemented direct chain in each lane.
 const LANE_DESCRIPTORS: usize = 3;
@@ -107,6 +107,19 @@ impl<const SLOTS: usize> SplitState<SLOTS> {
         self.reserve(lane, descriptors, encoded, dma, read.bytes() + STATUS_BYTES)
     }
 
+    /// Reserve one WRITE chain. Only the status buffer is device-writable.
+    pub fn submit_write(
+        &mut self,
+        write: Write,
+        addresses: [u64; 3],
+    ) -> Result<Submission, QueueError> {
+        let (lane, head) = self.free_lane()?;
+        let descriptors = [head, head + 1, head + 2];
+        let (encoded, dma) = write
+            .prepare(self.queue, descriptors, addresses, self.aperture.clone())
+            .map_err(QueueError::Block)?;
+        self.reserve(lane, descriptors, encoded, dma, STATUS_BYTES)
+    }
     /// Reserve a FLUSH header and status in a direct two-descriptor chain.
     /// The transport must serialize FLUSH after all writes it covers complete.
     pub fn submit_flush(

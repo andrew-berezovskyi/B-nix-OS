@@ -671,3 +671,67 @@ fn split_flush_holds_exact_dma_reservation_and_poisoned_completion() {
         Err(QueueError::ResetRequired)
     );
 }
+
+#[test]
+fn writable_request_checks_block_units_dma_directions_and_one_status_byte() {
+    let mut io = InitFixture::new();
+    io.offered[0] &= !(1 << 5);
+    let (ready, capability) =
+        init::initialize_with_flush(&mut io, 1.try_into().unwrap(), fixture_setup).unwrap();
+    let write = capability.write(ready.block, 7..8).unwrap();
+    assert_eq!(write.bytes(), 4096);
+    assert_eq!(
+        write.header(),
+        [1, 0, 0, 0, 0, 0, 0, 0, 56, 0, 0, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        capability.write(ready.block, 128..129),
+        Err(Error::WriteRange)
+    );
+    assert_eq!(
+        capability.write(ready.block, 0..3),
+        Err(Error::TransferSize)
+    );
+
+    let queue = SplitQueue::new(8, 8).unwrap();
+    let mut state = SplitState::<1>::new(queue, rings(), 0x2000..0x9000).unwrap();
+    assert_eq!(
+        state.submit_write(write, [0x4000, 0x4100, 0x4800]),
+        Err(QueueError::Block(Error::DmaOverlap))
+    );
+    let submission = state.submit_write(write, [0x4000, 0x4100, 0x5100]).unwrap();
+    assert_eq!(
+        submission.encoded,
+        [
+            [0, 0x40, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 1, 0, 1, 0],
+            [0, 0x41, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 1, 0, 2, 0],
+            [0, 0x51, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0],
+        ]
+    );
+    assert_eq!(
+        state
+            .complete(
+                1,
+                Used {
+                    head: 0,
+                    written: 1
+                },
+                |_| 0
+            )
+            .unwrap()
+            .result,
+        Ok(())
+    );
+    state.submit_write(write, [0x4000, 0x4100, 0x5100]).unwrap();
+    assert_eq!(
+        state.complete(
+            2,
+            Used {
+                head: 0,
+                written: 2
+            },
+            |_| 0
+        ),
+        Err(QueueError::Block(Error::CompletionLength))
+    );
+}
