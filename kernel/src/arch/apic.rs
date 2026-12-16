@@ -10,10 +10,11 @@ use core::ptr::{read_volatile, with_exposed_provenance_mut, write_volatile};
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 global_asm!(include_str!("apic_probe.S"));
-pub(crate) const TLB_TEST: bool = match option_env!("BNIX_APIC_TLB_TEST") {
-    Some(value) => matches!(value.as_bytes(), [b'1']),
-    None => false,
-};
+pub(crate) const TLB_TEST: bool = super::tlb_shootdown::ENABLED
+    || match option_env!("BNIX_APIC_TLB_TEST") {
+        Some(value) => matches!(value.as_bytes(), [b'1']),
+        None => false,
+    };
 pub(crate) const ENABLED: bool = super::ap_wake::ENABLED
     || super::ap_ring3::QUEUE_TEST
     || TLB_TEST
@@ -230,6 +231,9 @@ fn wait_for(state: &AtomicU8, target: u8) -> Result<(), &'static str> {
 }
 
 pub(crate) fn run_ap(id: u32) -> bool {
+    if super::tlb_shootdown::ENABLED {
+        return super::tlb_shootdown::run_ap(id);
+    }
     let state = &STATE[id as usize];
     if !wait_for_request(state) {
         return false;
@@ -319,6 +323,13 @@ extern "C" fn bnix_apic_probe_irq(cs: u64, flags: u64) {
     // its mapping and hardware preconditions, and opened its IF window.
     let lapic = unsafe { Lapic::new() };
     let completed = lapic.acknowledge_probe();
+    if super::tlb_shootdown::ENABLED {
+        super::tlb_shootdown::handle_irq(
+            lapic.id(),
+            completed && cs == 0x08 && flags & (1 << 9) != 0,
+        );
+        return;
+    }
     let state = STATE.get(lapic.id() as usize);
     if let Some(state) = state {
         let from_maskable_window = cs == 0x08 && flags & (1 << 9) != 0;

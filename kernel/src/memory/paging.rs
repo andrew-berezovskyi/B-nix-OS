@@ -604,9 +604,10 @@ impl Tables {
         }
         self.protect(TLB_PAGE, RO)?;
         self.protect(OTHER, RO)?;
+        let pinned = frames.available();
         // Keep both old and new owned leaves live through every AP acknowledgement.
         // An interrupted probe halts the guest with both frames quarantined.
-        arch::apic::run_bsp(cpus, || {
+        let replace = || {
             let read_leaf = |page| self.lookup(page).map_err(|_| "missing TLB test leaf");
             let (old_table, old) = read_leaf(TLB_PAGE)?;
             let (other_table, new) = read_leaf(OTHER)?;
@@ -615,8 +616,16 @@ impl Tables {
             arch::paging::invalidate(TLB_PAGE);
             arch::paging::invalidate(OTHER);
             Ok(())
-        })
+        };
+        if arch::tlb_shootdown::ENABLED {
+            arch::tlb_shootdown::run_bsp(cpus, replace)
+        } else {
+            arch::apic::run_bsp(cpus, replace)
+        }
         .map_err(Error::Control)?;
+        if arch::tlb_shootdown::ENABLED && (pinned >= available || frames.available() != pinned) {
+            return Err(Error::InvalidHierarchy);
+        }
         self.unmap(TLB_PAGE, frames)?;
         self.unmap(OTHER, frames)?;
         if frames.available() != available
@@ -627,9 +636,17 @@ impl Tables {
         }
         let count = cpus.cpus().len();
         let aps = count - 1;
-        arch::serial::line(format_args!(
-            "BNIX_APIC_TLB_OK cpus={count} warm={aps} stale={aps} invalidated={aps} updated={aps} frames=restored"
-        ));
+        if arch::tlb_shootdown::ENABLED {
+            let ipis = 2 * aps;
+            let checked = 2 * ipis;
+            arch::serial::line(format_args!(
+                "BNIX_AP_TLB_RANGE_OK cpus={count} aps={aps} pages=2 epochs=2 ipis={ipis} stale={checked} updated={checked} stale_rejected={aps} frames=restored"
+            ));
+        } else {
+            arch::serial::line(format_args!(
+                "BNIX_APIC_TLB_OK cpus={count} warm={aps} stale={aps} invalidated={aps} updated={aps} frames=restored"
+            ));
+        }
         Ok(())
     }
 
