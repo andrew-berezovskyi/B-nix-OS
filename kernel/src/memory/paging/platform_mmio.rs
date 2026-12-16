@@ -5,6 +5,7 @@ use crate::{arch, boot};
 use bnix_memory::FrameAllocator;
 
 const PAGE: u64 = 0xffff_fc80_0000_0000;
+const GROUP_PAGES: usize = 3;
 const PWT_PCD: u64 = (1 << 3) | (1 << 4);
 const PAT: u64 = 1 << 7;
 const REQUIRED: u64 = ADDRESS | PRESENT | WRITABLE | USER | NX | PAT | PWT_PCD;
@@ -23,6 +24,15 @@ pub(crate) unsafe trait HardwareMmioAuthority {
     fn check_decode_off(&mut self) -> Result<(), &'static str>;
 }
 
+/// An exclusive MMIO grant for three distinct pages of the same device.
+///
+/// # Safety
+/// All three pages must satisfy `HardwareMmioAuthority` for the device's
+/// entire decode lifetime. The extra pages remain fixed during the lease.
+pub(crate) unsafe trait HardwareMmioGroupAuthority: HardwareMmioAuthority {
+    fn other_physical_pages(&self) -> [u64; 2];
+}
+
 /// This lease intentionally has no automatic cleanup. Without a successful
 /// decode-off check the aperture and its table frames remain quarantined.
 #[must_use = "explicitly revoke and check the result before leaving the probe"]
@@ -31,6 +41,8 @@ pub(crate) struct PlatformMmioMapping<'a, 'map, A> {
     frames: &'a mut FrameAllocator<'map>,
     authority: &'a mut A,
     path: [u64; 4],
+    physical: [u64; GROUP_PAGES],
+    count: usize,
     before: usize,
 }
 
@@ -43,6 +55,10 @@ impl<A: HardwareMmioAuthority> PlatformMmioMapping<'_, '_, A> {
         self.authority
     }
 
+    pub(crate) fn virtual_pages(&self) -> Option<[u64; GROUP_PAGES]> {
+        (self.count == GROUP_PAGES).then(|| core::array::from_fn(virtual_page))
+    }
+
     pub(crate) fn revoke(self) -> Result<(), Error> {
         self.authority.check_decode_off().map_err(Error::Control)?;
         if arch::paging::root() != self.tables.root || !arch::paging::interrupts_disabled() {
@@ -50,15 +66,17 @@ impl<A: HardwareMmioAuthority> PlatformMmioMapping<'_, '_, A> {
         }
         let indices = Tables::indices(PAGE)?;
         if self.tables.path(indices)? != self.path
-            || self.tables.lookup(PAGE)?.1 & REQUIRED
-                != (self.authority.physical_page() | PRESENT | WRITABLE | NX | PWT_PCD)
+            || !self
+                .tables
+                .platform_leaves_match(&self.physical[..self.count])
         {
             return Err(Error::InvalidHierarchy);
         }
         self.tables
             .clear_platform_branch(indices, self.path, self.frames);
         if self.frames.available() != self.before
-            || self.tables.lookup(PAGE) != Err(Error::NotMapped)
+            || (0..self.count)
+                .any(|index| self.tables.lookup(virtual_page(index)) != Err(Error::NotMapped))
         {
             return Err(Error::InvalidHierarchy);
         }
@@ -72,6 +90,27 @@ impl Tables {
         authority: &'a mut A,
         frames: &'a mut FrameAllocator<'map>,
     ) -> Result<PlatformMmioMapping<'a, 'map, A>, Error> {
+        let physical = [authority.physical_page(), 0, 0];
+        self.map_platform_pages(authority, frames, physical, 1)
+    }
+
+    pub(crate) fn map_platform_mmio_group<'a, 'map, A: HardwareMmioGroupAuthority>(
+        &'a mut self,
+        authority: &'a mut A,
+        frames: &'a mut FrameAllocator<'map>,
+    ) -> Result<PlatformMmioMapping<'a, 'map, A>, Error> {
+        let [second, third] = authority.other_physical_pages();
+        let physical = [authority.physical_page(), second, third];
+        self.map_platform_pages(authority, frames, physical, GROUP_PAGES)
+    }
+
+    fn map_platform_pages<'a, 'map, A: HardwareMmioAuthority>(
+        &'a mut self,
+        authority: &'a mut A,
+        frames: &'a mut FrameAllocator<'map>,
+        physical: [u64; GROUP_PAGES],
+        count: usize,
+    ) -> Result<PlatformMmioMapping<'a, 'map, A>, Error> {
         if arch::paging::root() != self.root
             || !arch::paging::interrupts_disabled()
             || !arch::paging::strong_uc_pat_slot()
@@ -81,28 +120,31 @@ impl Tables {
         }
         // A failed setup or staged-memory check must occur with decode off.
         authority.check_decode_off().map_err(Error::Control)?;
-        let physical = authority.physical_page();
-        let aperture = self
-            .mmio_policy
-            .as_ref()
-            .and_then(|policy| policy.admit(physical, self.physical_limit))
-            .ok_or(Error::AccessDenied)?;
+        let policy = self.mmio_policy.as_ref().ok_or(Error::AccessDenied)?;
         let indices = Self::indices(PAGE)?;
-        if self.read(self.root, indices[0]) != 0
-            || self.lookup(self.direct(physical)?) != Err(Error::NotMapped)
-        {
+        if self.read(self.root, indices[0]) != 0 {
             return Err(Error::AlreadyMapped);
+        }
+        for (index, &address) in physical[..count].iter().enumerate() {
+            let aperture = policy
+                .admit(address, self.physical_limit)
+                .ok_or(Error::AccessDenied)?;
+            if physical[..index].contains(&aperture.physical())
+                || self.lookup(self.direct(aperture.physical())?) != Err(Error::NotMapped)
+            {
+                return Err(Error::AlreadyMapped);
+            }
         }
         let before = frames.available();
         let table = self.leaf_table(indices, frames, false)?;
         // From a vacant PML4 entry leaf_table builds exactly three fresh
         // branches. Neither a neighboring owner nor an AP can reach them.
         let path = self.path(indices)?;
-        self.write(table, indices[3], RW.leaf(aperture.physical())? | PWT_PCD);
-        arch::paging::invalidate(PAGE);
-        let installed = self
-            .lookup(PAGE)
-            .is_ok_and(|(_, leaf)| leaf & REQUIRED == physical | PRESENT | WRITABLE | NX | PWT_PCD);
+        for (index, &address) in physical[..count].iter().enumerate() {
+            self.write(table, indices[3] + index, RW.leaf(address)? | PWT_PCD);
+            arch::paging::invalidate(virtual_page(index));
+        }
+        let installed = self.platform_leaves_match(&physical[..count]);
         if !installed || before.checked_sub(3) != Some(frames.available()) {
             self.clear_platform_branch(indices, path, frames);
             return Err(Error::InvalidHierarchy);
@@ -112,7 +154,17 @@ impl Tables {
             frames,
             authority,
             path,
+            physical,
+            count,
             before,
+        })
+    }
+
+    fn platform_leaves_match(&self, physical: &[u64]) -> bool {
+        physical.iter().enumerate().all(|(index, &address)| {
+            self.lookup(virtual_page(index)).is_ok_and(|(_, leaf)| {
+                leaf & REQUIRED == address | PRESENT | WRITABLE | NX | PWT_PCD
+            })
         })
     }
 
@@ -123,13 +175,19 @@ impl Tables {
         frames: &mut FrameAllocator<'_>,
     ) {
         self.write(self.root, indices[0], 0);
-        arch::paging::invalidate(PAGE);
+        for index in 0..GROUP_PAGES {
+            arch::paging::invalidate(virtual_page(index));
+        }
         for frame in path[1..].iter().rev() {
             frames
                 .free(*frame)
                 .expect("scope owns the three private table frames");
         }
     }
+}
+
+fn virtual_page(index: usize) -> u64 {
+    PAGE + (index as u64) * bnix_memory::FRAME_BYTES
 }
 
 /// Build-profile gate for the standalone lifecycle proof.

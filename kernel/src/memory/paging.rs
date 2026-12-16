@@ -8,6 +8,8 @@ use bnix_memory::{FRAME_BYTES, FrameAllocator};
 use crate::{arch, boot};
 
 #[cfg(feature = "vm-test")]
+pub(crate) mod platform_dma;
+#[cfg(feature = "vm-test")]
 pub(crate) mod platform_mmio;
 pub(crate) mod space;
 #[cfg(feature = "vm-test")]
