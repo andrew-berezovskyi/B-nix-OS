@@ -135,3 +135,9 @@ The allocation-free `bnix_gui_protocol::input_router` tracks up to 16 endpoint i
 On WSL2 with pinned Rust 1.88.0, `cargo test --locked --offline -p bnix-gui-protocol` passed 25 host tests, including five new routing cases. They cover focus and capture, pending and dequeued stale events, detach and slot reuse, FIFO wrap, overflow recovery, and terminal generation exhaustion. Rustfmt, strict host and freestanding Clippy, and the bare-metal build all exited 0. See `target/desktop-d514/validation.log`.
 
 The model carries no new wire fields. Endpoint authentication and actual resynchronization messages remain transport responsibilities. Asynchronous delivery buffers require a corresponding endpoint-lifetime check, and no native QEMU input was exercised.
+
+## D-515 software cursor composition and damage
+
+The desktop branch fast-forwarded to `24c9d18`. The existing scene renderer now blends a compositor-owned premultiplied cursor bitmap above the window stack. Cursor geometry validates a hotspot within a maximum 128-by-128 pixel image and checks origin subtraction. Repositioning or replacing the cursor marks old and new clipped bounds. Hiding it repaints the exposed scene. The cursor stays outside window hit testing. Invalid cursor frames leave scratch, output and pending damage intact for retry.
+
+On WSL2 with pinned Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 31 host tests. The new pixel fixture compares the complete persistent output against an independent full reference on odd bitmap, scratch and output pitches across cursor placement, clipped movement and hide. The geometry fixture covers empty and oversized images, invalid hotspots and coordinate overflow. Rustfmt, strict host and target Clippy, and the freestanding renderer build all exited 0. See `target/desktop-d515/validation.log`. This slice uses synthetic pixel fixtures. Native cursor delivery and display device integration remain behind the M4 gate.
