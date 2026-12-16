@@ -8,6 +8,7 @@ publish = false
 vm-test = []
 
 [dependencies]
+bnix-elf = { path = "../crates/bnix-elf" }
 bnix-memory = { path = "../crates/bnix-memory" }
 
 [[bin]]

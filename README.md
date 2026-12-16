@@ -42,6 +42,7 @@ flowchart TD
 | Ring 3 hardware boundary | Verified in QEMU VM-test profiles |
 | Private process address spaces and checked user copies | Verified in QEMU VM-test profiles |
 | Native syscall entry, process exit, and user fault teardown | Verified in QEMU with fixed user payloads |
+| Static ELF64 startup and guarded argument stack | Verified in the focused QEMU loader case |
 | Native processes, storage, networking and desktop | Planned |
 | Linux and Windows application compatibility | Long-term research |
 

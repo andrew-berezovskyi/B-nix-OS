@@ -1,16 +1,28 @@
 # B-nix OS 2.0 status
 
-The current M3 slice extends the private process roots at `c57ddbc` with native syscall entry and synchronous process termination. The [kernel handoff](RESUME_KERNEL.md) records the next implementation and verification steps. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
+The static ELF64 slice resumes from `05b1222` on `codex/m3-static-elf`. The [kernel handoff](RESUME_KERNEL.md) records the implementation and next M3 work. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
 
 | Milestone | State | Evidence or next check |
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
 | M1 | VERIFIED | Clean ELF64/UEFI build. Ten consecutive boots, headless boot, and three controlled exceptions passed. M2 changes passed the same regression suite. |
 | M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
-| M3 | IN PROGRESS | QEMU exercises private roots, checked copies, native syscalls, process exit, and local fault teardown. ELF64, scheduling, extended CPU state, and init remain open. |
+| M3 | IN PROGRESS | Native syscalls, private process roots, process teardown, and static ELF64 startup have QEMU coverage. Initramfs, native init, scheduling, and extended CPU-state isolation remain open. |
 | M4–M11 | PLANNED | See [SPEC.md](SPEC.md) for prerequisites and acceptance criteria. |
 
-## M3 native syscalls and process teardown
+## M3 static ELF64 and initial stack
+
+`crates/bnix-elf` validates static little-endian x86-64 `ET_EXEC` images before allocation. The loader checks headers, file and virtual ranges, page alignment congruence, segment-page overlap, stack collision, W^X, mapped-page budget, and entry in file-backed executable bytes. The process mapper initializes the file bytes in writable NX pages, keeps BSS and padding zero, then installs final segment permissions. Failed mapping consumes the incomplete root through the existing teardown path.
+
+`kernel/src/process/elf.rs` builds a 16-byte-aligned guarded RW/NX stack with `argc`, `argv`, `envp`, and the native auxiliary vector. The boot image embeds a separately linked freestanding Rust ELF built by the pinned toolchain from `userspace/elf-probe/`. Its Ring 3 code checks the loaded data, two BSS pages, arguments, environment, and auxiliary entries before exiting through the native syscall ABI.
+
+`cargo test --locked -p bnix-elf -p bnix-memory -p xtask` passed 18 host tests. Host Clippy and Clippy for both kernel configurations passed with warnings denied. `cargo xtask test --suite elf` passed a 256 MiB, one-vCPU q35/TCG OVMF VM with SMEP/SMAP and QEMU exit 33. The VM verified two successful ELF executions after boot, rejected 11 malformed images and an argument containing NUL, and recovered its exact frame budget after forced OOM following the first loaded segment. See `target/bnix/elf/elf-256m.serial.log` and `target/bnix/m3-elf-focused.log`.
+
+The normal 256 MiB ISO emitted the ELF probe marker and `BNIX_BOOT_OK`. The external timeout returned 124 after the kernel idled. `readelf -h -l -W` identified the user file as static ELF64 x86-64 EXEC with entry `0x410000`, separate RX, R/NX and RW/NX segments, and an NX stack request. The normal ISO SHA-256 is `2106b45d73cfbbe93d32e40e22e3cb8f42f4991d2d1eb2f0a44e7a659ec3fc8c`. The kernel ELF SHA-256 is `54d9eb3414c18a100656cefe05d3a7e7bc979e291792f83a1c13e3a65f570e0b`. See `target/bnix/m3-static-elf-normal.log` and `target/bnix/m3-static-elf-readelf.log`.
+
+The first fixture build failed because the inline assembly section declaration did not quote its attributes correctly. The declaration was corrected before the focused run. The full `cargo xtask test` and separate `cargo xtask test --suite memory-high` exited 0 on Ubuntu 24.04 WSL2. All 33 cases returned QEMU exit 33. The ELF case restored 53,418 free frames. The 6 GiB case confirmed readback at physical frame `0x100001000`. See `target/bnix/m3-static-elf-validation.log`.
+
+## M3 native syscalls and process teardown baseline
 
 The normal boot image executes one fixed Ring 3 process that issues native `exit`. The syscall VM also tests bounded COM1 writes through checked copies, valid cross-page reads, five invalid pointer cases, an oversized length, an invalid handle, and an unsupported call. The user test checks preserved registers and flags on return. The kernel rejects a noncanonical return RSP and handles hardware `#PF` and `#UD` as process-local outcomes. An independently allocated sibling exits successfully after those faults.
 

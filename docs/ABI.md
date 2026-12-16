@@ -1,6 +1,12 @@
 # ABI
 
-The active boot contract uses Limine base revision 3, EFI64, and the System V AMD64 kernel entry convention. Native executable format, userspace startup, and IPC are future M3 work.
+The active boot contract uses Limine base revision 3, EFI64, and the System V AMD64 kernel entry convention.
+
+## Static ELF64 entry ABI
+
+The checkpoint accepts little-endian x86-64 `ET_EXEC` images with up to 64 program headers and 1,024 owned load pages. Load pages are distinct, readable, and enforce W^X. The entry lies in a file-backed executable segment. Images use fixed virtual addresses. Dynamic linking, TLS segments, and executable stacks are unsupported.
+
+On entry, RSP is 16-byte aligned in a four-page RW/NX user stack with a lower guard. The stack begins with 64-bit `argc`, `argv` pointers followed by NULL, and `envp` pointers followed by NULL. Auxiliary pairs are `AT_PAGESZ=4096`, `AT_ENTRY` with the executable entry address, and `AT_NULL=0`. The stack owns the NUL-terminated argument and environment strings, limited to 32 entries per vector and 8 KiB combined storage. Startup receives these values on the stack. IPC and startup from external files remain M3 work.
 
 ## Native syscall ABI v1
 

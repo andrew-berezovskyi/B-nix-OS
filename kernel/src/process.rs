@@ -1,26 +1,40 @@
 //! Synchronous native process lifetime on the single bootstrap processor.
 
+#[cfg(feature = "vm-test")]
 use core::arch::global_asm;
 use core::cell::Cell;
-use core::ptr::{addr_of, null_mut, with_exposed_provenance};
+use core::ptr::null_mut;
+#[cfg(feature = "vm-test")]
+use core::ptr::{addr_of, with_exposed_provenance};
+#[cfg(feature = "vm-test")]
 use core::slice;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use bnix_memory::{FRAME_BYTES, FrameAllocator};
+#[cfg(feature = "vm-test")]
+use bnix_memory::FRAME_BYTES;
+use bnix_memory::FrameAllocator;
 
 use crate::arch::{self, paging, syscall::Frame, user};
-use crate::memory::paging::{Error, Permissions, Tables, space::AddressSpace};
+#[cfg(feature = "vm-test")]
+use crate::memory::paging::Permissions;
+use crate::memory::paging::{Error, Tables, space::AddressSpace};
 
+pub(crate) mod elf;
 #[cfg(feature = "vm-test")]
 pub(crate) mod test;
 
+#[cfg(feature = "vm-test")]
 const CODE: u64 = 0x0040_0000;
+#[cfg(feature = "vm-test")]
 const STACK: u64 = CODE + 2 * FRAME_BYTES;
+#[cfg(feature = "vm-test")]
 const STACK_TOP: u64 = STACK + FRAME_BYTES;
+#[cfg(feature = "vm-test")]
 const RW: Permissions = Permissions {
     writable: true,
     executable: false,
 };
+#[cfg(feature = "vm-test")]
 const RX: Permissions = Permissions {
     writable: false,
     executable: true,
@@ -36,8 +50,10 @@ const BAD_ARGUMENT: i64 = -22;
 const NOT_IMPLEMENTED: i64 = -38;
 const IO_ERROR: i64 = -5;
 
+#[cfg(feature = "vm-test")]
 global_asm!(include_str!("process/boot.S"), exit = const EXIT);
 
+#[cfg(feature = "vm-test")]
 unsafe extern "C" {
     static bnix_native_boot_start: u8;
     static bnix_native_boot_end: u8;
@@ -74,8 +90,8 @@ fn with_context<T>(operation: impl FnOnce(&Context<'_, '_>) -> T) -> Option<T> {
     Some(operation(context))
 }
 
-fn run(space: &AddressSpace<'_>) -> Result<Outcome, Error> {
-    if !paging::interrupts_disabled() || !space.valid_return(CODE, STACK_TOP) {
+fn run(space: &AddressSpace<'_>, entry: u64, stack: u64) -> Result<Outcome, Error> {
+    if !paging::interrupts_disabled() || !space.valid_return(entry, stack) {
         return Err(Error::InvalidAddress);
     }
     let context = Context {
@@ -88,11 +104,11 @@ fn run(space: &AddressSpace<'_>) -> Result<Outcome, Error> {
     ACTIVE
         .compare_exchange(null_mut(), pointer, Ordering::AcqRel, Ordering::Acquire)
         .map_err(|_| Error::Control("a native process already owns the BSP"))?;
-    // SAFETY: The caller initialized the fixed RX entry and guarded RW/NX
+    // SAFETY: The loader initialized the RX entry and guarded RW/NX
     // stack. The syscall MSRs and exception handlers are active. This single
     // BSP runs the trusted in-tree payload with IRQs masked. Its exit or fault
     // resumes this call before the process root and context can be released.
-    let execution = unsafe { space.with_active(|| user::bnix_enter_user(CODE, STACK_TOP, 0)) };
+    let execution = unsafe { space.with_active(|| user::bnix_enter_user(entry, stack, 0)) };
     ACTIVE.store(null_mut(), Ordering::Release);
     execution?;
     context
@@ -101,6 +117,7 @@ fn run(space: &AddressSpace<'_>) -> Result<Outcome, Error> {
         .ok_or(Error::Control("process returned without an outcome"))
 }
 
+#[cfg(feature = "vm-test")]
 fn load<'kernel>(
     kernel: &'kernel Tables,
     frames: &mut FrameAllocator<'_>,
@@ -125,13 +142,24 @@ fn load<'kernel>(
     Ok(space)
 }
 
-fn run_owned(space: AddressSpace<'_>, frames: &mut FrameAllocator<'_>) -> Result<Outcome, Error> {
-    let outcome = run(&space);
+fn run_address_space(
+    space: AddressSpace<'_>,
+    entry: u64,
+    stack: u64,
+    frames: &mut FrameAllocator<'_>,
+) -> Result<Outcome, Error> {
+    let outcome = run(&space, entry, stack);
     // with_active restored the kernel root. Cleanup also covers partial maps.
     space.destroy(frames);
     outcome
 }
 
+#[cfg(feature = "vm-test")]
+fn run_owned(space: AddressSpace<'_>, frames: &mut FrameAllocator<'_>) -> Result<Outcome, Error> {
+    run_address_space(space, CODE, STACK_TOP, frames)
+}
+
+#[cfg(feature = "vm-test")]
 fn run_program(
     kernel: &Tables,
     frames: &mut FrameAllocator<'_>,
@@ -202,6 +230,7 @@ pub(crate) fn record_fault(vector: usize, code: u64, cr2: u64) -> bool {
 
 /// # Safety
 /// The labels must bound a live immutable assembly blob in kernel .rodata.
+#[cfg(feature = "vm-test")]
 unsafe fn payload(start: *const u8, end: *const u8) -> &'static [u8] {
     let length = end
         .addr()
@@ -211,20 +240,14 @@ unsafe fn payload(start: *const u8, end: *const u8) -> &'static [u8] {
     unsafe { slice::from_raw_parts(with_exposed_provenance(start.addr()), length) }
 }
 
-pub(crate) fn boot_probe(kernel: &Tables, frames: &mut FrameAllocator<'_>) -> Result<(), Error> {
+pub(crate) fn boot_probe(
+    kernel: &Tables,
+    frames: &mut FrameAllocator<'_>,
+) -> Result<(), elf::LoadError> {
     let before = frames.available();
-    // SAFETY: The labels enclose the fixed boot exit fixture in .rodata.
-    let code = unsafe {
-        payload(
-            addr_of!(bnix_native_boot_start),
-            addr_of!(bnix_native_boot_end),
-        )
-    };
-    let outcome = run_program(kernel, frames, code, |_, _| Ok(()))?;
+    let outcome = elf::load(kernel, frames, elf::PROBE, elf::ARGS, elf::ENV)?.run(frames)?;
     if outcome != Outcome::Exited(0) || frames.available() != before {
-        return Err(Error::Control(
-            "native exit or process frame recovery failed",
-        ));
+        return Err(Error::Control("native exit or process frame recovery failed").into());
     }
     arch::serial::line(format_args!(
         "BNIX_NATIVE_READY abi=1 exit=0 frames=restored"

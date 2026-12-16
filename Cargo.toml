@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/bnix-memory", "kernel", "xtask"]
+members = ["crates/bnix-elf", "crates/bnix-memory", "kernel", "xtask"]
 resolver = "3"
 
 [profile.release]

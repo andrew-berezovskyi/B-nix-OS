@@ -30,11 +30,12 @@ jobs:
       - name: Lint and test independently of the kernel target
         run: |
           cargo fmt --all -- --check
-          cargo clippy --locked -p bnix-memory --all-targets -- -D warnings
+          rustfmt --edition 2024 --check userspace/elf-probe/main.rs
+          cargo clippy --locked -p bnix-memory -p bnix-elf --all-targets -- -D warnings
           cargo clippy --locked -p xtask --all-targets -- -D warnings
           cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none -- -D warnings
           cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features vm-test -- -D warnings
-          cargo test --locked -p bnix-memory -p xtask
+          cargo test --locked -p bnix-memory -p bnix-elf -p xtask
       - name: Verify inputs and rebuild UEFI image
         run: |
           cargo xtask fetch

@@ -53,3 +53,11 @@ Program EFER.SCE, STAR, LSTAR, and FMASK after establishing the supervisor kerne
 A synchronous owner publishes its borrowed address space for the duration of one user execution. The handler resolves user pointers through that address space with interrupts masked and does not retain them. Ordinary returns validate a user-executable saved RIP and a low canonical saved RSP, sanitize the flags, and use IRETQ. Invalid return state, `exit`, and attributable CPL3 exceptions abandon the trap frame and resume the suspended BSP owner. Kernel exceptions, NMI, double fault, and machine check retain the fatal path.
 
 After regaining control the owner restores the kernel CR3 and destroys the private address space. Setup errors unwind partially installed mappings through the same teardown. The boot image verifies the native path with a fixed exit payload. ELF loading, arbitrary application execution, scheduled process context, and FPU/TLS isolation remain separate M3 work.
+
+## ADR 010 · Static ELF64 and the native startup stack
+
+Validate the little-endian x86-64 `ET_EXEC` subset in a first-party, allocation-free parser. Use the program headers for loading. Require readable segments with RO, RW/NX, or RX permissions, congruent file and virtual offsets, and distinct load pages. Reject dynamic linking, executable stack requests, overlaps, and entries outside file-backed executable bytes. Bound the header count and total load pages before allocating. [ELF program loading reference](https://gabi.xinuos.com/elf/07-pheader.html)
+
+Stage initialized bytes into zeroed writable NX pages and apply final permissions before entering Ring 3. Reserve a four-page RW/NX stack below the upper user boundary with a lower guard. Supply `argc`, null-terminated pointer vectors for arguments and environment, and the native `AT_PAGESZ`, `AT_ENTRY`, and `AT_NULL` pairs at a 16-byte-aligned RSP. Keep the program root inactive until all pages and stack bytes are ready and destroy the root after any setup failure.
+
+Build a small freestanding Rust executable with the pinned compiler and link it separately as the embedded boot probe. It verifies the ABI and BSS in Ring 3 with no host runtime. ELF-backed initramfs, arbitrary external programs, and the full scheduled process lifecycle remain subsequent M3 work.

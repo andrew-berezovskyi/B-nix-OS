@@ -20,6 +20,7 @@ pub enum Profile {
     Heap,
     User(&'static str, Option<(u8, u8)>),
     Native,
+    Elf,
 }
 
 impl Profile {
@@ -33,6 +34,7 @@ impl Profile {
             Self::Heap => "heap",
             Self::User(name, _) => name,
             Self::Native => "syscalls",
+            Self::Elf => "elf",
         }
     }
 
@@ -66,6 +68,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_PAGING_TEST")
         .env_remove("BNIX_USER_TEST")
         .env_remove("BNIX_PROCESS_TEST")
+        .env_remove("BNIX_ELF_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "vm-test"]);
@@ -87,6 +90,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::Native) {
         cargo.env("BNIX_PROCESS_TEST", "1");
+    }
+    if matches!(profile, Profile::Elf) {
+        cargo.env("BNIX_ELF_TEST", "1");
     }
     run(&mut cargo)?;
     let elf = target_dir.join(TARGET).join("release/bnix-kernel");
@@ -332,6 +338,12 @@ pub fn test_syscalls() -> Result {
     test_case(profile, &iso, "syscalls-256m", 1, true, 256)
 }
 
+pub fn test_elf() -> Result {
+    let profile = Profile::Elf;
+    let iso = image(profile)?;
+    test_case(profile, &iso, "elf-256m", 1, true, 256)
+}
+
 fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory: u32) -> Result {
     let output = profile.output();
     let vars = copy_vars(&output, id)?;
@@ -339,7 +351,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
     let stderr_path = output.join(format!("{id}.qemu.log"));
     let cpu = if matches!(
         profile,
-        Profile::User("address-spaces", _) | Profile::Native
+        Profile::User("address-spaces", _) | Profile::Native | Profile::Elf
     ) {
         "qemu64,+smep,+smap"
     } else {
@@ -461,6 +473,13 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             .and_then(|count| count.parse::<u64>().ok());
         return native_verdict(after_ready, &exceptions, baseline);
     }
+    if matches!(profile, Profile::Elf) {
+        let frames = before_ready
+            .iter()
+            .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
+            .and_then(|count| count.parse::<u64>().ok());
+        return elf_verdict(after_ready, &exceptions, frames);
+    }
     if let Profile::User(name, fault) = profile {
         if name == "address-spaces" {
             if !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1") {
@@ -557,6 +576,27 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
         }
     }
     Ok(())
+}
+
+fn elf_verdict(lines: &[&str], exceptions: &[&str], frames: Option<u64>) -> Result {
+    let [
+        "elf-probe: argv env bss ok",
+        "elf-probe: argv env bss ok",
+        result,
+    ] = lines
+    else {
+        return Err("missing linked ELF executions and stack/BSS evidence".into());
+    };
+    let counts = result
+        .strip_prefix("BNIX_ELF_OK executions=2 malformed=11 args=checked oom=rolled-back budget=");
+    if exceptions.is_empty()
+        && let Some((budget, restored)) = counts.and_then(|counts| counts.split_once(' '))
+        && budget == "5"
+        && frames.is_some_and(|count| restored == format!("frames={count} restored={count}"))
+    {
+        return Ok(());
+    }
+    Err("missing malformed ELF rejection or exact frame recovery".into())
 }
 
 fn native_verdict(lines: &[&str], exceptions: &[&str], baseline: Option<u64>) -> Result {

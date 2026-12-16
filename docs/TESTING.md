@@ -29,6 +29,7 @@ cargo xtask test --suite paging
 cargo xtask test --suite heap
 cargo xtask test --suite userspace
 cargo xtask test --suite syscalls
+cargo xtask test --suite elf
 ```
 
 The normal kernel initializes the frame allocator, page tables, and kernel heap, emits serial diagnostics, draws a short indicator when a suitable framebuffer exists, and stays in HLT. Stop interactive `run` with Ctrl+C. The normal ISO and ELF report are in `target/bnix/normal/`.
@@ -65,5 +66,7 @@ The `address-spaces` case uses `qemu64,+smep,+smap` and requires both CR4 protec
 The `syscalls` suite runs by default on q35/TCG with `qemu64,+smep,+smap`, 256 MiB RAM, and one vCPU. The fixed Ring 3 fixture invokes native `SYSCALL`. It checks five invalid pointers, an oversized request, a bad handle, and an unsupported call. A valid cross-page write emits exactly one `native-console` line. The fixture checks register and stack preservation and verifies that DF clears on return.
 
 The kernel verifies distinct CPL3 `#PF` and `#UD` outcomes, rejects a noncanonical return RSP, and runs an already allocated sibling after the faults. It checks partial setup rollback and exact frame recovery after 1,000 native spawn/exit cycles. The host requires ordered console, fault, termination, and frame evidence along with QEMU exit 33. The serial log is `target/bnix/syscalls/syscalls-256m.serial.log`.
+
+The `elf` suite builds the separately linked Rust ELF and runs it in a 256 MiB, one-vCPU q35/TCG VM with SMEP and SMAP. The payload checks entry-stack alignment, arguments, environment, the auxiliary vector, initialized data, and zeroed BSS before exiting. The loader rejects 11 malformed inputs and an invalid argument, then repeats a successful execution after forced page-allocation failure and checks exact frame recovery. The serial log is `target/bnix/elf/elf-256m.serial.log`. The allocation-free parser has separate host tests in `bnix-elf`. Run `rustfmt --edition 2024 --check userspace/elf-probe/main.rs` for the standalone payload.
 
 Each profile writes serial, QEMU, and result logs under `target/bnix/<profile>/`, alongside its ELF report and ISO. See [LEGACY_AUDIT.md](LEGACY_AUDIT.md) for v1 reproduction and [STATUS.md](STATUS.md) for results. Debug, bench, clean, and the security suite remain unimplemented.

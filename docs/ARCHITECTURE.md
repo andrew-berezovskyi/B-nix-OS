@@ -41,6 +41,8 @@ Process roots own their lower-half mappings and borrow the higher-half kernel br
 
 The current process layout uses user RX code at `0x400000`, an unmapped guard at `0x401000`, and a user RW/NX stack at `0x402000` inside independent process roots. IRETQ enters CPL3. The native SYSCALL entry switches off the user stack to guarded RSP0 and returns through a validated IRETQ frame. Exit and attributable user faults return to the suspended BSP owner, which restores the kernel root and reclaims the process mappings. The normal image self-checks the native exit path before reporting ready.
 
-The private VM gate still exercises the older hardware boundary cases with independent roots. Native VM tests use `SYSCALL` directly, validate its console and exit operations, and run a preserved sibling after process faults. See [ADR 009](DECISIONS.md#adr-009--native-syscall-entry-and-synchronous-process-termination). ELF loading and the scheduler remain M3 work.
+The private VM gate still exercises the older hardware boundary cases with independent roots. Native VM tests use `SYSCALL` directly, validate console and exit operations, and run a preserved sibling after process faults. See [ADR 009](DECISIONS.md#adr-009--native-syscall-entry-and-synchronous-process-termination).
+
+The embedded Rust boot probe is a separately linked static ELF64 at its own entry address. `bnix-elf` validates its load plan before process frame allocation. The mapper fills initialized bytes, leaves BSS zero, applies final permissions, and constructs a guarded initial stack carrying arguments and environment. The owning process retains the existing exit and fault teardown. See [ADR 010](DECISIONS.md#adr-010--static-elf64-and-the-native-startup-stack).
 
 The Linux `xtask` validates the kernel ELF and QEMU's serial and exit status. The QEMU debug-exit device is confined to VM test profiles.

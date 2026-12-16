@@ -15,7 +15,7 @@
 | M10 | SDK, development tools, and AI assistant |
 | M11 | Linux and Windows compatibility |
 
-M0 through M2 are verified in QEMU. M3 is in progress. QEMU exercises private roots, checked user copies, native syscalls, and process-local exit and fault handling. The next slice is checked static ELF64 loading. See the [kernel handoff](docs/RESUME_KERNEL.md) for the implementation and verification sequence.
+M0 through M2 are verified in QEMU. M3 is in progress. Static ELF64 loading and the native entry stack run in QEMU. The next slice is a checked read-only initramfs and loading native init through the ELF path. See the [kernel handoff](docs/RESUME_KERNEL.md) for the verification sequence.
 
 [Status and evidence](docs/STATUS.md) · [Acceptance criteria](docs/SPEC.md)
 

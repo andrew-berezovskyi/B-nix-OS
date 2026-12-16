@@ -11,6 +11,34 @@ const W_X: Permissions = Permissions {
 const RIGHTS: u64 = WRITABLE | NX | (1 << 2);
 static ARMED_ADDRESS: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn with_frame_budget<T>(
+    tables: &Tables,
+    frames: &mut FrameAllocator<'_>,
+    budget: usize,
+    action: impl FnOnce(&mut FrameAllocator<'_>) -> T,
+) -> T {
+    let baseline = frames.available();
+    assert!(baseline > budget);
+    let mut head = 0;
+    while frames.available() > budget {
+        let frame = frames.allocate().unwrap();
+        // SAFETY: These exclusively owned allocator frames retain their direct
+        // mappings. The list holds them outside the tested operation's budget.
+        unsafe { write_volatile(tables.entry(frame, 0), head) };
+        head = frame;
+    }
+    let result = action(frames);
+    assert_eq!(frames.available(), budget);
+    while head != 0 {
+        // SAFETY: Each list node remains allocated with an initialized link.
+        let next = unsafe { read_volatile(tables.entry(head, 0)) };
+        frames.free(head).unwrap();
+        head = next;
+    }
+    assert_eq!(frames.available(), baseline);
+    result
+}
+
 fn expect_entry(tables: &Tables, page: u64, permissions: Permissions) {
     let (_, entry) = tables.lookup(page).expect("mapped page");
     assert_eq!(entry & RIGHTS, permissions.leaf(0).unwrap() & RIGHTS);

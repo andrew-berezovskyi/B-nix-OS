@@ -3,9 +3,14 @@
 version = 4
 
 [[package]]
+name = "bnix-elf"
+version = "0.1.0"
+
+[[package]]
 name = "bnix-kernel"
 version = "2.0.0-dev"
 dependencies = [
+ "bnix-elf",
  "bnix-memory",
 ]
 
