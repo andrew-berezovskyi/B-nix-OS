@@ -45,6 +45,8 @@ impl<'kernel> AddressSpace<'kernel> {
                 root,
                 hhdm: kernel.hhdm,
                 physical_limit: kernel.physical_limit,
+                #[cfg(feature = "vm-test")]
+                mmio_policy: None,
             },
             bsp_only: PhantomData,
         })

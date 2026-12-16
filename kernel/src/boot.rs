@@ -214,7 +214,61 @@ impl BootMmioPage {
     }
 }
 
+#[cfg(feature = "vm-test")]
+const MAX_MMIO_DENIALS: usize = 128;
+
+#[cfg(feature = "vm-test")]
+pub(crate) struct MmioPolicy {
+    denied: [(u64, u64); MAX_MMIO_DENIALS],
+    count: usize,
+}
+
+#[cfg(feature = "vm-test")]
+impl MmioPolicy {
+    pub(crate) fn admit(&self, physical: u64, physical_limit: u64) -> Option<BootMmioPage> {
+        let end = physical.checked_add(FRAME_BYTES)?;
+        if physical == 0 || !page_aligned(physical) || end > physical_limit {
+            return None;
+        }
+        self.denied[..self.count]
+            .iter()
+            .all(|&(base, limit)| base >= end || limit <= physical)
+            .then_some(BootMmioPage(physical))
+    }
+}
+
 impl Info {
+    /// Preserve only denied ranges while Limine's pointer graph is still mapped.
+    /// A full snapshot fails closed without changing ordinary boot.
+    ///
+    /// # Safety
+    /// The BSP calls this once before any AP release and while Limine map
+    /// pointers are still accessible.
+    #[cfg(feature = "vm-test")]
+    pub(crate) unsafe fn snapshot_mmio_policy(&self) -> Option<&'static MmioPolicy> {
+        struct Snapshot(UnsafeCell<core::mem::MaybeUninit<MmioPolicy>>);
+        // SAFETY: The single BSP initializes the snapshot once before publication.
+        // All callers hold only immutable references after that boot transition.
+        unsafe impl Sync for Snapshot {}
+        static POLICY: Snapshot = Snapshot(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
+        let mut policy = MmioPolicy {
+            denied: [(0, 0); MAX_MMIO_DENIALS],
+            count: 0,
+        };
+        for index in 0..self.map.count as usize {
+            let region = self
+                .map
+                .region(index)
+                .expect("validated immutable Limine entry");
+            if region.kind != memory_map_policy::LIMINE_MEMORY_RESERVED {
+                *policy.denied.get_mut(policy.count)? = (region.base, region.base + region.length);
+                policy.count += 1;
+            }
+        }
+        // SAFETY: The single initialization is guaranteed by the caller.
+        Some(unsafe { (&mut *POLICY.0.get()).write(policy) })
+    }
+
     /// Admit a hardware-identified page outside allocator and firmware RAM.
     /// An omitted region or firmware's explicit Reserved type is eligible.
     #[cfg(feature = "vm-test")]

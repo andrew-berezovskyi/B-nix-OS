@@ -94,6 +94,11 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if memory::paging::platform_mmio::PROBE {
+            memory::paging::platform_mmio::run_probe(&mut tables, &mut frames, &multiprocessor)
+                .unwrap_or_else(|error| panic!("scoped MMIO: {error:?}"));
+            arch::finish(true);
+        }
         if arch::smp_lock_test::ENABLED {
             arch::smp_lock_test::run_bsp(&multiprocessor)
                 .unwrap_or_else(|error| panic!("SMP IRQ lock: {error}"));
