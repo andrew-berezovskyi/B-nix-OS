@@ -1,5 +1,11 @@
 # B-nix OS 2.0 architecture
 
+## Read-only file descriptor ownership
+
+`bnix-vfs` provides a bounded descriptor table intended to be owned by one process. A descriptor number is looked up in the caller's table. Independent opens carry their own filesystem handle and offset. The filesystem must grant the handle after lookup and access checks. Closing returns the handle to its owner for release. An insertion that finds the table full returns the handle to its caller. A bounded read advances the offset only by the actual byte count. Failed backend calls and invalid transfers leave it unchanged. Signed relative seeks reject underflow and overflow.
+
+The native syscall path still needs filesystem mount ownership, permission checks, and a kernel-to-user copy boundary with rollback on copy failure.
+
 ```text
 OVMF UEFI
   -> Limine v10.6.6
