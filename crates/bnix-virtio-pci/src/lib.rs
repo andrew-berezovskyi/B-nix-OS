@@ -7,6 +7,7 @@ use core::ops::Range;
 
 pub mod bar;
 pub mod block;
+pub mod bridge;
 pub mod read;
 pub mod registers;
 

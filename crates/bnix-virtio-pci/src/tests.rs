@@ -1125,3 +1125,99 @@ fn hot_added_sizing_rejects_existing_assignment_and_enabled_decode_without_write
     );
     assert!(fixture.events.is_empty());
 }
+
+use crate::bridge::{Error as BridgeError, Width as BridgeWidth};
+
+fn bridge_fixture(command: u16, words: [u32; 4]) -> [u8; CONFIG_BYTES] {
+    let mut config = valid();
+    config[4..6].copy_from_slice(&command.to_le_bytes());
+    config[10..12].copy_from_slice(&[4, 6]);
+    config[14] = 0x81;
+    for (index, word) in words.into_iter().enumerate() {
+        let start = 0x20 + index * 4;
+        config[start..start + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    config
+}
+
+#[test]
+fn bridge_decodes_captured_q35_firmware_reservations() {
+    let bridge = bridge_fixture(7, [0x8000_8000, 0x0001_0001, 0xc0, 0xc0]);
+    let windows = crate::bridge::decode(&bridge).unwrap();
+    let memory = windows.non_prefetchable.unwrap();
+    let prefetch = windows.prefetchable.unwrap();
+    assert!(windows.memory_decode_enabled);
+    assert_eq!(
+        (memory.range(), memory.width()),
+        (0x8000_0000..0x8010_0000, BridgeWidth::Bits32)
+    );
+    assert_eq!(
+        (prefetch.range(), prefetch.width()),
+        (0xc0_0000_0000..0xc0_0010_0000, BridgeWidth::Bits64)
+    );
+    assert!(prefetch.contains(0xc0_0000_0000..0xc0_0010_0000));
+    assert!(prefetch.contains(0xc0_000f_ffff..0xc0_0010_0000));
+    assert!(!prefetch.contains(0xc0_000f_ffff..0xc0_0010_0001));
+    assert!(!prefetch.contains(0xc0_0010_0000..0xc0_0010_0000));
+    assert!(!memory.contains(0x7fff_ffff..0x8000_0000));
+}
+
+#[test]
+fn bridge_separates_forwarding_from_programmed_and_closed_windows() {
+    let control = bridge_fixture(7, [0x0000_fff0, 0x1ff1_0001, 0xc0, 0xc0]);
+    let windows = crate::bridge::decode(&control).unwrap();
+    assert!(windows.memory_decode_enabled);
+    assert_eq!(windows.non_prefetchable, None);
+    assert_eq!(
+        windows.prefetchable.unwrap().range(),
+        0xc0_0000_0000..0xc0_2000_0000
+    );
+
+    let config = bridge_fixture(4, [0xfff0_fff0, 0x1230_1230, u32::MAX, u32::MAX]);
+    let windows = crate::bridge::decode(&config).unwrap();
+    assert!(!windows.memory_decode_enabled);
+    assert_eq!(
+        windows.non_prefetchable.unwrap().range(),
+        0xfff0_0000..0x1_0000_0000
+    );
+    let prefetch = windows.prefetchable.unwrap();
+    assert_eq!(
+        (prefetch.range(), prefetch.width()),
+        (0x1230_0000..0x1240_0000, BridgeWidth::Bits32)
+    );
+
+    let config = bridge_fixture(2, [0, 0xfff1_fff1, 3, 2]);
+    assert_eq!(crate::bridge::decode(&config).unwrap().prefetchable, None);
+}
+
+#[test]
+fn bridge_preserves_upper_address_bits_and_rejects_width_mismatch_or_wrap() {
+    let cross_boundary = bridge_fixture(2, [0, 0x0001_fff1, 2, 3]);
+    assert_eq!(
+        crate::bridge::decode(&cross_boundary)
+            .unwrap()
+            .prefetchable
+            .unwrap()
+            .range(),
+        0x2_fff0_0000..0x3_0010_0000
+    );
+
+    for (words, error) in [
+        ([0x0000_0001, 0, 0, 0], BridgeError::MemoryEncoding),
+        ([0, 0x0001_0000, 0, 0], BridgeError::PrefetchEncoding),
+        ([0, 0x0002_0002, 0, 0], BridgeError::PrefetchEncoding),
+        (
+            [0, 0xfff1_fff1, u32::MAX, u32::MAX],
+            BridgeError::AddressOverflow,
+        ),
+    ] {
+        assert_eq!(crate::bridge::decode(&bridge_fixture(2, words)), Err(error));
+    }
+    let mut config = bridge_fixture(2, [0; 4]);
+    assert_eq!(
+        crate::bridge::decode(&config[..0x2f]),
+        Err(BridgeError::Header)
+    );
+    config[14] = 0;
+    assert_eq!(crate::bridge::decode(&config), Err(BridgeError::Header));
+}
