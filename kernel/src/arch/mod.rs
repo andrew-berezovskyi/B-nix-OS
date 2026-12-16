@@ -7,6 +7,8 @@ pub mod exceptions;
 pub mod paging;
 pub mod serial;
 pub mod timer;
+#[cfg(feature = "vm-test")]
+pub(crate) mod user;
 
 fn out8(port: u16, value: u8) {
     // SAFETY: Private HAL callers use known I/O port assignments at CPL0.

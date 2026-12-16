@@ -23,13 +23,13 @@ struct Gate {
 }
 
 impl Gate {
-    fn interrupt(handler: unsafe extern "C" fn(), ist: u8) -> Self {
+    fn interrupt(handler: unsafe extern "C" fn(), ist: u8, dpl: u8) -> Self {
         let address = handler as usize;
         Self {
             offset_low: address as u16,
             selector: KERNEL_CODE,
             ist,
-            attributes: 0x8e, // Present, DPL0, interrupt gate.
+            attributes: 0x8e | (dpl << 5), // Present interrupt gate.
             offset_mid: (address >> 16) as u16,
             offset_high: (address >> 32) as u32,
             reserved: 0,
@@ -89,11 +89,17 @@ pub fn init() {
                 18 => 3, // Machine check.
                 _ => 0,
             };
-            gates.add(vector).write(Gate::interrupt(*handler, ist));
+            gates.add(vector).write(Gate::interrupt(*handler, ist, 0));
         }
         gates
             .add(TIMER_VECTOR)
-            .write(Gate::interrupt(bnix_timer_irq, 0));
+            .write(Gate::interrupt(bnix_timer_irq, 0, 0));
+        #[cfg(feature = "vm-test")]
+        if option_env!("BNIX_USER_TEST").is_some() {
+            gates
+                .add(0x80)
+                .write(Gate::interrupt(super::user::bnix_user_gate, 0, 3));
+        }
         let descriptor = TablePointer {
             limit: (size_of::<[Gate; 256]>() - 1) as u16,
             base: gates,
@@ -103,7 +109,7 @@ pub fn init() {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn bnix_exception(vector: usize, code: u64, ip: u64, frame: usize) -> ! {
+extern "C" fn bnix_exception(vector: usize, code: u64, ip: u64, frame: usize, cs: u64) -> ! {
     let on_double_fault_stack = (core::ptr::addr_of!(bnix_df_stack).addr()
         ..core::ptr::addr_of!(bnix_df_stack_top).addr())
         .contains(&frame);
@@ -111,11 +117,14 @@ extern "C" fn bnix_exception(vector: usize, code: u64, ip: u64, frame: usize) ->
     // SAFETY: Reading CR2 at CPL0 is permitted and changes no machine state.
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags)) };
     serial::line(format_args!(
-        "BNIX_EXCEPTION vector={vector} error={code:#x} rip={ip:#x} frame={frame:#x} df_ist={on_double_fault_stack} cr2={cr2:#x}"
+        "BNIX_EXCEPTION vector={vector} error={code:#x} rip={ip:#x} cs={cs:#x} frame={frame:#x} df_ist={on_double_fault_stack} cr2={cr2:#x}"
     ));
 
     #[cfg(feature = "vm-test")]
     {
+        if crate::memory::paging::user_probe::accept_fault(vector, code, ip, frame, cs, cr2) {
+            finish(true);
+        }
         if option_env!("BNIX_FAULT") == Some("stack-guard")
             && vector == DOUBLE_FAULT
             && code == 0

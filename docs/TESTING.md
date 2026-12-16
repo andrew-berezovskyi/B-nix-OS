@@ -27,6 +27,7 @@ cargo xtask test --suite memory
 cargo xtask test --suite memory-high
 cargo xtask test --suite paging
 cargo xtask test --suite heap
+cargo xtask test --suite userspace
 ```
 
 The normal kernel initializes the frame allocator, page tables, and kernel heap, emits serial diagnostics, draws a short indicator when a suitable framebuffer exists, and stays in HLT. Stop interactive `run` with Ctrl+C. The normal ISO and ELF report are in `target/bnix/normal/`.
@@ -45,5 +46,16 @@ The default suite also runs five paging cases. Every QEMU test checks that the k
 | `paging-alias` | Supervisor write through the former direct alias of an RX page | `0x02` |
 
 The `heap` suite also runs by default. It uses 256 MiB and one vCPU. It performs 10,000 allocations with varied sizes and alignments, checks for overlap and payload corruption, fills the arena, verifies null on exhaustion and buddy fragmentation, and reallocates one zeroed block covering the entire arena after coalescing. The runner requires zero live bytes and allocations, a full-arena peak, and QEMU exit 33. Host tests cover invalid requests and releases.
+
+The `userspace` suite runs by default and uses 256 MiB and one vCPU per case. The round-trip case requires two ordered entries from CPL3 on TSS.RSP0. The user payload checks the reply after IRETQ before invoking the gate again. The kernel then checks that execution resumed on the BSP stack and that all owned data and page-table frame counts were recovered.
+
+| Case | Required hardware protection result |
+|---|---|
+| `ring3-supervisor` | User read of a supervisor page raises #PF, error `0x05`, at the armed address. |
+| `ring3-supervisor-write` | User write to a supervisor page raises #PF, error `0x07`, at the armed address. |
+| `ring3-nx` | Instruction fetch from the user stack raises #PF, error `0x15`, at the armed RIP and CR2. |
+| `ring3-cli` | User CLI raises #GP with error `0x00`. |
+
+The fault cases require a saved Ring 3 selector and a frame on RSP0. Each ends its disposable VM after verifying the fault. These cases exercise hardware isolation before process-level fault recovery exists.
 
 Each profile writes serial, QEMU, and result logs under `target/bnix/<profile>/`, alongside its ELF report and ISO. See [LEGACY_AUDIT.md](LEGACY_AUDIT.md) for v1 reproduction and [STATUS.md](STATUS.md) for results. Debug, bench, clean, and the security suite remain unimplemented.

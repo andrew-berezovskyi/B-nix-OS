@@ -30,7 +30,7 @@ flowchart TD
     Limine --> Kernel["B-nix OS Rust kernel · Ring 0"]
     Kernel --> Memory["Physical allocator and four-level paging"]
     Kernel --> Diagnostics["COM1, timer, and CPU exception handlers"]
-    Kernel -. "Planned Ring 3 boundary" .-> Userspace["Processes, services, and graphical desktop"]
+    Kernel -. "Planned native userspace" .-> Userspace["Processes, services, and graphical desktop"]
 ```
 
 | Area | Status |
@@ -39,7 +39,8 @@ flowchart TD
 | Physical frame allocation and NX/W^X paging | Verified in QEMU |
 | Guarded BSP and exception stacks | Verified in QEMU |
 | Guarded RW/NX kernel heap | Verified in QEMU |
-| Ring 3, storage, networking and desktop | Planned |
+| Ring 3 hardware boundary | Verified in QEMU VM-test profiles |
+| Native processes, storage, networking and desktop | Planned |
 | Linux and Windows application compatibility | Long-term research |
 
 [Architecture](docs/ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Native ABI status](docs/ABI.md)

@@ -7,5 +7,6 @@
 - Added physical range reservations and a sparse physical frame allocator. Added host and QEMU coverage for exhaustion, duplicate frees, and memory above 4 GiB.
 - Added a kernel-owned four-level page hierarchy, supervisor NX/W^X, and owned window mappings with map, unmap, protect, and transactional out-of-memory handling.
 - Added guarded bootstrap and exception stacks and a guarded, coalescing Rust kernel heap. Verified M2 in QEMU.
+- Added the M3 Ring 3 hardware probe and tests for a privilege round trip, supervisor-page access, stack execution, and privileged instructions.
 - Published the official GitHub Pages website and integrated the approved Silver Birch logo.
 - Added CI, documented milestone gates, and standardized active repository content on English.

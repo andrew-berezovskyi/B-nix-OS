@@ -6,7 +6,7 @@ bnix_gdt:
     .quad 0
     .quad 0x00af9b000000ffff /* Kernel 64-bit code. */
     .quad 0x00cf93000000ffff /* Kernel data. */
-    .quad 0x00cff3000000ffff /* Ring 3 data, reserved for userspace. */
+    .quad 0x00cff3000000ffff /* Ring 3 data. */
     .quad 0x00affb000000ffff /* Ring 3 64-bit code. */
 bnix_tss_descriptor:
     .quad 0
@@ -111,6 +111,7 @@ bnix_load_gdt:
     mov rsi, [rsp + 8]
     mov rdx, [rsp + 16]
     mov rcx, rsp
+    mov r8, [rsp + 24]
     and rsp, -16
     call bnix_exception
     ud2

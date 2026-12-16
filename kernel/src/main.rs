@@ -64,6 +64,10 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if let Some(case) = option_env!("BNIX_USER_TEST") {
+            memory::paging::user_probe::run(case, &mut tables, &mut frames);
+            arch::finish(true);
+        }
         if option_env!("BNIX_HEAP_TEST") == Some("1") {
             memory::heap::self_test();
             arch::finish(true);

@@ -37,7 +37,8 @@ fn dispatch() -> Result {
             vm::test(true, true)?;
             vm::test_memory(&[256, 1024])?;
             vm::test_paging()?;
-            vm::test_heap()
+            vm::test_heap()?;
+            vm::test_userspace()
         }
         ["test", "--suite", "boot"] => vm::test(true, false),
         ["test", "--suite", "exceptions"] => vm::test(false, true),
@@ -45,7 +46,8 @@ fn dispatch() -> Result {
         ["test", "--suite", "memory-high"] => vm::test_memory(&[6144]),
         ["test", "--suite", "paging"] => vm::test_paging(),
         ["test", "--suite", "heap"] => vm::test_heap(),
-        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap]>".into()),
+        ["test", "--suite", "userspace"] => vm::test_userspace(),
+        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace]>".into()),
     }
 }
 

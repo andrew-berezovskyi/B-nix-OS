@@ -15,7 +15,7 @@
 | M10 | SDK, development tools, and AI assistant |
 | M11 | Linux and Windows compatibility |
 
-M0 through M2 are verified in QEMU. Development is paused before M3. The next slice is a controlled Ring 3 transition and return through a kernel-owned entry point. See the [kernel handoff](docs/RESUME_KERNEL.md) for the implementation and verification sequence.
+M0 through M2 are verified in QEMU. M3 is in progress. A private VM probe exercises the Ring 3 transition and return. The next slice defines process-owned address spaces and checked access to user memory before exposing native syscalls. See the [kernel handoff](docs/RESUME_KERNEL.md) for the implementation and verification sequence.
 
 [Status and evidence](docs/STATUS.md) · [Acceptance criteria](docs/SPEC.md)
 

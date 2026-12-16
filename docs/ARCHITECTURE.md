@@ -20,7 +20,7 @@ OVMF UEFI
 
 `kernel/src/arch/` contains the x86-64 HAL. Assembly switches to a kernel-owned 64 KiB BSP stack before entering Rust and handles interrupt entry. Ring 0 entry (RSP0), double fault, NMI, and machine check each have a dedicated 16 KiB stack. Each stack has one unmapped page immediately below its bottom. The BSP enables maskable interrupts for the PIT probe and halts after bootstrap.
 
-`kernel/src/memory/paging.rs` builds a four-level hierarchy from physical allocator frames. The BSP replaces CR3, flushes inherited global translations, and checks EFER.NXE and CR0.WP. All leaves use 4 KiB pages and supervisor permissions. The new layout uses these mappings.
+`kernel/src/memory/paging.rs` builds a four-level hierarchy from physical allocator frames. The BSP replaces CR3, flushes inherited global translations, and checks EFER.NXE and CR0.WP. The normal boot layout uses 4 KiB supervisor pages.
 
 | Virtual region | Runtime permissions and role |
 |---|---|
@@ -35,6 +35,8 @@ The runtime HHDM excludes kernel physical frames, modules, MMIO, and bootloader-
 
 Window mappings own whole frames. Mapping removes the frame's writable direct alias before publishing the window PTE. Protection changes reject simultaneous write and execute. Unmapping invalidates the window translation before restoring the direct alias and freeing the data frame. Empty window tables are reclaimed. Mapping allocation failure returns provisional frames and leaves existing translations intact. These operations use local INVLPG on one active BSP.
 
-The kernel heap owns a virtual arena backed by physical allocator frames. Its buddy tree lives outside the arena and coalesces free blocks up to 256 KiB. Rust's global allocator enforces `Layout` alignment, exposes allocation failure, and accounts for live blocks, charged bytes, and peak usage. The allocator is available after the page tables are active and the heap pages are published. Interrupt, exception, and panic paths use allocation-free code. Ring 3 and per-process address spaces follow in M3. The desktop compositor, authentication, package service, and complex parsers are planned as isolated userspace components.
+The kernel heap owns a virtual arena backed by physical allocator frames. Its buddy tree lives outside the arena and coalesces free blocks up to 256 KiB. Rust's global allocator enforces `Layout` alignment, exposes allocation failure, and accounts for live blocks, charged bytes, and peak usage. The allocator is available after the page tables are active and the heap pages are published. Interrupt, exception, and panic paths use allocation-free code.
+
+The M3 VM probe temporarily maps user RX code at `0x400000`, an unmapped guard at `0x401000`, and a user RW/NX stack at `0x402000`. Its dedicated table branch shares the current CR3 with supervisor-only kernel mappings. IRETQ enters CPL3 and the test gate switches to TSS.RSP0. The probe verifies a return to user code and then restores the BSP context and frame counts. See [ADR 007](DECISIONS.md#adr-007--verify-the-ring-3-boundary-before-exposing-a-syscall-abi). Per-process address spaces, the scheduler, and the production syscall path remain M3 work.
 
 The Linux `xtask` validates the kernel ELF and QEMU's serial and exit status. The QEMU debug-exit device is confined to VM test profiles.

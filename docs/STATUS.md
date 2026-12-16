@@ -1,13 +1,28 @@
 # B-nix OS 2.0 status
 
-Development is paused at the verified M2 baseline. The [kernel handoff](RESUME_KERNEL.md) records the first M3 task and how to reproduce the verification. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
+M3 development resumed from `0fedaf1`. The [kernel handoff](RESUME_KERNEL.md) records the current slice and how to reproduce it. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
 
 | Milestone | State | Evidence or next check |
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
 | M1 | VERIFIED | Clean ELF64/UEFI build. Ten consecutive boots, headless boot, and three controlled exceptions passed. M2 changes passed the same regression suite. |
 | M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
-| M3–M11 | PLANNED | See [SPEC.md](SPEC.md) for prerequisites and acceptance criteria. |
+| M3 | IN PROGRESS | The hardware privilege-boundary probe runs in QEMU. Per-process address spaces, checked syscalls, ELF64, scheduling, and init remain open. |
+| M4–M11 | PLANNED | See [SPEC.md](SPEC.md) for prerequisites and acceptance criteria. |
+
+## M3 Ring 3 hardware boundary
+
+The private VM probe uses the existing TSS.RSP0 and user GDT selectors. Its low-half code becomes RX only after removing the writable direct alias. Its stack stays RW/NX with an unmapped lower guard. The successful case entered from CS `0x23` twice on RSP0, returned to the user code through IRETQ, then restored the original BSP stack and the physical frame count.
+
+The 256 MiB one-vCPU cases observed page fault errors `0x05` and `0x07` on attempted user read and write at supervisor address `0xffffffff80024000`, page fault error `0x15` with RIP and CR2 at the user NX stack `0x402000`, and general protection error `0x00` on user CLI. Each fault had CS `0x23` and a frame on RSP0. The runner requires one matching hardware exception before accepting each case.
+
+`cargo fmt --all -- --check`, Clippy with warnings denied for host crates and both kernel profiles, `cargo test --locked -p bnix-memory -p xtask`, and `cargo xtask image` exited 0 on Ubuntu 24.04 under WSL2. All 13 host tests passed. Normal ISO SHA-256 is `84cabaa88416786a9a3e934e6d693c287a70d13867d9d63195ff47e5f607d72c`. ELF SHA-256 is `8df4a80d5f5bd6d0d65124e881bca97575da0a24b741ac3be43236008b84db3c`.
+
+`cargo xtask test` and `cargo xtask test --suite memory-high` exited 0. All 29 QEMU cases returned 33, including the five new Ring 3 cases, the previous boot, exception, memory, paging, and heap cases, and verified readback from physical frame `0x100001000` in the 6 GiB VM.
+
+The normal 256 MiB VM emitted `BNIX_BOOT_OK` and idled until its external timeout returned 124. The normal ELF symbol table excludes the private probe entry and payload. Verification output is in `target/bnix/m3-ring3-validation.log`, `target/bnix/m3-normal-256m.log`, and the `target/bnix/ring3*` case directories.
+
+Next, define process-owned address spaces and a checked user-memory access path. The production kernel continues to boot in Ring 0.
 
 ## M2 kernel heap evidence
 
@@ -68,4 +83,4 @@ The original M1 commit is `20e28fd5d1567c8b6bba5f9f9deaa57469cba8e1`. Formatting
 
 The initial ISO had a Limine EFI-volume matching problem. The EFI layout was corrected. Repeated image builds initially differed because Xorriso generated a random GPT GUID. Fixed timestamps and a deterministic GUID resolved the difference. Original ISO SHA-256 was `972a7cd75f5dc07642f1cf62db0fca2f8770f8fcdeb108a1dc157c2cf76d5059`. Original ELF SHA-256 was `2a23aa7864e40e53a22f65b5a4fba432a51feb848ae5b414d441e2db9684db3a`. [Original M1 CI run](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49660094208)
 
-M1 used the initial Limine mappings. The current kernel runs on the BSP with its own page hierarchy and a temporary PIC/PIT probe. ACPI tables, APIC, Ring 3, physical hardware, and project licensing remain open. See [LEGACY_AUDIT.md](LEGACY_AUDIT.md) for the preserved legacy baseline.
+M1 used the initial Limine mappings. The current production kernel runs on the BSP with its own page hierarchy and a temporary PIC/PIT probe. ACPI tables, APIC, production userspace, physical hardware, and project licensing remain open. See [LEGACY_AUDIT.md](LEGACY_AUDIT.md) for the preserved legacy baseline.

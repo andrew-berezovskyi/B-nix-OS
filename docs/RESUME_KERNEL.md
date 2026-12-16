@@ -1,8 +1,8 @@
 # Kernel session handoff
 
-## Paused baseline
+## Current baseline
 
-M0, M1, and M2 are verified. Kernel commit `3b4fa5e` and its dependencies are integrated in the tested `main` baseline `4901df6`. The stop point is after M2 acceptance and before the first M3 Ring 3 implementation. No M3 implementation was started during this checkpoint.
+M0, M1, and M2 are verified. Kernel commit `3b4fa5e` and its dependencies are integrated in the tested `main` baseline `4901df6`. Development resumed from the `0fedaf1` documentation checkpoint. M3 is in progress at the verified VM-only privilege-boundary slice.
 
 | Completed work | Source and decisions |
 | --- | --- |
@@ -11,6 +11,7 @@ M0, M1, and M2 are verified. Kernel commit `3b4fa5e` and its dependencies are in
 | Paging | `kernel/src/memory/paging.rs` builds a kernel-owned four-level hierarchy, applies supervisor NX/W^X, manages writable aliases, and handles transactional map/unmap/protect within the owned window. See ADR 004. |
 | Stack guards | `kernel/src/main.rs`, `kernel/src/arch/exceptions.rs`, `kernel/src/arch/vectors.S`, and the mapper establish the independent 64 KiB BSP stack plus guards for BSP, RSP0, double fault, NMI, and machine check. See ADR 005. |
 | Kernel heap | `crates/bnix-memory/src/heap.rs` and `kernel/src/memory/heap.rs` provide a separate guarded 256 KiB RW/NX buddy arena with external metadata, coalescing, accounting, and recoverable exhaustion. See ADR 006. |
+| Ring 3 VM probe | `kernel/src/arch/user.{rs,S}`, `kernel/src/memory/paging/user_probe.{rs,S}`, the existing IDT and pager, and `xtask/src/{main,vm}.rs` implement the CPL3 round trip, hardware isolation checks, and frame recovery. See ADR 007 and the M3 evidence in [STATUS.md](STATUS.md). |
 | Verification and reference docs | The host allocator tests, kernel memory test modules, and `xtask/src/{main,vm}.rs` exercise the new code. [Architecture](ARCHITECTURE.md), [decisions](DECISIONS.md), [ABI](ABI.md), [security](SECURITY.md), [testing](TESTING.md), and [status](STATUS.md) record the accepted design. |
 
 ## Recorded results and limitations
@@ -20,11 +21,11 @@ M0, M1, and M2 are verified. Kernel commit `3b4fa5e` and its dependencies are in
 - The 6 GiB VM wrote and read `0xface4badf00dcafe` at physical `0x100001000`, rejected duplicate free, and recovered from exhaustion. Paging cases exercised mapping operations, faults, NX/W^X, and rollback. The BSP guard fault arrived on IST1 with the expected CR2. The heap recovered its entire arena after 10,000 cycles with zero live allocations.
 - The production 256 MiB VM emitted `BNIX_HEAP_READY` and `BNIX_BOOT_OK`. An external timeout ended the idle VM with exit 124. ISO and ELF hashes matched across separate source paths. Commands, profiles, hashes, and local log paths are in [STATUS.md](STATUS.md).
 - The original heap OOM test relied on an allocation call Rust could optimize away. The corrected probe exercises `GlobalAlloc` directly. Earlier image reproducibility issues from absolute debug paths and a random GPT GUID were corrected before acceptance.
-- Ring 3 isolation and entry, checked user pointers, native ELF64 loading, scheduling, task lifecycle, and init remain pending. The verified VM minimum is 256 MiB. Physical hardware and the project license remain open.
+- The VM probe verifies the hardware boundary with a fixed payload. Per-process CR3 ownership, checked user pointers, production syscall entry, process fault recovery, extended CPU state, native ELF64 loading, scheduling, task lifecycle, and init remain pending. The verified VM minimum is 256 MiB. Physical hardware and the project license remain open.
 
 ## Resume sequence
 
 1. Verify the GitHub identity and remote under [AGENTS.md](../AGENTS.md), fetch `origin/main`, and inspect both worktrees for newer changes. Keep legacy refs separate.
 2. Read the M3 gate in [SPEC.md](SPEC.md) and review the current ABI, architecture, and ADRs. Use Linux or WSL2 and the pinned toolchain and boot assets in [TESTING.md](TESTING.md).
-3. Start with a controlled Ring 3 transition and return through a kernel-owned entry point. Verify the user selectors, user page permissions, privileged stack switching, and the kernel return path in a focused disposable QEMU case. Install and verify handlers before exposing the transition.
-4. Use that verified boundary for checked syscalls and user memory, then ELF64 loading, task lifecycle, and scheduling. Record focused diagnostics and run the M0–M2 regression suite before integrating each verified slice. Keep M3 open until its complete acceptance criteria pass.
+3. Recheck the current boundary with `cargo xtask test --suite userspace`. Read ADR 007, then define process-owned roots and lower-half mappings. Test that a second root cannot reach the first root's user frames, and recover the root, data, and table frames on teardown.
+4. Add checked user ranges and copying to that ownership model, including overflow, unmapped pages, crossing page boundaries, and permissions. Then add the native syscall entry and a process-local exit or fault path before introducing ELF64 loading, task lifecycle, and scheduling. Run the previous regression suites before integrating each verified slice. Keep M3 open until its complete acceptance criteria pass.

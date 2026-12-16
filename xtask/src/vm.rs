@@ -18,6 +18,7 @@ pub enum Profile {
     Memory,
     Paging(&'static str, Option<u8>),
     Heap,
+    User(&'static str, Option<(u8, u8)>),
 }
 
 impl Profile {
@@ -29,6 +30,7 @@ impl Profile {
             Self::Memory => "memory",
             Self::Paging(name, _) => name,
             Self::Heap => "heap",
+            Self::User(name, _) => name,
         }
     }
 
@@ -60,6 +62,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_FAULT")
         .env_remove("BNIX_MEMORY_TEST")
         .env_remove("BNIX_PAGING_TEST")
+        .env_remove("BNIX_USER_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "vm-test"]);
@@ -75,6 +78,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::Heap) {
         cargo.env("BNIX_HEAP_TEST", "1");
+    }
+    if let Profile::User(name, _) = profile {
+        cargo.env("BNIX_USER_TEST", name);
     }
     run(&mut cargo)?;
     let elf = target_dir.join(TARGET).join("release/bnix-kernel");
@@ -297,6 +303,21 @@ pub fn test_heap() -> Result {
     test_case(profile, &iso, "heap-256m", 1, true, 256)
 }
 
+pub fn test_userspace() -> Result {
+    for (name, fault) in [
+        ("ring3", None),
+        ("ring3-supervisor", Some((14, 0x05))),
+        ("ring3-supervisor-write", Some((14, 0x07))),
+        ("ring3-nx", Some((14, 0x15))),
+        ("ring3-cli", Some((13, 0))),
+    ] {
+        let profile = Profile::User(name, fault);
+        let iso = image(profile)?;
+        test_case(profile, &iso, name, 1, true, 256)?;
+    }
+    Ok(())
+}
+
 fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory: u32) -> Result {
     let output = profile.output();
     let vars = copy_vars(&output, id)?;
@@ -406,6 +427,9 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
         .copied()
         .filter(|line| line.starts_with("BNIX_EXCEPTION "))
         .collect();
+    if let Profile::User(name, fault) = profile {
+        return user_verdict(name, fault, after_ready, &exceptions);
+    }
     if let Profile::Paging(name, expected) = profile {
         if let Some(error) = expected {
             return paging_fault_verdict(name, error, after_ready, &exceptions);
@@ -486,6 +510,62 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     Ok(())
 }
 
+fn user_verdict(
+    name: &str,
+    fault: Option<(u8, u8)>,
+    lines: &[&str],
+    exceptions: &[&str],
+) -> Result {
+    let armed = format!("BNIX_USER_ARMED case={name} target=");
+    let Some((index, target)) = lines.iter().enumerate().find_map(|(index, line)| {
+        let target = line.strip_prefix(&armed)?;
+        let value = u64::from_str_radix(target.strip_prefix("0x")?, 16).ok()?;
+        Some((index, (target, value)))
+    }) else {
+        return Err("Ring 3 case was not armed".into());
+    };
+    let (target, address) = target;
+    let evidence = &lines[index + 1..];
+    if let Some((vector, code)) = fault {
+        let details = format!("BNIX_EXCEPTION vector={vector} error={code:#x} ");
+        let success = format!(
+            "BNIX_USER_FAULT_OK case={name} vector={vector} error={code:#x} stack=rsp0 target={target}"
+        );
+        let address_valid = match name {
+            "ring3-supervisor" | "ring3-supervisor-write" => {
+                address >= 0xffff_8000_0000_0000 && address.is_multiple_of(4096)
+            }
+            "ring3-nx" => address == 0x0040_2000,
+            "ring3-cli" => address == 0,
+            _ => false,
+        };
+        if let [event, marker] = evidence
+            && address_valid
+            && exceptions == [*event]
+            && event.starts_with(&details)
+            && event.contains(" cs=0x23 ")
+            && (vector != 14 || event.ends_with(&format!(" cr2={target}")))
+            && (name != "ring3-nx" || event.contains(&format!(" rip={target} ")))
+            && *marker == success
+        {
+            return Ok(());
+        }
+        return Err(format!("missing matching Ring 3 hardware fault for {name}").into());
+    }
+    if address == 0
+        && exceptions.is_empty()
+        && evidence
+            == [
+                "BNIX_USER_GATE cs=0x23 stack=rsp0 phase=reply",
+                "BNIX_USER_GATE cs=0x23 stack=rsp0 phase=exit",
+                "BNIX_USER_OK return=bsp frames=restored",
+            ]
+    {
+        return Ok(());
+    }
+    Err("missing ordered Ring 3 round trip and frame cleanup evidence".into())
+}
+
 fn paging_fault_verdict(name: &str, error: u8, lines: &[&str], exceptions: &[&str]) -> Result {
     let armed = format!("BNIX_VMM_ARMED case={name} addr=");
     let Some(address) = lines.iter().find_map(|line| line.strip_prefix(&armed)) else {
@@ -539,6 +619,24 @@ mod tests {
     use super::*;
 
     const BOOT: &str = "B-nix OS 2.0.0-dev x86_64\nBNIX_METADATA uefi64 fixture\nBNIX_VMM_READY root=0x2000 previous=0x1000 nxe=1 wp=1\nBNIX_STACKS_READY guards=5 limine=unmapped\nBNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144\nBNIX_PIT ticks=2\nBNIX_FB_OK 800x600\nBNIX_BOOT_OK\n";
+
+    #[test]
+    fn userspace_verdict_requires_a_hardware_fault_from_user_code() {
+        let profile = Profile::User("ring3-nx", Some((14, 0x15)));
+        let sample = format!(
+            "{BOOT}BNIX_USER_ARMED case=ring3-nx target=0x402000\n\
+             BNIX_EXCEPTION vector=14 error=0x15 rip=0x402000 cs=0x23 frame=0xffff800000001000 df_ist=false cr2=0x402000\n\
+             BNIX_USER_FAULT_OK case=ring3-nx vector=14 error=0x15 stack=rsp0 target=0x402000\n"
+        );
+        assert!(verdict(profile, &sample, Some(33), true, 256).is_ok());
+        for record in [
+            sample.replace(" cs=0x23 ", " cs=0x8 "),
+            sample.replace(" cr2=0x402000", " cr2=0x400000"),
+            sample.replace(" rip=0x402000 ", " rip=0x400000 "),
+        ] {
+            assert!(verdict(profile, &record, Some(33), true, 256).is_err());
+        }
+    }
 
     #[test]
     fn requires_boot_evidence_and_success_exit() {

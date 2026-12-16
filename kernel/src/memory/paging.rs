@@ -1,4 +1,4 @@
-//! Four-level, supervisor-only bootstrap mappings owned by the BSP.
+//! Four-level bootstrap mappings owned by the BSP.
 
 use core::mem::size_of;
 use core::ptr::{addr_of, read_volatile, with_exposed_provenance_mut, write_volatile};
@@ -9,9 +9,12 @@ use crate::{arch, boot};
 
 #[cfg(feature = "vm-test")]
 pub(crate) mod test;
+#[cfg(feature = "vm-test")]
+pub(crate) mod user_probe;
 
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
+const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
 const NX: u64 = 1 << 63;
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
@@ -245,11 +248,16 @@ impl Tables {
         &self,
         indices: [usize; 4],
         frames: &mut FrameAllocator<'_>,
+        user: bool,
     ) -> Result<u64, Error> {
+        let flags = PRESENT | WRITABLE | if user { USER } else { 0 };
         let mut table = self.root;
         for level in 0..3 {
             let entry = self.read(table, indices[level]);
             if entry & PRESENT != 0 {
+                if (entry & USER != 0) != user {
+                    return Err(Error::InvalidHierarchy);
+                }
                 table = self.parent(entry)?;
                 continue;
             }
@@ -269,13 +277,9 @@ impl Tables {
                 }
             }
             for i in 0..count - 1 {
-                self.write(
-                    branch[i],
-                    indices[level + i + 1],
-                    branch[i + 1] | PRESENT | WRITABLE,
-                );
+                self.write(branch[i], indices[level + i + 1], branch[i + 1] | flags);
             }
-            self.write(table, indices[level], branch[0] | PRESENT | WRITABLE);
+            self.write(table, indices[level], branch[0] | flags);
             return Ok(branch[count - 1]);
         }
         Ok(table)
@@ -296,7 +300,7 @@ impl Tables {
             return Err(Error::InvalidBootMapping);
         }
         let indices = Self::indices(page)?;
-        let table = self.leaf_table(indices, frames)?;
+        let table = self.leaf_table(indices, frames, false)?;
         if self.read(table, indices[3]) & PRESENT != 0 {
             return Err(Error::AlreadyMapped);
         }
@@ -335,7 +339,7 @@ impl Tables {
         frames: &mut FrameAllocator<'_>,
     ) -> Result<u64, Error> {
         let indices = Self::window_indices(page)?;
-        self.map_owned(page, indices, permissions, frames)
+        self.map_owned(page, indices, permissions, frames, false)
     }
 
     fn map_owned(
@@ -344,8 +348,12 @@ impl Tables {
         indices: [usize; 4],
         permissions: Permissions,
         frames: &mut FrameAllocator<'_>,
+        user: bool,
     ) -> Result<u64, Error> {
-        let leaf = permissions.leaf(0)?;
+        if user && (page == 0 || page >= 0x0000_8000_0000_0000) {
+            return Err(Error::InvalidAddress);
+        }
+        let leaf = permissions.leaf(0)? | if user { USER } else { 0 };
         match self.lookup(page) {
             Ok(_) => return Err(Error::AlreadyMapped),
             Err(Error::NotMapped) => {}
@@ -356,10 +364,12 @@ impl Tables {
             let direct = self.direct(frame)?;
             let direct_indices = Self::indices(direct)?;
             let (direct_table, entry) = self.lookup(direct)?;
-            if entry & (ADDRESS | PRESENT | WRITABLE | NX) != (frame | PRESENT | WRITABLE | NX) {
+            if entry & (ADDRESS | PRESENT | WRITABLE | USER | NX)
+                != (frame | PRESENT | WRITABLE | NX)
+            {
                 return Err(Error::InvalidHierarchy);
             }
-            let table = self.leaf_table(indices, frames)?;
+            let table = self.leaf_table(indices, frames, user)?;
             // SAFETY: This newly allocated data frame is mapped writable, with
             // no live references. Initialize it before removing the direct map.
             unsafe { self.entry(frame, 0).write_bytes(0, ENTRIES) };
@@ -446,8 +456,8 @@ impl Tables {
         frames: &mut FrameAllocator<'_>,
     ) -> Result<(), Error> {
         for page in (start..end).step_by(FRAME_BYTES as usize) {
-            let result =
-                Self::indices(page).and_then(|indices| self.map_owned(page, indices, RW, frames));
+            let result = Self::indices(page)
+                .and_then(|indices| self.map_owned(page, indices, RW, frames, false));
             if let Err(error) = result {
                 for old in (start..page).step_by(FRAME_BYTES as usize) {
                     self.unmap_owned(old, Self::indices(old)?, frames)?;
