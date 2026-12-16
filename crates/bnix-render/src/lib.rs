@@ -5,6 +5,7 @@
 pub mod damage;
 pub mod presentation;
 pub mod scale;
+pub mod scene;
 pub mod window_stack;
 
 const PIXEL_BYTES: usize = 4;
@@ -103,6 +104,7 @@ pub struct Coverage {
     pub height: u32,
 }
 
+#[derive(Clone, Copy)]
 pub struct Surface<'a> {
     layout: Layout,
     bytes: &'a [u8],
