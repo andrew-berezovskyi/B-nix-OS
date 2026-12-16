@@ -10,6 +10,7 @@ use bnix_initramfs::crc32;
 use core::num::NonZeroU64;
 
 pub mod commit;
+pub mod directory;
 
 const MAGIC: &[u8; 8] = b"BNIXROOT";
 const VERSION: u16 = 0;
