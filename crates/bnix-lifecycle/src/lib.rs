@@ -69,7 +69,13 @@ impl<const N: usize> ProcessTable<N> {
             .iter_mut()
             .find(|slot| slot.is_none())
             .ok_or(Error::Full)?;
-        let id = self.last.checked_add(1).ok_or(Error::IdExhausted)?;
+        // Native results use negative i64 values for errors, so even the
+        // final process identity must fit the positive signed result range.
+        let id = self
+            .last
+            .checked_add(1)
+            .filter(|id| id.get() <= i64::MAX as u64)
+            .ok_or(Error::IdExhausted)?;
         *slot = Some(Process {
             id,
             parent,

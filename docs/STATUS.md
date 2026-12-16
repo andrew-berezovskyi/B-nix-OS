@@ -50,6 +50,10 @@ The VM scheduler owns the task root and a separate bounded PID record. It destro
 
 The complete local regression passed 58 distinct QEMU cases on `9cc44c8`, including readback above 4 GiB. Rebuilding a clean Git archive matched the ISO, initramfs and kernel hashes. The normal ISO SHA-256 is `8df78207f15ae5e4838dfeb7a5c59af0b1f274f895d0999029e30dbc79d1309f`. See `target/bnix/team-input-ipc-repro.log` and [kernel CI](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49879036549).
 
+## M3 ELF spawn from initramfs
+
+The first native spawn profile snapshots a checked user pathname, resolves it in the validated archive, loads the actual ELF, and publishes a child PID only after admission. Both QEMU CPU profiles ran the archived shell and init as separate children. The parent observed PIDs 3 and 4 and waited for statuses 2 and 0. Missing or malformed paths, an unreadable pointer and exhausted admission were rejected, and all pages returned. The combined `spawn`, `wait` and normal `production` suites exited zero. Independent QA repeated spawn on both CPU models. See `target/bnix/team-spawn-qemu.log` and the [QA handoff](coordination/agents/06-qa.md).
+
 ## M3 synchronous extended state
 
 The HAL initializes kernel-owned FS/GS selectors and gates FSGSBASE through CPUID. The synchronous Ring 3 transition resets legacy state for each new context, preserves it across returning syscalls, and restores the owner after an exit or user fault. XSAVE and AVX remain disabled. The first VM run exposed inherited Limine selectors referencing the retired GDT. The HAL now initializes its selectors and bases before first user entry. See [ADR 012](DECISIONS.md#adr-012--eager-legacy-state-isolation-at-the-synchronous-ring-3-boundary).

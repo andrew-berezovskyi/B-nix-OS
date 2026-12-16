@@ -76,7 +76,11 @@ fn protects_init_and_checks_id_exhaustion_before_publishing() {
         Err(Error::InitialProcess)
     );
     assert_eq!(table.reap(INIT, INIT), Err(Error::NotChild));
-    table.last = Pid::new(u64::MAX).unwrap();
+    table.last = Pid::new(i64::MAX as u64 - 1).unwrap();
+    let last = table.spawn(INIT).unwrap();
+    assert_eq!(last.get(), i64::MAX as u64);
+    table.exit(last, ExitStatus::Exited(0)).unwrap();
+    assert_eq!(table.reap(INIT, last), Ok(Some(ExitStatus::Exited(0))));
     assert_eq!(table.spawn(INIT), Err(Error::IdExhausted));
     assert!(table.slots[1].is_none());
 }

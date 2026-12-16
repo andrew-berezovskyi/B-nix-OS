@@ -21,7 +21,8 @@ The starting baseline is `0d2d8b7`. M0â€“M2 are verified. M3 is in progress. M4â
 | K-310 | 02 | VERIFIED VM SLICE | `c876913` parks a real Ring 3 parent and returns two child statuses; guest and independent QA passed both CPU models. |
 | K-311 | 02 | VERIFIED VM SLICE | Real blocking COM1 read at `444d5b2`. The integrated runner and QA both sent bytes only after confirmed parking. QA verified the bounded no-input failure path. |
 | K-312 | 02 | VERIFIED VM SLICE | Authorized one-message IPC at `4c6179b`, with preserved data on rejection and wake on peer exit. Integrated runner and QA passed both CPU profiles. |
-| K-313 | 02 | IN PROGRESS | Launch a real static ELF from initramfs through the existing scheduler-owned process table in a selected VM profile. |
+| K-313 | 02 | VERIFIED VM SLICE | `3fa1ba8` launches and reaps real archived shell and init ELFs. Both CPU profiles pass, including failed admission rollback with no leaked frames. |
+| K-314 | 02 | IN PROGRESS | Bounded argv snapshot and invocation of a real shell command from a scheduled parent. |
 | I-303 | 01 | VERIFIED COMPONENT | Bounded PID/reap policy at `f2ddc5c`; three host tests and a bare-metal compile passed. |
 | I-302 | 01 | VERIFIED VM SLICE | Native runtime and `/bin/shell -c` run through the existing ELF64 loader. QEMU checked five actual exits and exact frame recovery at `606b892`. |
 | P-403 / P-404 | 04 | VERIFIED COMPONENT | Read-only VirtIO block wire contract and split-ring ownership policy. Eight host tests at `a283f99` include 65,536 completion cycles. Native PCI and DMA remain open. |
@@ -44,5 +45,6 @@ The starting baseline is `0d2d8b7`. M0â€“M2 are verified. M3 is in progress. M4â
 | Q-608 through Q-610 | 06 | VERIFIED REVIEW | Boot sample statistics and independent two-CPU lifecycle/wait reviews through `d9a96a3`. No timing benchmark is claimed. |
 | Q-611 | 06 | VERIFIED REVIEW | Independent two-CPU serial-input replay and no-input deadline case at `428b7ed`. |
 | Q-612 | 06 | VERIFIED REVIEW | Independent two-CPU IPC replay and owner/queue validation review at `1c9a427`. |
+| Q-613 | 06 | VERIFIED REVIEW | Independent two-CPU native spawn replay and admission review at `f4c886b`. |
 
 Next, wire resumable per-thread state and the K-302 queue to the BSP timer, then verify real preemption and independent processes. Platform's next eligible integration is the first real VirtIO storage read through the portable block interface after M3 acceptance. Desktop can design bounded surface descriptors independently before the M5 entry gate. Keep native integration behind the corresponding milestone requirements.
