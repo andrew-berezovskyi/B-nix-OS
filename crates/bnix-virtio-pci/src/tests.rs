@@ -1927,3 +1927,44 @@ fn pci_writer_withholds_flush_after_failed_write_and_freezes_after_failed_flush(
         );
     }
 }
+
+#[test]
+fn pci_writer_stages_only_the_explicit_writes_and_barriers() {
+    use Access::*;
+    let mut bus = Bus::new(0);
+    bus.offered_low = 0x246;
+    let attempts = 2.try_into().unwrap();
+    let mut adapter =
+        BlockConfiguration::discover(&block_fixture(24), BARS, bus, attempts).unwrap();
+    let mut writer = Writer::start(&mut adapter, reader_layout(), attempts, attempts).unwrap();
+    assert_eq!(writer.write_volatile(1..2, &[0x5a; 4096]), Ok(4096));
+    assert_eq!(writer.flush(), Ok(()));
+    assert_eq!(writer.write_volatile(1..2, &[0x5a; 4096]), Ok(4096));
+    assert_eq!(writer.flush(), Ok(()));
+
+    let transport: std::vec::Vec<_> = adapter
+        .bus_mut()
+        .trace
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                PublishWrite(..) | PublishFlush(..) | Write16(0x40c, _)
+            )
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        transport,
+        [
+            PublishWrite(0, 1),
+            Write16(0x40c, 0),
+            PublishFlush(1, 2),
+            Write16(0x40c, 0),
+            PublishWrite(2, 3),
+            Write16(0x40c, 0),
+            PublishFlush(3, 4),
+            Write16(0x40c, 0),
+        ],
+    );
+}
