@@ -220,6 +220,10 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
                     super::apic::bnix_apic_probe_gate
                 };
                 (*probe)[super::apic::VECTOR as usize] = Gate::interrupt(gate, 0, 0);
+                if super::ap_syscall::elf::TIMER_ENABLED {
+                    (*probe)[super::apic::ELF_TIMER_VECTOR as usize] =
+                        Gate::interrupt(super::ap_syscall::elf::bnix_ap_elf_timer_gate, 0, 0);
+                }
                 if super::ap_syscall::elf::FAULT_ENABLED {
                     (*probe)[6] =
                         Gate::interrupt(super::ap_syscall::elf::bnix_ap_elf_ud_gate, 0, 0);
