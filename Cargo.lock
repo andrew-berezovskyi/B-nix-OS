@@ -106,6 +106,9 @@ version = "0.1.0"
 [[package]]
 name = "bnix-vfs"
 version = "0.1.0"
+dependencies = [
+ "bnix-initramfs",
+]
 
 [[package]]
 name = "bnix-virtio-block"

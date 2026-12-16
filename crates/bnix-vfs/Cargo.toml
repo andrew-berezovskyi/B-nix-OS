@@ -3,3 +3,9 @@ name = "bnix-vfs"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[features]
+initramfs = ["dep:bnix-initramfs"]
+
+[dependencies]
+bnix-initramfs = { path = "../bnix-initramfs", optional = true }
