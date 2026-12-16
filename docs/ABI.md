@@ -21,7 +21,7 @@ Use the x86-64 `SYSCALL` instruction with the call number in `RAX`. Arguments us
 | 5 | `send(peer, address, length)` | Sends a 1–32 byte message to the bound peer and returns the message length. A send to the occupied mailbox returns `-11`. |
 | 6 | `receive(peer, address, length)` | Receives a complete message from the bound peer, blocking when the mailbox is empty. Returns the message length. A short destination returns `-90` and preserves the queued message. |
 | 7 | `spawn(path, length, arguments, count)` | PID 1 can start `/bin/shell` from the immutable boot archive. A successful call returns a positive PID. |
-| 8 | `file_open(path, length, flags)` | Open a canonical absolute file in the immutable initramfs. Flags are zero. A successful call returns a process-local descriptor starting at 16. |
+| 8 | `file_open(path, length, flags)` | Open a canonical absolute file in the immutable initramfs. The path is 1–128 bytes and flags are zero. Each process has eight descriptor slots, numbered 16–23. |
 | 9 | `file_read(descriptor, address, length)` | Copy up to 256 bytes to checked user memory. Return the actual byte count, or zero at EOF. The cursor stays at its previous position if copying to userspace fails. |
 | 10 | `file_seek(descriptor, offset, origin)` | Return the new position. Origins 0, 1 and 2 select the start, current position and end. Origins 1 and 2 accept a signed 64-bit delta. |
 | 11 | `file_close(descriptor)` | Release a process-local descriptor and return zero. |
