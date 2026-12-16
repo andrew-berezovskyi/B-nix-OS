@@ -56,6 +56,8 @@ jobs:
           target/pci-probe-host-tests
           rustc --edition 2024 --test -D warnings kernel/src/boot/mp_topology.rs -o target/mp-topology-host-tests
           target/mp-topology-host-tests
+          rustc --edition 2024 --test -D warnings kernel/src/boot/memory_map_policy.rs -o target/memory-map-policy-host-tests
+          target/memory-map-policy-host-tests
           bash tools/qa/compare-images.test.sh
           bash tools/qa/portable-boundaries.sh . .
           python3 -m unittest discover -s tools/qa -p test_boot_summary.py
