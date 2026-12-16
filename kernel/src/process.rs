@@ -19,6 +19,8 @@ use crate::arch::{self, paging, syscall::Frame, user};
 use crate::memory::paging::Permissions;
 use crate::memory::paging::{Error, Tables, space::AddressSpace};
 
+#[cfg(feature = "vm-test")]
+pub(crate) mod console_read_test;
 pub(crate) mod elf;
 #[cfg(feature = "vm-test")]
 pub(crate) mod extended_test;
@@ -232,6 +234,16 @@ pub(crate) enum Disposition {
 const SLEEP: u64 = 2;
 #[cfg(feature = "vm-test")]
 const WAIT: u64 = 3;
+#[cfg(feature = "vm-test")]
+const READ: u64 = 4;
+#[cfg(feature = "vm-test")]
+const READ_LIMIT: usize = 64;
+
+#[cfg(feature = "vm-test")]
+struct ConsoleRead {
+    address: u64,
+    len: usize,
+}
 
 pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
     with_context(|context| {
@@ -272,6 +284,32 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                     frame.rax = 0;
                     frame.enable_preemptible_return();
                     return Disposition::Park;
+                }
+            }
+            #[cfg(feature = "vm-test")]
+            READ if context.preemptible && option_env!("BNIX_CONSOLE_READ_TEST") == Some("1") => {
+                if frame.rdi != CONSOLE {
+                    BAD_HANDLE
+                } else if frame.rdx > READ_LIMIT as u64 {
+                    BAD_ARGUMENT
+                } else {
+                    let len = frame.rdx as usize;
+                    match context.space.validate_user_write(frame.rsi, len) {
+                        Ok(()) if len == 0 => 0,
+                        Ok(()) => {
+                            context.blocking.set(Some(Blocking::Read(ConsoleRead {
+                                address: frame.rsi,
+                                len,
+                            })));
+                            frame.rax = 0;
+                            frame.enable_preemptible_return();
+                            return Disposition::Park;
+                        }
+                        Err(Error::InvalidAddress | Error::NotMapped | Error::AccessDenied) => {
+                            BAD_ADDRESS
+                        }
+                        Err(error) => panic!("native console read destination: {error:?}"),
+                    }
                 }
             }
             WRITE => write(context.space, frame.rdi, frame.rsi, frame.rdx),
@@ -335,6 +373,7 @@ pub(crate) fn boot_init(
 enum Blocking {
     Sleep(u64),
     Wait { child: u64 },
+    Read(ConsoleRead),
 }
 
 enum Slice {

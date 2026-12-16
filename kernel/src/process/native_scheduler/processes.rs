@@ -135,9 +135,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             }
             // This checkpoint implements child waits but has no sleep or init shutdown.
             // The explicit owner retains cleanup responsibility on rejection.
-            Ok(Slice::Terminated(_)) | Ok(Slice::Blocked(Blocking::Sleep(_))) => Err(
-                Error::Control("unexpected continuation outcome for this process table"),
-            ),
+            Ok(Slice::Terminated(_)) | Ok(Slice::Blocked(_)) => Err(Error::Control(
+                "unexpected continuation outcome for this process table",
+            )),
             Err(error) => Err(error),
         }
     }
