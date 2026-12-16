@@ -53,6 +53,7 @@ fn dispatch() -> Result {
             vm::test_virtio_gpt()?;
             vm::test_virtio_fat32()?;
             vm::test_virtio_flush()?;
+            vm::test_virtio_write()?;
             vm::test_smp()?;
             vm::test_smp_lock()?;
             vm::test_apic_ipi()?;
