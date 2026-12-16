@@ -34,6 +34,7 @@ cargo xtask test --suite elf
 cargo xtask test --suite initramfs
 cargo xtask test --suite extended-state
 cargo xtask test --suite nested-syscall
+cargo xtask test --suite pci
 cargo xtask test --suite shell
 cargo xtask test --suite scheduler
 cargo xtask test --suite wakeup
@@ -93,6 +94,8 @@ Each profile writes serial, QEMU, and result logs under `target/bnix/<profile>/`
 The extended-state suite boots the same VM-test image with `qemu64` and `max`, each at 256 MiB with one vCPU. It checks reset x87/SSE data and control state, user register patterns across a returning syscall, zero state for a new process after exit and hardware CPL3 #UD, and exact frame recovery. Both guests verify FS/GS selector and base restoration. The `max` guest also verifies distinct nonzero bases through real FSGSBASE instructions and segment memory reads. The runner requires the correct feature status and QEMU exit 33 for both.
 
 The `nested-syscall` suite runs on the same two CPU models. A private probe opens a controlled interrupt window inside the native syscall handler and observes two successive PIT interrupts while the active process CR3 stays installed. The guest checks supervisor CS, the bounds of the full five-word hardware frame on guarded RSP0, separation from the native syscall frame, restored IF and AC policy, and intact register sentinels. Both guests must return through IRETQ, recover their frames and exit 33 without exceptions. The ordinary ELF excludes the probe. Normal syscalls keep maskable interrupts disabled during handling.
+
+The `pci` suite runs two single-BSP `qemu64` guests with a shared VM-test ISO and private OVMF VARS. One attaches a disposable 512-byte read-only raw image as a modern `virtio-blk-pci` function at `00:06.0`. It requires the guest to report `1af4:1042`, header type 0 and the capability-list bit. The control guest leaves that slot empty and requires the explicit absence marker. Both guests exit 33. The probe reads configuration dwords and restores the CF8 selector. Block transfers, BAR sizing, MMIO and DMA are outside this suite.
 
 Portable graphics and storage fixtures continue to run separately from guest tests. Run `cargo test --locked -p bnix-render -p bnix-gui-protocol -p bnix-gpt` and build those packages for `x86_64-unknown-none`. The portable results cover reference pixel composition, damage, frame negotiation and read-only GPT parsing.
 

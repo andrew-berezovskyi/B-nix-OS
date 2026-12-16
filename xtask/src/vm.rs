@@ -44,6 +44,8 @@ pub enum Profile {
     Ipc { hardened: bool },
     Spawn { hardened: bool, args: bool },
     NestedSyscall { hardened: bool },
+    Smp,
+    Pci { attached: bool },
 }
 
 impl Profile {
@@ -72,6 +74,8 @@ impl Profile {
             Self::Spawn { args: false, .. } => "spawn",
             Self::Spawn { args: true, .. } => "spawn-args",
             Self::NestedSyscall { .. } => "nested-syscall",
+            Self::Smp => "smp",
+            Self::Pci { .. } => "pci",
         }
     }
 
@@ -123,6 +127,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_SPAWN_TEST")
         .env_remove("BNIX_SPAWN_ARGS_TEST")
         .env_remove("BNIX_NESTED_SYSCALL_TEST")
+        .env_remove("BNIX_PCI_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
@@ -174,6 +179,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::NestedSyscall { .. }) {
         cargo.env("BNIX_NESTED_SYSCALL_TEST", "1");
+    }
+    if matches!(profile, Profile::Pci { .. }) {
+        cargo.env("BNIX_PCI_TEST", "1");
     }
     if let Profile::Lifecycle { syscall, .. } = profile {
         cargo.env(
@@ -576,6 +584,23 @@ pub fn test_nested_syscall() -> Result {
     )
 }
 
+pub fn test_smp() -> Result {
+    let profile = Profile::Smp;
+    let iso = image(profile)?;
+    for cpus in [1, 2, 4] {
+        test_case(profile, &iso, &format!("smp-{cpus}vcpu"), cpus, true, 256)?;
+    }
+    Ok(())
+}
+
+pub fn test_pci() -> Result {
+    let present = Profile::Pci { attached: true };
+    let absent = Profile::Pci { attached: false };
+    let iso = image(present)?;
+    test_case(present, &iso, "pci-virtio-present", 1, true, 256)?;
+    test_case(absent, &iso, "pci-virtio-absent", 1, true, 256)
+}
+
 fn test_spawn_profiles(args: bool) -> Result {
     test_cpu_pair(
         Profile::Spawn {
@@ -632,7 +657,19 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         _ => "qemu64",
     };
     let console_read = matches!(profile, Profile::ConsoleRead { .. });
-    let mut child = qemu(iso, &vars, memory, cpus, vga, cpu)
+    let mut qemu = qemu(iso, &vars, memory, cpus, vga, cpu);
+    if matches!(profile, Profile::Pci { attached: true }) {
+        let disk = output.join("virtio-probe.raw");
+        File::create(&disk)?.set_len(512)?;
+        let path = disk.to_string_lossy().replace(',', ",,");
+        qemu.args([
+            "-drive",
+            &format!("if=none,id=pci-probe,format=raw,readonly=on,file={path}"),
+            "-device",
+            "virtio-blk-pci,bus=pcie.0,addr=0x6,drive=pci-probe,disable-legacy=on",
+        ]);
+    }
+    let mut child = qemu
         .args([
             "-serial",
             "stdio",
@@ -679,7 +716,8 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
     let serial = String::from_utf8_lossy(&fs::read(&serial_path)?).into_owned();
     let verdict = match initramfs::expected_rejection(id) {
         Some(expected) => initramfs::rejection_verdict(&serial, status.code(), expected),
-        None => verdict(profile, &serial, status.code(), vga, memory),
+        None => verdict(profile, &serial, status.code(), vga, memory)
+            .and_then(|()| hardware_bootstrap_verdict(profile, &serial, cpus)),
     };
     let report = format!(
         "{} {id} {status} {:.2?}\n",
@@ -696,6 +734,44 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         )
         .into()
     })
+}
+
+fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Result {
+    let (prefix, expected, before_ready) = match profile {
+        Profile::Smp => {
+            let aps = cpus.checked_sub(1).ok_or("invalid SMP profile CPU count")?;
+            (
+                "BNIX_SMP_ONLINE ",
+                format!("BNIX_SMP_ONLINE cpus={cpus} aps={aps} work={aps} guards={cpus}"),
+                true,
+            )
+        }
+        Profile::Pci { attached } => (
+            "BNIX_PCI_BOOTSTRAP ",
+            if attached {
+                "BNIX_PCI_BOOTSTRAP bdf=00:06.0 vendor=1af4 device=1042 header=00 caps=1"
+            } else {
+                "BNIX_PCI_BOOTSTRAP target=absent"
+            }
+            .to_owned(),
+            false,
+        ),
+        _ => return Ok(()),
+    };
+    let (before, after) = serial.split_once(READY).ok_or("missing boot readiness")?;
+    let (required, unexpected) = if before_ready {
+        (before, after)
+    } else {
+        (after, before)
+    };
+    let mut diagnostics = required.lines().filter(|line| line.starts_with(prefix));
+    if diagnostics.next() != Some(expected.as_str())
+        || diagnostics.next().is_some()
+        || unexpected.lines().any(|line| line.starts_with(prefix))
+    {
+        return Err(format!("missing ordered hardware evidence {expected:?}").into());
+    }
+    Ok(())
 }
 
 fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memory: u32) -> Result {
@@ -1281,6 +1357,19 @@ fn stack_guard_verdict(lines: &[&str], exceptions: &[&str]) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_profiles_require_matching_guest_diagnostics() {
+        let smp = "BNIX_SMP_ONLINE cpus=4 aps=3 work=3 guards=4\nBNIX_BOOT_OK\n";
+        assert!(hardware_bootstrap_verdict(Profile::Smp, smp, 4).is_ok());
+        assert!(hardware_bootstrap_verdict(Profile::Smp, smp, 2).is_err());
+        let present = "BNIX_BOOT_OK\nBNIX_PCI_BOOTSTRAP bdf=00:06.0 vendor=1af4 device=1042 header=00 caps=1\n";
+        let absent = "BNIX_BOOT_OK\nBNIX_PCI_BOOTSTRAP target=absent\n";
+        assert!(hardware_bootstrap_verdict(Profile::Pci { attached: true }, present, 1).is_ok());
+        assert!(hardware_bootstrap_verdict(Profile::Pci { attached: false }, present, 1).is_err());
+        assert!(hardware_bootstrap_verdict(Profile::Pci { attached: false }, absent, 1).is_ok());
+        assert!(hardware_bootstrap_verdict(Profile::Pci { attached: true }, absent, 1).is_err());
+    }
 
     const BOOT: &str = "B-nix OS 2.0.0-dev x86_64\nBNIX_METADATA uefi64 fixture\nBNIX_VMM_READY root=0x2000 previous=0x1000 nxe=1 wp=1\nBNIX_STACKS_READY guards=5 limine=unmapped\nBNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144\nBNIX_INITRAMFS_READY path=/sbin/init mapping=ro-nx\ninit: native userspace started\nBNIX_INIT_READY abi=1 exit=0 frames=restored\nBNIX_PIT ticks=2\nBNIX_FB_OK 800x600\nBNIX_BOOT_OK\n";
 

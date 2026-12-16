@@ -5,6 +5,8 @@ extern crate alloc;
 
 mod arch;
 mod boot;
+#[cfg(feature = "vm-test")]
+mod drivers;
 mod memory;
 mod process;
 
@@ -87,6 +89,10 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if option_env!("BNIX_PCI_TEST") == Some("1") {
+            drivers::pci::probe();
+            arch::finish(true);
+        }
         if option_env!("BNIX_SHELL_TEST") == Some("1") {
             let shell = archive
                 .file("/bin/shell")
