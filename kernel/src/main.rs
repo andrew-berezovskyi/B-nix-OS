@@ -136,6 +136,11 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
             drivers::pci::probe();
             arch::finish(true);
         }
+        if arch::ap_wake::ENABLED {
+            arch::ap_wake::run_bsp(&multiprocessor)
+                .unwrap_or_else(|error| panic!("AP park/wake: {error}"));
+            arch::finish(true);
+        }
         if arch::ap_ring3::ENABLED {
             arch::ap_ring3::run_bsp(&tables, &mut frames, &multiprocessor)
                 .unwrap_or_else(|error| panic!("AP Ring 3: {error:?}"));
