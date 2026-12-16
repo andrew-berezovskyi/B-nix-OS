@@ -37,6 +37,7 @@ cargo xtask test --suite initramfs
 cargo xtask test --suite extended-state
 cargo xtask test --suite nested-syscall
 cargo xtask test --suite pci
+cargo xtask test --suite pci-hotplug
 cargo xtask test --suite smp
 cargo xtask test --suite apic-ipi
 cargo xtask test --suite shell
@@ -100,6 +101,8 @@ The extended-state suite boots the same VM-test image with `qemu64` and `max`, e
 The `nested-syscall` suite runs on the same two CPU models. A private probe opens a controlled interrupt window inside the native syscall handler and observes two successive PIT interrupts while the active process CR3 stays installed. The guest checks supervisor CS, the bounds of the full five-word hardware frame on guarded RSP0, separation from the native syscall frame, restored IF and AC policy, and intact register sentinels. Both guests must return through IRETQ, recover their frames and exit 33 without exceptions. The ordinary ELF excludes the probe. Normal syscalls keep maskable interrupts disabled during handling.
 
 The `pci` suite runs two single-BSP `qemu64` guests with a shared VM-test ISO and private OVMF VARS. One attaches a disposable 512-byte read-only raw image as a modern `virtio-blk-pci` function at `00:06.0`. It requires the guest to report `1af4:1042`, header type 0 and the capability-list bit. The control guest leaves that slot empty and requires the explicit absence marker. Both guests exit 33. The probe reads configuration dwords and restores the CF8 selector. Block transfers, BAR sizing, MMIO and DMA are outside this suite.
+
+The `pci-hotplug` suite boots with an empty PCIe root port. After the kernel confirms the downstream slot is empty, the host uses QMP to attach the disposable modern VirtIO block device. The kernel requires bus mastering and decoding to be off, measures implemented 32-bit and 64-bit memory BARs, restores their unassigned values and verifies configuration readback. An empty control VM reaches a bounded absence result. No address is assigned and no DMA or disk transfer occurs in this suite.
 
 The `smp` suite runs the common boot image at 1, 2 and 4 vCPUs on both `qemu64` and `max`, with 256 MiB and private OVMF VARS for each case. It requires one exact pre-readiness summary with the advertised CPU count, the matching number of completed AP workloads and guarded primary stacks, followed by QEMU exit 33. The guest checks each AP's LAPIC ID, stack, descriptors, active CR3 and interrupt state before counting it.
 

@@ -254,3 +254,185 @@ mod tests {
         assert_eq!(count, 32);
     }
 }
+
+#[cfg(all(not(test), feature = "vm-test"))]
+struct SizingConfig<'a> {
+    io: &'a mut Mechanism1,
+    address: Bdf,
+}
+
+#[cfg(all(not(test), feature = "vm-test"))]
+impl bnix_virtio_pci::bar::SizingIo for SizingConfig<'_> {
+    fn command(&mut self) -> u16 {
+        self.io.read(self.address, 4) as u16
+    }
+
+    fn write_command(&mut self, value: u16) {
+        let selector = self.address.selector(4).expect("fixture command selector");
+        // SAFETY: The fixture guard exclusively owns the fixed PCI ports at
+        // CPL0. This is a 16-bit write to Command, leaving W1C Status intact.
+        unsafe {
+            asm!(
+                "out dx, eax",
+                "mov dx, {data}",
+                "mov ax, {value:x}",
+                "out dx, ax",
+                data = const Mechanism1::DATA,
+                value = in(reg) value,
+                inout("dx") Mechanism1::ADDRESS => _,
+                inout("eax") selector => _,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+    }
+
+    fn bar_word(&mut self, slot: u8) -> u32 {
+        assert!(slot < 6);
+        self.io.read(self.address, 0x10 + 4 * slot)
+    }
+
+    fn write_bar_word(&mut self, slot: u8, value: u32) {
+        assert!(slot < 6);
+        let selector = self
+            .address
+            .selector(0x10 + 4 * slot)
+            .expect("fixture BAR selector");
+        // SAFETY: Only the exact fixture's six BAR dwords are targeted. The
+        // guard still owns the ports. The sizing transaction established
+        // disabled address decoding and no bus mastering before this write.
+        unsafe {
+            asm!(
+                "out dx, eax",
+                "mov dx, {data}",
+                "mov eax, {value:e}",
+                "out dx, eax",
+                data = const Mechanism1::DATA,
+                value = in(reg) value,
+                inout("dx") Mechanism1::ADDRESS => _,
+                inout("eax") selector => _,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+    }
+}
+
+/// Verify sizing on a modern VirtIO block fixture inserted after firmware.
+///
+/// # Safety
+/// Run only on the dedicated single-BSP q35 VM after the common boot checks,
+/// with IRQs masked and an exclusive, empty root port at 00:06.0. The host
+/// inserts the unclaimed fixture only after the readiness marker.
+#[cfg(all(not(test), feature = "vm-test"))]
+pub(crate) unsafe fn probe_hotplug_bar_sizing() {
+    use crate::arch::{paging::interrupts_disabled, serial, timer::PreemptionTimer};
+    use bnix_virtio_pci::bar::{Width, size_unassigned_memory};
+
+    const ROOT_PORT: u32 = 0x000c_1b36;
+    const MODERN_BLOCK: u32 = 0x1042_1af4;
+    const WAIT_TICKS: u64 = 1_000;
+
+    assert!(
+        interrupts_disabled(),
+        "PCI hotplug probe requires masked interrupts"
+    );
+    // SAFETY: The caller owns the PCI ports on the only running CPU and IF
+    // remains masked until this guard is dropped.
+    let mut io = unsafe { Mechanism1::claim() };
+    assert_eq!(
+        io.read(TARGET, 0),
+        ROOT_PORT,
+        "unexpected PCI hotplug root port"
+    );
+    assert_eq!(io.read(TARGET, 8) >> 16, 0x0604, "invalid PCI bridge class");
+    assert_eq!(
+        (io.read(TARGET, 0x0c) >> 16) & 0x7f,
+        1,
+        "invalid PCI bridge header"
+    );
+    let [primary, bus, subordinate, _] = io.read(TARGET, 0x18).to_le_bytes();
+    assert!(
+        primary == 0 && bus != 0 && bus <= subordinate,
+        "invalid PCI bridge buses"
+    );
+    let address = Bdf {
+        bus,
+        device: 0,
+        function: 0,
+    };
+    assert_eq!(
+        io.read(address, 0) as u16,
+        NO_VENDOR,
+        "fixture was already present at READY"
+    );
+    drop(io);
+
+    let timer = PreemptionTimer::unmask();
+    let start = timer.ticks();
+    serial::line(format_args!(
+        "BNIX_PCI_HOTPLUG_READY bridge=00:06.0 bus={bus:02x} target={bus:02x}:00.0"
+    ));
+    loop {
+        // SAFETY: The only running CPU claims the configuration ports with
+        // IF masked. The previous guard was dropped before waiting for IRQ0.
+        let mut io = unsafe { Mechanism1::claim() };
+        let identity = io.read(address, 0);
+        if identity as u16 != NO_VENDOR {
+            assert_eq!(identity, MODERN_BLOCK, "unexpected PCI hotplug endpoint");
+            let mut snapshot = [0; 40];
+            for (index, dword) in snapshot.chunks_exact_mut(4).enumerate() {
+                dword.copy_from_slice(&io.read(address, (index * 4) as u8).to_le_bytes());
+            }
+            assert_ne!(
+                snapshot[6] & 0x10,
+                0,
+                "PCI hotplug endpoint requires capability list"
+            );
+            let sized = size_unassigned_memory(
+                &mut SizingConfig {
+                    io: &mut io,
+                    address,
+                },
+                &snapshot,
+            );
+            drop(io);
+            drop(timer);
+            let sized = sized.unwrap_or_else(|error| panic!("PCI hotplug BAR sizing: {error:?}"));
+            let mut memory32 = 0;
+            let mut memory64 = 0;
+            for (slot, extent) in sized.iter().enumerate() {
+                let Some(extent) = extent else { continue };
+                let width = match extent.width {
+                    Width::Bits32 => {
+                        memory32 += 1;
+                        32
+                    }
+                    Width::Bits64 => {
+                        memory64 += 1;
+                        64
+                    }
+                };
+                serial::line(format_args!(
+                    "BNIX_PCI_HOTPLUG_BAR slot={slot} width={width} bytes={}",
+                    extent.bytes
+                ));
+            }
+            assert!(
+                memory32 > 0 && memory64 > 0,
+                "expected both memory BAR widths"
+            );
+            serial::line(format_args!(
+                "BNIX_PCI_HOTPLUG_SIZED bdf={bus:02x}:00.0 memory32={memory32} memory64={memory64} restored=1 unassigned=1"
+            ));
+            return;
+        }
+        drop(io);
+        if timer.ticks().wrapping_sub(start) >= WAIT_TICKS {
+            break;
+        }
+        timer.idle_until_tick();
+    }
+    drop(timer);
+    serial::line(format_args!(
+        "BNIX_PCI_HOTPLUG_SIZED target=absent bus={bus:02x}"
+    ));
+}

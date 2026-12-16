@@ -49,6 +49,7 @@ dependencies = [
  "bnix-initramfs",
  "bnix-lifecycle",
  "bnix-memory",
+ "bnix-virtio-pci",
 ]
 
 [[package]]

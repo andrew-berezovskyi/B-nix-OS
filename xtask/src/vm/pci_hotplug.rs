@@ -1,0 +1,114 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::{Result, run};
+
+const READY: &str = "BNIX_PCI_HOTPLUG_READY ";
+const BAR: &str = "BNIX_PCI_HOTPLUG_BAR ";
+const SIZED: &str = "BNIX_PCI_HOTPLUG_SIZED ";
+
+pub(super) struct Endpoint {
+    directory: PathBuf,
+    socket: PathBuf,
+}
+
+impl Endpoint {
+    pub(super) fn create() -> Result<Self> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let directory = std::env::temp_dir().join(format!("bnix-qmp-{}-{nonce}", process::id()));
+        fs::create_dir(&directory)?;
+        let socket = directory.join("qmp.sock");
+        Ok(Self { directory, socket })
+    }
+
+    pub(super) fn qemu_argument(&self) -> String {
+        let socket = self.socket.to_string_lossy().replace(',', ",,");
+        format!("unix:{socket},server=on,wait=off")
+    }
+
+    pub(super) fn attach(&self, serial: &Path) -> Result {
+        run(Command::new("python3")
+            .args(["tools/qa/pci-hotplug.py", "--socket"])
+            .arg(&self.socket)
+            .arg("--serial")
+            .arg(serial)
+            .args(["--attach", "true", "--timeout", "20"]))
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.socket);
+        let _ = fs::remove_dir(&self.directory);
+    }
+}
+
+pub(super) fn verdict(after_ready: &[&str], exceptions: &[&str], attached: bool) -> Result {
+    if !exceptions.is_empty() {
+        return Err("unexpected exception while sizing hotplug BARs".into());
+    }
+    let mut evidence = after_ready.iter().copied().filter(|line| {
+        [READY, BAR, SIZED]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+    });
+    let ready = evidence
+        .next()
+        .and_then(|line| line.strip_prefix(READY))
+        .and_then(|line| line.strip_prefix("bridge=00:06.0 bus="))
+        .ok_or("missing empty root port readiness")?;
+    let (bus, target) = ready
+        .split_once(" target=")
+        .ok_or("missing hotplug target")?;
+    if bus.len() != 2
+        || !u8::from_str_radix(bus, 16).is_ok_and(|value| value > 0)
+        || target != format!("{bus}:00.0")
+    {
+        return Err("invalid hotplug bridge or target bus".into());
+    }
+    let mut counts = [0u8; 2];
+    let mut occupied = 0u8;
+    let mut lines = evidence.peekable();
+    while let Some(detail) = lines.peek().and_then(|line| line.strip_prefix(BAR)) {
+        lines.next();
+        let fields: Vec<_> = detail.split_ascii_whitespace().collect();
+        let [slot, width, bytes] = fields.as_slice() else {
+            return Err("invalid BAR measurement fields".into());
+        };
+        let slot = slot
+            .strip_prefix("slot=")
+            .and_then(|value| value.parse::<u8>().ok())
+            .ok_or("invalid BAR slot")?;
+        let wide = match *width {
+            "width=32" => false,
+            "width=64" => true,
+            _ => return Err("invalid BAR width".into()),
+        };
+        let power_of_two = bytes
+            .strip_prefix("bytes=")
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|value| value >= 16 && value.is_power_of_two());
+        if !power_of_two || slot >= 6 - u8::from(wide) {
+            return Err("invalid BAR size or span".into());
+        }
+        let used = (if wide { 3 } else { 1 }) << slot;
+        if occupied & used != 0 {
+            return Err("duplicate or overlapping BAR slots".into());
+        }
+        occupied |= used;
+        counts[usize::from(wide)] += 1;
+    }
+    let expected = match (attached, counts) {
+        (true, [narrow, wide]) if narrow > 0 && wide > 0 => {
+            format!("{SIZED}bdf={target} memory32={narrow} memory64={wide} restored=1 unassigned=1")
+        }
+        (false, [0, 0]) => format!("{SIZED}target=absent bus={bus}"),
+        _ => return Err("unexpected BAR count for hotplug fixture".into()),
+    };
+    if lines.next() != Some(expected.as_str()) || lines.next().is_some() {
+        return Err(format!("missing exact hotplug BAR result {expected:?}").into());
+    }
+    Ok(())
+}

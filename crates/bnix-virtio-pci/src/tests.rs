@@ -919,3 +919,209 @@ fn checked_bar_aperture_requires_owned_extent_and_rejects_wrapping_ranges() {
         Err(BarError::AddressOverflow)
     );
 }
+
+use crate::bar::{SizingError, SizingIo, size_memory};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SizingEvent {
+    WriteCommand(u16),
+    WriteBar(u8, u32),
+}
+
+struct SizingFixture {
+    command: u16,
+    words: [u32; 6],
+    initial: [u32; 6],
+    masks: [u32; 6],
+    reject_disable: bool,
+    reject_restore: Option<u8>,
+    events: std::vec::Vec<SizingEvent>,
+}
+
+const SIZED_WORDS: [u32; 6] = [0, 0xf000_2000, 0, 0, 0x0120_000c, 3];
+
+impl SizingFixture {
+    fn new() -> Self {
+        Self {
+            command: 0x403,
+            words: SIZED_WORDS,
+            initial: SIZED_WORDS,
+            masks: [0, 0xffff_f000, 0, 0, 0xffff_c00c, u32::MAX],
+            reject_disable: false,
+            reject_restore: None,
+            events: std::vec::Vec::new(),
+        }
+    }
+}
+
+impl SizingIo for SizingFixture {
+    fn command(&mut self) -> u16 {
+        self.command
+    }
+
+    fn write_command(&mut self, value: u16) {
+        self.events.push(SizingEvent::WriteCommand(value));
+        if value & 7 != 0 {
+            assert_eq!(self.words, self.initial, "decode would cover damaged BARs");
+        }
+        if !self.reject_disable || value & 7 != 0 {
+            self.command = value;
+        }
+    }
+
+    fn bar_word(&mut self, slot: u8) -> u32 {
+        let slot = usize::from(slot);
+        if self.words[slot] == u32::MAX {
+            self.masks[slot]
+        } else {
+            self.words[slot]
+        }
+    }
+
+    fn write_bar_word(&mut self, slot: u8, value: u32) {
+        assert_eq!(self.command & 7, 0);
+        self.events.push(SizingEvent::WriteBar(slot, value));
+        if value == u32::MAX || self.reject_restore != Some(slot) {
+            self.words[usize::from(slot)] = value;
+        }
+    }
+}
+
+#[test]
+fn sizes_32_bit_and_64_bit_bars_then_restores_exact_config() {
+    use SizingEvent::*;
+    let mut fixture = SizingFixture::new();
+    let result = size_memory(&mut fixture, &assigned(SIZED_WORDS)).unwrap();
+    assert_eq!(result[1].unwrap().bytes, 4096);
+    assert_eq!(result[4].unwrap().bytes, 16384);
+    assert_eq!(result[5], None);
+    assert_eq!(fixture.words, SIZED_WORDS);
+    assert_eq!(fixture.command, 0x403);
+    assert_eq!(
+        fixture.events,
+        [
+            WriteCommand(0x400),
+            WriteBar(1, u32::MAX),
+            WriteBar(1, SIZED_WORDS[1]),
+            WriteBar(4, u32::MAX),
+            WriteBar(5, u32::MAX),
+            WriteBar(5, SIZED_WORDS[5]),
+            WriteBar(4, SIZED_WORDS[4]),
+            WriteCommand(0x403),
+        ]
+    );
+}
+
+#[test]
+fn rejects_live_or_stale_endpoints_and_failed_decode_disable() {
+    let config = assigned(SIZED_WORDS);
+    let mut fixture = SizingFixture::new();
+    fixture.command |= 4;
+    assert_eq!(
+        size_memory(&mut fixture, &config),
+        Err(SizingError::BusMasterEnabled)
+    );
+    assert!(fixture.events.is_empty());
+
+    let mut fixture = SizingFixture::new();
+    fixture.words[1] += 4096;
+    assert_eq!(
+        size_memory(&mut fixture, &config),
+        Err(SizingError::StaleSnapshot)
+    );
+    assert!(fixture.events.is_empty());
+
+    let mut fixture = SizingFixture::new();
+    fixture.reject_disable = true;
+    assert_eq!(
+        size_memory(&mut fixture, &config),
+        Err(SizingError::DisableFailed)
+    );
+    assert_eq!(
+        fixture.events,
+        [
+            SizingEvent::WriteCommand(0x400),
+            SizingEvent::WriteCommand(0x403)
+        ]
+    );
+}
+
+#[test]
+fn restores_on_invalid_masks_but_never_reenables_decode_after_bad_restore() {
+    let config = assigned(SIZED_WORDS);
+    for (slot, mask) in [(1, 0), (4, 0xffff_b00c), (4, 0xffff_c000)] {
+        let mut fixture = SizingFixture::new();
+        fixture.masks[slot] = mask;
+        assert_eq!(
+            size_memory(&mut fixture, &config),
+            Err(SizingError::InvalidMask { slot: slot as u8 })
+        );
+        assert_eq!(fixture.words, SIZED_WORDS);
+        assert_eq!(fixture.command, 0x403);
+    }
+    let mut fixture = SizingFixture::new();
+    fixture.reject_restore = Some(5);
+    assert_eq!(
+        size_memory(&mut fixture, &config),
+        Err(SizingError::BarRestore { slot: 5 })
+    );
+    assert_eq!(fixture.words[4], SIZED_WORDS[4]);
+    assert_eq!(fixture.command, 0x400);
+    assert!(!fixture.events.contains(&SizingEvent::WriteCommand(0x403)));
+}
+
+#[test]
+fn sizes_fresh_unassigned_memory_without_assigning_or_touching_io() {
+    use crate::bar::{MemoryBarSize, size_unassigned_memory};
+
+    let words = [1, 0, 0, 0, 12, 0];
+    let mut fixture = SizingFixture::new();
+    fixture.command = 0;
+    fixture.words = words;
+    fixture.initial = words;
+    let sized = size_unassigned_memory(&mut fixture, &assigned(words)).unwrap();
+    assert_eq!(
+        sized[1],
+        Some(MemoryBarSize {
+            width: Width::Bits32,
+            bytes: 4096
+        })
+    );
+    assert_eq!(
+        sized[4],
+        Some(MemoryBarSize {
+            width: Width::Bits64,
+            bytes: 16384
+        })
+    );
+    for slot in [0, 2, 3, 5] {
+        assert_eq!(sized[slot], None);
+    }
+    assert!(
+        !fixture
+            .events
+            .iter()
+            .any(|op| matches!(op, SizingEvent::WriteBar(0, _)))
+    );
+    assert_eq!(fixture.command, 0);
+    assert_eq!(fixture.words, words);
+}
+
+#[test]
+fn hot_added_sizing_rejects_existing_assignment_and_enabled_decode_without_writes() {
+    use crate::bar::size_unassigned_memory;
+
+    let mut fixture = SizingFixture::new();
+    assert_eq!(
+        size_unassigned_memory(&mut fixture, &assigned(SIZED_WORDS)),
+        Err(SizingError::AlreadyAssigned)
+    );
+    let words = [0, 0, 0, 0, 12, 0];
+    fixture.words = words;
+    fixture.initial = words;
+    assert_eq!(
+        size_unassigned_memory(&mut fixture, &assigned(words)),
+        Err(SizingError::DecodeEnabled)
+    );
+    assert!(fixture.events.is_empty());
+}

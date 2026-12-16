@@ -11,6 +11,7 @@ mod initramfs;
 mod ipc;
 mod lifecycle;
 mod nested_syscall;
+mod pci_hotplug;
 pub(crate) mod production;
 mod sleep;
 mod spawn;
@@ -47,6 +48,7 @@ pub enum Profile {
     Smp { hardened: bool },
     ApicIpi { hardened: bool },
     Pci { attached: bool },
+    PciHotplug { attached: bool },
 }
 
 impl Profile {
@@ -78,6 +80,7 @@ impl Profile {
             Self::Smp { .. } => "smp",
             Self::ApicIpi { .. } => "apic-ipi",
             Self::Pci { .. } => "pci",
+            Self::PciHotplug { .. } => "pci-hotplug",
         }
     }
 
@@ -130,6 +133,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_SPAWN_ARGS_TEST")
         .env_remove("BNIX_NESTED_SYSCALL_TEST")
         .env_remove("BNIX_PCI_TEST")
+        .env_remove("BNIX_PCI_HOTPLUG_TEST")
         .env_remove("BNIX_APIC_IPI_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
@@ -185,6 +189,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::Pci { .. }) {
         cargo.env("BNIX_PCI_TEST", "1");
+    }
+    if matches!(profile, Profile::PciHotplug { .. }) {
+        cargo.env("BNIX_PCI_HOTPLUG_TEST", "1");
     }
     if matches!(profile, Profile::ApicIpi { .. }) {
         cargo.env("BNIX_APIC_IPI_TEST", "1");
@@ -616,6 +623,14 @@ pub fn test_pci() -> Result {
     test_case(absent, &iso, "pci-virtio-absent", 1, true, 256)
 }
 
+pub fn test_pci_hotplug() -> Result {
+    let present = Profile::PciHotplug { attached: true };
+    let absent = Profile::PciHotplug { attached: false };
+    let iso = image(present)?;
+    test_case(present, &iso, "pci-hotplug-present", 1, true, 256)?;
+    test_case(absent, &iso, "pci-hotplug-absent", 1, true, 256)
+}
+
 pub fn test_apic_ipi() -> Result {
     let iso = image(Profile::ApicIpi { hardened: false })?;
     for (cpu, hardened) in [("qemu64", false), ("max", true)] {
@@ -693,17 +708,37 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
     };
     let console_read = matches!(profile, Profile::ConsoleRead { .. });
     let mut qemu = qemu(iso, &vars, memory, cpus, vga, cpu);
-    if matches!(profile, Profile::Pci { attached: true }) {
+    if matches!(profile, Profile::PciHotplug { .. }) {
+        qemu.args([
+            "-device",
+            "pcie-root-port,id=p416rp,bus=pcie.0,addr=0x6,slot=6,chassis=6,bus-reserve=1",
+        ]);
+    }
+    if matches!(
+        profile,
+        Profile::Pci { attached: true } | Profile::PciHotplug { attached: true }
+    ) {
         let disk = output.join("virtio-probe.raw");
         File::create(&disk)?.set_len(512)?;
         let path = disk.to_string_lossy().replace(',', ",,");
         qemu.args([
             "-drive",
             &format!("if=none,id=pci-probe,format=raw,readonly=on,file={path}"),
+        ]);
+    }
+    if matches!(profile, Profile::Pci { attached: true }) {
+        qemu.args([
             "-device",
             "virtio-blk-pci,bus=pcie.0,addr=0x6,drive=pci-probe,disable-legacy=on",
         ]);
     }
+    let qmp = if matches!(profile, Profile::PciHotplug { attached: true }) {
+        let endpoint = pci_hotplug::Endpoint::create()?;
+        qemu.args(["-qmp", &endpoint.qemu_argument()]);
+        Some(endpoint)
+    } else {
+        None
+    };
     let mut child = qemu
         .args([
             "-serial",
@@ -720,6 +755,13 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         .stderr(File::create(&stderr_path)?)
         .spawn()?;
     let start = Instant::now();
+    if let Some(endpoint) = &qmp {
+        if let Err(error) = endpoint.attach(&serial_path) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{id}: {error}; see {}", serial_path.display()).into());
+        }
+    }
     let mut input_sent = false;
     let status = loop {
         match child.try_wait() {
@@ -942,6 +984,9 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
             .and_then(|count| count.parse::<u64>().ok());
         return nested_syscall::verdict(after_ready, &exceptions, frames);
+    }
+    if let Profile::PciHotplug { attached } = profile {
+        return pci_hotplug::verdict(after_ready, &exceptions, attached);
     }
     if matches!(profile, Profile::Shell) {
         let frames = before_ready

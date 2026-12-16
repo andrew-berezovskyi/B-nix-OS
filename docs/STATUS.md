@@ -37,6 +37,8 @@ P-410 added a path dependency from `bnix-virtio-pci` to `bnix-virtio-block`. Int
 
 CI now checks lockfile resolution before linting. The repository-local pre-push hook validates the exact outgoing Git snapshots, including branches whose working files have uncommitted fixes. The installed hook rejected `81aa6de` with exit 101 and accepted `926520e` with exit zero. See [TESTING.md](TESTING.md) for the repository-local setup and standalone check.
 
+The repair passed the complete [platform workflow](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49897535559). The new dedicated lockfile and existing lint/test steps both passed on [platform](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49898390142) and [main](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49898391079).
+
 ## M3 production supervisor and serial shell
 
 - Integration `629332a` launched a separate archived ELF under the ordinary process owner and reaped it after releasing its root. The clean archive passed strict Clippy, 168 host cases (including independent QA fixtures and Python tests), the default QEMU matrix and `memory-high` with 62 distinct VM cases. The 6 GiB guest still wrote and read back the allocated frame above 4 GiB. The case logs are indexed by `target/bnix/team-supervisor-{host,qemu}.log` and `target/bnix/team-supervisor-clean-path.txt`.

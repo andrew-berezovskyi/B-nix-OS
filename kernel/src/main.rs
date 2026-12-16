@@ -96,6 +96,12 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if option_env!("BNIX_PCI_HOTPLUG_TEST") == Some("1") {
+            // SAFETY: The dedicated VM uses a single BSP and an exclusive
+            // root port. The host inserts its read-only fixture after READY.
+            unsafe { drivers::pci::probe_hotplug_bar_sizing() };
+            arch::finish(true);
+        }
         if option_env!("BNIX_PCI_TEST") == Some("1") {
             drivers::pci::probe();
             arch::finish(true);
