@@ -14,7 +14,11 @@ use super::paging;
 global_asm!(include_str!("mp.S"));
 
 const AP_COUNT: usize = MAX_CPUS - 1;
-const STACKS_PER_AP: usize = 4;
+#[cfg(feature = "vm-test")]
+const AP_RING3: bool = super::ap_ring3::ENABLED;
+#[cfg(not(feature = "vm-test"))]
+const AP_RING3: bool = false;
+const STACKS_PER_AP: usize = 4 + AP_RING3 as usize;
 const PAGE_BYTES: usize = bnix_memory::FRAME_BYTES as usize;
 const STACK_BYTES: usize = 4 * PAGE_BYTES;
 const WORK_STEPS: u32 = 32;
@@ -59,6 +63,8 @@ struct Cpu {
     work: AtomicU32,
     gdt: [u64; 7],
     tss: [u8; TSS_BYTES],
+    #[cfg(feature = "vm-test")]
+    rsp0: u64,
 }
 
 impl Cpu {
@@ -73,6 +79,8 @@ impl Cpu {
             work: AtomicU32::new(0),
             gdt: [0; 7],
             tss: [0; TSS_BYTES],
+            #[cfg(feature = "vm-test")]
+            rsp0: 0,
         }
     }
 }
@@ -133,15 +141,20 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
         base: idt.addr() as u64,
     };
     #[cfg(feature = "vm-test")]
-    let idtr = if super::apic::ENABLED {
+    let idtr = if super::apic::ENABLED || AP_RING3 {
         let probe = PROBE_IDT.0.get();
         // SAFETY: The BSP finishes all gates before releasing any AP.
         unsafe {
             *probe = core::array::from_fn(parked_gate);
-            (*probe)[super::apic::VECTOR as usize] =
-                Gate::interrupt(super::apic::bnix_apic_probe_gate, 0, 0);
-            (*probe)[super::apic::SPURIOUS_VECTOR as usize] =
-                Gate::interrupt(super::apic::bnix_apic_spurious_gate, 0, 0);
+            if AP_RING3 {
+                (*probe)[super::ap_ring3::VECTOR] =
+                    Gate::interrupt(super::ap_ring3::bnix_ap_ring3_gate, 0, 3);
+            } else {
+                (*probe)[super::apic::VECTOR as usize] =
+                    Gate::interrupt(super::apic::bnix_apic_probe_gate, 0, 0);
+                (*probe)[super::apic::SPURIOUS_VECTOR as usize] =
+                    Gate::interrupt(super::apic::bnix_apic_spurious_gate, 0, 0);
+            }
         }
         DescriptorPointer {
             limit: (size_of::<[Gate; 256]>() - 1) as u16,
@@ -164,6 +177,10 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
         let stack_tops = core::array::from_fn(|index| stacks[ap_index * STACKS_PER_AP + index].1);
         // SAFETY: Only this BSP writes this slot before publication, with IRQs off.
         unsafe { provision(slot_state, idtr, stack_tops, root, lapic_id) };
+        #[cfg(feature = "vm-test")]
+        if AP_RING3 && ap_index == 0 {
+            super::ap_ring3::designate(lapic_id);
+        }
         // SAFETY: The loader root still maps the launch record, assembly entry,
         // private stack and boot payload. Each slot is released once.
         unsafe { boot.launch(slot, bnix_mp_enter, slot_state.addr() as u64)? };
@@ -212,14 +229,16 @@ fn parked_gate(vector: usize) -> Gate {
 unsafe fn provision(
     cpu: *mut Cpu,
     idtr: DescriptorPointer,
-    [boot, df, nmi, mc]: [u64; STACKS_PER_AP],
+    stack_tops: [u64; STACKS_PER_AP],
     root: u64,
     lapic_id: u32,
 ) {
+    let [boot, df, nmi, mc, ..] = stack_tops;
+    let rsp0 = stack_tops.get(4).copied().unwrap_or(boot);
     // SAFETY: The caller owns this aligned, writable, unlaunched slot.
     unsafe {
         let tss = addr_of_mut!((*cpu).tss).cast::<u8>();
-        for (offset, top) in [(4, boot), (36, df), (44, nmi), (52, mc)] {
+        for (offset, top) in [(4, rsp0), (36, df), (44, nmi), (52, mc)] {
             tss.add(offset).cast::<u64>().write_unaligned(top);
         }
         tss.add(102).cast::<u16>().write_unaligned(TSS_BYTES as u16);
@@ -233,12 +252,14 @@ unsafe fn provision(
             0,
             0x00af_9b00_0000_ffff,
             0x00cf_9300_0000_ffff,
-            0,
-            0,
+            if AP_RING3 { 0x00cf_f300_0000_ffff } else { 0 },
+            if AP_RING3 { 0x00af_fb00_0000_ffff } else { 0 },
             low,
             base >> 32,
         ]);
         addr_of_mut!((*cpu).stack_top).write(boot);
+        #[cfg(feature = "vm-test")]
+        addr_of_mut!((*cpu).rsp0).write(rsp0);
         addr_of_mut!((*cpu).root).write(root);
         addr_of_mut!((*cpu).gdtr).write(DescriptorPointer {
             limit: (size_of::<[u64; 7]>() - 1) as u16,
@@ -311,6 +332,11 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
             work.fetch_add(1, Ordering::Relaxed);
         }
         phase.store(READY, Ordering::Release);
+        #[cfg(feature = "vm-test")]
+        if AP_RING3 {
+            // SAFETY: This CPU's descriptors and independent guarded RSP0 are live.
+            super::ap_ring3::run_ap(lapic_id, root, unsafe { (*cpu).rsp0 });
+        }
         #[cfg(feature = "vm-test")]
         if super::apic::ENABLED {
             super::apic::run_ap(lapic_id);

@@ -3,6 +3,8 @@
 use core::arch::asm;
 
 #[cfg(feature = "vm-test")]
+pub(crate) mod ap_ring3;
+#[cfg(feature = "vm-test")]
 pub(crate) mod apic;
 pub mod cpu;
 pub mod exceptions;

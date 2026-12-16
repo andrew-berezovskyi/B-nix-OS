@@ -49,6 +49,7 @@ pub enum Profile {
     Smp { hardened: bool },
     ApicIpi { hardened: bool },
     ApicTlb { hardened: bool },
+    ApRing3 { hardened: bool },
     SmpLock { hardened: bool },
     Pci { attached: bool },
     PciHotplug { attached: bool },
@@ -86,6 +87,7 @@ impl Profile {
             Self::Smp { .. } => "smp",
             Self::ApicIpi { .. } => "apic-ipi",
             Self::ApicTlb { .. } => "apic-tlb",
+            Self::ApRing3 { .. } => "ap-ring3",
             Self::SmpLock { .. } => "smp-lock",
             Self::Pci { .. } => "pci",
             Self::PciHotplug { .. } => "pci-hotplug",
@@ -150,6 +152,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_SCOPED_MMIO_TEST")
         .env_remove("BNIX_APIC_IPI_TEST")
         .env_remove("BNIX_APIC_TLB_TEST")
+        .env_remove("BNIX_AP_RING3_TEST")
         .env_remove("BNIX_SMP_LOCK_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
@@ -223,6 +226,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::ApicTlb { .. }) {
         cargo.env("BNIX_APIC_TLB_TEST", "1");
+    }
+    if matches!(profile, Profile::ApRing3 { .. }) {
+        cargo.env("BNIX_AP_RING3_TEST", "1");
     }
     if matches!(profile, Profile::SmpLock { .. }) {
         cargo.env("BNIX_SMP_LOCK_TEST", "1");
@@ -697,6 +703,13 @@ pub fn test_apic_tlb() -> Result {
     )
 }
 
+pub fn test_ap_ring3() -> Result {
+    test_apic_pair(
+        Profile::ApRing3 { hardened: false },
+        Profile::ApRing3 { hardened: true },
+    )
+}
+
 pub fn test_smp_lock() -> Result {
     test_apic_pair(
         Profile::SmpLock { hardened: false },
@@ -772,6 +785,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         | Profile::Smp { hardened: true }
         | Profile::ApicIpi { hardened: true }
         | Profile::ApicTlb { hardened: true }
+        | Profile::ApRing3 { hardened: true }
         | Profile::SmpLock { hardened: true }
         | Profile::ScopedMmio { hardened: true } => "max",
         Profile::User("address-spaces", _)
@@ -931,6 +945,14 @@ fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Resul
                 false,
             )
         }
+        Profile::ApRing3 { hardened } => {
+            hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
+            (
+                "BNIX_AP_RING3_OK ",
+                format!("BNIX_AP_RING3_OK cpus={cpus} ap=1 cpl=3 gates=1 rsp0=guarded roots=restored frames=restored"),
+                false,
+            )
+        }
         Profile::SmpLock { hardened } => {
             hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
             let cpus = u32::from(cpus);
@@ -1069,6 +1091,7 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::Smp { hardened: true }
             | Profile::ApicIpi { hardened: true }
             | Profile::ApicTlb { hardened: true }
+            | Profile::ApRing3 { hardened: true }
             | Profile::SmpLock { hardened: true }
             | Profile::ScopedMmio { hardened: true }
     ) && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
