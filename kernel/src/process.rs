@@ -38,6 +38,8 @@ pub(crate) mod shell_test;
 #[cfg(feature = "vm-test")]
 pub(crate) mod sleep_test;
 #[cfg(feature = "vm-test")]
+pub(crate) mod spawn_test;
+#[cfg(feature = "vm-test")]
 pub(crate) mod test;
 #[cfg(feature = "vm-test")]
 #[expect(
@@ -245,6 +247,23 @@ const IPC_SEND: u64 = 5;
 #[cfg(feature = "vm-test")]
 const IPC_RECEIVE: u64 = 6;
 #[cfg(feature = "vm-test")]
+const SPAWN: u64 = 7;
+#[cfg(feature = "vm-test")]
+const SPAWN_PATH_LIMIT: usize = 128;
+
+#[cfg(feature = "vm-test")]
+struct SpawnPath {
+    bytes: [u8; SPAWN_PATH_LIMIT],
+    len: usize,
+}
+
+#[cfg(feature = "vm-test")]
+impl SpawnPath {
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).expect("validated ASCII path")
+    }
+}
+#[cfg(feature = "vm-test")]
 const IPC_LIMIT: usize = 32;
 
 #[cfg(feature = "vm-test")]
@@ -294,7 +313,10 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                 }
             }
             #[cfg(feature = "vm-test")]
-            WAIT if context.preemptible && option_env!("BNIX_WAIT_TEST") == Some("1") => {
+            WAIT if context.preemptible
+                && (option_env!("BNIX_WAIT_TEST") == Some("1")
+                    || option_env!("BNIX_SPAWN_TEST") == Some("1")) =>
+            {
                 if frame.rdi == 0 {
                     BAD_ARGUMENT
                 } else {
@@ -346,6 +368,18 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                     Err(error) => error,
                 }
             }
+            #[cfg(feature = "vm-test")]
+            SPAWN if context.preemptible && option_env!("BNIX_SPAWN_TEST") == Some("1") => {
+                match prepare_spawn(context.space, frame.rdi, frame.rsi) {
+                    Ok(path) => {
+                        context.blocking.set(Some(Blocking::Spawn(path)));
+                        frame.rax = 0;
+                        frame.enable_preemptible_return();
+                        return Disposition::Park;
+                    }
+                    Err(error) => error,
+                }
+            }
             WRITE => write(context.space, frame.rdi, frame.rsi, frame.rdx),
             _ => NOT_IMPLEMENTED,
         } as u64;
@@ -389,6 +423,33 @@ fn prepare_ipc(space: &AddressSpace<'_>, frame: &Frame) -> Result<Blocking, i64>
         Error::InvalidAddress | Error::NotMapped | Error::AccessDenied => BAD_ADDRESS,
         other => panic!("native IPC buffer: {other:?}"),
     })
+}
+
+#[cfg(feature = "vm-test")]
+fn prepare_spawn(space: &AddressSpace<'_>, address: u64, len: u64) -> Result<SpawnPath, i64> {
+    if !(1..=SPAWN_PATH_LIMIT as u64).contains(&len) {
+        return Err(BAD_ARGUMENT);
+    }
+    let len = len as usize;
+    let mut bytes = [0; SPAWN_PATH_LIMIT];
+    space
+        .copy_from_user(address, &mut bytes[..len])
+        .map_err(|error| match error {
+            Error::InvalidAddress | Error::NotMapped | Error::AccessDenied => BAD_ADDRESS,
+            other => panic!("spawn pathname copy: {other:?}"),
+        })?;
+    let path = bytes[..len].strip_prefix(b"/").ok_or(BAD_ARGUMENT)?;
+    if path.split(|&byte| byte == b'/').any(|part| {
+        part.is_empty()
+            || part == b"."
+            || part == b".."
+            || !part
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    }) {
+        return Err(BAD_ARGUMENT);
+    }
+    Ok(SpawnPath { bytes, len })
 }
 
 pub(crate) fn record_fault(vector: usize, code: u64, cr2: u64) -> bool {
@@ -442,6 +503,7 @@ enum Blocking {
     Sleep(u64),
     Wait { child: u64 },
     Read(ConsoleRead),
+    Spawn(SpawnPath),
     Send { peer: u64, message: IpcMessage },
     Receive { peer: u64, target: IpcReceive },
 }

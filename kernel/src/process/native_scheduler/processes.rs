@@ -39,6 +39,7 @@ pub(in crate::process) enum Event {
     WaitResolved(Pid),
     IpcParked(Pid),
     IpcResolved(Pid, i64),
+    SpawnReturned(Pid, i64),
 }
 
 impl<'kernel, const N: usize> Processes<'kernel, N> {
@@ -102,6 +103,26 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         &mut self,
         frames: &mut FrameAllocator<'_>,
     ) -> Result<Event, Error> {
+        self.step_inner(frames, None)
+    }
+
+    pub(in crate::process) fn step_with_archive(
+        &mut self,
+        frames: &mut FrameAllocator<'_>,
+        tables: &'kernel crate::memory::paging::Tables,
+        archive: &bnix_initramfs::Archive<'_>,
+    ) -> Result<Event, Error> {
+        self.step_inner(frames, Some((tables, archive)))
+    }
+
+    fn step_inner(
+        &mut self,
+        frames: &mut FrameAllocator<'_>,
+        images: Option<(
+            &'kernel crate::memory::paging::Tables,
+            &bnix_initramfs::Archive<'_>,
+        )>,
+    ) -> Result<Event, Error> {
         let id = self
             .ready
             .dequeue()
@@ -129,6 +150,19 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             Ok(Slice::Blocked(Blocking::Receive { peer, target })) => {
                 Ok(self.receive_ipc(id, peer, target))
             }
+            Ok(Slice::Blocked(Blocking::Spawn(path))) => {
+                let result = match images {
+                    Some((tables, archive)) => {
+                        self.spawn_from_archive(id, tables, archive, &path, frames)
+                    }
+                    None => super::super::NOT_IMPLEMENTED,
+                };
+                self.set_parked_result(id, result);
+                self.ready
+                    .enqueue(id)
+                    .expect("ready slot for completed spawn");
+                Ok(Event::SpawnReturned(id, result))
+            }
             Ok(Slice::Terminated(outcome)) if id != INIT => {
                 let exit_status = match outcome {
                     Outcome::Exited(status) => ExitStatus::Exited(status),
@@ -153,6 +187,36 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 "unexpected continuation outcome for this process table",
             )),
             Err(error) => Err(error),
+        }
+    }
+
+    fn spawn_from_archive(
+        &mut self,
+        parent: Pid,
+        tables: &'kernel crate::memory::paging::Tables,
+        archive: &bnix_initramfs::Archive<'_>,
+        path: &crate::process::SpawnPath,
+        frames: &mut FrameAllocator<'_>,
+    ) -> i64 {
+        use crate::process::{BAD_ARGUMENT, elf};
+
+        let pathname = path.as_str();
+        let Some(image) = archive.file(pathname) else {
+            return -2; // ENOENT
+        };
+        let task = match elf::load(tables, frames, image, &[pathname.as_bytes()], &[]) {
+            Ok(loaded) => loaded.into_native_task(),
+            Err(elf::LoadError::Format(_)) => return -8, // ENOEXEC
+            Err(elf::LoadError::Arguments) => return BAD_ARGUMENT,
+            Err(elf::LoadError::Memory(Error::OutOfFrames)) => return -12, // ENOMEM
+            Err(elf::LoadError::Memory(other)) => panic!("archive spawn memory: {other:?}"),
+        };
+        // Allocation publishes no PID. A full table rejects registration and
+        // spawn destroys every provisional mapping before returning EAGAIN.
+        match self.spawn(parent, task, frames) {
+            Ok(pid) => i64::try_from(pid.get()).expect("bounded boot lifetime PID"),
+            Err(LifecycleError::Full | LifecycleError::IdExhausted) => -11,
+            Err(other) => panic!("active parent disappeared during spawn: {other:?}"),
         }
     }
 
