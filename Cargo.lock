@@ -59,6 +59,7 @@ dependencies = [
  "bnix-initramfs",
  "bnix-lifecycle",
  "bnix-memory",
+ "bnix-rootfs",
  "bnix-vfs",
  "bnix-virtio-pci",
 ]

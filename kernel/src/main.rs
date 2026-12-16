@@ -96,6 +96,14 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if let Some(profile) = option_env!("BNIX_VIRTIO_ROOT_TEST") {
+            // SAFETY: This one-BSP fixture owns its disposable read-only
+            // endpoint, bridge windows, and DMA frame until reset.
+            unsafe {
+                drivers::pci::probe_hotplug_virtio_root_recovery(&mut tables, &mut frames, profile)
+            };
+            arch::finish(true);
+        }
         if let Some(phase) = option_env!("BNIX_VIRTIO_WRITE_TEST") {
             // SAFETY: The dedicated one-BSP profile exclusively owns its
             // temporary disk, bridge apertures, mappings and DMA32 frame.
