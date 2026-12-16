@@ -66,6 +66,10 @@ impl<'a> OutputBuffer<'a> {
         })
     }
 
+    pub(crate) const fn extent(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     /// Convert one clipped damage rectangle from a same-size software frame.
     /// Premultiplied inputs are flattened against the supplied opaque RGB
     /// background. Pixels outside the rectangle and row padding are preserved.
