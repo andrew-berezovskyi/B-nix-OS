@@ -927,17 +927,27 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         .stderr(File::create(&stderr_path)?)
         .spawn()?;
     let start = Instant::now();
+    let mut device_reply_lost = false;
     if let Some(endpoint) = &qmp {
-        if let Err(error) = endpoint.attach(
+        match endpoint.attach(
             &serial_path,
             matches!(
                 profile,
                 Profile::VirtioMmio | Profile::VirtioRead { .. } | Profile::VirtioGpt(_)
             ),
         ) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("{id}: {error}; see {}", serial_path.display()).into());
+            Ok(pci_hotplug::AttachReply::Confirmed) => {}
+            Ok(pci_hotplug::AttachReply::LostAfterDeviceAdd) => device_reply_lost = true,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{id}: {error}; see {} and {}",
+                    serial_path.display(),
+                    stderr_path.display()
+                )
+                .into());
+            }
         }
     }
     let mut input_sent = false;
@@ -974,6 +984,11 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         None => verdict(profile, &serial, status.code(), vga, memory)
             .and_then(|()| hardware_bootstrap_verdict(profile, &serial, cpus)),
     };
+    if device_reply_lost && verdict.is_ok() {
+        // The device was observed in the exact profile's serial verdict and
+        // QEMU exited on its own with the expected debug exit status.
+        println!("{id}: guest confirmed device attachment after the QMP reply was lost");
+    }
     let report = format!(
         "{} {id} {status} {:.2?}\n",
         if verdict.is_ok() { "PASS" } else { "FAIL" },

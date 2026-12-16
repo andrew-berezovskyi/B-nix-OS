@@ -4,13 +4,19 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{Result, run};
+use super::Result;
 
 const READY: &str = "BNIX_PCI_HOTPLUG_READY ";
 const BAR: &str = "BNIX_PCI_HOTPLUG_BAR ";
 const SIZED: &str = "BNIX_PCI_HOTPLUG_SIZED ";
 const BLOCK_BYTES: usize = 512;
 const PROBE_LBA: u64 = 7;
+const DEVICE_REPLY_LOST: i32 = 3;
+
+pub(super) enum AttachReply {
+    Confirmed,
+    LostAfterDeviceAdd,
+}
 
 pub(super) fn write_readonly_probe_image(path: &Path) -> Result {
     let mut disk = fs::File::create(path)?;
@@ -41,7 +47,7 @@ impl Endpoint {
         format!("unix:{socket},server=on,wait=off")
     }
 
-    pub(super) fn attach(&self, serial: &Path, small_queue: bool) -> Result {
+    pub(super) fn attach(&self, serial: &Path, small_queue: bool) -> Result<AttachReply> {
         let mut command = Command::new("python3");
         command
             .args(["tools/qa/pci-hotplug.py", "--socket"])
@@ -52,7 +58,14 @@ impl Endpoint {
         if small_queue {
             command.args(["--queue-size", "8"]);
         }
-        run(&mut command)
+        let status = command
+            .status()
+            .map_err(|error| format!("{command:?}: {error}"))?;
+        match status.code() {
+            Some(0) => Ok(AttachReply::Confirmed),
+            Some(DEVICE_REPLY_LOST) => Ok(AttachReply::LostAfterDeviceAdd),
+            _ => Err(format!("{command:?} returned {status}").into()),
+        }
     }
 }
 
