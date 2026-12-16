@@ -110,7 +110,7 @@ class Qmp:
         raise ValueError(f"too many QMP events before reply to {name}")
 
 
-def attach(socket_path, serial_path, timeout):
+def attach(socket_path, serial_path, timeout, queue_size):
     deadline = time.monotonic() + timeout
     wait_ready(serial_path, deadline)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
@@ -125,7 +125,10 @@ def attach(socket_path, serial_path, timeout):
         if not isinstance(qmp.read().get("QMP"), dict):
             raise ValueError("missing QMP greeting")
         qmp.command("qmp_capabilities")
-        qmp.command("device_add", DEVICE)
+        device = {**DEVICE}
+        if queue_size is not None:
+            device["queue-size"] = queue_size
+        qmp.command("device_add", device)
 
 
 def main():
@@ -134,13 +137,14 @@ def main():
     parser.add_argument("--serial", required=True, type=Path)
     parser.add_argument("--attach", required=True, choices=("true", "false"))
     parser.add_argument("--timeout", type=float, default=20)
+    parser.add_argument("--queue-size", type=int, choices=(8,))
     args = parser.parse_args()
     if not 0 < args.timeout <= 60:
         parser.error("--timeout must be greater than zero and at most 60 seconds")
     if args.attach == "false":
         return 0
     try:
-        attach(args.socket, args.serial, args.timeout)
+        attach(args.socket, args.serial, args.timeout, args.queue_size)
     except (OSError, ValueError, RecursionError) as error:
         print(f"pci-hotplug: {error}", file=sys.stderr)
         return 1
