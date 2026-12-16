@@ -47,7 +47,9 @@ fn dispatch() -> Result {
             vm::test_scheduler()?;
             vm::test_wakeup()?;
             vm::test_sleep()?;
-            vm::production::smoke()
+            vm::production::smoke()?;
+            vm::test_lifecycle()?;
+            vm::test_wait()
         }
         ["test", "--suite", "boot"] => vm::test(true, false),
         ["test", "--suite", "exceptions"] => vm::test(false, true),
@@ -65,7 +67,9 @@ fn dispatch() -> Result {
         ["test", "--suite", "wakeup"] => vm::test_wakeup(),
         ["test", "--suite", "sleep"] => vm::test_sleep(),
         ["test", "--suite", "production"] => vm::production::smoke(),
-        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|shell|scheduler|wakeup|sleep|production]>".into()),
+        ["test", "--suite", "lifecycle"] => vm::test_lifecycle(),
+        ["test", "--suite", "wait"] => vm::test_wait(),
+        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|shell|scheduler|wakeup|sleep|production|lifecycle|wait]>".into()),
     }
 }
 

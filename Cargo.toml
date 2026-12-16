@@ -8,6 +8,7 @@ members = [
     "crates/bnix-initramfs",
     "crates/bnix-lifecycle",
     "crates/bnix-memory",
+    "crates/bnix-preferences",
     "crates/bnix-render",
     "crates/bnix-runtime",
     "crates/bnix-terminal-model",

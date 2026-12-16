@@ -7,8 +7,10 @@ use std::time::{Duration, Instant};
 use crate::{Result, firmware, limine_directory, run, verify_limine};
 
 mod initramfs;
+mod lifecycle;
 pub(crate) mod production;
 mod sleep;
+mod wait;
 mod wakeup;
 
 const TARGET: &str = "x86_64-unknown-none";
@@ -32,6 +34,7 @@ pub enum Profile {
     Scheduler,
     Wakeup { idle: bool },
     Sleep,
+    Lifecycle { hardened: bool, syscall: bool },
 }
 
 impl Profile {
@@ -53,6 +56,8 @@ impl Profile {
             Self::Wakeup { idle: false } => "deadline",
             Self::Wakeup { idle: true } => "idle-wake",
             Self::Sleep => "sleep",
+            Self::Lifecycle { syscall: false, .. } => "lifecycle",
+            Self::Lifecycle { syscall: true, .. } => "wait",
         }
     }
 
@@ -97,6 +102,8 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_DEADLINE_TEST")
         .env_remove("BNIX_IDLE_WAKE_TEST")
         .env_remove("BNIX_SLEEP_TEST")
+        .env_remove("BNIX_LIFECYCLE_TEST")
+        .env_remove("BNIX_WAIT_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
@@ -143,6 +150,16 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::Sleep) {
         cargo.env("BNIX_SLEEP_TEST", "1");
+    }
+    if let Profile::Lifecycle { syscall, .. } = profile {
+        cargo.env(
+            if syscall {
+                "BNIX_WAIT_TEST"
+            } else {
+                "BNIX_LIFECYCLE_TEST"
+            },
+            "1",
+        );
     }
     run(&mut cargo)?;
     let programs = target_dir.join(TARGET).join("release");
@@ -454,6 +471,42 @@ pub fn test_sleep() -> Result {
     test_case(profile, &iso, "sleep-256m", 1, true, 256)
 }
 
+pub fn test_lifecycle() -> Result {
+    test_parent_profiles(false)
+}
+
+pub fn test_wait() -> Result {
+    test_parent_profiles(true)
+}
+
+fn test_parent_profiles(syscall: bool) -> Result {
+    let baseline = Profile::Lifecycle {
+        hardened: false,
+        syscall,
+    };
+    let hardened = Profile::Lifecycle {
+        hardened: true,
+        syscall,
+    };
+    let iso = image(baseline)?;
+    test_case(
+        baseline,
+        &iso,
+        &format!("{}-qemu64", baseline.name()),
+        1,
+        true,
+        256,
+    )?;
+    test_case(
+        hardened,
+        &iso,
+        &format!("{}-max", hardened.name()),
+        1,
+        true,
+        256,
+    )
+}
+
 fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory: u32) -> Result {
     let output = profile.output();
     let vars = copy_vars(&output, id)?;
@@ -463,7 +516,8 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         Profile::ExtendedState { fsgsbase: true }
         | Profile::Scheduler
         | Profile::Wakeup { .. }
-        | Profile::Sleep => "max",
+        | Profile::Sleep
+        | Profile::Lifecycle { hardened: true, .. } => "max",
         Profile::User("address-spaces", _)
         | Profile::Native
         | Profile::Elf
@@ -602,6 +656,7 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::Scheduler
             | Profile::Wakeup { .. }
             | Profile::Sleep
+            | Profile::Lifecycle { hardened: true, .. }
     ) && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
     {
         return Err("missing SMEP/SMAP evidence".into());
@@ -661,6 +716,17 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
             .and_then(|count| count.parse::<u64>().ok());
         return sleep::verdict(after_ready, &exceptions, frames);
+    }
+    if let Profile::Lifecycle { syscall, .. } = profile {
+        let frames = before_ready
+            .iter()
+            .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
+            .and_then(|count| count.parse::<u64>().ok());
+        return if syscall {
+            wait::verdict(after_ready, &exceptions, frames)
+        } else {
+            lifecycle::verdict(after_ready, &exceptions, frames)
+        };
     }
     if let Profile::User(name, fault) = profile {
         if name == "address-spaces" {

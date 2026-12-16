@@ -36,6 +36,12 @@ The combined production checkpoint passed 117 Rust host tests, two independent Q
 
 The combined `cargo xtask test` and `cargo xtask test --suite memory-high` exited zero across 50 distinct QEMU cases. The 6 GiB VM verified a physical frame above 4 GiB. [GitHub kernel CI](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49874131131) passed for `20f3f5b`.
 
+## M3 scheduler-owned child outcomes
+
+The VM scheduler owns the task root and a separate bounded PID record. It destroys the child's private root before publishing exit or fault status. The process table authorizes only the parent to consume the recorded status, adopts orphaned children into init, and allocates a new PID when it reuses a process slot. The experimental wait call brings that behavior from Ring 3, parking the waiting parent until a child result becomes available.
+
+`cargo xtask test --suite lifecycle` and `cargo xtask test --suite wait` passed under both `qemu64` and `max` at 256 MiB and one vCPU. The real parent parked twice, resumed with normal and fault status, and rejected foreign, duplicate and zero-PID waits. Both returned QEMU exit 33. The current wait case recovered 53,379 and 54,405 frames. The ordinary syscall and production profiles also passed. See `target/bnix/team-wait-{host,qemu}.log` and the [QA handoff](coordination/agents/06-qa.md).
+
 ## M3 synchronous extended state
 
 The HAL initializes kernel-owned FS/GS selectors and gates FSGSBASE through CPUID. The synchronous Ring 3 transition resets legacy state for each new context, preserves it across returning syscalls, and restores the owner after an exit or user fault. XSAVE and AVX remain disabled. The first VM run exposed inherited Limine selectors referencing the retired GDT. The HAL now initializes its selectors and bases before first user entry. See [ADR 012](DECISIONS.md#adr-012--eager-legacy-state-isolation-at-the-synchronous-ring-3-boundary).

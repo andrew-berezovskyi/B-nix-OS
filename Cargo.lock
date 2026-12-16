@@ -52,6 +52,10 @@ name = "bnix-memory"
 version = "0.1.0"
 
 [[package]]
+name = "bnix-preferences"
+version = "0.1.0"
+
+[[package]]
 name = "bnix-render"
 version = "0.1.0"
 
