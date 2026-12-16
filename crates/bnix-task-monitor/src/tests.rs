@@ -3,7 +3,7 @@ extern crate std;
 use self::std::vec::Vec;
 use super::*;
 
-fn pid(value: u32) -> NonZeroU32 {
+pub(crate) fn pid(value: u32) -> NonZeroU32 {
     NonZeroU32::new(value).unwrap()
 }
 
@@ -15,7 +15,7 @@ fn header(timestamp: u64, count: u16) -> Vec<u8> {
     bytes
 }
 
-fn sample(timestamp: u64, values: &[(u32, u64, Option<u64>, Option<u64>)]) -> Vec<u8> {
+pub(crate) fn sample(timestamp: u64, values: &[(u32, u64, Option<u64>, Option<u64>)]) -> Vec<u8> {
     let mut bytes = header(timestamp, values.len() as u16);
     for &(pid, generation, runtime, resident) in values {
         bytes.extend(pid.to_le_bytes());
