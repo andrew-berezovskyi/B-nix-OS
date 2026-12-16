@@ -15,7 +15,7 @@
 | M10 | SDK, development tools, and AI assistant |
 | M11 | Linux and Windows compatibility |
 
-M0 through M3 are verified in QEMU. M4 includes isolated AP dispatch and read-only VirtIO DMA and GPT probes. Its remaining gates include production SMP scheduling, VFS and durable storage. The normal image runs a native interactive shell with a directional startup mailbox. Portable M5 renderer and application work continues while native desktop acceptance remains pending. See the [kernel handoff](docs/RESUME_KERNEL.md) for the verification sequence.
+M0 through M3 are verified in QEMU. M4 includes hardware AP dispatch and range shootdown, a read-only native archive VFS, and ordered root checkpoint publication on a disposable VirtIO image. Its remaining gates include production SMP scheduling, persistent mounts, full file operations and fault-injected recovery. The normal image runs a native interactive shell with a directional startup mailbox. Portable M5 renderer and application work continues while native desktop acceptance remains pending. See the [kernel handoff](docs/RESUME_KERNEL.md) for the verification sequence.
 
 [Status and evidence](docs/STATUS.md) · [Acceptance criteria](docs/SPEC.md)
 
