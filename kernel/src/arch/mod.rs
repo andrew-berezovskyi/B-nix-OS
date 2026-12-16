@@ -22,6 +22,7 @@ pub mod serial;
 #[cfg(feature = "vm-test")]
 pub(crate) mod smp_lock_test;
 pub(crate) mod syscall;
+mod syscall_entry;
 pub mod timer;
 #[cfg(feature = "vm-test")]
 pub(crate) mod tlb_shootdown;

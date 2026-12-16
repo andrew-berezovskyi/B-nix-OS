@@ -1,11 +1,32 @@
 //! Native x86-64 SYSCALL entry. The BSP uses IRETQ for every user return.
 
 use core::arch::{asm, global_asm};
+use core::cell::UnsafeCell;
 use core::mem::size_of;
 
-use super::user;
+use super::{
+    syscall_entry::{self, EntryScratch},
+    user,
+};
 
-global_asm!(include_str!("syscall.S"));
+global_asm!(
+    include_str!("syscall_frame.S"),
+    include_str!("syscall.S"),
+    user_sp = const syscall_entry::USER_SP,
+    rsp0 = const syscall_entry::RSP0,
+    user_cs = const user::USER_CS,
+    user_ss = const user::USER_SS,
+);
+
+#[repr(transparent)]
+struct BspEntry(UnsafeCell<EntryScratch>);
+
+// SAFETY: Initialization requires the verified BSP with IRQs masked. Only
+// the same BSP's native entry assembly writes the user RSP after publication.
+unsafe impl Sync for BspEntry {}
+
+#[unsafe(export_name = "bnix_bsp_entry_scratch")]
+static BSP_ENTRY: BspEntry = BspEntry(UnsafeCell::new(EntryScratch::new(0, 0)));
 
 const EFER: u32 = 0xc000_0080;
 const STAR: u32 = 0xc000_0081;
@@ -52,6 +73,7 @@ impl Frame {
 
 unsafe extern "C" {
     fn bnix_syscall_entry();
+    static bnix_rsp0_stack_top: u8;
 }
 
 fn write_msr(register: u32, value: u64) {
@@ -64,6 +86,12 @@ fn write_msr(register: u32, value: u64) {
 
 pub fn init() {
     assert!(super::paging::interrupts_disabled());
+    assert!(super::mp::native_bsp_slot().is_some());
+    let rsp0 = core::ptr::addr_of!(bnix_rsp0_stack_top).addr();
+    assert!(rsp0.is_multiple_of(16) && user::on_rsp0(rsp0 - 16, 16));
+    // SAFETY: The BSP owns this storage, and native SYSCALL is not yet
+    // enabled by the kernel. The original guarded TSS RSP0 is live.
+    unsafe { BSP_ENTRY.0.get().write(EntryScratch::new(rsp0 as u64, 0)) };
     let entry = bnix_syscall_entry as *const ();
     // STAR selects kernel CS 0x08 and SS 0x10. IRETQ uses explicit user selectors.
     write_msr(STAR, 0x08_u64 << 32);

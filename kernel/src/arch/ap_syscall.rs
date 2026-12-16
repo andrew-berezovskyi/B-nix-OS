@@ -1,6 +1,10 @@
 //! AP-only hardware SYSCALL proof with independent page-aligned scratch.
 
-use super::{paging, serial};
+use super::{
+    paging, serial,
+    syscall_entry::{self, EntryScratch},
+    user,
+};
 use crate::{
     boot::mp::Boot,
     memory::paging::{Error, Permissions, Tables, space::AddressSpace},
@@ -8,7 +12,7 @@ use crate::{
 use bnix_memory::{FRAME_BYTES, FrameAllocator};
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
-use core::mem::{offset_of, size_of};
+use core::mem::size_of;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 pub(crate) const ENABLED: bool = match option_env!("BNIX_AP_SYSCALL_TEST") {
@@ -32,25 +36,8 @@ const FAILED: u8 = 2;
 const REQUEST_WAIT: usize = 250_000_000;
 const WAIT: usize = 20_000_000;
 
-#[repr(C, align(4096))]
-struct Scratch {
-    user_sp: u64,
-    rsp0: u64,
-    supervisor_sp: u64,
-    supervisor_root: u64,
-    self_pointer: u64,
-}
-
-const _: () = {
-    assert!(size_of::<Scratch>() == 4096);
-    assert!(offset_of!(Scratch, rsp0) == 8);
-    assert!(offset_of!(Scratch, supervisor_sp) == 16);
-    assert!(offset_of!(Scratch, supervisor_root) == 24);
-    assert!(offset_of!(Scratch, self_pointer) == 32);
-};
-
 struct Slot {
-    scratch: UnsafeCell<Scratch>,
+    scratch: UnsafeCell<EntryScratch>,
     id: AtomicU32,
     root: AtomicU64,
     top: AtomicU64,
@@ -65,13 +52,7 @@ unsafe impl Sync for Slot {}
 impl Slot {
     const fn new() -> Self {
         Self {
-            scratch: UnsafeCell::new(Scratch {
-                user_sp: 0,
-                rsp0: 0,
-                supervisor_sp: 0,
-                supervisor_root: 0,
-                self_pointer: 0,
-            }),
+            scratch: UnsafeCell::new(EntryScratch::new(0, 0)),
             id: AtomicU32::new(u32::MAX),
             root: AtomicU64::new(0),
             top: AtomicU64::new(0),
@@ -85,10 +66,23 @@ static SLOTS: [Slot; COUNT] = [const { Slot::new() }; COUNT];
 static PARTICIPANTS: AtomicU8 = AtomicU8::new(0);
 static FIRST_ARRIVED: AtomicU8 = AtomicU8::new(0);
 
-global_asm!(include_str!("ap_syscall.S"), call_one = const FIRST, call_two = const LAST, reply = const REPLY);
+global_asm!(
+    include_str!("syscall_frame.S"),
+    include_str!("ap_syscall.S"),
+    call_one = const FIRST,
+    call_two = const LAST,
+    reply = const REPLY,
+    user_sp = const syscall_entry::USER_SP,
+    rsp0 = const syscall_entry::RSP0,
+    supervisor_sp = const syscall_entry::SUPERVISOR_SP,
+    supervisor_root = const syscall_entry::SUPERVISOR_ROOT,
+    self_pointer = const syscall_entry::SELF_POINTER,
+    user_cs = const user::USER_CS,
+    user_ss = const user::USER_SS,
+);
 
 unsafe extern "C" {
-    fn bnix_ap_sys_enter(entry: u64, stack: u64, root: u64, scratch: *mut Scratch) -> u32;
+    fn bnix_ap_sys_enter(entry: u64, stack: u64, root: u64, scratch: *mut EntryScratch) -> u32;
     fn bnix_ap_syscall_entry();
     static bnix_ap_sys_code: u8;
     static bnix_ap_sys_return: u8;
@@ -286,13 +280,7 @@ pub(super) fn run_ap(id: u32, root: u64, rsp0: u64) {
     // CPL3 sees only user TLS bases, and FSGSBASE is disabled. The kernel
     // scratch pointer exists only in the privileged alternate-GS MSR.
     let exit = unsafe {
-        scratch.write(Scratch {
-            user_sp: 0,
-            rsp0,
-            supervisor_sp: 0,
-            supervisor_root: 0,
-            self_pointer: scratch.addr() as u64,
-        });
+        scratch.write(EntryScratch::new(rsp0, scratch.addr() as u64));
         wrmsr(FS, fs(index));
         wrmsr(GS, gs(index));
         wrmsr(KGS, scratch.addr() as u64);
@@ -345,7 +333,7 @@ const _: () = assert!(size_of::<Frame>() == 20 * size_of::<u64>());
 #[unsafe(no_mangle)]
 extern "C" fn bnix_ap_sys_check(
     frame: *mut Frame,
-    scratch: *const Scratch,
+    scratch: *const EntryScratch,
     saved_fs: u64,
     saved_gs: u64,
     xmm: u32,
