@@ -37,7 +37,7 @@ pub fn protections_enabled() -> bool {
 }
 
 /// # Safety
-/// The BSP must be the only active CPU, with maskable interrupts disabled.
+/// The caller owns its CPU and must have maskable interrupts disabled.
 /// The new four-level root must map the live instruction, stack, descriptors,
 /// and fault handlers before CR3 changes. CPUID must have confirmed NX.
 pub unsafe fn activate(root: u64) -> Result<(), &'static str> {

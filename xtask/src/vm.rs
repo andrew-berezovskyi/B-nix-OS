@@ -44,7 +44,7 @@ pub enum Profile {
     Ipc { hardened: bool },
     Spawn { hardened: bool, args: bool },
     NestedSyscall { hardened: bool },
-    Smp,
+    Smp { hardened: bool },
     Pci { attached: bool },
 }
 
@@ -74,7 +74,7 @@ impl Profile {
             Self::Spawn { args: false, .. } => "spawn",
             Self::Spawn { args: true, .. } => "spawn-args",
             Self::NestedSyscall { .. } => "nested-syscall",
-            Self::Smp => "smp",
+            Self::Smp { .. } => "smp",
             Self::Pci { .. } => "pci",
         }
     }
@@ -585,10 +585,19 @@ pub fn test_nested_syscall() -> Result {
 }
 
 pub fn test_smp() -> Result {
-    let profile = Profile::Smp;
-    let iso = image(profile)?;
-    for cpus in [1, 2, 4] {
-        test_case(profile, &iso, &format!("smp-{cpus}vcpu"), cpus, true, 256)?;
+    let iso = image(Profile::Smp { hardened: false })?;
+    for (cpu, hardened) in [("qemu64", false), ("max", true)] {
+        let profile = Profile::Smp { hardened };
+        for cpus in [1, 2, 4] {
+            test_case(
+                profile,
+                &iso,
+                &format!("smp-{cpu}-{cpus}vcpu"),
+                cpus,
+                true,
+                256,
+            )?;
+        }
     }
     Ok(())
 }
@@ -648,7 +657,8 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         | Profile::ConsoleRead { hardened: true }
         | Profile::Ipc { hardened: true }
         | Profile::Spawn { hardened: true, .. }
-        | Profile::NestedSyscall { hardened: true } => "max",
+        | Profile::NestedSyscall { hardened: true }
+        | Profile::Smp { hardened: true } => "max",
         Profile::User("address-spaces", _)
         | Profile::Native
         | Profile::Elf
@@ -738,7 +748,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
 
 fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Result {
     let (prefix, expected, before_ready) = match profile {
-        Profile::Smp => {
+        Profile::Smp { .. } => {
             let aps = cpus.checked_sub(1).ok_or("invalid SMP profile CPU count")?;
             (
                 "BNIX_SMP_ONLINE ",
@@ -862,6 +872,7 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::Ipc { hardened: true }
             | Profile::Spawn { hardened: true, .. }
             | Profile::NestedSyscall { hardened: true }
+            | Profile::Smp { hardened: true }
     ) && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
     {
         return Err("missing SMEP/SMAP evidence".into());
@@ -1361,8 +1372,9 @@ mod tests {
     #[test]
     fn hardware_profiles_require_matching_guest_diagnostics() {
         let smp = "BNIX_SMP_ONLINE cpus=4 aps=3 work=3 guards=4\nBNIX_BOOT_OK\n";
-        assert!(hardware_bootstrap_verdict(Profile::Smp, smp, 4).is_ok());
-        assert!(hardware_bootstrap_verdict(Profile::Smp, smp, 2).is_err());
+        let four_cpus = Profile::Smp { hardened: false };
+        assert!(hardware_bootstrap_verdict(four_cpus, smp, 4).is_ok());
+        assert!(hardware_bootstrap_verdict(four_cpus, smp, 2).is_err());
         let present = "BNIX_BOOT_OK\nBNIX_PCI_BOOTSTRAP bdf=00:06.0 vendor=1af4 device=1042 header=00 caps=1\n";
         let absent = "BNIX_BOOT_OK\nBNIX_PCI_BOOTSTRAP target=absent\n";
         assert!(hardware_bootstrap_verdict(Profile::Pci { attached: true }, present, 1).is_ok());

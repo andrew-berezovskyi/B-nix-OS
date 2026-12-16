@@ -45,6 +45,7 @@ fn dispatch() -> Result {
             vm::test_extended_state()?;
             vm::test_nested_syscall()?;
             vm::test_pci()?;
+            vm::test_smp()?;
             vm::test_shell()?;
             vm::test_scheduler()?;
             vm::test_wakeup()?;

@@ -10,4 +10,6 @@ The dedicated PCI probe uses QEMU q35 with 256 MiB and one `qemu64` vCPU. Its mo
 
 `bnix-acpi` decodes byte slices for the RSDP, SDT headers and RSDT/XSDT entries. The parser prefers XSDT when present, checks both applicable RSDP checksums, bounds table extent and root entry count, and leaves physical address authorization to the caller. Native firmware enumeration and MADT interpretation are pending. [ACPI software programming model](https://uefi.org/specs/ACPI/6.5_A/05_ACPI_Software_Programming_Model.html)
 
-Physical PCs, KVM, Hyper-V guests, Secure Boot, USB, NVMe, Wi-Fi, GPU acceleration, TPM, and SMP execution are unverified. Host tool versions are in [DEPENDENCIES.md](DEPENDENCIES.md).
+The AP rendezvous profile uses the pinned Limine multiprocessor handoff in xAPIC mode. It checks the observed LAPIC identity, per-CPU stack and descriptor ownership, the active kernel CR3, and completed AP-local work before the BSP reports readiness. `cargo xtask test --suite smp` covers `qemu64` and `max` at 1, 2 and 4 vCPUs with 256 MiB. The kernel worker also exercised 8 vCPUs under each CPU model. APs park with maskable interrupts disabled after the rendezvous. Multicore process scheduling, shared allocator contention and TLB shootdowns need separate acceptance tests.
+
+Physical PCs, KVM, Hyper-V guests, Secure Boot, USB, NVMe, Wi-Fi, GPU acceleration and TPM remain unverified. Host tool versions are in [DEPENDENCIES.md](DEPENDENCIES.md).
