@@ -80,10 +80,11 @@ pub fn publish<D: WritableBlockDevice>(
     let prior = recovered.checkpoint;
     let other_root = match recovered.other {
         Ok(other) => Some(other.root_lba),
-        Err(error @ (CopyError::Device(_) | CopyError::TransferLength { .. })) => {
-            return Err(Error::AlternateUncertain(error));
-        }
-        Err(CopyError::Format(_) | CopyError::RootChecksum) => None,
+        Err(
+            CopyError::Format(FormatError::Header | FormatError::Checksum)
+            | CopyError::RootChecksum,
+        ) => None,
+        Err(error) => return Err(Error::AlternateUncertain(error)),
     };
     if root_lba == prior.root_lba || other_root == Some(root_lba) {
         return Err(Error::RootInUse);

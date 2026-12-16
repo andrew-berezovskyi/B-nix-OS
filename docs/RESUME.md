@@ -4,7 +4,7 @@ The kernel and presentation tracks have independent restart points.
 
 | Track | Current state | Resume documentation |
 | --- | --- | --- |
-| Kernel | M0–M3 verified in QEMU. M4 proves real AP dispatch and VirtIO DMA with GPT recovery. Next steps are multi-AP state stress, FAT32 over the verified block path, production SMP scheduling and VFS. | [Kernel handoff](RESUME_KERNEL.md) · [Status](STATUS.md) · [Specification](SPEC.md) |
+| Kernel | M0–M3 verified in QEMU. M4 verifies AP dispatch and wake, read-only native VFS, and disposable VirtIO write, flush and restart. Next steps are production SMP, a persistent filesystem and fault testing. | [Kernel handoff](RESUME_KERNEL.md) · [Status](STATUS.md) · [Specification](SPEC.md) |
 | Branding and website | Final brand and GitHub Pages published. Verified draft release attachments and OS artwork integration remain open. | [Branding handoff](RESUME_BRANDING.md) · [Status](BRANDING_STATUS.md) · [Specification](BRANDING_SPEC.md) |
 
 1. Read [AGENTS.md](../AGENTS.md), verify the GitHub identity `andrew-berezovskyi`, and confirm `origin` is `https://github.com/andrew-berezovskyi/B-nix-OS.git`.

@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
-vm-test = ["dep:bnix-fat32", "dep:bnix-gpt", "dep:bnix-virtio-pci"]
+vm-test = ["dep:bnix-fat32", "dep:bnix-gpt", "dep:bnix-rootfs", "dep:bnix-virtio-pci"]
 
 [dependencies]
 bnix-abi = { path = "../crates/bnix-abi" }
@@ -15,6 +15,7 @@ bnix-memory = { path = "../crates/bnix-memory" }
 bnix-lifecycle = { path = "../crates/bnix-lifecycle" }
 bnix-fat32 = { path = "../crates/bnix-fat32", optional = true }
 bnix-gpt = { path = "../crates/bnix-gpt", optional = true }
+bnix-rootfs = { path = "../crates/bnix-rootfs", optional = true }
 bnix-virtio-pci = { path = "../crates/bnix-virtio-pci", optional = true }
 bnix-vfs = { path = "../crates/bnix-vfs", features = ["initramfs"] }
 
