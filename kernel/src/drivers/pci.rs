@@ -254,3 +254,127 @@ mod tests {
         assert_eq!(count, 32);
     }
 }
+
+#[cfg(all(not(test), feature = "vm-test"))]
+struct SizingConfig<'a>(&'a mut Mechanism1);
+
+#[cfg(all(not(test), feature = "vm-test"))]
+impl bnix_virtio_pci::bar::SizingIo for SizingConfig<'_> {
+    fn command(&mut self) -> u16 {
+        self.0.read(TARGET, 4) as u16
+    }
+
+    fn write_command(&mut self, value: u16) {
+        let selector = TARGET.selector(4).expect("fixture command selector");
+        // SAFETY: The fixture guard exclusively owns the fixed PCI ports at
+        // CPL0. This is a 16-bit write to Command, leaving W1C Status intact.
+        unsafe {
+            asm!(
+                "out dx, eax",
+                "mov dx, {data}",
+                "mov ax, {value:x}",
+                "out dx, ax",
+                data = const Mechanism1::DATA,
+                value = in(reg) value,
+                inout("dx") Mechanism1::ADDRESS => _,
+                inout("eax") selector => _,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+    }
+
+    fn bar_word(&mut self, slot: u8) -> u32 {
+        assert!(slot < 6);
+        self.0.read(TARGET, 0x10 + 4 * slot)
+    }
+
+    fn write_bar_word(&mut self, slot: u8, value: u32) {
+        assert!(slot < 6);
+        let selector = TARGET
+            .selector(0x10 + 4 * slot)
+            .expect("fixture BAR selector");
+        // SAFETY: Only the exact fixture's six BAR dwords are targeted. The
+        // guard still owns the ports. The sizing transaction established
+        // disabled address decoding and no bus mastering before this write.
+        unsafe {
+            asm!(
+                "out dx, eax",
+                "mov dx, {data}",
+                "mov eax, {value:e}",
+                "out dx, eax",
+                data = const Mechanism1::DATA,
+                value = in(reg) value,
+                inout("dx") Mechanism1::ADDRESS => _,
+                inout("eax") selector => _,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+    }
+}
+
+/// Size and exactly restore the injected modern VirtIO storage fixture.
+///
+/// # Safety
+/// The caller must establish that the one-vCPU q35 profile exclusively
+/// owns the expected fixture at 00:06.0, its firmware driver has stopped,
+/// no kernel consumer has claimed it, and IRQs remain masked. This probe
+/// must never run as generic enumeration or against physical hardware.
+#[cfg(all(not(test), feature = "vm-test"))]
+pub(crate) unsafe fn probe_bar_sizing() {
+    use bnix_virtio_pci::bar::{Width, size_memory};
+
+    let rflags: u64;
+    // SAFETY: The probe executes at CPL0 with a valid kernel stack.
+    unsafe { asm!("pushfq", "pop {}", out(reg) rflags, options(preserves_flags)) };
+    assert_eq!(
+        rflags & (1 << 9),
+        0,
+        "PCI sizing probe requires masked interrupts"
+    );
+    // SAFETY: The caller owns the fixture and configuration ports. IF is
+    // clear and no other CPU or exception handler uses configuration I/O.
+    let mut config = unsafe { Mechanism1::claim() };
+    let identity = config.read(TARGET, 0);
+    if identity as u16 == NO_VENDOR {
+        drop(config);
+        crate::arch::serial::line(format_args!("BNIX_PCI_BAR_SIZING target=absent"));
+        return;
+    }
+    assert_eq!(identity, 0x1042_1af4, "unexpected PCI sizing fixture");
+    let mut snapshot = [0; 40];
+    for (index, dword) in snapshot.chunks_exact_mut(4).enumerate() {
+        dword.copy_from_slice(&config.read(TARGET, (index * 4) as u8).to_le_bytes());
+    }
+    assert_eq!(
+        snapshot[14] & !MULTIFUNCTION,
+        0,
+        "PCI sizing requires endpoint"
+    );
+    assert_ne!(snapshot[6] & 0x10, 0, "PCI sizing requires capability list");
+    let sized = size_memory(&mut SizingConfig(&mut config), &snapshot);
+    drop(config);
+    let sized = sized.unwrap_or_else(|error| panic!("PCI fixture BAR sizing: {error:?}"));
+    let mut memory32 = 0;
+    let mut memory64 = 0;
+    for (slot, extent) in sized.iter().enumerate() {
+        let Some(extent) = extent else { continue };
+        let width = match extent.assignment.width() {
+            Width::Bits32 => {
+                memory32 += 1;
+                32
+            }
+            Width::Bits64 => {
+                memory64 += 1;
+                64
+            }
+        };
+        crate::arch::serial::line(format_args!(
+            "BNIX_PCI_BAR slot={slot} width={width} base={:016x} bytes={}",
+            extent.assignment.base(),
+            extent.bytes
+        ));
+    }
+    crate::arch::serial::line(format_args!(
+        "BNIX_PCI_BAR_SIZING bdf=00:06.0 memory32={memory32} memory64={memory64} restored=1"
+    ));
+}
