@@ -17,6 +17,8 @@ pub enum Error {
     Readback { slot: u8 },
     Restore { slot: u8 },
     CommandChanged,
+    DecodeEnable,
+    DecodeRestore,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,17 +28,72 @@ pub struct Placement {
     pub width: Width,
 }
 
-/// Size metadata must be obtained from reversible sizing of this specific
-/// freshly inserted function. The owner must have exclusive rights to the
-/// bridge windows. This function verifies transient BAR assignments while
-/// keeping the device's own decoding and bus mastering disabled. It restores
-/// the original BAR image on success and on readback failure.
+const MEM_DECODE: u16 = 1 << 1;
+
+/// An exclusive, verified but initially inactive endpoint assignment. The
+/// caller maps the authorized CPU aperture separately before opening decode.
+pub struct Temporary<'a, I> {
+    io: &'a mut I,
+    command: u16,
+}
+
+impl<I: SizingIo> Temporary<'_, I> {
+    pub fn check_decode_off(&mut self) -> Result<(), Error> {
+        if self.io.command() != self.command {
+            return Err(Error::CommandChanged);
+        }
+        Ok(())
+    }
+
+    /// Enable only PCI memory decoding during the operation and restore
+    /// exact Command before returning, including an error result from the
+    /// callback. A restore error must prevent teardown from reclaiming any
+    /// device-related state without independent quiescence confirmation.
+    pub fn with_decode<T>(&mut self, operation: impl FnOnce() -> T) -> Result<T, Error> {
+        self.check_decode_off()?;
+        let enabled = self.command | MEM_DECODE;
+        self.io.write_command(enabled);
+        let actual = self.io.command();
+        if actual == self.command {
+            return Err(Error::DecodeEnable);
+        }
+        if actual != enabled {
+            return Err(Error::CommandChanged);
+        }
+        let result = operation();
+        let actual = self.io.command();
+        if actual != self.command && actual != enabled {
+            return Err(Error::CommandChanged);
+        }
+        self.io.write_command(self.command);
+        if self.io.command() != self.command {
+            return Err(Error::DecodeRestore);
+        }
+        Ok(result)
+    }
+}
+
+/// Verify transient assignments without enabling endpoint decoding.
 pub fn verify_temporary(
     io: &mut impl SizingIo,
     snapshot: &[u8],
     sizes: [Option<MemoryBarSize>; BAR_COUNT],
     windows: MemoryWindows,
 ) -> Result<[Option<Placement>; BAR_COUNT], Error> {
+    with_temporary(io, snapshot, sizes, windows, |_, placements| *placements)
+}
+
+/// Size metadata must be obtained from reversible sizing of this specific
+/// freshly inserted function. The owner must have exclusive rights to its
+/// bridge windows. The callback sees verified BARs with decoding disabled.
+/// Returning an error value from the callback still restores the BAR image.
+pub fn with_temporary<I: SizingIo, T>(
+    io: &mut I,
+    snapshot: &[u8],
+    sizes: [Option<MemoryBarSize>; BAR_COUNT],
+    windows: MemoryWindows,
+    operation: impl FnOnce(&mut Temporary<'_, I>, &[Option<Placement>; BAR_COUNT]) -> T,
+) -> Result<T, Error> {
     let original = snapshot_words(snapshot)?;
     let command = io.command();
     if command & 7 != 0 {
@@ -69,7 +126,7 @@ pub fn verify_temporary(
                 return Err(Error::Readback { slot: slot as u8 });
             }
         }
-        Ok(plan)
+        Ok(operation(&mut Temporary { io, command }, &plan))
     })();
     // An ownership violation or anomalous hardware that changes Command
     // invalidates any safe write. Never touch a BAR while decode is active.
