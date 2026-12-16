@@ -44,8 +44,12 @@ impl<const N: usize> ReadyQueue<N> {
         Ok(())
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     pub(crate) fn dequeue(&mut self) -> Option<ThreadId> {
-        if self.len == 0 {
+        if self.is_empty() {
             return None;
         }
         let first = self.slots[self.head].take();

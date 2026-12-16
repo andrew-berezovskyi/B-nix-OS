@@ -13,5 +13,6 @@ pub mod syscall {
     pub const EXIT: u64 = 0;
     pub const WRITE: u64 = 1;
     pub const WAIT: u64 = 3;
+    pub const READ: u64 = 4;
     pub const SPAWN: u64 = 7;
 }

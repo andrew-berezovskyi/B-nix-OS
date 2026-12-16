@@ -53,12 +53,10 @@ pub(crate) fn write_bytes(bytes: &[u8]) -> usize {
         .count()
 }
 
-#[cfg(feature = "vm-test")]
 pub(crate) fn input_ready() -> bool {
     in8(COM1 + 5) & 1 != 0
 }
 
-#[cfg(feature = "vm-test")]
 pub(crate) fn read_available(out: &mut [u8]) -> usize {
     let mut received = 0;
     for byte in out {

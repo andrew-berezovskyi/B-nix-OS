@@ -55,6 +55,25 @@ pub enum ProcessError {
     InvalidResult,
 }
 
+/// Read one byte from the console assigned to the calling process.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn read_console_byte() -> Result<u8, ProcessError> {
+    let mut byte = 0u8;
+    let result: i64;
+    // SAFETY: The writable byte remains live across the blocking call. The
+    // kernel validates the current process's destination before copying.
+    unsafe {
+        asm!("syscall", inlateout("rax") bnix_abi::syscall::READ => result,
+            in("rdi") bnix_abi::CONSOLE, in("rsi") &mut byte as *mut u8, in("rdx") 1_u64,
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    match result {
+        1 => Ok(byte),
+        result if result < 0 => Err(ProcessError::Kernel(result)),
+        _ => Err(ProcessError::InvalidResult),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChildStatus {
     Exited(u32),

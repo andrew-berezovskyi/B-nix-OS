@@ -5,8 +5,8 @@ use core::arch::global_asm;
 use core::panic::PanicInfo;
 use core::ptr::with_exposed_provenance;
 
-use bnix_runtime::{WriteError, exit, write_console};
-use bnix_shell::{Command, CommandError, MAX_COMMAND_BYTES, parse};
+use bnix_runtime::{WriteError, exit, read_console_byte, write_console};
+use bnix_shell::{Command, CommandError, LineEvent, LineInput, MAX_COMMAND_BYTES, parse};
 
 global_asm!(
     r#".section .text.entry,"ax""#,
@@ -24,12 +24,17 @@ const HELP: &[u8] = b"commands: help, echo TEXT, exit [STATUS]\n";
 extern "C" fn shell_main(stack: *const usize) -> ! {
     let mut line = [0; MAX_COMMAND_BYTES + 1];
     // SAFETY: _start forwards the initial stack from the native ELF loader.
-    // A matching argc gives access to argv[1], argv[2] and the null slot.
-    // The pointed-to arguments have a readable NUL terminator.
+    // A matching argc gives access to each required argument and the null
+    // slot. Each pointed-to argument has a readable NUL terminator.
     let args = unsafe {
-        if !stack.addr().is_multiple_of(16) || *stack != 3 || *stack.add(4) != 0 {
+        let aligned = stack.addr().is_multiple_of(16);
+        if aligned && *stack == 2 && *stack.add(3) == 0 {
+            let flag = with_exposed_provenance(*stack.add(2));
+            if copy_argument(flag, &mut [0; 14]) == Some(b"--interactive".as_slice()) {
+                exit(interactive());
+            }
             None
-        } else {
+        } else if aligned && *stack == 3 && *stack.add(4) == 0 {
             let flag = with_exposed_provenance(*stack.add(2));
             let command = with_exposed_provenance(*stack.add(3));
             let mut flag_buffer = [0; 3];
@@ -38,6 +43,8 @@ extern "C" fn shell_main(stack: *const usize) -> ! {
             } else {
                 None
             }
+        } else {
+            None
         }
     };
     let Some(line) = args else {
@@ -51,6 +58,41 @@ extern "C" fn shell_main(stack: *const usize) -> ! {
 enum LineResult {
     Continue(u32),
     Exit(u32),
+}
+
+fn interactive() -> u32 {
+    let mut input = LineInput::default();
+    loop {
+        if write_console(b"bnix> ").is_err() {
+            return 1;
+        }
+        let line = loop {
+            let Ok(byte) = read_console_byte() else {
+                let _ = write_console(b"shell: console read failed\n");
+                return 1;
+            };
+            match input.push(byte) {
+                LineEvent::Pending => {}
+                event => break event,
+            }
+        };
+        if write_console(b"\n").is_err() {
+            return 1;
+        }
+        match line {
+            LineEvent::Ready(bytes) => match execute(bytes) {
+                Ok(LineResult::Exit(status)) => return status,
+                Ok(LineResult::Continue(_)) => {}
+                Err(_) => return 1,
+            },
+            LineEvent::TooLong => {
+                if write_console(b"shell: line too long\n").is_err() {
+                    return 1;
+                }
+            }
+            LineEvent::Pending => unreachable!("a complete input line is required"),
+        }
+    }
 }
 
 fn execute(line: &[u8]) -> Result<LineResult, WriteError> {

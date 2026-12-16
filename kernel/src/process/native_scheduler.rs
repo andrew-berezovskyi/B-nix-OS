@@ -7,7 +7,9 @@ use crate::{
     memory::paging::{Error, space::AddressSpace},
 };
 
-use super::{Outcome, Slice, run_scheduled};
+#[cfg(feature = "vm-test")]
+use super::run_scheduled;
+use super::{Outcome, Slice, run_scheduled_with_console};
 
 pub(super) struct Task<'kernel> {
     pub(super) space: AddressSpace<'kernel>,
