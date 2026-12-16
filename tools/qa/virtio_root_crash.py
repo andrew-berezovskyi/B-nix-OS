@@ -18,8 +18,9 @@ SECTOR = 512
 SIZE = 4096 * SECTOR
 ROOT_LBA = 91
 CHECKPOINT_LBA = 64
-OPERATIONS = [("write", ROOT_LBA * SECTOR, SECTOR), ("flush", 0, 0),
-              ("write", CHECKPOINT_LBA * SECTOR, SECTOR), ("flush", 0, 0)]
+ROOT_OPERATIONS = (ROOT_LBA, None, CHECKPOINT_LBA, None)
+REPLACEMENT_OPERATIONS = (78, 79, 80, 81, 82, None, CHECKPOINT_LBA, None)
+PROFILES = {"root": ROOT_OPERATIONS, "replacement": REPLACEMENT_OPERATIONS}
 TEARDOWN = "status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
 
 
@@ -55,6 +56,42 @@ def expected_image(original, root_durable, checkpoint_durable):
         struct.pack_into("<I", checkpoint, 60, zlib.crc32(checkpoint[:60]))
         expected[start:start + SECTOR] = checkpoint
     return expected
+
+
+def checkpoint_copy(data, lba):
+    return data[lba * SECTOR:(lba + 1) * SECTOR]
+
+
+def replacement_bytes(original, published, changed):
+    expected = bytearray(original)
+    for lba in changed:
+        expected[lba * SECTOR:(lba + 1) * SECTOR] = checkpoint_copy(published, lba)
+    return expected
+
+
+def validate_published_replacement(original, published):
+    eligible = [lba for lba in REPLACEMENT_OPERATIONS if lba is not None]
+    differences = [lba for lba in range(SIZE // SECTOR)
+                   if checkpoint_copy(original, lba) != checkpoint_copy(published, lba)]
+    require(differences == sorted(eligible), "positive replacement changed unexpected sectors")
+    content = bytes((index * 41 + 0xa9) % 256 for index in range(700))
+    require(published[78 * SECTOR:80 * SECTOR] == content + bytes(2 * SECTOR - len(content)),
+            "positive replacement contains wrong data or padding")
+    checkpoint = checkpoint_copy(published, CHECKPOINT_LBA)
+    require(checkpoint[:8] == b"BNIXROOT" and struct.unpack_from("<QQ", checkpoint, 24) == (13, 18),
+            "positive replacement checkpoint identity differs")
+    require(struct.unpack_from("<II", checkpoint, 56) ==
+            (zlib.crc32(checkpoint_copy(published, 82)), zlib.crc32(checkpoint[:60])),
+            "positive replacement checkpoint CRC differs")
+
+
+def flushed_lbas(operations, boundary, ordinal):
+    applied = operations[:ordinal if boundary == "after" else ordinal - 1]
+    last_flush = 0
+    for position, operation in enumerate(applied, 1):
+        if operation is None:
+            last_flush = position
+    return sorted(lba for lba in applied[:last_flush] if lba is not None)
 
 
 def wait_socket(path, process):
@@ -126,16 +163,30 @@ def launch(args, working, source, iso, cut=None):
     return qemu_exit, nbd_exit, events, serial.read_text(), export / "durable.raw"
 
 
-def check_cut(result, boundary, ordinal):
+def check_cut(result, profile, operations, boundary, ordinal):
     qemu_exit, nbd_exit, events, serial, durable = result
     require(qemu_exit == 35 and nbd_exit == 0, f"unexpected cut exits: QEMU={qemu_exit} NBD={nbd_exit}")
-    phase = ("RootWrite", "RootFlush", "CheckpointWrite", "CheckpointFlush")[ordinal - 1]
-    error = f"Root publication: Device {{ phase: {phase}, error: Request(Io) }}"
-    require("BNIX_VIRTIO_ROOT_COMMIT " not in serial and error in serial.splitlines(),
-            f"cut guest did not report exact {phase} I/O failure")
+    if profile == "root":
+        phase = ("RootWrite", "RootFlush", "CheckpointWrite", "CheckpointFlush")[ordinal - 1]
+        error = f"Root publication: Device {{ phase: {phase}, error: Request(Io) }}"
+        marker = "BNIX_VIRTIO_ROOT_COMMIT "
+    else:
+        if ordinal <= 3:
+            part = "Inode" if ordinal == 3 else "Data"
+            error = f"File replacement staging: Device {{ part: {part}, lba: {13 + ordinal}, error: Request(Io) }}"
+        elif ordinal == 4:
+            error = "File replacement index write: Request(Io)"
+        else:
+            phase = ("RootWrite", "RootFlush", "CheckpointWrite", "CheckpointFlush")[ordinal - 5]
+            error = f"File replacement publication: Device {{ phase: {phase}, error: Request(Io) }}"
+        marker = "BNIX_VIRTIO_REPLACEMENT "
+    require(marker not in serial and error in serial.splitlines(),
+            f"cut guest did not report exact expected I/O failure: {error}")
     mutations = [(item["operation"], item["offset"], item["length"])
                  for item in events if item["event"] == "request"]
-    require(mutations == OPERATIONS[:ordinal], f"unexpected NBD operation prefix: {mutations}")
+    expected_ops = [("flush", 0, 0) if lba is None else ("write", lba * SECTOR, SECTOR)
+                    for lba in operations[:ordinal]]
+    require(mutations == expected_ops, f"unexpected NBD operation prefix: {mutations}")
     cuts = [item for item in events if item["event"] == "cut"]
     replies = [item["ordinal"] for item in events if item["event"] == "reply"]
     require(len(cuts) == 1 and cuts[0]["ordinal"] == ordinal and cuts[0]["boundary"] == boundary,
@@ -161,6 +212,19 @@ def reopen_marker(serial, generation, root_durable):
     return lines == [marker]
 
 
+def reopen_replacement_marker(serial, generation, staged):
+    prefix = "BNIX_VIRTIO_REPLACEMENT "
+    lines = [line for line in serial.splitlines() if line.startswith(prefix)]
+    common = f"{prefix}bdf=01:00.0 phase=reopen partition=1 first=64 last=255 "
+    if generation == 13:
+        detail = ("slot=0 generation=13 root_lba=18 previous_generation=12 previous_root=8 "
+                  "bytes=700 old_trees_match=1 file_match=1 ")
+    else:
+        detail = ("slot=1 generation=12 root_lba=8 previous_generation=7 previous_root=2 "
+                  f"bytes=600 old_trees_match=1 file_match=1 staged={int(staged)} ")
+    return lines == [common + detail + TEARDOWN]
+
+
 def capture_qemu(arguments):
     directory = Path(os.environ["BNIX_CRASH_CAPTURE"])
     for argument in arguments:
@@ -168,16 +232,21 @@ def capture_qemu(arguments):
             disk = Path(argument.split(",file=", 1)[1])
             iso = Path(arguments[arguments.index("-cdrom") + 1])
             phase = "reopen" if ",readonly=on," in argument else "commit"
+            if (directory / f"{phase}.iso").exists():
+                break
             with iso.open("rb") as source, (directory / f"{phase}.iso").open("xb") as saved:
                 shutil.copyfileobj(source, saved)
             if phase == "commit":
                 with (directory / "initial.raw").open("xb") as saved:
                     saved.write(image(disk))
+            elif os.environ["BNIX_CRASH_PROFILE"] == "replacement":
+                with (directory / "published.raw").open("xb") as saved:
+                    saved.write(image(disk))
             break
     os.execv(os.environ["BNIX_CRASH_QEMU"], [sys.argv[0], *arguments])
 
 
-def prepare(directory):
+def prepare(directory, profile):
     qemu = shutil.which("qemu-system-x86_64")
     require(qemu is not None, "qemu-system-x86_64 is required")
     directory.mkdir(mode=0o700)
@@ -187,21 +256,27 @@ def prepare(directory):
     env = {
         **os.environ,
         "BNIX_CRASH_CAPTURE": str(directory),
+        "BNIX_CRASH_PROFILE": profile,
         "BNIX_CRASH_QEMU": qemu,
         "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}",
     }
+    suite = "virtio-replacement" if profile == "replacement" else "virtio-root-commit"
     with (directory / "prepare.log").open("xb") as log:
-        build = subprocess.run(["cargo", "xtask", "test", "--suite", "virtio-root-commit"],
+        build = subprocess.run(["cargo", "xtask", "test", "--suite", suite],
                                env=env, stdout=log, stderr=subprocess.STDOUT, timeout=300)
     require(build.returncode == 0, f"positive suite failed ({build.returncode}): {directory / 'prepare.log'}")
     for name in ("commit.iso", "reopen.iso", "initial.raw"):
         require((directory / name).is_file(), f"positive suite did not capture {name}")
+    if profile == "replacement":
+        validate_published_replacement(image(directory / "initial.raw"), image(directory / "published.raw"))
     print(f"captured positive guest images and fresh input in {directory}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", choices=PROFILES, default="root")
     parser.add_argument("--prepare-dir", type=Path)
+    parser.add_argument("--published", type=Path)
     parser.add_argument("--commit-iso", type=Path)
     parser.add_argument("--reopen-iso", type=Path)
     parser.add_argument("--initial", type=Path)
@@ -209,16 +284,18 @@ def main():
     parser.add_argument("--ovmf", type=Path, default=Path("/usr/share/OVMF"))
     args = parser.parse_args()
     if args.prepare_dir is not None:
-        if any((args.commit_iso, args.reopen_iso, args.initial, args.run_dir)):
+        if any((args.commit_iso, args.reopen_iso, args.initial, args.run_dir, args.published)):
             parser.error("--prepare-dir cannot be combined with replay paths")
         try:
-            prepare(args.prepare_dir.absolute())
+            prepare(args.prepare_dir.absolute(), args.profile)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"virtio-root-crash: {error}", file=sys.stderr)
             return 1
         return 0
     if not all((args.commit_iso, args.reopen_iso, args.initial, args.run_dir)):
         parser.error("replay requires --commit-iso, --reopen-iso, --initial and --run-dir")
+    if bool(args.published) != (args.profile == "replacement"):
+        parser.error("--published is required only for replacement replay")
     for field in ("commit_iso", "reopen_iso", "initial", "run_dir", "ovmf"):
         path = getattr(args, field).absolute()
         if any(char in str(path) for char in ",\n\r"):
@@ -230,30 +307,37 @@ def main():
         require(all(stat.S_ISREG(path.lstat().st_mode) for path in media),
                 "ISOs and firmware must be regular files")
         original = image(args.initial)
+        published = image(args.published) if args.published else None
+        if published is not None:
+            validate_published_replacement(original, published)
+        operations = PROFILES[args.profile]
         require(len(os.fsencode(args.run_dir / "before-1-commit/nbd/export.sock")) < 108,
                 "run directory path is too long for the UNIX socket")
         args.run_dir.mkdir(mode=0o700)
         for boundary in ("before", "after"):
-            for ordinal in range(1, 5):
+            for ordinal in range(1, len(operations) + 1):
                 label = f"{boundary}-{ordinal}"
                 cut = launch(args, args.run_dir / f"{label}-commit", args.initial,
                              args.commit_iso, (boundary, ordinal))
-                durable = check_cut(cut, boundary, ordinal)
-                root_durable = ordinal > 2 or (ordinal == 2 and boundary == "after")
-                checkpoint_durable = ordinal == 4 and boundary == "after"
-                expected = expected_image(original, root_durable, checkpoint_durable)
+                durable = check_cut(cut, args.profile, operations, boundary, ordinal)
+                changed = flushed_lbas(operations, boundary, ordinal)
+                checkpoint_durable = CHECKPOINT_LBA in changed
+                if published is None:
+                    expected = expected_image(original, bool(changed), checkpoint_durable)
+                else:
+                    expected = replacement_bytes(original, published, changed)
                 require(image(durable) == expected, f"durable bytes differ: {label}")
                 reopened = launch(args, args.run_dir / f"{label}-reopen", durable, args.reopen_iso)
                 qemu_exit, nbd_exit, events, serial, read_only = reopened
                 require(qemu_exit == 33 and nbd_exit == 0,
                         f"unexpected reopen exits: QEMU={qemu_exit} NBD={nbd_exit}")
                 generation = 13 if checkpoint_durable else 12
-                require(reopen_marker(serial, generation, root_durable),
+                marker = reopen_marker if published is None else reopen_replacement_marker
+                require(marker(serial, generation, bool(changed)),
                         f"missing exact native recovery marker: {label}")
                 require(not any(item["event"] in ("request", "write_refused") for item in events),
                         f"reopen issued a mutation: {label}")
                 require(image(read_only) == image(durable) == expected, f"reopen changed bytes: {label}")
-                changed = ([64, 91] if checkpoint_durable else [91] if root_durable else [])
                 print(f"{label}: commit=35 reopen=33 generation={generation} changed_lbas={changed}", flush=True)
         require(image(args.initial) == original, "test changed input image")
     except (OSError, ValueError, subprocess.SubprocessError) as error:

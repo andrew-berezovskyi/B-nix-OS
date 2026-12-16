@@ -141,14 +141,25 @@ pub(crate) unsafe fn probe_hotplug_virtio_replacement(
 ) {
     let (bus, result) = match phase {
         // SAFETY: The caller isolates the disposable writable endpoint.
-        "commit" => unsafe { probe_device(tables, frames, Access::BusMaster, commit_fixture) },
+        "commit" => unsafe {
+            probe_device(tables, frames, Access::BusMaster, |adapter| {
+                commit_fixture(adapter).map(|()| None)
+            })
+        },
         // SAFETY: These phases use the caller's isolated read-only endpoint.
         "reopen" | "full" => unsafe { probe(tables, frames, |reader| read_fixture(reader, phase)) },
         _ => panic!("unknown VirtIO file replacement fixture phase"),
     };
-    if result.is_none() {
+    let Some(recovered_previous) = result else {
         serial::line(format_args!(
             "BNIX_VIRTIO_REPLACEMENT target=absent bus={bus:02x}"
+        ));
+        return;
+    };
+    if let Some(staged) = recovered_previous {
+        let staged = u8::from(staged);
+        serial::line(format_args!(
+            "BNIX_VIRTIO_REPLACEMENT bdf={bus:02x}:00.0 phase=reopen partition=1 first={FIRST} last={LAST} slot=1 generation=12 root_lba=8 previous_generation=7 previous_root=2 bytes=600 old_trees_match=1 file_match=1 staged={staged} status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1",
         ));
         return;
     }
@@ -221,17 +232,26 @@ fn commit_fixture(adapter: &mut BlockConfiguration<ReadBus<'_>>) -> Result<(), &
         return Err("replacement publication did not complete the exact sequence");
     }
     verify_snapshot(&mut volume, true)?;
-    verify_file(&mut volume)
+    verify_file(&mut volume, NEW)
 }
 
-fn read_fixture(reader: &mut Reader<'_, ReadBus<'_>>, phase: &str) -> Result<(), &'static str> {
+fn read_fixture(
+    reader: &mut Reader<'_, ReadBus<'_>>,
+    phase: &str,
+) -> Result<Option<bool>, &'static str> {
     let mut disk = NativeBlocks::new(reader, BLOCKS)?;
     let partition = fixture_partition(&mut disk)?;
     let mut volume = PartitionDevice::new(&mut disk, partition)
         .map_err(|_| "invalid read-only replacement partition view")?;
     if phase == "reopen" {
-        verify_snapshot(&mut volume, true)?;
-        return verify_file(&mut volume);
+        let (_, _, published) = inspect_snapshot(&mut volume)?;
+        if published {
+            verify_file(&mut volume, NEW)?;
+            return Ok(None);
+        }
+        let staged = verify_unpublished(&mut volume)?;
+        verify_file(&mut volume, CURRENT)?;
+        return Ok(Some(staged));
     }
     let (current, previous) = verify_snapshot(&mut volume, false)?;
     require_unwritten(&mut volume)?;
@@ -245,7 +265,7 @@ fn read_fixture(reader: &mut Reader<'_, ReadBus<'_>>, phase: &str) -> Result<(),
     ) {
         return Err("replacement planner did not report exhausted reservations");
     }
-    Ok(())
+    Ok(None)
 }
 
 fn fixture_partition(
@@ -295,25 +315,34 @@ fn verify_snapshot(
     volume: &mut impl BlockDevice,
     published: bool,
 ) -> Result<(Checkpoint, Checkpoint), &'static str> {
+    let (current, other, actual_published) = inspect_snapshot(volume)?;
+    if actual_published == published {
+        Ok((current, other))
+    } else {
+        Err("replacement checkpoint publication state differs")
+    }
+}
+
+fn inspect_snapshot(
+    volume: &mut impl BlockDevice,
+) -> Result<(Checkpoint, Checkpoint, bool), &'static str> {
     let mut sector = [0; BYTES];
     let recovered = recover(volume, &mut sector).map_err(|_| "replacement recovery failed")?;
     let other = recovered
         .other
         .map_err(|_| "replacement alternate checkpoint refused")?;
-    let (slot, current, previous) = if published {
-        (0, NEW, CURRENT)
-    } else {
-        (1, CURRENT, OLDER)
-    };
-    if recovered.slot != slot || !current.matches(recovered.checkpoint) || !previous.matches(other)
-    {
+    let published =
+        recovered.slot == 0 && NEW.matches(recovered.checkpoint) && CURRENT.matches(other);
+    let previous =
+        recovered.slot == 1 && CURRENT.matches(recovered.checkpoint) && OLDER.matches(other);
+    if !published && !previous {
         return Err("replacement checkpoint identities differ");
     }
     // Generation seven is no longer published after slot zero is replaced.
     // Its complete prior physical tree must remain byte-identical.
     verify_old_tree(volume, OLDER)?;
     verify_old_tree(volume, CURRENT)?;
-    Ok((recovered.checkpoint, other))
+    Ok((recovered.checkpoint, other, published))
 }
 
 fn verify_old_tree(volume: &mut impl BlockDevice, tree: Tree) -> Result<(), &'static str> {
@@ -347,6 +376,14 @@ fn verify_old_tree(volume: &mut impl BlockDevice, tree: Tree) -> Result<(), &'st
     for (offset, expected) in [root, leaf, index, inode].iter().enumerate() {
         require_sector(volume, start + offset as u64, expected)?;
     }
+    verify_payload_at(volume, tree, start + 4)
+}
+
+fn verify_payload_at(
+    volume: &mut impl BlockDevice,
+    tree: Tree,
+    start: u64,
+) -> Result<(), &'static str> {
     for block in 0..2 {
         let data = core::array::from_fn(|offset| {
             let position = block * BYTES + offset;
@@ -356,9 +393,42 @@ fn verify_old_tree(volume: &mut impl BlockDevice, tree: Tree) -> Result<(), &'st
                 0
             }
         });
-        require_sector(volume, start + 4 + block as u64, &data)?;
+        require_sector(volume, start + block as u64, &data)?;
     }
     Ok(())
+}
+
+fn verify_unpublished(volume: &mut impl BlockDevice) -> Result<bool, &'static str> {
+    let data = PLACEMENT.data.expect("fixed replacement data extent");
+    let mut first = [0; BYTES];
+    if volume
+        .read_blocks(data.start..data.start + 1, &mut first)
+        .ok()
+        != Some(BYTES)
+    {
+        return Err("replacement staged data read failed");
+    }
+    if first.iter().all(|&byte| byte == 0) {
+        require_unwritten(volume)?;
+        return Ok(false);
+    }
+    verify_payload_at(volume, NEW, data.start)?;
+    let geometry = volume.geometry();
+    let mut inode_sector = [0; BYTES];
+    inode::encode(
+        geometry,
+        PLACEMENT.inode_lba,
+        NEW.inode(),
+        &[data],
+        &mut inode_sector,
+    )
+    .map_err(|_| "replacement staged inode encoding failed")?;
+    let index = index_sector(geometry, PLACEMENT.index_lba, PLACEMENT.inode_lba)?;
+    let root = root_sector(geometry, NEW.root, 9, PLACEMENT.index_lba)?;
+    require_sector(volume, PLACEMENT.inode_lba, &inode_sector)?;
+    require_sector(volume, PLACEMENT.index_lba, &index)?;
+    require_sector(volume, PLACEMENT.root_lba, &root)?;
+    Ok(true)
 }
 
 fn root_sector(
@@ -429,7 +499,7 @@ fn require_sector(
     Ok(())
 }
 
-fn verify_file(volume: &mut impl BlockDevice) -> Result<(), &'static str> {
+fn verify_file(volume: &mut impl BlockDevice, tree: Tree) -> Result<(), &'static str> {
     let mut root = [0; BYTES];
     let mut reader = volume_read::Reader::open(volume, guid(3), &mut root)
         .map_err(|_| "replacement volume open failed")?;
@@ -454,11 +524,11 @@ fn verify_file(volume: &mut impl BlockDevice) -> Result<(), &'static str> {
             },
         )
         .map_err(|_| "replacement file read failed")?;
-    if count != NEW_BYTES
-        || !output
+    if count != tree.bytes
+        || !output[..count]
             .iter()
             .enumerate()
-            .all(|(i, &byte)| byte == NEW.data(i))
+            .all(|(i, &byte)| byte == tree.data(i))
     {
         return Err("replacement file bytes differ");
     }
