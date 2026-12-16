@@ -96,6 +96,12 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]
     {
+        if let Some(profile) = option_env!("BNIX_VIRTIO_FLUSH_TEST") {
+            // SAFETY: The one-BSP fixture exclusively owns the disposable
+            // endpoint, bridge windows and scoped DMA32 frame.
+            unsafe { drivers::pci::probe_hotplug_virtio_flush(&mut tables, &mut frames, profile) };
+            arch::finish(true);
+        }
         if let Some(profile) = option_env!("BNIX_VIRTIO_FAT32_TEST") {
             // SAFETY: The one-BSP fixture owns the read-only ESP device,
             // dedicated bridge windows and DMA frame for the full probe.
