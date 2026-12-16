@@ -10,7 +10,7 @@ On entry, RSP is 16-byte aligned in a four-page RW/NX user stack with a lower gu
 
 ## Native syscall ABI v1
 
-Use the x86-64 `SYSCALL` instruction with the call number in `RAX`. Arguments use `RDI`, `RSI`, `RDX`, `R10`, `R8`, and `R9`. A returning call writes `RAX`, clobbers `RCX` and `R11`, and preserves the other general-purpose registers. IRETQ returns with arithmetic flags preserved and system flags, including IF, DF, and AC, cleared for the current single-BSP phase. No floating-point, SIMD, or TLS contract is available to applications yet.
+Use the x86-64 `SYSCALL` instruction with the call number in `RAX`. Arguments use `RDI`, `RSI`, `RDX`, `R10`, `R8`, and `R9`. A returning call writes `RAX`, clobbers `RCX` and `R11`, and preserves the other general-purpose registers. IRETQ returns with arithmetic flags preserved and system flags, including IF, DF, and AC, cleared for the current single-BSP phase. A new synchronous context starts with reset x87/SSE/SSE2 registers and zero FS/GS bases. Returning calls preserve that user state. FSGSBASE instructions are available on CPUs that advertise the feature. There is no TLS setter syscall or XSAVE/AVX support yet.
 
 | Number | Call | Result |
 |---|---|---|

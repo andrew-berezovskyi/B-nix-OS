@@ -1,14 +1,26 @@
 # B-nix OS 2.0 status
 
-The initramfs slice extends the static ELF64 baseline `407bd6e` on `codex/m3-initramfs`. The [kernel handoff](RESUME_KERNEL.md) records the implementation and next M3 work. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
+The multi-agent kernel work extends the initramfs baseline `0d2d8b7`. The [kernel handoff](RESUME_KERNEL.md) and [team task board](coordination/BOARD.md) record implementation and acceptance. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
 
 | Milestone | State | Evidence or next check |
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
 | M1 | VERIFIED | Clean ELF64/UEFI build. Ten consecutive boots, headless boot, and three controlled exceptions passed. M2 changes passed the same regression suite. |
 | M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
-| M3 | IN PROGRESS | Native syscalls, private process roots, process teardown, static ELF64 startup, and native init from a read-only initramfs have QEMU coverage. Scheduling, extended CPU-state isolation, shell, wait queues, and IPC remain open. |
-| M4–M11 | PLANNED | See [SPEC.md](SPEC.md) for prerequisites and acceptance criteria. |
+| M3 | IN PROGRESS | The previous boot and process checks pass. Synchronous x87/SSE and FS/GS isolation passed under two QEMU CPU models. Timer preemption, extended state across suspended threads, shell, wait queues and IPC remain open. |
+| M4–M11 | PLANNED | Portable GPT, renderer and GUI framing have separate component evidence. Native integration and milestone acceptance remain gated by [SPEC.md](SPEC.md). |
+
+## M3 synchronous extended state
+
+The HAL initializes kernel-owned FS/GS selectors and gates FSGSBASE through CPUID. The synchronous Ring 3 transition resets legacy state for each new context, preserves it across returning syscalls, and restores the owner after an exit or user fault. XSAVE and AVX remain disabled. The first VM run exposed inherited Limine selectors referencing the retired GDT. The HAL now initializes its selectors and bases before first user entry. See [ADR 012](DECISIONS.md#adr-012--eager-legacy-state-isolation-at-the-synchronous-ring-3-boundary).
+
+`cargo xtask test --suite extended-state` exited zero. Both 256 MiB OVMF/q35 TCG one-vCPU cases required a CPL3 #UD with selector `0x23` followed by exact recovery. `qemu64` restored 53,415 frames with FSGSBASE disabled. `max` restored 54,441 frames with FSGSBASE, SMEP and SMAP enabled. See `target/bnix/extended-state/*.serial.log` and `target/bnix/team-combined-qemu.log`.
+
+The production 256 MiB, one-vCPU ISO ran native init and reached `BNIX_BOOT_OK` before an external timeout returned 124. A clean Git archive of `ae82e1c` rebuilt in a separate source directory and matched the ISO, initramfs, and kernel hashes. The normal ISO hash is `aea12af8f047ed5932eb207aa02b8382ae141e711e6eb585bc9a24be904d39f0`. See `target/bnix/team-production.log`, `target/bnix/team-repro.log`, and `target/bnix/team-sha256.txt`.
+
+Formatting, strict host and bare-metal Clippy, and 45 host tests passed on the integrated branch. Those tests include 10 renderer cases, 9 GPT cases and 4 experimental GUI framing cases. See `target/bnix/team-final-host.log` and the [component records](coordination/INTEGRATION.md).
+
+`cargo xtask test` and `cargo xtask test --suite memory-high` both exited zero. The combined regression passed 43 distinct cases across 256 MiB, 1 GiB and 6 GiB, with debug exit 33 for 36 cases and expected exit 35 for seven malformed initramfs cases. The 6 GiB VM read back `0xface4badf00dcafe` from physical frame `0x100001000`. See `target/bnix/team-combined-qemu.log` and the [kernel CI run](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49864714927).
 
 ## M3 read-only initramfs and native init
 

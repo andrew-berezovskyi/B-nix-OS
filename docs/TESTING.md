@@ -32,6 +32,7 @@ cargo xtask test --suite userspace
 cargo xtask test --suite syscalls
 cargo xtask test --suite elf
 cargo xtask test --suite initramfs
+cargo xtask test --suite extended-state
 ```
 
 The normal kernel initializes memory, loads `/sbin/init` from the read-only Limine module, observes its successful Ring 3 exit, and stays in HLT after the boot checks. It draws a short indicator when a suitable framebuffer exists. Stop interactive `run` with Ctrl+C. The normal ISO, `initramfs.bnix`, and ELF report are in `target/bnix/normal/`.
@@ -76,3 +77,7 @@ The `initramfs` suite also runs by default. It boots eight disposable ISOs using
 Seven additional images exercise a CRC mismatch, a truncated record with a valid CRC, duplicate paths, traversal, a missing init path, a malformed init ELF, and a module over 4 MiB. The host requires the case-specific refusal and debug exit 35 before executing init or reporting boot readiness. Logs and the inputs for each case are under `target/bnix/initramfs/`. The `bnix-initramfs` host tests also cover format limits, exact lookup, file/directory collisions, and trailing data.
 
 Each profile writes serial, QEMU, and result logs under `target/bnix/<profile>/`, alongside its ELF report and ISO. See [LEGACY_AUDIT.md](LEGACY_AUDIT.md) for v1 reproduction and [STATUS.md](STATUS.md) for results. Debug, bench, clean, and the security suite remain unimplemented.
+
+The extended-state suite boots the same VM-test image with `qemu64` and `max`, each at 256 MiB with one vCPU. It checks reset x87/SSE data and control state, user register patterns across a returning syscall, zero state for a new process after exit and hardware CPL3 #UD, and exact frame recovery. Both guests verify FS/GS selector and base restoration. The `max` guest also verifies distinct nonzero bases through real FSGSBASE instructions and segment memory reads. The runner requires the correct feature status and QEMU exit 33 for both.
+
+Portable graphics and storage fixtures continue to run separately from guest tests. Run `cargo test --locked -p bnix-render -p bnix-gui-protocol -p bnix-gpt` and build those packages for `x86_64-unknown-none`. The portable results cover reference pixel composition, damage, frame negotiation and read-only GPT parsing.

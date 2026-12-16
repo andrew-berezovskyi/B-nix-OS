@@ -1,0 +1,34 @@
+# Agent 04 platform handoff
+
+## P-401 read-only GPT parser
+
+- Worktree `C:/Users/aa200/.codex/worktrees/team-platform/OS`, branch `codex/team-platform`, base `0d2d8b7`.
+- `crates/bnix-gpt` implements a dependency-free `no_std` parser. The two-phase API checks an explicitly described primary or backup header before exposing its entry read plan. It validates array size and CRC, rejects invalid or overlapping partition ranges and duplicate partition GUIDs, and exposes the complete immutable table only after validation.
+- Supports 512 through 4096 byte power-of-two logical sectors, 64-bit LBAs, at most 2048 entries and a 1 MiB array budget. CRC covers the declared entry bytes. Padding in the final block is outside that checksum. Partition range validation is allocation-free and quadratic in the bounded entry count.
+- Probe scope follows [UEFI GPT disk layout](https://uefi.org/specs/UEFI/2.10_A/05_GUID_Partition_Table_Format.html). A future storage owner must keep geometry and bytes tied to one device snapshot, validate the protective MBR as appropriate, and decide whether to require consistency between both copies or recover using one. No write path, repair policy, kernel block transport, or guest mount was added.
+
+## Evidence
+
+Ubuntu WSL2, Rust 1.88.0. The manifest was copied to a disposable standalone directory pending workspace registration by the integration lead.
+
+| Command | Result |
+| --- | --- |
+| `rustfmt --edition 2024 --check crates/bnix-gpt/src/lib.rs` | Exit 0 |
+| `cargo test --offline --manifest-path "$stage/Cargo.toml"` | Exit 0, 6 tests passed |
+| `cargo clippy --offline --manifest-path "$stage/Cargo.toml" --all-targets -- -D warnings` | Exit 0 |
+| `cargo build --offline --manifest-path "$stage/Cargo.toml" --target x86_64-unknown-none` | Exit 0 |
+| `sfdisk` on a disposable 16 MiB regular file, then a read-only Rust probe | Exit 0. Both copies reported LBAs `2048..=4095` and `4096..=8191`. |
+
+Local logs are `target/bnix/platform/p401-tests.log` and `target/bnix/platform/p401-interop.log`. The GPT tests include CRC, short metadata, oversized and overflowing declarations, primary/backup layouts, 512/4096 byte sectors, sparse entries, partitions above 32-bit LBAs, short arrays in the mandatory reserved space, array padding, duplicate GUIDs and overlapping extents. QEMU GPT integration remains unrun pending a native block reader.
+
+## P-402 portable block discovery
+
+- `crates/bnix-gpt/src/block.rs` defines sector geometry and exact-length reads against a caller-owned disk snapshot. The caller supplies header and entry buffers, and undersized buffers fail before the corresponding I/O.
+- Discovery validates both GPT copies. It returns matched metadata, or a degraded read-only result with the other copy's exact error. Two valid copies with inconsistent usable ranges, disk identity or entry contents fail closed.
+- WSL2 with Rust 1.88.0. Formatting, `cargo test --offline` (9 tests), strict host Clippy and `cargo build --offline --target x86_64-unknown-none` exited 0 with the same standalone-manifest method as P-401. A read-only adapter discovered both partitions on the independent `sfdisk` fixture and confirmed matching primary and backup metadata. Logs are `target/bnix/platform/p402-tests.log` and `target/bnix/platform/p402-interop.log`.
+- The first Clippy run rejected a one-element range assertion in a test. A separate host probe initially attempted direct comparison of values containing `std::io::Error`. The corrected assertions passed.
+- No native driver, PMBR validation, write or repair path exists. QEMU block discovery remains unrun. Use a stable device snapshot across discovery to prevent metadata races.
+
+## Next step
+
+Run this crate in workspace host CI during lead integration. After the M3 gate, add a real disposable VirtIO block test via the platform's block transport and verify valid GPT reads, damaged metadata, and device read failures in QEMU. Coordinate the protective MBR and mount policy before exposing parsed partitions to broader device discovery.

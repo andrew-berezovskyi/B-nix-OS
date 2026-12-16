@@ -1,5 +1,15 @@
 [workspace]
-members = ["crates/bnix-elf", "crates/bnix-initramfs", "crates/bnix-memory", "kernel", "userspace/init", "xtask"]
+members = [
+    "crates/bnix-elf",
+    "crates/bnix-gpt",
+    "crates/bnix-gui-protocol",
+    "crates/bnix-initramfs",
+    "crates/bnix-memory",
+    "crates/bnix-render",
+    "kernel",
+    "userspace/init",
+    "xtask",
+]
 resolver = "3"
 
 [profile.release]

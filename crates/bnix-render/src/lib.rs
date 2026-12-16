@@ -1,0 +1,186 @@
+//! Scalar composition for software-owned pixel buffers.
+#![no_std]
+#![forbid(unsafe_code)]
+
+pub mod damage;
+
+const PIXEL_BYTES: usize = 4;
+
+/// Byte order in memory. Both formats store 8-bit premultiplied color.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PixelFormat {
+    Rgba8888,
+    Bgra8888,
+}
+
+impl PixelFormat {
+    fn rgba(self, mut bytes: [u8; 4]) -> [u8; 4] {
+        if self == Self::Bgra8888 {
+            bytes.swap(0, 2);
+        }
+        bytes
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LayoutError {
+    Empty,
+    Stride,
+    Overflow,
+    ShortBuffer,
+}
+
+/// A non-owning buffer layout for 32-bit pixels. Stride is measured in bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Layout {
+    width: u32,
+    height: u32,
+    stride: usize,
+    required_bytes: usize,
+    format: PixelFormat,
+}
+
+impl Layout {
+    pub fn new(
+        width: u32,
+        height: u32,
+        stride: usize,
+        format: PixelFormat,
+    ) -> Result<Self, LayoutError> {
+        if width == 0 || height == 0 {
+            return Err(LayoutError::Empty);
+        }
+        let row_bytes = (width as usize)
+            .checked_mul(PIXEL_BYTES)
+            .ok_or(LayoutError::Overflow)?;
+        if stride < row_bytes {
+            return Err(LayoutError::Stride);
+        }
+        let required_bytes = (height as usize - 1)
+            .checked_mul(stride)
+            .and_then(|bytes| bytes.checked_add(row_bytes))
+            .ok_or(LayoutError::Overflow)?;
+        Ok(Self {
+            width,
+            height,
+            stride,
+            required_bytes,
+            format,
+        })
+    }
+
+    /// Visible pixels must fit. Padding after the last row is optional.
+    pub const fn required_bytes(self) -> usize {
+        self.required_bytes
+    }
+
+    fn offset(self, x: usize, y: usize) -> usize {
+        y * self.stride + x * PIXEL_BYTES
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Actual destination bounds covered by the clipped source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Coverage {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct Surface<'a> {
+    layout: Layout,
+    bytes: &'a [u8],
+}
+
+impl<'a> Surface<'a> {
+    pub fn new(layout: Layout, bytes: &'a [u8]) -> Result<Self, LayoutError> {
+        let bytes = bytes
+            .get(..layout.required_bytes())
+            .ok_or(LayoutError::ShortBuffer)?;
+        Ok(Self { layout, bytes })
+    }
+}
+
+pub struct SurfaceMut<'a> {
+    layout: Layout,
+    bytes: &'a mut [u8],
+}
+
+impl<'a> SurfaceMut<'a> {
+    pub fn new(layout: Layout, bytes: &'a mut [u8]) -> Result<Self, LayoutError> {
+        let bytes = bytes
+            .get_mut(..layout.required_bytes())
+            .ok_or(LayoutError::ShortBuffer)?;
+        Ok(Self { layout, bytes })
+    }
+
+    /// Composite source-over at the given signed position, clipped to the
+    /// destination and the supplied rectangle. Returns the processed bounds.
+    ///
+    /// Alpha math is integer and operates on stored samples without color
+    /// space conversion. Channels outside the premultiplied range are clamped
+    /// when read. A fully transparent source leaves destination bytes alone.
+    pub fn composite_over(
+        &mut self,
+        source: Surface<'_>,
+        x: i32,
+        y: i32,
+        clip: Rect,
+    ) -> Option<Coverage> {
+        let left = i64::from(x).max(i64::from(clip.x)).max(0);
+        let top = i64::from(y).max(i64::from(clip.y)).max(0);
+        let right = (i64::from(x) + i64::from(source.layout.width))
+            .min(i64::from(clip.x) + i64::from(clip.width))
+            .min(i64::from(self.layout.width));
+        let bottom = (i64::from(y) + i64::from(source.layout.height))
+            .min(i64::from(clip.y) + i64::from(clip.height))
+            .min(i64::from(self.layout.height));
+        if left >= right || top >= bottom {
+            return None;
+        }
+
+        let row_bytes = (right - left) as usize * PIXEL_BYTES;
+        let source_x = (left - i64::from(x)) as usize;
+        for row in top..bottom {
+            let src = source
+                .layout
+                .offset(source_x, (row - i64::from(y)) as usize);
+            let dst = self.layout.offset(left as usize, row as usize);
+            let src_pixels = source.bytes[src..src + row_bytes].as_chunks::<4>().0;
+            let dst_pixels = self.bytes[dst..dst + row_bytes].as_chunks_mut::<4>().0;
+
+            for (&src, dst) in src_pixels.iter().zip(dst_pixels) {
+                if src[3] == 0 {
+                    continue;
+                }
+                let src = source.layout.format.rgba(src);
+                let old = self.layout.format.rgba(*dst);
+                let inverse_alpha = 255 - u16::from(src[3]);
+                let out = core::array::from_fn(|channel| {
+                    let src = u16::from(src[channel].min(src[3]));
+                    let dst = u16::from(old[channel].min(old[3]));
+                    (src + (dst * inverse_alpha + 127) / 255) as u8
+                });
+                *dst = self.layout.format.rgba(out);
+            }
+        }
+        Some(Coverage {
+            x: left as u32,
+            y: top as u32,
+            width: (right - left) as u32,
+            height: (bottom - top) as u32,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

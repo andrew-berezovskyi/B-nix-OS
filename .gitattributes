@@ -1,2 +1,4 @@
 * text=auto eol=lf
 docs/BRANDING_SPEC.md -text !eol
+docs/M5_DESKTOP_SPEC.md -text !eol whitespace=-blank-at-eol,cr-at-eol
+docs/coordination/EXECUTION_PLAN.md -text !eol whitespace=-blank-at-eol,cr-at-eol

@@ -7,6 +7,14 @@ name = "bnix-elf"
 version = "0.1.0"
 
 [[package]]
+name = "bnix-gpt"
+version = "0.1.0"
+
+[[package]]
+name = "bnix-gui-protocol"
+version = "0.1.0"
+
+[[package]]
 name = "bnix-init"
 version = "0.1.0"
 
@@ -25,6 +33,10 @@ dependencies = [
 
 [[package]]
 name = "bnix-memory"
+version = "0.1.0"
+
+[[package]]
+name = "bnix-render"
 version = "0.1.0"
 
 [[package]]

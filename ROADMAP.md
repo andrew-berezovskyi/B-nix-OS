@@ -7,7 +7,7 @@
 | M2 | Physical and virtual memory, kernel heap |
 | M3 | Ring 3, native ELF64, scheduling, and init |
 | M4 | SMP, VFS, VirtIO, and persistent storage |
-| M5 | Graphical desktop |
+| M5 | Graphical desktop under the [approved desktop specification](docs/M5_DESKTOP_SPEC.md) |
 | M6 | Networking and secure web access |
 | M7 | Packages, store, and updates |
 | M8 | Installer and validated physical hardware |
@@ -15,8 +15,10 @@
 | M10 | SDK, development tools, and AI assistant |
 | M11 | Linux and Windows compatibility |
 
-M0 through M2 are verified in QEMU. M3 is in progress. Native init starts in Ring 3 from the verified read-only initramfs through the static ELF64 loader. The next slice is extended CPU-state isolation for scheduled processes. See the [kernel handoff](docs/RESUME_KERNEL.md) for the verification sequence.
+M0 through M2 are verified in QEMU. M3 is in progress. Native init starts in Ring 3, and synchronous user transitions isolate x87/SSE and FS/GS state. The next slice is timer-driven scheduling with resumable per-thread state. See the [kernel handoff](docs/RESUME_KERNEL.md) for the verification sequence.
 
 [Status and evidence](docs/STATUS.md) · [Acceptance criteria](docs/SPEC.md)
+
+[Parallel task board](docs/coordination/BOARD.md) · [Integration record](docs/coordination/INTEGRATION.md)
 
 The official website and final logo are published. See [branding status](docs/BRANDING_STATUS.md) and the [branding handoff](docs/RESUME_BRANDING.md) for release and OS integration work.

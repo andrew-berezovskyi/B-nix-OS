@@ -47,4 +47,6 @@ The private VM gate still exercises the older hardware boundary cases with indep
 
 The normal image opens `/sbin/init` from the validated Limine module through `bnix-initramfs`. `bnix-elf` validates the static executable before process frame allocation. The mapper fills initialized bytes, leaves BSS zero, applies final permissions, and constructs a guarded initial stack carrying arguments and environment. The kernel requires init to exit successfully and returns its pages before reporting readiness. See [ADR 010](DECISIONS.md#adr-010--static-elf64-and-the-native-startup-stack) and [ADR 011](DECISIONS.md#adr-011--read-only-initramfs-and-native-init).
 
-The Linux `xtask` validates the kernel ELF and QEMU's serial and exit status. The QEMU debug-exit device is confined to VM test profiles.
+The synchronous user transition keeps an aligned legacy FP/SIMD image and FS/GS bases on the guarded BSP stack. Returning syscalls preserve user state, and terminal transitions restore the BSP state. The [extended-state decision](DECISIONS.md#adr-012--eager-legacy-state-isolation-at-the-synchronous-ring-3-boundary) describes the feature policy and the boundary for future scheduling.
+
+The Linux `xtask` validates the kernel ELF and QEMU's serial and exit status. The QEMU debug-exit device is confined to VM test profiles. The freestanding GPT, renderer and GUI handshake libraries compile independently of the guest's current boot path. See the [team task board](coordination/BOARD.md) for their native integration dependencies.
