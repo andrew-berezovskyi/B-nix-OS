@@ -4,12 +4,15 @@ use core::arch::{asm, global_asm, x86_64::__cpuid};
 use core::cell::UnsafeCell;
 use core::mem::{offset_of, size_of};
 use core::ptr::{addr_of, addr_of_mut};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use crate::boot::mp::{Boot, MAX_CPUS};
 
 use super::exceptions::Gate;
 use super::paging;
+
+mod registry;
+use registry::Registry;
 
 global_asm!(include_str!("mp.S"));
 
@@ -18,18 +21,18 @@ const AP_COUNT: usize = MAX_CPUS - 1;
 const AP_RING3: bool = super::ap_ring3::ENABLED || super::ap_syscall::ENABLED;
 #[cfg(not(feature = "vm-test"))]
 const AP_RING3: bool = false;
-const STACKS_PER_AP: usize = 4 + AP_RING3 as usize;
+const STACKS_PER_AP: usize = 5;
 const PAGE_BYTES: usize = bnix_memory::FRAME_BYTES as usize;
 const STACK_BYTES: usize = 4 * PAGE_BYTES;
 const WORK_STEPS: u32 = 32;
 const WAIT_SPINS: usize = 20_000_000;
 const TSS_BYTES: usize = 104;
+const TSS_RSP0_OFFSET: usize = 4;
 const TSS_SELECTOR: u16 = 0x28;
 const READY: u32 = 1;
 const FAILED: u32 = 2;
-const SLOT_MASK: u64 = MAX_CPUS as u64 - 1;
-const _: () = assert!(MAX_CPUS == 8);
-static NATIVE_BSP: AtomicU64 = AtomicU64::new(0);
+static IDENTITIES: Registry<MAX_CPUS> = Registry::new();
+static NATIVE_BSP: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NativeCpuSlot(usize);
@@ -40,12 +43,12 @@ impl NativeCpuSlot {
     }
 }
 
-/// Native kernel context is enabled only on the verified BSP GDT. APs
-/// must register a separate descriptor identity before owning native work.
+/// Native kernel context is enabled only on the verified BSP GDT.
+/// AP registration does not grant access to the native scheduler.
 pub(crate) fn native_bsp_slot() -> Option<NativeCpuSlot> {
-    let identity = NATIVE_BSP.load(Ordering::Acquire);
-    if identity != 0 && current_gdtr().base == identity & !SLOT_MASK {
-        Some(NativeCpuSlot((identity & SLOT_MASK) as usize))
+    let slot = NATIVE_BSP.load(Ordering::Acquire);
+    if slot < MAX_CPUS && IDENTITIES.active(slot, current_gdtr().base) {
+        Some(NativeCpuSlot(slot))
     } else {
         None
     }
@@ -93,8 +96,8 @@ struct Cpu {
     work: AtomicU32,
     gdt: [u64; 7],
     tss: [u8; TSS_BYTES],
-    #[cfg(feature = "vm-test")]
     rsp0: u64,
+    topology_slot: usize,
 }
 
 impl Cpu {
@@ -109,8 +112,8 @@ impl Cpu {
             work: AtomicU32::new(0),
             gdt: [0; 7],
             tss: [0; TSS_BYTES],
-            #[cfg(feature = "vm-test")]
             rsp0: 0,
+            topology_slot: usize::MAX,
         }
     }
 }
@@ -164,18 +167,20 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
     let gdt = current_gdtr();
     let bsp_gdt = addr_of!(bnix_gdt).addr() as u64;
     if gdt.base != bsp_gdt
-        || bsp_gdt & SLOT_MASK != 0
+        || !bsp_gdt.is_multiple_of(8)
         || gdt.limit != (size_of::<[u64; 7]>() - 1) as u16
     {
         return Err("BSP final GDT is not installed");
     }
+    let bsp_slot = boot.bsp();
+    IDENTITIES
+        .reserve(bsp_slot, bsp_gdt)
+        .map_err(|_| "BSP descriptor reservation failed")?;
+    IDENTITIES
+        .confirm(bsp_slot, bsp_gdt)
+        .map_err(|_| "BSP descriptor confirmation failed")?;
     NATIVE_BSP
-        .compare_exchange(
-            0,
-            bsp_gdt | boot.bsp() as u64,
-            Ordering::Release,
-            Ordering::Relaxed,
-        )
+        .compare_exchange(usize::MAX, bsp_slot, Ordering::Release, Ordering::Relaxed)
         .map_err(|_| "native BSP identity already published")?;
     let idt = IDT.0.get();
     // SAFETY: No AP can observe the 32 entries until the BSP releases it. Any
@@ -228,7 +233,10 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
         let slot_state = unsafe { CPUS.0.get().cast::<Cpu>().add(ap_index) };
         let stack_tops = core::array::from_fn(|index| stacks[ap_index * STACKS_PER_AP + index].1);
         // SAFETY: Only this BSP writes this slot before publication, with IRQs off.
-        unsafe { provision(slot_state, idtr, stack_tops, root, lapic_id) };
+        let gdt = unsafe { provision(slot_state, idtr, stack_tops, root, lapic_id, slot) };
+        IDENTITIES
+            .reserve(slot, gdt)
+            .map_err(|_| "AP descriptor reservation failed")?;
         #[cfg(feature = "vm-test")]
         if super::ap_ring3::ENABLED && ap_index == 0 {
             super::ap_ring3::designate(lapic_id);
@@ -261,6 +269,13 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
     }
     let count = boot.cpus().len();
     let aps = count - 1;
+    let registered = IDENTITIES.active_count();
+    if registered != count || native_bsp_slot() != Some(NativeCpuSlot(bsp_slot)) {
+        return Err("final CPU registration disagrees with boot topology");
+    }
+    super::serial::line(format_args!(
+        "BNIX_CPU_REGISTRY_OK cpus={count} bsp_slot={bsp_slot} registered={registered} ap_rsp0={aps} native_owners=1"
+    ));
     super::serial::line(format_args!(
         "BNIX_SMP_ONLINE cpus={count} aps={aps} work={aps} guards={count}"
     ));
@@ -284,13 +299,13 @@ unsafe fn provision(
     stack_tops: [u64; STACKS_PER_AP],
     root: u64,
     lapic_id: u32,
-) {
-    let [boot, df, nmi, mc, ..] = stack_tops;
-    let rsp0 = stack_tops.get(4).copied().unwrap_or(boot);
+    topology_slot: usize,
+) -> u64 {
+    let [boot, df, nmi, mc, rsp0] = stack_tops;
     // SAFETY: The caller owns this aligned, writable, unlaunched slot.
     unsafe {
         let tss = addr_of_mut!((*cpu).tss).cast::<u8>();
-        for (offset, top) in [(4, rsp0), (36, df), (44, nmi), (52, mc)] {
+        for (offset, top) in [(TSS_RSP0_OFFSET, rsp0), (36, df), (44, nmi), (52, mc)] {
             tss.add(offset).cast::<u64>().write_unaligned(top);
         }
         tss.add(102).cast::<u16>().write_unaligned(TSS_BYTES as u16);
@@ -310,8 +325,8 @@ unsafe fn provision(
             base >> 32,
         ]);
         addr_of_mut!((*cpu).stack_top).write(boot);
-        #[cfg(feature = "vm-test")]
         addr_of_mut!((*cpu).rsp0).write(rsp0);
+        addr_of_mut!((*cpu).topology_slot).write(topology_slot);
         addr_of_mut!((*cpu).root).write(root);
         addr_of_mut!((*cpu).gdtr).write(DescriptorPointer {
             limit: (size_of::<[u64; 7]>() - 1) as u16,
@@ -319,6 +334,7 @@ unsafe fn provision(
         });
         addr_of_mut!((*cpu).idtr).write(idtr);
         addr_of_mut!((*cpu).lapic_id).write(lapic_id);
+        gdt.addr() as u64
     }
 }
 
@@ -342,7 +358,8 @@ fn local_xapic_id(bsp: bool) -> Option<u32> {
 extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
     // SAFETY: The assembly entry acquired its BSP-initialized slot via
     // Limine. This AP sees its own live, now hardware-loaded descriptors.
-    let (stack_top, root, lapic_id, gdtr, idtr, phase, work) = unsafe {
+    // The packed TSS contains a possibly unaligned RSP0 at its fixed offset.
+    let (stack_top, root, lapic_id, gdtr, idtr, phase, work, rsp0, tss_rsp0, topology_slot) = unsafe {
         (
             (*cpu).stack_top,
             (*cpu).root,
@@ -351,6 +368,13 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
             (*cpu).idtr,
             &*addr_of!((*cpu).phase),
             &*addr_of!((*cpu).work),
+            (*cpu).rsp0,
+            addr_of!((*cpu).tss)
+                .cast::<u8>()
+                .add(TSS_RSP0_OFFSET)
+                .cast::<u64>()
+                .read_unaligned(),
+            (*cpu).topology_slot,
         )
     };
     let stack_live = (stack_top - STACK_BYTES as u64..stack_top).contains(&paging::stack_pointer());
@@ -365,6 +389,8 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
         asm!("str {0:x}", out(reg) tr, options(nomem, nostack, preserves_flags));
     }
     let handoff_valid = stack_live
+        && rsp0.abs_diff(stack_top) >= STACK_BYTES as u64 + PAGE_BYTES as u64
+        && tss_rsp0 == rsp0
         && paging::interrupts_disabled()
         && local_xapic_id(false) == Some(lapic_id)
         && actual_gdtr.base == gdtr.base
@@ -379,6 +405,7 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
         && paging::root() == root
         && paging::protections_enabled()
         && paging::interrupts_disabled()
+        && IDENTITIES.confirm(topology_slot, actual_gdtr.base).is_ok()
     {
         for _ in 0..WORK_STEPS {
             work.fetch_add(1, Ordering::Relaxed);
@@ -386,11 +413,9 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
         phase.store(READY, Ordering::Release);
         #[cfg(feature = "vm-test")]
         if super::ap_syscall::ENABLED {
-            // SAFETY: The current AP owns its verified TSS and guarded RSP0.
-            super::ap_syscall::run_ap(lapic_id, root, unsafe { (*cpu).rsp0 });
+            super::ap_syscall::run_ap(lapic_id, root, rsp0);
         } else if AP_RING3 {
-            // SAFETY: This CPU's descriptors and independent guarded RSP0 are live.
-            super::ap_ring3::run_ap(lapic_id, root, unsafe { (*cpu).rsp0 });
+            super::ap_ring3::run_ap(lapic_id, root, rsp0);
         }
         #[cfg(feature = "vm-test")]
         if super::ap_wake::ENABLED {
