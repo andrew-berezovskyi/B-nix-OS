@@ -120,6 +120,8 @@ When QEMU closes the QMP socket before acknowledging a fully sent `device_add`, 
 
 `cargo xtask test --suite ap-stress` repeats the AP handoff at 2, 4 and 8 vCPUs on both CPU models. It rotates through all available APs and checks an independent FS-relative TLS input and live XMM0 witness for each of two native jobs per AP. Both the AP transaction and kernel-only cleanup must complete before the BSP reclaims either process root.
 
+`cargo xtask test --suite ap-wake` verifies two fixed-vector IPIs per target AP on `qemu64` and `max` with 2, 4 and 8 vCPUs. The first request is visible in the local APIC IRR before interrupt enable. Both requests require an actual hardware return RIP after HLT, EOI, ordered payload acknowledgement and restored masked IF.
+
 `cargo xtask test --suite virtio-fat32` builds a disposable 36 MiB GPT/ESP image with a fragmented 1,101-byte short-name file. One real guest compares every byte and checks the unused output tail. The other rejects an inconsistent mirrored FAT entry before copying any payload. Both guests verify reset, PCI decode, BAR restoration, scoped MMIO teardown and frame recovery.
 
 The `smp` suite runs the common boot image at 1, 2 and 4 vCPUs on both `qemu64` and `max`, with 256 MiB and private OVMF VARS for each case. It requires one exact pre-readiness summary with the advertised CPU count, the matching number of completed AP workloads and guarded primary stacks, followed by QEMU exit 33. The guest checks each AP's LAPIC ID, stack, descriptors, active CR3 and interrupt state before counting it.
