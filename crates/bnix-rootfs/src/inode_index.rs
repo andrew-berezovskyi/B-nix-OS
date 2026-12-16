@@ -129,6 +129,14 @@ impl<'a> Index<'a> {
         None
     }
 
+    /// Iterate the validated entries in increasing inode order.
+    pub fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
+        self.records.chunks_exact(RECORD).map(|record| Entry {
+            inode: NonZeroU64::new(read_u64(&record[..8])).unwrap(),
+            metadata_lba: read_u64(&record[8..]),
+        })
+    }
+
     pub fn bounds(&self) -> Option<(NonZeroU64, NonZeroU64)> {
         let last = self.records.len().checked_sub(RECORD)?;
         Some((
