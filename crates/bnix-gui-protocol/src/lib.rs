@@ -4,6 +4,7 @@
 
 pub mod damage;
 pub mod input;
+pub mod input_router;
 pub mod surface;
 pub mod surface_registry;
 
