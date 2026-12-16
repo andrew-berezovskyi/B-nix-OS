@@ -115,3 +115,71 @@ fn rejects_malformed_table_or_root_entry_array() {
         Err(Error::Address)
     ));
 }
+
+fn madt(records: &[u8]) -> Vec<u8> {
+    let mut body = Vec::from(0xfee0_0000u32.to_le_bytes());
+    body.extend(1u32.to_le_bytes());
+    body.extend_from_slice(records);
+    sdt(b"APIC", &body)
+}
+
+#[test]
+fn madt_decodes_controller_records_and_64_bit_override() {
+    let entries: &[&[u8]] = &[
+        &[0, 8, 7, 2, 1, 0, 0, 0],
+        &[1, 12, 4, 0, 0, 0, 0xc0, 0xfe, 0x18, 0, 0, 0],
+        &[2, 10, 0, 1, 9, 0, 0, 0, 0x0f, 0],
+        &[9, 16, 0, 0, 1, 1, 0, 0, 2, 0, 0, 0, 9, 0, 0, 0],
+        &[5, 12, 0, 0, 0, 0x10, 0, 0, 1, 0, 0, 0],
+        &[0xfe, 2],
+    ];
+    let bytes = madt(&entries.concat());
+    let table = Madt::parse(Table::parse(&bytes).unwrap()).unwrap();
+    assert!(table.has_legacy_pic());
+    assert_eq!(table.local_apic_address(), 0x1_0000_1000);
+    use InterruptController::*;
+    assert!(table.records().eq([
+        LocalApic {
+            uid: 7,
+            id: 2,
+            flags: 1
+        },
+        IoApic {
+            id: 4,
+            address: 0xfec0_0000,
+            gsi_base: 24
+        },
+        IrqOverride {
+            bus: 0,
+            source: 1,
+            gsi: 9,
+            flags: 15
+        },
+        LocalX2Apic {
+            uid: 9,
+            id: 257,
+            flags: 2
+        },
+        LocalApicAddress(0x1_0000_1000),
+        Other(0xfe),
+    ]));
+}
+
+#[test]
+fn madt_rejects_zero_length_truncation_duplicates_and_record_budget() {
+    let override_entry = [5, 12, 0, 0, 0, 0, 0xe0, 0xfe, 0, 0, 0, 0];
+    let duplicate = [override_entry, override_entry].concat();
+    let excessive = [0xfe, 2].repeat(MAX_MADT_RECORDS + 1);
+    for (bytes, error) in [
+        (&[0xfe, 0][..], Error::Length),
+        (&[2, 5, 0, 0, 0], Error::Length),
+        (&[9, 16, 0, 0], Error::Truncated),
+        (&duplicate, Error::Duplicate),
+        (&excessive, Error::Length),
+    ] {
+        let invalid = madt(bytes);
+        assert!(
+            matches!(Madt::parse(Table::parse(&invalid).unwrap()), Err(found) if found == error)
+        );
+    }
+}

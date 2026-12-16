@@ -3,6 +3,10 @@
 
 //! Bounded ACPI firmware table decoding. Callers control physical mappings.
 
+mod madt;
+
+pub use madt::{InterruptController, MAX_MADT_RECORDS, Madt};
+
 pub const MAX_RSDP_BYTES: usize = 4096;
 pub const SDT_HEADER_BYTES: usize = 36;
 pub const MAX_SDT_BYTES: usize = 1024 * 1024;
@@ -16,6 +20,7 @@ pub enum Error {
     Checksum,
     Revision,
     Address,
+    Duplicate,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
