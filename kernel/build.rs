@@ -19,7 +19,11 @@ fn main() {
     println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_FAULT_TEST");
     println!("cargo:rustc-check-cfg=cfg(bnix_ap_elf_timer)");
     println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_TIMER_TEST");
-    if env::var_os("BNIX_AP_ELF_TIMER_TEST").as_deref() == Some(std::ffi::OsStr::new("1")) {
+    println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_DETACH_TEST");
+    if ["BNIX_AP_ELF_TIMER_TEST", "BNIX_AP_ELF_DETACH_TEST"]
+        .iter()
+        .any(|key| env::var_os(key).as_deref() == Some(std::ffi::OsStr::new("1")))
+    {
         println!("cargo:rustc-cfg=bnix_ap_elf_timer");
         build_probe("ap-timer-probe", "bnix_ap_timer_probe");
     }
