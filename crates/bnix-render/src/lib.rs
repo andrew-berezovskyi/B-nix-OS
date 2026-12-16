@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod damage;
+
 const PIXEL_BYTES: usize = 4;
 
 /// Byte order in memory. Both formats store 8-bit premultiplied color.
