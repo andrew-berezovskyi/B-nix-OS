@@ -2,6 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod damage;
 pub mod surface;
 
 const MAGIC: [u8; 4] = *b"BNXG";

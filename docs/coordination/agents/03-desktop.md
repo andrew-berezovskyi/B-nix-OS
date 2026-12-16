@@ -55,3 +55,11 @@ The desktop branch fast-forwarded to `a932d6e` before this slice. Experimental o
 On WSL2 with pinned Rust 1.88.0, `cargo test --locked --offline -p bnix-gui-protocol` passed eight tests. Rustfmt, strict Clippy for host and bare metal, and `cargo build --locked --offline -p bnix-gui-protocol --target x86_64-unknown-none` exited 0. See `target/desktop-d504/validation.log`. This slice does not map backing storage or establish peer authority.
 
 Next, validate bounded per-surface damage rectangles in a separate experimental payload.
+
+## D-505 bounded GUI damage framing
+
+This checkpoint follows `8198aeb`. Experimental opcode 4 carries LE u16 count, zero LE u16 reserved, and exactly count records containing LE u32 x, y, width and height. The reader applies caller and protocol caps (32 rectangles, 532 total bytes). Each rectangle has nonzero size and must fit within a validated surface. Out-of-bounds wire geometry is rejected before use. Internal renderer clipping for layout and output damage remains separate. Encoding writes one complete frame to a caller-owned slice without allocating or changing unused bytes.
+
+On WSL2 with pinned Rust 1.88.0, `cargo test --locked --offline -p bnix-gui-protocol -p bnix-render` passed 22 host tests, including four new damage frame cases. Rustfmt, strict Clippy for host and bare metal, and the freestanding protocol build exited 0. See `target/desktop-d505/validation.log`. Native IPC and display execution were not run.
+
+A further independent slice could establish a pure, host-tested Silver Birch theme token model and contrast assertions while display and native IPC prerequisites mature.
