@@ -6,6 +6,8 @@ use core::num::NonZeroU64;
 
 use crate::{FIRST_ROOT_LBA, file::Credentials, space::Extent};
 
+pub mod child;
+
 const MAGIC: &[u8; 8] = b"BNIXVOL0";
 const HEADER: usize = 48;
 const RECORD: usize = 16;

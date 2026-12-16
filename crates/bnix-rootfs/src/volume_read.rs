@@ -14,6 +14,9 @@ use crate::{
     volume,
 };
 
+mod path;
+pub use path::{MAX_PATH_DEPTH, PathRequest, PathScratch};
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error<E> {
     Recovery(RecoveryError<E>),
@@ -38,6 +41,10 @@ pub enum Error<E> {
     Denied,
     Missing,
     NotFile,
+    NotDirectory,
+    InvalidPath,
+    DirectoryInode(volume::Error),
+    DirectoryCycle,
     IndexOrder,
     BadReference,
     Budget,

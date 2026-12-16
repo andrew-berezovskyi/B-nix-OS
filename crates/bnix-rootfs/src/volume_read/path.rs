@@ -1,0 +1,256 @@
+//! Traverse a bounded canonical path through the stable inode index.
+
+use core::num::NonZeroU32;
+
+use super::{
+    BlockDevice, Credentials, Error, Extent, Kind, Limits, Reader, directory_read, file, inode,
+    inode_index, read_sector, volume,
+};
+use crate::directory::validate_name;
+
+pub const MAX_PATH_DEPTH: usize = 8;
+const MAX_DIRECTORY_BLOCKS: u32 = 4096;
+const MAX_INDEX_BLOCKS: u32 = 256;
+const MAX_INDEX_ENTRIES: usize = 4096;
+
+pub struct PathRequest<'a> {
+    pub credentials: Credentials,
+    /// Canonical slash-separated path relative to this volume's root.
+    pub path: &'a str,
+    pub offset: u64,
+}
+
+pub struct PathScratch<'a> {
+    /// Holds the leaf extents for all visited directories for alias checks.
+    pub extents: &'a mut [Extent],
+    /// Holds all validated inode index entries read by this request.
+    pub index: &'a mut [Option<inode_index::Entry>],
+    pub sector: &'a mut [u8],
+    pub inode: &'a mut [u8],
+}
+
+impl<D: BlockDevice> Reader<'_, '_, D> {
+    /// Traverse at most eight components and read the final regular file.
+    /// The directory and index block budgets are cumulative per request.
+    /// A child inode must be read to authorize traversal, and its leaves
+    /// are only read after search permission succeeds.
+    /// Discard output on data I/O errors.
+    pub fn read_path(
+        &mut self,
+        request: PathRequest<'_>,
+        output: &mut [u8],
+        scratch: PathScratch<'_>,
+        limits: Limits,
+    ) -> Result<usize, Error<D::Error>> {
+        let component_count = validate_path(request.path).ok_or(Error::InvalidPath)?;
+        let mut directory = self.root.directory;
+        if !directory.searchable(request.credentials) {
+            return Err(Error::Denied);
+        }
+        let mut ancestors = [directory.inode; MAX_PATH_DEPTH];
+        let mut directory_budget = limits.directory_blocks.get().min(MAX_DIRECTORY_BLOCKS);
+        let mut first_leaf = 0;
+        let root_leaves = self.root.directory_extents();
+        let mut claimed_count = root_leaves.len();
+        let PathScratch {
+            extents,
+            index,
+            sector,
+            inode: inode_sector,
+        } = scratch;
+        let root_extents = extents.get_mut(..claimed_count).ok_or(Error::ScratchSize)?;
+        for (destination, extent) in root_extents.iter_mut().zip(root_leaves) {
+            *destination = extent;
+        }
+        let inode_sector = inode_sector
+            .get_mut(..self.geometry.block_bytes() as usize)
+            .ok_or(Error::ScratchSize)?;
+
+        let mut index_len = 0;
+        for (depth, component) in request.path.split('/').enumerate() {
+            let leaves = &extents[first_leaf..claimed_count];
+            let entry = lookup(
+                self.device,
+                directory,
+                leaves,
+                &mut directory_budget,
+                component,
+                sector,
+            )?;
+            let final_component = depth + 1 == component_count;
+            match (final_component, entry.kind) {
+                (true, Kind::Directory) => return Err(Error::NotFile),
+                (false, Kind::File) => return Err(Error::NotDirectory),
+                _ => {}
+            }
+            if ancestors[..=depth].contains(&entry.inode) {
+                return Err(Error::DirectoryCycle);
+            }
+            if depth == 0 {
+                index_len = self.load_path_index(index, sector, limits.index_blocks)?;
+            }
+            let index = &index[..index_len];
+            let position = index
+                .binary_search_by_key(&entry.inode, |record| record.unwrap().inode)
+                .map_err(|_| Error::BadReference)?;
+            let location = index[position].unwrap().metadata_lba;
+            read_sector(self.device, self.geometry, location, inode_sector)?;
+
+            if final_component {
+                let inode = inode::Inode::parse(self.geometry, location, inode_sector)
+                    .map_err(Error::Inode)?;
+                if inode.metadata().inode != entry.inode
+                    || inode.extents().any(|extent| {
+                        self.path_range_overlaps(extent, &extents[..claimed_count], index)
+                    })
+                {
+                    return Err(Error::BadReference);
+                }
+                return file::read_at(
+                    self.device,
+                    &inode,
+                    request.credentials,
+                    request.offset,
+                    output,
+                    sector,
+                    limits.data_transfer,
+                )
+                .map_err(Error::File);
+            }
+
+            let child = volume::child::Child::parse(self.geometry, location, inode_sector)
+                .map_err(Error::DirectoryInode)?;
+            if child.metadata.directory.inode != entry.inode
+                || child.metadata.parent != directory.inode
+            {
+                return Err(Error::BadReference);
+            }
+            directory = child.metadata.directory;
+            if !directory.searchable(request.credentials) {
+                return Err(Error::Denied);
+            }
+            let (claimed, available) = extents.split_at_mut(claimed_count);
+            let leaves = child.leaf_extents();
+            let next = available
+                .get_mut(..leaves.len())
+                .ok_or(Error::ScratchSize)?;
+            for (destination, extent) in next.iter_mut().zip(leaves) {
+                if self.path_range_overlaps(extent, claimed, index) {
+                    return Err(Error::BadReference);
+                }
+                *destination = extent;
+            }
+            ancestors[depth + 1] = directory.inode;
+            first_leaf = claimed_count;
+            claimed_count += next.len();
+        }
+        Err(Error::InvalidPath)
+    }
+
+    fn load_path_index(
+        &mut self,
+        records: &mut [Option<inode_index::Entry>],
+        sector: &mut [u8],
+        budget: NonZeroU32,
+    ) -> Result<usize, Error<D::Error>> {
+        let mut previous = None;
+        let mut remaining = budget.get().min(MAX_INDEX_BLOCKS);
+        let mut used = 0;
+        for lba in self
+            .root
+            .index_extents()
+            .flat_map(|extent| extent.start..extent.end)
+        {
+            remaining = remaining.checked_sub(1).ok_or(Error::Budget)?;
+            read_sector(self.device, self.geometry, lba, sector)?;
+            let page =
+                inode_index::Index::parse(self.geometry, lba, sector).map_err(Error::Index)?;
+            for record in page.entries() {
+                if previous.is_some_and(|prior| prior >= record.inode) {
+                    return Err(Error::IndexOrder);
+                }
+                if record.inode == self.root.directory.inode
+                    || self.overlaps_structure(Extent {
+                        start: record.metadata_lba,
+                        end: record.metadata_lba + 1,
+                    })
+                {
+                    return Err(Error::BadReference);
+                }
+                if used == MAX_INDEX_ENTRIES {
+                    return Err(Error::Budget);
+                }
+                *records.get_mut(used).ok_or(Error::ScratchSize)? = Some(record);
+                used += 1;
+                previous = Some(record.inode);
+            }
+        }
+        // The populated prefix contains only initialized entries. Check
+        // duplicate physical locations across all pages, then restore ID order.
+        let selected = &mut records[..used];
+        selected.sort_unstable_by_key(|record| record.unwrap().metadata_lba);
+        if selected
+            .windows(2)
+            .any(|pair| pair[0].unwrap().metadata_lba == pair[1].unwrap().metadata_lba)
+        {
+            return Err(Error::BadReference);
+        }
+        selected.sort_unstable_by_key(|record| record.unwrap().inode);
+        Ok(used)
+    }
+
+    fn path_range_overlaps(
+        &self,
+        extent: Extent,
+        claimed: &[Extent],
+        index: &[Option<inode_index::Entry>],
+    ) -> bool {
+        self.overlaps_structure(extent)
+            || claimed
+                .iter()
+                .any(|part| extent.start < part.end && part.start < extent.end)
+            || index
+                .iter()
+                .any(|record| (extent.start..extent.end).contains(&record.unwrap().metadata_lba))
+    }
+}
+
+fn validate_path(path: &str) -> Option<usize> {
+    let max_bytes = usize::from(u8::MAX) * MAX_PATH_DEPTH + MAX_PATH_DEPTH - 1;
+    if path.len() > max_bytes {
+        return None;
+    }
+    let mut depth = 0;
+    for component in path.split('/') {
+        depth += 1;
+        if depth > MAX_PATH_DEPTH || validate_name(component).is_err() {
+            return None;
+        }
+    }
+    Some(depth)
+}
+
+fn lookup<D: BlockDevice>(
+    device: &mut D,
+    directory: volume::RootDirectory,
+    leaves: &[Extent],
+    remaining: &mut u32,
+    name: &str,
+    sector: &mut [u8],
+) -> Result<directory_read::InodeRef, Error<D::Error>> {
+    let blocks = leaves
+        .iter()
+        .try_fold(0_u32, |total, extent| {
+            total.checked_add(u32::try_from(extent.end - extent.start).ok()?)
+        })
+        .ok_or(Error::Budget)?;
+    *remaining = remaining.checked_sub(blocks).ok_or(Error::Budget)?;
+    // An empty directory needs no reads and has no entries.
+    let budget = NonZeroU32::new(blocks).ok_or(Error::Missing)?;
+    directory_read::lookup(device, directory.inode, leaves, budget, name, sector)
+        .map_err(Error::Directory)?
+        .ok_or(Error::Missing)
+}
+
+#[cfg(test)]
+mod tests;

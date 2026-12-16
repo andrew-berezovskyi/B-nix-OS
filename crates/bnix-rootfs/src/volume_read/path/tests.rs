@@ -1,0 +1,363 @@
+extern crate std;
+
+use super::*;
+use crate::{
+    Checkpoint, directory,
+    volume::{RootDirectory, child},
+};
+use bnix_gpt::Geometry;
+use bnix_initramfs::crc32;
+use core::{num::NonZeroU64, ops::Range};
+use std::vec::Vec;
+
+const LBS: usize = 512;
+const VOLUME: [u8; 16] = [7; 16];
+const ALLOWED: Credentials = Credentials {
+    uid: 1003,
+    gid: 2002,
+};
+const UNCHANGED: [u8; 12] = [0x23; 12];
+const NAME: &str = "docs/notes/report";
+
+struct Disk {
+    data: [[u8; LBS]; 32],
+    reads: Vec<u64>,
+}
+
+impl BlockDevice for Disk {
+    type Error = ();
+
+    fn geometry(&self) -> Geometry {
+        Geometry::new(LBS as u32, self.data.len() as u64).unwrap()
+    }
+
+    fn read_blocks(&mut self, lbas: Range<u64>, bytes: &mut [u8]) -> Result<usize, ()> {
+        assert_eq!(lbas.end - lbas.start, 1);
+        self.reads.push(lbas.start);
+        bytes.copy_from_slice(&self.data[lbas.start as usize]);
+        Ok(bytes.len())
+    }
+}
+
+fn id(number: u64) -> NonZeroU64 {
+    NonZeroU64::new(number).unwrap()
+}
+
+fn extent(block: u64) -> Extent {
+    Extent {
+        start: block,
+        end: block + 1,
+    }
+}
+
+fn directory_identity(inode: u64, mode: u16) -> RootDirectory {
+    RootDirectory {
+        inode: id(inode),
+        uid: 1001,
+        gid: 2002,
+        mode,
+    }
+}
+
+fn name(inode: u64, kind: Kind, name: &str) -> directory::Entry<'_> {
+    directory::Entry {
+        inode: id(inode),
+        kind,
+        name,
+    }
+}
+
+fn index_entry(inode: u64, metadata_lba: u64) -> inode_index::Entry {
+    inode_index::Entry {
+        inode: id(inode),
+        metadata_lba,
+    }
+}
+
+fn child_metadata(inode: u64, parent: u64, mode: u16) -> child::Metadata {
+    child::Metadata {
+        directory: directory_identity(inode, mode),
+        parent: id(parent),
+    }
+}
+
+impl Disk {
+    fn set_child(&mut self, lba: u64, metadata: child::Metadata, leaf: u64) {
+        child::encode(
+            self.geometry(),
+            lba,
+            metadata,
+            &[extent(leaf)],
+            &mut self.data[lba as usize],
+        )
+        .unwrap();
+    }
+
+    fn set_file(&mut self, first: u64) {
+        inode::encode(
+            self.geometry(),
+            11,
+            inode::Metadata {
+                inode: id(4),
+                len_bytes: 600,
+                uid: 1001,
+                gid: 2002,
+                mode: 0o440,
+            },
+            &[extent(first), extent(14)],
+            &mut self.data[11],
+        )
+        .unwrap();
+    }
+
+    fn update_index(&mut self, records: &[inode_index::Entry]) {
+        inode_index::encode(self.geometry(), 6, records, &mut self.data[6]).unwrap();
+    }
+
+    fn leaf(&mut self, lba: usize, inode: u64, entry: directory::Entry<'_>) {
+        directory::encode(id(inode), &[entry], &mut self.data[lba]).unwrap();
+    }
+}
+
+fn disk() -> Disk {
+    let mut disk = Disk {
+        data: [[0; LBS]; 32],
+        reads: Vec::new(),
+    };
+    let geometry = disk.geometry();
+    for (slot, generation, root_lba) in [(0, 7, 2), (1, 12, 3)] {
+        volume::encode(
+            geometry,
+            root_lba,
+            directory_identity(1, 0o710),
+            &[extent(4)],
+            &[Extent { start: 5, end: 7 }],
+            &mut disk.data[root_lba as usize],
+        )
+        .unwrap();
+        let checkpoint = Checkpoint {
+            volume: VOLUME,
+            generation: id(generation),
+            root_lba,
+            root_checksum: crc32(&disk.data[root_lba as usize]),
+        };
+        checkpoint.encode(geometry, &mut disk.data[slot]).unwrap();
+    }
+    disk.leaf(4, 1, name(2, Kind::Directory, "docs"));
+    inode_index::encode(geometry, 5, &[index_entry(2, 7)], &mut disk.data[5]).unwrap();
+    disk.update_index(&[index_entry(3, 9), index_entry(4, 11), index_entry(5, 13)]);
+    disk.set_child(7, child_metadata(2, 1, 0o710), 8);
+    disk.leaf(8, 2, name(3, Kind::Directory, "notes"));
+    disk.set_child(9, child_metadata(3, 2, 0o710), 10);
+    disk.leaf(10, 3, name(4, Kind::File, "report"));
+    disk.set_file(15);
+    disk.data[15].fill(0x33);
+    disk.data[14].fill(0xb7);
+    disk
+}
+
+fn read(
+    disk: &mut Disk,
+    pathname: &str,
+    credentials: Credentials,
+    blocks: (u32, u32),
+) -> (Result<usize, Error<()>>, [u8; 12]) {
+    let mut root = [0; LBS];
+    let mut reader = Reader::open(disk, VOLUME, &mut root).unwrap();
+    reader.device.reads.clear();
+    let mut output = UNCHANGED;
+    let result = reader.read_path(
+        PathRequest {
+            credentials,
+            path: pathname,
+            offset: 510,
+        },
+        &mut output,
+        PathScratch {
+            extents: &mut [Extent { start: 0, end: 0 }; 3],
+            index: &mut [None; 4],
+            sector: &mut [0; LBS],
+            inode: &mut [0; LBS],
+        },
+        Limits {
+            directory_blocks: NonZeroU32::new(blocks.0).unwrap(),
+            index_blocks: NonZeroU32::new(blocks.1).unwrap(),
+            data_transfer: NonZeroU32::MIN,
+        },
+    );
+    (result, output)
+}
+
+fn denied(
+    disk: &mut Disk,
+    path: &str,
+    credentials: Credentials,
+    budget: (u32, u32),
+    error: Error<()>,
+    observed: &[u64],
+) {
+    assert_eq!(
+        read(disk, path, credentials, budget),
+        (Err(error), UNCHANGED)
+    );
+    assert_eq!(disk.reads, observed);
+}
+
+#[test]
+fn nested_read_has_one_index_pass_and_two_ordered_fragments() {
+    let mut disk = disk();
+    let (result, output) = read(&mut disk, NAME, ALLOWED, (3, 2));
+    assert_eq!(result, Ok(12));
+    assert_eq!(output[..2], [0x33; 2]);
+    assert_eq!(output[2..], [0xb7; 10]);
+    assert_eq!(disk.reads, [4, 5, 6, 7, 8, 9, 10, 11, 15, 14]);
+}
+
+#[test]
+fn rejects_noncanonical_paths_and_unsearchable_directories_before_their_leaves() {
+    let mut disk = disk();
+    for path in [
+        "",
+        "/docs",
+        "docs/",
+        "docs//report",
+        "docs/./report",
+        "docs/../report",
+        "docs/\u{7f}",
+        "a/a/a/a/a/a/a/a/a",
+    ] {
+        denied(&mut disk, path, ALLOWED, (3, 2), Error::InvalidPath, &[]);
+    }
+    let no_group = Credentials {
+        uid: 1003,
+        gid: 1001,
+    };
+    denied(&mut disk, NAME, no_group, (3, 2), Error::Denied, &[]);
+    disk.set_child(7, child_metadata(2, 1, 0o700), 8);
+    denied(
+        &mut disk,
+        NAME,
+        ALLOWED,
+        (3, 2),
+        Error::Denied,
+        &[4, 5, 6, 7],
+    );
+}
+
+#[test]
+fn rejects_cross_parent_repeated_ancestor_and_self_parent_metadata() {
+    let mut disk = disk();
+    disk.set_child(9, child_metadata(3, 1, 0o710), 10);
+    denied(
+        &mut disk,
+        NAME,
+        ALLOWED,
+        (3, 2),
+        Error::BadReference,
+        &[4, 5, 6, 7, 8, 9],
+    );
+
+    disk.leaf(8, 2, name(1, Kind::Directory, "notes"));
+    denied(
+        &mut disk,
+        NAME,
+        ALLOWED,
+        (3, 2),
+        Error::DirectoryCycle,
+        &[4, 5, 6, 7, 8],
+    );
+
+    disk.leaf(8, 2, name(3, Kind::Directory, "notes"));
+    disk.set_child(9, child_metadata(3, 2, 0o710), 10);
+    disk.data[9][40..48].copy_from_slice(&3_u64.to_le_bytes());
+    let crc = crc32(&disk.data[9][..72]);
+    disk.data[9][72..76].copy_from_slice(&crc.to_le_bytes());
+    denied(
+        &mut disk,
+        NAME,
+        ALLOWED,
+        (3, 2),
+        Error::DirectoryInode(volume::Error::Identity),
+        &[4, 5, 6, 7, 8, 9],
+    );
+}
+
+#[test]
+fn rejects_mismatched_types_and_corrupt_child_metadata() {
+    let mut disk = disk();
+    disk.leaf(4, 1, name(2, Kind::File, "docs"));
+    denied(&mut disk, NAME, ALLOWED, (3, 2), Error::NotDirectory, &[4]);
+    disk.leaf(4, 1, name(4, Kind::Directory, "docs"));
+    denied(
+        &mut disk,
+        NAME,
+        ALLOWED,
+        (3, 2),
+        Error::DirectoryInode(volume::Error::Header),
+        &[4, 5, 6, 11],
+    );
+    disk.leaf(4, 1, name(2, Kind::Directory, "docs"));
+    disk.data[7][48] ^= 1;
+    denied(
+        &mut disk,
+        NAME,
+        ALLOWED,
+        (3, 2),
+        Error::DirectoryInode(volume::Error::Checksum),
+        &[4, 5, 6, 7],
+    );
+}
+
+#[test]
+fn rejects_aliases_between_index_pages_and_in_path_allocations() {
+    let mut disk = disk();
+    disk.update_index(&[index_entry(3, 7), index_entry(4, 11)]);
+    denied(
+        &mut disk,
+        NAME,
+        ALLOWED,
+        (3, 2),
+        Error::BadReference,
+        &[4, 5, 6],
+    );
+
+    disk.update_index(&[index_entry(3, 9), index_entry(4, 11), index_entry(5, 13)]);
+    for alias in [2, 3, 4, 5, 8, 13] {
+        disk.set_child(9, child_metadata(3, 2, 0o710), alias);
+        denied(
+            &mut disk,
+            NAME,
+            ALLOWED,
+            (3, 2),
+            Error::BadReference,
+            &[4, 5, 6, 7, 8, 9],
+        );
+    }
+    disk.set_child(9, child_metadata(3, 2, 0o710), 10);
+    for alias in [2, 3, 5, 8, 10, 13] {
+        disk.set_file(alias);
+        denied(
+            &mut disk,
+            NAME,
+            ALLOWED,
+            (3, 2),
+            Error::BadReference,
+            &[4, 5, 6, 7, 8, 9, 10, 11],
+        );
+    }
+}
+
+#[test]
+fn bounded_index_and_leaf_budgets_are_cumulative_per_request() {
+    let mut disk = disk();
+    denied(&mut disk, NAME, ALLOWED, (3, 1), Error::Budget, &[4, 5]);
+    denied(
+        &mut disk,
+        NAME,
+        ALLOWED,
+        (2, 2),
+        Error::Budget,
+        &[4, 5, 6, 7, 8, 9],
+    );
+    denied(&mut disk, "absent", ALLOWED, (3, 2), Error::Missing, &[4]);
+}
