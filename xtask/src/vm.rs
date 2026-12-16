@@ -13,6 +13,7 @@ mod lifecycle;
 pub(crate) mod production;
 mod sleep;
 mod spawn;
+mod spawn_args;
 mod wait;
 mod wakeup;
 
@@ -40,7 +41,7 @@ pub enum Profile {
     Lifecycle { hardened: bool, syscall: bool },
     ConsoleRead { hardened: bool },
     Ipc { hardened: bool },
-    Spawn { hardened: bool },
+    Spawn { hardened: bool, args: bool },
 }
 
 impl Profile {
@@ -66,7 +67,8 @@ impl Profile {
             Self::Lifecycle { syscall: true, .. } => "wait",
             Self::ConsoleRead { .. } => "console-read",
             Self::Ipc { .. } => "ipc",
-            Self::Spawn { .. } => "spawn",
+            Self::Spawn { args: false, .. } => "spawn",
+            Self::Spawn { args: true, .. } => "spawn-args",
         }
     }
 
@@ -116,6 +118,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_CONSOLE_READ_TEST")
         .env_remove("BNIX_IPC_TEST")
         .env_remove("BNIX_SPAWN_TEST")
+        .env_remove("BNIX_SPAWN_ARGS_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
@@ -179,8 +182,15 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     if matches!(profile, Profile::Ipc { .. }) {
         cargo.env("BNIX_IPC_TEST", "1");
     }
-    if matches!(profile, Profile::Spawn { .. }) {
-        cargo.env("BNIX_SPAWN_TEST", "1");
+    if let Profile::Spawn { args, .. } = profile {
+        cargo.env(
+            if args {
+                "BNIX_SPAWN_ARGS_TEST"
+            } else {
+                "BNIX_SPAWN_TEST"
+            },
+            "1",
+        );
     }
     run(&mut cargo)?;
     let programs = target_dir.join(TARGET).join("release");
@@ -543,9 +553,23 @@ pub fn test_ipc() -> Result {
 }
 
 pub fn test_spawn() -> Result {
+    test_spawn_profiles(false)
+}
+
+pub fn test_spawn_args() -> Result {
+    test_spawn_profiles(true)
+}
+
+fn test_spawn_profiles(args: bool) -> Result {
     test_cpu_pair(
-        Profile::Spawn { hardened: false },
-        Profile::Spawn { hardened: true },
+        Profile::Spawn {
+            hardened: false,
+            args,
+        },
+        Profile::Spawn {
+            hardened: true,
+            args,
+        },
     )
 }
 
@@ -582,7 +606,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         | Profile::Lifecycle { hardened: true, .. }
         | Profile::ConsoleRead { hardened: true }
         | Profile::Ipc { hardened: true }
-        | Profile::Spawn { hardened: true } => "max",
+        | Profile::Spawn { hardened: true, .. } => "max",
         Profile::User("address-spaces", _)
         | Profile::Native
         | Profile::Elf
@@ -743,7 +767,7 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::Lifecycle { hardened: true, .. }
             | Profile::ConsoleRead { hardened: true }
             | Profile::Ipc { hardened: true }
-            | Profile::Spawn { hardened: true }
+            | Profile::Spawn { hardened: true, .. }
     ) && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
     {
         return Err("missing SMEP/SMAP evidence".into());
@@ -826,12 +850,16 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             ipc::verdict(after_ready, &exceptions, frames)
         };
     }
-    if matches!(profile, Profile::Spawn { .. }) {
+    if let Profile::Spawn { args, .. } = profile {
         let frames = before_ready
             .iter()
             .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
             .and_then(|count| count.parse::<u64>().ok());
-        return spawn::verdict(after_ready, &exceptions, frames);
+        return if args {
+            spawn_args::verdict(after_ready, &exceptions, frames)
+        } else {
+            spawn::verdict(after_ready, &exceptions, frames)
+        };
     }
     if let Profile::User(name, fault) = profile {
         if name == "address-spaces" {

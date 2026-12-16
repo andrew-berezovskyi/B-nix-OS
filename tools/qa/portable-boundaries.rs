@@ -15,15 +15,18 @@ fn read_wire_layout_has_guest_sector_units_and_exact_completion() {
         read.header(),
         [0, 0, 0, 0, 0, 0, 0, 0, 72, 0, 0, 0, 0, 0, 0, 0]
     );
-    let mut queue = SplitState::<1>::new(SplitQueue::new(4, 4).unwrap()).unwrap();
+    let mut queue = SplitState::<1>::new(
+        SplitQueue::new(4, 4).unwrap(),
+        [0x4000, 0x4080, 0x4100],
+        0x1000..0x4200,
+    )
+    .unwrap();
     let expected = [
         [0, 16, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 1, 0, 1, 0],
         [0, 32, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 3, 0, 2, 0],
         [0, 48, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0],
     ];
-    let submission = queue
-        .submit(read, [0x1000, 0x2000, 0x3000], 0x1000..0x3001)
-        .unwrap();
+    let submission = queue.submit(read, [0x1000, 0x2000, 0x3000]).unwrap();
     assert_eq!(submission.encoded, expected);
     let completion = queue
         .complete(

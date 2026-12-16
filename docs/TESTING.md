@@ -43,6 +43,7 @@ cargo xtask test --suite wait
 cargo xtask test --suite console-read
 cargo xtask test --suite ipc
 cargo xtask test --suite spawn
+cargo xtask test --suite spawn-args
 ```
 
 The normal kernel initializes memory, loads `/sbin/init` from the read-only Limine module, observes its successful Ring 3 exit, and stays in HLT after the boot checks. It draws a short indicator when a suitable framebuffer exists. Stop interactive `run` with Ctrl+C. The normal ISO, `initramfs.bnix`, and ELF report are in `target/bnix/normal/`.
@@ -105,5 +106,7 @@ Lifecycle and native wait run on both CPU models with 256 MiB. Lifecycle checks 
 Console input and IPC each boot on both CPU models. The console runner waits for the exact armed marker and sends two bytes to QEMU's UART. The guest checks that invalid user requests leave the next byte pending, a valid short read preserves the adjacent byte, and all frames return. The IPC profile verifies a 32-byte bound, message snapshots, full and short queue errors, foreign endpoint rejection, receiver wake after peer exit and exact teardown. Test-specific calls remain disabled in normal boot.
 
 The spawn suite requires two actual archived ELF children to emit their expected messages after boot. It checks PID allocation, wait statuses, permission and path rejections, bounded checked user copies, and frame recovery when the process table rejects a provisional image. The same image runs under `qemu64` and `max`.
+
+The spawn-args suite checks a real child shell executing `-c echo` with three arguments on both CPU models. The kernel rejects seven argument errors before publishing the next PID. Guest and host checks require shell output, status zero, stable identity, and exact frame recovery.
 
 `bash tools/qa/compare-images.test.sh` checks the artifact comparison utility. `bash tools/qa/compare-images.sh FIRST_BUILD_ROOT SECOND_BUILD_ROOT` compares the ISO, kernel, and initramfs after two clean builds.

@@ -52,7 +52,8 @@ fn dispatch() -> Result {
             vm::test_wait()?;
             vm::test_console_read()?;
             vm::test_ipc()?;
-            vm::test_spawn()
+            vm::test_spawn()?;
+            vm::test_spawn_args()
         }
         ["test", "--suite", "boot"] => vm::test(true, false),
         ["test", "--suite", "exceptions"] => vm::test(false, true),
@@ -75,7 +76,8 @@ fn dispatch() -> Result {
         ["test", "--suite", "console-read"] => vm::test_console_read(),
         ["test", "--suite", "ipc"] => vm::test_ipc(),
         ["test", "--suite", "spawn"] => vm::test_spawn(),
-        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn]>".into()),
+        ["test", "--suite", "spawn-args"] => vm::test_spawn_args(),
+        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args]>".into()),
     }
 }
 
