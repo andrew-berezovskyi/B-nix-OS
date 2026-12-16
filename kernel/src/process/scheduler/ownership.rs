@@ -1,0 +1,356 @@
+//! Bounded ownership policy for per-CPU ready queues.
+//!
+//! One scheduler lock must serialize this entire table, including every
+//! queue and migration reservation. No thread references leave the table.
+//! A grant moves only a ready thread, after removing it from dispatch.
+//! Running contexts must return to their owner before any migration.
+
+use super::{ReadyQueue, ThreadId};
+
+pub(super) type Cpu = usize;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Error {
+    InvalidCpu,
+    InvalidAffinity,
+    Duplicate,
+    UnknownThread,
+    ForbiddenCpu,
+    NotOwner,
+    WrongState,
+    StaleGrant,
+    TableFull,
+    QueueFull,
+    GenerationExhausted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Ready {
+        cpu: Cpu,
+        order: u64,
+    },
+    Moving {
+        from: Cpu,
+        to: Cpu,
+        order: u64,
+        generation: u64,
+    },
+    Running {
+        cpu: Cpu,
+        generation: u64,
+    },
+    Blocked,
+}
+
+#[derive(Clone, Copy)]
+struct Thread {
+    id: ThreadId,
+    affinity: u64,
+    state: State,
+}
+
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Migration {
+    id: ThreadId,
+    from: Cpu,
+    to: Cpu,
+    generation: u64,
+}
+
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Run {
+    id: ThreadId,
+    cpu: Cpu,
+    generation: u64,
+}
+
+impl Run {
+    pub(super) fn thread(&self) -> ThreadId {
+        self.id
+    }
+}
+
+pub(super) enum Disposition {
+    Ready,
+    Blocked,
+    Retired,
+}
+
+pub(super) struct Owners<const N: usize, const C: usize, const Q: usize> {
+    entries: [Option<Thread>; N],
+    ready: [ReadyQueue<Q>; C],
+    reservations: [usize; C],
+    generation: u64,
+}
+
+impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
+    pub(super) fn new() -> Result<Self, Error> {
+        if !(1..=64).contains(&C) {
+            return Err(Error::InvalidCpu);
+        }
+        Ok(Self {
+            entries: [None; N],
+            ready: [const { ReadyQueue::new() }; C],
+            reservations: [0; C],
+            generation: 0,
+        })
+    }
+
+    pub(super) fn register(&mut self, id: ThreadId, affinity: u64, cpu: Cpu) -> Result<(), Error> {
+        self.require_cpu(cpu)?;
+        let online = u64::MAX >> (64 - C);
+        if affinity == 0 || affinity & !online != 0 {
+            return Err(Error::InvalidAffinity);
+        }
+        Self::require_affinity(affinity, cpu)?;
+        if self.find(id).is_ok() {
+            return Err(Error::Duplicate);
+        }
+        let index = self
+            .entries
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Error::TableFull)?;
+        self.require_room(cpu)?;
+        let order = self.stamp()?;
+        self.entries[index] = Some(Thread {
+            id,
+            affinity,
+            state: State::Ready { cpu, order },
+        });
+        self.ready[cpu]
+            .enqueue(id)
+            .expect("registered task owns one ready slot");
+        Ok(())
+    }
+
+    pub(super) fn dispatch(&mut self, cpu: Cpu) -> Result<Option<Run>, Error> {
+        self.require_cpu(cpu)?;
+        if self.ready[cpu].is_empty() {
+            return Ok(None);
+        }
+        let generation = self.stamp()?;
+        let id = self.ready[cpu].dequeue().expect("nonempty ready queue");
+        let index = self
+            .find(id)
+            .expect("queued thread has an ownership record");
+        assert!(matches!(self.entry(index).state, State::Ready { cpu: owner, .. } if owner == cpu));
+        self.set_state(index, State::Running { cpu, generation });
+        Ok(Some(Run {
+            id,
+            cpu,
+            generation,
+        }))
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        cpu: Cpu,
+        run: &Run,
+        disposition: Disposition,
+    ) -> Result<(), Error> {
+        self.require_cpu(cpu)?;
+        if cpu != run.cpu {
+            return Err(Error::NotOwner);
+        }
+        let index = self.find(run.id)?;
+        if self.entry(index).state
+            != (State::Running {
+                cpu,
+                generation: run.generation,
+            })
+        {
+            return Err(Error::StaleGrant);
+        }
+        match disposition {
+            Disposition::Ready => self.publish_ready(index, cpu),
+            Disposition::Blocked => {
+                self.set_state(index, State::Blocked);
+                Ok(())
+            }
+            Disposition::Retired => {
+                self.entries[index] = None;
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn wake(&mut self, id: ThreadId, cpu: Cpu) -> Result<(), Error> {
+        self.require_cpu(cpu)?;
+        let index = self.find(id)?;
+        let thread = self.entry(index);
+        Self::require_affinity(thread.affinity, cpu)?;
+        if thread.state != State::Blocked {
+            return Err(Error::WrongState);
+        }
+        self.publish_ready(index, cpu)
+    }
+
+    pub(super) fn begin_migration(
+        &mut self,
+        id: ThreadId,
+        from: Cpu,
+        to: Cpu,
+    ) -> Result<Migration, Error> {
+        self.require_cpu(from)?;
+        self.require_cpu(to)?;
+        if from == to {
+            return Err(Error::WrongState);
+        }
+        let index = self.find(id)?;
+        let thread = self.entry(index);
+        Self::require_affinity(thread.affinity, to)?;
+        let State::Ready { cpu, order } = thread.state else {
+            return Err(Error::WrongState);
+        };
+        if cpu != from {
+            return Err(Error::NotOwner);
+        }
+        let generation = self.stamp()?;
+        assert!(self.ready[from].remove(id));
+        self.reservations[from] += 1;
+        self.set_state(
+            index,
+            State::Moving {
+                from,
+                to,
+                order,
+                generation,
+            },
+        );
+        Ok(Migration {
+            id,
+            from,
+            to,
+            generation,
+        })
+    }
+
+    pub(super) fn accept(&mut self, cpu: Cpu, grant: &Migration) -> Result<(), Error> {
+        self.require_cpu(cpu)?;
+        if cpu != grant.to {
+            return Err(Error::NotOwner);
+        }
+        let (index, order) = self.in_transit(grant)?;
+        if let Err(error) = self.publish_ready(index, cpu) {
+            self.rollback(index, grant.from, order);
+            return Err(error);
+        }
+        self.reservations[grant.from] -= 1;
+        Ok(())
+    }
+
+    pub(super) fn cancel(&mut self, cpu: Cpu, grant: &Migration) -> Result<(), Error> {
+        self.require_cpu(cpu)?;
+        if cpu != grant.from {
+            return Err(Error::NotOwner);
+        }
+        let (index, order) = self.in_transit(grant)?;
+        self.rollback(index, cpu, order);
+        Ok(())
+    }
+
+    fn rollback(&mut self, index: usize, cpu: Cpu, order: u64) {
+        let id = self.entry(index).id;
+        self.reservations[cpu] -= 1;
+        let ready = &mut self.ready[cpu];
+        assert!(ready.len < Q);
+        let position = (0..ready.len)
+            .find(|&offset| {
+                let sibling = ready.slots[ready.index(offset)].expect("ready entry is occupied");
+                self.entries.iter().flatten().any(|entry| {
+                    entry.id == sibling
+                        && matches!(entry.state, State::Ready { order: newer, .. } if newer > order)
+                })
+            })
+            .unwrap_or(ready.len);
+        for offset in (position..ready.len).rev() {
+            ready.slots[ready.index(offset + 1)] = ready.slots[ready.index(offset)];
+        }
+        ready.slots[ready.index(position)] = Some(id);
+        ready.len += 1;
+        self.set_state(index, State::Ready { cpu, order });
+    }
+
+    fn in_transit(&self, grant: &Migration) -> Result<(usize, u64), Error> {
+        let index = self.find(grant.id)?;
+        match self.entry(index).state {
+            State::Moving {
+                from,
+                to,
+                order,
+                generation,
+            } if (from, to, generation) == (grant.from, grant.to, grant.generation) => {
+                Ok((index, order))
+            }
+            _ => Err(Error::StaleGrant),
+        }
+    }
+
+    fn publish_ready(&mut self, index: usize, cpu: Cpu) -> Result<(), Error> {
+        self.require_room(cpu)?;
+        let order = self.stamp()?;
+        let id = self.entry(index).id;
+        self.ready[cpu]
+            .enqueue(id)
+            .expect("ownership record reserves one ready position");
+        self.set_state(index, State::Ready { cpu, order });
+        Ok(())
+    }
+
+    fn stamp(&mut self) -> Result<u64, Error> {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(Error::GenerationExhausted)?;
+        Ok(self.generation)
+    }
+
+    fn require_cpu(&self, cpu: Cpu) -> Result<(), Error> {
+        if cpu < C {
+            Ok(())
+        } else {
+            Err(Error::InvalidCpu)
+        }
+    }
+
+    fn require_affinity(affinity: u64, cpu: Cpu) -> Result<(), Error> {
+        if affinity & (1 << cpu) != 0 {
+            Ok(())
+        } else {
+            Err(Error::ForbiddenCpu)
+        }
+    }
+
+    fn require_room(&self, cpu: Cpu) -> Result<(), Error> {
+        if self.ready[cpu].len + self.reservations[cpu] < Q {
+            Ok(())
+        } else {
+            Err(Error::QueueFull)
+        }
+    }
+
+    fn find(&self, id: ThreadId) -> Result<usize, Error> {
+        self.entries
+            .iter()
+            .position(|entry| entry.is_some_and(|thread| thread.id == id))
+            .ok_or(Error::UnknownThread)
+    }
+
+    fn entry(&self, index: usize) -> Thread {
+        self.entries[index].expect("live ownership entry")
+    }
+
+    fn set_state(&mut self, index: usize, state: State) {
+        self.entries[index]
+            .as_mut()
+            .expect("live ownership entry")
+            .state = state;
+    }
+}
+
+#[cfg(test)]
+mod tests;

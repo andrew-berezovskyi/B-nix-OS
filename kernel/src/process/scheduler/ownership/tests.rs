@@ -1,0 +1,178 @@
+use super::*;
+
+fn id(raw: u64) -> ThreadId {
+    ThreadId::new(raw).unwrap()
+}
+
+#[test]
+fn one_cpu_dispatch_preserves_fifo_and_wake_rules() {
+    let mut table = Owners::<4, 1, 4>::new().unwrap();
+    for thread in 1..=4 {
+        table.register(id(thread), 1, 0).unwrap();
+    }
+    for _ in 0..64 {
+        for expected in 1..=4 {
+            let running = table.dispatch(0).unwrap().unwrap();
+            assert_eq!(running.thread(), id(expected));
+            table.finish(0, &running, Disposition::Ready).unwrap();
+        }
+    }
+    let claimant = table.dispatch(0).unwrap().unwrap();
+    table.finish(0, &claimant, Disposition::Blocked).unwrap();
+    assert_eq!(
+        table.finish(0, &claimant, Disposition::Ready),
+        Err(Error::StaleGrant)
+    );
+    table.wake(id(1), 0).unwrap();
+    assert_eq!(table.wake(id(1), 0), Err(Error::WrongState));
+    for expected in [2, 3, 4, 1] {
+        let running = table.dispatch(0).unwrap().unwrap();
+        assert_eq!(running.thread(), id(expected));
+        table.finish(0, &running, Disposition::Retired).unwrap();
+    }
+    assert!(table.dispatch(0).unwrap().is_none());
+}
+
+#[test]
+fn full_destination_rolls_back_into_original_fifo_order() {
+    let mut table = Owners::<8, 2, 3>::new().unwrap();
+    for thread in 1..=3 {
+        table.register(id(thread), 3, 0).unwrap();
+    }
+    for thread in 4..=6 {
+        table.register(id(thread), 3, 1).unwrap();
+    }
+    let grant = table.begin_migration(id(2), 0, 1).unwrap();
+    let first = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(first.thread(), id(1));
+    table.finish(0, &first, Disposition::Retired).unwrap();
+    table.register(id(7), 3, 0).unwrap();
+    assert_eq!(table.register(id(8), 3, 0), Err(Error::QueueFull));
+    assert_eq!(table.accept(1, &grant), Err(Error::QueueFull));
+    assert_eq!(table.accept(1, &grant), Err(Error::StaleGrant));
+    for (cpu, remaining) in [(0, [2, 3, 7]), (1, [4, 5, 6])] {
+        for expected in remaining {
+            assert_eq!(table.dispatch(cpu).unwrap().unwrap().thread(), id(expected));
+        }
+        assert!(table.dispatch(cpu).unwrap().is_none());
+    }
+    assert_eq!(table.reservations, [0, 0]);
+}
+
+#[test]
+fn invalid_cpu_and_affinity_preserve_queues_and_live_owner() {
+    let mut table = Owners::<4, 2, 4>::new().unwrap();
+    assert_eq!(table.register(id(1), 0, 0), Err(Error::InvalidAffinity));
+    assert_eq!(table.register(id(1), 4, 0), Err(Error::InvalidAffinity));
+    assert_eq!(table.register(id(1), 3, 2), Err(Error::InvalidCpu));
+    assert_eq!(table.register(id(1), 2, 0), Err(Error::ForbiddenCpu));
+    table.register(id(1), 1, 0).unwrap();
+    table.register(id(2), 3, 0).unwrap();
+    table.register(id(3), 2, 1).unwrap();
+    assert_eq!(table.register(id(1), 2, 1), Err(Error::Duplicate));
+    assert_eq!(table.begin_migration(id(1), 0, 1), Err(Error::ForbiddenCpu));
+    assert_eq!(table.begin_migration(id(2), 1, 0), Err(Error::NotOwner));
+    assert_eq!(table.begin_migration(id(2), 0, 2), Err(Error::InvalidCpu));
+    let running = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(running.thread(), id(1));
+    assert_eq!(
+        table.finish(1, &running, Disposition::Blocked),
+        Err(Error::NotOwner)
+    );
+    assert_eq!(table.begin_migration(id(1), 0, 1), Err(Error::ForbiddenCpu));
+    table.finish(0, &running, Disposition::Blocked).unwrap();
+    assert_eq!(table.wake(id(1), 1), Err(Error::ForbiddenCpu));
+    assert!(matches!(
+        table.entry(table.find(id(1)).unwrap()).state,
+        State::Blocked
+    ));
+    assert_eq!(table.dispatch(0).unwrap().unwrap().thread(), id(2));
+    assert_eq!(table.dispatch(1).unwrap().unwrap().thread(), id(3));
+}
+
+#[test]
+fn rollback_on_generation_exhaustion_cannot_revive_prior_grant() {
+    let mut table = Owners::<2, 2, 2>::new().unwrap();
+    assert_eq!(Owners::<1, 0, 1>::new().err(), Some(Error::InvalidCpu));
+    assert_eq!(Owners::<1, 65, 1>::new().err(), Some(Error::InvalidCpu));
+    table.register(id(1), 3, 0).unwrap();
+    table.generation = u64::MAX - 1;
+    let grant = table.begin_migration(id(1), 0, 1).unwrap();
+    assert_eq!(grant.generation, u64::MAX);
+    assert_eq!(table.accept(1, &grant), Err(Error::GenerationExhausted));
+    assert_eq!(table.accept(1, &grant), Err(Error::StaleGrant));
+    assert_eq!(
+        table.begin_migration(id(1), 0, 1),
+        Err(Error::GenerationExhausted)
+    );
+    assert_eq!(table.dispatch(0), Err(Error::GenerationExhausted));
+    assert_eq!(table.ready[0].len, 1);
+    assert_eq!(table.ready[1].len, 0);
+    assert_eq!(table.reservations, [0, 0]);
+}
+
+#[test]
+fn concurrent_cancel_accept_and_dispatch_preserve_one_owner() {
+    use std::sync::{Barrier, Mutex};
+    for _ in 0..32 {
+        let mut table = Owners::<1, 2, 1>::new().unwrap();
+        table.register(id(1), 3, 0).unwrap();
+        let grant = table.begin_migration(id(1), 0, 1).unwrap();
+        assert_eq!(table.accept(0, &grant), Err(Error::NotOwner));
+        assert_eq!(table.cancel(1, &grant), Err(Error::NotOwner));
+        assert!(table.dispatch(0).unwrap().is_none());
+        assert!(table.dispatch(1).unwrap().is_none());
+        let table = Mutex::new(table);
+        let start = Barrier::new(2);
+        let (accepted, canceled) = std::thread::scope(|scope| {
+            let accepted = scope.spawn(|| {
+                start.wait();
+                table.lock().unwrap().accept(1, &grant)
+            });
+            let canceled = scope.spawn(|| {
+                start.wait();
+                table.lock().unwrap().cancel(0, &grant)
+            });
+            (accepted.join().unwrap(), canceled.join().unwrap())
+        });
+        let owner = match (accepted, canceled) {
+            (Ok(()), Err(Error::StaleGrant)) => 1,
+            (Err(Error::StaleGrant), Ok(())) => 0,
+            outcome => panic!("multiple or missing owners: {outcome:?}"),
+        };
+        let (left, right) = std::thread::scope(|scope| {
+            let left = scope.spawn(|| table.lock().unwrap().dispatch(0).unwrap());
+            let right = scope.spawn(|| table.lock().unwrap().dispatch(1).unwrap());
+            (left.join().unwrap(), right.join().unwrap())
+        });
+        match (owner, left, right) {
+            (0, Some(run), None) | (1, None, Some(run)) => assert_eq!(run.thread(), id(1)),
+            result => panic!("invalid dispatch at declared owner: {result:?}"),
+        }
+    }
+}
+
+#[test]
+fn only_ready_work_can_migrate_and_thread_reuse_does_not_revive_a_run() {
+    let mut table = Owners::<1, 2, 2>::new().unwrap();
+    table.register(id(1), 3, 0).unwrap();
+    assert_eq!(table.register(id(2), 3, 1), Err(Error::TableFull));
+    let old = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(table.begin_migration(id(1), 0, 1), Err(Error::WrongState));
+    table.finish(0, &old, Disposition::Ready).unwrap();
+    let grant = table.begin_migration(id(1), 0, 1).unwrap();
+    assert_eq!(table.register(id(1), 3, 1), Err(Error::Duplicate));
+    assert_eq!(table.accept(1, &grant), Ok(()));
+    assert!(table.dispatch(0).unwrap().is_none());
+    let new = table.dispatch(1).unwrap().unwrap();
+    assert_eq!(new.thread(), id(1));
+    table.finish(1, &new, Disposition::Retired).unwrap();
+    table.register(id(1), 3, 0).unwrap();
+    let reused = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(
+        table.finish(0, &old, Disposition::Retired),
+        Err(Error::StaleGrant)
+    );
+    assert_eq!(table.accept(1, &grant), Err(Error::StaleGrant));
+    table.finish(0, &reused, Disposition::Retired).unwrap();
+}

@@ -7,6 +7,9 @@
 
 use core::num::NonZeroU64;
 
+#[cfg(test)]
+mod ownership;
+
 pub(crate) type ThreadId = NonZeroU64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
