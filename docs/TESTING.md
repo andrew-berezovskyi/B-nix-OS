@@ -112,6 +112,12 @@ The `pci-hotplug` suite boots with an empty PCIe root port. After the kernel con
 
 The `pci-assign` profile gives the root port separate 1 MiB memory windows for non-prefetchable and prefetchable BARs. On the late-attached fixture, the guest temporarily assigns the 32-bit and 64-bit BARs, checks both programmed addresses and restores the original image while decode and bus mastering stay off. The control profile closes the non-prefetchable window and verifies that assignment is rejected. Both use the same QMP handshake.
 
+`cargo xtask test --suite virtio-read` verifies a real read-only DMA transfer at LBA 7 and a control guest with no device. `cargo xtask test --suite virtio-gpt` verifies matching GPT headers, recovery from a corrupted primary header, and rejection of two corrupted headers. The successful GPT cases read a known sector relative to the validated partition and reject an out-of-bounds request. These guests require status reset, PCI decode disabled, restored BARs, and exact temporary MMIO and frame recovery.
+
+When QEMU closes the QMP socket before acknowledging a fully sent `device_add`, the runner still requires the unforced debug exit 33 and the complete ordered evidence for the requested hardware profile. Connection, handshake, send, timeout and protocol failures are errors. The runner never resends `device_add`.
+
+`cargo xtask test --suite ap-queue` covers `qemu64` and `max` at 2 and 4 vCPUs. One hardware IPI wakes the target AP, which runs two independent CPL3 jobs with distinct roots, verifies kernel state after each return, then acknowledges cleanup.
+
 The `smp` suite runs the common boot image at 1, 2 and 4 vCPUs on both `qemu64` and `max`, with 256 MiB and private OVMF VARS for each case. It requires one exact pre-readiness summary with the advertised CPU count, the matching number of completed AP workloads and guarded primary stacks, followed by QEMU exit 33. The guest checks each AP's LAPIC ID, stack, descriptors, active CR3 and interrupt state before counting it.
 
 The `smp-lock` suite requires every AP to observe genuine contention against a BSP-owned lock before each CPU performs 256 writes to shared state. It checks per-CPU counts, the known checksum, and restoration of the prior interrupt flag. The tests run at 2 and 4 vCPUs on both CPU models. No allocator or scheduler state is shared in this fixture.

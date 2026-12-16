@@ -8,7 +8,7 @@ The multi-agent kernel work extends the initramfs baseline `0d2d8b7`. The [kerne
 | M1 | VERIFIED | Clean ELF64/UEFI build. Ten consecutive boots, headless boot, and three controlled exceptions passed. M2 changes passed the same regression suite. |
 | M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
 | M3 | VERIFIED | The exact `7163ee1` clean build passed 180 host cases, 64 distinct QEMU cases, independent production/IPC/nesting replays and reproducible boot artifacts. |
-| M4 | IN PROGRESS | AP rendezvous at 1/2/4 vCPUs and read-only PCI discovery passed independently and in the full matrix. SMP scheduling, the live VirtIO block path and persistence are open. |
+| M4 | IN PROGRESS | Isolated QEMU profiles verify AP dispatch, live read-only VirtIO DMA and GPT recovery. Production SMP scheduling, VFS and persistent writes are open. |
 | M5–M11 | PLANNED | Portable software rendering, input routing and application models have component evidence. Native integration and acceptance follow [SPEC.md](SPEC.md). |
 
 ## M3 acceptance evidence
@@ -42,6 +42,14 @@ Clean archive `bf5d7df` passed all 227 host cases and 91 distinct QEMU cases plu
 The clean builds matched the ISO SHA-256 `71e9ecb9a49ec41d1c4a264e1230642981f25277fa781f3b85693ebb4bf2ba`, initramfs `9950113d473766911fffd19dad50e49cca1a390c21de846fc9b4e82bf862189b`, and kernel ELF `942979a55c872a1e98c65d9150b41e2253f532287fed93d701e7b209df5e383a`. The next storage task uses a separate DMA fixture for a known LBA. There is no native disk I/O or VFS acceptance in this wave.
 
 The integrated `a0d1c9c` AP Ring 3 profile passed four QEMU cases (`qemu64` and `max` at 2/4 vCPUs). Each consumed a private user-stack witness, used the AP's guarded RSP0, restored the AP kernel root and recovered the process frames. Both ordinary interactive images passed afterward. Commands and serial evidence are indexed by `target/bnix/team-m4-ap-ring3.log`.
+
+Candidate `605c12f` adds a bounded VM-only AP queue and read-only VirtIO block transfers. The AP worker completed two jobs in separate user roots after a hardware IPI on `qemu64` and `max` at 2/4 vCPUs. The device-present profile compared all 512 bytes of LBA 7 and recovered its DMA frame and MMIO mappings after acknowledged reset. Independent QA confirmed the absent profile and compared the entire 2 MiB backing image after the run. The GPT profile independently confirmed matching copies (67 reads), primary CRC failure with backup recovery (35 reads), and rejection of both corrupted headers (2 reads). Each focused GPT guest exited 33. See `target/bnix/team-gpt-focus-v2.log` and [independent QA](coordination/agents/06-qa.md).
+
+The first broader replay stopped in `pci-hotplug-present` after 48 cases when QEMU closed QMP before delivering the `device_add` reply. QA reproduced the same connection reset in five of twelve exact replays of `79cc6dd`, where guest serial recorded both real BAR measurements and their restoration. The QMP helper distinguishes reply loss only after sending the complete device request. The runner waits for the unforced QEMU exit and still requires the exact hardware and cleanup evidence. Other attachment errors still fail immediately. Production storage, VFS, durable writes and general SMP scheduling remain open.
+
+Clean archive `605c12f` passed the exact locked CI host step with 235 Rust and Python cases, strict Clippy and formatting, then passed 104 distinct QEMU cases with `cargo xtask test` and `cargo xtask test --suite memory-high`. Both commands exited zero. Local logs are `target/bnix/team-m4-gpt-{ci-host,qemu,repro}.log`. Two independent builds matched the ISO SHA-256 `2b50d8f51825de0fded9a24516a0a6c83bdb8ab3c394acad9bf04fb6c28a91b0`, initramfs `9950113d473766911fffd19dad50e49cca1a390c21de846fc9b4e82bf862189b`, and kernel ELF `f3db7fe625ce0df58d6dcd1e8738fb4550762b3a52975cefea47f102b37dcde0`.
+
+Q-628 passed all 24 guests in 12 exact hotplug replays. A separate controlled QMP relay forwarded the actual `device_add` to QEMU and dropped its response. The original runner accepted the positive guest only after full hardware evidence and its unforced exit 33. The negative relay withheld the request and the runner rejected the absent device despite the same guest exit. [QA evidence](coordination/agents/06-qa.md)
 
 ## Workspace lockfile regression
 
