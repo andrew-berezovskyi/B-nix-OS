@@ -8,6 +8,12 @@ use core::arch::asm;
 mod mmio;
 #[cfg(all(not(test), feature = "vm-test"))]
 pub(crate) use mmio::probe_hotplug_virtio_mmio;
+
+#[cfg(all(not(test), feature = "vm-test"))]
+#[path = "pci_read.rs"]
+mod read;
+#[cfg(all(not(test), feature = "vm-test"))]
+pub(crate) use read::probe_hotplug_virtio_read;
 const ENABLE: u32 = 1 << 31;
 const NO_VENDOR: u16 = 0xffff;
 const MULTIFUNCTION: u8 = 1 << 7;

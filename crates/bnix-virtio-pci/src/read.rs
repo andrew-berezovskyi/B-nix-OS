@@ -5,8 +5,10 @@ use core::{num::NonZeroU16, ops::Range};
 use bnix_virtio_block::{
     BlockConfig, Error as BlockError, STATUS_PENDING,
     init::{self, ConfigurationIo},
-    queue::{QueueError, Submission, Used},
+    queue::{QueueError, Used},
 };
+
+pub use bnix_virtio_block::queue::Submission;
 
 use crate::block::{self, BarIo, BlockConfiguration, ConfiguredQueue};
 
@@ -78,8 +80,32 @@ impl<'a, B: RequestBus> Reader<'a, B> {
         reset_attempts: NonZeroU16,
         poll_attempts: NonZeroU16,
     ) -> Result<Self, StartError<B::Error>> {
+        Self::start_with_policy(configuration, layout, reset_attempts, poll_attempts, false)
+    }
+
+    /// Require the device itself to advertise and accept read-only operation
+    /// before programming queue registers or setting DRIVER_OK.
+    pub fn start_read_only(
+        configuration: &'a mut BlockConfiguration<B>,
+        layout: Layout,
+        reset_attempts: NonZeroU16,
+        poll_attempts: NonZeroU16,
+    ) -> Result<Self, StartError<B::Error>> {
+        Self::start_with_policy(configuration, layout, reset_attempts, poll_attempts, true)
+    }
+
+    fn start_with_policy(
+        configuration: &'a mut BlockConfiguration<B>,
+        layout: Layout,
+        reset_attempts: NonZeroU16,
+        poll_attempts: NonZeroU16,
+        require_read_only: bool,
+    ) -> Result<Self, StartError<B::Error>> {
         let mut queue = None;
-        let ready = init::initialize(configuration, reset_attempts, |io, _| {
+        let ready = init::initialize(configuration, reset_attempts, |io, ready| {
+            if require_read_only && !ready.features.device_read_only() {
+                return Err(block::Error::WritableDevice);
+            }
             queue = Some(io.configure_split_queue(
                 layout.queue_size,
                 layout.ring_addresses,

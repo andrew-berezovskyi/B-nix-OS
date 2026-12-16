@@ -1498,3 +1498,93 @@ fn common_probe_closes_selector_and_resets_after_failure_with_bounded_polling() 
     );
     assert_eq!(bus.trace, [Read8(0x114)]);
 }
+
+#[test]
+fn polling_dma_command_restores_original_and_never_rewrites_bars_under_decode() {
+    use SizingEvent::*;
+    let words = [0, 0, 0, 0, 12, 0];
+    let mut sizes = [None; 6];
+    sizes[1] = Some(MemoryBarSize {
+        width: Width::Bits32,
+        prefetchable: false,
+        bytes: 4096,
+    });
+    let bridge =
+        crate::bridge::decode(&bridge_fixture(7, [0x8000_8000, 0x0001_0001, 0xc0, 0xc0])).unwrap();
+    for reject in [false, true] {
+        let mut fixture = unassigned_fixture(words);
+        fixture.command = 0x40;
+        fixture.allow_temporary_memory = true;
+        fixture.reject_disable = reject;
+        let result = assignment::with_temporary(
+            &mut fixture,
+            &assigned(words),
+            sizes,
+            bridge,
+            |lease, _| lease.with_bus_master(|| Err::<(), _>("DMA quarantined")),
+        );
+        if reject {
+            assert_eq!(result, Err(assignment::Error::CommandChanged));
+            assert_eq!(fixture.command, 0x446);
+            assert_eq!(
+                fixture.events,
+                [
+                    WriteBar(1, 0x8000_0000),
+                    WriteCommand(0x446),
+                    WriteCommand(0x40)
+                ]
+            );
+        } else {
+            assert_eq!(result, Ok(Ok(Err("DMA quarantined"))));
+            assert_eq!(fixture.command, 0x40);
+            assert_eq!(
+                fixture.events,
+                [
+                    WriteBar(1, 0x8000_0000),
+                    WriteCommand(0x446),
+                    WriteCommand(0x40),
+                    WriteBar(1, 0)
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn pci_read_only_reader_rejects_writable_media_before_queue_programming() {
+    use Access::*;
+    use bnix_virtio_block::init::Error::Setup;
+    let attempts = 2.try_into().unwrap();
+    let mut bus = Bus::new(0);
+    bus.offered_low &= !(1 << 5);
+    let mut adapter =
+        BlockConfiguration::discover(&block_fixture(24), BARS, bus, attempts).unwrap();
+    let result = Reader::start_read_only(&mut adapter, reader_layout(), attempts, attempts);
+    assert!(matches!(
+        result,
+        Err(Setup(crate::block::Error::WritableDevice))
+    ));
+    assert!(!adapter.bus_mut().trace.iter().any(|event| matches!(
+        event,
+        Write16(0x118 | 0x11c, _) | Write32(0x120..=0x134, _) | Write8(0x114, 15)
+    )));
+
+    let mut adapter =
+        BlockConfiguration::discover(&block_fixture(24), BARS, Bus::new(0), attempts).unwrap();
+    let mut reader =
+        Reader::start_read_only(&mut adapter, reader_layout(), attempts, attempts).unwrap();
+    let mut output = [0u8; 4096];
+    assert_eq!(reader.read(0..1, &mut output), Ok(4096));
+    assert_eq!(adapter.reset(attempts), Ok(()));
+    assert_eq!(adapter.bus_mut().status, 0);
+    adapter.bus_mut().mode = 4;
+    assert_eq!(
+        adapter.reset(attempts),
+        Err(crate::block::Error::ResetTimeout)
+    );
+    let trace = &adapter.bus_mut().trace;
+    assert_eq!(
+        &trace[trace.len() - 3..],
+        [Write8(0x114, 0), Read8(0x114), Read8(0x114)]
+    );
+}

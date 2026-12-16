@@ -29,6 +29,8 @@ pub struct Placement {
 }
 
 const MEM_DECODE: u16 = 1 << 1;
+const BUS_MASTER: u16 = 1 << 2;
+const DISABLE_INTX: u16 = 1 << 10;
 
 /// An exclusive, verified but initially inactive endpoint assignment. The
 /// caller maps the authorized CPU aperture separately before opening decode.
@@ -50,8 +52,21 @@ impl<I: SizingIo> Temporary<'_, I> {
     /// callback. A restore error must prevent teardown from reclaiming any
     /// device-related state without independent quiescence confirmation.
     pub fn with_decode<T>(&mut self, operation: impl FnOnce() -> T) -> Result<T, Error> {
+        self.with_command(MEM_DECODE, operation)
+    }
+
+    /// Open memory decode and bus mastering for a polling-only DMA owner.
+    /// Before calling this method the owner must hold all potentially visible
+    /// DMA memory. Before returning from the operation it must acknowledge a
+    /// device reset or quarantine that memory. Reuse also requires exact
+    /// Command restoration. The caller must separately rule out enabled MSI.
+    pub fn with_bus_master<T>(&mut self, operation: impl FnOnce() -> T) -> Result<T, Error> {
+        self.with_command(MEM_DECODE | BUS_MASTER | DISABLE_INTX, operation)
+    }
+
+    fn with_command<T>(&mut self, flags: u16, operation: impl FnOnce() -> T) -> Result<T, Error> {
         self.check_decode_off()?;
-        let enabled = self.command | MEM_DECODE;
+        let enabled = self.command | flags;
         self.io.write_command(enabled);
         let actual = self.io.command();
         if actual == self.command {

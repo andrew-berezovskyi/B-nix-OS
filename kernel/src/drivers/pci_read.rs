@@ -1,0 +1,345 @@
+//! VM-only, polling VirtIO block read through an exclusive q35 endpoint.
+
+use bnix_memory::{FRAME_BYTES, FrameAllocator};
+use bnix_virtio_pci::{
+    Bar, Region, Transport,
+    bar::{
+        assignment::{self, Placement, Temporary},
+        size_unassigned_memory,
+    },
+    block::{BarIo, BlockConfiguration},
+    read::Reader,
+};
+use core::{num::NonZeroU16, ops::Range, ptr};
+
+use crate::{
+    arch::serial,
+    memory::paging::{
+        Tables,
+        platform_dma::DmaFrame,
+        platform_mmio::{HardwareMmioAuthority, HardwareMmioGroupAuthority},
+    },
+};
+
+use super::{SizingConfig, wait_hotplug};
+
+#[path = "pci_read_queue.rs"]
+mod queue;
+use queue::{BYTES, QUEUE_SIZE, RequestQueue};
+
+const LBA: u64 = 7;
+const FIXTURE_BLOCK_COUNT: u64 = 4096;
+const RESET_ATTEMPTS: NonZeroU16 = NonZeroU16::new(64).unwrap();
+type Payload = [u8; BYTES];
+
+struct Aperture<'a, 'lease, 'config> {
+    pages: [u64; 3],
+    lease: &'a mut Temporary<'lease, SizingConfig<'config>>,
+}
+
+// SAFETY: Every page belongs to the exclusive checked bridge window and BAR.
+// The bound lease verifies exact MEM/BME-off readback; paging excludes aliases.
+unsafe impl HardwareMmioAuthority for Aperture<'_, '_, '_> {
+    fn physical_page(&self) -> u64 {
+        self.pages[0]
+    }
+
+    fn check_decode_off(&mut self) -> Result<(), &'static str> {
+        self.lease
+            .check_decode_off()
+            .map_err(|_| "PCI Command restore unverified")
+    }
+}
+
+// SAFETY: The extra pages carry the same checked BAR provenance and lease.
+unsafe impl HardwareMmioGroupAuthority for Aperture<'_, '_, '_> {
+    fn other_physical_pages(&self) -> [u64; 2] {
+        [self.pages[1], self.pages[2]]
+    }
+}
+
+/// Read and validate LBA 7 of the disposable read-only fixture.
+///
+/// # Safety
+/// Run on the sole BSP with the dedicated q35/OVMF root port and no IOMMU
+/// remapping. The host inserts only the exclusive reset-state fixture after
+/// READY and must not remove or reconfigure it before this probe returns.
+pub(crate) unsafe fn probe_hotplug_virtio_read(
+    tables: &mut Tables,
+    frames: &mut FrameAllocator<'_>,
+) {
+    // SAFETY: The caller establishes the exclusive late-insertion contract.
+    let (bus, fixture) = unsafe { wait_hotplug(true) };
+    let Some(mut fixture) = fixture else {
+        serial::line(format_args!("BNIX_VIRTIO_READ target=absent bus={bus:02x}"));
+        return;
+    };
+    let windows = fixture.windows.expect("validated PCI bridge windows");
+    let initial_frames = frames.available();
+    let mut config = SizingConfig {
+        io: &mut fixture.io,
+        address: fixture.address,
+    };
+    let sizes = size_unassigned_memory(&mut config, &fixture.snapshot)
+        .unwrap_or_else(|error| panic!("VirtIO read BAR sizing: {error:?}"));
+    let mut dma = DmaFrame::allocate(tables, frames).expect("VirtIO DMA32 frame");
+    let result = assignment::with_temporary(
+        &mut config,
+        &fixture.snapshot,
+        sizes,
+        windows,
+        |lease, placements| {
+            inspect(
+                tables,
+                frames,
+                lease,
+                placements,
+                &fixture.snapshot,
+                &mut dma,
+            )
+        },
+    )
+    .unwrap_or_else(|error| panic!("VirtIO BAR restore failed, DMA quarantined: {error:?}"))
+    .unwrap_or_else(|error| panic!("VirtIO quiescence unverified, DMA quarantined: {error}"));
+    // SAFETY: inspect confirmed device reset and exact MEM/BME-off readback
+    // before unmapping. The outer lease also restored the BARs.
+    unsafe { dma.release(frames) }.expect("VirtIO DMA frame release");
+    drop(fixture);
+    assert_eq!(frames.available(), initial_frames, "VirtIO leaked frames");
+
+    let payload = result.unwrap_or_else(|error| panic!("VirtIO fixture read failed: {error}"));
+    assert!(
+        payload
+            .iter()
+            .copied()
+            .enumerate()
+            .all(|(index, byte)| byte == (index as u8).wrapping_mul(31).wrapping_add(0x5a)),
+        "VirtIO fixture sector differs"
+    );
+    serial::line(format_args!(
+        "BNIX_VIRTIO_READ bdf={bus:02x}:00.0 vendor=1af4 device=1042 queue={QUEUE_SIZE} lba={LBA} bytes={BYTES} matches=1 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1",
+    ));
+}
+
+fn inspect(
+    tables: &mut Tables,
+    frames: &mut FrameAllocator<'_>,
+    lease: &mut Temporary<'_, SizingConfig<'_>>,
+    placements: &[Option<Placement>; 6],
+    snapshot: &[u8; 256],
+    dma: &mut DmaFrame,
+) -> Result<Result<Payload, &'static str>, &'static str> {
+    let bars = placements.map(|entry| match entry {
+        Some(placement) => Bar::Memory {
+            bytes: placement.end - placement.base,
+        },
+        None => Bar::Absent,
+    });
+    let transport =
+        Transport::discover(snapshot, bars).map_err(|_| "invalid VirtIO capabilities")?;
+    check_interrupts_disabled(snapshot)?;
+    let common = RegionPage::new(transport.common, placements)?;
+    let device = RegionPage::new(transport.device.ok_or("missing device region")?, placements)?;
+    let notify = RegionPage::new(transport.notify.region(), placements)?;
+    let mut authority = Aperture {
+        pages: [common.physical, device.physical, notify.physical],
+        lease,
+    };
+    let queue = RequestQueue::new(dma)?;
+    let mut mapping = tables
+        .map_platform_mmio_group(&mut authority, frames)
+        .map_err(|_| "VirtIO grouped MMIO mapping refused")?;
+    let [common_va, device_va, notify_va] = mapping.virtual_pages().expect("verified MMIO group");
+    let adapter = BlockConfiguration::discover(
+        snapshot,
+        bars,
+        ReadBus {
+            common: common.mapped(common_va),
+            device: device.mapped(device_va),
+            notify: notify.mapped(notify_va),
+            queue,
+        },
+        RESET_ATTEMPTS,
+    );
+    let result = match adapter {
+        Err(_) => Err("checked VirtIO register layout refused"),
+        Ok(mut adapter) => {
+            let status = adapter.registers().common.device_status;
+            let lease = &mut mapping.authority_mut().lease;
+            match lease.with_decode(|| adapter.bus_mut().read_u8(status.bar(), status.offset())) {
+                Ok(Ok(0)) => lease
+                    .with_bus_master(|| {
+                        let payload = read_sector(&mut adapter);
+                        adapter
+                            .reset(RESET_ATTEMPTS)
+                            .map_err(|_| "device reset unacknowledged")?;
+                        Ok(payload)
+                    })
+                    .map_err(|_| "active PCI command transaction failed")
+                    .and_then(|value| value),
+                _ => Err("device failed inactive status preflight"),
+            }
+        }
+    };
+    mapping.revoke().map_err(|_| "MMIO revocation refused")?;
+    result
+}
+
+fn read_sector(adapter: &mut BlockConfiguration<ReadBus<'_>>) -> Result<Payload, &'static str> {
+    let layout = adapter.bus_mut().queue.layout();
+    let polls = NonZeroU16::new(u16::MAX).unwrap();
+    let mut reader =
+        Reader::start_read_only(adapter, layout, RESET_ATTEMPTS, polls).map_err(|error| {
+            serial::line(format_args!("VirtIO initialization: {error:?}"));
+            "initialization failed"
+        })?;
+    if reader.block_config().block_count() != FIXTURE_BLOCK_COUNT {
+        return Err("unexpected fixture geometry");
+    }
+    let mut data = [0; BYTES];
+    let bytes = reader.read(LBA..LBA + 1, &mut data).map_err(|error| {
+        serial::line(format_args!("VirtIO transfer: {error:?}"));
+        "sector transfer failed"
+    })?;
+    if bytes != BYTES {
+        return Err("sector transfer length differs");
+    }
+    Ok(data)
+}
+
+// Transport::discover validates the entire linked capability list first.
+fn check_interrupts_disabled(snapshot: &[u8; 256]) -> Result<(), &'static str> {
+    let mut capability = usize::from(snapshot[0x34]);
+    while capability != 0 {
+        let [kind, next, lower, upper] = <[u8; 4]>::try_from(
+            snapshot
+                .get(capability..capability + 4)
+                .ok_or("truncated interrupt capability")?,
+        )
+        .map_err(|_| "truncated PCI interrupt capability")?;
+        let control = u16::from_le_bytes([lower, upper]);
+        if (kind == 0x05 && control & 1 != 0) || (kind == 0x11 && control & (1 << 15) != 0) {
+            return Err("MSI or MSI-X enabled on fixture");
+        }
+        capability = usize::from(next);
+    }
+    Ok(())
+}
+
+struct RegionPage {
+    region: Region,
+    physical: u64,
+    offset: u64,
+}
+
+impl RegionPage {
+    fn new(region: Region, placements: &[Option<Placement>; 6]) -> Result<Self, &'static str> {
+        let bar = placements[usize::from(region.bar())].ok_or("VirtIO BAR is unowned")?;
+        let range = region.offsets();
+        let start = bar
+            .base
+            .checked_add(range.start)
+            .ok_or("region start wraps")?;
+        let end = bar.base.checked_add(range.end).ok_or("region end wraps")?;
+        let physical = start & !(FRAME_BYTES - 1);
+        let page_end = physical.checked_add(FRAME_BYTES).ok_or("page end wraps")?;
+        if physical < bar.base || page_end > bar.end || end > page_end {
+            return Err("VirtIO region does not fit its authorized page");
+        }
+        Ok(Self {
+            region,
+            physical,
+            offset: physical - bar.base,
+        })
+    }
+
+    fn mapped(self, virtual_page: u64) -> MappedRegion {
+        MappedRegion {
+            bar: self.region.bar(),
+            registers: self.region.offsets(),
+            offset: self.offset,
+            virtual_page,
+        }
+    }
+}
+
+struct MappedRegion {
+    bar: u8,
+    registers: Range<u64>,
+    offset: u64,
+    virtual_page: u64,
+}
+
+impl MappedRegion {
+    fn address<T>(&self, bar: u8, offset: u64) -> Result<*mut T, &'static str> {
+        let width = size_of::<T>() as u64;
+        let end = offset.checked_add(width).ok_or("register wraps")?;
+        if bar != self.bar
+            || !offset.is_multiple_of(width)
+            || offset < self.registers.start
+            || end > self.registers.end
+        {
+            return Err("register outside authorized VirtIO region");
+        }
+        Ok(ptr::with_exposed_provenance_mut(
+            (self.virtual_page + (offset - self.offset)) as usize,
+        ))
+    }
+}
+
+struct ReadBus<'a> {
+    common: MappedRegion,
+    device: MappedRegion,
+    notify: MappedRegion,
+    queue: RequestQueue<'a>,
+}
+
+impl BarIo for ReadBus<'_> {
+    type Error = &'static str;
+
+    fn read_u8(&mut self, bar: u8, offset: u64) -> Result<u8, Self::Error> {
+        let address = self.common.address::<u8>(bar, offset)?;
+        // SAFETY: The scoped UC common page is live at this validated field.
+        Ok(unsafe { address.read_volatile() })
+    }
+
+    fn read_le16(&mut self, bar: u8, offset: u64) -> Result<u16, Self::Error> {
+        let address = self.common.address::<u16>(bar, offset)?;
+        // SAFETY: The checked field is aligned inside the live UC page.
+        Ok(u16::from_le(unsafe { address.read_volatile() }))
+    }
+
+    fn read_le32(&mut self, bar: u8, offset: u64) -> Result<u32, Self::Error> {
+        let address = self
+            .common
+            .address::<u32>(bar, offset)
+            .or_else(|_| self.device.address::<u32>(bar, offset))?;
+        // SAFETY: Both checked regions have a live UC page.
+        Ok(u32::from_le(unsafe { address.read_volatile() }))
+    }
+
+    fn write_u8(&mut self, bar: u8, offset: u64, value: u8) -> Result<(), Self::Error> {
+        let address = self.common.address::<u8>(bar, offset)?;
+        // SAFETY: The private bus writes the validated common status register.
+        unsafe { address.write_volatile(value) };
+        Ok(())
+    }
+
+    fn write_le16(&mut self, bar: u8, offset: u64, value: u16) -> Result<(), Self::Error> {
+        let address = self
+            .common
+            .address::<u16>(bar, offset)
+            .or_else(|_| self.notify.address::<u16>(bar, offset))?;
+        // SAFETY: The register is aligned in a live UC page. Reader provides
+        // a typed notification and publishes its available index beforehand.
+        unsafe { address.write_volatile(value.to_le()) };
+        Ok(())
+    }
+
+    fn write_le32(&mut self, bar: u8, offset: u64, value: u32) -> Result<(), Self::Error> {
+        let address = self.common.address::<u32>(bar, offset)?;
+        // SAFETY: The private bus writes aligned typed fields in the UC page.
+        unsafe { address.write_volatile(value.to_le()) };
+        Ok(())
+    }
+}

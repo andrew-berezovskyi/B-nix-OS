@@ -38,6 +38,8 @@ pub enum Error<E> {
     Register(registers::Error),
     BlockDeviceId,
     MissingDeviceConfig,
+    WritableDevice,
+    ResetTimeout,
     FeaturePage,
     UnstableConfig,
     Queue(QueueError),
@@ -88,6 +90,18 @@ impl<B: BarIo> BlockConfiguration<B> {
     /// Borrow the exclusive bus for device operations at validated offsets.
     pub fn bus_mut(&mut self) -> &mut B {
         &mut self.bus
+    }
+
+    /// Reset the function and bound acknowledgement polling. On an error
+    /// the DMA owner must quarantine any device-visible storage.
+    pub fn reset(&mut self, attempts: NonZeroU16) -> Result<(), Error<B::Error>> {
+        self.write_status(0)?;
+        for _ in 0..attempts.get() {
+            if self.read_status()? == 0 {
+                return Ok(());
+            }
+        }
+        Err(Error::ResetTimeout)
     }
 
     /// Configure request queue zero during the initializer's setup callback,
