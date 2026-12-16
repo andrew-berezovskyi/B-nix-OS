@@ -12,6 +12,7 @@ use core::num::NonZeroU64;
 pub mod commit;
 pub mod directory;
 pub mod directory_read;
+pub mod file;
 pub mod inode;
 pub mod inode_index;
 

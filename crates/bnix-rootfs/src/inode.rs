@@ -78,6 +78,7 @@ pub fn encode(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Inode<'a> {
+    geometry: Geometry,
     metadata: Metadata,
     records: &'a [u8],
 }
@@ -121,7 +122,15 @@ impl<'a> Inode<'a> {
             metadata.len_bytes,
             records.chunks_exact(RECORD).map(read_extent),
         )?;
-        Ok(Self { metadata, records })
+        Ok(Self {
+            geometry,
+            metadata,
+            records,
+        })
+    }
+
+    pub const fn geometry(&self) -> Geometry {
+        self.geometry
     }
 
     pub const fn metadata(&self) -> Metadata {
