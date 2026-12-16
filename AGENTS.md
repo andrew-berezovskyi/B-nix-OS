@@ -10,5 +10,5 @@
 - Use the pinned toolchain, `Cargo.lock`, and verified boot asset hashes. Retain third-party notices. The project license is pending the owner's decision.
 - Work on Linux or WSL2. Follow `docs/TESTING.md`. Verify VM outcomes using diagnostics emitted by the kernel.
 - For repository presentation and the official website, read [the branding specification](docs/BRANDING_SPEC.md) and [branding status](docs/BRANDING_STATUS.md). Keep site changes isolated from kernel work.
-- To resume work after a checkpoint, read [the handoff](docs/RESUME.md), inspect the current branch and remote state, and repeat any outstanding verification before merging.
-- On request to pause, stop starting new tasks, update the relevant status documents and `docs/RESUME.md`, commit and push all work, and verify that active worktrees are clean. Merge verified changes into `main` and identify the checkpoint branches that hold unfinished work or failed checks.
+- To resume work, read [the handoff index](docs/RESUME.md) and the relevant [kernel](docs/RESUME_KERNEL.md) and [branding](docs/RESUME_BRANDING.md) handoffs. Inspect the current branch and remote state before resuming.
+- On request to pause, stop starting new tasks. Record the stopping point, test evidence, known issues, decisions, and ordered next steps in the relevant handoffs and status documents. Commit and push the checkpoint, merge verified changes into `main`, keep unfinished work on its own branch, and verify active worktrees are clean.

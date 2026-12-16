@@ -15,8 +15,8 @@
 | M10 | SDK, development tools, and AI assistant |
 | M11 | Linux and Windows compatibility |
 
-M0 through M2 are verified in QEMU. The next M3 slice is a controlled Ring 3 transition and return through the kernel entry point.
+M0 through M2 are verified in QEMU. Development is paused before M3. The next slice is a controlled Ring 3 transition and return through a kernel-owned entry point. See the [kernel handoff](docs/RESUME_KERNEL.md) for the implementation and verification sequence.
 
 [Status and evidence](docs/STATUS.md) · [Acceptance criteria](docs/SPEC.md)
 
-Public presentation and the official website follow a separate workstream. See [branding status](docs/BRANDING_STATUS.md) for the current checkpoint and [resume notes](docs/RESUME.md) for its next checks.
+The official website and final logo are published. See [branding status](docs/BRANDING_STATUS.md) and the [branding handoff](docs/RESUME_BRANDING.md) for release and OS integration work.

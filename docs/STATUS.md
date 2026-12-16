@@ -1,6 +1,6 @@
 # B-nix OS 2.0 status
 
-See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
+Development is paused at the verified M2 baseline. The [kernel handoff](RESUME_KERNEL.md) records the first M3 task and how to reproduce the verification. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
 
 | Milestone | State | Evidence or next check |
 |---|---|---|
