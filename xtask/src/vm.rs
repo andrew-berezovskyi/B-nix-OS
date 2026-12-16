@@ -252,7 +252,7 @@ pub fn test(boot: bool, exceptions: bool) -> Result {
         test_case(profile, &iso, "boot-no-vga", 1, false, 1024)?;
     }
     if exceptions {
-        for (name, vector) in [("ud", 6), ("de", 0), ("df", 8)] {
+        for (name, vector) in [("ud", 6), ("de", 0), ("df", 8), ("stack-guard", 8)] {
             let profile = Profile::Fault(name, vector);
             let iso = image(profile)?;
             test_case(profile, &iso, name, 1, true, 1024)?;
@@ -383,6 +383,9 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     }) {
         return Err("missing independent CR3 root or NX/WP protection".into());
     }
+    if !before_ready.contains(&"BNIX_STACKS_READY guards=5 limine=unmapped") {
+        return Err("missing guarded-stack verification".into());
+    }
     let exceptions: Vec<_> = lines
         .iter()
         .copied()
@@ -399,6 +402,9 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
                 "missing mapping, protection, unmap, W^X, or allocation rollback evidence".into(),
             );
         }
+    }
+    if let Profile::Fault("stack-guard", _) = profile {
+        return stack_guard_verdict(after_ready, &exceptions);
     }
     if let Profile::Fault(_, vector) = profile {
         let details = format!("BNIX_EXCEPTION vector={vector} error=0x0 ");
@@ -481,11 +487,36 @@ fn paging_fault_verdict(name: &str, error: u8, lines: &[&str], exceptions: &[&st
     }
 }
 
+fn stack_guard_verdict(lines: &[&str], exceptions: &[&str]) -> Result {
+    let armed = lines.iter().find_map(|line| {
+        let (start, end) = line
+            .strip_prefix("BNIX_STACK_GUARD_ARMED start=0x")?
+            .split_once(" end=0x")?;
+        Some((
+            u64::from_str_radix(start, 16).ok()?,
+            u64::from_str_radix(end, 16).ok()?,
+        ))
+    });
+    if let (Some((start, end)), [event]) = (armed, exceptions)
+        && start >= 0xffff_8000_0000_0000
+        && start.is_multiple_of(4096)
+        && start.checked_add(4096) == Some(end)
+        && event.starts_with("BNIX_EXCEPTION vector=8 error=0x0 ")
+        && event.contains(" df_ist=true ")
+        && let Some((_, cr2)) = event.rsplit_once(" cr2=0x")
+        && u64::from_str_radix(cr2, 16).is_ok_and(|fault| (start..end).contains(&fault))
+        && lines.contains(&format!("BNIX_STACK_GUARD_FAULT cr2=0x{cr2}").as_str())
+    {
+        return Ok(());
+    }
+    Err("missing double fault on IST1 with CR2 in the BSP guard page".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const BOOT: &str = "B-nix OS 2.0.0-dev x86_64\nBNIX_METADATA uefi64 fixture\nBNIX_VMM_READY root=0x2000 previous=0x1000 nxe=1 wp=1\nBNIX_PIT ticks=2\nBNIX_FB_OK 800x600\nBNIX_BOOT_OK\n";
+    const BOOT: &str = "B-nix OS 2.0.0-dev x86_64\nBNIX_METADATA uefi64 fixture\nBNIX_VMM_READY root=0x2000 previous=0x1000 nxe=1 wp=1\nBNIX_STACKS_READY guards=5 limine=unmapped\nBNIX_PIT ticks=2\nBNIX_FB_OK 800x600\nBNIX_BOOT_OK\n";
 
     #[test]
     fn requires_boot_evidence_and_success_exit() {
@@ -537,6 +568,35 @@ mod tests {
         assert!(verdict(Profile::Memory, &report, Some(33), true, 6144).is_ok());
         let low = report.replace("0x100001000", "0x1000");
         assert!(verdict(Profile::Memory, &low, Some(33), true, 6144).is_err());
+    }
+
+    #[test]
+    fn stack_guard_requires_live_ist_and_an_in_range_fault() {
+        let profile = Profile::Fault("stack-guard", 8);
+        let report = format!(
+            "{BOOT}BNIX_STACK_GUARD_ARMED start=0xffffffff8000a000 end=0xffffffff8000b000\nBNIX_EXCEPTION vector=8 error=0x0 rip=0xffffffff80001000 df_ist=true cr2=0xffffffff8000aff8\nBNIX_STACK_GUARD_FAULT cr2=0xffffffff8000aff8\n"
+        );
+        assert!(verdict(profile, &report, Some(33), true, 1024).is_ok());
+        assert!(
+            verdict(
+                profile,
+                &report.replace("df_ist=true", "df_ist=false"),
+                Some(33),
+                true,
+                1024
+            )
+            .is_err()
+        );
+        assert!(
+            verdict(
+                profile,
+                &report.replace("0xffffffff8000aff8", "0xffffffff8000b000"),
+                Some(33),
+                true,
+                1024
+            )
+            .is_err()
+        );
     }
 
     #[test]

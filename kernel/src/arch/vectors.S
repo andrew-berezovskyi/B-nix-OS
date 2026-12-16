@@ -24,24 +24,40 @@ bnix_idt:
 .balign 16
 bnix_tss:
     .zero 104
-.balign 16
-    .zero 16384
-bnix_rsp0_top:
-.global bnix_df_stack
-bnix_df_stack:
-    .zero 16384
-.global bnix_df_stack_top
-bnix_df_stack_top:
-    .zero 16384
-bnix_nmi_stack_top:
-    .zero 16384
-bnix_mc_stack_top:
+
+.macro guarded_stack name, bytes
+    .balign 4096
+    .global bnix_\name\()_guard
+bnix_\name\()_guard:
+    .skip 4096
+    .global bnix_\name\()_stack
+bnix_\name\()_stack:
+    .skip \bytes
+    .global bnix_\name\()_stack_top
+bnix_\name\()_stack_top:
+.endm
+
+guarded_stack bsp, 65536
+guarded_stack rsp0, 16384
+guarded_stack df, 16384
+guarded_stack nmi, 16384
+guarded_stack mc, 16384
 
 .section .text
+.global _start
+_start:
+    /* Enter Rust using a kernel-owned stack, with the SysV call alignment. */
+    cli
+    cld
+    mov rdi, rsp
+    lea rsp, [rip + bnix_bsp_stack_top]
+    call bnix_kernel_main
+    ud2
+
 .global bnix_load_gdt
 bnix_load_gdt:
     /* 64-bit TSS: RSP0 starts at byte 4, IST1 at 36, I/O map at 102. */
-    lea rax, [rip + bnix_rsp0_top]
+    lea rax, [rip + bnix_rsp0_stack_top]
     mov [rip + bnix_tss + 4], rax
     lea rax, [rip + bnix_df_stack_top]
     mov [rip + bnix_tss + 36], rax

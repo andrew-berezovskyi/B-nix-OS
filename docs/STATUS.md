@@ -4,12 +4,20 @@
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
 | M1 | VERIFIED | Clean ELF64/UEFI build. Ten consecutive boots, headless boot, and three controlled exceptions passed. M2 changes passed the same regression suite. |
-| M2 | IN PROGRESS | Physical frame allocation and BSP page-table ownership are verified. The QEMU paging suite checks map/unmap/protect, NX/W^X, and fault diagnostics. Guarded stacks, the kernel heap, and their integration tests are pending. |
+| M2 | IN PROGRESS | Physical frame allocation, BSP page-table ownership, and guarded BSP and exception stacks are verified. The kernel heap and its integration tests are pending. |
 | M3–M11 | PLANNED | See [SPEC.md](SPEC.md) for prerequisites and acceptance criteria. |
 
-## M2 kernel paging evidence
+## M2 guarded stacks evidence
 
-The BSP loads a new PML4 built from allocator frames, preserves the live bootstrap stack mapping, and uses local TLB invalidation. Runtime page permissions and the managed virtual window are documented in [ARCHITECTURE.md](ARCHITECTURE.md).
+The kernel enters Rust on its own 64 KiB BSP stack and leaves the Limine stack unmapped in the new root. The BSP, RSP0, double fault, NMI, and machine-check stacks have one unmapped lower page each. Boot verifies the five guards and the RW/NX stack mappings before switching roots.
+
+`cargo xtask test --suite exceptions` passed four QEMU cases, including a push into the BSP guard that faulted at `0xffffffff8000fff8` in the armed range `0xffffffff8000f000..0xffffffff80010000`. The processor delivered double fault with error code zero on IST1 and the host accepted QEMU exit 33. The focused log is in `target/bnix/stack-guard/stack-guard.serial.log`. The next slice is the kernel heap.
+
+Formatting and Clippy passed for host, bare-metal, and VM-test profiles. `cargo test --locked -p bnix-memory -p xtask` passed 10 tests. `cargo xtask test` and `cargo xtask test --suite memory-high` passed 23 QEMU cases in total, each with exit 33, on the WSL2, q35/TCG, and OVMF configuration described below. `cargo xtask image` rebuilt the normal ISO and ELF with identical checksums in a separate source directory. The normal ISO SHA-256 is `991a6859c12c307c1db241d6d1e4380e4baa29e693a28e27c392761577c77f52`. The ELF SHA-256 is `82089c4ed490c4839f5a49afc9a315a3662e310707b74e193956ab5d17762969`. See `target/bnix/stack-validation.log` for commands and host output.
+
+## M2 kernel paging baseline
+
+This baseline preceded the guarded stack switch. The BSP loaded a new PML4 built from allocator frames, preserved the Limine stack mapping, and used local TLB invalidation. Current page permissions and the managed virtual window are documented in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 | Command or check | Observed result |
 |---|---|
@@ -21,8 +29,6 @@ The BSP loads a new PML4 built from allocator frames, preserves the live bootstr
 | `cargo xtask image` and `sha256sum -c` | Repeated builds and a clean archive built in a separate source directory produced identical ISO and ELF hashes. |
 
 Normal ISO SHA-256 is `fd64d52b41b5076a71544523cc4860aa1a85305f255b42ffcdc043f6d7ceec0a`. ELF SHA-256 is `f84ab586cf7c9d2f18706ca254aafee787d1ea5b6e872033b8c678ce2889c79b`. Local evidence is in `target/bnix/paging-verification.log`, `target/bnix/paging-normal-256m.log`, and the `target/bnix/paging*` case directories.
-
-The next M2 slice should place the BSP and exception stacks behind guard pages, verify a controlled overflow fault, and introduce the kernel heap on top of the owned mapper.
 
 ## M2 physical allocator baseline
 

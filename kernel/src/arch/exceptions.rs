@@ -48,8 +48,31 @@ unsafe extern "C" {
     fn bnix_timer_irq();
     static bnix_exception_vectors: [unsafe extern "C" fn(); 32];
     static bnix_idt: UnsafeCell<[Gate; 256]>;
+    static bnix_bsp_guard: u8;
+    #[cfg(feature = "vm-test")]
+    static bnix_bsp_stack: u8;
+    static bnix_bsp_stack_top: u8;
+    static bnix_rsp0_guard: u8;
+    static bnix_rsp0_stack_top: u8;
+    static bnix_df_guard: u8;
     static bnix_df_stack: u8;
     static bnix_df_stack_top: u8;
+    static bnix_nmi_guard: u8;
+    static bnix_nmi_stack_top: u8;
+    static bnix_mc_guard: u8;
+    static bnix_mc_stack_top: u8;
+}
+
+pub fn guarded_stacks() -> [(u64, u64); 5] {
+    use core::ptr::addr_of;
+    [
+        (addr_of!(bnix_bsp_guard), addr_of!(bnix_bsp_stack_top)),
+        (addr_of!(bnix_rsp0_guard), addr_of!(bnix_rsp0_stack_top)),
+        (addr_of!(bnix_df_guard), addr_of!(bnix_df_stack_top)),
+        (addr_of!(bnix_nmi_guard), addr_of!(bnix_nmi_stack_top)),
+        (addr_of!(bnix_mc_guard), addr_of!(bnix_mc_stack_top)),
+    ]
+    .map(|(guard, top)| (guard.addr() as u64, top.addr() as u64))
 }
 
 pub fn init() {
@@ -93,6 +116,16 @@ extern "C" fn bnix_exception(vector: usize, code: u64, ip: u64, frame: usize) ->
 
     #[cfg(feature = "vm-test")]
     {
+        if option_env!("BNIX_FAULT") == Some("stack-guard")
+            && vector == DOUBLE_FAULT
+            && code == 0
+            && on_double_fault_stack
+            && (guarded_stacks()[0].0..core::ptr::addr_of!(bnix_bsp_stack).addr() as u64)
+                .contains(&cr2)
+        {
+            serial::line(format_args!("BNIX_STACK_GUARD_FAULT cr2={cr2:#x}"));
+            finish(true);
+        }
         if vector == 14 && crate::memory::paging::test::accept_fault(code, ip, cr2) {
             finish(true);
         }
@@ -134,6 +167,17 @@ pub fn run_test() -> ! {
                 (*bnix_idt.get())[13].attributes = 0;
                 asm!("mov ax, 0xfff8", "mov ds, ax", "ud2", options(noreturn));
             }
+        }
+        Some("stack-guard") => {
+            let guard = guarded_stacks()[0].0;
+            let bottom = core::ptr::addr_of!(bnix_bsp_stack).addr();
+            serial::line(format_args!(
+                "BNIX_STACK_GUARD_ARMED start={guard:#x} end={bottom:#x}"
+            ));
+            // SAFETY: With interrupts disabled in this isolated VM, move RSP
+            // to the bottom of its mapped stack and push into its guard. A
+            // page fault cannot push its frame there either, so #DF uses IST1.
+            unsafe { asm!("mov rsp, {}", "push rax", "ud2", in(reg) bottom, options(noreturn)) }
         }
         Some(other) => panic!("unknown exception test profile {other}"),
     }
