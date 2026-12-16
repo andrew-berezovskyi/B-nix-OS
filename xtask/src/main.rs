@@ -55,10 +55,12 @@ fn dispatch() -> Result {
             vm::test_virtio_flush()?;
             vm::test_virtio_write()?;
             vm::test_virtio_root()?;
+            vm::test_virtio_root_commit()?;
             vm::test_smp()?;
             vm::test_smp_lock()?;
             vm::test_apic_ipi()?;
             vm::test_apic_tlb()?;
+            vm::test_apic_tlb_range()?;
             vm::test_ap_ring3()?;
             vm::test_ap_queue()?;
             vm::test_ap_stress()?;
