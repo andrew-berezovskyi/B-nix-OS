@@ -126,7 +126,9 @@ pub(crate) fn run(tables: &Tables, frames: &mut FrameAllocator<'_>) {
                 assert!(id == first || id == parent);
                 immediate += 1;
             }
-            Event::IpcParked(_) | Event::IpcResolved(_, _) => panic!("unexpected IPC during wait"),
+            Event::IpcParked(_) | Event::IpcResolved(_, _) | Event::SpawnReturned(_, _) => {
+                panic!("unexpected native request during wait")
+            }
             Event::Preempted(id) => {
                 assert!(
                     pending.is_none() || id != parent,
