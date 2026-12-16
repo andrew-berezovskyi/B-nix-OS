@@ -42,6 +42,12 @@ The VM scheduler owns the task root and a separate bounded PID record. It destro
 
 `cargo xtask test --suite lifecycle` and `cargo xtask test --suite wait` passed under both `qemu64` and `max` at 256 MiB and one vCPU. The real parent parked twice, resumed with normal and fault status, and rejected foreign, duplicate and zero-PID waits. Both returned QEMU exit 33. The current wait case recovered 53,379 and 54,405 frames. The ordinary syscall and production profiles also passed. See `target/bnix/team-wait-{host,qemu}.log` and the [QA handoff](coordination/agents/06-qa.md).
 
+## M3 COM1 input and single-message IPC
+
+`cargo xtask test --suite console-read` passed on both CPU models. The host injected ASCII `AZ` only after the Ring 3 reader was suspended and an independent sibling made progress. The guest verified both reads, a pending byte preserved through six invalid requests, and recovery of 53,398 and 54,424 frames. The independent replay also verified a bounded failure when the host supplied no input.
+
+`cargo xtask test --suite ipc` passed on both CPU models with 53,374 and 54,400 frames restored. A scheduler-owned mailbox allowed two real processes to exchange two copied messages. It preserved a queued message after a full send, a short receive and invalid requests, rejected a foreign endpoint, and woke a parked receiver after peer exit. Both focused suites returned QEMU exit 33 for all four guest profiles. All 134 Rust host tests passed on the combined branch. See `target/bnix/team-input-ipc-{host,qemu}.log` and [the independent QA handoff](coordination/agents/06-qa.md).
+
 ## M3 synchronous extended state
 
 The HAL initializes kernel-owned FS/GS selectors and gates FSGSBASE through CPUID. The synchronous Ring 3 transition resets legacy state for each new context, preserves it across returning syscalls, and restores the owner after an exit or user fault. XSAVE and AVX remain disabled. The first VM run exposed inherited Limine selectors referencing the retired GDT. The HAL now initializes its selectors and bases before first user entry. See [ADR 012](DECISIONS.md#adr-012--eager-legacy-state-isolation-at-the-synchronous-ring-3-boundary).

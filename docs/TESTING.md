@@ -40,6 +40,8 @@ cargo xtask test --suite sleep
 cargo xtask test --suite production
 cargo xtask test --suite lifecycle
 cargo xtask test --suite wait
+cargo xtask test --suite console-read
+cargo xtask test --suite ipc
 ```
 
 The normal kernel initializes memory, loads `/sbin/init` from the read-only Limine module, observes its successful Ring 3 exit, and stays in HLT after the boot checks. It draws a short indicator when a suitable framebuffer exists. Stop interactive `run` with Ctrl+C. The normal ISO, `initramfs.bnix`, and ELF report are in `target/bnix/normal/`.
@@ -98,5 +100,7 @@ The sleep profile exercises experimental syscall 2. It checks two blocking calls
 The production profile boots the ordinary image on `qemu64` and `max` with 256 MiB and one vCPU. The host waits for real init output, scheduler and cleanup markers, and readiness, then stops the idle guest. The `max` CPU must have SMEP and SMAP active. Production tests use no debug-exit device.
 
 Lifecycle and native wait run on both CPU models with 256 MiB. Lifecycle checks private roots, assigned PIDs, orphan adoption, reap authorization and post-fault parent progress. Wait uses the selected image's experimental syscall 3 to park a real Ring 3 parent and resume it with two child statuses. The host verifies a hardware CPL3 #UD, proper error returns, and exact frame recovery. Each positive guest must exit with code 33.
+
+Console input and IPC each boot on both CPU models. The console runner waits for the exact armed marker and sends two bytes to QEMU's UART. The guest checks that invalid user requests leave the next byte pending, a valid short read preserves the adjacent byte, and all frames return. The IPC profile verifies a 32-byte bound, message snapshots, full and short queue errors, foreign endpoint rejection, receiver wake after peer exit and exact teardown. Test-specific calls remain disabled in normal boot.
 
 `bash tools/qa/compare-images.test.sh` checks the artifact comparison utility. `bash tools/qa/compare-images.sh FIRST_BUILD_ROOT SECOND_BUILD_ROOT` compares the ISO, kernel, and initramfs after two clean builds.

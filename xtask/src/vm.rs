@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use crate::{Result, firmware, limine_directory, run, verify_limine};
 
+mod console_input;
 mod initramfs;
+mod ipc;
 mod lifecycle;
 pub(crate) mod production;
 mod sleep;
@@ -35,6 +37,8 @@ pub enum Profile {
     Wakeup { idle: bool },
     Sleep,
     Lifecycle { hardened: bool, syscall: bool },
+    ConsoleRead { hardened: bool },
+    Ipc { hardened: bool },
 }
 
 impl Profile {
@@ -58,6 +62,8 @@ impl Profile {
             Self::Sleep => "sleep",
             Self::Lifecycle { syscall: false, .. } => "lifecycle",
             Self::Lifecycle { syscall: true, .. } => "wait",
+            Self::ConsoleRead { .. } => "console-read",
+            Self::Ipc { .. } => "ipc",
         }
     }
 
@@ -104,6 +110,8 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_SLEEP_TEST")
         .env_remove("BNIX_LIFECYCLE_TEST")
         .env_remove("BNIX_WAIT_TEST")
+        .env_remove("BNIX_CONSOLE_READ_TEST")
+        .env_remove("BNIX_IPC_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
@@ -160,6 +168,12 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             },
             "1",
         );
+    }
+    if matches!(profile, Profile::ConsoleRead { .. }) {
+        cargo.env("BNIX_CONSOLE_READ_TEST", "1");
+    }
+    if matches!(profile, Profile::Ipc { .. }) {
+        cargo.env("BNIX_IPC_TEST", "1");
     }
     run(&mut cargo)?;
     let programs = target_dir.join(TARGET).join("release");
@@ -507,6 +521,40 @@ fn test_parent_profiles(syscall: bool) -> Result {
     )
 }
 
+pub fn test_console_read() -> Result {
+    test_cpu_pair(
+        Profile::ConsoleRead { hardened: false },
+        Profile::ConsoleRead { hardened: true },
+    )
+}
+
+pub fn test_ipc() -> Result {
+    test_cpu_pair(
+        Profile::Ipc { hardened: false },
+        Profile::Ipc { hardened: true },
+    )
+}
+
+fn test_cpu_pair(baseline: Profile, hardened: Profile) -> Result {
+    let iso = image(baseline)?;
+    test_case(
+        baseline,
+        &iso,
+        &format!("{}-qemu64", baseline.name()),
+        1,
+        true,
+        256,
+    )?;
+    test_case(
+        hardened,
+        &iso,
+        &format!("{}-max", hardened.name()),
+        1,
+        true,
+        256,
+    )
+}
+
 fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory: u32) -> Result {
     let output = profile.output();
     let vars = copy_vars(&output, id)?;
@@ -517,7 +565,9 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         | Profile::Scheduler
         | Profile::Wakeup { .. }
         | Profile::Sleep
-        | Profile::Lifecycle { hardened: true, .. } => "max",
+        | Profile::Lifecycle { hardened: true, .. }
+        | Profile::ConsoleRead { hardened: true }
+        | Profile::Ipc { hardened: true } => "max",
         Profile::User("address-spaces", _)
         | Profile::Native
         | Profile::Elf
@@ -525,6 +575,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         | Profile::Initramfs => "qemu64,+smep,+smap",
         _ => "qemu64",
     };
+    let console_read = matches!(profile, Profile::ConsoleRead { .. });
     let mut child = qemu(iso, &vars, memory, cpus, vga, cpu)
         .args([
             "-serial",
@@ -532,15 +583,33 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
             "-device",
             "isa-debug-exit,iobase=0xf4,iosize=4",
         ])
-        .stdin(Stdio::null())
+        .stdin(if console_read {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(File::create(&serial_path)?)
         .stderr(File::create(&stderr_path)?)
         .spawn()?;
     let start = Instant::now();
+    let mut input_sent = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() < TIMEOUT => thread::sleep(Duration::from_millis(50)),
+            Ok(None) if start.elapsed() < TIMEOUT => {
+                if console_read && !input_sent {
+                    let input = child.stdin.as_mut().expect("piped guest input");
+                    match console_input::respond_when_armed(&serial_path, input) {
+                        Ok(sent) => input_sent = sent,
+                        Err(error) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(format!("{id}: serial input failed: {error}").into());
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
             result => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -657,6 +726,8 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::Wakeup { .. }
             | Profile::Sleep
             | Profile::Lifecycle { hardened: true, .. }
+            | Profile::ConsoleRead { hardened: true }
+            | Profile::Ipc { hardened: true }
     ) && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
     {
         return Err("missing SMEP/SMAP evidence".into());
@@ -726,6 +797,17 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             wait::verdict(after_ready, &exceptions, frames)
         } else {
             lifecycle::verdict(after_ready, &exceptions, frames)
+        };
+    }
+    if matches!(profile, Profile::ConsoleRead { .. } | Profile::Ipc { .. }) {
+        let frames = before_ready
+            .iter()
+            .find_map(|line| line.strip_prefix("BNIX_PMM_FREE frames="))
+            .and_then(|count| count.parse::<u64>().ok());
+        return if matches!(profile, Profile::ConsoleRead { .. }) {
+            console_input::verdict(after_ready, &exceptions, frames)
+        } else {
+            ipc::verdict(after_ready, &exceptions, frames)
         };
     }
     if let Profile::User(name, fault) = profile {

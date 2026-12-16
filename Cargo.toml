@@ -3,6 +3,7 @@ members = [
     "crates/bnix-abi",
     "crates/bnix-calculator",
     "crates/bnix-elf",
+    "crates/bnix-files-path",
     "crates/bnix-gpt",
     "crates/bnix-gui-protocol",
     "crates/bnix-initramfs",

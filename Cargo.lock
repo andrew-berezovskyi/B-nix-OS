@@ -15,6 +15,10 @@ name = "bnix-elf"
 version = "0.1.0"
 
 [[package]]
+name = "bnix-files-path"
+version = "0.1.0"
+
+[[package]]
 name = "bnix-gpt"
 version = "0.1.0"
 
