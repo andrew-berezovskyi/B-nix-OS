@@ -6,7 +6,7 @@ use bnix_lifecycle::{
 
 use super::*;
 use crate::process::{
-    Blocking,
+    Blocking, native_files,
     scheduler::ReadyQueue,
     wait_queue::{Condition, Event as WaitEvent, WaitQueue},
 };
@@ -24,6 +24,7 @@ pub(in crate::process) use ipc::{IPC_ACCESS, IPC_BROKEN, IPC_FULL, IPC_SHORT};
 struct Live<'kernel> {
     id: Pid,
     task: Task<'kernel>,
+    files: native_files::Files<'kernel>,
 }
 
 pub(in crate::process) struct Processes<'kernel, const N: usize> {
@@ -53,6 +54,7 @@ pub(in crate::process) enum Event {
     #[cfg(not(feature = "vm-test"))]
     ConsoleParked(Pid),
     SpawnReturned(Pid, i64),
+    FileReturned,
 }
 
 impl<'kernel, const N: usize> Processes<'kernel, N> {
@@ -62,6 +64,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         live[0] = Some(Live {
             id: INIT,
             task: init,
+            files: native_files::Files::new(),
         });
         let mut ready = ReadyQueue::new();
         ready.enqueue(INIT).expect("initial ready slot");
@@ -107,7 +110,11 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         };
         // The lifecycle table counts every live root plus the zombies. A
         // newly registered identity guarantees room in both live and ready.
-        *self.live.iter_mut().find(|slot| slot.is_none()).unwrap() = Some(Live { id, task });
+        *self.live.iter_mut().find(|slot| slot.is_none()).unwrap() = Some(Live {
+            id,
+            task,
+            files: native_files::Files::new(),
+        });
         #[cfg(not(feature = "vm-test"))]
         {
             self.spawned += 1;
@@ -151,7 +158,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         &mut self,
         frames: &mut FrameAllocator<'_>,
         tables: &'kernel crate::memory::paging::Tables,
-        archive: &bnix_initramfs::Archive<'_>,
+        archive: &bnix_initramfs::Archive<'kernel>,
     ) -> Result<Event, Error> {
         self.step_inner(frames, Some((tables, archive)))
     }
@@ -161,7 +168,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         frames: &mut FrameAllocator<'_>,
         images: Option<(
             &'kernel crate::memory::paging::Tables,
-            &bnix_initramfs::Archive<'_>,
+            &bnix_initramfs::Archive<'kernel>,
         )>,
     ) -> Result<Event, Error> {
         let id = self
@@ -219,6 +226,19 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     self.ready.enqueue(child).expect("new process ready slot");
                 }
                 Ok(Event::SpawnReturned(id, result))
+            }
+            Ok(Slice::Blocked(Blocking::File(request))) => {
+                let result = if let Some((_, archive)) = images {
+                    let live = self.live[index].as_mut().unwrap();
+                    native_files::serve(&mut live.files, &mut live.task.space, archive, request)
+                } else {
+                    super::super::NOT_IMPLEMENTED
+                };
+                self.set_parked_result(id, result);
+                self.ready
+                    .enqueue(id)
+                    .expect("ready slot for completed file syscall");
+                Ok(Event::FileReturned)
             }
             Ok(Slice::Terminated(outcome)) if id != INIT => {
                 let exit_status = match outcome {
@@ -401,7 +421,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         mut self,
         tables: &'kernel crate::memory::paging::Tables,
         frames: &mut FrameAllocator<'_>,
-        archive: &bnix_initramfs::Archive<'_>,
+        archive: &bnix_initramfs::Archive<'kernel>,
     ) -> Result<BootReport, Error> {
         let timer = PreemptionTimer::unmask();
         let mut preemptions = 0;
@@ -439,6 +459,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                         assert!(self.space(Pid::new(result as u64).unwrap()).is_some());
                     }
                 }
+                Ok(Event::FileReturned) => {}
                 Ok(Event::InitTerminal(outcome)) => {
                     if self.spawned != self.reaped {
                         break Err(Error::Control(

@@ -283,7 +283,11 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     let elf = programs.join("bnix-kernel");
     let init = fs::read(programs.join("bnix-init"))?;
     let shell = fs::read(programs.join("bnix-shell"))?;
-    let archive = initramfs::pack(&[(b"bin/shell", &shell), (b"sbin/init", &init)])?;
+    let archive = initramfs::pack(&[
+        (b"bin/shell", &shell),
+        (b"etc/motd", b"B-nix OS archive file ready\n"),
+        (b"sbin/init", &init),
+    ])?;
     fs::write(profile.output().join("initramfs.bnix"), archive)?;
     let header = Command::new("readelf")
         .args(["-h", "-l", "-W"])
@@ -1469,7 +1473,7 @@ fn shell_verdict(lines: &[&str], exceptions: &[&str], frames: Option<u64>) -> Re
         || lines
             != [
                 "shell: native command executed",
-                "commands: help, echo TEXT, exit [STATUS]",
+                "commands: help, echo TEXT, cat PATH, exit [STATUS]",
                 "shell: unknown command",
                 "shell: invalid command",
                 &result,

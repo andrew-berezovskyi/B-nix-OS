@@ -6,7 +6,8 @@ use core::panic::PanicInfo;
 use core::ptr::with_exposed_provenance;
 
 use bnix_runtime::{
-    ProcessError, WriteError, exit, read_console_byte, receive_message, send_message, write_console,
+    ProcessError, ReadOnlyFile, WriteError, exit, read_console_byte, receive_message, send_message,
+    write_console,
 };
 use bnix_shell::{Command, CommandError, LineEvent, LineInput, MAX_COMMAND_BYTES, parse};
 
@@ -20,7 +21,7 @@ global_asm!(
 );
 
 const USAGE: &[u8] = b"usage: shell -c COMMAND\n";
-const HELP: &[u8] = b"commands: help, echo TEXT, exit [STATUS]\n";
+const HELP: &[u8] = b"commands: help, echo TEXT, cat PATH, exit [STATUS]\n";
 
 #[unsafe(no_mangle)]
 extern "C" fn shell_main(stack: *const usize) -> ! {
@@ -121,6 +122,7 @@ fn execute(line: &[u8]) -> Result<LineResult, WriteError> {
             write_console(b"\n")?;
             0
         }
+        Ok(Command::Cat(path)) => cat(path)?,
         Ok(Command::Exit(status)) => return Ok(LineResult::Exit(u32::from(status))),
         Err(CommandError::Unknown) => {
             write_console(b"shell: unknown command\n")?;
@@ -132,6 +134,24 @@ fn execute(line: &[u8]) -> Result<LineResult, WriteError> {
         }
     };
     Ok(LineResult::Continue(status))
+}
+
+fn cat(path: &str) -> Result<u32, WriteError> {
+    let Ok(mut file) = ReadOnlyFile::open(path) else {
+        write_console(b"cat: open failed\n")?;
+        return Ok(1);
+    };
+    let mut data = [0_u8; 256];
+    loop {
+        match file.read(&mut data) {
+            Ok(0) => return Ok(0),
+            Ok(length) => write_console(&data[..length])?,
+            Err(_) => {
+                write_console(b"cat: read failed\n")?;
+                return Ok(1);
+            }
+        }
+    }
 }
 
 /// The source must point to a valid NUL-terminated argument supplied by the loader.
