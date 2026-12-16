@@ -26,6 +26,10 @@ use super::{SizingConfig, wait_hotplug};
 #[path = "pci_read_blocks.rs"]
 mod blocks;
 
+#[path = "pci_read_file.rs"]
+mod file;
+pub(crate) use file::probe_hotplug_virtio_file_read;
+
 #[path = "pci_read_fat32.rs"]
 mod fat32;
 pub(crate) use fat32::probe_hotplug_virtio_fat32;

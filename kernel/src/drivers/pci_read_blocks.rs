@@ -16,6 +16,7 @@ pub(super) struct NativeBlocks<'borrow, 'configuration, 'dma> {
     reader: &'borrow mut Reader<'configuration, ReadBus<'dma>>,
     geometry: Geometry,
     reads: u64,
+    read_attempts: u64,
 }
 
 impl<'borrow, 'configuration, 'dma> NativeBlocks<'borrow, 'configuration, 'dma> {
@@ -36,11 +37,17 @@ impl<'borrow, 'configuration, 'dma> NativeBlocks<'borrow, 'configuration, 'dma> 
             reader,
             geometry,
             reads: 0,
+            read_attempts: 0,
         })
     }
 
     pub(super) fn reads(&self) -> u64 {
         self.reads
+    }
+
+    /// Count the attempts even if a request fails before completion.
+    pub(super) fn read_attempts(&self) -> u64 {
+        self.read_attempts
     }
 }
 
@@ -61,6 +68,7 @@ impl BlockDevice for NativeBlocks<'_, '_, '_> {
             return Err(ReadError::BufferLength);
         }
         for (lba, sector) in lbas.zip(data.chunks_exact_mut(BYTES)) {
+            self.read_attempts += 1;
             if self.reader.read(lba..lba + 1, sector)? != BYTES {
                 return Err(ReadError::BufferLength);
             }
