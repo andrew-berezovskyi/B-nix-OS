@@ -37,3 +37,13 @@ This checkpoint follows `95a6540`. `crates/bnix-render/src/damage.rs` tracks up 
 The D-501 standalone WSL commands were repeated against D-502 using Rust 1.88.0. Formatting, strict Clippy on both targets and the `x86_64-unknown-none` build exited 0. All 10 host tests passed, including four new checks for clipped old/new bounds, ignored positions and duplicates, overflow plus reset, and full-output invalidation. The full log and target directory are under `target/desktop-d502/` in this worktree. No guest QEMU run was performed for this host-independent slice.
 
 Next, define an experimental GUI message framing contract with the lead and validate it in a freestanding parser before a native IPC integration. Keep user buffer ownership under the shared-memory contract.
+
+## D-503 experimental GUI handshake framing
+
+This checkpoint follows `d175a6c`. `crates/bnix-gui-protocol/` is a dependency-free freestanding codec for complete GUI handshake frames. The byte order is little-endian. The 16-byte header carries the four-byte `BNXG` magic, u16 framing revision 1, u16 opcode, u32 total frame byte length, and zero u32 reserved field. The receive ceiling is 4,096 bytes. Currently defined frames are exactly 20 bytes.
+
+Experimental opcode 1 offers an inclusive minimum and maximum as two nonzero u16 values; opcode 2 accepts a nonzero u16 protocol version followed by a zero u16 reserved field. The server selects the highest common version; the client verifies the selection against its original offer. Protocol version 1 is the only current protocol. Unknown opcodes, invalid version ranges, nonzero reserved fields, and incomplete or excessive frames fail explicitly. The transport and session are responsible for message ordering, peer identity and authorization. The codec carries no pointers, device rights or syscall IDs.
+
+Rust 1.88.0 under WSL2 passed formatting, four standalone host tests, strict Clippy for host and bare metal, and `cargo build --offline --target x86_64-unknown-none`, all with exit 0. Tests use fixed reference bytes, both version negotiation outcomes, and malformed frame mutations. The full log is `target/desktop-d503/validation.log`. Registration and CI integration remain with the lead. No transport, native guest connection or QEMU display gate is claimed.
+
+A useful next independent surface task is to validate logical dimensions, pixel stride and checked byte budgets separately from handle ownership construction. Agree with the lead on budget policy and whether to keep it separate from experimental wire message IDs.
