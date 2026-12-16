@@ -8,6 +8,8 @@
 
 use core::ops::Range;
 
+pub mod document;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     InvalidUtf8,
