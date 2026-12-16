@@ -1,0 +1,137 @@
+#![no_std]
+#![forbid(unsafe_code)]
+
+//! Bounded process identity and parent-owned reaping.
+
+use core::num::NonZeroU64;
+
+pub type Pid = NonZeroU64;
+pub const INIT: Pid = NonZeroU64::MIN;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExitStatus {
+    Exited(u32),
+    Fault { vector: u8, error: u64 },
+    InvalidReturn,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Full,
+    IdExhausted,
+    Missing,
+    ParentExited,
+    NotChild,
+    AlreadyExited,
+    InitialProcess,
+}
+
+#[derive(Clone, Copy)]
+struct Process {
+    id: Pid,
+    parent: Pid,
+    outcome: Option<ExitStatus>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExitNotification {
+    pub parent: Pid,
+    /// Init may already be waiting and must recheck its adopted children.
+    pub init_adopted_zombie: bool,
+}
+
+/// Use under exclusive scheduler ownership. Retire execution and resources
+/// before recording a terminal status. Synchronize waiter registration with
+/// the status check before parking a parent.
+pub struct ProcessTable<const N: usize> {
+    slots: [Option<Process>; N],
+    last: Pid,
+}
+
+impl<const N: usize> ProcessTable<N> {
+    pub fn new() -> Result<Self, Error> {
+        let mut slots = [None; N];
+        *slots.first_mut().ok_or(Error::Full)? = Some(Process {
+            id: INIT,
+            parent: INIT,
+            outcome: None,
+        });
+        Ok(Self { slots, last: INIT })
+    }
+
+    pub fn spawn(&mut self, parent: Pid) -> Result<Pid, Error> {
+        let parent_slot = self.index(parent)?;
+        if self.slots[parent_slot].unwrap().outcome.is_some() {
+            return Err(Error::ParentExited);
+        }
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(Error::Full)?;
+        let id = self.last.checked_add(1).ok_or(Error::IdExhausted)?;
+        *slot = Some(Process {
+            id,
+            parent,
+            outcome: None,
+        });
+        self.last = id;
+        Ok(id)
+    }
+
+    /// Record one terminal outcome and return the parent to notify.
+    /// Adopt both live children and zombies before publishing the outcome.
+    pub fn exit(&mut self, id: Pid, outcome: ExitStatus) -> Result<ExitNotification, Error> {
+        if id == INIT {
+            return Err(Error::InitialProcess);
+        }
+        let index = self.index(id)?;
+        let process = self.slots[index].unwrap();
+        if process.outcome.is_some() {
+            return Err(Error::AlreadyExited);
+        }
+        let mut init_adopted_zombie = false;
+        for child in self.slots.iter_mut().flatten() {
+            if child.parent == id {
+                child.parent = INIT;
+                init_adopted_zombie |= child.outcome.is_some();
+            }
+        }
+        self.slots[index] = Some(Process {
+            outcome: Some(outcome),
+            ..process
+        });
+        Ok(ExitNotification {
+            parent: process.parent,
+            init_adopted_zombie,
+        })
+    }
+
+    /// Return `None` for a live child. Consume a terminal outcome at most
+    /// once, freeing a slot while retaining monotonic process identities.
+    pub fn reap(&mut self, parent: Pid, child: Pid) -> Result<Option<ExitStatus>, Error> {
+        let parent_index = self.index(parent)?;
+        if self.slots[parent_index].unwrap().outcome.is_some() {
+            return Err(Error::ParentExited);
+        }
+        let index = self.index(child)?;
+        let record = self.slots[index].unwrap();
+        if child == INIT || record.parent != parent {
+            return Err(Error::NotChild);
+        }
+        if record.outcome.is_some() {
+            self.slots[index] = None;
+        }
+        Ok(record.outcome)
+    }
+
+    fn index(&self, id: Pid) -> Result<usize, Error> {
+        self.slots
+            .iter()
+            .position(|slot| slot.is_some_and(|process| process.id == id))
+            .ok_or(Error::Missing)
+    }
+}
+
+#[cfg(test)]
+mod tests;
