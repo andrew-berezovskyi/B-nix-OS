@@ -11,6 +11,7 @@ use core::num::NonZeroU64;
 
 pub mod commit;
 pub mod directory;
+pub mod directory_read;
 
 const MAGIC: &[u8; 8] = b"BNIXROOT";
 const VERSION: u16 = 0;
