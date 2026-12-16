@@ -1,0 +1,165 @@
+#![no_std]
+#![forbid(unsafe_code)]
+
+//! Version 1 of the portable Settings preference record.
+//!
+//! The 16-byte record contains the `BNXP` magic, a u16 version and a u16
+//! total length, theme and locale bytes, one flags byte and one reserved
+//! zero byte, then the scale numerator and denominator as u16 values.
+//! All multibyte fields use little endian. Flag bit 0 means reduced motion.
+
+const MAGIC: [u8; 4] = *b"BNXP";
+const VERSION: u16 = 1;
+pub const RECORD_BYTES: usize = 16;
+pub const MAX_SCALE_COMPONENT: u16 = 4096;
+const REDUCED_MOTION: u8 = 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Theme {
+    Light = 0,
+    Dark = 1,
+    HighContrast = 2,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Locale {
+    English = 0,
+    Ukrainian = 1,
+}
+
+/// Reduced rational scale in the inclusive range 3/4 through 3/1.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Scale {
+    numerator: u16,
+    denominator: u16,
+}
+
+impl Scale {
+    pub const IDENTITY: Self = Self {
+        numerator: 1,
+        denominator: 1,
+    };
+
+    pub fn new(numerator: u16, denominator: u16) -> Result<Self, Error> {
+        let top = u32::from(numerator);
+        let bottom = u32::from(denominator);
+        if numerator == 0
+            || denominator == 0
+            || numerator > MAX_SCALE_COMPONENT
+            || denominator > MAX_SCALE_COMPONENT
+            || top * 4 < bottom * 3
+            || top > bottom * 3
+        {
+            return Err(Error::Scale);
+        }
+        let divisor = gcd(numerator, denominator);
+        Ok(Self {
+            numerator: numerator / divisor,
+            denominator: denominator / divisor,
+        })
+    }
+
+    pub const fn ratio(self) -> (u16, u16) {
+        (self.numerator, self.denominator)
+    }
+}
+
+fn gcd(mut left: u16, mut right: u16) -> u16 {
+    while right != 0 {
+        (left, right) = (right, left % right);
+    }
+    left
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Length,
+    Magic,
+    Version,
+    Reserved,
+    Theme,
+    Locale,
+    Scale,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Preferences {
+    pub theme: Theme,
+    pub locale: Locale,
+    pub scale: Scale,
+    pub reduced_motion: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            theme: Theme::Dark,
+            locale: Locale::English,
+            scale: Scale::IDENTITY,
+            reduced_motion: false,
+        }
+    }
+}
+
+impl Preferences {
+    pub fn encode(self) -> [u8; RECORD_BYTES] {
+        let mut record = [0; RECORD_BYTES];
+        record[..4].copy_from_slice(&MAGIC);
+        record[4..6].copy_from_slice(&VERSION.to_le_bytes());
+        record[6..8].copy_from_slice(&(RECORD_BYTES as u16).to_le_bytes());
+        record[8] = self.theme as u8;
+        record[9] = self.locale as u8;
+        record[10] = if self.reduced_motion {
+            REDUCED_MOTION
+        } else {
+            0
+        };
+        record[12..14].copy_from_slice(&self.scale.numerator.to_le_bytes());
+        record[14..16].copy_from_slice(&self.scale.denominator.to_le_bytes());
+        record
+    }
+
+    /// Validate the entire record before applying any settings. Policy for
+    /// fallback or replacement of existing settings belongs to the caller.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let record: &[u8; RECORD_BYTES] = bytes.try_into().map_err(|_| Error::Length)?;
+        if record[..4] != MAGIC {
+            return Err(Error::Magic);
+        }
+        if field(record, 4) != VERSION {
+            return Err(Error::Version);
+        }
+        if usize::from(field(record, 6)) != RECORD_BYTES {
+            return Err(Error::Length);
+        }
+        if record[10] & !REDUCED_MOTION != 0 || record[11] != 0 {
+            return Err(Error::Reserved);
+        }
+        let theme = match record[8] {
+            0 => Theme::Light,
+            1 => Theme::Dark,
+            2 => Theme::HighContrast,
+            _ => return Err(Error::Theme),
+        };
+        let locale = match record[9] {
+            0 => Locale::English,
+            1 => Locale::Ukrainian,
+            _ => return Err(Error::Locale),
+        };
+        Ok(Self {
+            theme,
+            locale,
+            reduced_motion: record[10] == REDUCED_MOTION,
+            scale: Scale::new(field(record, 12), field(record, 14))?,
+        })
+    }
+}
+
+fn field(record: &[u8; RECORD_BYTES], start: usize) -> u16 {
+    u16::from_le_bytes([record[start], record[start + 1]])
+}
+
+#[cfg(test)]
+mod tests;
