@@ -107,8 +107,14 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
             arch::finish(true);
         }
         if arch::apic::ENABLED {
-            arch::apic::run_bsp(&multiprocessor)
-                .unwrap_or_else(|error| panic!("xAPIC IPI: {error}"));
+            if arch::apic::TLB_TEST {
+                tables
+                    .probe_remote_tlb(&mut frames, &multiprocessor)
+                    .unwrap_or_else(|error| panic!("xAPIC TLB: {error:?}"));
+            } else {
+                arch::apic::run_bsp(&multiprocessor, || Ok(()))
+                    .unwrap_or_else(|error| panic!("xAPIC IPI: {error}"));
+            }
             arch::finish(true);
         }
         if option_env!("BNIX_SHELL_TEST") == Some("1") {

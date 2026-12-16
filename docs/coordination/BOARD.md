@@ -65,7 +65,10 @@ The starting baseline is `0d2d8b7`. M0–M3 are verified. Native M4 work and lat
 | P-413 / Q-619 | 04 / 06 | VERIFIED VM SLICE | `d00d47f` detects a real modern VirtIO PCI function and verifies its absence in a control guest. QA replay is recorded at `7d6f7de`. |
 | P-414 | 04 | VERIFIED COMPONENT | `81aa6de` validates 32/64-bit BAR assignments and independently supplied resource apertures. No BAR is mapped or sized by this decoder. |
 | D-514 | 03 | VERIFIED COMPONENT | `bcfd41d` rejects stale input and requires client-state resynchronization after queue overflow. Twenty-five protocol tests passed. |
-| K-402 | 02 | IN PROGRESS | Controlled fixed-vector xAPIC IPI with supervisor UC mapping, local EOI and bounded acknowledgement. |
-| P-415 | 04 | IN PROGRESS | Reversible BAR sizing for the exclusive injected VirtIO device in QEMU. Native MMIO and DMA follow verified restoration. |
+| K-402 | 02 | VERIFIED VM SLICE | `67553cb` verifies hardware fixed-vector xAPIC IPI with supervisor UC mapping and local EOI on two CPU models at 2/4 vCPUs. |
+| K-403 | 02 | VERIFIED VM SLICE | `658ebb1` observes stale AP translations, invalidates one fixed VA, verifies the replacement and restores both backing frames after all acknowledgements. General-purpose shootdown is pending. |
+| P-415 / P-416 | 04 / 06 | VERIFIED VM SLICE | The cold probe refused OVMF-enabled bus mastering. `224ccb7` uses a separate late QMP attachment and verifies restoration of 32-bit and 64-bit unassigned BARs, plus the absence case. |
+| P-417 | 04 | IN PROGRESS | Validate OVMF bridge resource windows before assigning and mapping the hotplug device. |
+| A-509 | 05 | VERIFIED COMPONENT | `3bbf764` verifies bounded Files pane navigation with confirmed directory opens. No VFS or GUI wiring is implied. |
 
 Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform preparation can verify queue configuration with a register fixture before M3 acceptance. Desktop and Apps preparation can verify the software scene and application data models before the M5 entry gate.

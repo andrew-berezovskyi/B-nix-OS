@@ -40,6 +40,7 @@ cargo xtask test --suite pci
 cargo xtask test --suite pci-hotplug
 cargo xtask test --suite smp
 cargo xtask test --suite apic-ipi
+cargo xtask test --suite apic-tlb
 cargo xtask test --suite shell
 cargo xtask test --suite scheduler
 cargo xtask test --suite wakeup
@@ -107,6 +108,8 @@ The `pci-hotplug` suite boots with an empty PCIe root port. After the kernel con
 The `smp` suite runs the common boot image at 1, 2 and 4 vCPUs on both `qemu64` and `max`, with 256 MiB and private OVMF VARS for each case. It requires one exact pre-readiness summary with the advertised CPU count, the matching number of completed AP workloads and guarded primary stacks, followed by QEMU exit 33. The guest checks each AP's LAPIC ID, stack, descriptors, active CR3 and interrupt state before counting it.
 
 The `apic-ipi` suite boots the dedicated fixed-vector image with 2 and 4 vCPUs on both CPU models. It requires the ordinary AP rendezvous and boot readiness, then an acknowledgement and verified local EOI from each AP. Each AP recognizes the hardware frame before acknowledging and returns to an interrupt-masked state. A kernel-only uncacheable mapping accesses xAPIC registers for this test. The ordinary release omits the IPI gate and handler. TLB invalidation and scheduler IPIs require separate tests.
+
+The `apic-tlb` suite uses the same two CPU models and vCPU counts. The BSP retains both physical frames while APs warm a fixed kernel test address. After the BSP replaces the mapping, each AP observes the old sentinel, invalidates that specific virtual address and observes the new sentinel. Every AP must acknowledge before the BSP releases either frame. The frame counts must match the starting baseline. General-purpose shootdown and concurrent production address-space changes remain outside this profile.
 
 Portable graphics and storage fixtures continue to run separately from guest tests. Run `cargo test --locked -p bnix-render -p bnix-gui-protocol -p bnix-gpt` and build those packages for `x86_64-unknown-none`. The portable results cover reference pixel composition, damage, frame negotiation and read-only GPT parsing.
 
