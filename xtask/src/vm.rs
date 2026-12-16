@@ -53,6 +53,7 @@ pub enum Profile {
     Pci { attached: bool },
     PciHotplug { attached: bool },
     PciAssign { open: bool },
+    VirtioMmio,
 }
 
 impl Profile {
@@ -88,6 +89,7 @@ impl Profile {
             Self::Pci { .. } => "pci",
             Self::PciHotplug { .. } => "pci-hotplug",
             Self::PciAssign { .. } => "pci-assign",
+            Self::VirtioMmio => "virtio-mmio",
         }
     }
 
@@ -142,6 +144,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_PCI_TEST")
         .env_remove("BNIX_PCI_HOTPLUG_TEST")
         .env_remove("BNIX_PCI_ASSIGN_TEST")
+        .env_remove("BNIX_VIRTIO_MMIO_TEST")
         .env_remove("BNIX_APIC_IPI_TEST")
         .env_remove("BNIX_APIC_TLB_TEST")
         .env_remove("BNIX_SMP_LOCK_TEST")
@@ -205,6 +208,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::PciAssign { .. }) {
         cargo.env("BNIX_PCI_ASSIGN_TEST", "1");
+    }
+    if matches!(profile, Profile::VirtioMmio) {
+        cargo.env("BNIX_VIRTIO_MMIO_TEST", "1");
     }
     if matches!(profile, Profile::ApicIpi { .. }) {
         cargo.env("BNIX_APIC_IPI_TEST", "1");
@@ -658,6 +664,12 @@ pub fn test_pci_assign() -> Result {
     test_case(closed, &iso, "pci-assign-closed", 1, true, 256)
 }
 
+pub fn test_virtio_mmio() -> Result {
+    let profile = Profile::VirtioMmio;
+    let iso = image(profile)?;
+    test_case(profile, &iso, "virtio-mmio", 1, true, 256)
+}
+
 pub fn test_apic_ipi() -> Result {
     test_apic_pair(
         Profile::ApicIpi { hardened: false },
@@ -759,10 +771,12 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
     let mut qemu = qemu(iso, &vars, memory, cpus, vga, cpu);
     if matches!(
         profile,
-        Profile::PciHotplug { .. } | Profile::PciAssign { .. }
+        Profile::PciHotplug { .. } | Profile::PciAssign { .. } | Profile::VirtioMmio
     ) {
         let reserve = match profile {
-            Profile::PciAssign { open: true } => ",mem-reserve=1M,pref64-reserve=1M",
+            Profile::PciAssign { open: true } | Profile::VirtioMmio => {
+                ",mem-reserve=1M,pref64-reserve=1M"
+            }
             Profile::PciAssign { open: false } => ",mem-reserve=0,pref64-reserve=0",
             _ => "",
         };
@@ -773,6 +787,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         Profile::Pci { attached: true }
             | Profile::PciHotplug { attached: true }
             | Profile::PciAssign { .. }
+            | Profile::VirtioMmio
     ) {
         let disk = output.join("virtio-probe.raw");
         File::create(&disk)?.set_len(512)?;
@@ -790,7 +805,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
     }
     let qmp = if matches!(
         profile,
-        Profile::PciHotplug { attached: true } | Profile::PciAssign { .. }
+        Profile::PciHotplug { attached: true } | Profile::PciAssign { .. } | Profile::VirtioMmio
     ) {
         let endpoint = pci_hotplug::Endpoint::create()?;
         qemu.args(["-qmp", &endpoint.qemu_argument()]);
@@ -815,7 +830,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         .spawn()?;
     let start = Instant::now();
     if let Some(endpoint) = &qmp {
-        if let Err(error) = endpoint.attach(&serial_path) {
+        if let Err(error) = endpoint.attach(&serial_path, matches!(profile, Profile::VirtioMmio)) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("{id}: {error}; see {}", serial_path.display()).into());
@@ -1076,6 +1091,9 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     }
     if let Profile::PciAssign { open } = profile {
         return pci_assignment::verdict(after_ready, &exceptions, open);
+    }
+    if matches!(profile, Profile::VirtioMmio) {
+        return pci_hotplug::virtio_mmio_verdict(after_ready, &exceptions);
     }
     if matches!(profile, Profile::Shell) {
         let frames = before_ready

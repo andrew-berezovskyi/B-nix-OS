@@ -28,13 +28,18 @@ impl Endpoint {
         format!("unix:{socket},server=on,wait=off")
     }
 
-    pub(super) fn attach(&self, serial: &Path) -> Result {
-        run(Command::new("python3")
+    pub(super) fn attach(&self, serial: &Path, small_queue: bool) -> Result {
+        let mut command = Command::new("python3");
+        command
             .args(["tools/qa/pci-hotplug.py", "--socket"])
             .arg(&self.socket)
             .arg("--serial")
             .arg(serial)
-            .args(["--attach", "true", "--timeout", "20"]))
+            .args(["--attach", "true", "--timeout", "20"]);
+        if small_queue {
+            command.args(["--queue-size", "8"]);
+        }
+        run(&mut command)
     }
 }
 
@@ -114,4 +119,24 @@ pub(super) fn ready_target(line: Option<&str>) -> Option<(&str, &str)> {
     } else {
         None
     }
+}
+
+pub(super) fn virtio_mmio_verdict(lines: &[&str], exceptions: &[&str]) -> Result {
+    const PREFIX: &str = "BNIX_VIRTIO_MMIO ";
+    let mut evidence = lines
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with(READY) || line.starts_with(PREFIX));
+    let (_, target) =
+        ready_target(evidence.next()).ok_or("missing VirtIO MMIO hotplug readiness")?;
+    let expected = format!(
+        "{PREFIX}bdf={target} vendor=1af4 device=1042 queues=1 size=8 version1=1 status=0 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+    );
+    if exceptions.is_empty()
+        && evidence.next() == Some(expected.as_str())
+        && evidence.next().is_none()
+    {
+        return Ok(());
+    }
+    Err(format!("missing exact VirtIO MMIO and cleanup evidence {expected:?}").into())
 }
