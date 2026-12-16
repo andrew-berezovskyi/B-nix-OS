@@ -43,6 +43,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bnix-lifecycle"
+version = "0.1.0"
+
+[[package]]
 name = "bnix-memory"
 version = "0.1.0"
 
@@ -66,6 +70,10 @@ dependencies = [
 
 [[package]]
 name = "bnix-terminal-model"
+version = "0.1.0"
+
+[[package]]
+name = "bnix-text-buffer"
 version = "0.1.0"
 
 [[package]]
