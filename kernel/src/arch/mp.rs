@@ -18,8 +18,10 @@ global_asm!(include_str!("mp.S"));
 
 const AP_COUNT: usize = MAX_CPUS - 1;
 #[cfg(feature = "vm-test")]
-const AP_RING3: bool =
-    super::ap_ring3::ENABLED || super::ap_syscall::ENABLED || super::ap_syscall::elf::ENABLED;
+const AP_RING3: bool = super::ap_ring3::ENABLED
+    || super::ap_syscall::ENABLED
+    || super::ap_syscall::elf::ENABLED
+    || super::ap_syscall::elf::WAKE_ENABLED;
 #[cfg(not(feature = "vm-test"))]
 const AP_RING3: bool = false;
 const STACKS_PER_AP: usize = 5;
@@ -212,7 +214,7 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
                     Gate::interrupt(super::ap_ring3::bnix_ap_ring3_gate, 0, 3);
             }
             if super::apic::ENABLED {
-                let gate = if super::ap_wake::ENABLED {
+                let gate = if super::ap_wake::ENABLED || super::ap_syscall::elf::WAKE_ENABLED {
                     super::ap_wake::bnix_ap_wake_gate
                 } else {
                     super::apic::bnix_apic_probe_gate
@@ -421,7 +423,17 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
         }
         phase.store(READY, Ordering::Release);
         #[cfg(feature = "vm-test")]
-        if super::ap_syscall::elf::ENABLED {
+        if super::ap_syscall::elf::WAKE_ENABLED {
+            super::ap_syscall::elf::run_wake_ap(
+                topology_slot,
+                lapic_id,
+                root,
+                rsp0,
+                stack_top,
+                STACK_BYTES as u64,
+            );
+            super::halt();
+        } else if super::ap_syscall::elf::ENABLED {
             super::ap_syscall::elf::run_ap(topology_slot, lapic_id, root, rsp0);
         } else if super::ap_syscall::ENABLED {
             super::ap_syscall::run_ap(lapic_id, root, rsp0);

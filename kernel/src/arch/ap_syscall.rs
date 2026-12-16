@@ -346,7 +346,7 @@ extern "C" fn bnix_ap_sys_check(
     if live_flags & (USER_DF_AC | (1 << 9)) != 0 {
         return 2;
     }
-    if elf::ENABLED {
+    if elf::ENABLED || elf::WAKE_ENABLED {
         return elf::check_exit(frame, scratch, saved_fs, saved_gs);
     }
     let Some((index, slot)) = SLOTS

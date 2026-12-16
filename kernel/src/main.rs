@@ -176,6 +176,11 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
             drivers::pci::probe();
             arch::finish(true);
         }
+        if arch::ap_syscall::elf::WAKE_ENABLED {
+            arch::ap_syscall::elf::run_wake_bsp(&tables, &mut frames, &multiprocessor, &archive)
+                .unwrap_or_else(|error| panic!("AP ELF wake: {error:?}"));
+            arch::finish(true);
+        }
         if arch::ap_wake::ENABLED {
             arch::ap_wake::run_bsp(&multiprocessor)
                 .unwrap_or_else(|error| panic!("AP park/wake: {error}"));
