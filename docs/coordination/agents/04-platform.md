@@ -230,3 +230,8 @@ Run this crate in workspace host CI during lead integration. After the M3 gate, 
 - P-425 independent pure-FLUSH and read-only guests plus the earlier sector present/absent guests all retained exit 33. See local `target/bnix/platform/p426-{host-tests,independent-qemu}.log`, `virtio-write-{commit,reopen}.serial.log` and `p426-check.sh`. The lead owns the official checked runner and main dispatch. These measurements establish fresh-process persistence under the stated backend configuration. Power-loss behavior remains a separate fault-injection requirement.
 
 - Independent fingerprint refusal replay used a second newly created regular raw file with only the first byte of LBA 6 changed. The guest reported the specific pre-write LBA 6 mismatch, emitted no success marker and returned debug exit 35 in 2.58 s. The outer test expected this refusal and verified the entire file remained byte-identical. See local `target/bnix/platform/p426-negative{,.serial}.log`.
+
+### P-426 exact integrated replay
+
+- Independent archive replay of `4e20aea` passed locked metadata, strict kernel VM-test Clippy and `cargo xtask test --suite virtio-write`. The commit guest returned debug exit 33 in 2.83 s. The fresh read-only reopen guest returned debug exit 33 in 2.82 s. Both are from the official late-insertion runner and its whole-image comparison of the same disposable regular file.
+- Commit and reopen ISO SHA-256 values were `a7fa3d01153f17f89c578204c9ccf9fc9f46447862e89af4a469987fa4a5e7ac` and `d25d7a46c1fbbf7471b7df60bd601b92c6e96298dae038b46da5882cacb432b68f`. See local `target/bnix/platform/p426-official-qemu.log`. Specialist merge `74b0a18` retained both original test notes and matched the official kernel, crates, tools, runner, manifest and lock tree.
