@@ -3,7 +3,11 @@
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
-hook_directory=$(git rev-parse --git-path hooks)
+if git config --get core.hooksPath >/dev/null; then
+    printf 'Git has a custom core.hooksPath. Add bash tools/qa/check-lock.sh --pre-push to the repository hook.\n' >&2
+    exit 1
+fi
+hook_directory="$(git rev-parse --path-format=absolute --git-common-dir)/hooks"
 hook="$hook_directory/pre-push"
 
 known_hook() {
