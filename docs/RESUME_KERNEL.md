@@ -2,7 +2,7 @@
 
 ## Current baseline
 
-M0, M1, and M2 are verified. M3 is in progress. Native init and synchronous extended-state isolation have QEMU evidence. Next is timer-driven scheduling with per-thread resumable state.
+M0, M1, and M2 are verified. M3 is in progress. Native init, the non-interactive native shell and scoped timer-preempted contexts have QEMU evidence. Production scheduling, interactive input, IPC and process wait/reap remain open.
 
 | Completed work | Source and decisions |
 | --- | --- |
@@ -36,6 +36,6 @@ M0, M1, and M2 are verified. M3 is in progress. Native init and synchronous exte
 
 1. Verify `andrew-berezovskyi` under [AGENTS.md](../AGENTS.md), fetch `origin/main`, and inspect the active branch and worktrees. Keep the legacy and branding refs separate.
 2. Read the M3 gate in [SPEC.md](SPEC.md), the [ABI](ABI.md), and ADRs 009–011. Recheck `cargo xtask test --suite initramfs` and review [STATUS.md](STATUS.md).
-3. Rerun `cargo xtask test --suite extended-state`. Review [the worker handoff](coordination/agents/02-kernel.md) and fetch `codex/team-kernel` for the unlinked ready-queue checkpoint `1dca8f5`.
-4. Introduce scheduler-owned resumable contexts and the timer-driven single-core round-robin path. Verify x87/SSE and FS/GS across suspension, preemption, at least 16 simultaneous independent processes and resource reclamation.
-5. Build wait/reap, blocking input, basic IPC, and a native shell on scheduled processes. Keep later milestones gated on M3 acceptance.
+3. Rerun `cargo xtask test --suite extended-state`, `cargo xtask test --suite scheduler`, and `cargo xtask test --suite shell`. Read [the kernel worker handoff](coordination/agents/02-kernel.md) and [the independent QA handoff](coordination/agents/06-qa.md). Fetch `codex/team-kernel` and inspect its latest deadline and idle wake checkpoints.
+4. Move the verified IRQ and continuation ownership into the normal scheduler path. Replace fixed fixture identities with allocated process IDs and define typed wake causes, idle and return-state errors. Add guest tests for idle and simultaneous runnable tasks before exposing a native sleep or wait ABI.
+5. Implement process wait/reap, blocking console input and basic IPC. Launch the ELF shell through the normal scheduler and verify interactive commands, sibling fault containment and resource reclamation. Keep later milestones gated on M3 acceptance.

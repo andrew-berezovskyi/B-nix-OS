@@ -7,8 +7,18 @@ The multi-agent kernel work extends the initramfs baseline `0d2d8b7`. The [kerne
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
 | M1 | VERIFIED | Clean ELF64/UEFI build. Ten consecutive boots, headless boot, and three controlled exceptions passed. M2 changes passed the same regression suite. |
 | M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
-| M3 | IN PROGRESS | The previous boot and process checks pass. Synchronous x87/SSE and FS/GS isolation passed under two QEMU CPU models. Timer preemption, extended state across suspended threads, shell, wait queues and IPC remain open. |
+| M3 | IN PROGRESS | The native shell and 16-process PIT preemption passed in separate guest profiles. Production scheduling, an interactive shell, process wait/reap, input, and basic IPC remain open. |
 | M4–M11 | PLANNED | Portable GPT, renderer and GUI framing have separate component evidence. Native integration and milestone acceptance remain gated by [SPEC.md](SPEC.md). |
+
+## M3 native command execution and PIT preemption
+
+The initramfs contains the separate freestanding ELF64 `/bin/shell` and `/sbin/init`. A userspace runtime provides bounded native console output and exit. The shell runs bounded `help`, `echo`, and `exit` commands via `-c`. The five guest invocations emitted real output, returned 0, 0, 37, 127 and 2, and restored 53,415 frames. `cargo xtask test --suite shell` exited zero. See `target/bnix/shell/shell-256m.serial.log`.
+
+The scheduler VM uses real PIT IRQ0 ticks to switch across 16 simultaneously resident independent address spaces. The owner copies the whole CPL3 interrupt and general-register frame off the shared interrupt stack, saves x87/SSE and FS/GS, restores the kernel root and selects another continuation from a bounded FIFO. An independent review found that CPL3 AC survives the interrupt boundary. The fix clears it before supervisor execution while preserving the user's saved flags. The integrated guard refuses a preemption with missing context pointers. See [the QA handoff](coordination/agents/06-qa.md).
+
+`cargo xtask test --suite scheduler` passed on QEMU `max`, q35/TCG, OVMF, 256 MiB and one vCPU with SMEP and SMAP. One integrated run observed 865 hardware preemptions with a minimum of 14 for each task, one attributed CPL3 #UD, 15 native exits, and recovery of all 54,422 frames. QEMU exited 33. The fixture measures IRQ-driven user context switching. Production boot still starts native init synchronously. See `target/bnix/scheduler/scheduler-256m.serial.log`.
+
+The integration passed 82 host tests, format and bare-metal Clippy checks, a clean-source reproduction of the ISO, initramfs and kernel hashes, and 45 distinct QEMU cases from `cargo xtask test` plus `cargo xtask test --suite memory-high`. See [the integration record](coordination/INTEGRATION.md) and `target/bnix/team-six-qemu.log`.
 
 ## M3 synchronous extended state
 

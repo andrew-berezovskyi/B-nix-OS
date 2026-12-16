@@ -23,3 +23,18 @@ Review and test desktop and platform preparation as freestanding libraries. Inte
 On the lead worktree, `cargo xtask fetch`, `cargo xtask doctor`, and `cargo xtask test --suite initramfs` exited zero against the starting kernel. All eight QEMU cases passed in the 256 MiB, one-vCPU OVMF profile. See `target/bnix/team-baseline.log`.
 
 Integration checkpoint `ae82e1ca6e66c12ecddd6f38af9c01138225de20` passed formatting, strict Clippy, 45 host tests, a production VM boot, and all 43 distinct QEMU regression cases. Clean-source ISO, initramfs and kernel hashes matched. [Kernel CI](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49864714927) and [website CI](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49864714908) completed successfully. The pushed K-302 checkpoint stays on `codex/team-kernel` for timer integration. It is outside the accepted integration commit.
+
+## Six-role integration
+
+| Slice | Evidence recorded |
+| --- | --- |
+| I-302 | `606b892` builds the native runtime and `/bin/shell`. Five ELF launches in QEMU produced exact outputs/exit codes and restored the frame baseline. |
+| K-303 | `a172385` contains the AC boundary fix after independent QA found the issue. Both independent reruns and the lead's combined VM succeeded. The integration also checks active continuation owner pointers before using them. |
+| P-403 / P-404 | `a283f99` verifies the read-only VirtIO request and split-ring owner, including both 16-bit ring-index wraps and a required reset after malformed metadata. No real device is driven. |
+| D-504 through D-507 | `5ef73f8` adds bounded GUI surface/damage, the Silver Birch tokens transferred to Apps, and window stacking. Host fixtures and bare-metal compilation verify the portable scope. |
+| A-501 / A-502 | `68797ce` contains the Calculator arithmetic engine and bounded toolkit focus policy. Host fixtures and bare-metal compilation ran successfully. |
+| Q-601 / Q-602 | `767a648` records independent reproducibility, kernel regressions, and repeat scheduler runs. The artifact comparator's four positive/negative fixture categories passed. |
+
+Integration `a2efbb8` passed 82 host tests, strict Clippy and the two focused QEMU suites. Its normal ISO reached `BNIX_BOOT_OK` before the external timeout, and a clean-source build matched all three artifact checksums. See `target/bnix/team-six-{host,qemu,normal,repro}.log`.
+
+The full regression passed 45 distinct QEMU cases, including seven expected malformed-initramfs refusals and physical-frame readback above 4 GiB. [GitHub Actions](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49869641321) succeeded for the integrated implementation at `a2efbb8`.

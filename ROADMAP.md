@@ -15,7 +15,7 @@
 | M10 | SDK, development tools, and AI assistant |
 | M11 | Linux and Windows compatibility |
 
-M0 through M2 are verified in QEMU. M3 is in progress. Native init starts in Ring 3, and synchronous user transitions isolate x87/SSE and FS/GS state. The next slice is timer-driven scheduling with resumable per-thread state. See the [kernel handoff](docs/RESUME_KERNEL.md) for the verification sequence.
+M0 through M2 are verified in QEMU. M3 is in progress. Native init, non-interactive shell commands, and hardware preemption of 16 separate Ring 3 processes have guest evidence. Next are production scheduling, interactive input, process wait/reap, and IPC. See the [kernel handoff](docs/RESUME_KERNEL.md) for the verification sequence.
 
 [Status and evidence](docs/STATUS.md) · [Acceptance criteria](docs/SPEC.md)
 
