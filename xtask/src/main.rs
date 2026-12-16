@@ -4,6 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+#[cfg(target_os = "linux")]
+mod root_check;
 mod vm;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -31,6 +33,10 @@ fn dispatch() -> Result {
         ["fetch"] => verify_limine(true),
         ["build"] => vm::build(vm::Profile::Normal).map(|_| ()),
         ["image"] => vm::image(vm::Profile::Normal).map(|_| ()),
+        #[cfg(target_os = "linux")]
+        ["root-check", image, sector, partition_id, volume_id] => {
+            root_check::run(Path::new(image), sector.parse()?, partition_id, volume_id)
+        }
         ["run"] => vm::run_kernel(1024, 1),
         ["run", "--memory", memory, "--cpus", cpus] => vm::run_kernel(memory.parse()?, cpus.parse()?),
         ["test"] => {
@@ -133,7 +139,7 @@ fn dispatch() -> Result {
         ["test", "--suite", "ipc"] => vm::test_ipc(),
         ["test", "--suite", "spawn"] => vm::test_spawn(),
         ["test", "--suite", "spawn-args"] => vm::test_spawn_args(),
-        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|apic-ipi|apic-tlb|apic-tlb-range|ap-ring3|ap-queue|ap-stress|ap-wake|ap-owner|ap-syscall|ap-elf|scoped-mmio|pci|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|virtio-fat32|virtio-flush|virtio-write|virtio-root|virtio-root-commit|virtio-file|virtio-volume|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args|vfs]>".into()),
+        _ => Err("usage: cargo xtask <doctor|fetch|build|image|root-check RAW SECTOR PARTITION_ID VOLUME_ID|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|apic-ipi|apic-tlb|apic-tlb-range|ap-ring3|ap-queue|ap-stress|ap-wake|ap-owner|ap-syscall|ap-elf|scoped-mmio|pci|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|virtio-fat32|virtio-flush|virtio-write|virtio-root|virtio-root-commit|virtio-file|virtio-volume|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args|vfs]>".into()),
     }
 }
 

@@ -5,4 +5,6 @@ edition = "2024"
 publish = false
 
 [dependencies]
+bnix-gpt = { path = "../crates/bnix-gpt" }
 bnix-initramfs = { path = "../crates/bnix-initramfs" }
+bnix-rootfs = { path = "../crates/bnix-rootfs" }

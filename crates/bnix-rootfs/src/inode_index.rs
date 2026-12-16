@@ -129,6 +129,13 @@ impl<'a> Index<'a> {
         None
     }
 
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = Entry> + '_ {
+        self.records.chunks_exact(RECORD).map(|record| Entry {
+            inode: NonZeroU64::new(read_u64(&record[..8])).expect("validated inode identity"),
+            metadata_lba: read_u64(&record[8..]),
+        })
+    }
+
     pub fn bounds(&self) -> Option<(NonZeroU64, NonZeroU64)> {
         let last = self.records.len().checked_sub(RECORD)?;
         Some((
