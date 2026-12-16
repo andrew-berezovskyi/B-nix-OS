@@ -84,7 +84,13 @@ global_asm!(
 );
 
 unsafe extern "C" {
-    fn bnix_ap_sys_enter(entry: u64, stack: u64, root: u64, scratch: *mut EntryScratch) -> u32;
+    fn bnix_ap_sys_enter(
+        entry: u64,
+        stack: u64,
+        root: u64,
+        scratch: *mut EntryScratch,
+        flags: u64,
+    ) -> u32;
     fn bnix_ap_syscall_entry();
     static bnix_ap_sys_code: u8;
     static bnix_ap_sys_return: u8;
@@ -291,7 +297,7 @@ pub(super) fn run_ap(id: u32, root: u64, rsp0: u64) {
         wrmsr(0xc000_0084, 0x0005_7700);
         let efer = rdmsr(EFER);
         wrmsr(EFER, efer | 1);
-        let result = bnix_ap_sys_enter(ENTRY, SP, slot.root.load(Ordering::Relaxed), scratch);
+        let result = bnix_ap_sys_enter(ENTRY, SP, slot.root.load(Ordering::Relaxed), scratch, 2);
         wrmsr(EFER, efer & !1);
         wrmsr(FS, 0);
         wrmsr(GS, 0);

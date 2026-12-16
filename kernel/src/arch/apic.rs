@@ -26,6 +26,10 @@ pub(crate) const ENABLED: bool = super::ap_wake::ENABLED
 pub(crate) const VIRTUAL_PAGE: u64 = 0xffff_fd80_0000_0000;
 pub(crate) const VECTOR: u8 = 0xf1;
 pub(crate) const SPURIOUS_VECTOR: u8 = 0xff;
+pub(super) const ELF_TIMER_VECTOR: u8 = 0xf2;
+const TIMER_LVT: usize = 0x320;
+const TIMER_INITIAL: usize = 0x380;
+const TIMER_DIVIDE: usize = 0x3e0;
 const ID: usize = 0x20;
 const VERSION: usize = 0x30;
 const TPR: usize = 0x80;
@@ -128,6 +132,29 @@ impl Lapic {
         let in_service = self.read(ISR) & ISR_MASK != 0;
         self.write(EOI, 0);
         in_service && self.read(ISR) & ISR_MASK == 0
+    }
+
+    /// Program one bounded one-shot on the current AP while IF is clear.
+    pub(super) fn arm_elf_timer(&self) {
+        self.mask_elf_timer();
+        self.write(TIMER_DIVIDE, 3); // Divide the local APIC clock by 16.
+        self.write(TIMER_LVT, u32::from(ELF_TIMER_VECTOR));
+        self.write(TIMER_INITIAL, 250_000);
+    }
+
+    pub(super) fn mask_elf_timer(&self) {
+        self.write(TIMER_LVT, MASKED | u32::from(ELF_TIMER_VECTOR));
+        self.write(TIMER_INITIAL, 0);
+    }
+
+    pub(super) fn acknowledge_elf_timer(&self) -> bool {
+        const ISR: usize = 0x100 + (ELF_TIMER_VECTOR as usize / 32) * 0x10;
+        const BIT: u32 = 1 << (ELF_TIMER_VECTOR % 32);
+        if self.read(ISR) & BIT == 0 {
+            return false;
+        }
+        self.write(EOI, 0);
+        self.read(ISR) & BIT == 0
     }
 
     pub(super) fn send(&self, id: u32) -> Result<(), &'static str> {

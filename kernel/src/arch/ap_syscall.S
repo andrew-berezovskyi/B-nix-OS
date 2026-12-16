@@ -15,7 +15,7 @@ bnix_ap_sys_enter:
     mov cr3, rdx
     push {user_ss}
     push rsi
-    push 2
+    push r8
     push {user_cs}
     push rdi
     xor eax, eax
@@ -61,6 +61,28 @@ bnix_ap_syscall_entry:
     call bnix_ap_sys_check
     test eax, eax
     jnz .Lap_sys_terminal
+    bnix_syscall_pop_gprs
+    swapgs
+    iretq
+
+.global bnix_ap_elf_timer_gate
+bnix_ap_elf_timer_gate:
+    cmp qword ptr [rsp + 8], {user_cs}
+    jne bnix_mp_stop
+    cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
+    swapgs
+    lfence
+    .irp gpr,rax,rbx,rcx,rdx,rsi,rdi,rbp,r8,r9,r10,r11,r12,r13,r14,r15
+        push \gpr
+    .endr
+    mov rdi, rsp
+    mov rsi, gs:[{self_pointer}]
+    call bnix_ap_elf_timer_tick
+    test eax, eax
+    jz bnix_mp_stop
     bnix_syscall_pop_gprs
     swapgs
     iretq

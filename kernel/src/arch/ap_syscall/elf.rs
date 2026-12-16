@@ -21,7 +21,9 @@ pub(crate) const ENABLED: bool = match option_env!("BNIX_AP_ELF_TEST") {
 };
 
 pub(crate) const FAULT_ENABLED: bool = cfg!(bnix_ap_elf_fault);
+pub(crate) const TIMER_ENABLED: bool = cfg!(bnix_ap_elf_timer);
 pub(crate) const WAKE_ENABLED: bool = FAULT_ENABLED
+    || TIMER_ENABLED
     || match option_env!("BNIX_AP_ELF_WAKE_TEST") {
         Some(value) => matches!(value.as_bytes(), [b'1']),
         None => false,
@@ -31,6 +33,8 @@ const PATH: &str = "/bin/shell";
 const EXIT_STATUS: u32 = 23;
 const USER_UD: u32 = 6;
 const FAULT_TERMINAL: u32 = 3;
+const USER_IF: u64 = 1 << 9;
+const TIMER_DELIVERIES: u64 = 2;
 const EMPTY: u8 = 0;
 const PUBLISHED: u8 = 1;
 const RUNNING: u8 = 2;
@@ -81,6 +85,7 @@ static REQUEST: Request = Request {
     scratch: UnsafeCell::new(EntryScratch::new(0, 0)),
 };
 
+static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
 static WAKE_TARGET: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 impl Request {
@@ -222,6 +227,14 @@ fn run_claimed(slot: usize, lapic: u32, root: u64, rsp0: u64, generation: u8) ->
     user::init_extended_state(false);
     REQUEST.rsp0.store(rsp0, Ordering::Relaxed);
     let scratch = REQUEST.scratch.get();
+    let timer = if TIMER_ENABLED && generation == 1 {
+        let Ok(lapic) = apic::local_ap(lapic) else {
+            return false;
+        };
+        Some(lapic)
+    } else {
+        None
+    };
     // SAFETY: The verified AP exclusively owns this guarded entry stack,
     // scratch and CPU-local MSRs. The BSP keeps the private ELF root live
     // through terminal acknowledgement. FSGSBASE is disabled while in CPL3
@@ -244,12 +257,19 @@ fn run_claimed(slot: usize, lapic: u32, root: u64, rsp0: u64, generation: u8) ->
         wrmsr(LSTAR, bnix_ap_syscall_entry as usize as u64);
         wrmsr(FMASK, 0x0005_7700);
         wrmsr(EFER, saved[0] | 1);
+        if let Some(timer) = &timer {
+            timer.arm_elf_timer();
+        }
         let result = bnix_ap_sys_enter(
             REQUEST.entry.load(Ordering::Relaxed),
             REQUEST.stack.load(Ordering::Relaxed),
             user_root,
             scratch,
+            if timer.is_some() { 2 | USER_IF } else { 2 },
         );
+        if let Some(timer) = &timer {
+            timer.mask_elf_timer();
+        }
         for (register, value) in [EFER, FS, GS, KGS, STAR, LSTAR, FMASK]
             .into_iter()
             .zip(saved)
@@ -304,9 +324,11 @@ pub(super) fn check_exit(
     // It holds only integer values. No user pointer is dereferenced.
     let frame = unsafe { &*frame };
     let status = frame.registers[9]; // RDI
+    let timer_job = TIMER_ENABLED && REQUEST.generation.load(Ordering::Relaxed) == 1;
     if frame.cs != user::USER_CS
         || frame.ss != user::USER_SS
-        || frame.flags & (1 << 9) != 0
+        || (frame.flags & USER_IF != 0) != timer_job
+        || (timer_job && TIMER_TICKS.load(Ordering::Relaxed) != TIMER_DELIVERIES)
         || !(STACK_GUARD + bnix_memory::FRAME_BYTES..STACK_TOP).contains(&frame.sp)
         || frame.registers[14] != bnix_abi::syscall::EXIT
         || status > u64::from(u32::MAX)
@@ -384,7 +406,15 @@ pub(crate) fn run_wake_bsp(
         &[b"ap-fault-probe"],
     )
     .map_err(|_| Error::Control("AP fault probe ELF rejected"))?;
-    #[cfg(not(bnix_ap_elf_fault))]
+    #[cfg(all(not(bnix_ap_elf_fault), bnix_ap_elf_timer))]
+    let (first, first_ip, first_sp) = load_ap_probe(
+        tables,
+        frames,
+        include_bytes!(concat!(env!("OUT_DIR"), "/ap-timer-probe.elf")),
+        &[b"ap-timer-probe"],
+    )
+    .map_err(|_| Error::Control("AP timer probe ELF rejected"))?;
+    #[cfg(not(any(bnix_ap_elf_fault, bnix_ap_elf_timer)))]
     let (first, first_ip, first_sp) = load(frames, b"exit 23")?;
     let (second, second_ip, second_sp) = match load(frames, b"exit 29") {
         Ok(second) => second,
@@ -421,7 +451,13 @@ pub(crate) fn run_wake_bsp(
                 first_root,
                 first_ip,
                 first_sp,
-                if FAULT_ENABLED { u32::MAX } else { 23 },
+                if FAULT_ENABLED {
+                    u32::MAX
+                } else if TIMER_ENABLED {
+                    31
+                } else {
+                    23
+                },
             ),
             (2, second_root, second_ip, second_sp, 29),
         ] {
@@ -452,6 +488,16 @@ pub(crate) fn run_wake_bsp(
     second.destroy(frames);
     if frames.available() != baseline {
         return Err(Error::Control("AP ELF wake frames were not all returned"));
+    }
+    if TIMER_ENABLED {
+        let ticks = TIMER_TICKS.load(Ordering::Acquire);
+        if ticks != TIMER_DELIVERIES {
+            return Err(Error::Control("AP ELF timer witness count disagrees"));
+        }
+        serial::line(format_args!(
+            "BNIX_AP_ELF_TIMER_OK cpus={cpus} ap_slot={owner} jobs=2 wakes=2 ticks={ticks} resumes={ticks} exits=31,29 eoi={ticks} roots=restored frames=restored"
+        ));
+        return Ok(());
     }
     if FAULT_ENABLED {
         serial::line(format_args!(
@@ -513,4 +559,59 @@ extern "C" fn bnix_ap_elf_fault(frame: *const FaultFrame, scratch: *const EntryS
     }
     REQUEST.exception.store(USER_UD, Ordering::Relaxed);
     FAULT_TERMINAL
+}
+
+unsafe extern "C" {
+    pub(in crate::arch) fn bnix_ap_elf_timer_gate();
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn bnix_ap_elf_timer_tick(frame: *mut Frame, scratch: *const EntryScratch) -> u32 {
+    let lapic = REQUEST.lapic.load(Ordering::Relaxed);
+    if !TIMER_ENABLED
+        || !paging::interrupts_disabled()
+        || REQUEST.phase.load(Ordering::Acquire) != RUNNING
+        || REQUEST.generation.load(Ordering::Relaxed) != 1
+        || !core::ptr::eq(REQUEST.scratch.get(), scratch)
+        || !mp::registered_ap(REQUEST.owner.load(Ordering::Relaxed), lapic)
+        || paging::root() != REQUEST.root.load(Ordering::Relaxed)
+        || REQUEST
+            .rsp0
+            .load(Ordering::Relaxed)
+            .checked_sub(size_of::<Frame>() as u64)
+            != Some(frame.addr() as u64)
+    {
+        return 0;
+    }
+
+    // SAFETY: The exact supervisor-only frame contains all the saved GPRs
+    // and the CPU's five-word Ring 3 return frame on this AP's RSP0.
+    let frame = unsafe { &mut *frame };
+    let delivered = TIMER_TICKS.load(Ordering::Relaxed);
+    let entry = REQUEST.entry.load(Ordering::Relaxed);
+    if frame.cs != user::USER_CS
+        || frame.ss != user::USER_SS
+        || frame.flags & USER_IF == 0
+        || frame.sp != REQUEST.stack.load(Ordering::Relaxed)
+        || !(entry..entry + 96).contains(&frame.ip)
+        || frame.registers[3] != 0x1357_9bdf // R12 sentinel
+        || frame.registers[14] != delivered // RAX continuation counter
+        || delivered >= TIMER_DELIVERIES
+    {
+        return 0;
+    }
+    let Ok(lapic) = apic::local_ap(lapic) else {
+        return 0;
+    };
+    lapic.mask_elf_timer();
+    if !lapic.acknowledge_elf_timer() {
+        return 0;
+    }
+    let delivered = delivered + 1;
+    frame.registers[14] = delivered;
+    TIMER_TICKS.store(delivered, Ordering::Release);
+    if delivered < TIMER_DELIVERIES {
+        lapic.arm_elf_timer();
+    }
+    1
 }
