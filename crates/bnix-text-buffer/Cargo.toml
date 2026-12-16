@@ -1,0 +1,5 @@
+[package]
+name = "bnix-text-buffer"
+version = "0.1.0"
+edition = "2024"
+publish = false
