@@ -149,7 +149,8 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
             if AP_RING3 {
                 (*probe)[super::ap_ring3::VECTOR] =
                     Gate::interrupt(super::ap_ring3::bnix_ap_ring3_gate, 0, 3);
-            } else {
+            }
+            if super::apic::ENABLED {
                 (*probe)[super::apic::VECTOR as usize] =
                     Gate::interrupt(super::apic::bnix_apic_probe_gate, 0, 0);
                 (*probe)[super::apic::SPURIOUS_VECTOR as usize] =
@@ -338,7 +339,7 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
             super::ap_ring3::run_ap(lapic_id, root, unsafe { (*cpu).rsp0 });
         }
         #[cfg(feature = "vm-test")]
-        if super::apic::ENABLED {
+        if super::apic::ENABLED && !super::ap_ring3::QUEUE_TEST {
             super::apic::run_ap(lapic_id);
         }
         #[cfg(feature = "vm-test")]

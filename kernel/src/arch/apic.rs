@@ -14,7 +14,8 @@ pub(crate) const TLB_TEST: bool = match option_env!("BNIX_APIC_TLB_TEST") {
     Some(value) => matches!(value.as_bytes(), [b'1']),
     None => false,
 };
-pub(crate) const ENABLED: bool = TLB_TEST
+pub(crate) const ENABLED: bool = super::ap_ring3::QUEUE_TEST
+    || TLB_TEST
     || match option_env!("BNIX_APIC_IPI_TEST") {
         Some(value) => matches!(value.as_bytes(), [b'1']),
         None => false,
@@ -129,9 +130,9 @@ impl Lapic {
     }
 }
 
-pub(crate) fn run_bsp(
+fn with_bsp_lapic(
     boot: &Boot,
-    remap: impl FnOnce() -> Result<(), &'static str>,
+    run: impl FnOnce(&Lapic) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || local_base(true)? != base || !arch::paging::interrupts_disabled() {
@@ -148,22 +149,44 @@ pub(crate) fn run_bsp(
         SVR,
         (old_svr & !0x1ff) | SOFTWARE_ENABLE | u32::from(SPURIOUS_VECTOR),
     );
-    let result = (|| {
-        for (slot, &id) in boot.cpus().iter().enumerate() {
-            if slot == boot.bsp() {
-                continue;
-            }
-            let state = &STATE[id as usize];
-            state
-                .compare_exchange(0, REQUESTED, Ordering::AcqRel, Ordering::Acquire)
-                .map_err(|_| "xAPIC target unavailable before request")?;
-        }
+    let result = run(&lapic);
+    lapic.write(SVR, old_svr);
+    result
+}
+
+fn request(id: u32) -> Result<(), &'static str> {
+    STATE[id as usize]
+        .compare_exchange(0, REQUESTED, Ordering::AcqRel, Ordering::Acquire)
+        .map(|_| ())
+        .map_err(|_| "xAPIC target unavailable before request")
+}
+
+pub(crate) fn wake_target(boot: &Boot, id: u32) -> Result<(), &'static str> {
+    if !boot.cpus().contains(&id) || boot.cpus()[boot.bsp()] == id {
+        return Err("xAPIC target is absent or not an AP");
+    }
+    with_bsp_lapic(boot, |lapic| {
+        request(id)?;
+        wait_for(&STATE[id as usize], ARMED)?;
+        lapic.send(id)?;
+        wait_for(&STATE[id as usize], COMPLETE)
+    })
+}
+
+pub(crate) fn run_bsp(
+    boot: &Boot,
+    remap: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    with_bsp_lapic(boot, |lapic| {
         let ap_ids = || {
             boot.cpus()
                 .iter()
                 .enumerate()
                 .filter_map(|(slot, &id)| (slot != boot.bsp()).then_some(id))
         };
+        for id in ap_ids() {
+            request(id)?;
+        }
         for id in ap_ids() {
             wait_for(&STATE[id as usize], ARMED)?;
         }
@@ -173,9 +196,7 @@ pub(crate) fn run_bsp(
             wait_for(&STATE[id as usize], COMPLETE)?;
         }
         Ok(())
-    })();
-    lapic.write(SVR, old_svr);
-    result?;
+    })?;
     let cpus = boot.cpus().len();
     let aps = cpus - 1;
     if !TLB_TEST {
@@ -197,26 +218,26 @@ fn wait_for(state: &AtomicU8, target: u8) -> Result<(), &'static str> {
     Err("xAPIC target did not acknowledge")
 }
 
-pub(crate) fn run_ap(id: u32) {
+pub(crate) fn run_ap(id: u32) -> bool {
     let state = &STATE[id as usize];
     if !wait_for_request(state) {
-        return;
+        return false;
     }
     let physical = BASE.load(Ordering::Acquire);
     if physical == 0 || local_base(false) != Ok(physical) {
         state.store(FAILED, Ordering::Release);
-        return;
+        return false;
     }
     // SAFETY: This AP verified the active boot root before reaching the probe
     // and just checked local xAPIC mode, base and PAT.
     let lapic = unsafe { Lapic::new() };
     if lapic.id() != id || !prepare_ap(&lapic) {
         state.store(FAILED, Ordering::Release);
-        return;
+        return false;
     }
     if TLB_TEST && !read_probe(TLB_OLD) {
         state.store(FAILED, Ordering::Release);
-        return;
+        return false;
     }
     state.store(ARMED, Ordering::Release);
     for _ in 0..WAIT_SPINS {
@@ -226,13 +247,14 @@ pub(crate) fn run_ap(id: u32) {
         match state.load(Ordering::Acquire) {
             DELIVERED if arch::paging::interrupts_disabled() => {
                 state.store(COMPLETE, Ordering::Release);
-                return;
+                return true;
             }
-            FAILED => return,
+            FAILED => return false,
             _ => spin_loop(),
         }
     }
     state.store(FAILED, Ordering::Release);
+    false
 }
 
 fn wait_for_request(state: &AtomicU8) -> bool {
