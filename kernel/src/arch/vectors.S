@@ -2,6 +2,7 @@
 
 .section .data
 .balign 8
+.global bnix_gdt
 bnix_gdt:
     .quad 0
     .quad 0x00af9b000000ffff /* Kernel 64-bit code. */
