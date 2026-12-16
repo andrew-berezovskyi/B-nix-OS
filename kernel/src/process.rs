@@ -25,6 +25,8 @@ pub(crate) mod elf;
 #[cfg(feature = "vm-test")]
 pub(crate) mod extended_test;
 #[cfg(feature = "vm-test")]
+pub(crate) mod ipc_test;
+#[cfg(feature = "vm-test")]
 pub(crate) mod lifecycle_test;
 mod native_scheduler;
 #[cfg(feature = "vm-test")]
@@ -238,6 +240,24 @@ const WAIT: u64 = 3;
 const READ: u64 = 4;
 #[cfg(feature = "vm-test")]
 const READ_LIMIT: usize = 64;
+#[cfg(feature = "vm-test")]
+const IPC_SEND: u64 = 5;
+#[cfg(feature = "vm-test")]
+const IPC_RECEIVE: u64 = 6;
+#[cfg(feature = "vm-test")]
+const IPC_LIMIT: usize = 32;
+
+#[cfg(feature = "vm-test")]
+struct IpcMessage {
+    bytes: [u8; IPC_LIMIT],
+    len: usize,
+}
+
+#[cfg(feature = "vm-test")]
+struct IpcReceive {
+    address: u64,
+    len: usize,
+}
 
 #[cfg(feature = "vm-test")]
 struct ConsoleRead {
@@ -312,6 +332,20 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                     }
                 }
             }
+            #[cfg(feature = "vm-test")]
+            IPC_SEND | IPC_RECEIVE
+                if context.preemptible && option_env!("BNIX_IPC_TEST") == Some("1") =>
+            {
+                match prepare_ipc(context.space, frame) {
+                    Ok(request) => {
+                        context.blocking.set(Some(request));
+                        frame.rax = 0;
+                        frame.enable_preemptible_return();
+                        return Disposition::Park;
+                    }
+                    Err(error) => error,
+                }
+            }
             WRITE => write(context.space, frame.rdi, frame.rsi, frame.rdx),
             _ => NOT_IMPLEMENTED,
         } as u64;
@@ -321,6 +355,40 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
         Disposition::Resume
     })
     .expect("native syscall without a process")
+}
+
+#[cfg(feature = "vm-test")]
+fn prepare_ipc(space: &AddressSpace<'_>, frame: &Frame) -> Result<Blocking, i64> {
+    if frame.rdi == 0 || !(1..=IPC_LIMIT as u64).contains(&frame.rdx) {
+        return Err(BAD_ARGUMENT);
+    }
+    let peer = frame.rdi;
+    let len = frame.rdx as usize;
+    let request = match frame.rax {
+        IPC_SEND => {
+            let mut bytes = [0; IPC_LIMIT];
+            space
+                .copy_from_user(frame.rsi, &mut bytes[..len])
+                .map(|()| Blocking::Send {
+                    peer,
+                    message: IpcMessage { bytes, len },
+                })
+        }
+        IPC_RECEIVE => space
+            .validate_user_write(frame.rsi, len)
+            .map(|()| Blocking::Receive {
+                peer,
+                target: IpcReceive {
+                    address: frame.rsi,
+                    len,
+                },
+            }),
+        _ => unreachable!(),
+    };
+    request.map_err(|error| match error {
+        Error::InvalidAddress | Error::NotMapped | Error::AccessDenied => BAD_ADDRESS,
+        other => panic!("native IPC buffer: {other:?}"),
+    })
 }
 
 pub(crate) fn record_fault(vector: usize, code: u64, cr2: u64) -> bool {
@@ -374,6 +442,8 @@ enum Blocking {
     Sleep(u64),
     Wait { child: u64 },
     Read(ConsoleRead),
+    Send { peer: u64, message: IpcMessage },
+    Receive { peer: u64, target: IpcReceive },
 }
 
 enum Slice {
