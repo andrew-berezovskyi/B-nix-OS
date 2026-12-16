@@ -22,13 +22,13 @@ fn round_trip_uses_little_endian_canonical_scale_and_all_enum_values() {
                 let expected = Preferences {
                     theme,
                     locale,
-                    scale: Scale::new(1025, 1024).unwrap(),
+                    scale: Scale::new(257, 256).unwrap(),
                     reduced_motion,
                 };
                 let mut wire = expected.encode();
-                assert_eq!(&wire[12..], &[1, 4, 0, 4]);
+                assert_eq!(&wire[12..], &[1, 1, 0, 1]);
                 assert_eq!(Preferences::decode(&wire), Ok(expected));
-                wire[12..].copy_from_slice(&[2, 8, 0, 8]);
+                wire[12..].copy_from_slice(&[2, 2, 0, 2]);
                 let decoded = Preferences::decode(&wire).unwrap();
                 assert_eq!(decoded, expected);
                 assert_eq!(decoded.encode(), expected.encode());
@@ -61,7 +61,9 @@ fn rejects_bad_length_version_magic_reserved_flags_and_values() {
 
 #[test]
 fn validates_scales_including_fractional_presets_and_extremes() {
-    assert_eq!(Scale::new(3, 4).unwrap().ratio(), (3, 4));
+    assert_eq!(Scale::new(1, 2).unwrap().ratio(), (1, 2));
+    assert_eq!(Scale::new(4, 1).unwrap().ratio(), (4, 1));
+    assert_eq!(Scale::new(1024, 1023).unwrap().ratio(), (1024, 1023));
     assert_eq!(Scale::new(3, 1).unwrap().ratio(), (3, 1));
     for (percent, ratio) in [
         (100, (1, 1)),
@@ -75,9 +77,10 @@ fn validates_scales_including_fractional_presets_and_extremes() {
     for (top, bottom) in [
         (0, 0),
         (1, 0),
-        (2, 3),
-        (4, 1),
-        (4097, 4097),
+        (1, 3),
+        (5, 1),
+        (1025, 1024),
+        (1024, 1025),
         (u16::MAX, u16::MAX),
     ] {
         assert_eq!(Scale::new(top, bottom), Err(Error::Scale));

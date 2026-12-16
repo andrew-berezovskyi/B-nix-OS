@@ -11,7 +11,7 @@
 const MAGIC: [u8; 4] = *b"BNXP";
 const VERSION: u16 = 1;
 pub const RECORD_BYTES: usize = 16;
-pub const MAX_SCALE_COMPONENT: u16 = 4096;
+pub const MAX_SCALE_COMPONENT: u16 = 1024;
 const REDUCED_MOTION: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,7 +29,8 @@ pub enum Locale {
     Ukrainian = 1,
 }
 
-/// Reduced rational scale in the inclusive range 3/4 through 3/1.
+/// Reduced rational scale from 1/2 through 4/1 inclusive.
+/// The domain matches the compositor custom scale contract (D-509).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Scale {
     numerator: u16,
@@ -49,8 +50,8 @@ impl Scale {
             || denominator == 0
             || numerator > MAX_SCALE_COMPONENT
             || denominator > MAX_SCALE_COMPONENT
-            || top * 4 < bottom * 3
-            || top > bottom * 3
+            || top * 2 < bottom
+            || top > bottom * 4
         {
             return Err(Error::Scale);
         }
