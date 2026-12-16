@@ -17,6 +17,7 @@ READY = re.compile(
 MAX_SERIAL_BYTES = 256 * 1024
 MAX_QMP_LINE = 64 * 1024
 MAX_QMP_MESSAGES = 64
+DEVICE_ADD_REPLY_LOST = 3
 DEVICE = {
     "driver": "virtio-blk-pci",
     "bus": "p416rp",
@@ -67,6 +68,14 @@ def wait_ready(path, deadline):
                     return
 
 
+class QmpDisconnected(ValueError):
+    """The monitor disconnected before sending any bytes of the next reply."""
+
+
+class DeviceAddReplyLost(ValueError):
+    """The request was sent but the monitor disconnected before its reply."""
+
+
 class Qmp:
     def __init__(self, channel, deadline):
         self.channel = channel
@@ -85,9 +94,16 @@ class Qmp:
             if len(self.pending) >= MAX_QMP_LINE:
                 raise ValueError("QMP message exceeds 64 KiB")
             self.channel.settimeout(remaining(self.deadline))
-            chunk = self.channel.recv(min(4096, MAX_QMP_LINE - len(self.pending)))
+            try:
+                chunk = self.channel.recv(min(4096, MAX_QMP_LINE - len(self.pending)))
+            except ConnectionResetError as error:
+                if self.pending:
+                    raise ValueError("QMP reset during an incomplete message") from error
+                raise QmpDisconnected(f"QMP reset before replying: {error}") from error
             if not chunk:
-                raise ValueError("QMP closed before replying")
+                if self.pending:
+                    raise ValueError("QMP closed during an incomplete message")
+                raise QmpDisconnected("QMP closed before replying")
             self.pending += chunk
 
     def command(self, name, args=None):
@@ -98,7 +114,12 @@ class Qmp:
         self.channel.sendall(json.dumps(request).encode("utf-8") + b"\n")
         for _ in range(MAX_QMP_MESSAGES):
             remaining(self.deadline)
-            reply = self.read()
+            try:
+                reply = self.read()
+            except QmpDisconnected as error:
+                if name == "device_add":
+                    raise DeviceAddReplyLost(str(error)) from error
+                raise
             if (
                 isinstance(reply.get("event"), str)
                 and not {"id", "error", "return", "QMP"} & reply.keys()
@@ -145,6 +166,9 @@ def main():
         return 0
     try:
         attach(args.socket, args.serial, args.timeout, args.queue_size)
+    except DeviceAddReplyLost as error:
+        print(f"pci-hotplug: device_add sent, reply lost: {error}", file=sys.stderr)
+        return DEVICE_ADD_REPLY_LOST
     except (OSError, ValueError, RecursionError) as error:
         print(f"pci-hotplug: {error}", file=sys.stderr)
         return 1
