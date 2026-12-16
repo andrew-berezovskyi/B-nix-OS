@@ -1,4 +1,4 @@
-//! VM-only, polling VirtIO block read through an exclusive q35 endpoint.
+//! VM-only, polling VirtIO block requests through an exclusive q35 endpoint.
 
 use bnix_memory::{FRAME_BYTES, FrameAllocator};
 use bnix_virtio_pci::{
@@ -29,6 +29,10 @@ mod blocks;
 #[path = "pci_read_fat32.rs"]
 mod fat32;
 pub(crate) use fat32::probe_hotplug_virtio_fat32;
+
+#[path = "pci_read_flush.rs"]
+mod flush;
+pub(crate) use flush::probe_hotplug_virtio_flush;
 
 #[path = "pci_read_gpt.rs"]
 mod gpt;
@@ -107,6 +111,30 @@ unsafe fn probe<T>(
     frames: &mut FrameAllocator<'_>,
     operation: impl FnOnce(&mut Reader<'_, ReadBus<'_>>) -> Result<T, &'static str>,
 ) -> (u8, Option<T>) {
+    // SAFETY: The caller establishes the exclusive QEMU device and DMA contract.
+    unsafe {
+        probe_device(tables, frames, Access::BusMaster, |adapter| {
+            run_workload(adapter, operation)
+        })
+    }
+}
+
+enum Access {
+    MmioOnly,
+    BusMaster,
+}
+
+/// Run a workload with a checked endpoint Command state and shared teardown.
+///
+/// # Safety
+/// The caller must guarantee the same exclusive, disposable QEMU fixture
+/// and DMA contract as the official probe. MMIO-only workloads cannot DMA.
+unsafe fn probe_device<T>(
+    tables: &mut Tables,
+    frames: &mut FrameAllocator<'_>,
+    access: Access,
+    operation: impl FnOnce(&mut BlockConfiguration<ReadBus<'_>>) -> Result<T, &'static str>,
+) -> (u8, Option<T>) {
     // SAFETY: The caller establishes the exclusive late-insertion contract.
     let (bus, fixture) = unsafe { wait_hotplug(true) };
     let Some(mut fixture) = fixture else {
@@ -119,7 +147,7 @@ unsafe fn probe<T>(
         address: fixture.address,
     };
     let sizes = size_unassigned_memory(&mut config, &fixture.snapshot)
-        .unwrap_or_else(|error| panic!("VirtIO read BAR sizing: {error:?}"));
+        .unwrap_or_else(|error| panic!("VirtIO BAR sizing: {error:?}"));
     let mut dma = DmaFrame::allocate(tables, frames).expect("VirtIO DMA32 frame");
     let result = assignment::with_temporary(
         &mut config,
@@ -134,7 +162,7 @@ unsafe fn probe<T>(
                 placements,
                 &fixture.snapshot,
                 &mut dma,
-                operation,
+                (access, operation),
             )
         },
     )
@@ -146,7 +174,7 @@ unsafe fn probe<T>(
     drop(fixture);
     assert_eq!(frames.available(), initial_frames, "VirtIO leaked frames");
 
-    let payload = result.unwrap_or_else(|error| panic!("VirtIO fixture read failed: {error}"));
+    let payload = result.unwrap_or_else(|error| panic!("VirtIO fixture failed: {error}"));
     (bus, Some(payload))
 }
 
@@ -157,7 +185,10 @@ fn inspect<T>(
     placements: &[Option<Placement>; 6],
     snapshot: &[u8; 256],
     dma: &mut DmaFrame,
-    operation: impl FnOnce(&mut Reader<'_, ReadBus<'_>>) -> Result<T, &'static str>,
+    workload: (
+        Access,
+        impl FnOnce(&mut BlockConfiguration<ReadBus<'_>>) -> Result<T, &'static str>,
+    ),
 ) -> Result<Result<T, &'static str>, &'static str> {
     let bars = placements.map(|entry| match entry {
         Some(placement) => Bar::Memory {
@@ -197,16 +228,22 @@ fn inspect<T>(
             let status = adapter.registers().common.device_status;
             let lease = &mut mapping.authority_mut().lease;
             match lease.with_decode(|| adapter.bus_mut().read_u8(status.bar(), status.offset())) {
-                Ok(Ok(0)) => lease
-                    .with_bus_master(|| {
-                        let payload = run_workload(&mut adapter, operation);
+                Ok(Ok(0)) => {
+                    let (access, operation) = workload;
+                    let run = || {
+                        let result = operation(&mut adapter);
                         adapter
                             .reset(RESET_ATTEMPTS)
                             .map_err(|_| "device reset unacknowledged")?;
-                        Ok(payload)
-                    })
+                        Ok(result)
+                    };
+                    match access {
+                        Access::MmioOnly => lease.with_decode(run),
+                        Access::BusMaster => lease.with_bus_master(run),
+                    }
                     .map_err(|_| "active PCI command transaction failed")
-                    .and_then(|value| value),
+                    .and_then(|value| value)
+                }
                 _ => Err("device failed inactive status preflight"),
             }
         }

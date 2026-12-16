@@ -1,7 +1,7 @@
-//! One fixed, disjoint DMA32 layout for the disposable 512-byte fixture read.
+//! One fixed, disjoint DMA32 layout for disposable VirtIO block requests.
 
 use bnix_memory::FRAME_BYTES;
-use bnix_virtio_pci::read::{Layout, RequestBus, Submission};
+use bnix_virtio_pci::read::{FlushBus, FlushLayout, Layout, RequestBus, Submission};
 use core::sync::atomic::{Ordering, fence};
 
 use super::{DmaFrame, ReadBus};
@@ -41,6 +41,67 @@ impl<'a> RequestQueue<'a> {
             aperture: base..base + FRAME_BYTES,
         }
     }
+
+    pub(super) fn flush_layout(&self) -> FlushLayout {
+        let Layout {
+            queue_size,
+            ring_addresses,
+            request_addresses: [header, _, status],
+            aperture,
+        } = self.layout();
+        FlushLayout {
+            queue_size,
+            ring_addresses,
+            request_addresses: [header, status],
+            aperture,
+        }
+    }
+
+    fn publish<const N: usize>(
+        &mut self,
+        submission: &Submission<N>,
+        header_address: u64,
+        header: [u8; 16],
+        status_address: u64,
+        pending_status: u8,
+    ) -> Result<(), &'static str> {
+        let head = submission
+            .descriptors
+            .first()
+            .copied()
+            .ok_or("empty DMA chain")?;
+        if header_address != self.physical(HEADER)
+            || status_address != self.physical(STATUS)
+            || submission.available_slot >= QUEUE_SIZE
+            || submission
+                .descriptors
+                .iter()
+                .any(|&index| index >= QUEUE_SIZE)
+        {
+            return Err("submission exceeds owned DMA layout");
+        }
+
+        self.dma
+            .write_bytes(HEADER, &header)
+            .map_err(|_| "DMA request header")?;
+        self.dma
+            .write_u8(STATUS, pending_status)
+            .map_err(|_| "DMA request status")?;
+        for (index, descriptor) in submission.descriptors.into_iter().zip(&submission.encoded) {
+            self.dma
+                .write_bytes(DESCRIPTORS + index * 16, descriptor)
+                .map_err(|_| "DMA descriptor entry")?;
+        }
+        self.dma
+            .write_le16(AVAILABLE + 4 + 2 * submission.available_slot, head)
+            .map_err(|_| "DMA available slot")?;
+        // Coherent x86 WB stores before this release become visible before
+        // the aligned available-index store and the subsequent UC doorbell.
+        fence(Ordering::Release);
+        self.dma
+            .write_le16(AVAILABLE + 2, submission.next_available_index)
+            .map_err(|_| "DMA available index")
+    }
 }
 
 impl RequestBus for ReadBus<'_> {
@@ -52,48 +113,14 @@ impl RequestBus for ReadBus<'_> {
         status_address: u64,
         pending_status: u8,
     ) -> Result<(), Self::Error> {
-        let queue = &mut self.queue;
-        if header_address != queue.physical(HEADER)
-            || status_address != queue.physical(STATUS)
-            || submission.available_slot >= QUEUE_SIZE
-            || submission
-                .descriptors
-                .iter()
-                .any(|&index| index >= QUEUE_SIZE)
-        {
-            return Err("submission exceeds owned DMA layout");
-        }
-
-        queue
-            .dma
-            .write_bytes(HEADER, &header)
-            .map_err(|_| "DMA request header")?;
-        queue
-            .dma
-            .write_u8(STATUS, pending_status)
-            .map_err(|_| "DMA request status")?;
-        for (index, descriptor) in submission.descriptors.into_iter().zip(&submission.encoded) {
-            queue
-                .dma
-                .write_bytes(DESCRIPTORS + index * 16, descriptor)
-                .map_err(|_| "DMA descriptor entry")?;
-        }
-        queue
-            .dma
-            .write_le16(
-                AVAILABLE + 4 + 2 * submission.available_slot,
-                submission.descriptors[0],
-            )
-            .map_err(|_| "DMA available slot")?;
-        // Coherent x86 WB stores before this release become visible before
-        // the aligned available-index store and the subsequent UC doorbell.
-        fence(Ordering::Release);
-        queue
-            .dma
-            .write_le16(AVAILABLE + 2, submission.next_available_index)
-            .map_err(|_| "DMA available index")
+        self.queue.publish(
+            submission,
+            header_address,
+            header,
+            status_address,
+            pending_status,
+        )
     }
-
     fn used_index(&mut self) -> Result<u16, Self::Error> {
         let index = self
             .queue
@@ -136,5 +163,24 @@ impl RequestBus for ReadBus<'_> {
             .dma
             .read_bytes(DATA, output)
             .map_err(|_| "DMA payload")
+    }
+}
+
+impl FlushBus for ReadBus<'_> {
+    fn publish_flush(
+        &mut self,
+        submission: &Submission<2>,
+        header_address: u64,
+        header: [u8; 16],
+        status_address: u64,
+        pending_status: u8,
+    ) -> Result<(), Self::Error> {
+        self.queue.publish(
+            submission,
+            header_address,
+            header,
+            status_address,
+            pending_status,
+        )
     }
 }
