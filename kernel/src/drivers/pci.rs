@@ -16,7 +16,7 @@ mod read;
 pub(crate) use read::{
     probe_hotplug_virtio_fat32, probe_hotplug_virtio_flush, probe_hotplug_virtio_gpt,
     probe_hotplug_virtio_read, probe_hotplug_virtio_root_commit,
-    probe_hotplug_virtio_root_recovery, probe_hotplug_virtio_write,
+    probe_hotplug_virtio_root_recovery, probe_hotplug_virtio_volume, probe_hotplug_virtio_write,
 };
 const ENABLE: u32 = 1 << 31;
 const NO_VENDOR: u16 = 0xffff;
