@@ -128,6 +128,14 @@ impl<'a> Index<'a> {
         }
         None
     }
+
+    pub fn bounds(&self) -> Option<(NonZeroU64, NonZeroU64)> {
+        let last = self.records.len().checked_sub(RECORD)?;
+        Some((
+            NonZeroU64::new(read_u64(&self.records[..8]))?,
+            NonZeroU64::new(read_u64(&self.records[last..last + 8]))?,
+        ))
+    }
 }
 
 fn read_u64(bytes: &[u8]) -> u64 {
