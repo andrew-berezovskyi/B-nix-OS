@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Serve one disposable raw image through a deterministic NBD write cache."""
+
+import argparse
+import errno
+import json
+import os
+import socket
+import stat
+import struct
+import sys
+from pathlib import Path
+
+NBD_MAGIC = 0x4E42444D41474943
+OPTION_MAGIC = 0x49484156454F5054
+OPTION_REPLY_MAGIC = 0x3E889045565A9
+REQUEST_MAGIC = 0x25609513
+REPLY_MAGIC = 0x67446698
+FIXED_NEWSTYLE = 1
+NO_ZEROES = 2
+HAS_FLAGS = 1
+READ_ONLY = 2
+SEND_FLUSH = 4
+OPT_EXPORT_NAME, OPT_ABORT, OPT_INFO, OPT_GO = 1, 2, 6, 7
+REP_ACK, REP_INFO, REP_UNSUPPORTED, REP_INVALID = 1, 3, 0x80000001, 0x80000003
+READ, WRITE, DISCONNECT, FLUSH = range(4)
+MAX_IMAGE = 128 * 1024 * 1024
+MAX_REQUEST = 1024 * 1024
+MAX_OPTIONS = 32
+MAX_REQUESTS = 250_000
+
+
+def read_exact(channel, length):
+    buffer = bytearray()
+    while len(buffer) < length:
+        chunk = channel.recv(length - len(buffer))
+        if not chunk:
+            raise EOFError("NBD peer closed")
+        buffer.extend(chunk)
+    return buffer
+
+
+def option_reply(channel, option, reply, payload=b""):
+    channel.sendall(struct.pack(">QIII", OPTION_REPLY_MAGIC, option, reply, len(payload)) + payload)
+
+
+def negotiate(channel, size, readonly):
+    channel.sendall(struct.pack(">QQH", NBD_MAGIC, OPTION_MAGIC, FIXED_NEWSTYLE | NO_ZEROES))
+    flags, = struct.unpack(">I", read_exact(channel, 4))
+    if not flags & FIXED_NEWSTYLE or flags & ~(FIXED_NEWSTYLE | NO_ZEROES):
+        raise ValueError("invalid NBD client flags")
+    exported = HAS_FLAGS | SEND_FLUSH | (READ_ONLY if readonly else 0)
+    for _ in range(MAX_OPTIONS):
+        magic, option, length = struct.unpack(">QII", read_exact(channel, 16))
+        if magic != OPTION_MAGIC or length > 4096:
+            raise ValueError("invalid or oversized NBD option")
+        data = read_exact(channel, length)
+        if option in (OPT_INFO, OPT_GO):
+            if length < 6:
+                option_reply(channel, option, REP_INVALID)
+                continue
+            name_length, requests = struct.unpack(">IH", data[:6])
+            if name_length != 0 or len(data) != 6 + requests * 2:
+                option_reply(channel, option, REP_INVALID)
+                continue
+            option_reply(channel, option, REP_INFO, struct.pack(">HQH", 0, size, exported))
+            if any(data[index:index + 2] == b"\0\x03" for index in range(6, len(data), 2)):
+                option_reply(channel, option, REP_INFO, struct.pack(">HIII", 3, 1, 4096, MAX_REQUEST))
+            option_reply(channel, option, REP_ACK)
+            if option == OPT_GO:
+                return True
+        elif option == OPT_EXPORT_NAME and not data:
+            padding = b"" if flags & NO_ZEROES else bytes(124)
+            channel.sendall(struct.pack(">QH", size, exported) + padding)
+            return True
+        elif option == OPT_ABORT:
+            option_reply(channel, option, REP_ACK if not data else REP_INVALID)
+            return False
+        else:
+            option_reply(channel, option, REP_UNSUPPORTED)
+    raise ValueError("too many NBD options")
+
+
+class Export:
+    def __init__(self, data, durable, trace, readonly, cut_before, cut_after):
+        self.staged = data
+        self.durable = durable
+        self.trace = trace
+        self.readonly = readonly
+        self.cut_before = cut_before
+        self.cut_after = cut_after
+        self.mutations = 0
+
+    def record(self, event, **fields):
+        print(json.dumps({"event": event, **fields}), file=self.trace, flush=True)
+
+    def reply(self, channel, handle, error=0, data=b""):
+        channel.sendall(struct.pack(">IIQ", REPLY_MAGIC, error, handle))
+        if data:
+            channel.sendall(data)
+
+    def serve(self, channel):
+        if not negotiate(channel, len(self.staged), self.readonly):
+            return "aborted"
+        for _ in range(MAX_REQUESTS):
+            request = read_exact(channel, 28)
+            magic, flags, command, handle, offset, length = struct.unpack(">IHHQQI", request)
+            if magic != REQUEST_MAGIC or length > MAX_REQUEST:
+                raise ValueError("invalid or oversized NBD request")
+            payload = read_exact(channel, length) if command == WRITE else None
+            if command == DISCONNECT and not (offset or length or flags):
+                return "disconnect"
+            if command in (READ, WRITE):
+                valid = length > 0 and offset + length <= len(self.staged)
+            else:
+                valid = command == FLUSH and not (offset or length)
+            if flags or not valid:
+                self.reply(channel, handle, errno.EINVAL)
+                continue
+            if command == READ:
+                self.record("read", offset=offset, length=length)
+                self.reply(channel, handle, data=self.staged[offset:offset + length])
+                continue
+            if command == WRITE and self.readonly:
+                self.record("write_refused", offset=offset, length=length)
+                self.reply(channel, handle, errno.EPERM)
+                continue
+
+            self.mutations += 1
+            ordinal = self.mutations
+            operation = "write" if command == WRITE else "flush"
+            self.record("request", ordinal=ordinal, operation=operation, offset=offset, length=length)
+            if ordinal == self.cut_before:
+                self.record("cut", ordinal=ordinal, operation=operation, boundary="before")
+                return "cut"
+            if command == WRITE:
+                self.staged[offset:offset + length] = payload
+            elif not self.readonly:
+                self.durable.seek(0)
+                self.durable.write(self.staged)
+                self.durable.flush()
+                os.fsync(self.durable.fileno())
+            self.record("applied", ordinal=ordinal, operation=operation, durable=command == FLUSH)
+            if ordinal == self.cut_after:
+                self.record("cut", ordinal=ordinal, operation=operation, boundary="after")
+                return "cut"
+            self.reply(channel, handle)
+            self.record("reply", ordinal=ordinal, operation=operation)
+        raise ValueError("NBD request budget exhausted")
+
+
+def load_initial(path):
+    # O_PATH pins the inode without opening it for I/O. Reopen only a verified
+    # regular inode, using the Linux descriptor path to avoid a path race.
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_IMAGE:
+            raise ValueError("initial image must be a nonempty regular file of at most 128 MiB")
+        with open(f"/proc/self/fd/{fd}", "rb") as source:
+            data = bytearray(source.read(info.st_size + 1))
+            if len(data) != info.st_size or len(data) % 512:
+                raise ValueError("initial image must be stable and contain only complete sectors")
+    finally:
+        os.close(fd)
+    return data
+
+
+def run(args):
+    staged = load_initial(args.initial)
+    args.run_dir.mkdir(mode=0o700)
+    socket_path = args.run_dir / "export.sock"
+    with (
+        (args.run_dir / "durable.raw").open("x+b") as durable,
+        (args.run_dir / "trace.jsonl").open("x", encoding="utf-8") as trace,
+        socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
+    ):
+        durable.write(staged)
+        durable.flush()
+        os.fsync(durable.fileno())
+        export = Export(staged, durable, trace, args.readonly, args.cut_before, args.cut_after)
+        listener.bind(os.fspath(socket_path))
+        listener.listen(1)
+        try:
+            listener.settimeout(args.timeout)
+            export.record("ready", bytes=len(staged), readonly=args.readonly)
+            channel, _ = listener.accept()
+            with channel:
+                channel.settimeout(args.timeout)
+                try:
+                    result = export.serve(channel)
+                except (EOFError, ConnectionResetError, BrokenPipeError):
+                    result = "peer_closed"
+            export.record("end", result=result, mutations=export.mutations)
+            if (args.cut_before or args.cut_after) and result != "cut":
+                raise ValueError("session ended before requested cut")
+        finally:
+            socket_path.unlink()
+
+
+def positive(value):
+    result = int(value)
+    if result < 1:
+        raise argparse.ArgumentTypeError("value must be positive")
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--initial", required=True, type=Path)
+    parser.add_argument("--run-dir", required=True, type=Path)
+    parser.add_argument("--readonly", action="store_true")
+    parser.add_argument("--timeout", type=positive, default=30)
+    cut = parser.add_mutually_exclusive_group()
+    cut.add_argument("--cut-before", type=positive)
+    cut.add_argument("--cut-after", type=positive)
+    args = parser.parse_args()
+    if args.readonly and (args.cut_before or args.cut_after):
+        parser.error("cuts require a writable export")
+    try:
+        run(args)
+    except (ValueError, OSError) as error:
+        print(f"durability-nbd: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
