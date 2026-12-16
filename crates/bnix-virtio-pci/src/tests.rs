@@ -931,6 +931,7 @@ enum SizingEvent {
 struct SizingFixture {
     command: u16,
     words: [u32; 6],
+    initial: [u32; 6],
     masks: [u32; 6],
     reject_disable: bool,
     reject_restore: Option<u8>,
@@ -944,6 +945,7 @@ impl SizingFixture {
         Self {
             command: 0x403,
             words: SIZED_WORDS,
+            initial: SIZED_WORDS,
             masks: [0, 0xffff_f000, 0, 0, 0xffff_c00c, u32::MAX],
             reject_disable: false,
             reject_restore: None,
@@ -960,7 +962,7 @@ impl SizingIo for SizingFixture {
     fn write_command(&mut self, value: u16) {
         self.events.push(SizingEvent::WriteCommand(value));
         if value & 7 != 0 {
-            assert_eq!(self.words, SIZED_WORDS, "decode would cover damaged BARs");
+            assert_eq!(self.words, self.initial, "decode would cover damaged BARs");
         }
         if !self.reject_disable || value & 7 != 0 {
             self.command = value;
@@ -1066,4 +1068,60 @@ fn restores_on_invalid_masks_but_never_reenables_decode_after_bad_restore() {
     assert_eq!(fixture.words[4], SIZED_WORDS[4]);
     assert_eq!(fixture.command, 0x400);
     assert!(!fixture.events.contains(&SizingEvent::WriteCommand(0x403)));
+}
+
+#[test]
+fn sizes_fresh_unassigned_memory_without_assigning_or_touching_io() {
+    use crate::bar::{MemoryBarSize, size_unassigned_memory};
+
+    let words = [1, 0, 0, 0, 12, 0];
+    let mut fixture = SizingFixture::new();
+    fixture.command = 0;
+    fixture.words = words;
+    fixture.initial = words;
+    let sized = size_unassigned_memory(&mut fixture, &assigned(words)).unwrap();
+    assert_eq!(
+        sized[1],
+        Some(MemoryBarSize {
+            width: Width::Bits32,
+            bytes: 4096
+        })
+    );
+    assert_eq!(
+        sized[4],
+        Some(MemoryBarSize {
+            width: Width::Bits64,
+            bytes: 16384
+        })
+    );
+    for slot in [0, 2, 3, 5] {
+        assert_eq!(sized[slot], None);
+    }
+    assert!(
+        !fixture
+            .events
+            .iter()
+            .any(|op| matches!(op, SizingEvent::WriteBar(0, _)))
+    );
+    assert_eq!(fixture.command, 0);
+    assert_eq!(fixture.words, words);
+}
+
+#[test]
+fn hot_added_sizing_rejects_existing_assignment_and_enabled_decode_without_writes() {
+    use crate::bar::size_unassigned_memory;
+
+    let mut fixture = SizingFixture::new();
+    assert_eq!(
+        size_unassigned_memory(&mut fixture, &assigned(SIZED_WORDS)),
+        Err(SizingError::AlreadyAssigned)
+    );
+    let words = [0, 0, 0, 0, 12, 0];
+    fixture.words = words;
+    fixture.initial = words;
+    assert_eq!(
+        size_unassigned_memory(&mut fixture, &assigned(words)),
+        Err(SizingError::DecodeEnabled)
+    );
+    assert!(fixture.events.is_empty());
 }

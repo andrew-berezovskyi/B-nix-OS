@@ -152,6 +152,8 @@ pub trait SizingIo {
 pub enum SizingError {
     Layout(Error),
     NoAssignedMemory,
+    AlreadyAssigned,
+    DecodeEnabled,
     BusMasterEnabled,
     StaleSnapshot,
     DisableFailed,
@@ -176,8 +178,45 @@ pub fn size_memory(
     io: &mut impl SizingIo,
     config: &[u8],
 ) -> Result<[Option<MemoryExtent>; BAR_COUNT], SizingError> {
+    size_candidates(io, config, false)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryBarSize {
+    pub width: Width,
+    pub bytes: u64,
+}
+
+/// Size an exclusive freshly hot-added function with no firmware assignment
+/// or active decoding. Return size and width with no implied physical base.
+pub fn size_unassigned_memory(
+    io: &mut impl SizingIo,
+    config: &[u8],
+) -> Result<[Option<MemoryBarSize>; BAR_COUNT], SizingError> {
+    size_candidates(io, config, true).map(|bars| {
+        bars.map(|bar| {
+            bar.map(|extent| MemoryBarSize {
+                width: extent.assignment.width,
+                bytes: extent.bytes,
+            })
+        })
+    })
+}
+
+fn size_candidates(
+    io: &mut impl SizingIo,
+    config: &[u8],
+    fresh: bool,
+) -> Result<[Option<MemoryExtent>; BAR_COUNT], SizingError> {
     let assignments = decode(config).map_err(SizingError::Layout)?;
-    if !assignments
+    if fresh {
+        if assignments
+            .iter()
+            .any(|entry| matches!(entry, Assignment::Memory(_) | Assignment::Io { .. }))
+        {
+            return Err(SizingError::AlreadyAssigned);
+        }
+    } else if !assignments
         .iter()
         .any(|entry| matches!(entry, Assignment::Memory(_)))
     {
@@ -196,6 +235,9 @@ pub fn size_memory(
     if command & BUS_MASTER != 0 {
         return Err(SizingError::BusMasterEnabled);
     }
+    if fresh && command & DECODE_AND_MASTER != 0 {
+        return Err(SizingError::DecodeEnabled);
+    }
     let disabled = command & !DECODE_AND_MASTER;
     io.write_command(disabled);
     if io.command() != disabled {
@@ -206,11 +248,27 @@ pub fn size_memory(
     let mut extents = [None; BAR_COUNT];
     let result = (|| {
         for (slot, assignment) in assignments.into_iter().enumerate() {
-            let Assignment::Memory(assignment) = assignment else {
-                continue;
+            let low = original_words[slot];
+            let assignment = match assignment {
+                Assignment::Memory(assignment) => assignment,
+                Assignment::Unassigned if fresh && low & 1 == 0 => MemoryAssignment {
+                    base: 0,
+                    width: if low & 4 == 0 {
+                        Width::Bits32
+                    } else {
+                        Width::Bits64
+                    },
+                    prefetchable: low & 8 != 0,
+                },
+                _ => continue,
             };
             let slot = slot as u8;
             let (mask_lo, mask_hi) = probe_words(io, slot, assignment.width, &original_words)?;
+            // A zero unimplemented memory BAR reads zero through the sizing
+            // mask. This cannot authorize a resource or imply a 4 GiB BAR.
+            if fresh && assignment.width == Width::Bits32 && low == 0 && mask_lo == 0 {
+                continue;
+            }
             let bytes = mask_bytes(
                 mask_lo,
                 mask_hi,
