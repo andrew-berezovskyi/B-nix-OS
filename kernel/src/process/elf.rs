@@ -4,6 +4,8 @@ use core::fmt;
 
 use bnix_memory::{FRAME_BYTES, FrameAllocator};
 
+use super::native_scheduler::Task;
+#[cfg(feature = "vm-test")]
 use super::{Outcome, run_address_space};
 use crate::memory::paging::{Error, Permissions, Tables, space::AddressSpace};
 
@@ -49,7 +51,12 @@ pub(super) struct Loaded<'kernel> {
     stack: u64,
 }
 
-impl Loaded<'_> {
+impl<'kernel> Loaded<'kernel> {
+    pub(super) fn into_native_task(self) -> Task<'kernel> {
+        Task::new(self.space, self.entry, self.stack)
+    }
+
+    #[cfg(feature = "vm-test")]
     pub(super) fn run(self, frames: &mut FrameAllocator<'_>) -> Result<Outcome, Error> {
         run_address_space(self.space, self.entry, self.stack, frames)
     }

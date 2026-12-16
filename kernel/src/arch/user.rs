@@ -5,7 +5,7 @@ use core::arch::{asm, global_asm};
 use core::mem::size_of;
 use core::ptr::addr_of;
 
-global_asm!(include_str!("user.S"), vm_gate = const cfg!(feature = "vm-test") as u8, scheduler = const cfg!(feature = "vm-test") as u8);
+global_asm!(include_str!("user.S"), vm_gate = const cfg!(feature = "vm-test") as u8);
 
 pub(crate) const USER_CS: u64 = 0x23;
 pub(crate) const USER_SS: u64 = 0x1b;
@@ -23,6 +23,7 @@ pub(crate) struct Frame {
 unsafe extern "C" {
     #[cfg(feature = "vm-test")]
     pub(crate) fn bnix_user_gate();
+    #[cfg(feature = "vm-test")]
     pub(crate) fn bnix_enter_user(entry: u64, stack: u64, argument: u64);
     pub(crate) fn bnix_resume_user_host() -> !;
     static bnix_rsp0_stack: u8;
@@ -91,14 +92,12 @@ pub(crate) fn init_extended_state(fsgsbase: bool) {
     }
 }
 
-#[cfg(feature = "vm-test")]
 #[repr(C, align(16))]
 pub(crate) struct UserContinuation {
     frame: [u64; 20],
     extended: Extended,
 }
 
-#[cfg(feature = "vm-test")]
 #[repr(C, align(16))]
 struct Extended {
     fx: [u8; 512],
@@ -108,7 +107,6 @@ struct Extended {
     gs: u16,
 }
 
-#[cfg(feature = "vm-test")]
 const _: () = {
     assert!(core::mem::offset_of!(Extended, fs_base) == 512);
     assert!(core::mem::offset_of!(Extended, gs_base) == 520);
@@ -116,7 +114,6 @@ const _: () = {
     assert!(core::mem::offset_of!(Extended, gs) == 530);
 };
 
-#[cfg(feature = "vm-test")]
 impl UserContinuation {
     pub(crate) fn new(entry: u64, stack: u64) -> Self {
         let mut frame = [0; 20];

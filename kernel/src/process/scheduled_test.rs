@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 
 use super::{
+    native_scheduler::Task,
     scheduler::{ReadyQueue, ThreadId},
     *,
 };
@@ -15,11 +16,6 @@ global_asm!(include_str!("scheduled_test.S"), data = const DATA);
 unsafe extern "C" {
     static bnix_scheduled_start: u8;
     static bnix_scheduled_end: u8;
-}
-
-struct Task<'kernel> {
-    space: AddressSpace<'kernel>,
-    continuation: user::UserContinuation,
 }
 
 pub(crate) fn run(tables: &Tables, frames: &mut FrameAllocator<'_>) {

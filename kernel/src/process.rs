@@ -22,6 +22,7 @@ use crate::memory::paging::{Error, Tables, space::AddressSpace};
 pub(crate) mod elf;
 #[cfg(feature = "vm-test")]
 pub(crate) mod extended_test;
+mod native_scheduler;
 #[cfg(feature = "vm-test")]
 pub(crate) mod scheduled_test;
 #[cfg(feature = "vm-test")]
@@ -89,7 +90,6 @@ pub(crate) enum Outcome {
 struct Context<'space, 'kernel> {
     space: &'space AddressSpace<'kernel>,
     outcome: Cell<Option<Outcome>>,
-    #[cfg(feature = "vm-test")]
     preemptible: bool,
     #[cfg(feature = "vm-test")]
     sleep_until: Cell<Option<u64>>,
@@ -110,6 +110,7 @@ fn with_context<T>(operation: impl FnOnce(&Context<'_, '_>) -> T) -> Option<T> {
     Some(operation(context))
 }
 
+#[cfg(feature = "vm-test")]
 fn run(space: &AddressSpace<'_>, entry: u64, stack: u64) -> Result<Outcome, Error> {
     if !paging::interrupts_disabled() || !space.valid_return(entry, stack) {
         return Err(Error::InvalidAddress);
@@ -117,7 +118,6 @@ fn run(space: &AddressSpace<'_>, entry: u64, stack: u64) -> Result<Outcome, Erro
     let context = Context {
         space,
         outcome: Cell::new(None),
-        #[cfg(feature = "vm-test")]
         preemptible: false,
         #[cfg(feature = "vm-test")]
         sleep_until: Cell::new(None),
@@ -166,6 +166,7 @@ fn load<'kernel>(
     Ok(space)
 }
 
+#[cfg(feature = "vm-test")]
 fn run_address_space(
     space: AddressSpace<'_>,
     entry: u64,
@@ -257,7 +258,6 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
             WRITE => write(context.space, frame.rdi, frame.rsi, frame.rdx),
             _ => NOT_IMPLEMENTED,
         } as u64;
-        #[cfg(feature = "vm-test")]
         if context.preemptible {
             frame.enable_preemptible_return();
         }
@@ -300,22 +300,25 @@ pub(crate) fn boot_init(
     executable: &[u8],
 ) -> Result<(), elf::LoadError> {
     let before = frames.available();
-    let outcome = elf::load(kernel, frames, executable, &[b"/sbin/init"], &[])?.run(frames)?;
+    let task = elf::load(kernel, frames, executable, &[b"/sbin/init"], &[])?.into_native_task();
+    let (outcome, preemptions) = task.run_boot(frames)?;
     if outcome != Outcome::Exited(0) || frames.available() != before {
         return Err(Error::Control("native exit or process frame recovery failed").into());
     }
+    arch::serial::line(format_args!(
+        "BNIX_BOOT_SCHEDULER tasks=1 preemptions={preemptions} frames=restored"
+    ));
     arch::serial::line(format_args!("BNIX_INIT_READY abi=1 exit=0 frames=restored"));
     Ok(())
 }
 
-#[cfg(feature = "vm-test")]
 enum Slice {
     Preempted,
     Terminated(Outcome),
+    #[cfg(feature = "vm-test")]
     Sleep(u64),
 }
 
-#[cfg(feature = "vm-test")]
 fn run_scheduled(
     space: &AddressSpace<'_>,
     continuation: &mut user::UserContinuation,
@@ -328,6 +331,7 @@ fn run_scheduled(
         space,
         outcome: Cell::new(None),
         preemptible: true,
+        #[cfg(feature = "vm-test")]
         sleep_until: Cell::new(None),
     };
     let pointer = (&raw const context)
@@ -343,6 +347,12 @@ fn run_scheduled(
     let result = unsafe { space.with_active(|| continuation.run()) };
     ACTIVE.store(null_mut(), Ordering::Release);
     result?;
+    #[cfg(not(feature = "vm-test"))]
+    return Ok(context
+        .outcome
+        .take()
+        .map_or(Slice::Preempted, Slice::Terminated));
+    #[cfg(feature = "vm-test")]
     Ok(match (context.outcome.take(), context.sleep_until.take()) {
         (Some(outcome), None) => Slice::Terminated(outcome),
         (None, Some(deadline)) => Slice::Sleep(deadline),
