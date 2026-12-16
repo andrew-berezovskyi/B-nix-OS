@@ -9,9 +9,9 @@ use super::native_scheduler::Task;
 use super::{Outcome, run_address_space};
 use crate::memory::paging::{Error, Permissions, Tables, space::AddressSpace};
 
-pub(super) const STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
+pub(crate) const STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
 const STACK_BOTTOM: u64 = STACK_TOP - 4 * FRAME_BYTES;
-pub(super) const STACK_GUARD: u64 = STACK_BOTTOM - FRAME_BYTES;
+pub(crate) const STACK_GUARD: u64 = STACK_BOTTOM - FRAME_BYTES;
 const MAX_STRINGS: usize = 32;
 const MAX_STRING_BYTES: usize = 8192;
 const RW: Permissions = Permissions {
@@ -83,6 +83,18 @@ pub(super) fn load<'kernel>(
             Err(error.into())
         }
     }
+}
+
+/// Load a native ELF for the isolated AP fixture. The BSP keeps the address space.
+#[cfg(feature = "vm-test")]
+pub(crate) fn load_ap_probe<'kernel>(
+    kernel: &'kernel Tables,
+    frames: &mut FrameAllocator<'_>,
+    file: &[u8],
+    args: &[&[u8]],
+) -> Result<(AddressSpace<'kernel>, u64, u64), LoadError> {
+    let loaded = load(kernel, frames, file, args, &[])?;
+    Ok((loaded.space, loaded.entry, loaded.stack))
 }
 
 fn initialize(

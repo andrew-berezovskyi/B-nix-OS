@@ -15,6 +15,8 @@ use core::cell::UnsafeCell;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
+pub(crate) mod elf;
+
 pub(crate) const ENABLED: bool = match option_env!("BNIX_AP_SYSCALL_TEST") {
     Some(value) => matches!(value.as_bytes(), [b'1']),
     None => false,
@@ -343,6 +345,9 @@ extern "C" fn bnix_ap_sys_check(
     unsafe { asm!("pushfq", "pop {}", out(reg) live_flags, options(preserves_flags)) };
     if live_flags & (USER_DF_AC | (1 << 9)) != 0 {
         return 2;
+    }
+    if elf::ENABLED {
+        return elf::check_exit(frame, scratch, saved_fs, saved_gs);
     }
     let Some((index, slot)) = SLOTS
         .iter()
