@@ -7,6 +7,8 @@ use bnix_memory::{FRAME_BYTES, FrameAllocator};
 
 use crate::{arch, boot};
 
+#[cfg(feature = "vm-test")]
+pub(crate) mod platform_mmio;
 pub(crate) mod space;
 #[cfg(feature = "vm-test")]
 pub(crate) mod test;
@@ -81,6 +83,8 @@ pub struct Tables {
     root: u64,
     hhdm: u64,
     physical_limit: u64,
+    #[cfg(feature = "vm-test")]
+    mmio_policy: Option<&'static boot::MmioPolicy>,
 }
 
 unsafe extern "C" {
@@ -108,6 +112,13 @@ impl Tables {
             root: 0,
             hhdm: info.hhdm,
             physical_limit: 1 << physical_bits,
+            #[cfg(feature = "vm-test")]
+            mmio_policy: if multiprocessor.cpus().len() == 1 {
+                // SAFETY: This unique BSP install still owns the Limine mappings.
+                unsafe { info.snapshot_mmio_policy() }
+            } else {
+                None
+            },
         };
         tables.root = tables.new_table(frames)?;
 

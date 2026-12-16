@@ -1,6 +1,6 @@
 //! MMIO admission policy for the pinned Limine memory-map ABI.
 
-const LIMINE_MEMORY_RESERVED: u64 = 1;
+pub(super) const LIMINE_MEMORY_RESERVED: u64 = 1;
 
 pub(crate) fn permits(region_base: u64, region_end: u64, kind: u64, page: u64, end: u64) -> bool {
     region_base >= end || region_end <= page || kind == LIMINE_MEMORY_RESERVED

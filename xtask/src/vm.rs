@@ -54,6 +54,7 @@ pub enum Profile {
     PciHotplug { attached: bool },
     PciAssign { open: bool },
     VirtioMmio,
+    ScopedMmio { hardened: bool },
 }
 
 impl Profile {
@@ -90,6 +91,7 @@ impl Profile {
             Self::PciHotplug { .. } => "pci-hotplug",
             Self::PciAssign { .. } => "pci-assign",
             Self::VirtioMmio => "virtio-mmio",
+            Self::ScopedMmio { .. } => "scoped-mmio",
         }
     }
 
@@ -145,6 +147,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_PCI_HOTPLUG_TEST")
         .env_remove("BNIX_PCI_ASSIGN_TEST")
         .env_remove("BNIX_VIRTIO_MMIO_TEST")
+        .env_remove("BNIX_SCOPED_MMIO_TEST")
         .env_remove("BNIX_APIC_IPI_TEST")
         .env_remove("BNIX_APIC_TLB_TEST")
         .env_remove("BNIX_SMP_LOCK_TEST")
@@ -211,6 +214,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if matches!(profile, Profile::VirtioMmio) {
         cargo.env("BNIX_VIRTIO_MMIO_TEST", "1");
+    }
+    if matches!(profile, Profile::ScopedMmio { .. }) {
+        cargo.env("BNIX_SCOPED_MMIO_TEST", "1");
     }
     if matches!(profile, Profile::ApicIpi { .. }) {
         cargo.env("BNIX_APIC_IPI_TEST", "1");
@@ -670,6 +676,13 @@ pub fn test_virtio_mmio() -> Result {
     test_case(profile, &iso, "virtio-mmio", 1, true, 256)
 }
 
+pub fn test_scoped_mmio() -> Result {
+    test_cpu_pair(
+        Profile::ScopedMmio { hardened: false },
+        Profile::ScopedMmio { hardened: true },
+    )
+}
+
 pub fn test_apic_ipi() -> Result {
     test_apic_pair(
         Profile::ApicIpi { hardened: false },
@@ -759,7 +772,8 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
         | Profile::Smp { hardened: true }
         | Profile::ApicIpi { hardened: true }
         | Profile::ApicTlb { hardened: true }
-        | Profile::SmpLock { hardened: true } => "max",
+        | Profile::SmpLock { hardened: true }
+        | Profile::ScopedMmio { hardened: true } => "max",
         Profile::User("address-spaces", _)
         | Profile::Native
         | Profile::Elf
@@ -931,6 +945,11 @@ fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Resul
                 false,
             )
         }
+        Profile::ScopedMmio { .. } => (
+            "BNIX_SCOPED_MMIO_OK ",
+            "BNIX_SCOPED_MMIO_OK physical=0xfee00000 id=0 supervisor=rw-nx cache=uc frames=restored".into(),
+            false,
+        ),
         Profile::Pci { attached } => (
             "BNIX_PCI_BOOTSTRAP ",
             if attached {
@@ -1051,6 +1070,7 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::ApicIpi { hardened: true }
             | Profile::ApicTlb { hardened: true }
             | Profile::SmpLock { hardened: true }
+            | Profile::ScopedMmio { hardened: true }
     ) && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
     {
         return Err("missing SMEP/SMAP evidence".into());

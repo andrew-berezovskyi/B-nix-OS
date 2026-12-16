@@ -83,6 +83,7 @@ fn dispatch() -> Result {
         ["test", "--suite", "pci-hotplug"] => vm::test_pci_hotplug(),
         ["test", "--suite", "pci-assign"] => vm::test_pci_assign(),
         ["test", "--suite", "virtio-mmio"] => vm::test_virtio_mmio(),
+        ["test", "--suite", "scoped-mmio"] => vm::test_scoped_mmio(),
         ["test", "--suite", "shell"] => vm::test_shell(),
         ["test", "--suite", "scheduler"] => vm::test_scheduler(),
         ["test", "--suite", "wakeup"] => vm::test_wakeup(),
@@ -94,7 +95,7 @@ fn dispatch() -> Result {
         ["test", "--suite", "ipc"] => vm::test_ipc(),
         ["test", "--suite", "spawn"] => vm::test_spawn(),
         ["test", "--suite", "spawn-args"] => vm::test_spawn_args(),
-        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|apic-ipi|apic-tlb|pci|pci-hotplug|pci-assign|virtio-mmio|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args]>".into()),
+        _ => Err("usage: cargo xtask <doctor|fetch|build|image|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|apic-ipi|apic-tlb|scoped-mmio|pci|pci-hotplug|pci-assign|virtio-mmio|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args]>".into()),
     }
 }
 
