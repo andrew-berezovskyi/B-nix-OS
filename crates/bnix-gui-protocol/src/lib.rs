@@ -4,6 +4,7 @@
 
 pub mod damage;
 pub mod surface;
+pub mod surface_registry;
 
 const MAGIC: [u8; 4] = *b"BNXG";
 const FRAMING_VERSION: u16 = 1;
