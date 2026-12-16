@@ -98,6 +98,7 @@ struct Context<'space, 'kernel> {
     space: &'space AddressSpace<'kernel>,
     outcome: Cell<Option<Outcome>>,
     preemptible: bool,
+    console_read: bool,
     blocking: Cell<Option<Blocking>>,
 }
 
@@ -125,6 +126,7 @@ fn run(space: &AddressSpace<'_>, entry: u64, stack: u64) -> Result<Outcome, Erro
         space,
         outcome: Cell::new(None),
         preemptible: false,
+        console_read: false,
         blocking: Cell::new(None),
     };
     let pointer = (&raw const context)
@@ -231,9 +233,7 @@ pub(crate) enum Disposition {
 #[cfg(feature = "vm-test")]
 const SLEEP: u64 = 2;
 const WAIT: u64 = 3;
-#[cfg(feature = "vm-test")]
 const READ: u64 = 4;
-#[cfg(feature = "vm-test")]
 const READ_LIMIT: usize = 64;
 #[cfg(feature = "vm-test")]
 const IPC_SEND: u64 = 5;
@@ -255,7 +255,6 @@ struct IpcReceive {
     len: usize,
 }
 
-#[cfg(feature = "vm-test")]
 struct ConsoleRead {
     address: u64,
     len: usize,
@@ -306,9 +305,16 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                     return Disposition::Park;
                 }
             }
-            #[cfg(feature = "vm-test")]
-            READ if context.preemptible && option_env!("BNIX_CONSOLE_READ_TEST") == Some("1") => {
-                if frame.rdi != CONSOLE {
+            READ if context.preemptible
+                && (cfg!(not(feature = "vm-test"))
+                    || option_env!("BNIX_CONSOLE_READ_TEST") == Some("1")) =>
+            {
+                let permitted = context.console_read
+                    || (cfg!(feature = "vm-test")
+                        && option_env!("BNIX_CONSOLE_READ_TEST") == Some("1"));
+                if !permitted {
+                    -13 // EACCES
+                } else if frame.rdi != CONSOLE {
                     BAD_HANDLE
                 } else if frame.rdx > READ_LIMIT as u64 {
                     BAD_ARGUMENT
@@ -457,7 +463,7 @@ pub(crate) fn boot_init(
         (outcome, preemptions, 1)
     };
     #[cfg(not(feature = "vm-test"))]
-    let (outcome, preemptions, tasks, spawned, reaped, parked_waits) = {
+    let (outcome, preemptions, tasks, spawned, reaped, parked_waits, reads, bytes, idle_ticks) = {
         let report = native_scheduler::processes::Processes::<8>::new(task)
             .run_boot(kernel, frames, archive)?;
         (
@@ -467,6 +473,9 @@ pub(crate) fn boot_init(
             report.spawned,
             report.reaped,
             report.parked_waits,
+            report.console_reads,
+            report.console_bytes,
+            report.console_idle_ticks,
         )
     };
     if outcome != Outcome::Exited(0) || frames.available() != before {
@@ -478,6 +487,12 @@ pub(crate) fn boot_init(
     ));
     #[cfg(not(feature = "vm-test"))]
     arch::serial::line(format_args!("BNIX_BOOT_WAIT parked={parked_waits}"));
+    #[cfg(not(feature = "vm-test"))]
+    if reads != 0 {
+        arch::serial::line(format_args!(
+            "BNIX_BOOT_CONSOLE reads={reads} bytes={bytes} idle_ticks={idle_ticks}"
+        ));
+    }
     arch::serial::line(format_args!(
         "BNIX_BOOT_SCHEDULER tasks={tasks} preemptions={preemptions} frames=restored"
     ));
@@ -485,20 +500,12 @@ pub(crate) fn boot_init(
     Ok(())
 }
 
-#[cfg_attr(
-    not(feature = "vm-test"),
-    expect(
-        clippy::large_enum_variant,
-        reason = "spawn snapshots use bounded stack storage at syscall entry"
-    )
-)]
 enum Blocking {
     #[cfg(feature = "vm-test")]
     Sleep(u64),
     Wait {
         child: u64,
     },
-    #[cfg(feature = "vm-test")]
     Read(ConsoleRead),
     Spawn(spawn_input::SpawnInput),
     #[cfg(feature = "vm-test")]
@@ -519,9 +526,18 @@ enum Slice {
     Blocked(Blocking),
 }
 
+#[cfg(feature = "vm-test")]
 fn run_scheduled(
     space: &AddressSpace<'_>,
     continuation: &mut user::UserContinuation,
+) -> Result<Slice, Error> {
+    run_scheduled_with_console(space, continuation, false)
+}
+
+fn run_scheduled_with_console(
+    space: &AddressSpace<'_>,
+    continuation: &mut user::UserContinuation,
+    console_read: bool,
 ) -> Result<Slice, Error> {
     let (ip, sp) = continuation.ip_sp();
     if !paging::interrupts_disabled() || !space.valid_return(ip, sp) {
@@ -531,6 +547,7 @@ fn run_scheduled(
         space,
         outcome: Cell::new(None),
         preemptible: true,
+        console_read,
         blocking: Cell::new(None),
     };
     let pointer = (&raw const context)

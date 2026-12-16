@@ -15,6 +15,8 @@ pub(in crate::process) const WAIT_NO_CHILD: i64 = -10;
 pub(in crate::process) const WAIT_FAULT_TAG: i64 = 1_i64 << 60;
 const WAIT_INVALID_RETURN_TAG: i64 = 2_i64 << 60;
 
+#[cfg(not(feature = "vm-test"))]
+mod console;
 #[cfg(feature = "vm-test")]
 mod ipc;
 #[cfg(feature = "vm-test")]
@@ -30,6 +32,8 @@ pub(in crate::process) struct Processes<'kernel, const N: usize> {
     identities: ProcessTable<N>,
     ready: ReadyQueue<N>,
     waiting: WaitQueue<N>,
+    #[cfg(not(feature = "vm-test"))]
+    console: console::Console,
     #[cfg(feature = "vm-test")]
     mailbox: Option<ipc::Mailbox>,
     #[cfg(not(feature = "vm-test"))]
@@ -50,6 +54,8 @@ pub(in crate::process) enum Event {
     IpcResolved(Pid, i64),
     #[cfg(not(feature = "vm-test"))]
     InitTerminal(Outcome),
+    #[cfg(not(feature = "vm-test"))]
+    ConsoleParked(Pid),
     SpawnReturned(Pid, i64),
 }
 
@@ -68,6 +74,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             identities,
             ready,
             waiting: WaitQueue::new(),
+            #[cfg(not(feature = "vm-test"))]
+            console: console::Console::default(),
             #[cfg(feature = "vm-test")]
             mailbox: None,
             #[cfg(not(feature = "vm-test"))]
@@ -168,7 +176,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let index = self.index(id).expect("ready process owns a live root");
         let task = &mut self.live[index].as_mut().unwrap().task;
         let root = paging::root();
-        let result = run_scheduled(&task.space, &mut task.continuation);
+        #[cfg(not(feature = "vm-test"))]
+        let can_read_console = self.console.owned_by(id);
+        #[cfg(feature = "vm-test")]
+        let can_read_console = false;
+        let result =
+            run_scheduled_with_console(&task.space, &mut task.continuation, can_read_console);
         assert_eq!(paging::root(), root);
         assert!(paging::interrupts_disabled());
         match result {
@@ -189,6 +202,11 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             #[cfg(feature = "vm-test")]
             Ok(Slice::Blocked(Blocking::Receive { peer, target })) => {
                 Ok(self.receive_ipc(id, peer, target))
+            }
+            #[cfg(not(feature = "vm-test"))]
+            Ok(Slice::Blocked(Blocking::Read(request))) => {
+                self.console.park(id, request);
+                Ok(Event::ConsoleParked(id))
             }
             Ok(Slice::Blocked(Blocking::Spawn(path))) => {
                 let result = match images {
@@ -224,6 +242,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     .exit(id, exit_status)
                     .expect("one terminal result for a live child");
                 self.wake_parent(id, notification.parent);
+                #[cfg(not(feature = "vm-test"))]
+                self.console.retire(id);
                 #[cfg(feature = "vm-test")]
                 self.retire_ipc(id);
                 Ok(Event::Terminal(id, notification))
@@ -263,7 +283,14 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let Some(image) = archive.file(pathname) else {
             return -2; // ENOENT
         };
-        let task = match elf::load(tables, frames, image, request.arguments().as_slice(), &[]) {
+        let arguments = request.arguments();
+        #[cfg(not(feature = "vm-test"))]
+        let interactive = arguments.as_slice() == [b"/bin/shell".as_slice(), b"--interactive"];
+        #[cfg(not(feature = "vm-test"))]
+        if interactive && self.console.has_owner() {
+            return -16; // EBUSY
+        }
+        let task = match elf::load(tables, frames, image, arguments.as_slice(), &[]) {
             Ok(loaded) => loaded.into_native_task(),
             Err(elf::LoadError::Format(_)) => return -8, // ENOEXEC
             Err(elf::LoadError::Arguments) => return BAD_ARGUMENT,
@@ -273,7 +300,13 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         // Allocation publishes no PID. A full table rejects registration and
         // spawn destroys every provisional mapping before returning EAGAIN.
         match self.register(parent, task, frames) {
-            Ok(pid) => i64::try_from(pid.get()).expect("bounded boot lifetime PID"),
+            Ok(pid) => {
+                #[cfg(not(feature = "vm-test"))]
+                if interactive {
+                    self.console.grant(pid);
+                }
+                i64::try_from(pid.get()).expect("bounded boot lifetime PID")
+            }
             Err(LifecycleError::Full | LifecycleError::IdExhausted) => -11,
             Err(other) => panic!("active parent disappeared during spawn: {other:?}"),
         }
@@ -363,6 +396,9 @@ pub(in crate::process) struct BootReport {
     pub(in crate::process) parked_waits: u64,
     pub(in crate::process) spawned: u64,
     pub(in crate::process) reaped: u64,
+    pub(in crate::process) console_reads: u64,
+    pub(in crate::process) console_bytes: u64,
+    pub(in crate::process) console_idle_ticks: u64,
 }
 
 #[cfg(not(feature = "vm-test"))]
@@ -377,6 +413,13 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let mut preemptions = 0;
         let mut parked_waits = 0;
         let outcome = loop {
+            self.poll_console();
+            if self.ready.is_empty() && self.console.waiting() {
+                let before = timer.ticks();
+                let after = timer.idle_until_tick();
+                self.console.record_idle(after - before);
+                continue;
+            }
             match self.step_with_archive(frames, tables, archive) {
                 Ok(Event::Preempted(id)) => {
                     assert!(self.space(id).is_some());
@@ -390,6 +433,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     parked_waits += 1;
                 }
                 Ok(Event::WaitResolved(id)) => assert!(self.space(id).is_some()),
+                Ok(Event::ConsoleParked(id)) => assert!(self.console.owned_by(id)),
                 Ok(Event::SpawnReturned(parent, result)) => {
                     if result > 0 {
                         assert_eq!(parent, INIT);
@@ -409,6 +453,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         };
         drop(timer);
         let (spawned, reaped) = (self.spawned, self.reaped);
+        let (console_reads, console_bytes, console_idle_ticks) = self.console.totals();
         self.shutdown(frames);
         Ok(BootReport {
             outcome: outcome?,
@@ -416,6 +461,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             parked_waits,
             spawned,
             reaped,
+            console_reads,
+            console_bytes,
+            console_idle_ticks,
         })
     }
 }

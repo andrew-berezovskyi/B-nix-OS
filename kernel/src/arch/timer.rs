@@ -53,7 +53,6 @@ pub fn probe() -> Result<u64, &'static str> {
     Ok(ticks)
 }
 
-#[cfg(feature = "vm-test")]
 pub(crate) fn scheduled_ticks() -> u64 {
     BNIX_PIT_TICKS.load(Ordering::Relaxed)
 }
@@ -61,14 +60,12 @@ pub(crate) fn scheduled_ticks() -> u64 {
 pub(crate) struct PreemptionTimer(());
 
 impl PreemptionTimer {
-    #[cfg(feature = "vm-test")]
     pub(crate) fn ticks(&self) -> u64 {
         scheduled_ticks()
     }
 
     /// Sleep while the ready queue is empty. The caller owns scheduling state
     /// and checks that queue with interrupts masked before invoking this.
-    #[cfg(feature = "vm-test")]
     pub(crate) fn idle_until_tick(&self) -> u64 {
         assert!(super::paging::interrupts_disabled());
         let before = self.ticks();

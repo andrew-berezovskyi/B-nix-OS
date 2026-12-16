@@ -167,7 +167,6 @@ impl<'kernel> AddressSpace<'kernel> {
     }
 
     /// Validate a writable user range without modifying its contents.
-    #[cfg(feature = "vm-test")]
     pub(crate) fn validate_user_write(&self, address: u64, len: usize) -> Result<(), Error> {
         self.check_range(address, len, true)
     }
