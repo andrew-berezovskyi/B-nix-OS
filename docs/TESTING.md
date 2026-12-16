@@ -22,12 +22,13 @@ opens a pinned regular file read-only, refuses symbolic links and reports GPT
 and checkpoint copy health. Use a disposable image for development checks.
 
 The checker walks every directory entry, inode index entry and file extent
-in the selected shallow root. It checks identity, cross-sector ordering,
-unreferenced records and global overlap among all selected metadata and
-data ranges. It bounds the scan to 4,096 directory/index sectors and 8,192
-files, and rejects child directories pending checker support. The report
-covers metadata and allocation bounds. File payload checksums, validation
-of the older snapshot's entire tree and repair remain separate work.
+in the selected root, including nested directories. It checks inode and
+parent identity, depth, cross-sector ordering, unreferenced records and
+global extent overlap among unrelated branches. It limits the scan to 4,096
+directory/index sectors, 8,192 indexed nodes, 32,768 claimed extents and the
+native eight-component path limit. The report covers metadata and allocation
+bounds. File payload checksums, validation of the older snapshot's entire
+tree and repair remain separate work.
 
 After editing workspace membership or dependency manifests, regenerate `Cargo.lock` with the pinned toolchain and commit it on the same branch as the manifest change. `bash tools/qa/check-lock.sh` checks the working tree. `bash tools/qa/check-lock.sh --ref HEAD` verifies the exact committed snapshot. Install `bash tools/qa/install-lock-hook.sh` once on each clone from Linux or Git Bash. The installed pre-push hook checks each outgoing commit tip in a temporary source archive and uses WSL2 when Git runs on Windows. CI runs the same Cargo metadata check before linting and keeps `--locked` on build and test commands.
 
