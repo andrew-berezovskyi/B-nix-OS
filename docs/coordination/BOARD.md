@@ -73,4 +73,4 @@ The starting baseline is `0d2d8b7`. M0–M3 are verified. Native M4 work and lat
 | P-419 | 02 / 04 | IN PROGRESS | Scoped checked UC/NX MMIO lease and common-register validation with device decode enabled only within the lease. |
 | A-509 | 05 | VERIFIED COMPONENT | `3bbf764` verifies bounded Files pane navigation with confirmed directory opens. No VFS or GUI wiring is implied. |
 
-Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform preparation can verify queue configuration with a register fixture before M3 acceptance. Desktop and Apps preparation can verify the software scene and application data models before the M5 entry gate.
+Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kernel share the scoped MMIO contract for the first live VirtIO register reads. Desktop and Apps can continue verifying the software scene and application data models while the M4 gate is open.
