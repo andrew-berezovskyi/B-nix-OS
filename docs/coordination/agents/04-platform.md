@@ -21,6 +21,14 @@ Ubuntu WSL2, Rust 1.88.0. The manifest was copied to a disposable standalone dir
 
 Local logs are `target/bnix/platform/p401-tests.log` and `target/bnix/platform/p401-interop.log`. The GPT tests include CRC, short metadata, oversized and overflowing declarations, primary/backup layouts, 512/4096 byte sectors, sparse entries, partitions above 32-bit LBAs, short arrays in the mandatory reserved space, array padding, duplicate GUIDs and overlapping extents. QEMU GPT integration remains unrun pending a native block reader.
 
+## P-402 portable block discovery
+
+- `crates/bnix-gpt/src/block.rs` defines sector geometry and exact-length reads against a caller-owned disk snapshot. The caller supplies header and entry buffers, and undersized buffers fail before the corresponding I/O.
+- Discovery validates both GPT copies. It returns matched metadata, or a degraded read-only result with the other copy's exact error. Two valid copies with inconsistent usable ranges, disk identity or entry contents fail closed.
+- WSL2 with Rust 1.88.0. Formatting, `cargo test --offline` (9 tests), strict host Clippy and `cargo build --offline --target x86_64-unknown-none` exited 0 with the same standalone-manifest method as P-401. A read-only adapter discovered both partitions on the independent `sfdisk` fixture and confirmed matching primary and backup metadata. Logs are `target/bnix/platform/p402-tests.log` and `target/bnix/platform/p402-interop.log`.
+- The first Clippy run rejected a one-element range assertion in a test. A separate host probe initially attempted direct comparison of values containing `std::io::Error`. The corrected assertions passed.
+- No native driver, PMBR validation, write or repair path exists. QEMU block discovery remains unrun. Use a stable device snapshot across discovery to prevent metadata races.
+
 ## Next step
 
-Register the crate in the workspace and host CI during lead integration. Agree on an explicit device geometry and bounded block-read contract, then connect the parser to a disposable VirtIO block image and verify intended read-only error handling and valid partition enumeration in QEMU after the milestone gates permit integration.
+Run this crate in workspace host CI during lead integration. After the M3 gate, add a real disposable VirtIO block test via the platform's block transport and verify valid GPT reads, damaged metadata, and device read failures in QEMU. Coordinate the protective MBR and mount policy before exposing parsed partitions to broader device discovery.

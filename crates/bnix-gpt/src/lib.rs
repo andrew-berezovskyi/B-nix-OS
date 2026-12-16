@@ -6,6 +6,8 @@
 
 use core::ops::{Range, RangeInclusive};
 
+pub mod block;
+
 const HEADER_BYTES: usize = 92;
 const MIN_ARRAY_BYTES: usize = 16 * 1024;
 const MAX_ARRAY_BYTES: usize = 1024 * 1024;
@@ -48,6 +50,14 @@ impl Geometry {
             block_bytes,
             block_count,
         })
+    }
+
+    pub fn block_bytes(self) -> u32 {
+        self.block_bytes
+    }
+
+    pub fn block_count(self) -> u64 {
+        self.block_count
     }
 
     pub fn header_lba(self, location: CopyLocation) -> u64 {

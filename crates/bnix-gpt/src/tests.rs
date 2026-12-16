@@ -208,3 +208,140 @@ fn accepts_short_arrays_when_both_reserved_areas_meet_the_uefi_minimum() {
         Some(Error::Layout)
     );
 }
+
+use block::{BlockDevice, Copies, CopyError, DiscoveryError, discover};
+
+struct FixtureDevice {
+    geometry: Geometry,
+    bytes: std::vec::Vec<u8>,
+    fail_at: Option<u64>,
+    short_at: Option<u64>,
+    reads: std::vec::Vec<Range<u64>>,
+}
+
+impl FixtureDevice {
+    fn new() -> Self {
+        let geometry = Geometry::new(512, 1024).unwrap();
+        let mut disk = Self {
+            geometry,
+            bytes: std::vec![0; geometry.block_bytes() as usize * geometry.block_count() as usize],
+            fail_at: None,
+            short_at: None,
+            reads: std::vec::Vec::new(),
+        };
+        disk.write_copy(CopyLocation::Primary, 100);
+        disk.write_copy(CopyLocation::Backup, 100);
+        disk
+    }
+
+    fn write_copy(&mut self, location: CopyLocation, first: u64) {
+        let mut bytes = [0; MIN_ARRAY_BYTES];
+        set_entry(&mut bytes, 0, 1, first, first + 1);
+        let header = make_header(self.geometry, location, &bytes);
+        let size = self.geometry.block_bytes() as usize;
+        let header_start = self.geometry.header_lba(location) as usize * size;
+        self.bytes[header_start..][..size].copy_from_slice(&header);
+        let array_start = u64_at(&header, 72) as usize * size;
+        self.bytes[array_start..][..bytes.len()].copy_from_slice(&bytes);
+    }
+}
+
+impl BlockDevice for FixtureDevice {
+    type Error = u8;
+
+    fn geometry(&self) -> Geometry {
+        self.geometry
+    }
+
+    fn read_blocks(&mut self, lbas: Range<u64>, bytes: &mut [u8]) -> Result<usize, Self::Error> {
+        let block = self.geometry.block_bytes() as usize;
+        assert!(lbas.start < lbas.end && lbas.end <= self.geometry.block_count());
+        assert_eq!(bytes.len(), (lbas.end - lbas.start) as usize * block);
+        self.reads.push(lbas.clone());
+        if self.fail_at == Some(lbas.start) {
+            return Err(9);
+        }
+        let mut data = &self.bytes[lbas.start as usize * block..lbas.end as usize * block];
+        if self.short_at == Some(lbas.start) {
+            data = &data[..data.len() - 1];
+        }
+        bytes[..data.len()].copy_from_slice(data);
+        Ok(data.len())
+    }
+}
+
+#[test]
+fn discovery_checks_both_copies_using_exact_lba_reads() {
+    let mut disk = FixtureDevice::new();
+    let mut primary = [0; MIN_ARRAY_BYTES];
+    let mut backup = [0; MIN_ARRAY_BYTES];
+    let found = discover(&mut disk, &mut [0; 512], &mut primary, &mut backup).unwrap();
+    assert_eq!(found.copies, Copies::Matched);
+    assert_eq!(found.table.iter().next().unwrap().lbas(), 100..=101);
+    assert_eq!(disk.reads, [1..2, 2..34, 1023..1024, 991..1023]);
+
+    disk.write_copy(CopyLocation::Backup, 200);
+    assert_eq!(
+        discover(&mut disk, &mut [0; 512], &mut primary, &mut backup).err(),
+        Some(DiscoveryError::InconsistentCopies)
+    );
+}
+
+#[test]
+fn discovery_retains_errors_when_falling_back_to_either_copy() {
+    let mut disk = FixtureDevice::new();
+    let mut primary = [0; MIN_ARRAY_BYTES];
+    let mut backup = [0; MIN_ARRAY_BYTES];
+    disk.bytes[2 * 512] ^= 1;
+    let found = discover(&mut disk, &mut [0; 512], &mut primary, &mut backup).unwrap();
+    assert_eq!(found.table.iter().next().unwrap().lbas(), 100..=101);
+    assert_eq!(
+        found.copies,
+        Copies::BackupOnly {
+            primary: CopyError::Format(Error::EntryCrc)
+        }
+    );
+
+    disk.fail_at = Some(1023);
+    assert_eq!(
+        discover(&mut disk, &mut [0; 512], &mut primary, &mut backup).err(),
+        Some(DiscoveryError::BothInvalid {
+            primary: CopyError::Format(Error::EntryCrc),
+            backup: CopyError::Read(9)
+        })
+    );
+
+    disk.write_copy(CopyLocation::Primary, 100);
+    disk.fail_at = None;
+    disk.short_at = Some(991);
+    let found = discover(&mut disk, &mut [0; 512], &mut primary, &mut backup).unwrap();
+    assert_eq!(
+        found.copies,
+        Copies::PrimaryOnly {
+            backup: CopyError::ReadLength {
+                expected: MIN_ARRAY_BYTES,
+                actual: MIN_ARRAY_BYTES - 1
+            }
+        }
+    );
+}
+
+#[test]
+fn discovery_stops_before_reads_without_sufficient_buffers() {
+    let mut disk = FixtureDevice::new();
+    let mut primary = [0; MIN_ARRAY_BYTES - 1];
+    assert_eq!(
+        discover(&mut disk, &mut [0; 511], &mut primary, &mut []).err(),
+        Some(DiscoveryError::HeaderBuffer { required: 512 })
+    );
+    assert!(disk.reads.is_empty());
+    assert_eq!(
+        discover(&mut disk, &mut [0; 512], &mut primary, &mut []).err(),
+        Some(DiscoveryError::ArrayBuffer {
+            location: CopyLocation::Primary,
+            required: MIN_ARRAY_BYTES
+        })
+    );
+    assert_eq!(disk.reads.len(), 1);
+    assert_eq!(disk.reads[0], 1..2);
+}
