@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod damage;
+pub mod presentation;
 pub mod scale;
 pub mod window_stack;
 
@@ -49,19 +50,7 @@ impl Layout {
         stride: usize,
         format: PixelFormat,
     ) -> Result<Self, LayoutError> {
-        if width == 0 || height == 0 {
-            return Err(LayoutError::Empty);
-        }
-        let row_bytes = (width as usize)
-            .checked_mul(PIXEL_BYTES)
-            .ok_or(LayoutError::Overflow)?;
-        if stride < row_bytes {
-            return Err(LayoutError::Stride);
-        }
-        let required_bytes = (height as usize - 1)
-            .checked_mul(stride)
-            .and_then(|bytes| bytes.checked_add(row_bytes))
-            .ok_or(LayoutError::Overflow)?;
+        let required_bytes = visible_bytes(width, height, stride)?;
         Ok(Self {
             width,
             height,
@@ -79,6 +68,22 @@ impl Layout {
     fn offset(self, x: usize, y: usize) -> usize {
         y * self.stride + x * PIXEL_BYTES
     }
+}
+
+fn visible_bytes(width: u32, height: u32, stride: usize) -> Result<usize, LayoutError> {
+    if width == 0 || height == 0 {
+        return Err(LayoutError::Empty);
+    }
+    let row_bytes = (width as usize)
+        .checked_mul(PIXEL_BYTES)
+        .ok_or(LayoutError::Overflow)?;
+    if stride < row_bytes {
+        return Err(LayoutError::Stride);
+    }
+    (height as usize - 1)
+        .checked_mul(stride)
+        .and_then(|bytes| bytes.checked_add(row_bytes))
+        .ok_or(LayoutError::Overflow)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -166,11 +171,8 @@ impl<'a> SurfaceMut<'a> {
                 }
                 let src = source.layout.format.rgba(src);
                 let old = self.layout.format.rgba(*dst);
-                let inverse_alpha = 255 - u16::from(src[3]);
                 let out = core::array::from_fn(|channel| {
-                    let src = u16::from(src[channel].min(src[3]));
-                    let dst = u16::from(old[channel].min(old[3]));
-                    (src + (dst * inverse_alpha + 127) / 255) as u8
+                    blend_sample(src[channel].min(src[3]), old[channel].min(old[3]), src[3])
                 });
                 *dst = self.layout.format.rgba(out);
             }
@@ -182,6 +184,11 @@ impl<'a> SurfaceMut<'a> {
             height: (bottom - top) as u32,
         })
     }
+}
+
+fn blend_sample(source: u8, destination: u8, alpha: u8) -> u8 {
+    let inverse_alpha = 255 - u16::from(alpha);
+    (u16::from(source) + (u16::from(destination) * inverse_alpha + 127) / 255) as u8
 }
 
 #[cfg(test)]
