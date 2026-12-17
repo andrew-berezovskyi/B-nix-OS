@@ -27,6 +27,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential binutils ca-certificates curl fontconfig ovmf qemu-system-x86 qemu-utils xorriso
           rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy --target x86_64-unknown-none
+      - name: Fetch dependencies from the pinned Cargo lockfile
+        run: cargo fetch --locked
       - name: Verify the pinned Cargo lockfile
         run: bash tools/qa/check-lock.sh
       - name: Lint and test independently of the kernel target
