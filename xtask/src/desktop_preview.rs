@@ -149,6 +149,59 @@ struct ChromeSlots {
     menu: Option<[Coverage; 3]>,
 }
 
+struct EditText<'a> {
+    text: &'a str,
+    selection: core::ops::Range<usize>,
+    caret: Option<usize>,
+}
+
+struct DisplayText {
+    text: String,
+    selection: core::ops::Range<usize>,
+    caret: Option<usize>,
+}
+
+fn display_text(face: &Face, run: EditText<'_>) -> DisplayText {
+    let requested = [
+        Some(run.selection.start),
+        Some(run.selection.end),
+        run.caret,
+    ];
+    let mut mapped = [None; 3];
+    let mut text = String::with_capacity(run.text.len());
+    for (offset, character) in run.text.char_indices() {
+        for (source, result) in requested.iter().zip(&mut mapped) {
+            if *source == Some(offset) {
+                *result = Some(text.len());
+            }
+        }
+        let character = if character.is_control() {
+            ' '
+        } else {
+            character
+        };
+        text.push(match character {
+            // Editable rows need caret stops for trailing spaces. Use the
+            // font's invisible, advancing nonbreaking-space glyph.
+            ' ' if face.supports('\u{a0}') => '\u{a0}',
+            character if face.supports(character) => character,
+            _ => '?',
+        });
+    }
+    for (source, result) in requested.iter().zip(&mut mapped) {
+        if *source == Some(run.text.len()) {
+            *result = Some(text.len());
+        }
+    }
+    let [start, end, caret] = mapped;
+    let selection = start.zip(end).map_or(0..0, |(start, end)| start..end);
+    DisplayText {
+        text,
+        selection,
+        caret,
+    }
+}
+
 struct Paint<'a, 'surface> {
     surface: &'a mut SurfaceMut<'surface>,
     profile: &'a Profile,
@@ -358,20 +411,96 @@ impl Paint<'_, '_> {
         style: tokens::TextStyle,
         color: Color,
     ) -> crate::Result<bool> {
+        let settings = self.text_options(bounds, style);
+        let layout = face
+            .layout(text, settings)
+            .map_err(|error| format!("preview text: {error:?}"))?;
+        self.paint_glyphs(face, &layout, bounds, bounds, settings.pixels, color)?;
+        Ok(layout.clipped)
+    }
+
+    fn paint_edit_text(
+        &mut self,
+        face: &mut Face,
+        run: EditText<'_>,
+        bounds: Rect,
+        style: tokens::TextStyle,
+    ) -> crate::Result {
+        let theme = self.profile.mode.theme();
+        let settings = self.text_options(bounds, style);
+        let display = display_text(face, run);
+        let layout = face
+            .layout_with_carets(&display.text, settings)
+            .map_err(|error| format!("preview editable text: {error:?}"))?;
+        if let Some(selected) = layout.selection_rects(display.selection).next() {
+            let x = u32::from(selected.x);
+            let width = u32::from(selected.width);
+            let area = |start, width| Rect {
+                x: bounds.x + start as i32,
+                width,
+                ..bounds
+            };
+            let background = Rect {
+                y: bounds.y + selected.top as i32,
+                height: u32::from(selected.height).min(bounds.height),
+                ..area(x, width)
+            };
+            self.surface
+                .fill_rounded(background, 0, rgb(theme.selection.background), bounds);
+            for (clip, color) in [
+                (area(0, x), theme.text),
+                (area(x, width), theme.selection.foreground),
+                (area(x + width, bounds.width - x - width), theme.text),
+            ] {
+                if clip.width != 0 {
+                    self.paint_glyphs(face, layout.layout(), bounds, clip, settings.pixels, color)?;
+                }
+            }
+        } else {
+            self.paint_glyphs(
+                face,
+                layout.layout(),
+                bounds,
+                bounds,
+                settings.pixels,
+                theme.text,
+            )?;
+        }
+        if let Some(caret) = display.caret.and_then(|byte| layout.caret_at(byte)) {
+            let caret = Rect {
+                x: bounds.x + u32::from(caret.x).min(bounds.width.saturating_sub(1)) as i32,
+                y: bounds.y + caret.top as i32 + 1,
+                width: 1,
+                height: u32::from(caret.height).saturating_sub(2),
+            };
+            self.surface.fill_rounded(caret, 0, rgb(theme.text), bounds);
+        }
+        Ok(())
+    }
+
+    fn text_options(&self, bounds: Rect, style: tokens::TextStyle) -> Options {
         let scale = self.profile.scale;
         let px = (style.size * scale).div_ceil(2) as u16;
-        let settings = Options {
+        Options {
             pixels: px,
             width: bounds.width as u16,
             line_height: (style.line_height * scale).div_ceil(2) as u16,
             max_lines: 1,
             align: Align::Start,
             overflow: Overflow::Clip,
-        };
-        let layout = face
-            .layout(text, settings)
-            .map_err(|error| format!("preview text: {error:?}"))?;
-        for glyph in layout.glyphs {
+        }
+    }
+
+    fn paint_glyphs(
+        &mut self,
+        face: &mut Face,
+        layout: &bnix_text_layout::Layout,
+        bounds: Rect,
+        clip: Rect,
+        px: u16,
+        color: Color,
+    ) -> crate::Result {
+        for glyph in &layout.glyphs {
             let bitmap = face
                 .rasterize(glyph.character, px)
                 .map_err(|error| format!("preview glyph: {error:?}"))?;
@@ -401,10 +530,10 @@ impl Paint<'_, '_> {
                 glyph_surface,
                 bounds.x + i32::from(glyph.x) + m.xmin,
                 bounds.y + glyph.baseline as i32 - m.height as i32 - m.ymin,
-                bounds,
+                clip,
             );
         }
-        Ok(layout.clipped)
+        Ok(())
     }
 }
 
@@ -419,4 +548,78 @@ fn inset_slot(bounds: Coverage, x: u32, y: u32) -> Rect {
 
 fn rgb(c: Color) -> [u8; 3] {
     [c.red, c.green, c.blue]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editable_text_maps_substitutions_and_paints_selection_and_caret() {
+        let mut face = Face::from_bytes(include_bytes!(
+            "../../assets/fonts/JetBrainsMono-Regular.ttf"
+        ))
+        .unwrap();
+        let text = "A\t\u{10ffff}\u{457} ";
+        let run = || EditText {
+            text,
+            selection: 1..8,
+            caret: Some(text.len()),
+        };
+        let display = display_text(&face, run());
+        assert_eq!(display.text, "A\u{a0}?\u{457}\u{a0}");
+        assert_eq!(display.selection, 1..6);
+        assert_eq!(display.caret, Some(8));
+        let profile = Profile {
+            name: "selection-test",
+            mode: Mode::Dark,
+            uk: false,
+            scale: 2,
+        };
+        let surface_layout = Layout::new(100, 30, 400, PixelFormat::Rgba8888).unwrap();
+        let bounds = Rect {
+            x: 3,
+            y: 4,
+            width: 70,
+            height: 20,
+        };
+        let mut pixels = vec![0; surface_layout.required_bytes()];
+        let (selection_x, caret_x) = {
+            let mut surface = SurfaceMut::new(surface_layout, &mut pixels).unwrap();
+            let mut paint = Paint {
+                surface: &mut surface,
+                profile: &profile,
+            };
+            let map = face
+                .layout_with_carets(&display.text, paint.text_options(bounds, tokens::CODE))
+                .unwrap();
+            let selection = map.selection_rects(display.selection).next().unwrap();
+            let caret = map.caret_at(display.caret.unwrap()).unwrap();
+            paint
+                .paint_edit_text(&mut face, run(), bounds, tokens::CODE)
+                .unwrap();
+            (
+                bounds.x as usize + usize::from(selection.x),
+                bounds.x as usize + usize::from(caret.x),
+            )
+        };
+        let pixel = |x: usize, y: usize| &pixels[(y * 100 + x) * 4..][..3];
+        let theme = profile.mode.theme();
+        assert_eq!(pixel(selection_x, 4), rgb(theme.selection.background));
+        assert_eq!(pixel(caret_x, 5), rgb(theme.text));
+        assert_eq!(pixel(selection_x, 3), [0; 3]);
+        assert_eq!(pixel(caret_x + 1, 5), [0; 3]);
+
+        pixels.fill(0);
+        let mut surface = SurfaceMut::new(surface_layout, &mut pixels).unwrap();
+        let mut paint = Paint {
+            surface: &mut surface,
+            profile: &profile,
+        };
+        let clipped = Rect { width: 8, ..bounds };
+        paint
+            .paint_edit_text(&mut face, run(), clipped, tokens::CODE)
+            .unwrap();
+        assert!(pixels.iter().all(|&byte| byte == 0));
+    }
 }

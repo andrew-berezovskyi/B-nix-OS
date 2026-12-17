@@ -5,11 +5,13 @@ use bnix_text_buffer::{
 };
 use bnix_ui_theme::tokens;
 
+use crate::desktop_preview::EditText;
+
 use super::{super::Event, Ui, t};
 
 const CAPACITY: usize = 4096;
 const LINES: usize = 7;
-const COLUMNS: usize = 31;
+const COLUMNS: usize = 28;
 
 pub(super) struct Editor {
     document: Document<CAPACITY>,
@@ -156,28 +158,32 @@ impl Editor {
     fn draw_find(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
         let uk = ui.locale_uk();
         let theme = ui.theme();
-        let mut query: Vec<_> = self
-            .find
-            .query()
-            .chars()
-            .map(|ch| if ch.is_control() { ' ' } else { ch })
-            .collect();
-        let cursor = self.find.query()[..self.find.query_selection().cursor]
-            .chars()
-            .count();
-        if self.find.focused() == Some(Control::Query) {
-            query.insert(cursor, '|');
-        }
-        let display = if query.is_empty() {
-            t(uk, "Find in document", "\u{41f}\u{43e}\u{448}\u{443}\u{43a} \u{443} \u{434}\u{43e}\u{43a}\u{443}\u{43c}\u{435}\u{43d}\u{442}\u{456}").to_owned()
+        let query = self.find.query();
+        let selection = self.find.query_selection();
+        let focused = self.find.focused() == Some(Control::Query);
+        let column = query[..selection.cursor].chars().count();
+        let start = query
+            .char_indices()
+            .nth(column.saturating_sub(12))
+            .map_or(0, |(offset, _)| offset);
+        let run = if query.is_empty() && !focused {
+            EditText {
+                text: t(
+                    uk,
+                    "Find in document",
+                    "\u{41f}\u{43e}\u{448}\u{443}\u{43a} \u{443} \u{434}\u{43e}\u{43a}\u{443}\u{43c}\u{435}\u{43d}\u{442}\u{456}",
+                ),
+                selection: 0..0,
+                caret: None,
+            }
         } else {
-            query
-                .into_iter()
-                .skip(cursor.saturating_sub(21))
-                .take(22)
-                .collect()
+            EditText {
+                text: &query[start..],
+                selection: 0..0,
+                caret: focused.then_some(selection.cursor - start),
+            }
         };
-        ui.field(&display, 20, 43, 218)?;
+        ui.edit_field(run, (20, 43, 218))?;
         ui.button(
             t(uk, "Edit", "\u{417}\u{430}\u{43f}\u{438}\u{442}"),
             246,
@@ -274,10 +280,7 @@ impl Editor {
         let open = self.find.focused().is_some();
         let (top, lines) = if open { (145, 3) } else { (52, LINES) };
         let first = current_line.saturating_sub(lines - 1);
-        let highlight = match &self.find_result {
-            Outcome::Match(found) if open => Some(&found.range),
-            _ => None,
-        };
+        let selection = buffer.selection().range();
         ui.text(
             t(uk, "Untitled  /  Session storage", "\u{411}\u{435}\u{437} \u{43d}\u{430}\u{437}\u{432}\u{438}  /  \u{41a}\u{43e}\u{43f}\u{456}\u{44f} \u{441}\u{435}\u{430}\u{43d}\u{441}\u{443}"),
             20,
@@ -310,38 +313,41 @@ impl Editor {
             .skip(first)
             .take(lines)
         {
-            let start = if line == current_line {
-                column.saturating_sub(COLUMNS - 2)
+            let first_column = if line == current_line {
+                column.saturating_sub(COLUMNS - 1)
             } else {
                 0
             };
-            let mut preview = String::new();
-            let mut marked = false;
-            for (byte, scalar) in text.char_indices().skip(start).take(COLUMNS) {
-                let absolute = offset + byte;
-                let selected = highlight.is_some_and(|range| range.contains(&absolute));
-                if selected != marked {
-                    preview.push(if selected { '[' } else { ']' });
-                    marked = selected;
-                }
-                if highlight.is_none() && absolute == buffer.selection().cursor {
-                    preview.push('|');
-                }
-                preview.push(if scalar == '\t' { ' ' } else { scalar });
-            }
-            if marked {
-                preview.push(']');
-            }
-            if highlight.is_none() && buffer.selection().cursor == offset + text.len() {
-                preview.push('|');
-            }
+            let start = text
+                .char_indices()
+                .nth(first_column)
+                .map_or(text.len(), |(offset, _)| offset);
+            let input = &text[start..];
+            let absolute = offset + start;
+            let y = top + (line - first) as u32 * 22;
+            let clamp = |byte: usize| byte.saturating_sub(absolute).min(input.len());
+            let cursor = buffer.selection().cursor;
+            let caret = if !open && selection.is_empty() && line == current_line {
+                Some(clamp(cursor))
+            } else {
+                None
+            };
             ui.text(
-                &format!("{:>4}  {preview}", line + 1),
+                &format!("{:>4}", line + 1),
                 20,
-                top + (line - first) as u32 * 22,
-                300,
+                y,
+                44,
                 tokens::CODE,
                 theme.text,
+            )?;
+            ui.edit_text(
+                EditText {
+                    text: input,
+                    selection: clamp(selection.start)..clamp(selection.end),
+                    caret,
+                },
+                (72, y, 248),
+                tokens::CODE,
             )?;
         }
         let detail = if self.document.needs_save() {
