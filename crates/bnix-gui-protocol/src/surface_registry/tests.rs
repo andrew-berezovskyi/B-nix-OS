@@ -97,6 +97,103 @@ fn invalid_damage_leaves_a_current_attachment_available_for_retry() {
 }
 
 #[test]
+fn receiver_damage_requires_exact_owner_before_decoding() {
+    let mut router = InputRouter::new();
+    let owner = router.attach().unwrap();
+    let other = router.attach().unwrap();
+    let mut registry = SurfaceRegistry::new();
+    let key = registry
+        .attach_for_receiver(&router, owner, descriptor(4))
+        .unwrap();
+    let shell = registry.attach(descriptor(4)).unwrap();
+
+    assert_eq!(
+        registry.accept_damage(key, &[], 1).err(),
+        Some(RegistryError::ReceiverRequired)
+    );
+    assert_eq!(
+        registry
+            .accept_damage_for_receiver(&router, other, key, &[], 1)
+            .err(),
+        Some(RegistryError::WrongOwner)
+    );
+    assert_eq!(
+        registry
+            .accept_damage_for_receiver(&router, owner, shell, &[], 1)
+            .err(),
+        Some(RegistryError::WrongOwner)
+    );
+    let mut storage = [0; MAX_DAMAGE_FRAME_BYTES];
+    let invalid = payload(LARGE_REGION, descriptor(8), &mut storage);
+    assert_eq!(
+        registry
+            .accept_damage_for_receiver(&router, owner, key, invalid, 1)
+            .err(),
+        Some(RegistryError::Damage(DamageError::Bounds))
+    );
+    let frame = payload(SMALL_REGION, descriptor(4), &mut storage);
+    let queued = registry
+        .accept_damage_for_receiver(&router, owner, key, frame, 1)
+        .unwrap();
+    assert_eq!(
+        registry.current_regions(&queued),
+        Err(RegistryError::ReceiverRequired)
+    );
+    assert_eq!(
+        registry.current_regions_for_receiver(&router, &queued),
+        Ok([SMALL_REGION].as_slice())
+    );
+    let shell_damage = registry.accept_damage(shell, frame, 1).unwrap();
+    assert_eq!(
+        registry.current_regions_for_receiver(&router, &shell_damage),
+        Err(RegistryError::WrongOwner)
+    );
+}
+
+#[test]
+fn queued_receiver_damage_expires_on_replacement_and_disconnect_before_prune() {
+    let mut router = InputRouter::new();
+    let owner = router.attach().unwrap();
+    let mut registry = SurfaceRegistry::new();
+    let original = registry
+        .attach_for_receiver(&router, owner, descriptor(4))
+        .unwrap();
+    let mut storage = [0; MAX_DAMAGE_FRAME_BYTES];
+    let frame = payload(SMALL_REGION, descriptor(4), &mut storage);
+    let obsolete = registry
+        .accept_damage_for_receiver(&router, owner, original, frame, 1)
+        .unwrap();
+    let current = registry
+        .replace_for_receiver(&router, owner, original, descriptor(4))
+        .unwrap();
+    assert_eq!(
+        registry.current_regions_for_receiver(&router, &obsolete),
+        Err(RegistryError::Stale)
+    );
+    let pending = registry
+        .accept_damage_for_receiver(&router, owner, current, frame, 1)
+        .unwrap();
+
+    router.detach(owner).unwrap();
+    let replacement = router.attach().unwrap();
+    assert_eq!(
+        registry.current_regions_for_receiver(&router, &pending),
+        Err(RegistryError::Endpoint(RouteError::UnknownReceiver))
+    );
+    assert_eq!(
+        registry
+            .accept_damage_for_receiver(&router, replacement, current, frame, 1)
+            .err(),
+        Some(RegistryError::WrongOwner)
+    );
+    assert_eq!(registry.prune_disconnected(&router), 1);
+    assert_eq!(
+        registry.current_regions_for_receiver(&router, &pending),
+        Err(RegistryError::Stale)
+    );
+}
+
+#[test]
 fn detach_reuses_slots_but_not_identities_and_rejects_stale_mutations() {
     let mut registry = SurfaceRegistry::new();
     let first = registry.attach(descriptor(8)).unwrap();

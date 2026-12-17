@@ -216,27 +216,72 @@ impl SurfaceRegistry {
         self.owned_attachment(router, owner, key)
     }
 
-    /// Decode within the live attachment's dimensions. The key is compositor
-    /// state and does not consume any new field in the wire frame.
+    /// Decode damage for a compositor-owned attachment.
     pub fn accept_damage(
         &self,
         key: SurfaceKey,
         bytes: &[u8],
         limit: usize,
     ) -> Result<AcceptedDamage, RegistryError> {
-        let descriptor = self.descriptor(key)?;
-        let damage = Damage::decode(bytes, descriptor, limit).map_err(RegistryError::Damage)?;
-        Ok(AcceptedDamage { key, damage })
+        let attachment = self.current_attachment(key)?;
+        if attachment.owner.is_some() {
+            return Err(RegistryError::ReceiverRequired);
+        }
+        Self::decode_damage(key, attachment, bytes, limit)
     }
 
-    /// Recheck queued damage when consuming it. The borrow keeps the
-    /// attachment from changing while these regions are in use.
+    /// Verify the authenticated producer before decoding its damage frame.
+    /// The local key stays outside the wire frame. A renderer separately
+    /// controls visibility and the lifetime of the referenced pixels.
+    pub fn accept_damage_for_receiver(
+        &self,
+        router: &InputRouter,
+        owner: Receiver,
+        key: SurfaceKey,
+        bytes: &[u8],
+        limit: usize,
+    ) -> Result<AcceptedDamage, RegistryError> {
+        let attachment = self.owned_attachment(router, owner, key)?;
+        Self::decode_damage(key, attachment, bytes, limit)
+    }
+
+    /// Recheck compositor-owned queued damage immediately before use.
     pub fn current_regions<'a>(
         &'a self,
         pending: &'a AcceptedDamage,
     ) -> Result<&'a [Region], RegistryError> {
-        self.descriptor(pending.key)?;
+        if self.current_attachment(pending.key)?.owner.is_some() {
+            return Err(RegistryError::ReceiverRequired);
+        }
         Ok(pending.damage.regions())
+    }
+
+    /// Recheck receiver damage before use, even before disconnect pruning.
+    /// Both the attachment and the receiver stay borrowed with the regions.
+    pub fn current_regions_for_receiver<'a>(
+        &'a self,
+        router: &'a InputRouter,
+        pending: &'a AcceptedDamage,
+    ) -> Result<&'a [Region], RegistryError> {
+        let owner = self
+            .current_attachment(pending.key)?
+            .owner
+            .ok_or(RegistryError::WrongOwner)?;
+        router
+            .require_live(owner)
+            .map_err(RegistryError::Endpoint)?;
+        Ok(pending.damage.regions())
+    }
+
+    fn decode_damage(
+        key: SurfaceKey,
+        attachment: Attachment,
+        bytes: &[u8],
+        limit: usize,
+    ) -> Result<AcceptedDamage, RegistryError> {
+        let damage =
+            Damage::decode(bytes, attachment.descriptor, limit).map_err(RegistryError::Damage)?;
+        Ok(AcceptedDamage { key, damage })
     }
 
     fn install(

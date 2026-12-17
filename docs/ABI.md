@@ -40,6 +40,12 @@ The process address-space tests add `BNIX_SPACE_ROOTS`, `BNIX_SPACE_FOREIGN`, an
 
 Boot emits `BNIX_INITRAMFS_READY` after validating the archive and resolving the init path. Init writes via its native syscall, then the kernel emits `BNIX_INIT_READY` after its Ring 3 exit and frame recovery. The syscall suite adds ordered call, fault, invalid-return, sibling, and teardown markers. See [TESTING.md](TESTING.md).
 
+## Portable GUI damage admission
+
+The GUI protocol library keeps surface attachment keys local to the compositor session. The transport adapter must authenticate the producer and resolve the session's live receiver before admitting its damage frame. The registry checks the exact receiver and attachment generation before decoding rectangles against the current surface dimensions. Before consuming queued regions, it checks both again. A replaced attachment or disconnected receiver invalidates the work even when rectangle dimensions have stayed the same or disconnect pruning has yet to run.
+
+Compositor-owned surfaces use the separate ownerless path. This contract validates rectangle admission only. The compositor still owns visibility, lock-screen composition and backing buffer synchronization. The implementation currently runs as a portable library without native shared-memory transport.
+
 The native image contains `/bin/shell`, a separate static ELF64. Init starts it with `--interactive`. The shell accepts CR, LF and CRLF line endings and bounds each input line to 1,024 bytes. Commands are `help`, `echo TEXT`, `cat PATH` and `exit [STATUS]`. UTF-8 input rejected by the command parser does not run. The `-c COMMAND` fixture path keeps its numeric results for unknown commands (127) or malformed input (2). Pipes, expansion, redirection and external commands remain outside the implemented command grammar.
 
 The VM-test sleep profile uses call number 2. It accepts 1–32 serviced PIT ticks, returns zero on resumption, and rejects invalid delays with `-22`. Ordinary images return ENOSYS for this call. The test defines neither elapsed wall time nor a public sleep ABI.
