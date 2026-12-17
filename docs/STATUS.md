@@ -117,6 +117,12 @@ Four guests verified an exact AP user-mode invalid-instruction fault, a guarded 
 
 Two clean builds produced identical ISO `b5955611e37757886574273e0692943ce83ebcb42cea9f26992a72c6359fcce1`, initramfs `957a29abca417d7499a0372d956f141f68aaa9683ec1233d195ae74a67c68693` and kernel `029066a925bf214af6d4aa3dcc044a26f9cf352e764bdf4e2bb77db5cece72a1`. See `target/bnix/team-native-namespace-{host,qemu,repro}.log` in `codex/team-root-native-namespace`.
 
+## Experimental checkpoint integrity finding
+
+Q-650 reproduced a version-zero checkpoint integrity weakness on `b245a15`. Two different, correctly encoded `BNIXVOL0` roots at the same location with the same record layout had different inner IEEE CRC-32 values and the same complete-sector IEEE CRC-32. The stored inner CRC forms a fixed residue with its own message. A checkpoint therefore could accept the other root without detecting that substitution. The existing recovery and interruption evidence applies to the tested sector transitions and payload checks. It does not establish association for arbitrary valid same-layout roots.
+
+Write and mount development now targets an explicitly versioned checkpoint with a different outer checksum polynomial. Reject old records from normal v1 recovery and keep old disposable images separate. Production mounting remains disabled. The independent reproduction is retained under `target/bnix/qa/q650-replay.log` in the QA replacement worktree.
+
 ## Workspace lockfile regression
 
 P-410 added a path dependency from `bnix-virtio-pci` to `bnix-virtio-block`. Integration regenerated `Cargo.lock`, but the specialist branch retained the previous dependency graph, so `a4954de` and `81aa6de` failed the host CI step with Cargo exit 101. Platform repaired the missing edge at `926520e` without changing package versions. Independent QA checked 16 captured local and remote refs representing 12 unique snapshots. Only the two captured platform tips failed; the repaired snapshot passed on pinned Cargo 1.88.0. The platform worker also replayed its complete locked CI host step from an archive. [Failed GitHub Actions run](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/49895823109) · [QA evidence](coordination/agents/06-qa.md)

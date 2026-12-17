@@ -43,6 +43,8 @@ M0 through M3 are verified. M3 acceptance tested `7163ee1`. Normal init uses a r
 
 ## Active next integration
 
+- Q-650 reproduced a same-layout root checksum substitution on `b245a15`. Review [the status entry](STATUS.md#experimental-checkpoint-integrity-finding) before using old experimental images. Q-651 is updating checkpoint binding and both interruption suites in an isolated branch. Verify a same-LBA substituted root, the recognized v0 refusal, fallback to an intact v1 root and both real QEMU interruption profiles before promoting the new format.
+
 - `9e3f49c` passed the combined 169-guest matrix including nested inventory, scoped replacement, AP user fault and AP timer continuation. Keep its focused cases in the normal QEMU regression command.
 - Continue `codex/team-root-production`, with sixteen interruption and recovery pairs for named replacement, ordinary PCI discovery, synchronized descriptor cursors and the detached/interleaved AP IRQ profiles. Advance it only after the exact combined matrix passes.
 - Move from PCI identity detection to an explicit read-only mount after firmware BAR extent and exclusive ownership checks exist. Cold OVMF may leave bus mastering enabled. Require safe quiescence before mapping or queue setup. Continue user-visible seek, rename, unlink and error tests once normal persistent handles can be created.
