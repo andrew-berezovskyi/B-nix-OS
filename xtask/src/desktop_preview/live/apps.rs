@@ -785,6 +785,10 @@ fn nonzero(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).expect("nonzero preview fixture ID")
 }
 
+fn t<'a>(uk: bool, english: &'a str, ukrainian: &'a str) -> &'a str {
+    if uk { ukrainian } else { english }
+}
+
 fn edit(text: &mut String, scalar: char, limit: usize) {
     if scalar == '\u{8}' {
         text.pop();

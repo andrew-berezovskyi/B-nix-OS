@@ -4,7 +4,7 @@ use bnix_task_monitor::{
 };
 use bnix_ui_theme::tokens;
 
-use super::Ui;
+use super::{Ui, t};
 
 const SAMPLES: usize = 3;
 
@@ -110,8 +110,9 @@ impl Monitor {
 
     pub(super) fn draw(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
         let theme = ui.theme();
+        let uk = ui.locale_uk();
         ui.text(
-            "Sample data  /  No live process metrics",
+            t(uk, "Sample data  /  No live process metrics", "\u{417}\u{440}\u{430}\u{437}\u{43a}\u{438}  /  \u{411}\u{435}\u{437} \u{43f}\u{43e}\u{442}\u{43e}\u{447}\u{43d}\u{438}\u{445} \u{434}\u{430}\u{43d}\u{438}\u{445}"),
             20,
             16,
             300,
@@ -120,8 +121,15 @@ impl Monitor {
         )?;
         for (index, (name, sort)) in [
             ("PID", Sort::Pid),
-            ("CPU", Sort::CpuUsage),
-            ("Memory", Sort::ResidentBytes),
+            (t(uk, "CPU", "\u{426}\u{41f}"), Sort::CpuUsage),
+            (
+                t(
+                    uk,
+                    "Memory",
+                    "\u{41f}\u{430}\u{43c}\u{2019}\u{44f}\u{442}\u{44c}",
+                ),
+                Sort::ResidentBytes,
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -136,7 +144,7 @@ impl Monitor {
             )?;
         }
         ui.text(
-            "Process           CPU            Resident",
+            t(uk, "Process           CPU            Resident", "\u{41f}\u{440}\u{43e}\u{446}\u{435}\u{441}            \u{426}\u{41f}             \u{41f}\u{430}\u{43c}\u{2019}\u{44f}\u{442}\u{44c}"),
             20,
             92,
             300,
@@ -146,13 +154,13 @@ impl Monitor {
         for (index, row) in self.view.rows().enumerate() {
             let y = 118 + index as u32 * 40;
             let cpu = row.cpu_basis_points.map_or_else(
-                || "N/A".into(),
+                || t(uk, "N/A", "\u{41d}\u{435}\u{43c}\u{430}\u{454}").into(),
                 |bp| format!("{}.{:02}%", bp / 100, bp % 100),
             );
-            let resident = row
-                .process
-                .resident_bytes
-                .map_or_else(|| "N/A".into(), |bytes| format!("{} KiB", bytes / 1024));
+            let resident = row.process.resident_bytes.map_or_else(
+                || t(uk, "N/A", "\u{41d}\u{435}\u{43c}\u{430}\u{454}").into(),
+                |bytes| format!("{} {}", bytes / 1024, t(uk, "KiB", "\u{41a}\u{456}\u{411}")),
+            );
             ui.button(
                 &format!("PID {}", row.process.pid),
                 20,
