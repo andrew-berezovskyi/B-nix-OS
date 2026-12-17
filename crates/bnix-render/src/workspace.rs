@@ -3,6 +3,7 @@
 use crate::window_stack::{MAX_WINDOWS, Window, WindowId, WindowStack};
 
 pub const MAX_WORKSPACES: usize = 8;
+pub const MAX_WORKSPACE_NAME_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WorkspaceId(u64);
@@ -18,6 +19,9 @@ pub enum Error {
     Capacity,
     IdentityExhausted,
     UnknownWorkspace,
+    InvalidName,
+    InvalidOrder,
+    DuplicateWorkspace,
     OccupiedWorkspace,
     LastWorkspace,
     UnknownWindow,
@@ -31,6 +35,8 @@ pub enum Error {
 struct Workspace {
     id: WorkspaceId,
     remembered: Option<WindowId>,
+    name: [u8; MAX_WORKSPACE_NAME_BYTES],
+    name_len: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +66,8 @@ impl Workspaces {
         const FIRST: Workspace = Workspace {
             id: WorkspaceId(1),
             remembered: None,
+            name: [0; MAX_WORKSPACE_NAME_BYTES],
+            name_len: 0,
         };
         Self {
             workspaces: [FIRST; MAX_WORKSPACES],
@@ -92,9 +100,68 @@ impl Workspaces {
         self.workspaces[self.count] = Workspace {
             id,
             remembered: None,
+            name: [0; MAX_WORKSPACE_NAME_BYTES],
+            name_len: 0,
         };
         self.count += 1;
         Ok(id)
+    }
+
+    /// Return the explicit name. An unnamed workspace uses a caller-localized
+    /// caption. Caption generation and persistence are outside the model.
+    pub fn custom_name(&self, id: WorkspaceId) -> Result<Option<&str>, Error> {
+        let workspace = &self.workspaces[self.index(id)?];
+        Ok((workspace.name_len != 0).then(|| {
+            core::str::from_utf8(&workspace.name[..workspace.name_len])
+                .expect("workspace names are stored from validated strings")
+        }))
+    }
+
+    /// Set a single-line name, or clear it with None. Equal names are allowed
+    /// because workspace selection uses only stable IDs.
+    pub fn rename(&mut self, id: WorkspaceId, name: Option<&str>) -> Result<(), Error> {
+        let index = self.index(id)?;
+        if name.is_some_and(|name| {
+            name.len() > MAX_WORKSPACE_NAME_BYTES
+                || name.trim().is_empty()
+                || name
+                    .chars()
+                    .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+        }) {
+            return Err(Error::InvalidName);
+        }
+        let name = name.unwrap_or_default().as_bytes();
+        let workspace = &mut self.workspaces[index];
+        workspace.name.fill(0);
+        workspace.name[..name.len()].copy_from_slice(name);
+        workspace.name_len = name.len();
+        Ok(())
+    }
+
+    /// Change the cycle and display order using a complete list of current IDs.
+    /// The active ID, memberships and remembered focus stay with their workspace.
+    /// All validation completes before the current order changes.
+    pub fn reorder(&mut self, order: &[WorkspaceId]) -> Result<(), Error> {
+        if order.len() != self.count {
+            return Err(Error::InvalidOrder);
+        }
+        let mut seen = [false; MAX_WORKSPACES];
+        let mut reordered = self.workspaces;
+        let mut active = self.active;
+        for (position, &id) in order.iter().enumerate() {
+            let index = self.index(id)?;
+            if seen[index] {
+                return Err(Error::DuplicateWorkspace);
+            }
+            seen[index] = true;
+            reordered[position] = self.workspaces[index];
+            if self.active == index {
+                active = position;
+            }
+        }
+        self.workspaces = reordered;
+        self.active = active;
+        Ok(())
     }
 
     /// Remove an empty workspace. Removing the active one selects its next

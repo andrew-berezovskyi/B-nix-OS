@@ -441,3 +441,123 @@ fn activation_rejects_stale_or_invalid_members_before_changing_the_scene() {
     );
     assert_eq!(stack.focused(), Some(next));
 }
+
+#[test]
+fn workspace_names_are_bounded_utf8_and_reset_to_a_caller_caption() {
+    let mut set = Workspaces::new();
+    let first = set.active();
+    let second = set.create().unwrap();
+    assert_eq!(set.custom_name(first), Ok(None));
+    let name = "Caf\u{e9} \u{2605}";
+    set.rename(first, Some(name)).unwrap();
+    set.rename(second, Some(name)).unwrap();
+    assert_eq!(set.custom_name(first), Ok(Some(name)));
+    assert_eq!(set.custom_name(second), Ok(Some(name)));
+
+    let edge = "\u{e9}".repeat(MAX_WORKSPACE_NAME_BYTES / 2);
+    set.rename(first, Some(&edge)).unwrap();
+    assert_eq!(set.custom_name(first), Ok(Some(edge.as_str())));
+    let long = edge.clone() + "!";
+    for bad in [
+        "",
+        " \u{2003}",
+        "embedded\nline",
+        "control\u{7f}",
+        "line\u{2028}break",
+        &long,
+    ] {
+        assert_eq!(set.rename(first, Some(bad)), Err(Error::InvalidName));
+        assert_eq!(set.custom_name(first), Ok(Some(edge.as_str())));
+    }
+    set.rename(first, None).unwrap();
+    assert_eq!(set.custom_name(first), Ok(None));
+    assert_eq!(set.custom_name(second), Ok(Some(name)));
+
+    set.remove(second).unwrap();
+    let new = set.create().unwrap();
+    assert_eq!(set.custom_name(new), Ok(None));
+    assert_eq!(set.custom_name(second), Err(Error::UnknownWorkspace));
+    assert_eq!(set.rename(second, Some(name)), Err(Error::UnknownWorkspace));
+}
+
+#[test]
+fn reordering_preserves_membership_selection_and_remembered_modal_focus() {
+    let mut set = Workspaces::new();
+    let first = set.active();
+    let second = set.create().unwrap();
+    let third = set.create().unwrap();
+    let mut stack = stack();
+    let client = stack.connect_client().unwrap();
+    let root = stack.insert_owned(client, bounds(1)).unwrap();
+    let dialog = stack.insert_modal(client, root, bounds(2)).unwrap();
+    let alternate = stack.insert(bounds(22)).unwrap();
+    let other = stack.insert(bounds(42)).unwrap();
+    for (window, workspace) in [(root, second), (alternate, second), (other, first)] {
+        set.track(&stack, window, workspace).unwrap();
+    }
+    set.select(second).unwrap();
+    set.remember_focus(&stack, dialog).unwrap();
+    stack.focus(alternate).unwrap();
+    set.rename(second, Some("Files")).unwrap();
+
+    set.reorder(&[third, first, second]).unwrap();
+    assert!(set.ids().eq([third, first, second]));
+    assert_eq!(set.active(), second);
+    assert_eq!(set.custom_name(second), Ok(Some("Files")));
+    assert_eq!(stack.focused(), Some(alternate));
+    assert_eq!(set.preferred_focus(&stack, second), Ok(Some(dialog)));
+    assert!(
+        set.overview(&stack, second)
+            .unwrap()
+            .map(|window| window.id)
+            .eq([root, dialog, alternate])
+    );
+    assert!(
+        set.overview(&stack, first)
+            .unwrap()
+            .map(|window| window.id)
+            .eq([other])
+    );
+    assert_eq!(set.cycle(Direction::Next), third);
+    assert_eq!(set.cycle(Direction::Previous), second);
+}
+
+#[test]
+fn full_workspace_reorder_validates_every_id_before_mutating() {
+    let mut set = Workspaces::new();
+    let retired = set.create().unwrap();
+    set.remove(retired).unwrap();
+    while set.count < MAX_WORKSPACES {
+        set.create().unwrap();
+    }
+    assert_eq!(set.create(), Err(Error::Capacity));
+    let mut order = [set.active(); MAX_WORKSPACES];
+    for (out, id) in order.iter_mut().zip(set.ids()) {
+        *out = id;
+    }
+    let active = order[2];
+    set.select(active).unwrap();
+    set.rename(active, Some("Current")).unwrap();
+    let mut reverse = order;
+    reverse.reverse();
+    let mut duplicate = reverse;
+    duplicate[MAX_WORKSPACES - 1] = reverse[0];
+    let mut stale = reverse;
+    stale[MAX_WORKSPACES - 1] = retired;
+
+    for (invalid, expected) in [
+        (&reverse[..MAX_WORKSPACES - 1], Error::InvalidOrder),
+        (&duplicate[..], Error::DuplicateWorkspace),
+        (&stale[..], Error::UnknownWorkspace),
+    ] {
+        assert_eq!(set.reorder(invalid), Err(expected));
+        assert!(set.ids().eq(order));
+        assert_eq!(set.active(), active);
+        assert_eq!(set.custom_name(active), Ok(Some("Current")));
+    }
+    set.reorder(&reverse).unwrap();
+    assert!(set.ids().eq(reverse));
+    assert_eq!(set.active(), active);
+    set.reorder(&reverse).unwrap();
+    assert_eq!(set.active(), active);
+}
