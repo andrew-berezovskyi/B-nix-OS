@@ -1,5 +1,9 @@
 //! Fixed-capacity command recall for a single Terminal session.
 
+mod line;
+
+pub use line::{CommandLine, InputError};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryError {
     Disabled,
@@ -19,6 +23,12 @@ impl<const BYTES: usize> Entry<BYTES> {
         bytes: [0; BYTES],
         length: 0,
     };
+
+    fn set(&mut self, command: &str) {
+        self.bytes[..command.len()].copy_from_slice(command.as_bytes());
+        self.bytes[command.len()..].fill(0);
+        self.length = command.len();
+    }
 
     fn as_str(&self) -> &str {
         core::str::from_utf8(&self.bytes[..self.length]).expect("validated command history")
@@ -74,10 +84,7 @@ impl<const ENTRIES: usize, const BYTES: usize> History<ENTRIES, BYTES> {
         if self.count != 0 && self.entry(0) == command {
             return Ok(false);
         }
-        let slot = &mut self.entries[self.end];
-        slot.bytes.fill(0);
-        slot.bytes[..command.len()].copy_from_slice(command.as_bytes());
-        slot.length = command.len();
+        self.entries[self.end].set(command);
         self.end = if self.end + 1 == ENTRIES {
             0
         } else {
