@@ -92,6 +92,8 @@ impl<'a, T: Eq> Confirmation<'a, T> {
     }
 
     /// Route keyboard input only while this confirmation owns the modal.
+    /// A focused Confirm requires explicit focus or navigation before Enter.
+    /// Automatic focus recovery after a target refresh never grants it.
     pub fn key<const TARGETS: usize, const MODALS: usize>(
         &mut self,
         dialogs: &mut Dialogs<TARGETS, MODALS>,
@@ -106,6 +108,11 @@ impl<'a, T: Eq> Confirmation<'a, T> {
             DialogEffect::FocusChanged(id) => Effect::FocusChanged(id),
             DialogEffect::CancelRequested(_) => self.finish(dialogs, false, current_target),
             DialogEffect::Activate { dialog, control } => {
+                if control == self.controls.confirm.id
+                    && !dialogs.focus_owner().explicitly_focused(control)
+                {
+                    return Effect::None;
+                }
                 self.activate(dialogs, dialog, control, current_target)
             }
         }
