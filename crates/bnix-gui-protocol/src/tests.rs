@@ -83,3 +83,62 @@ fn negotiates_highest_common_version_and_checks_peer_choice() {
     assert_eq!(Versions::new(0, 0), Err(Error::VersionRange));
     assert_eq!(Versions::new(5, 4), Err(Error::VersionRange));
 }
+
+#[test]
+fn admits_only_one_complete_fixed_header_before_payload_delivery() {
+    for length in 0..HEADER_BYTES {
+        assert_eq!(frame_length(&OFFER_BYTES[..length]), Err(Error::Truncated));
+    }
+    assert_eq!(frame_length(&OFFER_BYTES), Err(Error::Length));
+    assert_eq!(
+        frame_length(&OFFER_BYTES[..HEADER_BYTES]),
+        Ok(HANDSHAKE_BYTES)
+    );
+
+    let mut bytes = OFFER_BYTES;
+    for (length, expected) in [
+        (0, Err(Error::Length)),
+        (HEADER_BYTES as u32 - 1, Err(Error::Length)),
+        (HEADER_BYTES as u32, Ok(HEADER_BYTES)),
+        (MAX_FRAME_BYTES as u32, Ok(MAX_FRAME_BYTES)),
+        (MAX_FRAME_BYTES as u32 + 1, Err(Error::Limit)),
+        (u32::MAX, Err(Error::Limit)),
+    ] {
+        bytes[8..12].copy_from_slice(&length.to_le_bytes());
+        assert_eq!(frame_length(&bytes[..HEADER_BYTES]), expected);
+    }
+}
+
+#[test]
+fn staged_header_checks_preserve_exact_decoder_error_precedence() {
+    let mut bytes = OFFER_BYTES;
+    bytes[0] = 0;
+    bytes[4] = 2;
+    bytes[6] = 0xff;
+    bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    bytes[15] = 0x80;
+    assert_eq!(
+        Handshake::decode(&[0; MAX_FRAME_BYTES + 1]),
+        Err(Error::Limit)
+    );
+
+    for error in [Error::Magic, Error::FramingVersion, Error::Limit] {
+        assert_eq!(frame_length(&bytes[..HEADER_BYTES]), Err(error));
+        assert_eq!(Handshake::decode(&bytes), Err(error));
+        match error {
+            Error::Magic => bytes[0] = b'B',
+            Error::FramingVersion => bytes[4] = 1,
+            Error::Limit => bytes[8..12].copy_from_slice(&(HEADER_BYTES as u32 + 1).to_le_bytes()),
+            _ => unreachable!(),
+        }
+    }
+
+    // The header-only pass has no actual frame extent to compare.
+    assert_eq!(frame_length(&bytes[..HEADER_BYTES]), Err(Error::Reserved));
+    assert_eq!(Handshake::decode(&bytes), Err(Error::Length));
+    bytes[8..12].copy_from_slice(&(HANDSHAKE_BYTES as u32).to_le_bytes());
+    assert_eq!(Handshake::decode(&bytes), Err(Error::Reserved));
+    bytes[15] = 0;
+    assert_eq!(frame_length(&bytes[..HEADER_BYTES]), Ok(HANDSHAKE_BYTES));
+    assert_eq!(Handshake::decode(&bytes), Err(Error::UnknownOpcode));
+}

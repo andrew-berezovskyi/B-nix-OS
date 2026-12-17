@@ -11,10 +11,10 @@ pub mod surface_registry;
 
 const MAGIC: [u8; 4] = *b"BNXG";
 const FRAMING_VERSION: u16 = 1;
-const HEADER_BYTES: usize = 16;
 const OFFER: u16 = 1;
 const ACCEPT: u16 = 2;
 
+pub const HEADER_BYTES: usize = 16;
 pub const MAX_FRAME_BYTES: usize = 4096;
 pub const HANDSHAKE_BYTES: usize = HEADER_BYTES + 4;
 pub const CURRENT_PROTOCOL: u16 = 1;
@@ -108,13 +108,38 @@ impl Handshake {
     }
 }
 
+/// Check exactly one fixed header and return the declared total frame length.
+///
+/// A receiver can use this check before reserving space for or copying the
+/// payload. Keep the buffer bounded by the returned length and use the
+/// appropriate complete-frame decoder on the received bytes. This check
+/// leaves opcode, payload and negotiated protocol handling to that decoder.
+pub fn frame_length(header: &[u8]) -> Result<usize, Error> {
+    let (header, trailing) = header
+        .split_first_chunk::<HEADER_BYTES>()
+        .ok_or(Error::Truncated)?;
+    if !trailing.is_empty() {
+        return Err(Error::Length);
+    }
+    let (_, length) = decode_header(header, None)?;
+    Ok(length)
+}
+
 fn decode_frame(bytes: &[u8]) -> Result<(u16, &[u8]), Error> {
     if bytes.len() > MAX_FRAME_BYTES {
         return Err(Error::Limit);
     }
     let (header, payload) = bytes
-        .split_at_checked(HEADER_BYTES)
+        .split_first_chunk::<HEADER_BYTES>()
         .ok_or(Error::Truncated)?;
+    let (opcode, _) = decode_header(header, Some(bytes.len()))?;
+    Ok((opcode, payload))
+}
+
+fn decode_header(
+    header: &[u8; HEADER_BYTES],
+    actual_length: Option<usize>,
+) -> Result<(u16, usize), Error> {
     if header[0..4] != MAGIC {
         return Err(Error::Magic);
     }
@@ -125,14 +150,15 @@ fn decode_frame(bytes: &[u8]) -> Result<(u16, &[u8]), Error> {
     if length > MAX_FRAME_BYTES as u32 {
         return Err(Error::Limit);
     }
-    if length as usize != bytes.len() {
+    let length = length as usize;
+    if length < HEADER_BYTES || actual_length.is_some_and(|actual| length != actual) {
         return Err(Error::Length);
     }
     if header[12..16] != [0; 4] {
         return Err(Error::Reserved);
     }
     let opcode = u16::from_le_bytes([header[6], header[7]]);
-    Ok((opcode, payload))
+    Ok((opcode, length))
 }
 
 fn frame_header(bytes: &mut [u8], opcode: u16) {

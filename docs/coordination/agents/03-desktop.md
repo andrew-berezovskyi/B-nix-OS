@@ -270,3 +270,10 @@ A local scalar `rustc -O` microbenchmark compared the pre-change `178a5bd` again
 `Workspaces::next_window` chooses the next or previous visible live member of the active workspace using stable membership slots. Raising the selected window through `WindowStack::focus` does not change subsequent navigation order. Navigation wraps and starts from the requested end when the current focus is ineligible. Pruned slots may be reused by newly tracked window identities. The caller owns focus authorization and the keyboard binding.
 
 On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 78 tests. New fixtures raise every selected window through repeated forward and reverse cycles and cover hidden, closed, untracked and other-workspace windows, replacement identities and empty or single-member workspaces. Formatting, strict locked offline host and freestanding Clippy, and the locked `x86_64-unknown-none` build exited 0. See `target/desktop-d532/validation.log`. Host preview bindings and QEMU presentation remained outside this checkpoint.
+
+
+## D-533 GUI fixed-header length preflight
+
+`bnix_gui_protocol::frame_length` checks exactly the 16-byte fixed header before a receiver reserves payload space or copies payload bytes. It accepts declared total lengths from 16 through 4096 bytes and checks the magic, framing version and reserved header bits. The common parser also serves complete-frame decoders, preserving the priority of actual frame limits, truncation, magic, framing version, declared limit, exact extent, reserved bits, opcode and typed payload validation. The receiver still has to decode the complete frame and apply endpoint identity, negotiation and resource policy.
+
+On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-gui-protocol` passed 32 tests. Targeted fixtures exercise every partial header, trailing bytes, inclusive limits and combined malformed fields. Formatting, strict locked offline host and freestanding Clippy, and the `x86_64-unknown-none` build exited 0. See `target/desktop-d533/validation.log`. Native endpoint wiring and QEMU acceptance remain separate.
