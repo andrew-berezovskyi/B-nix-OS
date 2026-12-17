@@ -159,6 +159,8 @@ enum EditorMotion {
     GraphemeRight,
     LineStart,
     LineEnd,
+    LineUp,
+    LineDown,
     WordLeft,
     WordRight,
 }
