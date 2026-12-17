@@ -21,6 +21,8 @@ scratch=$(mktemp -d)
 trap 'rm -f -- "$scratch/boot.raw" "$scratch/esp.raw"; rmdir -- "$scratch"' EXIT
 disk="$scratch/boot.raw"
 esp="$scratch/esp.raw"
+esp_start=2048
+sector_size=512
 
 {
     "$xtask" installer-gpt-fixture "$disk" boot
@@ -32,7 +34,12 @@ esp="$scratch/esp.raw"
         mcopy -i "$esp" "$boot_tree/$file" "::/$file"
     done
     [[ -f "$disk" && ! -L "$disk" && -f "$esp" && ! -L "$esp" ]]
-    dd if="$esp" of="$disk" bs=512 seek=2048 conv=notrunc,sparse
+    dd if="$esp" of="$disk" bs="$sector_size" seek="$esp_start" conv=notrunc,sparse
+    embedded="$disk@@$((esp_start * sector_size))"
+    for file in "${files[@]}"; do
+        mtype -i "$embedded" "::/$file" | cmp -- "$boot_tree/$file" -
+        printf 'Verified ESP bytes for %s\n' "$file"
+    done
 } > "$output/prepare.log" 2>&1
 
 sha256sum -- "$disk" > "$output/image.sha256"

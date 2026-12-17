@@ -287,7 +287,8 @@ bash tools/qa/uefi-disk-boot.sh target/release/xtask target/bnix/normal/iso "$ev
 
 The helper fills a separate regular-file FAT32 image with the normal build's
 Limine fallback loader, boot configuration, kernel and initramfs. It copies the
-FAT32 image into the fresh GPT file and attaches that file read-only to a VirtIO
+FAT32 image into the fresh GPT file, reads back and compares each payload from
+the embedded EFI partition, then attaches the raw file read-only to a VirtIO
 disk in QEMU. The `qemu64` and `max` guests boot under OVMF with separate firmware
 variable files, one vCPU and 256 MiB, with no ISO or network attached. They use
 the same ordered native shell, IPC, lifecycle and frame-restoration checks as
