@@ -69,6 +69,23 @@ const FILE_SORT_CONTROLS: [(u32, u32, u8, FileSort, &str, &str); 2] = [
         "\u{417}\u{430} \u{440}\u{43e}\u{437}\u{43c}\u{456}\u{440}\u{43e}\u{43c}",
     ),
 ];
+const FILE_VIEW_LIST: u8 = 13;
+const FILE_VIEW_TILES: u8 = 14;
+const FILE_VIEW_WIDTH: u32 = 96;
+const FILE_VIEW_CONTROLS: [(u8, FileView, &str, &str); 2] = [
+    (
+        FILE_VIEW_LIST,
+        FileView::List,
+        "List",
+        "\u{421}\u{43f}\u{438}\u{441}\u{43e}\u{43a}",
+    ),
+    (
+        FILE_VIEW_TILES,
+        FileView::Tiles,
+        "Tiles",
+        "\u{41f}\u{43b}\u{438}\u{442}\u{43a}\u{438}",
+    ),
+];
 pub(super) const FILE_OPEN: u8 = 16;
 const TERM_RUN: u8 = 1;
 const TERM_PREVIOUS: u8 = 2;
@@ -194,9 +211,16 @@ impl DirectoryView {
 
 type FileHistory = Navigation<8, DirectoryView>;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FileView {
+    List,
+    Tiles,
+}
+
 struct FileTab {
     history: Box<FileHistory>,
     sort: FileSort,
+    view: FileView,
 }
 
 struct Files {
@@ -222,6 +246,7 @@ impl Files {
                     .expect("Files fixture history has capacity"),
             ),
             sort: FileSort::Name,
+            view: FileView::List,
         }
     }
 
@@ -492,26 +517,47 @@ impl Files {
         }
         let entries = self.items()?;
         let listing = self.listing(&entries)?;
+        let view_mode = self.active_tab().view;
         for (index, listed) in listing.entries().enumerate() {
-            let id = listed.entry.identity.entry.get();
-            let caption = if listed.kind == Kind::Directory {
-                format!("{}/", listed.entry.name.as_str())
-            } else {
-                format!(
-                    "{}   {} {}",
-                    listed.entry.name.as_str(),
+            let identity = listed.entry.identity;
+            let name = listed.entry.name.as_str();
+            let caption = match listed.kind {
+                Kind::Directory => format!("{name}/"),
+                Kind::File | Kind::Other if view_mode == FileView::List => format!(
+                    "{name}   {} {}",
                     listed.size_bytes.unwrap_or_default(),
                     chrome.bytes
-                )
+                ),
+                Kind::File | Kind::Other => name.to_owned(),
+            };
+            let (x, y, width) = match view_mode {
+                FileView::List => (20, 94 + 42 * index as u32, 346),
+                FileView::Tiles => (
+                    20 + 178 * (index % 2) as u32,
+                    94 + 62 * (index / 2) as u32,
+                    168,
+                ),
             };
             ui.button(
                 &caption,
-                20,
-                94 + 42 * index as u32,
-                346,
-                FILE_OPEN + id as u8,
-                view.selected == Some(listed.entry.identity),
+                x,
+                y,
+                width,
+                FILE_OPEN + identity.entry.get() as u8,
+                view.selected == Some(identity),
             )?;
+            if view_mode == FileView::Tiles
+                && let Some(bytes) = listed.size_bytes
+            {
+                ui.text(
+                    &format!("{bytes} {}", chrome.bytes),
+                    x + 10,
+                    y + 37,
+                    width - 20,
+                    tokens::CAPTION,
+                    theme.secondary_text,
+                )?;
+            }
         }
         if listing.entries().len() == 0 {
             ui.text(
@@ -549,6 +595,18 @@ impl Files {
             tokens::CAPTION,
             theme.secondary_text,
         )?;
+        for (index, (action, mode, english, ukrainian)) in
+            FILE_VIEW_CONTROLS.into_iter().enumerate()
+        {
+            ui.button(
+                if uk { ukrainian } else { english },
+                388 + index as u32 * 104,
+                228,
+                FILE_VIEW_WIDTH,
+                action,
+                view_mode == mode,
+            )?;
+        }
         self.draw_tabs(ui)
     }
 
@@ -611,6 +669,8 @@ impl Files {
             FILE_TAB_CLOSE => self.close_tab(),
             FILE_SORT_NAME => self.active_tab_mut().sort = FileSort::Name,
             FILE_SORT_SIZE => self.active_tab_mut().sort = FileSort::Size,
+            FILE_VIEW_LIST => self.active_tab_mut().view = FileView::List,
+            FILE_VIEW_TILES => self.active_tab_mut().view = FileView::Tiles,
             FILE_OPEN..=31 => {
                 let id = u64::from(action - FILE_OPEN);
                 if let Some(file) = FILES
