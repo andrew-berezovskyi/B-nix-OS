@@ -175,3 +175,20 @@ fn rejects_oversized_index_before_authentication() {
     );
     assert_eq!(result.err(), Some(Error::Limit));
 }
+
+#[test]
+fn rejects_unknown_index_version_and_noncanonical_line_endings() {
+    let manifest = Manifest::parse(PACKAGE).unwrap();
+    let canonical = index();
+    for modified in [
+        canonical.replacen("BNIX-CATALOG\t1", "BNIX-CATALOG\t2", 1),
+        canonical.replace('\n', "\r\n"),
+        canonical.trim_end_matches('\n').into(),
+        format!("\u{feff}{canonical}"),
+    ] {
+        assert_eq!(
+            verify_only(&modified, &manifest, PACKAGE, Channel::Stable),
+            Some(Error::Header),
+        );
+    }
+}
