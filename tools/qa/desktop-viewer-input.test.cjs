@@ -103,6 +103,12 @@ test("viewer keeps text input separate from explicit submission", async () => {
   editorNavigation = true;
   press("Enter");
   await settle();
+  assert.equal(press("ArrowUp"), true);
+  assert.equal(press("ArrowDown", { shiftKey: true }), true);
+  assert.equal(press("ArrowUp", { ctrlKey: true }), false);
+  assert.equal(press("ArrowDown", { isComposing: true }), false);
+  await settle();
+  assert.deepEqual(events.slice(-2), ["editor-up", "editor-down extend"]);
   assert.equal(press("Home"), true);
   assert.equal(press("End", { shiftKey: true }), true);
   assert.equal(press("ArrowLeft"), true);
@@ -138,4 +144,8 @@ test("viewer keeps text input separate from explicit submission", async () => {
   assert.equal(press("z", { ctrlKey: true }), false);
   await settle();
   assert.equal(events.at(-1), "editor-right");
+  assert.equal(press("ArrowDown"), true);
+  assert.equal(press("ArrowUp"), true);
+  await settle();
+  assert.deepEqual(events.slice(-2), ["next", "previous"]);
 });

@@ -45,12 +45,32 @@ const TOOLBAR_LABELS: [(u8, &str, &str); 6] = [
     ),
 ];
 
+fn logical_position(prefix: &str) -> (usize, usize) {
+    let row = prefix.bytes().filter(|&byte| byte == b'\n').count();
+    let column = prefix
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .count();
+    (row, column)
+}
+
+fn logical_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.split('\n').scan(0, |offset, line| {
+        let start = *offset;
+        *offset += line.len() + 1;
+        Some((start, line))
+    })
+}
+
 pub(super) struct Editor {
     document: Document<CAPACITY>,
     history: EditHistory<CAPACITY, HISTORY_STEPS>,
     find: FindPanel,
     find_result: Outcome,
     query_rejected: bool,
+    vertical_column: Option<usize>,
     status: (&'static str, &'static str),
 }
 
@@ -62,6 +82,7 @@ impl Default for Editor {
             find: FindPanel::default(),
             find_result: Outcome::Inactive,
             query_rejected: false,
+            vertical_column: None,
             status: (
                 "Type to edit",
                 "\u{412}\u{432}\u{435}\u{434}\u{456}\u{442}\u{44c} \u{442}\u{435}\u{43a}\u{441}\u{442}",
@@ -80,6 +101,7 @@ impl Editor {
             return false;
         }
         let changed = buffer.selection() != previous;
+        self.vertical_column = None;
         self.find.close();
         changed || was_find
     }
@@ -158,6 +180,7 @@ impl Editor {
     }
 
     pub(super) fn activate(&mut self, action: u8) {
+        self.vertical_column = None;
         match action {
             UNDO => self.replay_edit(false),
             REDO => self.replay_edit(true),
@@ -222,7 +245,19 @@ impl Editor {
     }
 
     pub(super) fn key(&mut self, event: Event<'_>) -> bool {
+        if let Event::EditorMotion {
+            motion: motion @ (EditorMotion::LineUp | EditorMotion::LineDown),
+            extend,
+        } = event
+        {
+            if self.find_open() {
+                return false;
+            }
+            self.move_vertical(matches!(motion, EditorMotion::LineUp), extend);
+            return true;
+        }
         if !self.find_open() {
+            self.vertical_column = None;
             match event {
                 Event::Text(text) => self.text(text),
                 Event::Enter => self.text("\n"),
@@ -279,6 +314,50 @@ impl Editor {
             EditorMotion::LineEnd => buffer.move_to_line_edge(Direction::Later, extend),
             EditorMotion::WordLeft => buffer.move_word(Direction::Earlier, extend),
             EditorMotion::WordRight => buffer.move_word(Direction::Later, extend),
+            EditorMotion::LineUp | EditorMotion::LineDown => {
+                unreachable!("vertical motion is handled before horizontal motion")
+            }
+        }
+    }
+
+    fn move_vertical(&mut self, up: bool, extend: bool) {
+        let buffer = self.document.buffer_mut();
+        let selection = buffer.selection();
+        let text = buffer.text();
+        let (line, column) = logical_position(&text[..selection.cursor]);
+        let column = *self.vertical_column.get_or_insert(column);
+        let next = if up {
+            line.checked_sub(1)
+        } else {
+            Some(line + 1)
+        };
+        let Some((start, line)) = next.and_then(|index| logical_lines(text).nth(index)) else {
+            return;
+        };
+        let line = if start + line.len() < text.len() {
+            line.strip_suffix('\r').unwrap_or(line)
+        } else {
+            line
+        };
+        let cursor = start
+            + line
+                .char_indices()
+                .nth(column)
+                .map_or(line.len(), |(byte, _)| byte);
+        // Use the same grapheme-safe caret snapping as a pointer placement.
+        buffer
+            .set_grapheme_selection(Selection {
+                anchor: cursor,
+                cursor,
+            })
+            .expect("logical line cursor is on a UTF-8 boundary");
+        if extend {
+            buffer
+                .set_grapheme_selection(Selection {
+                    anchor: selection.anchor,
+                    cursor: buffer.selection().cursor,
+                })
+                .expect("existing anchor and snapped cursor are valid");
         }
     }
 
@@ -396,13 +475,7 @@ impl Editor {
         let uk = ui.locale_uk();
         let buffer = self.document.buffer();
         let before = &buffer.text()[..buffer.selection().cursor];
-        let current_line = before.bytes().filter(|&byte| byte == b'\n').count();
-        let column = before
-            .rsplit('\n')
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .count();
+        let (current_line, column) = logical_position(before);
         let open = self.find.focused().is_some();
         let (top, lines) = if open { (145, 3) } else { (52, LINES) };
         let first = current_line.saturating_sub(lines - 1);
@@ -427,14 +500,7 @@ impl Editor {
                 false,
             )?;
         }
-        for (line, (offset, text)) in buffer
-            .text()
-            .split('\n')
-            .scan(0, |offset, text| {
-                let start = *offset;
-                *offset += text.len() + 1;
-                Some((start, text))
-            })
+        for (line, (offset, text)) in logical_lines(buffer.text())
             .enumerate()
             .skip(first)
             .take(lines)
@@ -591,6 +657,105 @@ mod tests {
         }));
         assert_eq!(editor.find.query_selection(), Selection::default());
         assert_eq!(editor.find.query(), "\u{456}\u{308}");
+    }
+
+    #[test]
+    fn vertical_motion_holds_column_across_short_crlf_and_combining_lines() {
+        let mut editor = Editor::default();
+        let line1 = "ab\u{456}";
+        let line3 = "ab\u{456}\u{308}Z";
+        let text = format!("{line1}\nq\r\n{line3}\n");
+        editor
+            .document
+            .buffer_mut()
+            .paste_graphemes(text.as_bytes())
+            .unwrap();
+        let start = line1.len();
+        let third = start + "\nq\r\n".len();
+        editor.select(start, start);
+        for (motion, extend, anchor, cursor) in [
+            (EditorMotion::LineDown, true, start, start + 2),
+            (EditorMotion::LineDown, true, start, third + 2),
+            (EditorMotion::LineUp, true, start, start + 2),
+            (EditorMotion::LineUp, true, start, start),
+            (EditorMotion::LineUp, true, start, start),
+            (EditorMotion::LineDown, false, start + 2, start + 2),
+        ] {
+            assert!(editor.key(Event::EditorMotion { motion, extend }));
+            assert_eq!(
+                editor.contents(),
+                (text.as_str(), Selection { anchor, cursor })
+            );
+        }
+
+        editor.select(text.len(), text.len());
+        assert!(editor.key(Event::EditorMotion {
+            motion: EditorMotion::LineUp,
+            extend: true,
+        }));
+        assert_eq!(
+            editor.contents().1,
+            Selection {
+                anchor: text.len(),
+                cursor: third
+            }
+        );
+    }
+
+    #[test]
+    fn vertical_motion_routes_only_to_editor_document_in_floating_and_snapped_windows()
+    -> crate::Result {
+        use crate::desktop_preview::live::{App, Command, Overlay, Session, paint::Renderer};
+        let text = "abcd\nab\u{456}\u{308}cd";
+        let down = || Event::EditorMotion {
+            motion: EditorMotion::LineDown,
+            extend: true,
+        };
+        for compact in [false, true] {
+            let mut session = Session::new(bnix_ui_theme::Mode::Light, false)?;
+            let mut renderer = Renderer::new()?;
+            session.launch(App::Editor)?;
+            if compact {
+                session.event(Event::SnapRight)?;
+            }
+            session.event(Event::Text(text))?;
+            assert!(session.apps.select_editor(3, 3));
+            renderer.frame(&mut session)?;
+            assert!(!session.editor_hits.is_empty());
+            session.event(down())?;
+            assert_eq!(
+                session.apps.editor_contents().1,
+                Selection {
+                    anchor: 3,
+                    cursor: 7
+                }
+            );
+            assert!(session.editor_hits.is_empty());
+
+            assert!(session.apps.select_editor(3, 3));
+            session.apps.begin_editor_find();
+            session.event(down())?;
+            assert_eq!(
+                session.apps.editor_contents().1,
+                Selection {
+                    anchor: 3,
+                    cursor: 3
+                }
+            );
+            session.event(Event::Escape)?;
+            for overlay in [Overlay::Controls, Overlay::Lock] {
+                session.command(Command::Overlay(overlay))?;
+                session.event(down())?;
+                assert_eq!(
+                    session.apps.editor_contents().1,
+                    Selection {
+                        anchor: 3,
+                        cursor: 3
+                    }
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -111,7 +111,10 @@ editor.addEventListener("keydown", (event) => {
     }
     const motion = event.ctrlKey
       ? { ArrowLeft: "editor-word-left", ArrowRight: "editor-word-right" }[event.key]
-      : graphemeMotion ?? { Home: "editor-home", End: "editor-end" }[event.key];
+      : graphemeMotion ?? {
+        Home: "editor-home", End: "editor-end",
+        ArrowUp: "editor-up", ArrowDown: "editor-down",
+      }[event.key];
     if (motion) {
       event.preventDefault();
       action(event.shiftKey ? motion + " extend" : motion);
