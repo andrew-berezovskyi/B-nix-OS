@@ -10,6 +10,7 @@ test("viewer keeps text input separate from explicit submission", async () => {
   const events = [];
   let findTab = false;
   let editorNavigation = false;
+  let terminalPaging = false;
   const context = vm.createContext({
     document: {
       querySelector(selector) {
@@ -34,6 +35,7 @@ test("viewer keeps text input separate from explicit submission", async () => {
           get(name) {
             if (findTab && name === "X-Bnix-Find-Tab") return "1";
             if (editorNavigation && name === "X-Bnix-Editor-Navigation") return "1";
+            if (terminalPaging && name === "X-Bnix-Terminal-Paging") return "1";
             return null;
           },
         },
@@ -148,4 +150,28 @@ test("viewer keeps text input separate from explicit submission", async () => {
   assert.equal(press("ArrowUp"), true);
   await settle();
   assert.deepEqual(events.slice(-2), ["next", "previous"]);
+  assert.equal(press("PageUp"), false);
+  assert.equal(press("PageDown"), false);
+  findTab = false;
+  terminalPaging = true;
+  press("Enter");
+  await settle();
+  assert.equal(press("PageUp"), true);
+  assert.equal(press("PageDown"), true);
+  for (const modifiers of [
+    { ctrlKey: true }, { altKey: true }, { metaKey: true },
+    { shiftKey: true }, { isComposing: true },
+  ]) {
+    assert.equal(press("PageUp", modifiers), false);
+  }
+  await settle();
+  assert.deepEqual(events.slice(-2), ["terminal-page-up", "terminal-page-down"]);
+
+  terminalPaging = false;
+  editorNavigation = true;
+  press("Enter");
+  await settle();
+  assert.equal(press("PageUp"), false);
+  assert.equal(press("PageDown"), false);
+  assert.equal(events.at(-1), "enter");
 });

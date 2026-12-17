@@ -10,10 +10,12 @@ let nextMove = 0;
 let settle;
 let findTab = false;
 let editorNavigation = false;
+let terminalPaging = false;
 
 function updateKeyboardOwner(response) {
   findTab = response.headers.get("X-Bnix-Find-Tab") === "1";
   editorNavigation = response.headers.get("X-Bnix-Editor-Navigation") === "1";
+  terminalPaging = response.headers.get("X-Bnix-Terminal-Paging") === "1";
 }
 
 async function frame() {
@@ -87,6 +89,13 @@ editor.addEventListener("input", (event) => {
 view.addEventListener("focus", () => editor.focus({ preventScroll: true }));
 
 editor.addEventListener("keydown", (event) => {
+  if (terminalPaging && !event.shiftKey && !event.ctrlKey && !event.altKey &&
+      !event.metaKey && !event.isComposing &&
+      (event.key === "PageUp" || event.key === "PageDown")) {
+    event.preventDefault();
+    action(event.key === "PageUp" ? "terminal-page-up" : "terminal-page-down");
+    return;
+  }
   const graphemeMotion = { ArrowLeft: "editor-left", ArrowRight: "editor-right" }[event.key];
   if (event.key === "Tab" && findTab && !event.ctrlKey && !event.altKey &&
       !event.metaKey && !event.isComposing) {

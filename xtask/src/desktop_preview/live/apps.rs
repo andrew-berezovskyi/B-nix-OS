@@ -808,7 +808,7 @@ impl Terminal {
         }
         if !self.screen.is_live() {
             return ui.text(
-                "Live prompt hidden  /  Select Live to return to input",
+                "Live prompt hidden  /  PageDown or Live to return to input",
                 20,
                 315,
                 620,
@@ -1395,15 +1395,23 @@ impl Apps {
         self.files.key(event)
     }
 
-    pub(super) fn terminal_key(&mut self, event: Event<'_>) {
+    pub(super) fn terminal_key(&mut self, event: Event<'_>) -> bool {
         match event {
             Event::Text(text) => self.text(App::Terminal, text),
             Event::Enter => self.terminal.activate(TERM_RUN),
             Event::UpKey => self.terminal.activate(TERM_PREVIOUS),
             Event::DownKey => self.terminal.activate(TERM_NEXT),
             Event::Backspace => self.terminal.backspace(),
+            Event::TerminalPage { earlier } => {
+                return self.terminal.screen.browse(if earlier {
+                    Browse::Earlier
+                } else {
+                    Browse::Later
+                });
+            }
             _ => {}
         }
+        false
     }
 }
 

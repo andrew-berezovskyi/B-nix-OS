@@ -809,3 +809,84 @@ fn rendered_terminal_browses_retained_output_and_keeps_live_draft() -> crate::Re
     );
     Ok(())
 }
+
+#[test]
+fn terminal_keyboard_pages_retained_output_without_changing_a_recalled_draft() -> crate::Result {
+    use crate::desktop_preview::live::{Command, KeyboardOwner, Overlay, Session, paint::Renderer};
+
+    let mut session = Session::new(Mode::Light, false)?;
+    let mut renderer = Renderer::new()?;
+    session.launch(App::Terminal)?;
+    for index in 0..26 {
+        session.event(Event::Text(&format!("echo row-{index:02}")))?;
+        session.event(Event::Enter)?;
+    }
+    session.event(Event::Text("unsubmitted draft"))?;
+    session.event(Event::UpKey)?;
+    assert_eq!(session.apps.terminal.input.text(), "echo row-25");
+    assert!(matches!(
+        session.keyboard_owner(),
+        KeyboardOwner::TerminalPaging
+    ));
+
+    renderer.frame(&mut session)?;
+    assert!(!session.action_maps[App::Terminal.offset()].is_empty());
+    let page = |earlier| Event::TerminalPage { earlier };
+    let top_row = |session: &Session| {
+        session
+            .apps
+            .terminal
+            .screen
+            .row(0)
+            .unwrap()
+            .iter()
+            .filter_map(|cell| cell.scalar)
+            .collect::<String>()
+    };
+    let live_top = top_row(&session);
+    session.event(page(true))?;
+    assert!(session.action_maps[App::Terminal.offset()].is_empty());
+    assert_eq!(session.apps.terminal.screen.offset(), TERMINAL_ROWS);
+    let older_row = top_row(&session);
+    assert_ne!(live_top, older_row);
+    session.apps.terminal.output("Concurrent output\r\n");
+    assert_eq!(top_row(&session), older_row);
+
+    let offset = session.apps.terminal.screen.offset();
+    for overlay in [Overlay::Controls, Overlay::Lock] {
+        session.command(Command::Overlay(overlay))?;
+        assert!(matches!(session.keyboard_owner(), KeyboardOwner::Unclaimed));
+        session.event(page(false))?;
+        assert_eq!(session.apps.terminal.screen.offset(), offset);
+    }
+    session.command(Command::Dismiss)?;
+    session.launch(App::Editor)?;
+    session.apps.begin_editor_find();
+    assert!(matches!(session.keyboard_owner(), KeyboardOwner::FindTab));
+    session.event(page(false))?;
+    assert_eq!(session.apps.terminal.screen.offset(), offset);
+    session.launch(App::Terminal)?;
+
+    while !session.apps.terminal.screen.is_live() {
+        let offset = session.apps.terminal.screen.offset();
+        session.event(page(false))?;
+        assert!(session.apps.terminal.screen.offset() < offset);
+    }
+    assert_eq!(session.apps.terminal.input.text(), "echo row-25");
+    let latest = (0..TERMINAL_ROWS).any(|row| {
+        session
+            .apps
+            .terminal
+            .screen
+            .row(row)
+            .unwrap()
+            .iter()
+            .filter_map(|cell| cell.scalar)
+            .collect::<String>()
+            == "Concurrent output"
+    });
+    assert!(latest);
+    session.event(Event::DownKey)?;
+    assert_eq!(session.apps.terminal.input.text(), "unsubmitted draft");
+    Ok(())
+}

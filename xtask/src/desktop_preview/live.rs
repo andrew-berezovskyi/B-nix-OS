@@ -148,10 +148,11 @@ enum Drag {
     },
 }
 
-enum EditorKeys {
+enum KeyboardOwner {
     Unclaimed,
     FindTab,
     DocumentMotion,
+    TerminalPaging,
 }
 
 enum EditorMotion {
@@ -178,6 +179,7 @@ enum Event<'a> {
     Escape,
     UpKey,
     DownKey,
+    TerminalPage { earlier: bool },
     Launcher,
     Controls,
     SnapLeft,
@@ -631,19 +633,21 @@ impl Session {
         })
     }
 
-    fn editor_keys(&mut self) -> EditorKeys {
-        if self.overlay.is_some() || self.active() != Some(App::Editor) {
-            EditorKeys::Unclaimed
-        } else if self.apps.editor_find_open() {
-            EditorKeys::FindTab
-        } else {
-            EditorKeys::DocumentMotion
+    fn keyboard_owner(&mut self) -> KeyboardOwner {
+        if self.overlay.is_some() {
+            return KeyboardOwner::Unclaimed;
+        }
+        match self.active() {
+            Some(App::Editor) if self.apps.editor_find_open() => KeyboardOwner::FindTab,
+            Some(App::Editor) => KeyboardOwner::DocumentMotion,
+            Some(App::Terminal) => KeyboardOwner::TerminalPaging,
+            _ => KeyboardOwner::Unclaimed,
         }
     }
 
     #[cfg(test)]
     fn editor_owns_tab(&mut self) -> bool {
-        matches!(self.editor_keys(), EditorKeys::FindTab)
+        matches!(self.keyboard_owner(), KeyboardOwner::FindTab)
     }
 
     fn event(&mut self, event: Event<'_>) -> crate::Result {
@@ -783,7 +787,9 @@ impl Session {
                 return Ok(());
             }
             if active == Some(App::Terminal) {
-                self.apps.terminal_key(event);
+                if self.apps.terminal_key(event) {
+                    self.action_maps[App::Terminal.offset()].clear();
+                }
                 return Ok(());
             }
             let text = match event {
@@ -1078,7 +1084,10 @@ mod editor_pointer_tests {
         session.launch(App::Editor)?;
         let original = "a \u{457}\u{441}\n\u{43a}\u{456}\u{442} z";
         session.event(Event::Text(original))?;
-        assert!(matches!(session.editor_keys(), EditorKeys::DocumentMotion));
+        assert!(matches!(
+            session.keyboard_owner(),
+            KeyboardOwner::DocumentMotion
+        ));
         for (motion, extend, anchor, cursor) in [
             (EditorMotion::WordLeft, false, 14, 14),
             (EditorMotion::WordLeft, false, 7, 7),
@@ -1098,7 +1107,7 @@ mod editor_pointer_tests {
         }
 
         session.apps.begin_editor_find();
-        assert!(matches!(session.editor_keys(), EditorKeys::FindTab));
+        assert!(matches!(session.keyboard_owner(), KeyboardOwner::FindTab));
         let motion = || Event::EditorMotion {
             motion: EditorMotion::LineStart,
             extend: true,
@@ -1113,7 +1122,7 @@ mod editor_pointer_tests {
         );
 
         session.command(Command::Overlay(Overlay::Lock))?;
-        assert!(matches!(session.editor_keys(), EditorKeys::Unclaimed));
+        assert!(matches!(session.keyboard_owner(), KeyboardOwner::Unclaimed));
         session.event(motion())?;
         assert_eq!(session.apps.editor_contents().1.range(), 7..7);
         Ok(())
