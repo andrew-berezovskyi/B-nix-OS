@@ -617,3 +617,116 @@ fn verified_plan_requires_authentic_complete_coverage_even_for_keep() {
     assert_eq!(verified.plan().steps().next().unwrap().action, Action::Keep);
     assert_eq!(verified.files().count(), 0);
 }
+
+#[test]
+fn staging_budget_charges_new_files_and_retains_old_space_during_upgrade() {
+    use core::num::NonZeroU64;
+
+    let originals = [
+        input(
+            "reader",
+            2,
+            "dep\truntime\t1.0.0\ndep\ttheme\t1.0.0\n",
+            "lib/reader",
+        ),
+        input("runtime", 1, "", "lib/runtime"),
+        input("theme", 1, "", "lib/theme"),
+    ];
+    let installed_sources = [
+        input("reader", 1, "", "lib/obsolete-reader"),
+        originals[1].clone(),
+        input("untouched", 1, "", "lib/untouched"),
+    ];
+    let installed = installed_sources.each_ref().map(parse);
+    let catalog = originals.each_ref().map(parse);
+    let original_bytes = originals.each_ref().map(|text| text.as_bytes());
+    let snapshot = Snapshot::for_index(
+        &catalog,
+        &original_bytes,
+        &[Channel::Stable; 3],
+        Coverage::Complete,
+        Channel::Stable,
+    )
+    .unwrap();
+    let session = snapshot
+        .session(&installed, TARGET, Channel::Stable)
+        .unwrap();
+    let plan = session
+        .plan(&[Dependency {
+            id: "reader",
+            version: V2,
+        }])
+        .unwrap();
+    let packages = [packed(&originals[0]), packed(&originals[2])];
+    let archives = packages
+        .each_ref()
+        .map(|bytes| Archive::parse(bytes).unwrap());
+    let verified = plan.verify_archives(&archives, digest_payload).unwrap();
+
+    let budget = StagingBudget {
+        allocation_unit: NonZeroU64::new(10).unwrap(),
+        available_bytes: 50,
+        reserved_bytes: 7,
+    };
+    assert_eq!(
+        verified.check_staging_capacity(budget),
+        Ok(StagingFit {
+            payload_files: 2,
+            logical_payload_bytes: 24,
+            allocated_payload_bytes: 40,
+            superseded_logical_bytes: 12,
+            required_bytes: 50,
+            remaining_bytes: 0,
+        })
+    );
+    assert_eq!(
+        verified.check_staging_capacity(StagingBudget {
+            available_bytes: 49,
+            ..budget
+        }),
+        Err(StagingError::Insufficient {
+            required_bytes: 50,
+            available_bytes: 49
+        })
+    );
+    for (allocation_unit, reserved_bytes) in [
+        (NonZeroU64::MAX, 0),
+        (NonZeroU64::new(10).unwrap(), u64::MAX),
+        (NonZeroU64::MIN, u64::MAX),
+    ] {
+        assert_eq!(
+            verified.check_staging_capacity(StagingBudget {
+                allocation_unit,
+                reserved_bytes,
+                ..budget
+            }),
+            Err(StagingError::Overflow)
+        );
+    }
+
+    let keep = session
+        .plan(&[Dependency {
+            id: "runtime",
+            version: V1,
+        }])
+        .unwrap();
+    let verified_keep = keep.verify_archives(&[], |_| unreachable!()).unwrap();
+    let reserve_only = verified_keep.check_staging_capacity(budget).unwrap();
+    assert_eq!(reserve_only.payload_files, 0);
+    assert_eq!(reserve_only.logical_payload_bytes, 0);
+    assert_eq!(reserve_only.allocated_payload_bytes, 0);
+    assert_eq!(reserve_only.superseded_logical_bytes, 0);
+    assert_eq!(reserve_only.required_bytes, 10);
+    assert_eq!(reserve_only.remaining_bytes, 40);
+    assert_eq!(
+        verified_keep
+            .check_staging_capacity(StagingBudget {
+                available_bytes: 0,
+                reserved_bytes: 0,
+                ..budget
+            })
+            .unwrap()
+            .required_bytes,
+        0
+    );
+}
