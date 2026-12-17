@@ -235,25 +235,18 @@ fn in_flight_cancel_needs_matching_terminal_acknowledgment_and_race_is_final() {
 }
 
 #[test]
-fn failed_or_uncertain_execution_does_not_claim_completion_or_safety() {
-    for (result, outcome) in [
-        (ExecutionResult::Failed, Outcome::ExecutorReportedFailure),
-        (ExecutionResult::Uncertain, Outcome::NeedsReview),
-    ] {
-        let mut coordinator = coordinator();
-        grant(&mut coordinator);
-        let ticket = coordinator.start().unwrap();
-        coordinator.acknowledge_execution(ticket, result).unwrap();
-        assert_eq!(coordinator.status(), Status::Finished(outcome));
-    }
+fn definite_execution_failure_conveys_no_reconciliation_or_success() {
     let mut coordinator = coordinator();
     grant(&mut coordinator);
-    coordinator.start().unwrap();
-    let cancel = coordinator.cancel().unwrap().unwrap();
+    let execution = coordinator.start().unwrap();
     coordinator
-        .acknowledge_cancellation(cancel, CancellationResult::Uncertain)
+        .acknowledge_execution(execution, ExecutionResult::Failed)
         .unwrap();
-    assert_eq!(coordinator.status(), Status::Finished(Outcome::NeedsReview));
+    assert_eq!(
+        coordinator.status(),
+        Status::Finished(Outcome::ExecutorReportedFailure)
+    );
+    assert_eq!(coordinator.reconciliation_ticket(), None);
 }
 
 #[test]
@@ -377,4 +370,107 @@ fn cancellation_freezes_last_progress_and_late_reports_remain_stale() {
             total
         })
     );
+}
+
+#[test]
+fn reconciles_original_operation_and_lease_only_on_conclusive_evidence() {
+    for (cancel_first, result, outcome) in [
+        (
+            false,
+            ReconciliationResult::DurablyActivated,
+            Outcome::ReconciledActivation,
+        ),
+        (
+            true,
+            ReconciliationResult::QuiescentWithoutActivation,
+            Outcome::ReconciledWithoutActivation,
+        ),
+    ] {
+        let mut coordinator = coordinator();
+        assert!(coordinator.reconciliation_ticket().is_none());
+        grant(&mut coordinator);
+        let execution = coordinator.start().unwrap();
+        let cancel = if cancel_first {
+            let cancel = coordinator.cancel().unwrap().unwrap();
+            coordinator
+                .acknowledge_cancellation(cancel, CancellationResult::Uncertain)
+                .unwrap();
+            Some(cancel)
+        } else {
+            coordinator
+                .acknowledge_execution(execution, ExecutionResult::Uncertain)
+                .unwrap();
+            None
+        };
+
+        let inquiry = coordinator.reconciliation_ticket().unwrap();
+        assert_eq!(inquiry.operation(), execution.operation());
+        assert_eq!(inquiry.fixture(), execution.fixture());
+        assert_eq!(inquiry.lease(), execution.lease());
+        assert_eq!(inquiry.phase(), Phase::Reconcile);
+        assert_eq!(coordinator.start(), Err(Error::WrongState));
+        assert_eq!(coordinator.cancel(), Err(Error::WrongState));
+        assert_eq!(
+            coordinator.observe_progress(execution, 1, NonZeroU64::MIN),
+            Err(ProgressError::StaleTicket)
+        );
+        assert_eq!(
+            coordinator.acknowledge_execution(execution, ExecutionResult::ReportedCompletion),
+            Err(Error::StaleTicket)
+        );
+        if let Some(cancel) = cancel {
+            assert_eq!(
+                coordinator
+                    .acknowledge_cancellation(cancel, CancellationResult::StoppedBeforeActivation),
+                Err(Error::StaleTicket)
+            );
+        }
+        assert_eq!(coordinator.reconciliation_ticket(), Some(inquiry));
+        coordinator
+            .acknowledge_reconciliation(inquiry, result)
+            .unwrap();
+        assert_eq!(coordinator.status(), Status::Finished(outcome));
+        assert_eq!(coordinator.reconciliation_ticket(), None);
+        assert_eq!(
+            coordinator.acknowledge_reconciliation(inquiry, result),
+            Err(Error::StaleTicket)
+        );
+        assert_eq!(coordinator.start(), Err(Error::WrongState));
+    }
+}
+
+#[test]
+fn wrong_reconciliation_phase_operation_fixture_or_lease_leaves_inquiry_pending() {
+    let mut coordinator = coordinator();
+    grant(&mut coordinator);
+    let execution = coordinator.start().unwrap();
+    coordinator
+        .acknowledge_execution(execution, ExecutionResult::Uncertain)
+        .unwrap();
+    let inquiry = coordinator.reconciliation_ticket().unwrap();
+    for foreign in [
+        execution,
+        Ticket {
+            operation: token(99),
+            ..inquiry
+        },
+        Ticket {
+            fixture: fixture(1, 3, 4096),
+            ..inquiry
+        },
+        Ticket {
+            lease: Some(token(23)),
+            ..inquiry
+        },
+    ] {
+        assert_eq!(
+            coordinator.acknowledge_reconciliation(foreign, ReconciliationResult::DurablyActivated),
+            Err(Error::StaleTicket)
+        );
+        assert_eq!(
+            coordinator.status(),
+            Status::Reconciling { lease: token(22) }
+        );
+        assert_eq!(coordinator.reconciliation_ticket(), Some(inquiry));
+    }
 }
