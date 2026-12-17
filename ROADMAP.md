@@ -26,8 +26,10 @@ prepared GPT/FAT32 media and Silver Birch Toolkit pixel checks inside a
 guest process. Native desktop presentation, installer execution and
 application launch from an installed package remain acceptance gates.
 The package track verifies signed local catalogue activation, durable
-checkpoint comparisons, local archive admission and versioned update reports.
-Installation and authenticated state changes remain native service gates.
+checkpoint comparisons, exact archive admission and staging capacity.
+The SDK smoke executes the immutable root ELF exported from a signed
+package plan in QEMU. Installation and authenticated state changes
+remain native service gates.
 
 [Status and evidence](docs/STATUS.md) · [Acceptance criteria](docs/SPEC.md)
 
