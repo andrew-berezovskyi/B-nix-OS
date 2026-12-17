@@ -3,6 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod archive;
 pub mod catalog_index;
 pub mod catalog_snapshot;
 pub mod catalog_trust;

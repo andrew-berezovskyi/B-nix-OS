@@ -48,6 +48,22 @@ Maximum manifest size is 64 KiB, with 32 dependencies and 128 files. The maximum
 
 Unknown header versions, record types and unsupported values fail closed. Add a new format version when introducing a field that changes validation or execution. This format includes no installation hooks.
 
+## Provisional uncompressed package archive version 1
+
+This experimental container carries original v1 manifest bytes and raw payloads for a single package. Every integer uses unsigned little-endian encoding.
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 8 | Literal ASCII `BNIXPKGA` |
+| 8 | 1 | Version byte `0x01` |
+| 9 | 4 | Original manifest byte length, from 1 through 65,536 |
+| 13 | Manifest length | Complete manifest, including its final LF |
+| 13 plus manifest length | Sum of declared file lengths | Raw file payloads concatenated in manifest `file` order |
+
+Each file consumes exactly its declared byte length. A zero-length data file consumes no bytes and retains its manifest entry. Paths come exclusively from the manifest. The container has no separate directory entries, padding, compressed sections, or trailing bytes. The manifest's 128-file, 64 MiB per-file, and 256 MiB total payload limits apply, so the largest possible container is 13 bytes plus 64 KiB plus 256 MiB. Unknown versions, malformed manifests, truncated payloads, and trailing bytes fail validation before the reader presents any file.
+
+`bnix_package::archive::Archive` exposes the exact borrowed manifest for catalogue verification and the exact borrowed file slices for `payload::verify`. Use `Archive::stage` with a caller-owned slice of `StagedFile` descriptors when passing the payload to that verifier. Structural parsing provides no proof of authenticity. The caller authenticates the manifest and verifies every payload digest with trusted providers against the same immutable bytes before any use. No archive extraction, persistent staging, or installation is performed by the reader.
+
 ## Offline dependency planning
 
 The resolver takes a catalog sorted by package ID and numeric version, explicit roots sorted by ID, a sorted snapshot of installed versions, and the current OS version. It accepts up to 128 catalog entries, 32 roots, 128 installed packages, and a traversal depth of 32. Each requested dependency must resolve to one exact catalog version. Multiple requested versions of one package, cycles, missing entries, unmet minimum OS versions, and downgrades fail the plan. Identical shared dependencies produce one step.
@@ -159,4 +175,4 @@ The [payload verifier](coordination/agents/04-m7-payload.md) preflights path com
 
 ## Verification
 
-Using the pinned toolchain, run `cargo test --locked -p bnix-package`, `cargo clippy --locked -p bnix-package --all-targets -- -D warnings` and `cargo build --locked -p bnix-package --target x86_64-unknown-none`. These checks exercise metadata only. Native package installation and the M7 acceptance matrix remain open.
+Using the pinned toolchain, run `cargo test --locked -p bnix-package`, `cargo clippy --locked -p bnix-package --all-targets -- -D warnings` and `cargo build --locked -p bnix-package --target x86_64-unknown-none`. These checks exercise the portable metadata and payload formats. Native package installation and the M7 acceptance matrix remain open.
