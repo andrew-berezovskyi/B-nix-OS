@@ -12,6 +12,7 @@ target=$(realpath -m -- "${1:-$repo/target/sdk-ui-cargo}")
 flags=$(printf '%s\037%s\037%s' '-C' 'relocation-model=static' "--remap-path-prefix=$repo=/bnix")
 cd -- "$repo"
 CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+    RUSTC_WRAPPER="$repo/sdk/ui-components/native-rustc-wrapper.sh" RUSTC_WORKSPACE_WRAPPER= \
     CARGO_ENCODED_RUSTFLAGS="$flags" cargo build --locked --offline --release \
     --target x86_64-unknown-none --manifest-path sdk/ui-components/Cargo.toml \
     --features native --bin bnix-sdk-ui-native --target-dir "$target"
