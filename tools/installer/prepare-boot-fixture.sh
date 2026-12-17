@@ -11,6 +11,7 @@ fi
 
 xtask=$(realpath -e -- "$1")
 boot_tree=$(realpath -e -- "$2")
+tool_dir=$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")
 files=(EFI/BOOT/BOOTX64.EFI boot/limine/limine.conf boot/bnix-kernel boot/initramfs.bnix)
 [[ -f "$xtask" && -x "$xtask" ]]
 for file in "${files[@]}"; do
@@ -68,12 +69,7 @@ verify_regular_size() {
     verify_regular_size esp.raw "$esp_size"
     verify_regular_size boot.raw "$disk_size"
     dd if=esp.raw of=boot.raw bs="$sector_size" seek="$esp_start" conv=notrunc,sparse
-    verify_regular_size boot.raw "$disk_size"
-    embedded="boot.raw@@$((esp_start * sector_size))"
-    for file in "${files[@]}"; do
-        mtype -i "$embedded" "::/$file" | cmp -- "$boot_tree/$file" -
-        printf 'Verified ESP bytes for %s\n' "$file"
-    done
+    python3 "$tool_dir/verify-boot-fixture.py" "$xtask" "$boot_tree" boot.raw
 )
 
 # Refuse a competing publication even if it arrived after the early check.
