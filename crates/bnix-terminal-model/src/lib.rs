@@ -4,6 +4,7 @@
 //! Native Terminal stream decoding and local session models.
 
 pub mod history;
+pub mod selection;
 pub mod viewport;
 
 const ESC: u8 = 0x1b;
