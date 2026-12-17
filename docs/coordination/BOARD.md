@@ -217,3 +217,7 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | A-543 | 05 | P0 | A-540 pointer geometry | Editor range selection | `c31b983` captures document drag and cancels on stale geometry or lock. |
 | P-717 | 04 | P1 | V1 catalogue index | Catalogue encoding | `3e62659` emits exact unsigned index bytes and leaves the caller buffer intact on validation failure. |
 | I-806 | 01/04/06 | P1 | I-805 checked GPT fixture | Native prepared-disk boot | The boot-size fixture and FAT32 ESP reached the production shell under OVMF without an ISO on `qemu64` and `max`. Installer service and restart persistence remain open. |
+| D-542 | 03/06 | P0 | Client window ownership | Modal routing | `70e176d` isolates pointer and focus to a visible same-owner modal chain. QA independently exercised the 32-window bound. |
+| S-1009 | 01 | P2 | Validated SDK ELF and normal kernel | Isolated native CLI | `9c5064d` exercises SDK output, exit and frame recovery under QEMU on both CPU models. Installation into a running guest remains open. |
+| P-718 | 04/06 | P1 | Canonical catalogue statement | Detached signature envelope | `b1b7897` validates the envelope and passes exact bytes to the scoped verifier. Trust keys and native providers remain open. |
+| A-544 | 05/06 | P0 | Portable Text Editor | Undo and redo | `bb520d9` implements bounded edit transactions and `b59bb56` binds Undo and Redo in the shared Rust app. |
