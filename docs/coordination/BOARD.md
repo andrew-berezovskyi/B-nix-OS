@@ -199,3 +199,7 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | P-713 | 04 | P1 | P-712 | Store fixture view | `0e358f3` consumes shared admission rules, keeping compatible fixtures offline and incompatible offers explicit. |
 | I-804 | 01 | P1 | Approved plan and revalidated fixture | Installer dispatch | `1c7742c` refuses capacity mismatches before any execution request is emitted. |
 | S-1007 | 01 | P2 | Single executable template | SDK verification | `7c9f7ea` checks the complete staged directory against the manifest. |
+| A-539 | 05/06 | P0 | A-538 text geometry | Editor selection | `93272e0` renders semantic selection and caret pixels and preserves visible UTF-8 mappings. |
+| D-539 | 03/06 | P0 | D-538 inbox | Notification admission | `5ada45c` enforces per-source time windows through dismissal and clear. |
+| I-516 | 01 | P0 | Session focus and resync | Clipboard model | `17bc1ee` gates explicit text copy/paste under trusted focus. Native endpoints and gesture routing remain open. |
+| P-714 | 04 | P1 | Existing manifest and payload verification | Package archive | `c11a0b0` validates complete framing and exposes exact borrowed slices for digest checks. |

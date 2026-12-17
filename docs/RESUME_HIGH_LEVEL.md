@@ -37,6 +37,12 @@ Exact archive `d6b312a` passed `bash tools/qa/host-checks.sh` (560 Rust and 10 P
 - M8 `1c7742c` checks caller-backed storage estimates before sending an execution ticket. When capacity is insufficient, the approved plan stays ready and no dispatch is issued.
 - M10 `7c9f7ea` checks that the SDK staging tree contains only its declared single executable and manifest. Two clean local SDK runs passed the new unlisted-file check and produced identical artifact hashes.
 
+- M5 actual Editor selection paint uses shared text geometry in `93272e0`. Independent QA verified exact semantic foreground and background pixels and the clipped caret. Host captures covered English and Ukrainian.
+- M5 notification admission `5ada45c` keeps bounded per-source rate accounting across dismiss and clear. M5 clipboard `17bc1ee` bounds typed UTF-8 text, limits operations to the focused session after resync, clears at lock or source detach, and separates delivery from input submission. Trusted compositor providers and native clipboard wiring remain open.
+- M7 `c11a0b0` decodes the provisional versioned archive to the exact borrowed manifest and file bytes. Parsing alone grants no install permission. Current tests cover truncated or trailing bytes, empty files and caller scratch bounds.
+
+Windows volume space temporarily reached zero and interrupted disposable QA archive generation. Lead and workers reclaimed regenerable Cargo output and obsolete QA tar files under their own checkouts, preserving commits, logs and selected captures. Check remaining space before parallel capture or full clean builds. Keep incremental builds disabled for short checks and retain log paths in the handoff.
+
 | Track | Verified result | Remaining native work |
 | --- | --- | --- |
 | M5 rendering | `3dd392a` bypasses covered lower layers only after checking the exact alpha region in the immutable source frame. The fallback retains normal source-over order. Independent QA passed 76 tests. | Normal-image framebuffer handoff and Ring 3 compositor, shared surfaces and authorized input. |
