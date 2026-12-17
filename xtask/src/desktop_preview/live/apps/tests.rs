@@ -234,6 +234,74 @@ fn rendered_files_tabs_route_clicks_only_to_visible_app_controls() -> crate::Res
 }
 
 #[test]
+fn files_rejects_stale_close_and_tab_switch_before_repainting() -> crate::Result {
+    let mut session = Session::new(Mode::Light, false)?;
+    let mut renderer = Renderer::new()?;
+    session.launch(App::Files)?;
+    for _ in 0..2 {
+        renderer.frame(&mut session)?;
+        let (x, y) = files_button_point(&mut session, FILE_TAB_NEW);
+        session.event(Event::Down(x, y))?;
+    }
+    assert_eq!(session.apps.files.active_tab, 2);
+
+    renderer.frame(&mut session)?;
+    let (x, y) = files_button_point(&mut session, FILE_TAB_CLOSE);
+    session.event(Event::Down(x, y))?;
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.active_tab, 1);
+    assert_eq!(session.apps.files.tabs.iter().flatten().count(), 2);
+
+    renderer.frame(&mut session)?;
+    let (previous_x, previous_y) = files_button_point(&mut session, FILE_TAB_SELECT + 1);
+    let (x, y) = files_button_point(&mut session, FILE_TAB_NEW);
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.active_tab, 2);
+    session.event(Event::Down(previous_x, previous_y))?;
+    assert_eq!(session.apps.files.active_tab, 2);
+
+    renderer.frame(&mut session)?;
+    let (x, y) = files_button_point(&mut session, FILE_TAB_SELECT + 2);
+    session.event(Event::Down(previous_x, previous_y))?;
+    assert_eq!(session.apps.files.active_tab, 1);
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.active_tab, 1);
+
+    renderer.frame(&mut session)?;
+    let (x, y) = files_button_point(&mut session, FILE_TAB_SELECT + 2);
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.active_tab, 2);
+    Ok(())
+}
+
+#[test]
+fn files_keyboard_transitions_retire_the_previous_pointer_targets() -> crate::Result {
+    let mut session = Session::new(Mode::Light, false)?;
+    let mut renderer = Renderer::new()?;
+    session.launch(App::Files)?;
+    session.event(Event::DownKey)?;
+    renderer.frame(&mut session)?;
+    let (x, y) = files_button_point(&mut session, FILE_TAB_NEW);
+
+    session.event(Event::Enter)?;
+    assert_eq!(
+        session.apps.files.history().current().as_str(),
+        "/Documents"
+    );
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.tabs.iter().flatten().count(), 1);
+
+    renderer.frame(&mut session)?;
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.tabs.iter().flatten().count(), 2);
+    assert_eq!(
+        session.apps.files.history().current().as_str(),
+        "/Documents"
+    );
+    Ok(())
+}
+
+#[test]
 fn files_keys_select_visible_identities_before_explicit_open_and_restore_history() -> crate::Result
 {
     let mut apps = Apps::new()?;
