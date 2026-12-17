@@ -84,6 +84,7 @@ def main():
 
             latest = signed(2)
             older = signed(1)
+            newer = signed(3)
             private.unlink()
         finally:
             os.umask(previous_umask)
@@ -101,6 +102,23 @@ def main():
             else:
                 assert result.returncode != 0 and expected in result.stderr, result.stderr
 
+        def offer(package="reader", version="1.0.0", signed_files=latest,
+                  now=105, pinned_repo=repo, expected=None):
+            statement, envelope = signed_files
+            result = subprocess.run(
+                [tool, "offer", flock, store, openssl, pinned_repo.hex(), "stable",
+                 key_id.hex(), public, str(now), "30", "30", statement, index, envelope,
+                 package, "user", version, "stable", manifest],
+                capture_output=True, text=True,
+            )
+            if expected is None:
+                assert result.returncode == 0, result.stderr
+                return result.stdout.strip()
+            assert result.returncode != 0 and expected in result.stderr, result.stderr
+            assert not result.stdout, result.stdout
+
+        offer(expected="no durable checkpoint")
+        assert not list(store.iterdir())
         activate("resume", expected="no checkpoint to resume")
         activate("bootstrap", now=99, expected="NotYetValid")
         activate("bootstrap", now=130, expected="Expired")
@@ -127,12 +145,35 @@ def main():
         activate("bootstrap", expected="checkpoint changed")
         activate("resume")
         activate("resume", signed_files=older, expected="Rollback")
+        (record,) = store.iterdir()
+        previous_bytes = record.read_bytes()
+        before = record.stat()
+        answers = [offer(), offer(version="0.9.0"), offer(package="missing")]
+        assert answers == [
+            "Catalogue sequence 2: available reader 1.0.0 (stable)",
+            "Catalogue sequence 2: incompatible reader 1.0.0 (stable)",
+            "Catalogue sequence 2: absent missing",
+        ], answers
+        offer(signed_files=newer, expected="not the current durable checkpoint")
+        offer(signed_files=older, expected="not the current durable checkpoint")
+        offer(now=130, expected="Expired")
+        offer(pinned_repo=bytes(32), expected="pinned repository or channel")
+        manifest.write_bytes(manifest_data.replace(b"title\tReader", b"title\tViewer"))
+        offer(expected="Digest")
+        manifest.write_bytes(manifest_data)
         envelope.write_bytes(forged_envelope)
         manifest.unlink()
         activate("resume", expected="signature verification failed")
+        offer(expected="signature verification failed")
         saved = subprocess.check_output([tool, "read", flock, store, repo.hex(), "stable"])
         assert saved == latest[0].read_bytes()
-        assert len(list(store.iterdir())) == 1
+        assert list(store.iterdir()) == [record]
+        after = record.stat()
+        assert (before.st_ino, before.st_mtime_ns, before.st_ctime_ns) == (
+            after.st_ino, after.st_mtime_ns, after.st_ctime_ns
+        )
+        assert record.read_bytes() == previous_bytes
+    print(*answers, sep="\n")
     print("Signed catalogue activated; bootstrap/resume, scope, clock, tampering and rollback checks passed")
 
 

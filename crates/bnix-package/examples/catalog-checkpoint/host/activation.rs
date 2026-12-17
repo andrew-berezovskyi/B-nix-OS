@@ -1,20 +1,30 @@
 use std::{env, ffi::OsString, path::Path};
 
 use bnix_package::{
-    MAX_BYTES, Manifest,
+    Architecture, MAX_BYTES, Manifest, Scope as InstallScope, Version,
     catalog_index::{MAX_INDEX_BYTES, Releases},
     catalog_signature::{self, Algorithm, ENVELOPE_BYTES, Envelope, SignedEvidence},
+    catalog_snapshot::{BrowseRelease, Snapshot},
     catalog_trust::{Baseline, Checkpoint, Evidence, Policy, STATEMENT_BYTES, Scope},
+    installed_graph::Target,
+    update::Channel,
 };
 use core::num::NonZeroU64;
 
 use super::{Result, crypto, provider::Store};
 
-pub(super) const USAGE: &str = "usage: catalog-checkpoint activate FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY bootstrap|resume STATEMENT INDEX ENVELOPE [RELEASE_CHANNEL MANIFEST]...";
+const ACTIVATE_USAGE: &str = "usage: catalog-checkpoint activate FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY bootstrap|resume STATEMENT INDEX ENVELOPE [RELEASE_CHANNEL MANIFEST]...";
+const OFFER_USAGE: &str = "usage: catalog-checkpoint offer FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE PACKAGE_ID user|system OS_VERSION [RELEASE_CHANNEL MANIFEST]...";
 const MAX_RELEASES: usize = 128;
-pub(super) const MAX_ARGUMENTS: usize = 1 + 14 + 2 * MAX_RELEASES;
+pub(super) const MAX_ARGUMENTS: usize = 1 + 16 + 2 * MAX_RELEASES;
 
-pub(super) fn run(args: &[OsString]) -> Result<()> {
+enum Operation<'a> {
+    Activate(&'a OsString),
+    Offer { id: &'a str, target: Target },
+}
+
+pub(super) fn run(args: &[OsString], offer: bool) -> Result<()> {
+    let usage = if offer { OFFER_USAGE } else { ACTIVATE_USAGE };
     let [
         flock,
         directory,
@@ -26,14 +36,50 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
         now,
         max_age,
         max_validity,
-        mode,
-        statement,
-        index,
-        envelope,
-        release_args @ ..,
+        operation_args @ ..,
     ] = args
     else {
-        return Err(USAGE.into());
+        return Err(usage.into());
+    };
+    let (operation, statement, index, envelope, release_args) = match operation_args {
+        [
+            statement,
+            index,
+            envelope,
+            id,
+            scope,
+            version,
+            release_args @ ..,
+        ] if offer => {
+            let target = Target {
+                scope: match scope.to_str() {
+                    Some("user") => InstallScope::User,
+                    Some("system") => InstallScope::System,
+                    _ => return Err("installation scope must be user or system".into()),
+                },
+                architecture: Architecture::X86_64,
+                os: version
+                    .to_str()
+                    .and_then(Version::parse)
+                    .ok_or("expected target OS version")?,
+            };
+            let id = id.to_str().ok_or("expected a UTF-8 package ID")?;
+            (
+                Operation::Offer { id, target },
+                statement,
+                index,
+                envelope,
+                release_args,
+            )
+        }
+        [mode, statement, index, envelope, release_args @ ..] if !offer => (
+            Operation::Activate(mode),
+            statement,
+            index,
+            envelope,
+            release_args,
+        ),
+        _ => return Err(usage.into()),
     };
     if release_args.len() % 2 != 0 || release_args.len() / 2 > MAX_RELEASES {
         return Err("supply at most 128 release channel and manifest pairs".into());
@@ -92,10 +138,13 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
         .collect::<std::result::Result<_, _>>()?;
 
     let store = Store::open(Path::new(directory), Path::new(flock))?;
-    let baseline = match mode.to_str() {
-        Some("bootstrap") => Baseline::Bootstrap,
-        Some("resume") => Baseline::Resume(store.current(scope)?.ok_or("no checkpoint to resume")?),
-        _ => return Err("select bootstrap or resume explicitly".into()),
+    let baseline = match operation {
+        Operation::Activate(mode) if mode == "bootstrap" => Baseline::Bootstrap,
+        Operation::Activate(mode) if mode == "resume" => {
+            Baseline::Resume(store.current(scope)?.ok_or("no checkpoint to resume")?)
+        }
+        Operation::Activate(_) => return Err("select bootstrap or resume explicitly".into()),
+        Operation::Offer { .. } => Baseline::Resume(checkpoint),
     };
 
     let mut digest_error = None;
@@ -135,6 +184,22 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
         return Err(error);
     }
     let pending = prepared.map_err(|error| format!("catalogue rejected: {error:?}"))?;
+    if let Operation::Offer { id, target } = operation {
+        let output = store.with_durable_checkpoint(checkpoint, |durable| {
+            let mut active = pending
+                .activate(now, |previous, candidate| {
+                    previous == Some(durable) && candidate == durable
+                })
+                .map_err(|error| format!("catalogue acknowledgement rejected: {error:?}"))?;
+            active
+                .with_snapshot(now, Some(durable), |snapshot| {
+                    browse(snapshot, id, target, scope.channel)
+                })
+                .map_err(|error| format!("catalogue query rejected: {error:?}"))?
+        })??;
+        println!("Catalogue sequence {}: {output}", checkpoint.sequence);
+        return Ok(());
+    }
     let mut persistence = None;
     let active = pending.activate(now, |expected, candidate| {
         let result = store.compare_and_persist(scope, expected, candidate);
@@ -153,6 +218,30 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
         active.checkpoint().sequence
     );
     Ok(())
+}
+
+fn browse(snapshot: &Snapshot<'_>, id: &str, target: Target, channel: Channel) -> Result<String> {
+    let session = snapshot
+        .session(&[], target, channel)
+        .map_err(|error| format!("invalid catalogue target: {error:?}"))?;
+    let offer = session
+        .browse_offer(id)
+        .map_err(|error| format!("invalid catalogue query: {error:?}"))?;
+    let (status, manifest, channel) = match offer.release {
+        BrowseRelease::Available { manifest, channel } => ("available", manifest, channel),
+        BrowseRelease::Incompatible { manifest, channel } => ("incompatible", manifest, channel),
+        BrowseRelease::Absent => return Ok(format!("absent {id}")),
+    };
+    let Version(major, minor, patch) = manifest.version;
+    let channel = match channel {
+        Channel::Stable => "stable",
+        Channel::Beta => "beta",
+        Channel::Development => "development",
+    };
+    Ok(format!(
+        "{status} {} {major}.{minor}.{patch} ({channel})",
+        manifest.id
+    ))
 }
 
 fn seconds(input: &OsString) -> Result<u64> {

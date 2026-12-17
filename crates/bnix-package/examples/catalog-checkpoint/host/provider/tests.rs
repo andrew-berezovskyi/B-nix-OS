@@ -198,6 +198,32 @@ fn competing_calls_share_the_directory_lock_and_only_one_matches() -> io::Result
 
 #[test]
 #[ignore = "requires explicitly selected util-linux flock and a local Linux filesystem"]
+fn exact_read_only_query_holds_the_directory_lock_through_its_callback() -> io::Result<()> {
+    let scratch = Scratch::fresh();
+    let store = scratch.store();
+    let original = checkpoint(1);
+    assert!(store.compare_and_persist(SCOPE, None, original)?);
+
+    let competing_lock = || {
+        let descriptor = File::open(store.anchor())?;
+        Command::new(&store.flock)
+            .env_clear()
+            .args(["-x", "-n", "-E", "77", "0"])
+            .stdin(Stdio::from(descriptor))
+            .status()
+    };
+    let result = store.with_durable_checkpoint(original, |current| {
+        assert_eq!(current, original);
+        competing_lock()
+    })??;
+    assert_eq!(result.code(), Some(77));
+    assert!(competing_lock()?.success());
+    assert_eq!(store.current(SCOPE)?, Some(original));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires explicitly selected util-linux flock and a local Linux filesystem"]
 fn an_open_store_keeps_checkpoint_io_on_the_original_directory_inode() -> io::Result<()> {
     let scratch = Scratch::fresh();
     let path = scratch.0.join("trusted");

@@ -30,7 +30,27 @@ Use `bootstrap` only after authorized first enrollment. It requires an absent ch
 
 The final arguments are up to 128 release-channel and original-manifest path pairs in exact index order. An empty index requires no pairs. The command checks the original statement signature, index digest and coverage channel, every original manifest and its digest, expiry and rollback, and reports acceptance only after the checkpoint provider confirms durability. `UTC_SECONDS` is caller-supplied UTC for this operation. For production, a trusted service must obtain the time from its clock provider and enforce the pinned key and policy. This command activates catalogue metadata. It performs no package installation.
 
-After building the examples, an opt-in local end-to-end check makes an ephemeral external signing key, verifies the signed fixture, and exercises scope, time, tampering, bootstrap/resume, and rollback rejection. Its only generated files are in a fresh temporary directory.
+## Query the authenticated current catalogue
+
+The `offer` command repeats signature, expiry, index, and original-manifest
+verification for the supplied catalogue. It requires that exact checkpoint to
+already be current. The provider holds its anchored directory lock while
+confirming checkpoint durability and choosing the offer. The command reports
+the observed catalogue sequence and one of `available`, `incompatible`, or
+`absent` for the requested package and target OS version. Channel and scope
+come from the pinned catalogue and explicit target. The target architecture
+is x86-64. An absent result describes the supplied catalogue's admitted releases.
+The query leaves package and checkpoint contents unchanged.
+
+```sh
+cargo run --locked --offline -p bnix-package --example catalog-checkpoint -- \
+  offer /usr/bin/flock "$CHECKPOINT_DIRECTORY" /usr/bin/openssl \
+  "$REPOSITORY_HEX" stable "$KEY_ID_HEX" public.der \
+  "$UTC_SECONDS" "$MAX_AGE_SECONDS" "$MAX_VALIDITY_SECONDS" \
+  statement.bin repo.index envelope.bin reader user 1.0.0 stable reader.manifest
+```
+
+After building the examples, an opt-in local end-to-end check makes an ephemeral external signing key, verifies the signed fixture, and exercises scope, time, tampering, bootstrap/resume, rollback, and the authenticated offer query. Its only generated files are in a fresh temporary directory.
 
 ```sh
 cargo build --locked --offline -p bnix-package --example catalog-checkpoint --example catalog-envelope
