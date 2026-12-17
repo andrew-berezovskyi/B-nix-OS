@@ -2,6 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod animation;
 pub mod damage;
 pub mod presentation;
 pub mod scale;
