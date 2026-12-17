@@ -1,19 +1,21 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Version 1 of the portable Settings preference record.
+//! Portable Settings preference records.
 //!
 //! The 16-byte record contains the `BNXP` magic, a u16 version and a u16
-//! total length, theme and locale bytes, one flags byte and one reserved
-//! zero byte, then the scale numerator and denominator as u16 values.
+//! total length, theme and locale bytes, a flags byte, a window control
+//! side byte, then the scale numerator and denominator as u16 values.
 //! All multibyte fields use little endian. Flag bit 0 means reduced motion.
+//! Version 1 reserved the side byte as zero and implied right-side controls.
 
 pub mod edit;
 pub mod panel;
 pub mod search;
 
 const MAGIC: [u8; 4] = *b"BNXP";
-const VERSION: u16 = 1;
+const LEGACY_VERSION: u16 = 1;
+const VERSION: u16 = 2;
 pub const RECORD_BYTES: usize = 16;
 pub const MAX_SCALE_COMPONENT: u16 = 1024;
 const REDUCED_MOTION: u8 = 1;
@@ -31,6 +33,13 @@ pub enum Theme {
 pub enum Locale {
     English = 0,
     Ukrainian = 1,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum WindowControls {
+    Right = 0,
+    Left = 1,
 }
 
 /// Reduced rational scale from 1/2 through 4/1 inclusive.
@@ -86,6 +95,7 @@ pub enum Error {
     Reserved,
     Theme,
     Locale,
+    WindowControls,
     Scale,
 }
 
@@ -95,6 +105,7 @@ pub struct Preferences {
     pub locale: Locale,
     pub scale: Scale,
     pub reduced_motion: bool,
+    pub window_controls: WindowControls,
 }
 
 impl Default for Preferences {
@@ -104,6 +115,7 @@ impl Default for Preferences {
             locale: Locale::English,
             scale: Scale::IDENTITY,
             reduced_motion: false,
+            window_controls: WindowControls::Right,
         }
     }
 }
@@ -121,6 +133,7 @@ impl Preferences {
         } else {
             0
         };
+        record[11] = self.window_controls as u8;
         record[12..14].copy_from_slice(&self.scale.numerator.to_le_bytes());
         record[14..16].copy_from_slice(&self.scale.denominator.to_le_bytes());
         record
@@ -133,13 +146,14 @@ impl Preferences {
         if record[..4] != MAGIC {
             return Err(Error::Magic);
         }
-        if field(record, 4) != VERSION {
+        let version = field(record, 4);
+        if version != LEGACY_VERSION && version != VERSION {
             return Err(Error::Version);
         }
         if usize::from(field(record, 6)) != RECORD_BYTES {
             return Err(Error::Length);
         }
-        if record[10] & !REDUCED_MOTION != 0 || record[11] != 0 {
+        if record[10] & !REDUCED_MOTION != 0 || (version == LEGACY_VERSION && record[11] != 0) {
             return Err(Error::Reserved);
         }
         let theme = match record[8] {
@@ -153,10 +167,16 @@ impl Preferences {
             1 => Locale::Ukrainian,
             _ => return Err(Error::Locale),
         };
+        let window_controls = match record[11] {
+            0 => WindowControls::Right,
+            1 => WindowControls::Left,
+            _ => return Err(Error::WindowControls),
+        };
         Ok(Self {
             theme,
             locale,
             reduced_motion: record[10] == REDUCED_MOTION,
+            window_controls,
             scale: Scale::new(field(record, 12), field(record, 14))?,
         })
     }

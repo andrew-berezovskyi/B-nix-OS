@@ -2,12 +2,13 @@ use super::*;
 
 #[test]
 fn default_record_has_an_independent_byte_fixture() {
-    let wire = *b"BNXP\x01\x00\x10\x00\x01\x00\x00\x00\x01\x00\x01\x00";
+    let wire = *b"BNXP\x02\x00\x10\x00\x01\x00\x00\x00\x01\x00\x01\x00";
     let expected = Preferences {
         theme: Theme::Dark,
         locale: Locale::English,
         scale: Scale::IDENTITY,
         reduced_motion: false,
+        window_controls: WindowControls::Right,
     };
     assert_eq!(Preferences::default(), expected);
     assert_eq!(expected.encode(), wire);
@@ -24,6 +25,7 @@ fn round_trip_uses_little_endian_canonical_scale_and_all_enum_values() {
                     locale,
                     scale: Scale::new(257, 256).unwrap(),
                     reduced_motion,
+                    window_controls: WindowControls::Left,
                 };
                 let mut wire = expected.encode();
                 assert_eq!(&wire[12..], &[1, 1, 0, 1]);
@@ -49,7 +51,7 @@ fn rejects_bad_length_version_magic_reserved_flags_and_values() {
         (8, 3, Error::Theme),
         (9, 2, Error::Locale),
         (10, 2, Error::Reserved),
-        (11, 1, Error::Reserved),
+        (11, 2, Error::WindowControls),
         (12, 0, Error::Scale),
         (14, 0, Error::Scale),
     ] {
@@ -57,6 +59,20 @@ fn rejects_bad_length_version_magic_reserved_flags_and_values() {
         bad[index] = byte;
         assert_eq!(Preferences::decode(&bad), Err(expected));
     }
+}
+
+#[test]
+fn reads_legacy_records_as_right_and_preserves_all_prior_choices_on_upgrade() {
+    let mut legacy = *b"BNXP\x01\x00\x10\x00\x00\x01\x01\x00\x03\x00\x02\x00";
+    let preferences = Preferences::decode(&legacy).unwrap();
+    assert_eq!(preferences.theme, Theme::Light);
+    assert_eq!(preferences.locale, Locale::Ukrainian);
+    assert_eq!(preferences.scale.ratio(), (3, 2));
+    assert!(preferences.reduced_motion);
+    assert_eq!(preferences.window_controls, WindowControls::Right);
+    assert_eq!(preferences.encode()[4], 2);
+    legacy[11] = 1;
+    assert_eq!(Preferences::decode(&legacy), Err(Error::Reserved));
 }
 
 #[test]

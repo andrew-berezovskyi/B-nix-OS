@@ -70,7 +70,7 @@ impl EditSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Locale, Scale, Theme};
+    use crate::{Locale, Scale, Theme, WindowControls};
 
     fn edited() -> Preferences {
         Preferences {
@@ -78,6 +78,7 @@ mod tests {
             locale: Locale::Ukrainian,
             scale: Scale::new(5, 4).unwrap(),
             reduced_motion: true,
+            window_controls: WindowControls::Left,
         }
     }
 
@@ -94,7 +95,7 @@ mod tests {
     fn imports_transactionally_and_submits_canonical_wire_bytes() {
         let original = Preferences::default();
         let mut session = EditSession::new(original);
-        let expected = *b"BNXP\x01\x00\x10\x00\x00\x01\x01\x00\x05\x00\x04\x00";
+        let expected = *b"BNXP\x02\x00\x10\x00\x00\x01\x01\x01\x05\x00\x04\x00";
         let mut wire = expected;
         wire[12] = 10;
         wire[14] = 8;
@@ -103,7 +104,7 @@ mod tests {
         assert_eq!(session.draft(), edited());
         assert!(session.is_modified());
 
-        wire[11] = 1;
+        wire[10] = 2;
         assert_eq!(session.import_draft(&wire), Err(Error::Reserved));
         assert_eq!(session.applied(), original);
         assert_eq!(session.draft(), edited());

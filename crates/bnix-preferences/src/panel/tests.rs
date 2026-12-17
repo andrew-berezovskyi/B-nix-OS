@@ -74,12 +74,35 @@ fn scale_moves_to_strictly_adjacent_presets_and_stops_at_endpoints() {
 }
 
 #[test]
+fn window_controls_survive_reload_only_after_acknowledged_apply() {
+    let mut panel = Panel::new(Preferences::default());
+    panel.set_window_controls(WindowControls::Left);
+    panel.focus(Row::Apply);
+    assert_eq!(
+        panel.handle(Input::Activate, |_| Err("storage unavailable")),
+        Err("storage unavailable")
+    );
+    assert_eq!(panel.applied().window_controls, WindowControls::Right);
+    assert_eq!(panel.draft().window_controls, WindowControls::Left);
+
+    let mut saved = None;
+    let applied = panel.handle(Input::Activate, |bytes| {
+        saved = Some(*bytes);
+        Ok::<_, core::convert::Infallible>(())
+    });
+    assert_eq!(applied, Ok(Effect::Applied));
+    let reloaded = Preferences::decode(&saved.unwrap()).unwrap();
+    assert_eq!(reloaded, panel.applied());
+    assert_eq!(reloaded.window_controls, WindowControls::Left);
+}
+
+#[test]
 fn apply_submits_canonical_bytes_and_failure_keeps_focus_and_retryable_draft() {
     let original = Preferences::default();
     let mut panel = Panel::new(original);
     local(&mut panel, Input::Decrease);
     panel.focus(Row::Apply);
-    let expected = *b"BNXP\x01\x00\x10\x00\x00\x00\x00\x00\x01\x00\x01\x00";
+    let expected = *b"BNXP\x02\x00\x10\x00\x00\x00\x00\x00\x01\x00\x01\x00";
     assert_eq!(
         panel.handle(Input::Activate, |record| {
             assert_eq!(record, &expected);

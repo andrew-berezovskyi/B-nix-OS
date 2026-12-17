@@ -1,7 +1,7 @@
 //! Keyboard state for the portable Settings panel.
 
 use crate::edit::{ApplyOutcome, EditSession};
-use crate::{Locale, Preferences, RECORD_BYTES, Scale, Theme};
+use crate::{Locale, Preferences, RECORD_BYTES, Scale, Theme, WindowControls};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(usize)]
@@ -75,6 +75,14 @@ impl Panel {
 
     pub fn focus(&mut self, row: Row) {
         self.focus = row as usize;
+    }
+
+    /// Stage the choice from the window appearance controls. Persistence
+    /// follows the same explicit Apply flow as the other settings.
+    pub fn set_window_controls(&mut self, side: WindowControls) {
+        let mut draft = self.session.draft();
+        draft.window_controls = side;
+        self.session.set_draft(draft);
     }
 
     /// Apply invokes the authorized caller only on explicit activation with
