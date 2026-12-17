@@ -1,0 +1,211 @@
+//! Offline handoff from a confirmed installer plan to an authorized service.
+
+use core::num::NonZeroU128;
+
+use crate::{Fixture, Model, Plan, Screen};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    Revalidate,
+    Execute,
+    Cancel,
+}
+
+/// A response key for one operation, approved fixture, phase, and optional lease.
+/// The service authenticates the sender independently.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ticket {
+    operation: NonZeroU128,
+    fixture: Fixture,
+    phase: Phase,
+    lease: Option<NonZeroU128>,
+}
+
+impl Ticket {
+    pub const fn operation(self) -> NonZeroU128 {
+        self.operation
+    }
+    pub const fn fixture(self) -> Fixture {
+        self.fixture
+    }
+    pub const fn phase(self) -> Phase {
+        self.phase
+    }
+    pub const fn lease(self) -> Option<NonZeroU128> {
+        self.lease
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Revalidation {
+    Denied,
+    Granted {
+        observed: Fixture,
+        lease: NonZeroU128,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecutionResult {
+    ReportedCompletion,
+    Failed,
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CancellationResult {
+    StoppedBeforeActivation,
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    TargetRejected,
+    TargetChanged,
+    CancelledBeforeDispatch,
+    ExecutorReportedCancellation,
+    ExecutorReportedCompletion,
+    ExecutorReportedFailure,
+    NeedsReview,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Status {
+    Revalidating,
+    Ready { lease: NonZeroU128 },
+    Running { lease: NonZeroU128 },
+    Cancelling { lease: NonZeroU128 },
+    Finished(Outcome),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    NoApproval,
+    WrongState,
+    StaleTicket,
+}
+
+/// Tracks confirmed planning metadata and service acknowledgements. The caller
+/// dispatches each returned ticket once, against its own authorized service.
+pub struct Coordinator<'a> {
+    operation: NonZeroU128,
+    plan: Plan<'a>,
+    state: Status,
+}
+
+impl<'a> Coordinator<'a> {
+    /// Consume a still-confirmed wizard. The authorized caller allocates an
+    /// operation ID never reused while any older receipt may be delivered.
+    pub fn begin(wizard: Model<'a>, operation: NonZeroU128) -> Result<Self, Error> {
+        if wizard.screen() != Screen::Execution {
+            return Err(Error::NoApproval);
+        }
+        let plan = wizard.plan().ok_or(Error::NoApproval)?;
+        Ok(Self {
+            operation,
+            plan,
+            state: Status::Revalidating,
+        })
+    }
+
+    pub const fn status(&self) -> Status {
+        self.state
+    }
+    pub const fn plan(&self) -> &Plan<'a> {
+        &self.plan
+    }
+
+    pub fn revalidation_ticket(&self) -> Option<Ticket> {
+        (self.state == Status::Revalidating).then(|| self.ticket(Phase::Revalidate, None))
+    }
+
+    /// Granted attests the exact fixture under a live exclusive service lease.
+    pub fn revalidate(&mut self, ticket: Ticket, result: Revalidation) -> Result<(), Error> {
+        if self.revalidation_ticket() != Some(ticket) {
+            return Err(Error::StaleTicket);
+        }
+        self.state = match result {
+            Revalidation::Granted { observed, lease } if observed == self.plan.fixture => {
+                Status::Ready { lease }
+            }
+            Revalidation::Granted { .. } => Status::Finished(Outcome::TargetChanged),
+            Revalidation::Denied => Status::Finished(Outcome::TargetRejected),
+        };
+        Ok(())
+    }
+
+    /// Issue the one execution request. The service keeps the exact lease alive
+    /// from revalidation through execution, or rejects the request.
+    pub fn start(&mut self) -> Result<Ticket, Error> {
+        let Status::Ready { lease } = self.state else {
+            return Err(Error::WrongState);
+        };
+        self.state = Status::Running { lease };
+        Ok(self.ticket(Phase::Execute, Some(lease)))
+    }
+
+    /// Cancel locally before dispatch. After dispatch, issue one cancellation
+    /// request and await an authenticated terminal receipt.
+    pub fn cancel(&mut self) -> Result<Option<Ticket>, Error> {
+        match self.state {
+            Status::Revalidating | Status::Ready { .. } => {
+                self.state = Status::Finished(Outcome::CancelledBeforeDispatch);
+                Ok(None)
+            }
+            Status::Running { lease } => {
+                self.state = Status::Cancelling { lease };
+                Ok(Some(self.ticket(Phase::Cancel, Some(lease))))
+            }
+            _ => Err(Error::WrongState),
+        }
+    }
+
+    pub fn acknowledge_execution(
+        &mut self,
+        ticket: Ticket,
+        result: ExecutionResult,
+    ) -> Result<(), Error> {
+        let (Status::Running { lease } | Status::Cancelling { lease }) = self.state else {
+            return Err(Error::StaleTicket);
+        };
+        if ticket != self.ticket(Phase::Execute, Some(lease)) {
+            return Err(Error::StaleTicket);
+        }
+        self.state = Status::Finished(match result {
+            ExecutionResult::ReportedCompletion => Outcome::ExecutorReportedCompletion,
+            ExecutionResult::Failed => Outcome::ExecutorReportedFailure,
+            ExecutionResult::Uncertain => Outcome::NeedsReview,
+        });
+        Ok(())
+    }
+
+    pub fn acknowledge_cancellation(
+        &mut self,
+        ticket: Ticket,
+        result: CancellationResult,
+    ) -> Result<(), Error> {
+        let Status::Cancelling { lease } = self.state else {
+            return Err(Error::StaleTicket);
+        };
+        if ticket != self.ticket(Phase::Cancel, Some(lease)) {
+            return Err(Error::StaleTicket);
+        }
+        self.state = Status::Finished(match result {
+            CancellationResult::StoppedBeforeActivation => Outcome::ExecutorReportedCancellation,
+            CancellationResult::Uncertain => Outcome::NeedsReview,
+        });
+        Ok(())
+    }
+
+    const fn ticket(&self, phase: Phase, lease: Option<NonZeroU128>) -> Ticket {
+        Ticket {
+            operation: self.operation,
+            fixture: self.plan.fixture,
+            phase,
+            lease,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
