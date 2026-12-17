@@ -136,6 +136,10 @@ impl ShellLayout {
         })
     }
 
+    pub(crate) const fn output_height(&self) -> u32 {
+        self.extent.height
+    }
+
     pub const fn panel(&self) -> Coverage {
         self.panel
     }

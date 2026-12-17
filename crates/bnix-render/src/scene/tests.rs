@@ -435,3 +435,200 @@ fn old_scene_remains_renderable_until_a_replacement_resize_frame_arrives() {
     expected[start..start + 4].copy_from_slice(&[84, 30, 9, 0]);
     assert_eq!(target, expected);
 }
+
+#[test]
+fn shell_repaint_preserves_damage_boundaries_and_menu_occludes_dock_art() {
+    use super::shell::{Art, Palette, Selection, Shell};
+    use crate::{
+        scale::Extent,
+        shell_layout::{Hit, Items, ShellLayout},
+    };
+
+    const WIDTH: u32 = 128;
+    const HEIGHT: u32 = 132;
+    const PITCH: usize = WIDTH as usize * 4 + 1;
+    const BYTES: usize = PITCH * HEIGHT as usize;
+    let layout = Layout::new(WIDTH, HEIGHT, PITCH, PixelFormat::Rgba8888).unwrap();
+    let mut scene = Scene::new(layout, [1, 2, 3]).unwrap();
+    let under_panel = scene.windows().insert(bounds(14, 4)).unwrap();
+    let windows = [Layer {
+        window: under_panel,
+        surface: frame(&BASE),
+    }];
+    let mut scratch = [0xa5; BYTES];
+    let mut target = [0x5a; BYTES];
+    let palette = Palette {
+        panel: [4, 5, 6],
+        dock: [7, 8, 9],
+        menu: [10, 11, 12],
+        selected: [13, 14, 15],
+    };
+    let extent = Extent {
+        width: WIDTH,
+        height: HEIGHT,
+    };
+    let items = Items {
+        apps: 1,
+        status: 1,
+        clock_width: 20,
+        ..Items::default()
+    };
+    let closed = ShellLayout::new(extent, items).unwrap();
+    let selection = Selection {
+        app: Some(0),
+        ..Selection::default()
+    };
+    let icon_layout = Layout::new(1, 1, 4, PixelFormat::Rgba8888).unwrap();
+    let app = Surface::new(icon_layout, &[20, 21, 22, 255]).unwrap();
+    let status = Surface::new(icon_layout, &[0, 0, 32, 128]).unwrap();
+    let artwork = [
+        Art {
+            slot: Hit::DockApp(0),
+            frame: app,
+        },
+        Art {
+            slot: Hit::Status(0),
+            frame: status,
+        },
+    ];
+    scene
+        .set_shell(Some(Shell::new(closed, palette, selection).unwrap()))
+        .unwrap();
+
+    let paint = |scene: &mut Scene, target: &mut [u8], scratch: &mut [u8]| {
+        let mut output = OutputBuffer::new(WIDTH, HEIGHT, PITCH, format(), target).unwrap();
+        let mut scratch = SurfaceMut::new(layout, scratch).unwrap();
+        scene
+            .repaint_with_shell(&windows, None, &artwork, &mut scratch, &mut output)
+            .unwrap();
+    };
+    let at = |x: usize, y: usize| y * PITCH + x * 4;
+    let pixel =
+        |target: &[u8], x, y| -> [u8; 4] { target[at(x, y)..at(x, y) + 4].try_into().unwrap() };
+    paint(&mut scene, &mut target, &mut scratch);
+    assert_eq!(pixel(&target, 15, 5), [6, 5, 4, 0]);
+    assert_eq!(pixel(&target, 91, 17), [35, 2, 2, 0]);
+    assert_eq!(pixel(&target, 39, 75), [9, 8, 7, 0]);
+    assert_eq!(pixel(&target, 63, 96), [15, 14, 13, 0]);
+    assert_eq!(pixel(&target, 63, 97), [22, 21, 20, 0]);
+
+    let untouched = at(120, 124);
+    target[untouched..untouched + 4].fill(0xc3);
+    let open = ShellLayout::new(
+        extent,
+        Items {
+            open_menu_items: 2,
+            ..items
+        },
+    )
+    .unwrap();
+    let selected_menu = Selection {
+        menu: Some(1),
+        ..selection
+    };
+    scene
+        .set_shell(Some(Shell::new(open, palette, selected_menu).unwrap()))
+        .unwrap();
+    paint(&mut scene, &mut target, &mut scratch);
+    assert_eq!(pixel(&target, 63, 97), [15, 14, 13, 0]);
+    assert_eq!(pixel(&target, 0, 36), [12, 11, 10, 0]);
+    assert_eq!(pixel(&target, 120, 124), [0xc3; 4]);
+    assert!(target.chunks_exact(PITCH).all(|row| row[PITCH - 1] == 0x5a));
+
+    let closed = ShellLayout::new(extent, items).unwrap();
+    scene
+        .set_shell(Some(Shell::new(closed, palette, selection).unwrap()))
+        .unwrap();
+    paint(&mut scene, &mut target, &mut scratch);
+    assert_eq!(pixel(&target, 63, 97), [22, 21, 20, 0]);
+    assert_eq!(pixel(&target, 0, 36), [3, 2, 1, 0]);
+    scene.set_shell(None).unwrap();
+    let mut output = OutputBuffer::new(WIDTH, HEIGHT, PITCH, format(), &mut target).unwrap();
+    let mut scratch = SurfaceMut::new(layout, &mut scratch).unwrap();
+    scene.repaint(&windows, &mut scratch, &mut output).unwrap();
+    assert_eq!(pixel(&target, 14, 4), [2, 4, 8, 0]);
+    assert_eq!(pixel(&target, 63, 97), [3, 2, 1, 0]);
+}
+
+#[test]
+fn unavailable_oversized_and_duplicate_shell_art_fails_before_damage_is_consumed() {
+    use super::shell::{Art, Error, Palette, Selection, Shell};
+    use crate::{
+        scale::Extent,
+        shell_layout::{Hit, Items, ShellLayout},
+    };
+
+    let scene_layout = Layout::new(64, 82, 256, PixelFormat::Rgba8888).unwrap();
+    let mut scene = Scene::new(scene_layout, BG).unwrap();
+    let extent = Extent {
+        width: 64,
+        height: 82,
+    };
+    let layout = ShellLayout::new(extent, Items::default()).unwrap();
+    let palette = Palette {
+        panel: BG,
+        dock: BG,
+        menu: BG,
+        selected: BG,
+    };
+    assert!(matches!(
+        Shell::new(
+            layout,
+            palette,
+            Selection {
+                app: Some(0),
+                ..Selection::default()
+            }
+        ),
+        Err(Error::Unavailable(Hit::DockApp(0)))
+    ));
+    let layout = ShellLayout::new(extent, Items::default()).unwrap();
+    scene
+        .set_shell(Some(
+            Shell::new(layout, palette, Selection::default()).unwrap(),
+        ))
+        .unwrap();
+    let mut target_bytes = [0x5a; 64 * 82 * 4];
+    let mut scratch_bytes = [0xa5; 64 * 82 * 4];
+    let mut output = OutputBuffer::new(64, 82, 256, format(), &mut target_bytes).unwrap();
+    let mut scratch = SurfaceMut::new(scene_layout, &mut scratch_bytes).unwrap();
+    let icon = frame(&BASE);
+    let wrong_slot = [Art {
+        slot: Hit::Status(0),
+        frame: icon,
+    }];
+    assert_eq!(
+        scene.repaint_with_shell(&[], None, &wrong_slot, &mut scratch, &mut output),
+        Err(SceneError::Shell(Error::Unavailable(Hit::Status(0))))
+    );
+    let large = Surface::new(
+        Layout::new(37, 1, 148, PixelFormat::Rgba8888).unwrap(),
+        &[0; 148],
+    )
+    .unwrap();
+    let oversized = [Art {
+        slot: Hit::SystemMenu,
+        frame: large,
+    }];
+    assert_eq!(
+        scene.repaint_with_shell(&[], None, &oversized, &mut scratch, &mut output),
+        Err(SceneError::Shell(Error::ArtGeometry(Hit::SystemMenu)))
+    );
+    let duplicate = [
+        Art {
+            slot: Hit::SystemMenu,
+            frame: icon,
+        },
+        Art {
+            slot: Hit::SystemMenu,
+            frame: icon,
+        },
+    ];
+    assert_eq!(
+        scene.repaint_with_shell(&[], None, &duplicate, &mut scratch, &mut output),
+        Err(SceneError::Shell(Error::Duplicate(Hit::SystemMenu)))
+    );
+    assert_eq!(target_bytes, [0x5a; 64 * 82 * 4]);
+    assert_eq!(scratch_bytes, [0xa5; 64 * 82 * 4]);
+    assert_eq!(scene.windows().damage().len(), 1);
+}
