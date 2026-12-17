@@ -6,7 +6,7 @@ use core::ptr::{addr_of, read_volatile};
 
 use bnix_memory::FRAME_BYTES;
 
-mod framebuffer;
+pub(crate) mod framebuffer;
 #[cfg(feature = "vm-test")]
 mod memory_map_policy;
 pub(crate) mod mp;

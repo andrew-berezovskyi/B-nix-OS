@@ -76,7 +76,7 @@ pub(super) fn test_rejections(profile: Profile) -> Result {
         vec![0; MAX_BYTES + 1],
     ];
     for ((case, _), archive) in REJECTIONS.into_iter().zip(archives) {
-        let iso = image_with_archive(&kernel, &output.join(case), &archive)?;
+        let iso = image_with_archive(&kernel, &output.join(case), &archive, None)?;
         test_case(profile, &iso, case, 1, true, 256)?;
     }
     Ok(())

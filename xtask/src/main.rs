@@ -54,6 +54,7 @@ fn dispatch() -> Result {
             vm::test_pci_hotplug()?;
             vm::test_pci_assign()?;
             vm::test_scoped_mmio()?;
+            vm::test_display()?;
             vm::test_virtio_mmio()?;
             vm::test_virtio_read()?;
             vm::test_virtio_gpt()?;
@@ -138,6 +139,7 @@ fn dispatch() -> Result {
         ["test", "--suite", "virtio-replacement"] => vm::test_virtio_replacement(),
         ["test", "--suite", "virtio-file"] => vm::test_virtio_file(),
         ["test", "--suite", "scoped-mmio"] => vm::test_scoped_mmio(),
+        ["test", "--suite", "display"] => vm::test_display(),
         ["test", "--suite", "shell"] => vm::test_shell(),
         ["test", "--suite", "scheduler"] => vm::test_scheduler(),
         ["test", "--suite", "wakeup"] => vm::test_wakeup(),

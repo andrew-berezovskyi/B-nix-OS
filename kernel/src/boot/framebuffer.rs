@@ -34,6 +34,10 @@ static FRAMEBUFFER: Request<Response> =
 
 pub struct Framebuffer {
     address: usize,
+    #[cfg(feature = "vm-test")]
+    pub(crate) pages: Option<core::ops::Range<u64>>,
+    #[cfg(feature = "vm-test")]
+    pub(crate) page_offset: u64,
     pub width: usize,
     pub height: usize,
     pitch: usize,
@@ -41,6 +45,11 @@ pub struct Framebuffer {
 }
 
 impl Framebuffer {
+    #[cfg(feature = "vm-test")]
+    pub(crate) fn diagnostic_pixel(&self) -> u32 {
+        (0xaa << self.shifts[0]) | (0xb4 << self.shifts[1]) | (0xa0 << self.shifts[2])
+    }
+
     pub fn draw_boot_indicator(&self) {
         let width = self.width.min(192);
         let height = self.height.min(12);
@@ -67,9 +76,12 @@ pub(super) fn from_handoff(map: MemoryMap, hhdm: u64) -> Result<Option<Framebuff
     };
     if response.revision > 1
         || response.count > 16
-        || !valid_pointer(response.entries, response.count as usize)
+        || (response.count != 0 && !valid_pointer(response.entries, response.count as usize))
     {
         return Err("invalid framebuffer response");
+    }
+    if response.count == 0 {
+        return Ok(None);
     }
     // SAFETY: Limine provides an array of response.count pointers.
     let pointer = unsafe { response.entries.read() };
@@ -135,6 +147,18 @@ pub(super) fn from_handoff(map: MemoryMap, hhdm: u64) -> Result<Option<Framebuff
         {
             return Ok(Some(Framebuffer {
                 address: address as usize,
+                #[cfg(feature = "vm-test")]
+                pages: {
+                    use bnix_memory::FRAME_BYTES;
+                    let start = base & !(FRAME_BYTES - 1);
+                    end.checked_next_multiple_of(FRAME_BYTES)
+                        .filter(|&limit| {
+                            start >= region.base && limit <= region.base + region.length
+                        })
+                        .map(|limit| start..limit)
+                },
+                #[cfg(feature = "vm-test")]
+                page_offset: base % bnix_memory::FRAME_BYTES,
                 width: descriptor.width as usize,
                 height: descriptor.height as usize,
                 pitch: descriptor.pitch as usize,
