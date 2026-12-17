@@ -192,3 +192,167 @@ fn rejects_unknown_index_version_and_noncanonical_line_endings() {
         );
     }
 }
+
+#[test]
+fn encodes_canonical_index_bytes_and_binds_numeric_order() {
+    let low = core::str::from_utf8(PACKAGE)
+        .unwrap()
+        .replace("version\t1.0.0", "version\t9.0.0");
+    let high = core::str::from_utf8(PACKAGE)
+        .unwrap()
+        .replace("version\t1.0.0", "version\t10.0.0");
+    let originals = [low.as_bytes(), high.as_bytes()];
+    let manifests = originals.map(|bytes| Manifest::parse(bytes).unwrap());
+    let channels = [Channel::Stable, Channel::Beta];
+    let releases = || Releases {
+        manifests: &manifests,
+        original: &originals,
+        channels: &channels,
+    };
+    let expected = format!(
+        "BNIX-CATALOG\t1\tbeta\tpartial\nrelease\treader\t9.0.0\tstable\t{}\t{}\nrelease\treader\t10.0.0\tbeta\t{}\t{}\n",
+        low.len(),
+        "ab".repeat(32),
+        high.len(),
+        "f0".repeat(32),
+    );
+    let mut output = [0xbb; 512];
+    let mut calls = 0;
+    let packed = encode(
+        releases(),
+        Channel::Beta,
+        Coverage::Partial,
+        &mut output,
+        |bytes| {
+            assert!(core::ptr::eq(bytes, originals[calls]));
+            calls += 1;
+            [if calls == 1 { 0xab } else { 0xf0 }; 32]
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(&output[..packed], expected.as_bytes());
+    assert!(output[packed..].iter().all(|&byte| byte == 0xbb));
+
+    let snapshot = bind(
+        &output[..packed],
+        releases(),
+        |input| core::ptr::eq(input, &output[..packed]),
+        |bytes| {
+            [if core::ptr::eq(bytes, originals[0]) {
+                0xab
+            } else {
+                0xf0
+            }; 32]
+        },
+    )
+    .unwrap();
+    let session = snapshot.session(&[], TARGET, Channel::Beta).unwrap();
+    let chosen = session
+        .browse_offer("reader")
+        .unwrap()
+        .release
+        .store_offer()
+        .unwrap();
+    assert!(core::ptr::eq(chosen.manifest, &manifests[1]));
+}
+
+#[test]
+fn malformed_release_order_shape_and_capacity_leave_output_untouched() {
+    let parsed = Manifest::parse(PACKAGE).unwrap();
+    let altered = Manifest::parse(PACKAGE).unwrap();
+    let manifests = [parsed, altered];
+    let originals = [PACKAGE, PACKAGE];
+    let channels = [Channel::Stable; 2];
+    let mut output = [0xa5; 512];
+    for (releases, expected) in [
+        (
+            Releases {
+                manifests: &manifests,
+                original: &originals,
+                channels: &channels,
+            },
+            Error::Snapshot,
+        ),
+        (
+            Releases {
+                manifests: &manifests[..1],
+                original: &originals,
+                channels: &channels,
+            },
+            Error::Shape,
+        ),
+        (
+            Releases {
+                manifests: &manifests[..1],
+                original: &[b"changed"],
+                channels: &channels[..1],
+            },
+            Error::Manifest { index: 0 },
+        ),
+    ] {
+        assert_eq!(
+            encode(
+                releases,
+                Channel::Stable,
+                Coverage::Complete,
+                &mut output,
+                |_| panic!("invalid index must not be hashed")
+            ),
+            Err(expected)
+        );
+        assert_eq!(output, [0xa5; 512]);
+    }
+    let bytes = index();
+    let needed = bytes.len();
+    let sources = || Releases {
+        manifests: &manifests[..1],
+        original: &originals[..1],
+        channels: &channels[..1],
+    };
+    assert_eq!(
+        encode(
+            sources(),
+            Channel::Stable,
+            Coverage::Complete,
+            &mut output[..needed - 1],
+            |_| panic!("short output must not be hashed")
+        ),
+        Err(Error::OutputCapacity { needed })
+    );
+    assert_eq!(output, [0xa5; 512]);
+
+    let length = encode(
+        sources(),
+        Channel::Stable,
+        Coverage::Complete,
+        &mut output[..needed],
+        |_| fixture_digest(),
+    )
+    .unwrap();
+    assert_eq!(length, needed);
+    assert_eq!(&output[..length], bytes.as_bytes());
+}
+
+#[test]
+fn empty_partial_index_encodes_without_hashing_and_binds() {
+    let mut output = [0; 64];
+    let empty = || Releases {
+        manifests: &[],
+        original: &[],
+        channels: &[],
+    };
+    let length = encode(
+        empty(),
+        Channel::Development,
+        Coverage::Partial,
+        &mut output,
+        |_| unreachable!(),
+    )
+    .unwrap();
+    assert_eq!(
+        &output[..length],
+        b"BNIX-CATALOG\t1\tdevelopment\tpartial\n"
+    );
+    assert!(bind(&output[..length], empty(), |_| true, |_| unreachable!()).is_ok());
+}

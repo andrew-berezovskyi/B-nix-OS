@@ -110,6 +110,8 @@ The service must authenticate the original index bytes before trusting any relea
 
 `bnix_package::catalog_index::bind` checks the complete manifest sequence, byte lengths and SHA-256 digests using the caller's trusted digest provider. It parses the original bytes and checks that their parsed fields match the manifest objects exposed to downstream selection. Package payload verification and authorization for installation are separate steps.
 
+`bnix_package::catalog_index::encode` writes the canonical index from the same sorted release sequence and a trusted SHA-256 provider. It validates the source and output capacity before writing, returns the number of index bytes written, and leaves the entire output untouched on failure. It produces unsigned bytes for the repository authoring service.
+
 ## Signed catalog trust statement version 1
 
 The catalog service can wrap a v1 index in the trust policy of `bnix_package::catalog_trust`. The signing input is the following fixed 98-byte statement. Offsets are zero-based. All integer fields are unsigned. Sign and authenticate all 98 original bytes in the expected catalog trust domain. The signature and any key identifiers are carried separately. The service chooses the signature algorithm and enforces repository key scope, key rotation, and revocation.
