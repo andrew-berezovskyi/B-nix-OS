@@ -177,6 +177,8 @@ The local Linux and WSL example implements the callback with an anchored private
 
 `Pending::activate` returns an `Active` catalogue with its checkpoint and freshness policy attached. Each `Active::with_snapshot` use supplies the current durable checkpoint and a fresh trusted UTC reading. An exact mismatch, a time regression, or expired evidence refuses access. The callback borrows the catalogue for that operation and cannot return a borrowed session or bound plan. The caller must serialize that use with checkpoint changes and revalidate live transaction state before changing installed packages.
 
+`BoundPlan::verify_archives` returns an immutable `VerifiedPlan` scoped to the same activated callback. An admitted plan exposes the original verified manifest and file slices in dependency order. Every non-Keep step needs its exact archive, and unexpected archives refuse admission. `check_staging_capacity` uses the storage provider's nonzero allocation unit, available bytes and explicit reserve to check all new files and the reserve with checked rounding. Old payload sizes are reported separately and give no credit toward staging. The result is a sizing decision. A future writer needs an atomic reservation, revalidation and a durable transaction before applying the plan.
+
 ### Byte vector
 
 The index bytes are `BNIX-CATALOG\t1\tbeta\tpartial\n`, with the escapes denoting a tab or LF byte. Their SHA-256 is `983c0f014c3ccf1280be3fddd6bd0de9196601f6b701b4cab02c946a2ccc169a`. The repository identity is bytes `00` through `1f` in increasing order, the channel is Beta, the sequence is 42, issuance is 1700000000, and expiry is 1700003600. The resulting 98 signing bytes are shown in hex.

@@ -154,6 +154,7 @@ fn receiver_damage_requires_exact_owner_before_decoding() {
 fn queued_receiver_damage_expires_on_replacement_and_disconnect_before_prune() {
     let mut router = InputRouter::new();
     let owner = router.attach().unwrap();
+    let auth = router.attach().unwrap();
     let mut registry = SurfaceRegistry::new();
     let original = registry
         .attach_for_receiver(&router, owner, descriptor(4))
@@ -174,6 +175,11 @@ fn queued_receiver_damage_expires_on_replacement_and_disconnect_before_prune() {
         .accept_damage_for_receiver(&router, owner, current, frame, 1)
         .unwrap();
 
+    router.lock(auth).unwrap();
+    assert_eq!(
+        registry.current_regions_for_receiver(&router, &pending),
+        Ok([SMALL_REGION].as_slice())
+    );
     router.detach(owner).unwrap();
     let replacement = router.attach().unwrap();
     assert_eq!(

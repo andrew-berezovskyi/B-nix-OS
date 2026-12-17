@@ -46,8 +46,9 @@ struct Attachment {
     cursor: CursorPreference,
 }
 
-/// Validated damage remains tied to the original attachment. Use
-/// `SurfaceRegistry::current_regions` immediately before consuming it.
+/// Validated damage remains tied to the original attachment. Recheck it
+/// with [SurfaceRegistry::current_regions] or
+/// [SurfaceRegistry::current_regions_for_receiver] immediately before use.
 pub struct AcceptedDamage {
     key: SurfaceKey,
     damage: Damage,
