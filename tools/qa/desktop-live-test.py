@@ -83,13 +83,13 @@ class Session:
         self.event(f"down {x} {y}")
         self.event("up")
 
-    def frame(self, name):
+    def frame(self, name, *, locked=False):
         png, media = self.request("GET", "/frame.png", 200)
         require(media == "image/png", f"{name}: invalid frame media type")
         rgb = decode(png)
         if self.evidence is not None:
             (self.evidence / f"{name}.png").write_bytes(png)
-        self.hashes[name] = normalized_hash(rgb)
+        self.hashes[name] = normalized_hash(rgb, locked=locked)
         return rgb
 
 
@@ -115,12 +115,18 @@ def decode(png):
     return rows
 
 
-def normalized_hash(rows):
-    # Mask only the live UTC label. Preserve the original frames as evidence.
+def normalized_hash(rows, *, locked=False):
+    # Preserve the original frames as evidence. Mask the UTC label in the
+    # top bar and, on lock frames only, the UTC clock inside the lock panel.
+    clock_rects = [(945, 8, 90, 21)]
+    if locked:
+        clock_rects.append((416 + 139, 119 + 151, 230, 69))
     stable = bytearray(rows)
-    for y in range(8, 29):
-        start = y * PITCH + 1 + 945 * 3
-        stable[start:start + 90 * 3] = bytes(90 * 3)
+    for left, top, width, height in clock_rects:
+        blank = bytes(width * 3)
+        for y in range(top, top + height):
+            start = y * PITCH + 1 + left * 3
+            stable[start:start + len(blank)] = blank
     return hashlib.sha256(stable).digest()
 
 
@@ -174,15 +180,15 @@ def replay(binary, evidence):
         require(light_level > dark_level + 150, f"Unexpected light/dark levels: {light_level}/{dark_level}")
         require(light_level == pixel(initial, 5, 100), "Light theme did not restore the desktop")
         session.event("escape")
-        session.frame("10-before-lock")
+        before_lock = session.frame("10-before-lock")
         session.click(1200, 20)
         session.click(940, 380)
         sleep(0.15)
-        session.frame("11-locked")
-        require(session.hashes["10-before-lock"] != session.hashes["11-locked"],
+        session.frame("11-locked", locked=True)
+        require(normalized_hash(before_lock, locked=True) != session.hashes["11-locked"],
                 "Lock did not replace the visible session")
         session.event("text blocked input")
-        session.frame("12-locked-after-input")
+        session.frame("12-locked-after-input", locked=True)
         require(session.hashes["11-locked"] == session.hashes["12-locked-after-input"],
                 "Application input changed the locked frame")
         session.click(600, 510)
@@ -201,7 +207,7 @@ def main():
     first = replay(binary, args.evidence / "first" if args.evidence else None)
     second = replay(binary, args.evidence / "replay" if args.evidence else None)
     require(first == second, "Desktop session frames differ on replay")
-    print("Desktop live verified (13 captures per session, identical replay outside the UTC label, 3 input rejections, drag and lock verified).")
+    print("Desktop live verified (13 captures per session, identical replay outside the UTC clock regions, 3 input rejections, drag and lock verified).")
 
 
 if __name__ == "__main__":
