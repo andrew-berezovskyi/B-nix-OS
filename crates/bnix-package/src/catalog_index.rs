@@ -71,9 +71,14 @@ pub fn bind<'a>(
         "partial" => Coverage::Partial,
         _ => return Err(Error::Header),
     };
-    let snapshot =
-        catalog_snapshot::Snapshot::for_index(manifests, channels, coverage, coverage_channel)
-            .map_err(|_| Error::Snapshot)?;
+    let snapshot = catalog_snapshot::Snapshot::for_index(
+        manifests,
+        original,
+        channels,
+        coverage,
+        coverage_channel,
+    )
+    .map_err(|_| Error::Snapshot)?;
     for (index, ((manifest, bytes), &admitted_channel)) in
         manifests.iter().zip(original).zip(channels).enumerate()
     {

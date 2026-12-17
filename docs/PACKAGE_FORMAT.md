@@ -66,6 +66,8 @@ Each file consumes exactly its declared byte length. A zero-length data file con
 
 `bnix_package::archive::encode` writes the canonical frame into a caller-owned byte buffer. The writer parses the supplied original manifest and checks exact staged paths, lengths, and SHA-256 digests with the supplied provider before making any changes to the output. The returned byte count identifies the archive prefix. Failed validation and insufficient capacity leave the buffer untouched.
 
+For a catalog-backed check, use `Session::verify_archive` inside the scoped `Active::with_snapshot` operation. The catalogue binder retains the authenticated original manifest sequence. Supply the requested package ID and numeric version explicitly. The session requires an admitted, platform-compatible indexed release and exact equality between the archive manifest bytes and that release's authenticated bytes, then verifies the ordered payload with caller-owned scratch and the trusted SHA-256 provider. This is content verification. Dependency resolution, downgrade checks, and authorization still govern installation.
+
 ## Offline dependency planning
 
 The resolver takes a catalog sorted by package ID and numeric version, explicit roots sorted by ID, a sorted snapshot of installed versions, and the current OS version. It accepts up to 128 catalog entries, 32 roots, 128 installed packages, and a traversal depth of 32. Each requested dependency must resolve to one exact catalog version. Multiple requested versions of one package, cycles, missing entries, unmet minimum OS versions, and downgrades fail the plan. Identical shared dependencies produce one step.

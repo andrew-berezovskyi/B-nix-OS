@@ -190,8 +190,10 @@ fn browsing_uninstalled_packages_ranks_compatible_admitted_versions() {
         (Channel::Beta, &catalogue[2], Channel::Beta),
         (Channel::Development, &catalogue[2], Channel::Beta),
     ] {
+        let original = sources.each_ref().map(|text| text.as_bytes());
         let snapshot =
-            Snapshot::for_index(&catalogue, &channels, Coverage::Partial, request).unwrap();
+            Snapshot::for_index(&catalogue, &original, &channels, Coverage::Partial, request)
+                .unwrap();
         let session = snapshot.session(&[], TARGET, request).unwrap();
         let offer = session.browse_offer("reader").unwrap();
         assert_eq!(offer.installed_version, None);
@@ -216,8 +218,10 @@ fn browsing_distinguishes_incompatible_absent_and_channel_excluded_offers() {
         input("reader", 7, "", "lib/reader").replace("min-os\t1.0.0", "min-os\t3.0.0"),
     ];
     let catalogue = sources.each_ref().map(parse);
+    let original = sources.each_ref().map(|text| text.as_bytes());
     let snapshot = Snapshot::for_index(
         &catalogue,
+        &original,
         &[Channel::Development, Channel::Stable, Channel::Stable],
         Coverage::Complete,
         Channel::Stable,
@@ -313,4 +317,179 @@ fn browsing_installed_versions_preserves_update_and_store_semantics() {
         updates.rows().next().unwrap().manifest,
         &catalogue[1]
     ));
+}
+
+const READER: Dependency<'static> = Dependency {
+    id: "reader",
+    version: V1,
+};
+const UNTOUCHED: StagedFile<'static> = StagedFile {
+    path: "sentinel",
+    bytes: b"sentinel",
+};
+
+fn digest_payload(bytes: &[u8]) -> [u8; 32] {
+    if bytes == b"hello reader" {
+        core::array::from_fn(|index| [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef][index % 8])
+    } else {
+        [0; 32]
+    }
+}
+
+fn packed(manifest: &str) -> std::vec::Vec<u8> {
+    let mut output = std::vec![0; 1024];
+    let written = archive::encode(
+        manifest.as_bytes(),
+        &[StagedFile {
+            path: "lib/reader",
+            bytes: b"hello reader",
+        }],
+        &mut output,
+        digest_payload,
+    )
+    .unwrap();
+    output.truncate(written);
+    output
+}
+
+#[test]
+fn indexed_session_binds_exact_manifest_before_payload_validation() {
+    use crate::catalog_index::{Releases, bind};
+
+    let raw = input("reader", 1, "", "lib/reader");
+    let catalogue = [parse(&raw)];
+    let originals = [raw.as_bytes()];
+    let channels = [Channel::Stable];
+    let index = format!(
+        "BNIX-CATALOG\t1\tstable\tcomplete\nrelease\treader\t1.0.0\tstable\t{}\t{}\n",
+        raw.len(),
+        "aa".repeat(32)
+    );
+    let snapshot = bind(
+        index.as_bytes(),
+        Releases {
+            manifests: &catalogue,
+            original: &originals,
+            channels: &channels,
+        },
+        |bytes| core::ptr::eq(bytes, index.as_bytes()),
+        |bytes| {
+            assert!(core::ptr::eq(bytes, originals[0]));
+            [0xaa; 32]
+        },
+    )
+    .unwrap();
+    let session = snapshot.session(&[], TARGET, Channel::Stable).unwrap();
+
+    let expected = packed(&raw);
+    let good = Archive::parse(&expected).unwrap();
+    let other_manifest = raw.replace("title\tSample", "title\tSubbed");
+    assert_eq!(other_manifest.len(), raw.len());
+    let substitution = packed(&other_manifest);
+    let altered = Archive::parse(&substitution).unwrap();
+    assert_eq!(
+        (altered.manifest().id, altered.manifest().version),
+        (READER.id, READER.version)
+    );
+
+    let mut scratch = [UNTOUCHED];
+    assert_eq!(
+        session
+            .verify_archive(READER, &altered, &mut scratch, |_| panic!(
+                "manifest mismatch"
+            ))
+            .err(),
+        Some(ArchiveError::ManifestMismatch)
+    );
+    assert_eq!(scratch, [UNTOUCHED]);
+    assert_eq!(
+        session
+            .verify_archive(
+                Dependency {
+                    version: V2,
+                    ..READER
+                },
+                &good,
+                &mut scratch,
+                |_| unreachable!()
+            )
+            .err(),
+        Some(ArchiveError::UnknownRelease)
+    );
+    assert_eq!(
+        session
+            .verify_archive(READER, &good, &mut [], |_| unreachable!())
+            .err(),
+        Some(ArchiveError::Scratch(archive::Error::StageCapacity {
+            needed: 1
+        }))
+    );
+
+    let checked = session
+        .verify_archive(READER, &good, &mut scratch, digest_payload)
+        .unwrap();
+    assert_eq!(checked.manifest().title, "Sample");
+    let file = checked.files().next().unwrap();
+    assert!(core::ptr::eq(
+        file.bytes(),
+        &expected[expected.len() - 12..]
+    ));
+
+    let mut tampered = expected.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    let tampered = Archive::parse(&tampered).unwrap();
+    assert_eq!(
+        session
+            .verify_archive(READER, &tampered, &mut [UNTOUCHED], digest_payload)
+            .err(),
+        Some(ArchiveError::Payload(payload::Error::Digest {
+            path: "lib/reader"
+        }))
+    );
+}
+
+#[test]
+fn archive_checks_require_indexed_evidence_and_an_admitted_release() {
+    use crate::catalog_index::{Releases, bind};
+
+    let raw = input("reader", 1, "", "lib/reader");
+    let catalogue = [parse(&raw)];
+    let originals = [raw.as_bytes()];
+    let channels = [Channel::Beta];
+    let bytes = packed(&raw);
+    let archive = Archive::parse(&bytes).unwrap();
+    let metadata = Snapshot::new(&catalogue, &channels, Coverage::Complete).unwrap();
+    let session = metadata.session(&[], TARGET, Channel::Beta).unwrap();
+    let mut scratch = [UNTOUCHED];
+    assert_eq!(
+        session
+            .verify_archive(READER, &archive, &mut scratch, |_| unreachable!())
+            .err(),
+        Some(ArchiveError::NoAuthenticatedIndex)
+    );
+
+    let index = format!(
+        "BNIX-CATALOG\t1\tstable\tcomplete\nrelease\treader\t1.0.0\tbeta\t{}\t{}\n",
+        raw.len(),
+        "aa".repeat(32)
+    );
+    let snapshot = bind(
+        index.as_bytes(),
+        Releases {
+            manifests: &catalogue,
+            original: &originals,
+            channels: &channels,
+        },
+        |_| true,
+        |_| [0xaa; 32],
+    )
+    .unwrap();
+    let session = snapshot.session(&[], TARGET, Channel::Stable).unwrap();
+    assert_eq!(
+        session
+            .verify_archive(READER, &archive, &mut scratch, |_| unreachable!())
+            .err(),
+        Some(ArchiveError::IneligibleRelease)
+    );
+    assert_eq!(scratch, [UNTOUCHED]);
 }

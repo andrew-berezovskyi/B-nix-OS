@@ -2,7 +2,9 @@
 
 use crate::{
     Dependency, Manifest, Version,
+    archive::{self, Archive},
     installed_graph::{self, Target},
+    payload::{self, StagedFile, VerifiedPayload},
     resolver::{self, Action},
     store,
     update::{self, Channel, Coverage, Environment},
@@ -27,7 +29,12 @@ pub struct Snapshot<'a> {
     manifests: &'a [Manifest<'a>],
     channels: &'a [Channel],
     updates: update::Catalog<'a, 'a>,
-    coverage_channel: Option<Channel>,
+    index: Option<IndexedSource<'a>>,
+}
+
+struct IndexedSource<'a> {
+    coverage_channel: Channel,
+    original: &'a [&'a [u8]],
 }
 
 impl<'a> Snapshot<'a> {
@@ -43,23 +50,33 @@ impl<'a> Snapshot<'a> {
             manifests,
             channels,
             updates,
-            coverage_channel: None,
+            index: None,
         })
     }
 
     pub(crate) fn for_index(
         manifests: &'a [Manifest<'a>],
+        original: &'a [&'a [u8]],
         channels: &'a [Channel],
         coverage: Coverage,
         coverage_channel: Channel,
     ) -> Result<Self, Error<'a>> {
+        if manifests.len() != original.len() {
+            return Err(Error::Update(update::Error::CatalogShape));
+        }
         let mut snapshot = Self::new(manifests, channels, coverage)?;
-        snapshot.coverage_channel = Some(coverage_channel);
+        snapshot.index = Some(IndexedSource {
+            coverage_channel,
+            original,
+        });
         Ok(snapshot)
     }
 
     pub(crate) const fn index_channel(&self) -> Option<Channel> {
-        self.coverage_channel
+        match &self.index {
+            Some(index) => Some(index.coverage_channel),
+            None => None,
+        }
     }
 
     /// Use a complete authenticated installed snapshot for one installation scope.
@@ -69,10 +86,7 @@ impl<'a> Snapshot<'a> {
         target: Target,
         channel: Channel,
     ) -> Result<Session<'s>, Error<'s>> {
-        if self
-            .coverage_channel
-            .is_some_and(|pinned| pinned != channel)
-        {
+        if self.index_channel().is_some_and(|pinned| pinned != channel) {
             return Err(Error::WrongCoverageChannel);
         }
         if installed.len() > MAX_INSTALLED {
@@ -109,6 +123,16 @@ pub enum Selection<'a> {
     Ahead,
     Blocked,
     Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArchiveError<'a> {
+    NoAuthenticatedIndex,
+    UnknownRelease,
+    IneligibleRelease,
+    ManifestMismatch,
+    Scratch(archive::Error),
+    Payload(payload::Error<'a>),
 }
 
 /// Browsable catalogue evidence for a package ID in this installation scope.
@@ -173,6 +197,42 @@ impl<'a> Available<'a> {
 }
 
 impl<'a> Session<'a> {
+    /// Check an archive against the exact original manifest of an explicitly
+    /// requested catalogue release, then verify every staged payload. This
+    /// verifies content without granting installation or upgrade authority.
+    pub fn verify_archive<'session, 'data: 'session>(
+        &'session self,
+        release: Dependency<'_>,
+        archive: &'session Archive<'data>,
+        scratch: &'session mut [StagedFile<'data>],
+        sha256: impl FnMut(&[u8]) -> [u8; 32],
+    ) -> Result<VerifiedPayload<'session>, ArchiveError<'data>> {
+        let source = self
+            .snapshot
+            .index
+            .as_ref()
+            .ok_or(ArchiveError::NoAuthenticatedIndex)?;
+        let index = self
+            .snapshot
+            .manifests
+            .binary_search_by(|manifest| {
+                (manifest.id, manifest.version).cmp(&(release.id, release.version))
+            })
+            .map_err(|_| ArchiveError::UnknownRelease)?;
+        if !self
+            .snapshot
+            .updates
+            .is_compatible(index, self.environment())
+        {
+            return Err(ArchiveError::IneligibleRelease);
+        }
+        if archive.original_manifest() != source.original[index] {
+            return Err(ArchiveError::ManifestMismatch);
+        }
+        let staged = archive.stage(scratch).map_err(ArchiveError::Scratch)?;
+        payload::verify(archive.manifest(), staged, sha256).map_err(ArchiveError::Payload)
+    }
+
     /// Prefer the newest compatible release among admitted channels. If only
     /// incompatible versions are admitted, report the newest for display.
     /// A display offer may be older than the installed version. Installation
