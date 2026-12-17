@@ -4,6 +4,7 @@
 
 pub mod animation;
 pub mod damage;
+pub mod launcher;
 pub mod presentation;
 pub mod scale;
 pub mod scene;
