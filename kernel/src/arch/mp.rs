@@ -21,7 +21,8 @@ const AP_COUNT: usize = MAX_CPUS - 1;
 const AP_RING3: bool = super::ap_ring3::ENABLED
     || super::ap_syscall::ENABLED
     || super::ap_syscall::elf::ENABLED
-    || super::ap_syscall::elf::WAKE_ENABLED;
+    || super::ap_syscall::elf::WAKE_ENABLED
+    || super::ap_syscall::ipc::ENABLED;
 #[cfg(not(feature = "vm-test"))]
 const AP_RING3: bool = false;
 const STACKS_PER_AP: usize = 5;
@@ -217,6 +218,7 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
                 let gate = if super::ap_wake::ENABLED
                     || super::ap_syscall::elf::WAKE_ENABLED
                     || super::smp_ipc_test::ENABLED
+                    || super::ap_syscall::ipc::ENABLED
                 {
                     super::ap_wake::bnix_ap_wake_gate
                 } else {
@@ -434,7 +436,17 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
         }
         phase.store(READY, Ordering::Release);
         #[cfg(feature = "vm-test")]
-        if super::ap_syscall::elf::WAKE_ENABLED {
+        if super::ap_syscall::ipc::ENABLED {
+            super::ap_syscall::ipc::run_ap(
+                topology_slot,
+                lapic_id,
+                root,
+                rsp0,
+                stack_top,
+                STACK_BYTES as u64,
+            );
+            super::halt();
+        } else if super::ap_syscall::elf::WAKE_ENABLED {
             super::ap_syscall::elf::run_wake_ap(
                 topology_slot,
                 lapic_id,

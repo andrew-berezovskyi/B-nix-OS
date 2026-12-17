@@ -22,6 +22,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_DETACH_TEST");
     println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_INTERLEAVE_TEST");
     println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_CONCURRENT_TEST");
+    println!("cargo:rustc-check-cfg=cfg(bnix_ap_elf_ipc)");
+    println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_IPC_TEST");
+    if env::var_os("BNIX_AP_ELF_IPC_TEST").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        println!("cargo:rustc-cfg=bnix_ap_elf_ipc");
+        build_probe("ap-ipc-probe", "bnix_ap_ipc_probe");
+    }
     if [
         "BNIX_AP_ELF_TIMER_TEST",
         "BNIX_AP_ELF_DETACH_TEST",
