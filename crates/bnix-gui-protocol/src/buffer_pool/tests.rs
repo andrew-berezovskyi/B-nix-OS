@@ -84,3 +84,59 @@ fn independent_buffers_can_complete_out_of_order() {
     assert_eq!(pool.detach(b), Ok(()));
     assert_eq!(pool.finish_read(ra), Ok(a));
 }
+
+#[test]
+fn session_shutdown_fences_new_work_while_exact_outstanding_tokens_drain() {
+    let mut pool = BufferPool::new();
+    let reader = pool.attach().unwrap();
+    let producer = pool.attach().unwrap();
+    let free = pool.attach().unwrap();
+    let previous = pool.submit(reader).unwrap();
+    let previous_reading = pool.begin_read(previous).unwrap();
+    assert_eq!(pool.finish_read(previous_reading), Ok(reader));
+    let reading_commit = pool.submit(reader).unwrap();
+    let reading = pool.begin_read(reading_commit).unwrap();
+    let queued = pool.submit(producer).unwrap();
+
+    pool.begin_shutdown();
+    pool.begin_shutdown();
+    assert!(!pool.shutdown_complete());
+    assert_eq!(pool.attach(), Err(BufferError::ShuttingDown));
+    assert_eq!(pool.submit(free), Err(BufferError::ShuttingDown));
+    assert_eq!(pool.begin_read(queued), Err(BufferError::ShuttingDown));
+    assert_eq!(pool.detach(reader), Err(BufferError::Busy));
+    assert_eq!(pool.detach(producer), Err(BufferError::Busy));
+    assert_eq!(
+        pool.finish_read(previous_reading),
+        Err(BufferError::StaleCommit)
+    );
+    assert_eq!(pool.discard(reading_commit), Err(BufferError::StaleCommit));
+
+    assert_eq!(pool.discard(queued), Ok(producer));
+    assert_eq!(pool.detach(producer), Ok(()));
+    assert_eq!(pool.discard(queued), Err(BufferError::StaleBuffer));
+    assert_eq!(pool.detach(free), Ok(()));
+    assert!(!pool.shutdown_complete());
+    assert_eq!(pool.finish_read(reading), Ok(reader));
+    assert!(!pool.shutdown_complete());
+    assert_eq!(pool.detach(reader), Ok(()));
+    assert!(pool.shutdown_complete());
+    assert_eq!(pool.finish_read(reading), Err(BufferError::StaleBuffer));
+    assert_eq!(pool.attach(), Err(BufferError::ShuttingDown));
+}
+
+#[test]
+fn shutting_down_one_pool_does_not_change_other_endpoint_pools() {
+    let mut first = BufferPool::new();
+    let mut sibling = BufferPool::new();
+    assert!(!first.shutdown_complete());
+    first.begin_shutdown();
+    assert!(first.shutdown_complete());
+
+    let buffer = sibling.attach().unwrap();
+    let frame = sibling.submit(buffer).unwrap();
+    let reading = sibling.begin_read(frame).unwrap();
+    assert_eq!(sibling.finish_read(reading), Ok(buffer));
+    assert_eq!(sibling.detach(buffer), Ok(()));
+    assert!(!sibling.shutdown_complete());
+}
