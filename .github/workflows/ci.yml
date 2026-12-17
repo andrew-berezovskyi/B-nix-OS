@@ -66,7 +66,7 @@ jobs:
             --run-dir "$scratch/matrix" | tee target/bnix/root-crash.result.txt
       - name: Upload build and QEMU evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: bnix-uefi-${{ github.sha }}
           retention-days: 7
