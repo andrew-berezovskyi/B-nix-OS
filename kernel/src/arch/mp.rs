@@ -455,6 +455,11 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
             super::apic::run_ap(lapic_id);
         }
         #[cfg(feature = "vm-test")]
+        if super::smp_alloc_test::ENABLED {
+            super::smp_alloc_test::run_ap(topology_slot, lapic_id, root);
+            super::halt();
+        }
+        #[cfg(feature = "vm-test")]
         if super::smp_lock_test::ENABLED {
             super::smp_lock_test::run_ap(lapic_id);
         }

@@ -194,6 +194,11 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
                 .unwrap_or_else(|error| panic!("scoped MMIO: {error:?}"));
             arch::finish(true);
         }
+        if arch::smp_alloc_test::ENABLED {
+            arch::smp_alloc_test::run_bsp(&multiprocessor, &mut frames, info.hhdm)
+                .unwrap_or_else(|error| panic!("SMP allocator: {error}"));
+            arch::finish(true);
+        }
         if arch::smp_lock_test::ENABLED {
             arch::smp_lock_test::run_bsp(&multiprocessor)
                 .unwrap_or_else(|error| panic!("SMP IRQ lock: {error}"));
