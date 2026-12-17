@@ -15,7 +15,11 @@ use bnix_ui_theme::{
     tokens,
 };
 
-use super::{App, Command, HEIGHT, Overlay, Session, Target, WIDTH, app_from_id, failure};
+use super::{
+    APP_HEIGHT, APP_WIDTH, App, Command, HEIGHT, Overlay, Session, Target, WIDTH, app_from_id,
+    arrangement::{app_input, compact_body_end, workspace_tab},
+    failure,
+};
 use crate::desktop_preview::{Paint, Profile, rgb};
 
 const WALL_WIDTH: usize = 640;
@@ -141,7 +145,7 @@ impl Renderer {
         let dock_slots = App::ALL.map(|app| {
             chrome
                 .dock_app(app.offset() as u8)
-                .expect("four dock slots")
+                .expect("dock slot for every application")
         });
         let shell = shell::Shell::new(
             chrome,
@@ -188,6 +192,27 @@ impl Renderer {
             tokens::BUTTON,
             theme.text,
         )?;
+        for (index, workspace) in session.workspaces.ids().enumerate() {
+            let tab = workspace_tab(index);
+            let active = session.workspaces.active() == workspace;
+            if active {
+                ui.painter
+                    .surface
+                    .fill_rounded(tab, 6, rgb(theme.selection.background), tab);
+            }
+            ui.text(
+                &format!("Desktop {}", index + 1),
+                tab.x as u32 + 10,
+                10,
+                tab.width - 20,
+                tokens::CAPTION,
+                if active {
+                    theme.selection.foreground
+                } else {
+                    theme.text
+                },
+            )?;
+        }
         ui.text(
             "Host preview",
             584,
@@ -265,7 +290,9 @@ impl Renderer {
         surface.fill_rounded(cap, 15, rgb(header), title_clip);
         let line = rect(1, TITLEBAR_HEIGHT - 1, width - 2, 1);
         surface.fill_rounded(line, 0, rgb(theme.border), whole);
-        if session.windows[app.offset()].is_some_and(|record| record.floating.is_none()) {
+        if session.windows[app.offset()]
+            .is_some_and(|record| record.placement.mode() == window_chrome::Mode::Floating)
+        {
             for i in 0..3 {
                 let grip = rect(width - 14 + i * 3, height - 7 - i * 2, 2, 2);
                 surface.fill_rounded(grip, 1, rgb(theme.secondary_text), whole);
@@ -275,7 +302,8 @@ impl Renderer {
             width,
             TITLEBAR_HEIGHT,
             session.side,
-            session.windows[app.offset()].is_some_and(|record| record.floating.is_some()),
+            session.windows[app.offset()]
+                .is_some_and(|record| record.placement.mode() != window_chrome::Mode::Floating),
         )
         .map_err(failure)?;
         let actions = &mut session.action_maps[app.offset()];
@@ -316,8 +344,36 @@ impl Renderer {
                 .fill_rounded(background, 6, rgb(theme.secondary_background), whole);
             ui.text(symbol, button.bounds.x + 12, 9, 16, tokens::BUTTON, color)?;
         }
-        ui.origin = (20, TITLEBAR_HEIGHT + 15);
-        session.apps.draw(app, &mut ui)?;
+        if width >= APP_WIDTH {
+            ui.origin = (20, TITLEBAR_HEIGHT + 15);
+            session.apps.draw(app, &mut ui)?;
+        } else {
+            // A compact window uses the complete application canvas. The
+            // frame and title controls stay at the regular logical size.
+            let canvas_layout = Layout::new(
+                APP_WIDTH,
+                APP_HEIGHT,
+                APP_WIDTH as usize * 4,
+                PixelFormat::Rgba8888,
+            )
+            .map_err(failure)?;
+            let mut canvas = vec![0; canvas_layout.required_bytes()];
+            let mut body = SurfaceMut::new(canvas_layout, &mut canvas).map_err(failure)?;
+            let canvas_bounds = rect(0, 0, APP_WIDTH, APP_HEIGHT);
+            body.fill_rounded(canvas_bounds, 0, rgb(theme.elevated), canvas_bounds);
+            ui.painter.surface = &mut body;
+            ui.origin = (20, TITLEBAR_HEIGHT + 15);
+            session.apps.draw(app, &mut ui)?;
+            for y in TITLEBAR_HEIGHT..compact_body_end(width) {
+                for x in 1..width - 1 {
+                    let (app_x, app_y) = app_input(width, x, y).expect("compact body pixel");
+                    let source = ((app_y * APP_WIDTH + app_x) * 4) as usize;
+                    let destination = ((y * width + x) * 4) as usize;
+                    pixels[destination..destination + 4]
+                        .copy_from_slice(&canvas[source..source + 4]);
+                }
+            }
+        }
         Ok(Frame {
             window,
             layout,
@@ -485,7 +541,8 @@ impl Ui<'_, '_> {
 pub(super) fn overlay_rect(overlay: Overlay) -> Rect {
     match overlay {
         Overlay::Launcher => rect(16, 49, 408, 306),
-        Overlay::Controls | Overlay::Notifications => rect(862, 49, 402, 376),
+        Overlay::Controls => rect(862, 49, 402, 472),
+        Overlay::Notifications => rect(862, 49, 402, 376),
         Overlay::Welcome | Overlay::Lock => rect(396, 101, 488, 476),
     }
 }
@@ -631,6 +688,36 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                     45 + index as u32 * 42,
                     command,
                     selected,
+                )?;
+            }
+            if let Some(app) = session.active() {
+                use window_chrome::Mode as PlacementMode;
+                let mode = session.windows[app.offset()]
+                    .expect("active application")
+                    .placement
+                    .mode();
+                for (index, (caption, placement)) in [
+                    ("Snap left", PlacementMode::SnapLeft),
+                    ("Restore", PlacementMode::Floating),
+                    ("Snap right", PlacementMode::SnapRight),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let bounds =
+                        ui.control(caption, index as u32 * 122, 345, 118, mode == placement)?;
+                    session.overlay_map.push(Target {
+                        bounds,
+                        action: Command::Place(placement),
+                    });
+                }
+                button(
+                    ui,
+                    &mut session.overlay_map,
+                    "Move window to other desktop",
+                    387,
+                    Command::MoveWorkspace,
+                    false,
                 )?;
             }
         }

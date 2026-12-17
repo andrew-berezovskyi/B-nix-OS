@@ -1,0 +1,286 @@
+//! Session-only workspace membership, window placement and compact app hit mapping.
+
+use bnix_render::window_chrome::{Mode, Placement};
+
+use super::*;
+
+pub(super) const fn workspace_tab(index: usize) -> Rect {
+    Rect {
+        x: 323 + 118 * index as i32,
+        y: 4,
+        width: 112,
+        height: TITLEBAR_HEIGHT - 8,
+    }
+}
+
+/// Inclusive start and exclusive end for the scaled body. The frame stays
+/// unscaled and never forwards input into the body.
+pub(super) fn compact_body_end(width: u32) -> u32 {
+    TITLEBAR_HEIGHT + (APP_HEIGHT - TITLEBAR_HEIGHT) * (width - 2) / (APP_WIDTH - 2)
+}
+
+pub(super) fn app_input(width: u32, x: u32, y: u32) -> Option<(u32, u32)> {
+    if width >= APP_WIDTH {
+        return Some((x, y));
+    }
+    (x > 0 && x < width - 1 && (TITLEBAR_HEIGHT..compact_body_end(width)).contains(&y)).then(|| {
+        let body_width = width - 2;
+        (
+            1 + (x - 1) * (APP_WIDTH - 2) / body_width,
+            TITLEBAR_HEIGHT + (y - TITLEBAR_HEIGHT) * (APP_WIDTH - 2) / body_width,
+        )
+    })
+}
+
+impl Session {
+    pub(super) fn workspace_for(&mut self, id: WindowId) -> crate::Result<WorkspaceId> {
+        let stack = self.scene.windows();
+        for workspace in self.workspaces.ids() {
+            if self
+                .workspaces
+                .overview(stack, workspace)
+                .map_err(failure)?
+                .any(|window| window.id == id)
+            {
+                return Ok(workspace);
+            }
+        }
+        Err("host window missing workspace membership".into())
+    }
+
+    pub(super) fn minimize(&mut self, app: App) -> crate::Result {
+        let record = self.windows[app.offset()]
+            .as_mut()
+            .expect("open application");
+        self.scene
+            .windows()
+            .set_visible(record.id, false)
+            .map_err(failure)?;
+        record.minimized = true;
+        Ok(())
+    }
+
+    pub(super) fn select_workspace(&mut self, target: WorkspaceId) -> crate::Result {
+        if self.workspaces.active() == target {
+            return Ok(());
+        }
+        let stack = self.scene.windows();
+        if let Some(id) = stack.focused() {
+            self.workspaces.remember_focus(stack, id).map_err(failure)?;
+        }
+        self.workspaces.select(target).map_err(failure)?;
+        self.overlay = None;
+        self.drag = None;
+
+        let mut members = [None; APP_COUNT];
+        for (member, window) in members
+            .iter_mut()
+            .zip(self.workspaces.overview(stack, target).map_err(failure)?)
+        {
+            *member = Some(window.id);
+        }
+        for record in self.windows.iter().flatten() {
+            let visible = !record.minimized && members.contains(&Some(record.id));
+            stack.set_visible(record.id, visible).map_err(failure)?;
+        }
+        if let Some(focus) = self
+            .workspaces
+            .preferred_focus(stack, target)
+            .map_err(failure)?
+        {
+            stack.focus(focus).map_err(failure)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn cycle_workspace(&mut self, direction: WorkspaceDirection) -> crate::Result {
+        // The preview provisions two workspaces, so Previous and Next both
+        // visit the other workspace, with wrap-around at either end.
+        let previous = self.workspaces.active();
+        let target = self.workspaces.cycle(direction);
+        self.workspaces.select(previous).map_err(failure)?;
+        self.select_workspace(target)
+    }
+
+    pub(super) fn move_active_window(&mut self) -> crate::Result {
+        let stack = self.scene.windows();
+        let Some(id) = stack.focused() else {
+            return Ok(());
+        };
+        let previous = self.workspaces.active();
+        let target = self
+            .workspaces
+            .ids()
+            .find(|id| *id != previous)
+            .expect("two workspaces");
+        // Hide this window before changing workspace so the switch can
+        // remember the best surviving focus in the source workspace.
+        stack.set_visible(id, false).map_err(failure)?;
+        self.workspaces
+            .move_window(stack, id, target)
+            .map_err(failure)?;
+        self.select_workspace(target)?;
+        self.scene.windows().focus(id).map_err(failure)?;
+        Ok(())
+    }
+
+    pub(super) fn place_active(&mut self, mode: Mode) -> crate::Result {
+        let Some(app) = self.active() else {
+            return Ok(());
+        };
+        let area = Self::shell_layout()?.workspace();
+        let record = self.windows[app.offset()]
+            .as_mut()
+            .expect("focused application");
+        let stack = self.scene.windows();
+        let placement = if record.placement.mode() == Mode::Floating {
+            let bounds = stack
+                .windows()
+                .iter()
+                .find(|window| window.id == record.id)
+                .expect("open window")
+                .bounds;
+            Placement::new(bounds).map_err(failure)?
+        } else {
+            record.placement
+        };
+        let minimum_width = match mode {
+            Mode::SnapLeft | Mode::SnapRight => 600,
+            Mode::Floating | Mode::Maximized => APP_WIDTH,
+        };
+        let proposal = match placement.propose(mode, area, (minimum_width, APP_HEIGHT)) {
+            Ok(proposal) => proposal,
+            Err(bnix_render::window_chrome::Error::MinimumSize) => {
+                self.notify("The window layout does not fit the workspace.");
+                return Ok(());
+            }
+            Err(error) => return Err(failure(error).into()),
+        };
+        let bounds = proposal.bounds();
+        stack
+            .move_to(record.id, bounds.x, bounds.y)
+            .map_err(failure)?;
+        stack
+            .resize(record.id, bounds.width, bounds.height)
+            .map_err(failure)?;
+        record.placement = proposal;
+        self.drag = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bnix_ui_theme::Mode as ThemeMode;
+
+    fn bounds(session: &mut Session, app: App) -> Rect {
+        let id = session.windows[app.offset()].expect("app opened").id;
+        session
+            .scene
+            .windows()
+            .windows()
+            .iter()
+            .find(|window| window.id == id)
+            .unwrap()
+            .bounds
+    }
+
+    #[test]
+    fn snap_halves_share_no_pixels_and_restore_moved_floating_bounds() -> crate::Result {
+        let mut session = Session::new(ThemeMode::Dark, false)?;
+        session.launch(App::Files)?;
+        let id = session.windows[App::Files.offset()].unwrap().id;
+        session
+            .scene
+            .windows()
+            .move_to(id, 113, 85)
+            .map_err(failure)?;
+        let floating = bounds(&mut session, App::Files);
+        session.event(Event::SnapLeft)?;
+        let left = bounds(&mut session, App::Files);
+        session.event(Event::SnapRight)?;
+        let right = bounds(&mut session, App::Files);
+        let workspace = Session::shell_layout()?.workspace();
+        assert_eq!(left.x, workspace.x as i32);
+        assert_eq!(right.x, left.x + left.width as i32);
+        assert_eq!(left.width + right.width, workspace.width);
+        assert_eq!(
+            (left.y, left.height),
+            (workspace.y as i32, workspace.height)
+        );
+        session.event(Event::RestoreWindow)?;
+        assert_eq!(bounds(&mut session, App::Files), floating);
+        assert_eq!(app_input(640, 320, 100), Some((400, 116)));
+        assert_eq!(app_input(640, 0, 100), None);
+        assert_eq!(app_input(640, 639, 100), None);
+        assert_eq!(app_input(640, 1, compact_body_end(640)), None);
+        Ok(())
+    }
+
+    #[test]
+    fn rendered_controls_snap_and_route_clicks_into_the_scaled_body() -> crate::Result {
+        let mut session = Session::new(ThemeMode::Light, false)?;
+        let mut painter = paint::Renderer::new()?;
+        session.launch(App::Files)?;
+        session.event(Event::Text("no-such-preview-entry"))?;
+        session.pointer_down(1200, 18)?;
+        painter.frame(&mut session)?;
+        session.pointer_down(930, 428)?;
+        assert_eq!(bounds(&mut session, App::Files).width, WIDTH / 2);
+        painter.frame(&mut session)?;
+        let actions = &session.action_maps[App::Files.offset()];
+        assert_eq!(actions.len(), 1);
+        let clear = actions[0].bounds;
+        let window = bounds(&mut session, App::Files);
+        let x = (1..window.width - 1)
+            .find(|&x| {
+                app_input(window.width, x, 112).is_some_and(|(x, _)| x == clear.x as u32 + 10)
+            })
+            .expect("scaled clear button x");
+        let y = (TITLEBAR_HEIGHT..compact_body_end(window.width))
+            .find(|&y| app_input(window.width, x, y).is_some_and(|(_, y)| y == clear.y as u32 + 10))
+            .expect("scaled clear button y");
+        session.pointer_down(window.x as u32 + x, window.y as u32 + y)?;
+        painter.frame(&mut session)?;
+        assert!(session.action_maps[App::Files.offset()].len() > 1);
+
+        session.pointer_down(490, 18)?;
+        assert_eq!(session.active(), None);
+        session.pointer_down(375, 18)?;
+        assert_eq!(session.active(), Some(App::Files));
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_navigation_preserves_focus_minimize_and_placement() -> crate::Result {
+        let mut session = Session::new(ThemeMode::Dark, false)?;
+        session.launch(App::Files)?;
+        session.launch(App::Terminal)?;
+        session.minimize(App::Terminal)?;
+        session.event(Event::SnapLeft)?;
+        let files = bounds(&mut session, App::Files);
+        session.event(Event::WorkspaceNext)?;
+        assert_eq!(session.active(), None);
+        assert_eq!(session.scene.windows().hit_test(20, 100), None);
+        session.launch(App::Settings)?;
+        assert_eq!(session.active(), Some(App::Settings));
+        session.event(Event::WorkspacePrevious)?;
+        assert_eq!(session.active(), Some(App::Files));
+        assert_eq!(bounds(&mut session, App::Files), files);
+        session.launch(App::Terminal)?;
+        assert_eq!(session.active(), Some(App::Terminal));
+        session.event(Event::WorkspaceMoveNext)?;
+        assert_eq!(session.active(), Some(App::Terminal));
+        session.event(Event::WorkspacePrevious)?;
+        assert_eq!(session.active(), Some(App::Files));
+        session.launch(App::Terminal)?;
+        assert_eq!(session.active(), Some(App::Terminal));
+        let terminal_workspace = session.workspaces.active();
+        assert_eq!(
+            session.workspace_for(session.windows[App::Terminal.offset()].unwrap().id)?,
+            terminal_workspace
+        );
+        Ok(())
+    }
+}
