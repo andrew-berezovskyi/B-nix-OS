@@ -2,7 +2,7 @@ use std::{
     env,
     fmt::Write as _,
     fs::{File, Metadata, OpenOptions},
-    io::{Read, Write},
+    io::{self, Read, Write},
     num::NonZeroU128,
     os::{
         fd::AsRawFd,
@@ -14,13 +14,16 @@ use std::{
 
 use bnix_installer_model::{
     Components, Event, Fixture, Keyboard, Locale, Mode, Model, Privacy, Profile, Target, Updates,
-    boot_media::{self, PATHS, REPORT_BYTES},
+    boot_media::{
+        self, PATHS, REPORT_BYTES,
+        dispatch::{EVIDENCE_BYTES, Evidence, FixtureTimes, Review},
+    },
     execution::{Coordinator, Revalidation},
     inventory::{Inventory, StagedFile},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str = "usage: efi-fixture-dispatch review SHA256SUM TARGET INVENTORY RESERVED_BYTES\n       efi-fixture-dispatch verify SHA256SUM TARGET INVENTORY RESERVED_BYTES STAGED_TREE REVIEW_TOKEN";
+const USAGE: &str = "usage: efi-fixture-dispatch review SHA256SUM TARGET INVENTORY RESERVED_BYTES\n       efi-fixture-dispatch verify|evidence SHA256SUM TARGET INVENTORY RESERVED_BYTES STAGED_TREE REVIEW_TOKEN\n       efi-fixture-dispatch inspect SHA256SUM < EVIDENCE";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct TargetStamp {
@@ -42,23 +45,6 @@ impl TargetStamp {
         }
     }
 
-    fn external_record(self, reserve: u64, inventory: &[u8]) -> Vec<u8> {
-        let mut bytes = b"B-nix EFI fixture review v1\0".to_vec();
-        for value in [self.device, self.inode, self.length, reserve] {
-            bytes.extend(value.to_le_bytes());
-        }
-        for value in [
-            self.modified.0,
-            self.modified.1,
-            self.changed.0,
-            self.changed.1,
-        ] {
-            bytes.extend(value.to_le_bytes());
-        }
-        bytes.extend(inventory);
-        bytes
-    }
-
     fn fixture(self) -> Result<Fixture> {
         Fixture::new(self.inode, self.device, self.length)
             .map_err(|error| format!("invalid disposable target geometry: {error:?}").into())
@@ -67,18 +53,20 @@ impl TargetStamp {
 
 pub(super) fn run() -> Result<()> {
     let args = env::args_os().skip(1).take(8).collect::<Vec<_>>();
+    if let [mode, sha256sum] = args.as_slice()
+        && mode == "inspect"
+    {
+        return inspect(provider(Path::new(sha256sum))?);
+    }
     let [mode, sha256sum, target_path, inventory, reserve, rest @ ..] = args.as_slice() else {
         return Err(USAGE.into());
     };
     let verify = match (mode.to_str(), rest) {
         (Some("review"), []) => None,
-        (Some("verify"), [tree, token]) => Some((Path::new(tree), token)),
+        (Some("verify" | "evidence"), [tree, token]) => Some((Path::new(tree), token)),
         _ => return Err(USAGE.into()),
     };
-    let sha256sum = Path::new(sha256sum);
-    if !sha256sum.is_absolute() || !sha256sum.is_file() {
-        return Err("supply the absolute path to trusted sha256sum".into());
-    }
+    let sha256sum = provider(Path::new(sha256sum))?;
     let reserve = reserve
         .to_str()
         .filter(|input| input.bytes().all(|byte| byte.is_ascii_digit()))
@@ -91,7 +79,18 @@ pub(super) fn run() -> Result<()> {
     let report = read_exact(Path::new(inventory), REPORT_BYTES as u64)?;
     let expected =
         boot_media::decode(&report).map_err(|error| format!("invalid EFI inventory: {error:?}"))?;
-    let review_digest = sha256(sha256sum, &stamp.external_record(reserve, &report))?;
+    let review = Review::new(
+        fixture,
+        reserve,
+        FixtureTimes {
+            modified: stamp.modified,
+            changed: stamp.changed,
+        },
+        &report,
+    )
+    .map_err(|error| format!("invalid fixture review: {error:?}"))?;
+    let digest_input = review.digest_input();
+    let review_digest = sha256(sha256sum, &digest_input)?;
     let token = hex(&review_digest);
 
     let Some((tree, approved)) = verify else {
@@ -180,6 +179,16 @@ pub(super) fn run() -> Result<()> {
             },
         )
         .map_err(|error| format!("fixture ticket refused: {error:?}"))?;
+    if mode == "evidence" {
+        let evidence = Evidence::from_execution(&ready, review, |canonical| {
+            // The review token was already hashed over these exact bytes.
+            assert_eq!(canonical, digest_input);
+            review_digest
+        })
+        .map_err(|error| format!("fixture evidence refused: {error:?}"))?;
+        io::stdout().lock().write_all(&evidence.encode())?;
+        return Ok(());
+    }
     println!(
         "verified disposable EFI copy ticket operation={} lease={} files={} required_bytes={} remaining_bytes={}",
         ready.ticket().operation(),
@@ -192,6 +201,55 @@ pub(super) fn run() -> Result<()> {
         ready.fit().remaining_bytes
     );
     Ok(())
+}
+
+fn inspect(sha256sum: &Path) -> Result<()> {
+    let mut bytes = Vec::new();
+    io::stdin()
+        .take(EVIDENCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let mut digest_error = None;
+    let evidence = Evidence::decode(&bytes, |canonical| match sha256(sha256sum, canonical) {
+        Ok(digest) => digest,
+        Err(error) => {
+            digest_error = Some(error);
+            [0; 32]
+        }
+    });
+    if let Some(error) = digest_error {
+        return Err(error);
+    }
+    let evidence = evidence.map_err(|error| format!("invalid fixture evidence: {error:?}"))?;
+    let review = evidence.review();
+    let files = boot_media::decode(review.inventory())
+        .map_err(|error| format!("invalid EFI inventory: {error:?}"))?;
+    let fixture = review.fixture();
+    println!(
+        "verified EFI fixture evidence device={} inode={} capacity={} reserve={} required_bytes={} remaining_bytes={} review={}",
+        fixture.revision(),
+        fixture.id(),
+        fixture.capacity_bytes(),
+        review.reserve(),
+        evidence.fit().required_bytes,
+        evidence.fit().remaining_bytes,
+        hex(&evidence.digest())
+    );
+    for (path, file) in PATHS.iter().zip(files) {
+        println!(
+            "{} {path} bytes={} sha256={}",
+            file.id,
+            file.bytes,
+            hex(&file.sha256)
+        );
+    }
+    Ok(())
+}
+
+fn provider(path: &Path) -> Result<&Path> {
+    if !path.is_absolute() || !path.is_file() {
+        return Err("supply the absolute path to trusted sha256sum".into());
+    }
+    Ok(path)
 }
 
 fn wizard(fixture: Fixture) -> Result<Model<'static>> {

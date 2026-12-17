@@ -138,6 +138,10 @@ impl<'a> VerifiedExecution<'a> {
         self.fit
     }
 
+    pub(crate) const fn reserve(&self) -> u64 {
+        self.inventory.reserved_bytes
+    }
+
     pub fn files(&self) -> impl Iterator<Item = (inventory::FileSpec, &'a [u8])> + '_ {
         self.inventory
             .expected
