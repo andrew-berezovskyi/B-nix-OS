@@ -19,7 +19,9 @@ const WAIT_INVALID_RETURN_TAG: i64 = 2_i64 << 60;
 mod console;
 mod ipc;
 #[cfg(feature = "vm-test")]
-pub(in crate::process) use ipc::{IPC_ACCESS, IPC_BROKEN, IPC_FULL, IPC_SHORT};
+pub(in crate::process) use crate::process::ipc_slot::{
+    IPC_ACCESS, IPC_BROKEN, IPC_FULL, IPC_SHORT,
+};
 
 struct Live<'kernel> {
     id: Pid,
