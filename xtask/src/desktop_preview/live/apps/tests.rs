@@ -16,6 +16,19 @@ fn files_button_point(session: &mut Session, action: u8) -> (u32, u32) {
         .find(|target| target.action == action)
         .expect("painted Files action")
         .bounds;
+    if window.width < super::super::APP_WIDTH {
+        use crate::desktop_preview::live::{TITLEBAR_HEIGHT, arrangement::app_input};
+        let x = (1..window.width - 1)
+            .find(|&x| {
+                app_input(window.width, x, TITLEBAR_HEIGHT)
+                    .is_some_and(|(x, _)| x >= button.x as u32 + 8)
+            })
+            .expect("scaled Files control x");
+        let y = (TITLEBAR_HEIGHT..window.height)
+            .find(|&y| app_input(window.width, x, y).is_some_and(|(_, y)| y >= button.y as u32 + 8))
+            .expect("scaled Files control y");
+        return (window.x as u32 + x, window.y as u32 + y);
+    }
     (
         (window.x + button.x + 8) as u32,
         (window.y + button.y + 8) as u32,
@@ -387,9 +400,16 @@ fn files_chrome_labels_fit_both_locales_at_supported_preview_scales() {
         "../../../../../assets/fonts/Inter-Regular.ttf"
     ))
     .unwrap();
-    for chrome in [&FILE_CHROME_EN, &FILE_CHROME_UK] {
+    for (chrome, uk) in [(&FILE_CHROME_EN, false), (&FILE_CHROME_UK, true)] {
         let location = format!("{}  /  /Documents", chrome.location);
         let file = format!("Welcome.txt   68 {}", chrome.bytes);
+        let view_labels = FILE_VIEW_CONTROLS.map(|(_, _, en, uk_label)| {
+            (
+                if uk { uk_label } else { en },
+                FILE_VIEW_WIDTH - 20,
+                tokens::BUTTON,
+            )
+        });
         for (label, width, style) in [
             (location.as_str(), 330, tokens::BODY),
             (chrome.back, 76, tokens::BUTTON),
@@ -400,7 +420,10 @@ fn files_chrome_labels_fit_both_locales_at_supported_preview_scales() {
             (chrome.empty, 340, tokens::BODY),
             (chrome.keyboard, 346, tokens::CAPTION),
             (file.as_str(), 326, tokens::BUTTON),
-        ] {
+        ]
+        .into_iter()
+        .chain(view_labels)
+        {
             for scale in [2, 3] {
                 let layout = face
                     .layout(
@@ -423,6 +446,63 @@ fn files_chrome_labels_fit_both_locales_at_supported_preview_scales() {
             }
         }
     }
+}
+
+#[test]
+fn files_tiles_share_order_selection_and_activation_with_list_at_both_sizes() -> crate::Result {
+    for compact in [false, true] {
+        let mut session = Session::new(Mode::Light, false)?;
+        let mut renderer = Renderer::new()?;
+        session.launch(App::Files)?;
+        if compact {
+            session.event(Event::SnapRight)?;
+        }
+        session.event(Event::Text(".txt"))?;
+        session.event(Event::DownKey)?;
+        let first = session.apps.files.view().selected.unwrap();
+        assert_eq!(first.entry.get(), 6);
+        renderer.frame(&mut session)?;
+        let (old_x, old_y) = files_button_point(&mut session, FILE_OPEN + 3);
+        let (x, y) = files_button_point(&mut session, FILE_VIEW_TILES);
+        session.event(Event::Down(x, y))?;
+        session.event(Event::Down(old_x, old_y))?;
+        assert_eq!(session.apps.files.active_tab().view, FileView::Tiles);
+        assert_eq!(session.apps.files.view().selected, Some(first));
+
+        renderer.frame(&mut session)?;
+        let (first_x, first_y) = files_button_point(&mut session, FILE_OPEN + 6);
+        let (second_x, second_y) = files_button_point(&mut session, FILE_OPEN + 3);
+        assert!(first_x < second_x);
+        assert_eq!(first_y, second_y);
+        session.event(Event::DownKey)?;
+        session.event(Event::Enter)?;
+        let second = session.apps.files.view().opened.unwrap();
+        assert_eq!(second.entry.get(), 3);
+
+        renderer.frame(&mut session)?;
+        let (x, y) = files_button_point(&mut session, FILE_VIEW_LIST);
+        session.event(Event::Down(x, y))?;
+        assert_eq!(session.apps.files.view().opened, Some(second));
+        assert_eq!(session.apps.files.active_tab().view, FileView::List);
+
+        renderer.frame(&mut session)?;
+        let (x, y) = files_button_point(&mut session, FILE_VIEW_TILES);
+        session.event(Event::Down(x, y))?;
+        renderer.frame(&mut session)?;
+        let (x, y) = files_button_point(&mut session, FILE_TAB_NEW);
+        session.event(Event::Down(x, y))?;
+        assert_eq!(session.apps.files.active_tab().view, FileView::List);
+        renderer.frame(&mut session)?;
+        let (x, y) = files_button_point(&mut session, FILE_TAB_SELECT);
+        session.event(Event::Down(x, y))?;
+        assert_eq!(session.apps.files.active_tab().view, FileView::Tiles);
+        assert_eq!(session.apps.files.view().opened, Some(second));
+        renderer.frame(&mut session)?;
+        let (x, y) = files_button_point(&mut session, FILE_OPEN + 6);
+        session.event(Event::Down(x, y))?;
+        assert_eq!(session.apps.files.view().opened, Some(first));
+    }
+    Ok(())
 }
 
 #[test]
