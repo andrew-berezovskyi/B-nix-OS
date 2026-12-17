@@ -3,7 +3,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod capacity;
 pub mod execution;
+
+const FIXTURE_SECTOR_BYTES: u64 = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Screen {
@@ -63,7 +66,11 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new(id: u64, revision: u64, capacity_bytes: u64) -> Result<Self, Error> {
-        if id == 0 || revision == 0 || capacity_bytes == 0 || capacity_bytes % 512 != 0 {
+        if id == 0
+            || revision == 0
+            || capacity_bytes == 0
+            || capacity_bytes % FIXTURE_SECTOR_BYTES != 0
+        {
             return Err(Error::InvalidFixture);
         }
         Ok(Self {
