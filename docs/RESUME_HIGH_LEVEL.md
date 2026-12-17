@@ -52,6 +52,12 @@ Exact archive `d65bbbb` passed 569 Rust and 10 Python host checks and was fast-f
 - M5 `3910804` verifies Tab, Shift+Tab and direct query focus in the Rust FindPanel. The browser only handles those editor Tab events while the active Rust panel owns them. M5 `bc290cf` uses the actual output extent in Snap and restore validation; a too-small output leaves window placement and damage intact.
 - M8 guided layout `63da0a4` computes aligned EFI and root partition ranges for 512-byte disposable fixtures, respecting explicit sizes and primary and backup metadata reservations. The planner opens no device and grants no write authority.
 
+Exact archive `b47a457` passed 593 Rust and 10 Python host checks and normal-image QEMU boot on both `qemu64` and `max`. See `target/bnix/high-level-b47a457-verification/` and the [candidate workflow](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/50063462903).
+
+- M5 `b8db6a7` binds Home/End, Ctrl+word arrows and Shift extension to the active Editor document. Independent loopback QA verified document-key ownership and Find ownership across Control Center and lock transitions.
+- M7 `f540b8a` authenticates the identity of the selected archive against the original manifest bytes already bound to the catalogue and verifies the payload digests. It retains the trust provider and transaction authorization boundaries.
+- M8 `c884770` exports a new 64 MiB disposable GPT fixture from the guided layout, validates both copies and refuses overwrite. The existing parser and host `fdisk` independently confirmed the EFI/root extents. Native installer execution, formatting and boot acceptance remain open.
+
 | Track | Verified result | Remaining native work |
 | --- | --- | --- |
 | M5 rendering | `3dd392a` bypasses covered lower layers only after checking the exact alpha region in the immutable source frame. The fallback retains normal source-over order. Independent QA passed 76 tests. | Normal-image framebuffer handoff and Ring 3 compositor, shared surfaces and authorized input. |

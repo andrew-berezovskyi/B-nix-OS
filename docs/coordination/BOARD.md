@@ -210,3 +210,6 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | D-541 | 03 | P0 | D-536 output and D-537 limits | Snap and restore | `bc290cf` validates placement against the current software output and rejects too-small slots atomically. |
 | I-517 | 01 | P0 | Text buffer and clipboard contract | Editor model | `5a1e06a` checks clipboard acknowledgement before cut; `359dca7` adds logical word navigation. |
 | P-807 | 04 | P1 | Disposable fixture geometry | Guided layout planning | `63da0a4` computes bounded aligned EFI/root ranges and metadata reservations. Native validation and writes remain open. |
+| A-542 | 05/06 | P0 | I-517 and A-541 | Document keyboard navigation | `b8db6a7` routes line and word movement only to the active document and supports selection extension. |
+| P-716 | 04/06 | P1 | P-709 through P-715 | Archive verification | `f540b8a` checks the exact catalogue-authorized manifest before payload verification. Installation authorization remains separate. |
+| I-805 | 01 | P1 | P-807 guided layout | Installer GPT fixture | `c884770` materializes both checked GPT copies in a new regular-file fixture. |
