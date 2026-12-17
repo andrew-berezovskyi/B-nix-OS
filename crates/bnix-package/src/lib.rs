@@ -6,6 +6,7 @@
 pub mod catalog_snapshot;
 pub mod check_schedule;
 pub mod installed_graph;
+pub mod payload;
 pub mod presentation;
 pub mod resolver;
 pub mod store;
