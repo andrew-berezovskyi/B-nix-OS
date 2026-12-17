@@ -425,6 +425,15 @@ impl EditorHit {
         if !super::contains(self.bounds, x, y) {
             return None;
         }
+        self.nearest_source_at(x, y)
+    }
+
+    pub(super) fn vertical_distance(&self, y: u32) -> u32 {
+        let top = self.bounds.y as u32;
+        y.abs_diff(y.clamp(top, top + self.bounds.height - 1))
+    }
+
+    pub(super) fn nearest_source_at(&self, x: u32, y: u32) -> Option<usize> {
         let offset = self
             .hit
             .source_at(x as i32 - self.bounds.x, y as i32 - self.bounds.y)?;

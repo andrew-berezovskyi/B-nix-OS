@@ -40,13 +40,14 @@ impl Default for Editor {
 }
 
 impl Editor {
-    pub(super) fn place_caret(&mut self, byte: usize) {
-        let selection = Selection {
-            anchor: byte,
-            cursor: byte,
-        };
-        if self.document.buffer_mut().set_selection(selection).is_ok() {
+    pub(super) fn select(&mut self, anchor: usize, cursor: usize) -> bool {
+        let selection = Selection { anchor, cursor };
+        let changed = self.document.buffer().selection() != selection || self.find_open();
+        if changed && self.document.buffer_mut().set_selection(selection).is_ok() {
             self.find.close();
+            true
+        } else {
+            false
         }
     }
 

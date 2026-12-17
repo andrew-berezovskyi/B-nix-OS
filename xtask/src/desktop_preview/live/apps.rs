@@ -896,8 +896,8 @@ impl Apps {
         self.editor.activate(5);
     }
 
-    pub(super) fn place_editor_caret(&mut self, byte: usize) {
-        self.editor.place_caret(byte);
+    pub(super) fn select_editor(&mut self, anchor: usize, cursor: usize) -> bool {
+        self.editor.select(anchor, cursor)
     }
 
     #[cfg(test)]

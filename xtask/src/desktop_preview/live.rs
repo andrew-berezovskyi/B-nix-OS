@@ -131,8 +131,19 @@ struct AppWindow {
 
 #[derive(Clone, Copy)]
 enum Drag {
-    Move { id: WindowId, offset: (i32, i32) },
-    Resize { id: WindowId, origin: (i32, i32) },
+    Move {
+        id: WindowId,
+        offset: (i32, i32),
+    },
+    Resize {
+        id: WindowId,
+        origin: (i32, i32),
+    },
+    SelectEditor {
+        id: WindowId,
+        bounds: Rect,
+        anchor: usize,
+    },
 }
 
 enum EditorKeys {
@@ -404,6 +415,7 @@ impl Session {
     }
 
     fn pointer_down(&mut self, x: u32, y: u32) -> crate::Result {
+        self.drag = None;
         if self.overlay.is_some() {
             if let Some(target) = self
                 .overlay_map
@@ -529,11 +541,56 @@ impl Session {
                     .iter()
                     .find_map(|hit| hit.source_at(body_x, body_y))
             {
-                self.apps.place_editor_caret(byte);
-                self.editor_hits.clear();
+                if self.apps.select_editor(byte, byte) {
+                    self.editor_hits.clear();
+                }
+                self.drag = Some(Drag::SelectEditor {
+                    id,
+                    bounds,
+                    anchor: byte,
+                });
             }
         }
         Ok(())
+    }
+
+    fn extend_editor_drag(&mut self, id: WindowId, bounds: Rect, anchor: usize, x: u32, y: u32) {
+        let stack = self.scene.windows();
+        if self.overlay.is_some()
+            || stack.focused() != Some(id)
+            || !stack
+                .windows()
+                .iter()
+                .any(|window| window.id == id && window.bounds == bounds)
+        {
+            self.drag = None;
+            return;
+        }
+
+        let body_end = if bounds.width < APP_WIDTH {
+            arrangement::compact_body_end(bounds.width)
+        } else {
+            bounds.height
+        };
+        let local_x = (x as i32 - bounds.x).clamp(1, bounds.width as i32 - 2) as u32;
+        let local_y =
+            (y as i32 - bounds.y).clamp(TITLEBAR_HEIGHT as i32, body_end as i32 - 1) as u32;
+        let cursor =
+            arrangement::app_input(bounds.width, local_x, local_y).and_then(|(body_x, body_y)| {
+                self.editor_hits
+                    .iter()
+                    .min_by_key(|hit| hit.vertical_distance(body_y))
+                    .and_then(|hit| hit.nearest_source_at(body_x, body_y))
+            });
+        let Some(cursor) = cursor else {
+            // Geometry invalidation requires a new rendered map before a
+            // captured move can safely resolve a document offset.
+            self.drag = None;
+            return;
+        };
+        if self.apps.select_editor(anchor, cursor) {
+            self.editor_hits.clear();
+        }
     }
 
     fn launcher<'a>(&self, catalogue: &'a [launcher::App<'static>; APP_COUNT]) -> Launcher<'a> {
@@ -609,6 +666,9 @@ impl Session {
                         .resize(id, width, height)
                         .map_err(failure)?;
                 }
+                Some(Drag::SelectEditor { id, bounds, anchor }) => {
+                    self.extend_editor_drag(id, bounds, anchor, x, y);
+                }
                 None => {}
             }
             return Ok(());
@@ -626,6 +686,9 @@ impl Session {
                     && self.apps.editor_key(Event::Escape)
                 {
                     self.editor_hits.clear();
+                    if matches!(self.drag, Some(Drag::SelectEditor { .. })) {
+                        self.drag = None;
+                    }
                     return Ok(());
                 }
                 return self.command(Command::Dismiss);
@@ -676,6 +739,9 @@ impl Session {
             if active == Some(App::Editor) {
                 if self.apps.editor_key(event) {
                     self.editor_hits.clear();
+                    if matches!(self.drag, Some(Drag::SelectEditor { .. })) {
+                        self.drag = None;
+                    }
                 }
                 return Ok(());
             }
@@ -812,7 +878,7 @@ mod editor_pointer_tests {
     use super::*;
     use bnix_text_buffer::Selection;
 
-    fn click_document_byte(session: &mut Session, expected: usize) -> crate::Result {
+    fn editor_point(session: &mut Session, expected: usize) -> (u32, u32) {
         let window_id = session.windows[App::Editor.offset()].unwrap().id;
         let bounds = session
             .scene
@@ -822,25 +888,151 @@ mod editor_pointer_tests {
             .find(|window| window.id == window_id)
             .unwrap()
             .bounds;
-        let hit = &session.editor_hits[0];
-        let body_y = hit.bounds.y as u32 + 7;
-        let local_y = (TITLEBAR_HEIGHT..bounds.height)
-            .find(|&y| {
-                arrangement::app_input(bounds.width, bounds.width / 2, y)
-                    .is_some_and(|(_, y)| y == body_y)
-            })
-            .expect("rendered editor row is visible");
-        let local_x = (0..bounds.width)
-            .find(|&x| {
+        for hit in &session.editor_hits {
+            let row_start = hit.bounds.y as u32;
+            let row_end = row_start + hit.bounds.height;
+            let Some(local_y) = (TITLEBAR_HEIGHT..bounds.height)
+                .filter_map(|y| {
+                    arrangement::app_input(bounds.width, bounds.width / 2, y)
+                        .map(|(_, mapped)| (y, mapped))
+                })
+                .filter(|&(_, mapped)| (row_start..row_end).contains(&mapped))
+                .min_by_key(|&(_, mapped)| mapped.abs_diff(row_start + 7))
+                .map(|(y, _)| y)
+            else {
+                continue;
+            };
+            if let Some(local_x) = (0..bounds.width).find(|&x| {
                 arrangement::app_input(bounds.width, x, local_y)
                     .and_then(|(x, y)| hit.source_at(x, y))
                     == Some(expected)
-            })
-            .expect("rendered caret stop is clickable");
-        session.event(Event::Down(
-            bounds.x as u32 + local_x,
-            bounds.y as u32 + local_y,
-        ))
+            }) {
+                return (bounds.x as u32 + local_x, bounds.y as u32 + local_y);
+            }
+        }
+        panic!("rendered caret stop {expected} is clickable");
+    }
+
+    fn click_document_byte(session: &mut Session, expected: usize) -> crate::Result {
+        let (x, y) = editor_point(session, expected);
+        session.event(Event::Down(x, y))
+    }
+
+    #[test]
+    fn editor_drag_selects_forward_and_backward_across_utf8_rows() -> crate::Result {
+        let mut session = Session::new(Mode::Light, false)?;
+        let mut renderer = paint::Renderer::new()?;
+        session.launch(App::Editor)?;
+        let text = "A\u{1f680}\u{457}\nquick\t\u{42f}Z";
+        session.event(Event::Text(text))?;
+        renderer.frame(&mut session)?;
+        click_document_byte(&mut session, 1)?;
+        renderer.frame(&mut session)?;
+        let (x, y) = editor_point(&mut session, 16);
+        session.event(Event::Move(x, y))?;
+        assert_eq!(
+            session.apps.editor_contents(),
+            (
+                text,
+                Selection {
+                    anchor: 1,
+                    cursor: 16
+                }
+            )
+        );
+        session.event(Event::Up)?;
+        session.event(Event::Move(x.saturating_sub(5), y))?;
+        assert_eq!(
+            session.apps.editor_contents().1,
+            Selection {
+                anchor: 1,
+                cursor: 16
+            }
+        );
+
+        session.place_active(window_chrome::Mode::SnapLeft)?;
+        renderer.frame(&mut session)?;
+        click_document_byte(&mut session, 16)?;
+        renderer.frame(&mut session)?;
+        let (x, y) = editor_point(&mut session, 5);
+        session.event(Event::Move(x, y))?;
+        assert_eq!(
+            session.apps.editor_contents(),
+            (
+                text,
+                Selection {
+                    anchor: 16,
+                    cursor: 5
+                }
+            )
+        );
+        session.event(Event::Up)?;
+        Ok(())
+    }
+
+    #[test]
+    fn editor_drag_cancels_on_stale_maps_lock_and_unrelated_window_drags() -> crate::Result {
+        let mut session = Session::new(Mode::Light, false)?;
+        let mut renderer = paint::Renderer::new()?;
+        session.launch(App::Editor)?;
+        session.event(Event::Text("one two"))?;
+        renderer.frame(&mut session)?;
+        let (target_x, target_y) = editor_point(&mut session, 5);
+        click_document_byte(&mut session, 0)?;
+        assert!(matches!(session.drag, Some(Drag::SelectEditor { .. })));
+        assert!(session.editor_hits.is_empty());
+        session.event(Event::Move(target_x, target_y))?;
+        assert!(session.drag.is_none());
+        assert_eq!(session.apps.editor_contents().1.range(), 0..0);
+
+        renderer.frame(&mut session)?;
+        click_document_byte(&mut session, 0)?;
+        session.command(Command::Overlay(Overlay::Lock))?;
+        session.event(Event::Move(target_x, target_y))?;
+        assert!(session.drag.is_none());
+        assert_eq!(session.apps.editor_contents().1.range(), 0..0);
+        session.command(Command::Dismiss)?;
+
+        renderer.frame(&mut session)?;
+        click_document_byte(&mut session, 0)?;
+        session.launch(App::Files)?;
+        session.event(Event::Move(target_x, target_y))?;
+        assert!(session.drag.is_none());
+        assert_eq!(session.apps.editor_contents().1.range(), 0..0);
+        session.launch(App::Editor)?;
+        renderer.frame(&mut session)?;
+        let id = session.windows[App::Editor.offset()].unwrap().id;
+        let bounds = session
+            .scene
+            .windows()
+            .windows()
+            .iter()
+            .find(|window| window.id == id)
+            .unwrap()
+            .bounds;
+        let title_x = bounds.x as u32 + 100;
+        let title_y = bounds.y as u32 + 10;
+        session.event(Event::Down(title_x, title_y))?;
+        assert!(matches!(session.drag, Some(Drag::Move { .. })));
+        session.event(Event::Move(title_x - 10, title_y))?;
+        session.event(Event::Up)?;
+        assert_eq!(session.apps.editor_contents().1.range(), 0..0);
+
+        let bounds = session
+            .scene
+            .windows()
+            .windows()
+            .iter()
+            .find(|window| window.id == id)
+            .unwrap()
+            .bounds;
+        let x = bounds.x as u32 + bounds.width - 5;
+        let y = bounds.y as u32 + bounds.height - 5;
+        session.event(Event::Down(x, y))?;
+        assert!(matches!(session.drag, Some(Drag::Resize { .. })));
+        session.event(Event::Move(x + 2, y))?;
+        assert_eq!(session.apps.editor_contents().1.range(), 0..0);
+        Ok(())
     }
 
     #[test]
