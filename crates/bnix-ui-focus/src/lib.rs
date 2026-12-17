@@ -6,6 +6,7 @@
 use core::num::NonZeroU64;
 
 pub mod layout;
+pub mod tabs;
 
 /// The toolkit assigns a fresh identity whenever it recreates a widget.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
