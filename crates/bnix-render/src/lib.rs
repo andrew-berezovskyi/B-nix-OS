@@ -6,6 +6,7 @@ pub mod damage;
 pub mod presentation;
 pub mod scale;
 pub mod scene;
+pub mod shell_layout;
 pub mod window_stack;
 
 const PIXEL_BYTES: usize = 4;
