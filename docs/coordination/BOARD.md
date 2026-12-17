@@ -187,3 +187,9 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | P-710 / P-711 | 04 | P1 | Trusted catalogue statement | Catalogue encoding and use | `5f9af1c` encodes the signed payload; `26c6b9f` scopes each verified use to live durable state and time. |
 | S-1006 | 01 | P2 | SDK sample package | SDK verification | `6066b12` proves matching manifest digest does not bypass ELF validation. |
 | I-513 | 01/06 | P2 | Host input regression | Viewer transport | `98d93ff` separates pasted text from explicit Enter; verified by the event test and headless Chrome. |
+| I-514 | 01 | P0 | I-512 window preference | Settings and compositor view | `0558c9e` binds staged placement, Apply and hit testing. Native persistence verification remains open. |
+| D-536 | 03/06 | P0 | Compositor output lifecycle | Software scene output | `1f3dfcf` replaces output geometry atomically and preserves live window state. |
+| P-806 | 04/06 | P1 | Installer execution phase and lease | Reconciliation | `a6cf500` checks conclusive service outcomes after ambiguity without retry or write authorization. |
+| A-537 | 05/06 | P0 | Existing glyph fitting and alignment | Toolkit text geometry | `a19ccd3` adds optional scalar caret positions and hit testing without adding work to ordinary text layout. |
+| I-515 | 01/06 | P0 | Settings and Control Center | Applied preference synchronization | `045a717` retains edited draft fields and observes unrelated applied changes. |
+| P-712 | 04/06 | P1 | Trusted catalogue and update ranking | Store offers | `9885531` selects an exact compatible release and distinguishes unavailable from incompatible choices. |

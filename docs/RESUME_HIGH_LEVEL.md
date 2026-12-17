@@ -21,6 +21,15 @@ Clean archive `5d6a466` passed `bash tools/qa/host-checks.sh` under pinned WSL2 
 - M10 `6066b12` adds ELF admission to SDK negative regression checks even when package metadata matches. Two clean local verification runs produced identical artifact hashes.
 - Host viewer `98d93ff` keeps pasted text separate from explicit Enter. The JS event regression and a headless Chrome input test passed.
 
+Exact archive `8941623` passed `bash tools/qa/host-checks.sh` (549 Rust and 10 Python checks, exit 0). It booted the normal image on `qemu64` and `max` and passed the VirtIO RootFS publication and read-only reopen guests on the same disposable file. See `target/bnix/high-level-8941623-host.log`, `target/bnix/high-level-8941623-native/checks.log` and the [candidate workflow](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/50056857158).
+
+- M5 Settings binding `0558c9e` stages control-side changes and moves the live titlebar hit targets after Apply. Exact app tests verify that discarding keeps the original side and that the left close target works after applying. Native reboot and persistence verification remain open.
+- M5 output replacement `1f3dfcf` preflights geometry and shell before mutation, preserves open window and resize state, and marks the new output dirty. Independent tests verify reference bytes under shrink and growth. Hardware mode changes remain outside the portable renderer.
+- M8 reconciliation `a6cf500` retains the operation, fixture and lease after ambiguous executor reports. The provider can report conclusive durable activation or quiescence without activation. The pending state cannot dispatch installation again.
+- M5 text geometry `a19ccd3` maps visible UTF-8 scalar boundaries to caret positions and hit-tests within laid-out lines. It follows actual advance and alignment. Grapheme shaping and the live editor binding remain separate.
+- M5 `045a717` keeps independently changed Control Center values when a Settings draft is open. Only fields edited in the draft override the latest applied state. The regression changes the control side between drafting and applying an unrelated scale setting.
+- M7 `9885531` selects a compatible Store offer using the same channel and OS checks as update and dependency admission. It distinguishes absent and incompatible releases and requires a compatible newer release for an update. Store service and update activation remain gated.
+
 | Track | Verified result | Remaining native work |
 | --- | --- | --- |
 | M5 rendering | `3dd392a` bypasses covered lower layers only after checking the exact alpha region in the immutable source frame. The fallback retains normal source-over order. Independent QA passed 76 tests. | Normal-image framebuffer handoff and Ring 3 compositor, shared surfaces and authorized input. |

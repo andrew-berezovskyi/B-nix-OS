@@ -11,10 +11,10 @@ The current owner-directed cycle prioritizes native-ready M5 components and adva
 | M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
 | M3 | VERIFIED | The exact `7163ee1` clean build passed 180 host cases, 64 distinct QEMU cases, independent production/IPC/nesting replays and reproducible boot artifacts. |
 | M4 | IN PROGRESS | Isolated QEMU profiles verify AP dispatch, live read-only VirtIO DMA and GPT recovery. Production SMP scheduling, VFS and persistent writes are open. |
-| M5 | IN PROGRESS | The shared compositor has an exact opaque-layer repaint path. The Windows/WSL2 preview verifies 720p/1080p presentation, Snap, two workspaces and seven application views. Native display, input and compositor acceptance remain open. |
+| M5 | IN PROGRESS | Software composition supports bounded window damage, buffer shutdown and transactional output replacement. Rust app tests exercise Editor search, Terminal input and Settings window controls. Native display, input and compositor acceptance remain open. |
 | M6 | PLANNED | Native networking acceptance follows [SPEC.md](SPEC.md). |
-| M7 | IN PROGRESS | Verified components include manifest, dependency plans, update and Store models, and exact manifest binding for an authenticated catalogue index. Trusted key management and native transaction services remain open. |
-| M8 | IN PROGRESS | The installer has a disk-free state model, fixture-driven host previews and a typed Live preferences handoff. Native target selection, execution and session startup remain gated. |
+| M7 | IN PROGRESS | A bounded catalogue policy checks authenticated statement bytes, expiry, monotonic sequence and scoped use against durable state supplied by the caller. Trusted key management, time and native transaction services remain open. |
+| M8 | IN PROGRESS | The fixture-only installer verifies approval against a complete reviewed plan and retains the original operation for reconciliation after an uncertain result. Native target selection, execution and Live startup remain gated. |
 | M9 | PLANNED | Native graphics acceleration and device acceptance follow [SPEC.md](SPEC.md). |
 | M10 | IN PROGRESS | The SDK builds a validated static ELF64 and staged manifest. Two clean SDK builds reproduce the CLI, manifest and three Toolkit scene artifacts. Guest launch and the native graphical SDK remain open. |
 | M11 | PLANNED | Native compatibility work and acceptance follow [SPEC.md](SPEC.md). |
