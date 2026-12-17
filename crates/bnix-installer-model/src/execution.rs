@@ -9,6 +9,7 @@ pub enum Phase {
     Revalidate,
     Execute,
     Cancel,
+    Reconcile,
 }
 
 /// A response key for one operation, approved fixture, phase, and optional lease.
@@ -58,6 +59,14 @@ pub enum CancellationResult {
     Uncertain,
 }
 
+/// Conclusive service evidence for the original operation. Until the service
+/// can attest one of these results, the coordinator remains in reconciliation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReconciliationResult {
+    DurablyActivated,
+    QuiescentWithoutActivation,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
     TargetRejected,
@@ -66,7 +75,8 @@ pub enum Outcome {
     ExecutorReportedCancellation,
     ExecutorReportedCompletion,
     ExecutorReportedFailure,
-    NeedsReview,
+    ReconciledActivation,
+    ReconciledWithoutActivation,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,6 +85,7 @@ pub enum Status {
     Ready { lease: NonZeroU128 },
     Running { lease: NonZeroU128 },
     Cancelling { lease: NonZeroU128 },
+    Reconciling { lease: NonZeroU128 },
     Finished(Outcome),
 }
 
@@ -223,11 +234,13 @@ impl<'a> Coordinator<'a> {
         if ticket != self.ticket(Phase::Execute, Some(lease)) {
             return Err(Error::StaleTicket);
         }
-        self.state = Status::Finished(match result {
-            ExecutionResult::ReportedCompletion => Outcome::ExecutorReportedCompletion,
-            ExecutionResult::Failed => Outcome::ExecutorReportedFailure,
-            ExecutionResult::Uncertain => Outcome::NeedsReview,
-        });
+        self.state = match result {
+            ExecutionResult::ReportedCompletion => {
+                Status::Finished(Outcome::ExecutorReportedCompletion)
+            }
+            ExecutionResult::Failed => Status::Finished(Outcome::ExecutorReportedFailure),
+            ExecutionResult::Uncertain => Status::Reconciling { lease },
+        };
         Ok(())
     }
 
@@ -242,9 +255,40 @@ impl<'a> Coordinator<'a> {
         if ticket != self.ticket(Phase::Cancel, Some(lease)) {
             return Err(Error::StaleTicket);
         }
+        self.state = match result {
+            CancellationResult::StoppedBeforeActivation => {
+                Status::Finished(Outcome::ExecutorReportedCancellation)
+            }
+            CancellationResult::Uncertain => Status::Reconciling { lease },
+        };
+        Ok(())
+    }
+
+    /// Identify a read-only status inquiry for the original operation and
+    /// lease. Dispatching an inquiry grants no permission to execute again.
+    pub fn reconciliation_ticket(&self) -> Option<Ticket> {
+        let Status::Reconciling { lease } = self.state else {
+            return None;
+        };
+        Some(self.ticket(Phase::Reconcile, Some(lease)))
+    }
+
+    /// The authorized service must attest durable activation or that the
+    /// original operation has stopped and can no longer activate. A report
+    /// without conclusive evidence leaves the inquiry pending.
+    pub fn acknowledge_reconciliation(
+        &mut self,
+        ticket: Ticket,
+        result: ReconciliationResult,
+    ) -> Result<(), Error> {
+        if self.reconciliation_ticket() != Some(ticket) {
+            return Err(Error::StaleTicket);
+        }
         self.state = Status::Finished(match result {
-            CancellationResult::StoppedBeforeActivation => Outcome::ExecutorReportedCancellation,
-            CancellationResult::Uncertain => Outcome::NeedsReview,
+            ReconciliationResult::DurablyActivated => Outcome::ReconciledActivation,
+            ReconciliationResult::QuiescentWithoutActivation => {
+                Outcome::ReconciledWithoutActivation
+            }
         });
         Ok(())
     }
