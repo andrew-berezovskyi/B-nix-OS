@@ -44,7 +44,7 @@ jobs:
           cp target/bnix/normal/bnix.iso "release-assets/$name"
           printf 'tag=%s\ncommit=%s\narchitecture=x86-64\nfirmware=UEFI\n' "$RELEASE_TAG" "$(git rev-parse HEAD)" > release-assets/build.txt
           (cd release-assets && sha256sum "$name" > "$name.sha256" && sha256sum -c "$name.sha256")
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: verified-release-assets
           path: release-assets
