@@ -4,6 +4,9 @@ use bnix_text_buffer::{
     edit_history::EditHistory,
     find_panel::{Control, FindPanel, Outcome, QueryEdit},
 };
+use bnix_ui_focus::{
+    ModalId, confirmation::Effect as ConfirmationEffect, dialog::Key as DialogKey,
+};
 use bnix_ui_theme::tokens;
 
 use crate::desktop_preview::EditText;
@@ -12,6 +15,9 @@ use super::{
     super::{EditorMotion, Event},
     Ui, t,
 };
+
+mod restore_prompt;
+use restore_prompt::RestorePrompt;
 
 const CAPACITY: usize = 4096;
 const HISTORY_STEPS: usize = 8;
@@ -71,6 +77,9 @@ pub(super) struct Editor {
     find_result: Outcome,
     query_rejected: bool,
     vertical_column: Option<usize>,
+    restore: Option<RestorePrompt>,
+    restore_ids: u64,
+    locale_uk: bool,
     status: (&'static str, &'static str),
 }
 
@@ -83,6 +92,9 @@ impl Default for Editor {
             find_result: Outcome::Inactive,
             query_rejected: false,
             vertical_column: None,
+            restore: None,
+            restore_ids: 1,
+            locale_uk: false,
             status: (
                 "Type to edit",
                 "\u{412}\u{432}\u{435}\u{434}\u{456}\u{442}\u{44c} \u{442}\u{435}\u{43a}\u{441}\u{442}",
@@ -93,6 +105,9 @@ impl Default for Editor {
 
 impl Editor {
     pub(super) fn select(&mut self, anchor: usize, cursor: usize) -> bool {
+        if self.restore_open() {
+            return false;
+        }
         let selection = Selection { anchor, cursor };
         let was_find = self.find_open();
         let buffer = self.document.buffer_mut();
@@ -180,6 +195,11 @@ impl Editor {
     }
 
     pub(super) fn activate(&mut self, action: u8) {
+        if let Some(prompt) = &mut self.restore {
+            let effect = prompt.activate(action, &self.document);
+            self.finish_restore_prompt(effect);
+            return;
+        }
         self.vertical_column = None;
         match action {
             UNDO => self.replay_edit(false),
@@ -214,20 +234,11 @@ impl Editor {
                     ),
                 };
             }
-            2 => {
-                self.status = if self.document.restore_saved() {
-                    self.history.clear();
-                    (
-                        "Restored session snapshot",
-                        "\u{41a}\u{43e}\u{43f}\u{456}\u{44e} \u{441}\u{435}\u{430}\u{43d}\u{441}\u{443} \u{432}\u{456}\u{434}\u{43d}\u{43e}\u{432}\u{43b}\u{435}\u{43d}\u{43e}",
-                    )
-                } else {
-                    (
-                        "Save a session snapshot first",
-                        "\u{421}\u{43f}\u{43e}\u{447}\u{430}\u{442}\u{43a}\u{443} \u{437}\u{431}\u{435}\u{440}\u{435}\u{436}\u{456}\u{442}\u{44c} \u{43a}\u{43e}\u{43f}\u{456}\u{44e}",
-                    )
-                }
+            2 if self.document.saved_bytes().is_some() && self.document.needs_save() => {
+                self.restore =
+                    RestorePrompt::new(&mut self.restore_ids, &self.document, self.locale_uk);
             }
+            2 => self.restore_session(),
             3 => self
                 .document
                 .buffer_mut()
@@ -240,11 +251,66 @@ impl Editor {
         }
     }
 
+    fn restore_session(&mut self) {
+        self.status = if self.document.restore_saved() {
+            self.history.clear();
+            (
+                "Restored session snapshot",
+                "\u{41a}\u{43e}\u{43f}\u{456}\u{44e} \u{441}\u{435}\u{430}\u{43d}\u{441}\u{443} \u{432}\u{456}\u{434}\u{43d}\u{43e}\u{432}\u{43b}\u{435}\u{43d}\u{43e}",
+            )
+        } else {
+            (
+                "Save a session snapshot first",
+                "\u{421}\u{43f}\u{43e}\u{447}\u{430}\u{442}\u{43a}\u{443} \u{437}\u{431}\u{435}\u{440}\u{435}\u{436}\u{456}\u{442}\u{44c} \u{43a}\u{43e}\u{43f}\u{456}\u{44e}",
+            )
+        }
+    }
+
+    fn finish_restore_prompt(&mut self, effect: ConfirmationEffect<ModalId>) {
+        match effect {
+            ConfirmationEffect::Confirmed(_) => {
+                self.restore = None;
+                self.restore_session();
+            }
+            ConfirmationEffect::Cancelled | ConfirmationEffect::TargetChanged => {
+                self.restore = None;
+            }
+            ConfirmationEffect::None | ConfirmationEffect::FocusChanged(_) => {}
+        }
+    }
+
+    pub(super) fn restore_open(&self) -> bool {
+        self.restore.is_some()
+    }
+
+    pub(super) fn dismiss_restore(&mut self) -> bool {
+        self.restore.take().is_some()
+    }
+
+    pub(super) fn set_locale(&mut self, uk: bool) {
+        if self.locale_uk != uk {
+            self.dismiss_restore();
+            self.locale_uk = uk;
+        }
+    }
+
     pub(super) fn find_open(&self) -> bool {
         self.find.focused().is_some()
     }
 
     pub(super) fn key(&mut self, event: Event<'_>) -> bool {
+        if let Some(prompt) = &mut self.restore {
+            let key = match event {
+                Event::FocusTab { backward: false } => DialogKey::Tab,
+                Event::FocusTab { backward: true } => DialogKey::BackTab,
+                Event::Enter => DialogKey::Enter,
+                Event::Escape => DialogKey::Escape,
+                _ => return false,
+            };
+            let effect = prompt.key(key, &self.document);
+            self.finish_restore_prompt(effect);
+            return true;
+        }
         if let Event::EditorMotion {
             motion: motion @ (EditorMotion::LineUp | EditorMotion::LineDown),
             extend,
@@ -442,6 +508,9 @@ impl Editor {
     }
 
     pub(super) fn draw(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
+        if let Some(prompt) = &self.restore {
+            return prompt.draw(ui);
+        }
         let theme = ui.theme();
         let uk = ui.locale_uk();
         let buffer = self.document.buffer();
@@ -779,33 +848,34 @@ mod tests {
         assert_eq!(editor.document.buffer().text(), "a\u{457}!");
     }
 
+    fn button_point(session: &mut crate::desktop_preview::live::Session, action: u8) -> (u32, u32) {
+        use crate::desktop_preview::live::App;
+        let window_id = session.windows[App::Editor.offset()].unwrap().id;
+        let window = session
+            .scene
+            .windows()
+            .windows()
+            .iter()
+            .find(|window| window.id == window_id)
+            .unwrap()
+            .bounds;
+        let bounds = session.action_maps[App::Editor.offset()]
+            .iter()
+            .find(|target| target.action == action)
+            .unwrap()
+            .bounds;
+        (
+            (window.x + bounds.x + 8) as u32,
+            (window.y + bounds.y + 8) as u32,
+        )
+    }
+
     #[test]
     fn undo_redo_buttons_use_rust_pointer_routing_and_preserve_lock_scope() -> crate::Result {
         use crate::desktop_preview::live::{
             App, Command, Event, Overlay, Session, paint::Renderer,
         };
         use bnix_ui_theme::Mode;
-
-        fn button_point(session: &mut Session, action: u8) -> (u32, u32) {
-            let window_id = session.windows[App::Editor.offset()].unwrap().id;
-            let window = session
-                .scene
-                .windows()
-                .windows()
-                .iter()
-                .find(|window| window.id == window_id)
-                .unwrap()
-                .bounds;
-            let bounds = session.action_maps[App::Editor.offset()]
-                .iter()
-                .find(|target| target.action == action)
-                .unwrap()
-                .bounds;
-            (
-                (window.x + bounds.x + 8) as u32,
-                (window.y + bounds.y + 8) as u32,
-            )
-        }
 
         let mut session = Session::new(Mode::Light, false)?;
         let mut renderer = Renderer::new()?;
@@ -866,9 +936,103 @@ mod tests {
         editor.activate(REDO);
         assert_eq!(editor.document.buffer().text(), "a!\nZ");
         editor.activate(2);
+        editor.key(Event::FocusTab { backward: false });
+        editor.key(Event::Enter);
         assert!(!editor.history.can_undo());
         assert!(!editor.history.can_redo());
         assert_eq!(editor.document.buffer().text(), "a\u{1f680}\u{457}\nZ");
+    }
+
+    #[test]
+    fn restore_review_requires_both_original_dirty_bytes_and_saved_baseline() {
+        for update_baseline in [false, true] {
+            let mut editor = Editor::default();
+            editor.text("session snapshot");
+            editor.activate(1);
+            editor.text(" dirty");
+            editor.activate(2);
+            assert!(editor.restore_open());
+            if update_baseline {
+                editor.document.save(|_| Ok::<_, ()>(())).unwrap();
+            } else {
+                editor.text(" \u{1f680}");
+            }
+            let expected = editor.document.buffer().text().to_owned();
+            let undo = editor.history.can_undo();
+            editor.activate(restore_prompt::CONFIRM_RESTORE);
+            assert!(!editor.restore_open());
+            assert_eq!(editor.contents().0, expected);
+            assert_eq!(editor.history.can_undo(), undo);
+        }
+    }
+
+    #[test]
+    fn rendered_restore_prompt_cancels_under_lock_and_ignores_stale_controls() -> crate::Result {
+        use crate::desktop_preview::live::{
+            App, Command, Event, Overlay, Session, paint::Renderer,
+        };
+        use bnix_ui_theme::Mode;
+
+        let mut session = Session::new(Mode::Light, false)?;
+        let mut renderer = Renderer::new()?;
+        session.launch(App::Editor)?;
+        session.event(Event::Text("baseline"))?;
+        renderer.frame(&mut session)?;
+        let (x, y) = button_point(&mut session, 1);
+        session.event(Event::Down(x, y))?;
+        session.event(Event::Text(" dirty"))?;
+        let dirty = session.apps.editor_contents().1;
+        renderer.frame(&mut session)?;
+        let (restore_x, restore_y) = button_point(&mut session, 2);
+        session.event(Event::Down(restore_x, restore_y))?;
+        assert!(session.apps.editor_restore_open());
+        assert!(session.editor_owns_tab());
+        assert!(session.action_maps[App::Editor.offset()].is_empty());
+        assert!(session.editor_hits.is_empty());
+        session.event(Event::Enter)?;
+        assert!(!session.apps.editor_restore_open());
+        assert_eq!(session.apps.editor_contents(), ("baseline dirty", dirty));
+
+        renderer.frame(&mut session)?;
+        session.event(Event::Down(restore_x, restore_y))?;
+        renderer.frame(&mut session)?;
+        let (old_confirm_x, old_confirm_y) =
+            button_point(&mut session, restore_prompt::CONFIRM_RESTORE);
+        session.event(Event::Text("ignored"))?;
+        session.event(Event::Backspace)?;
+        session.command(Command::Overlay(Overlay::Lock))?;
+        assert!(!session.apps.editor_restore_open());
+        assert!(session.action_maps[App::Editor.offset()].is_empty());
+        session.event(Event::Down(old_confirm_x, old_confirm_y))?;
+        session.command(Command::Dismiss)?;
+        session.event(Event::Down(old_confirm_x, old_confirm_y))?;
+        assert_eq!(session.apps.editor_contents(), ("baseline dirty", dirty));
+
+        renderer.frame(&mut session)?;
+        session.event(Event::Down(restore_x, restore_y))?;
+        session.event(Event::Down(old_confirm_x, old_confirm_y))?;
+        assert!(session.apps.editor_restore_open());
+        assert_eq!(session.apps.editor_contents(), ("baseline dirty", dirty));
+        session.event(Event::Escape)?;
+        assert!(!session.apps.editor_restore_open());
+        assert_eq!(session.apps.editor_contents(), ("baseline dirty", dirty));
+
+        renderer.frame(&mut session)?;
+        session.event(Event::Down(restore_x, restore_y))?;
+        session.event(Event::FocusTab { backward: false })?;
+        session.event(Event::Enter)?;
+        assert_eq!(session.apps.editor_contents().0, "baseline");
+        assert!(session.action_maps[App::Editor.offset()].is_empty());
+
+        session.event(Event::Text(" new"))?;
+        renderer.frame(&mut session)?;
+        session.event(Event::Down(restore_x, restore_y))?;
+        renderer.frame(&mut session)?;
+        let (x, y) = button_point(&mut session, restore_prompt::CONFIRM_RESTORE);
+        session.event(Event::Down(x, y))?;
+        assert!(!session.apps.editor_restore_open());
+        assert_eq!(session.apps.editor_contents().0, "baseline");
+        Ok(())
     }
 
     #[test]
@@ -901,6 +1065,8 @@ mod tests {
         editor.text("\u{8}!");
         assert_eq!(editor.document.buffer().text(), "a\u{1f680}\nla!t");
         editor.activate(2);
+        editor.key(Event::FocusTab { backward: false });
+        editor.key(Event::Enter);
         assert_eq!(editor.document.buffer().text(), "a\u{1f680}\nlast");
         assert!(!editor.document.needs_save());
         editor.text(&"x".repeat(CAPACITY));

@@ -457,6 +457,10 @@ impl Session {
                 self.workspace_name = None;
             }
             self.notices.set_locked(self.overlay == Some(Overlay::Lock));
+            if self.overlay == Some(Overlay::Lock) && self.apps.dismiss_editor_restore() {
+                self.action_maps[App::Editor.offset()].clear();
+                self.editor_hits.clear();
+            }
         }
         if matches!(
             action,
@@ -584,6 +588,8 @@ impl Session {
                         self.action_maps[app.offset()].clear();
                     }
                     if app == App::Editor {
+                        self.apps.dismiss_editor_restore();
+                        self.action_maps[App::Editor.offset()].clear();
                         self.editor_hits.clear();
                     }
                     self.workspaces.prune_closed(self.scene.windows());
@@ -619,9 +625,13 @@ impl Session {
                 .iter()
                 .find(|hit| contains(hit.bounds, body_x, body_y))
             {
+                let was_restore = app == App::Editor && self.apps.editor_restore_open();
                 self.apply_app(app, target.action);
                 if app == App::Editor {
                     self.editor_hits.clear();
+                    if was_restore != self.apps.editor_restore_open() {
+                        self.action_maps[App::Editor.offset()].clear();
+                    }
                 }
             } else if app == App::Editor
                 && let Some(byte) = self
@@ -705,7 +715,7 @@ impl Session {
             return KeyboardOwner::Unclaimed;
         }
         match self.active() {
-            Some(App::Editor) if self.apps.editor_find_open() => KeyboardOwner::FindTab,
+            Some(App::Editor) if self.apps.editor_claims_tab() => KeyboardOwner::FindTab,
             Some(App::Editor) => KeyboardOwner::DocumentMotion,
             Some(App::Terminal) => KeyboardOwner::TerminalPaging,
             _ => KeyboardOwner::Unclaimed,
@@ -715,6 +725,21 @@ impl Session {
     #[cfg(test)]
     fn editor_owns_tab(&mut self) -> bool {
         matches!(self.keyboard_owner(), KeyboardOwner::FindTab)
+    }
+
+    fn dispatch_editor_key(&mut self, event: Event<'_>) -> bool {
+        let was_restore = self.apps.editor_restore_open();
+        if !self.apps.editor_key(event) {
+            return false;
+        }
+        if was_restore != self.apps.editor_restore_open() {
+            self.action_maps[App::Editor.offset()].clear();
+        }
+        self.editor_hits.clear();
+        if matches!(self.drag, Some(Drag::SelectEditor { .. })) {
+            self.drag = None;
+        }
+        true
     }
 
     fn event(&mut self, event: Event<'_>) -> crate::Result {
@@ -773,12 +798,8 @@ impl Session {
             Event::Escape => {
                 if self.overlay.is_none()
                     && self.active() == Some(App::Editor)
-                    && self.apps.editor_key(Event::Escape)
+                    && self.dispatch_editor_key(Event::Escape)
                 {
-                    self.editor_hits.clear();
-                    if matches!(self.drag, Some(Drag::SelectEditor { .. })) {
-                        self.drag = None;
-                    }
                     return Ok(());
                 }
                 return self.command(Command::Dismiss);
@@ -848,12 +869,7 @@ impl Session {
                 return self.apps.files_key(event);
             }
             if active == Some(App::Editor) {
-                if self.apps.editor_key(event) {
-                    self.editor_hits.clear();
-                    if matches!(self.drag, Some(Drag::SelectEditor { .. })) {
-                        self.drag = None;
-                    }
-                }
+                self.dispatch_editor_key(event);
                 return Ok(());
             }
             if active == Some(App::Terminal) {
