@@ -1,0 +1,11 @@
+[package]
+name = "bnix-sdk-ui-components"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+bnix-render = { path = "../../crates/bnix-render" }
+bnix-ui-theme = { path = "../../crates/bnix-ui-theme" }

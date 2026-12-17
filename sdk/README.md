@@ -25,7 +25,20 @@ The ELF is a B-nix payload. The current production launcher admits only the buil
 
 ## Explore UI components
 
-Run `cargo xtask desktop-preview target/sdk-desktop-preview` from the repository root to inspect generated output from the in-tree renderer and toolkit components. The [M5 desktop specification](../docs/M5_DESKTOP_SPEC.md) describes the native UI target. Native GUI application templates depend on the window and compositor integration.
+The host Rust example renders three Silver Birch control states into a binary PPM. It uses the same software surface and control paint recipes as the desktop code. Read the image left to right for a primary button at rest, the same button with keyboard focus, and a selected menu row. The example draws control chrome. Labels and input events belong to the caller.
+
+```bash
+cargo run --locked --offline --manifest-path sdk/ui-components/Cargo.toml \
+    --target-dir target/sdk-ui-components -- light target/sdk-ui-components/light.ppm
+cargo run --locked --offline --manifest-path sdk/ui-components/Cargo.toml \
+    --target-dir target/sdk-ui-components -- dark target/sdk-ui-components/dark.ppm
+cargo test --locked --offline --manifest-path sdk/ui-components/Cargo.toml \
+    --target-dir target/sdk-ui-components
+```
+
+The renderer also accepts `high-contrast`. All three modes produce 392 × 128 images. A PPM viewer can open the files directly. The regression test checks their encoding, size, and reference colors for each theme.
+
+For the wider desktop, run `cargo xtask desktop-preview target/sdk-desktop-preview` from the repository root to inspect generated output from the in-tree renderer and toolkit components. The [M5 desktop specification](../docs/M5_DESKTOP_SPEC.md) describes the native UI target. Native GUI application templates depend on the window and compositor integration.
 
 ## Verification record
 
