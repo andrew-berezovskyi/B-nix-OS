@@ -3,6 +3,7 @@
 mod apps;
 mod arrangement;
 pub(crate) mod installer;
+mod notices;
 mod paint;
 mod server;
 
@@ -11,6 +12,7 @@ use std::{fs, path::Path, time::Instant};
 use bnix_render::{
     Layout, PixelFormat, Rect,
     launcher::{self, AppId, Direction, Launcher},
+    notifications::{NoticeId, NoticeView},
     scale::{Extent, Point},
     scene::Scene,
     shell_layout::{Hit, Items, ShellLayout},
@@ -108,6 +110,8 @@ enum Command {
     Motion,
     Side,
     ClearNotices,
+    DismissNotice(NoticeId),
+    ToggleDnd,
     Place(window_chrome::Mode),
     MoveWorkspace,
 }
@@ -165,7 +169,7 @@ struct Session {
     editor_hits: Vec<paint::EditorHit>,
     overlay: Option<Overlay>,
     overlay_map: Vec<Target<Command>>,
-    notices: Vec<&'static str>,
+    notices: notices::Center,
     query: String,
     launcher_selected: Option<App>,
     drag: Option<Drag>,
@@ -195,7 +199,7 @@ impl Session {
             editor_hits: Vec::new(),
             overlay: None,
             overlay_map: Vec::new(),
-            notices: Vec::new(),
+            notices: notices::Center::new(),
             query: String::new(),
             launcher_selected: None,
             drag: None,
@@ -273,10 +277,20 @@ impl Session {
     }
 
     fn notify(&mut self, text: &'static str) {
-        if self.notices.len() == 6 {
-            self.notices.remove(0);
+        let tick = self.notice_tick().unwrap_or(0);
+        self.notices.post(tick, text);
+    }
+
+    fn notice_tick(&self) -> Option<u64> {
+        self.clock
+            .map(|clock| clock.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+    }
+
+    fn notice_toast(&self) -> Option<NoticeView<'_>> {
+        if self.overlay.is_some() {
+            return None;
         }
-        self.notices.push(text);
+        self.notices.toast(self.notice_tick()?)
     }
 
     fn show_only(&mut self, active: App) -> crate::Result {
@@ -289,12 +303,16 @@ impl Session {
     }
 
     fn command(&mut self, action: Command) -> crate::Result {
+        let previous_overlay = self.overlay;
         match action {
             Command::Open(app) => self.launch(app)?,
             Command::Overlay(overlay) => {
                 self.overlay = (self.overlay != Some(overlay)).then_some(overlay);
                 self.overlay_opened = self.clock.map(|_| Instant::now());
                 self.drag = None;
+                if overlay == Overlay::Notifications {
+                    self.notices.abandon_toast();
+                }
                 if overlay == Overlay::Launcher {
                     self.query.clear();
                     self.launcher_selected = None;
@@ -324,6 +342,8 @@ impl Session {
                 self.notify("Window controls moved.");
             }
             Command::ClearNotices => self.notices.clear(),
+            Command::DismissNotice(id) => self.notices.dismiss(id),
+            Command::ToggleDnd => self.notices.toggle_dnd(),
             Command::Place(mode) => {
                 self.overlay = None;
                 self.place_active(mode)?;
@@ -332,6 +352,10 @@ impl Session {
                 self.overlay = None;
                 self.move_active_window()?;
             }
+        }
+        if self.overlay != previous_overlay {
+            self.overlay_map.clear();
+            self.notices.set_locked(self.overlay == Some(Overlay::Lock));
         }
         if matches!(
             action,
@@ -380,9 +404,12 @@ impl Session {
                 .overlay
                 .is_some_and(|overlay| !contains(paint::overlay_rect(overlay), x, y))
             {
-                self.overlay = None;
+                return self.command(Command::Dismiss);
             }
             return Ok(());
+        }
+        if self.notice_toast().is_some() && contains(notices::TOAST_BOUNDS, x, y) {
+            return self.command(Command::Overlay(Overlay::Notifications));
         }
         if y < TITLEBAR_HEIGHT {
             let workspace = self

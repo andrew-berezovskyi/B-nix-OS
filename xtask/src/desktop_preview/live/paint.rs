@@ -260,6 +260,23 @@ impl Renderer {
         session.overlay_map.clear();
         if let Some(overlay) = session.overlay {
             draw_overlay(&mut ui, session, overlay)?;
+        } else if let Some(notice) = session.notice_toast() {
+            let bounds = super::notices::TOAST_BOUNDS;
+            ui.painter
+                .surface
+                .fill_rounded(bounds, 14, rgb(theme.border), bounds);
+            let inner = Rect {
+                x: bounds.x + 1,
+                y: bounds.y + 1,
+                width: bounds.width - 2,
+                height: bounds.height - 2,
+            };
+            ui.painter
+                .surface
+                .fill_rounded(inner, 13, rgb(theme.elevated), bounds);
+            ui.origin = (bounds.x as u32 + 17, bounds.y as u32 + 10);
+            ui.text(notice.title, 0, 0, 360, tokens::BUTTON, theme.text)?;
+            ui.text(notice.body, 0, 26, 360, tokens::BODY, theme.secondary_text)?;
         }
         Ok(&self.scratch)
     }
@@ -792,25 +809,41 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
             }
         }
         Overlay::Notifications => {
-            if session.notices.is_empty() {
+            button(
+                ui,
+                &mut session.overlay_map,
+                "Do Not Disturb",
+                42,
+                Command::ToggleDnd,
+                session.notices.dnd(),
+            )?;
+            let mut rows = session.notices.rows().peekable();
+            if rows.peek().is_none() {
                 ui.text(
                     "No preview session notifications",
                     0,
-                    54,
+                    94,
                     360,
                     tokens::BODY,
                     theme.secondary_text,
                 )?;
             }
-            for (index, notice) in session.notices.iter().rev().enumerate() {
+            for (index, notice) in rows.enumerate() {
+                let row = 91 + index as u32 * 63;
+                ui.text(notice.title, 0, row + 4, 258, tokens::BUTTON, theme.text)?;
                 ui.text(
-                    notice,
+                    notice.body,
                     0,
-                    54 + index as u32 * 36,
+                    row + 29,
                     360,
                     tokens::BODY,
-                    theme.text,
+                    theme.secondary_text,
                 )?;
+                let bounds = ui.control("Dismiss", 264, row, 98, false)?;
+                session.overlay_map.push(Target {
+                    bounds,
+                    action: Command::DismissNotice(notice.id),
+                });
             }
             button(
                 ui,
