@@ -36,6 +36,7 @@ pub struct ResizeTicket {
     window: WindowId,
     serial: u64,
     size: (u32, u32),
+    origin: Option<(i32, i32)>,
 }
 
 impl ResizeTicket {
@@ -70,6 +71,7 @@ pub enum StackError {
     NoCapture,
     PointerCoordinate,
     ResizeLimits,
+    PlacementBounds,
     ResizeFrame,
     StaleResize,
     DamageExtent,
@@ -405,10 +407,22 @@ impl WindowStack {
         Ok(())
     }
 
+    /// A changed origin supersedes fixed-origin placement offers. An
+    /// unchanged move and dimension-only offers preserve pending resize state.
     pub fn move_to(&mut self, id: WindowId, x: i32, y: i32) -> Result<(), StackError> {
         let index = self.index(id)?;
         let bounds = self.windows[index].bounds;
-        self.update_bounds(index, Rect { x, y, ..bounds })
+        if (bounds.x, bounds.y) == (x, y) {
+            return Ok(());
+        }
+        self.update_bounds(index, Rect { x, y, ..bounds })?;
+        if self.windows[index]
+            .pending_resize
+            .is_some_and(|ticket| ticket.origin.is_some())
+        {
+            self.windows[index].pending_resize = None;
+        }
+        Ok(())
     }
 
     /// Direct compositor resize supersedes any pending offer.
@@ -436,9 +450,48 @@ impl WindowStack {
         size: (u32, u32),
         limits: ResizeLimits,
     ) -> Result<ResizeTicket, StackError> {
+        self.request_geometry(client, window, size, None, limits)
+    }
+
+    /// Offer an atomic placement and replacement bitmap. Keep current
+    /// position, geometry and output damage until the exact frame is accepted.
+    /// The proposed exclusive edges must fit signed output coordinates.
+    /// A successful offer supersedes any pending offer; an invalid one leaves
+    /// pending state intact. The compositor chooses where off-screen placement
+    /// is permitted and presents the matching frame only after commit.
+    pub fn request_placement(
+        &mut self,
+        client: ClientId,
+        window: WindowId,
+        bounds: Rect,
+        limits: ResizeLimits,
+    ) -> Result<ResizeTicket, StackError> {
+        self.request_geometry(
+            client,
+            window,
+            (bounds.width, bounds.height),
+            Some((bounds.x, bounds.y)),
+            limits,
+        )
+    }
+
+    fn request_geometry(
+        &mut self,
+        client: ClientId,
+        window: WindowId,
+        size: (u32, u32),
+        origin: Option<(i32, i32)>,
+        limits: ResizeLimits,
+    ) -> Result<ResizeTicket, StackError> {
         self.authorize(client, window)?;
         if !limits.allows(size) {
             return Err(StackError::ResizeLimits);
+        }
+        if origin.is_some_and(|(x, y)| {
+            i64::from(x) + i64::from(size.0) > i64::from(i32::MAX)
+                || i64::from(y) + i64::from(size.1) > i64::from(i32::MAX)
+        }) {
+            return Err(StackError::PlacementBounds);
         }
         let index = self.index(window)?;
         let serial = self.next_resize;
@@ -447,6 +500,7 @@ impl WindowStack {
             window,
             serial,
             size,
+            origin,
         };
         self.windows[index].pending_resize = Some(ticket);
         Ok(ticket)
@@ -470,16 +524,16 @@ impl WindowStack {
         }
         let (width, height) = ticket.size;
         let bounds = self.windows[index].bounds;
-        self.update_bounds(
-            index,
-            Rect {
-                width,
-                height,
-                ..bounds
-            },
-        )?;
-        // An equal-size replacement updates content even without geometry damage.
-        if (bounds.width, bounds.height) == ticket.size {
+        let (x, y) = ticket.origin.unwrap_or((bounds.x, bounds.y));
+        let replacement = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        self.update_bounds(index, replacement)?;
+        // Equal geometry still means the bitmap has changed.
+        if bounds == replacement {
             self.mark_visible(self.windows[index]);
         }
         self.windows[index].pending_resize = None;

@@ -541,6 +541,15 @@ fn disconnect_repaints_the_exposed_pixels_of_the_surviving_scene() {
 
 #[test]
 fn old_scene_remains_renderable_until_a_replacement_resize_frame_arrives() {
+    check_negotiated_geometry(None);
+}
+
+#[test]
+fn placement_commit_repaints_exposure_and_the_relocated_frame() {
+    check_negotiated_geometry(Some((4, 2)));
+}
+
+fn check_negotiated_geometry(origin: Option<(i32, i32)>) {
     use crate::window_stack::{ResizeLimits, StackError};
 
     let mut scene = Scene::new(scratch_layout(), BG).unwrap();
@@ -561,10 +570,23 @@ fn old_scene_remains_renderable_until_a_replacement_resize_frame_arrives() {
     .unwrap();
     let original = target;
     let limits = ResizeLimits::new((1, 1), (4, 4)).unwrap();
-    let ticket = scene
-        .windows()
-        .request_resize(client, window, (1, 1), limits)
-        .unwrap();
+    let ticket = match origin {
+        Some((x, y)) => scene.windows().request_placement(
+            client,
+            window,
+            Rect {
+                x,
+                y,
+                width: 1,
+                height: 1,
+            },
+            limits,
+        ),
+        None => scene
+            .windows()
+            .request_resize(client, window, (1, 1), limits),
+    }
+    .unwrap();
     assert_eq!(
         scene.windows().commit_resize(client, ticket, &old),
         Err(StackError::ResizeFrame)
@@ -601,7 +623,8 @@ fn old_scene_remains_renderable_until_a_replacement_resize_frame_arrives() {
     )
     .unwrap();
     let mut expected = reference(&[]);
-    let start = OUTPUT_PITCH + 4;
+    let (x, y) = origin.unwrap_or((1, 1));
+    let start = y as usize * OUTPUT_PITCH + x as usize * 4;
     expected[start..start + 4].copy_from_slice(&[84, 30, 9, 0]);
     assert_eq!(target, expected);
 }
