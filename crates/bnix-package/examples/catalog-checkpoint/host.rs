@@ -22,9 +22,9 @@ pub(super) fn run() -> Result<()> {
         .take(activation::MAX_ARGUMENTS + 1)
         .collect();
     if let [mode, args @ ..] = args.as_slice()
-        && mode == "activate"
+        && (mode == "activate" || mode == "offer")
     {
-        return activation::run(args);
+        return activation::run(args, mode == "offer");
     }
     let (common, update) = match args.as_slice() {
         [mode, common @ ..] if mode == "read" && common.len() == 4 => (common, None),

@@ -53,6 +53,27 @@ impl Store {
         Ok(self.read_current(scope)?.map(|(checkpoint, _)| checkpoint))
     }
 
+    /// Reconfirm exact durable state and retain its lock for a bounded query.
+    /// Synchronization also covers a previously visible but uncertain record.
+    pub(super) fn with_durable_checkpoint<T>(
+        &self,
+        expected: Checkpoint,
+        use_checkpoint: impl FnOnce(Checkpoint) -> T,
+    ) -> io::Result<T> {
+        let _guard = self.lock()?;
+        let Some((checkpoint, file)) = self.read_current(expected.scope)? else {
+            return Err(invalid("no durable checkpoint for this catalogue"));
+        };
+        if checkpoint != expected {
+            return Err(invalid(
+                "signed catalogue is not the current durable checkpoint",
+            ));
+        }
+        file.sync_all().map_err(uncertain)?;
+        self.directory.sync_all().map_err(uncertain)?;
+        Ok(use_checkpoint(checkpoint))
+    }
+
     /// Return true only after the exact comparison and durable publication.
     /// A publication/sync error is uncertain. Reload under the lock before acting.
     pub(super) fn compare_and_persist(
