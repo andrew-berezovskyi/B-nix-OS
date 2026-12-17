@@ -25,7 +25,11 @@ use bnix_preferences::{
     Locale, Preferences, Theme as PreferenceTheme, WindowControls,
     panel::{Effect, Input, Panel, ROWS, Row},
 };
-use bnix_terminal_model::{Decoder, Direction, history::CommandLine, viewport::Viewport};
+use bnix_terminal_model::{
+    Decoder, Direction,
+    history::CommandLine,
+    scrollback::{Browse, Scrollback},
+};
 use bnix_ui_theme::{Mode, tokens};
 
 use super::{App, Event, Ui};
@@ -44,12 +48,16 @@ const FILE_OPEN: u8 = 16;
 const TERM_RUN: u8 = 1;
 const TERM_PREVIOUS: u8 = 2;
 const TERM_NEXT: u8 = 3;
+const TERM_SCROLL_EARLIER: u8 = 4;
+const TERM_SCROLL_LATER: u8 = 5;
+const TERM_SCROLL_LIVE: u8 = 6;
 const STORE_CLEAR: u8 = 4;
 const STORE_BACK: u8 = 5;
 const STORE_CALCULATOR: u8 = 16;
 const STORE_EDITOR: u8 = 17;
 const TERMINAL_ROWS: usize = 11;
 const TERMINAL_COLUMNS: usize = 84;
+const TERMINAL_SCROLLBACK: usize = 32;
 const MAX_COMMAND: usize = 192;
 
 #[derive(Clone, Copy)]
@@ -368,7 +376,7 @@ impl Files {
 }
 
 struct Terminal {
-    screen: Viewport<TERMINAL_ROWS, TERMINAL_COLUMNS>,
+    screen: Box<Scrollback<TERMINAL_ROWS, TERMINAL_COLUMNS, TERMINAL_SCROLLBACK>>,
     decoder: Decoder,
     input: CommandLine<16, MAX_COMMAND>,
 }
@@ -376,7 +384,7 @@ struct Terminal {
 impl Terminal {
     fn new() -> crate::Result<Self> {
         let mut terminal = Self {
-            screen: Viewport::new().map_err(|_| "invalid Terminal preview viewport")?,
+            screen: Box::new(Scrollback::new().map_err(|_| "invalid Terminal preview viewport")?),
             decoder: Decoder::default(),
             input: CommandLine::default(),
         };
@@ -395,7 +403,7 @@ impl Terminal {
         let result = self.input.submit(true, |command| {
             let command = command.trim();
             if command == "clear" {
-                *screen = Viewport::new().expect("fixed nonempty viewport");
+                **screen = Scrollback::new().expect("fixed nonempty viewport");
                 *decoder = Decoder::default();
                 return Ok(());
             }
@@ -421,27 +429,53 @@ impl Terminal {
 
     fn activate(&mut self, action: u8) {
         match action {
-            TERM_RUN => self.execute(),
-            TERM_PREVIOUS => self.input.navigate(Direction::Up),
-            TERM_NEXT => self.input.navigate(Direction::Down),
+            TERM_RUN if self.screen.is_live() => self.execute(),
+            TERM_PREVIOUS if self.screen.is_live() => self.input.navigate(Direction::Up),
+            TERM_NEXT if self.screen.is_live() => self.input.navigate(Direction::Down),
+            TERM_SCROLL_EARLIER | TERM_SCROLL_LATER | TERM_SCROLL_LIVE => {
+                let command = [Browse::Earlier, Browse::Later, Browse::Live]
+                    [usize::from(action - TERM_SCROLL_EARLIER)];
+                self.screen.browse(command);
+            }
             _ => {}
         }
     }
 
     fn text(&mut self, input: &str) {
-        let _ = self.input.insert(input);
+        if self.screen.is_live() {
+            let _ = self.input.insert(input);
+        }
+    }
+
+    fn backspace(&mut self) {
+        if self.screen.is_live() {
+            self.input.backspace();
+        }
     }
 
     fn draw(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
         let theme = ui.theme();
-        ui.text(
-            "Host preview terminal",
-            20,
-            16,
-            700,
-            tokens::BODY,
-            theme.secondary_text,
-        )?;
+        let title = if self.screen.is_live() {
+            String::from("Host preview terminal")
+        } else {
+            format!(
+                "Preview scrollback: {} rows behind live",
+                self.screen.offset()
+            )
+        };
+        ui.text(&title, 20, 16, 328, tokens::BODY, theme.secondary_text)?;
+        let older = self.screen.offset() < self.screen.retained_rows();
+        for (x, name, action, enabled) in [
+            (360, "Earlier", TERM_SCROLL_EARLIER, older),
+            (476, "Later", TERM_SCROLL_LATER, !self.screen.is_live()),
+            (592, "Live", TERM_SCROLL_LIVE, !self.screen.is_live()),
+        ] {
+            if enabled {
+                ui.button(name, x, 9, 104, action, false)?;
+            } else {
+                ui.text(name, x + 10, 16, 84, tokens::BUTTON, theme.disabled_text)?;
+            }
+        }
         for row in 0..TERMINAL_ROWS {
             let line: String = self
                 .screen
@@ -458,6 +492,16 @@ impl Terminal {
                 tokens::CODE,
                 theme.text,
             )?;
+        }
+        if !self.screen.is_live() {
+            return ui.text(
+                "Live prompt hidden  /  Select Live to return to input",
+                20,
+                315,
+                620,
+                tokens::BODY,
+                theme.secondary_text,
+            );
         }
         let prompt = format!("$ {}", self.input.text());
         ui.field(&prompt, 20, 308, 594)?;
@@ -1040,9 +1084,7 @@ impl Apps {
             Event::Enter => self.terminal.activate(TERM_RUN),
             Event::UpKey => self.terminal.activate(TERM_PREVIOUS),
             Event::DownKey => self.terminal.activate(TERM_NEXT),
-            Event::Backspace => {
-                self.terminal.input.backspace();
-            }
+            Event::Backspace => self.terminal.backspace(),
             _ => {}
         }
     }

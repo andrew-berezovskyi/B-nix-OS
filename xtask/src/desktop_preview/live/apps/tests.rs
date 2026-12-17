@@ -242,3 +242,80 @@ fn external_appearance_sync_preserves_pending_drafts_and_focus() {
     assert_eq!(apps.settings.panel.focused(), Row::Apply);
     assert!(matches!(apps.mode(), Some(Mode::Dark)));
 }
+
+#[test]
+fn rendered_terminal_browses_retained_output_and_keeps_live_draft() -> crate::Result {
+    use crate::desktop_preview::live::{Session, paint::Renderer};
+
+    fn click(session: &mut Session, action: u8) -> crate::Result {
+        let id = session.windows[App::Terminal.offset()].unwrap().id;
+        let window = session
+            .scene
+            .windows()
+            .windows()
+            .iter()
+            .find(|window| window.id == id)
+            .expect("Terminal window")
+            .bounds;
+        let button = session.action_maps[App::Terminal.offset()]
+            .iter()
+            .find(|target| target.action == action)
+            .expect("painted Terminal action")
+            .bounds;
+        session.event(Event::Down(
+            (window.x + button.x + 8) as u32,
+            (window.y + button.y + 8) as u32,
+        ))
+    }
+
+    let mut session = Session::new(Mode::Light, false)?;
+    let mut renderer = Renderer::new()?;
+    session.launch(App::Terminal)?;
+    for command in [
+        "echo first",
+        "echo 2",
+        "echo 3",
+        "echo 4",
+        "echo 5",
+        "echo 6",
+        "echo 7",
+    ] {
+        session.event(Event::Text(command))?;
+        session.event(Event::Enter)?;
+    }
+    session.event(Event::Text("unsubmitted draft"))?;
+    renderer.frame(&mut session)?;
+    click(&mut session, TERM_SCROLL_EARLIER)?;
+    let screen = &session.apps.terminal.screen;
+    assert!(!screen.is_live());
+    assert!(
+        screen
+            .row(0)
+            .unwrap()
+            .iter()
+            .filter_map(|cell| cell.scalar)
+            .collect::<String>()
+            .starts_with("Host preview commands")
+    );
+    session.event(Event::Text("ignored"))?;
+    session.event(Event::Backspace)?;
+    session.event(Event::Enter)?;
+    session.event(Event::UpKey)?;
+    assert_eq!(session.apps.terminal.input.text(), "unsubmitted draft");
+    renderer.frame(&mut session)?;
+    assert!(
+        !session.action_maps[App::Terminal.offset()]
+            .iter()
+            .any(|target| target.action == TERM_RUN)
+    );
+    click(&mut session, TERM_SCROLL_LIVE)?;
+    assert!(session.apps.terminal.screen.is_live());
+    assert_eq!(session.apps.terminal.input.text(), "unsubmitted draft");
+    renderer.frame(&mut session)?;
+    assert!(
+        session.action_maps[App::Terminal.offset()]
+            .iter()
+            .any(|target| target.action == TERM_RUN)
+    );
+    Ok(())
+}
