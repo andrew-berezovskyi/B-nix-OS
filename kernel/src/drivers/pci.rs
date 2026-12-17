@@ -9,6 +9,12 @@ pub(crate) use inventory::report_storage;
 use core::arch::asm;
 
 #[cfg(all(not(test), feature = "vm-test"))]
+#[path = "pci_assigned.rs"]
+mod assigned;
+#[cfg(all(not(test), feature = "vm-test"))]
+pub(crate) use assigned::probe_assigned_bars;
+
+#[cfg(all(not(test), feature = "vm-test"))]
 #[path = "pci_mmio.rs"]
 mod mmio;
 #[cfg(all(not(test), feature = "vm-test"))]
