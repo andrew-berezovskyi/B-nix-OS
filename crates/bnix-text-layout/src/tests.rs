@@ -251,3 +251,77 @@ fn blank_rows_and_clipped_suffixes_expose_only_visible_source_stops() {
     assert_eq!(omitted.hit_test(0, 0).byte_offset, 0);
     assert_eq!(omitted.caret_at(2), None);
 }
+
+#[test]
+fn selection_geometry_keeps_both_sides_of_a_hard_wrap_in_visual_order() {
+    let face = Face::from_bytes(MONO).unwrap();
+    let width = face.layout("A\u{457}", options(200)).unwrap().lines[0].width;
+    let opts = Options {
+        align: Align::End,
+        ..options(width)
+    };
+    let text = "A\u{457}B";
+    let map = face.layout_with_carets(text, opts).unwrap();
+    let first = map.caret_at(1).unwrap();
+    let second_width = map.layout().lines[1].width;
+    assert!(map.selection_rects(1..text.len()).eq([
+        SelectionRect {
+            source: 1..3,
+            x: first.x,
+            top: 0,
+            width: width - first.x,
+            height: opts.line_height,
+        },
+        SelectionRect {
+            source: 3..4,
+            x: width - second_width,
+            top: u32::from(opts.line_height),
+            width: second_width,
+            height: opts.line_height,
+        },
+    ]));
+    assert!(map.selection_rects(2..3).next().is_none());
+    assert!(
+        map.selection_rects(2..4)
+            .map(|rect| rect.source)
+            .eq(core::iter::once(3..4))
+    );
+}
+
+#[test]
+fn selection_geometry_omits_hidden_source_and_empty_lines() {
+    let face = Face::from_bytes(MONO).unwrap();
+    let width = face.layout("A", options(200)).unwrap().lines[0].width;
+    let map = face
+        .layout_with_carets("A   B\n\nC  ", options(width))
+        .unwrap();
+    assert!(
+        map.selection_rects(0..usize::MAX)
+            .map(|rect| (rect.source, rect.top))
+            .eq([(0..1, 0), (4..5, 22), (7..8, 66),])
+    );
+    assert!(map.selection_rects(1..4).next().is_none());
+    assert!(map.selection_rects(5..7).next().is_none());
+    assert!(map.selection_rects(4..4).next().is_none());
+    assert!(
+        map.selection_rects(core::ops::Range { start: 8, end: 0 })
+            .next()
+            .is_none()
+    );
+    let clipped = face
+        .layout_with_carets(
+            "A\u{457}B\nC",
+            Options {
+                overflow: Overflow::Clip,
+                ..options(width)
+            },
+        )
+        .unwrap();
+    assert!(clipped.selection_rects(1..5).next().is_none());
+    assert!(
+        clipped
+            .selection_rects(0..usize::MAX)
+            .map(|rect| rect.source)
+            .eq([0..1, 5..6])
+    );
+}
