@@ -5,6 +5,7 @@
 
 pub mod capacity;
 pub mod execution;
+pub mod layout;
 
 const FIXTURE_SECTOR_BYTES: u64 = 512;
 
