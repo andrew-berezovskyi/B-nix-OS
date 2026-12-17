@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use bnix_render::workspace::{Error, MAX_WORKSPACE_NAME_BYTES, WorkspaceId, Workspaces};
 use bnix_text_buffer::{Direction, Selection, TextBuffer};
 
-use super::{Command, Event, Overlay, Session, failure};
+use super::{Command, Event, Overlay, Session, WorkspaceDirection, failure};
 
 pub(super) struct Draft {
     pub(super) workspace: WorkspaceId,
@@ -129,7 +129,54 @@ pub(super) fn tabs(model: &Workspaces) -> [Option<WorkspaceId>; 2] {
     [first, second]
 }
 
+pub(super) fn order_neighbor(
+    index: usize,
+    count: usize,
+    direction: WorkspaceDirection,
+) -> Option<usize> {
+    match direction {
+        WorkspaceDirection::Previous => index.checked_sub(1),
+        WorkspaceDirection::Next => (index + 1 < count).then_some(index + 1),
+    }
+}
+
 impl Session {
+    pub(super) fn open_workspace_order(&mut self) {
+        if self.overlay == Some(Overlay::WorkspaceManager) {
+            self.overlay = Some(Overlay::WorkspaceOrder(self.workspaces.active()));
+        }
+    }
+
+    pub(super) fn select_ordered_workspace(&mut self, id: WorkspaceId) {
+        if matches!(self.overlay, Some(Overlay::WorkspaceOrder(_)))
+            && self.workspaces.ids().any(|candidate| candidate == id)
+        {
+            self.overlay = Some(Overlay::WorkspaceOrder(id));
+        }
+    }
+
+    pub(super) fn move_ordered_workspace(
+        &mut self,
+        id: WorkspaceId,
+        direction: WorkspaceDirection,
+    ) -> crate::Result {
+        if self.overlay != Some(Overlay::WorkspaceOrder(id)) {
+            return Ok(());
+        }
+        let mut order: Vec<_> = self.workspaces.ids().collect();
+        let Some(index) = order.iter().position(|&candidate| candidate == id) else {
+            return Ok(());
+        };
+        let Some(neighbor) = order_neighbor(index, order.len(), direction) else {
+            return Ok(());
+        };
+        order.swap(index, neighbor);
+        self.workspaces.reorder(&order).map_err(failure)?;
+        self.overlay_map.clear();
+        self.overlay_focus = Some(Command::SelectOrderedWorkspace(id));
+        Ok(())
+    }
+
     pub(super) fn create_managed_workspace(&mut self) -> crate::Result {
         if self.overlay != Some(Overlay::WorkspaceManager) {
             return Ok(());
@@ -502,6 +549,138 @@ mod tests {
             press_right(&mut session)?;
             assert_eq!(session.workspaces.active(), first);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ordering_uses_stable_ids_and_preserves_the_active_window_at_capacity() -> crate::Result {
+        use super::super::{App, HEIGHT, WIDTH, paint::overlay_rect};
+        use bnix_render::workspace::MAX_WORKSPACES;
+
+        let mut session = Session::new(Mode::Dark, false)?;
+        let mut painter = Renderer::new()?;
+        let first = session.workspaces.active();
+        let second = session.workspaces.ids().nth(1).unwrap();
+        let third = session.workspaces.create().unwrap();
+        for _ in 3..MAX_WORKSPACES {
+            session.workspaces.create().unwrap();
+        }
+        session.select_workspace(second)?;
+        session.launch(App::Editor)?;
+        let editor = session.windows[App::Editor.offset()].unwrap().id;
+        session.select_workspace(first)?;
+        session.launch(App::Files)?;
+        let focused = session.scene.windows().focused();
+        open_manager(&mut session, &mut painter)?;
+        session.event(Event::UpKey)?;
+        assert_eq!(session.overlay_focus, Some(Command::OpenWorkspaceOrder));
+        session.event(Event::Enter)?;
+        painter.frame(&mut session)?;
+        assert_eq!(session.overlay, Some(Overlay::WorkspaceOrder(first)));
+        let bounds = overlay_rect(Overlay::WorkspaceOrder(first));
+        assert!(bounds.x >= 0 && bounds.y >= 0);
+        assert!(
+            bounds.x as u32 + bounds.width <= WIDTH && bounds.y as u32 + bounds.height <= HEIGHT
+        );
+        assert_eq!(
+            session
+                .overlay_map
+                .iter()
+                .filter(|hit| matches!(hit.action, Command::SelectOrderedWorkspace(_)))
+                .count(),
+            MAX_WORKSPACES
+        );
+        assert!(session.overlay_map.iter().all(|hit| {
+            hit.bounds.x >= bounds.x
+                && hit.bounds.y >= bounds.y
+                && hit.bounds.x + hit.bounds.width as i32 <= bounds.x + bounds.width as i32
+                && hit.bounds.y + hit.bounds.height as i32 <= bounds.y + bounds.height as i32
+        }));
+        assert!(session.overlay_map.iter().all(|hit| {
+            hit.action != Command::MoveOrderedWorkspace(first, WorkspaceDirection::Previous)
+        }));
+        let stale = Command::MoveOrderedWorkspace(first, WorkspaceDirection::Next);
+        let stale_rect = session
+            .overlay_map
+            .iter()
+            .find(|hit| hit.action == stale)
+            .unwrap()
+            .bounds;
+        click(&mut session, Command::SelectOrderedWorkspace(second))?;
+        session.event(Event::Down(
+            stale_rect.x as u32 + 1,
+            stale_rect.y as u32 + 1,
+        ))?;
+        session.command(stale)?;
+        assert!(session.workspaces.ids().take(3).eq([first, second, third]));
+        painter.frame(&mut session)?;
+        session.event(Event::UpKey)?;
+        assert_eq!(
+            session.overlay_focus,
+            Some(Command::MoveOrderedWorkspace(
+                second,
+                WorkspaceDirection::Next
+            ))
+        );
+        session.event(Event::Enter)?;
+        assert_eq!(
+            session.overlay_focus,
+            Some(Command::SelectOrderedWorkspace(second))
+        );
+        assert!(session.workspaces.ids().take(3).eq([first, third, second]));
+        assert_eq!(session.workspaces.active(), first);
+        assert_eq!(session.scene.windows().focused(), focused);
+        assert!(
+            session
+                .workspaces
+                .overview(session.scene.windows(), second)
+                .unwrap()
+                .any(|window| window.id == editor && !window.visible)
+        );
+
+        painter.frame(&mut session)?;
+        click(
+            &mut session,
+            Command::MoveOrderedWorkspace(second, WorkspaceDirection::Previous),
+        )?;
+        assert!(session.workspaces.ids().take(3).eq([first, second, third]));
+        session.command(Command::Overlay(Overlay::Lock))?;
+        session.event(Event::Enter)?;
+        session.command(Command::MoveOrderedWorkspace(
+            second,
+            WorkspaceDirection::Next,
+        ))?;
+        assert!(session.workspaces.ids().take(3).eq([first, second, third]));
+        Ok(())
+    }
+
+    #[test]
+    fn reordering_keeps_top_bar_clicks_tied_to_the_last_painted_id() -> crate::Result {
+        let mut session = Session::new(Mode::Light, false)?;
+        let mut painter = Renderer::new()?;
+        let first = session.workspaces.active();
+        let second = session.workspaces.ids().nth(1).unwrap();
+        let third = session.workspaces.create().unwrap();
+        open_manager(&mut session, &mut painter)?;
+        click(&mut session, Command::OpenWorkspaceOrder)?;
+        painter.frame(&mut session)?;
+        click(&mut session, Command::SelectOrderedWorkspace(third))?;
+        painter.frame(&mut session)?;
+        click(
+            &mut session,
+            Command::MoveOrderedWorkspace(third, WorkspaceDirection::Previous),
+        )?;
+        session.event(Event::Escape)?;
+        let slot = workspace_tab(1);
+        let click_slot = |session: &mut Session| {
+            session.event(Event::Down(slot.x as u32 + 1, slot.y as u32 + 1))
+        };
+        click_slot(&mut session)?;
+        assert_eq!(session.workspaces.active(), second);
+        session.select_workspace(first)?;
+        painter.frame(&mut session)?;
+        click_slot(&mut session)?;
+        assert_eq!(session.workspaces.active(), third);
         Ok(())
     }
 }

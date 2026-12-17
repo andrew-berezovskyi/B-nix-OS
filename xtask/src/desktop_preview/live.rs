@@ -102,6 +102,7 @@ enum Overlay {
     Overview,
     WorkspaceName,
     WorkspaceManager,
+    WorkspaceOrder(WorkspaceId),
     Notifications,
     Welcome,
     Lock,
@@ -129,6 +130,9 @@ enum Command {
     CreateWorkspace,
     SelectManagedWorkspace(WorkspaceId),
     RemoveWorkspace(WorkspaceId),
+    OpenWorkspaceOrder,
+    SelectOrderedWorkspace(WorkspaceId),
+    MoveOrderedWorkspace(WorkspaceId, WorkspaceDirection),
 }
 
 #[derive(Clone, Copy)]
@@ -379,7 +383,7 @@ impl Session {
         match action {
             Command::Open(app) => self.launch(app)?,
             Command::Overlay(Overlay::Overview) if previous_overlay != Some(Overlay::Controls) => {}
-            Command::Overlay(Overlay::WorkspaceName) => {}
+            Command::Overlay(Overlay::WorkspaceName | Overlay::WorkspaceOrder(_)) => {}
             Command::Overlay(Overlay::WorkspaceManager)
                 if previous_overlay != Some(Overlay::Overview) => {}
             Command::Overlay(overlay) => {
@@ -445,6 +449,11 @@ impl Session {
                 self.select_managed_workspace(workspace)?
             }
             Command::RemoveWorkspace(workspace) => self.remove_managed_workspace(workspace)?,
+            Command::OpenWorkspaceOrder => self.open_workspace_order(),
+            Command::SelectOrderedWorkspace(workspace) => self.select_ordered_workspace(workspace),
+            Command::MoveOrderedWorkspace(workspace, direction) => {
+                self.move_ordered_workspace(workspace, direction)?;
+            }
             Command::ActivateOverview(workspace, window) => {
                 if previous_overlay == Some(Overlay::Overview)
                     && self.workspaces.active() == workspace
@@ -865,6 +874,7 @@ impl Session {
                     | Overlay::Notifications
                     | Overlay::Overview
                     | Overlay::WorkspaceManager
+                    | Overlay::WorkspaceOrder(_)
             )
         ) {
             return self.panel_key(event);
