@@ -31,3 +31,10 @@ B-nix Desktop uses the approved Silver Birch palette as the basis for independen
 `bnix-ui-theme::controls` resolves button, text field, switch, menu, and menu item appearance from caller-owned state. It paints bounded software surfaces with `bnix-render` and clips writes to damage. Disabled state suppresses focus decoration. Error fields retain their error outline when focused. Checked switches move the thumb. Selected menu rows retain the semantic selection pair. The host tests check text, borders, focus, indicator contrast, and pixel placement in light and dark modes with odd stride.
 
 Native Toolkit integration still needs text rasterization, per-output scaling, input routing, and display presentation. The controls accept state from that adapter and leave labels, carets, text editing, and actions to it. See [the approved M5 design](M5_DESKTOP_SPEC.md).
+
+Text Editor pointer selections, its left/right keys and its backspace operation
+use extended grapheme boundaries from the shared UTF-8 buffer. The Find field
+uses the same boundary logic for motion and deletion. Storage and literal
+search retain exact byte offsets. The current rasterizer still positions
+logical scalar glyphs. Grapheme-aware editing is independent of shaping and
+visual bidirectional layout.

@@ -154,6 +154,8 @@ enum EditorKeys {
 }
 
 enum EditorMotion {
+    GraphemeLeft,
+    GraphemeRight,
     LineStart,
     LineEnd,
     WordLeft,

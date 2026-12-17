@@ -87,6 +87,7 @@ test("viewer keeps text input separate from explicit submission", async () => {
   assert.equal(press("Tab"), false);
   assert.equal(events.at(-1), "escape");
   assert.equal(press("Home"), false);
+  assert.equal(press("ArrowLeft"), false);
   assert.equal(press("ArrowLeft", { ctrlKey: true }), false);
   assert.equal(press("z", { ctrlKey: true }), false);
 
@@ -95,15 +96,17 @@ test("viewer keeps text input separate from explicit submission", async () => {
   await settle();
   assert.equal(press("Home"), true);
   assert.equal(press("End", { shiftKey: true }), true);
+  assert.equal(press("ArrowLeft"), true);
+  assert.equal(press("ArrowRight", { shiftKey: true }), true);
   assert.equal(press("ArrowLeft", { ctrlKey: true }), true);
   assert.equal(press("ArrowRight", { ctrlKey: true, shiftKey: true }), true);
   assert.equal(press("Home", { ctrlKey: true }), false);
   assert.equal(press("End", { isComposing: true }), false);
   assert.equal(press("ArrowLeft", { ctrlKey: true, altKey: true }), true);
   await settle();
-  assert.deepEqual(events.slice(-5), [
-    "editor-home", "editor-end extend", "editor-word-left",
-    "editor-word-right extend", "workspace-previous",
+  assert.deepEqual(events.slice(-7), [
+    "editor-home", "editor-end extend", "editor-left", "editor-right extend",
+    "editor-word-left", "editor-word-right extend", "workspace-previous",
   ]);
 
   assert.equal(press("z", { ctrlKey: true }), true);
@@ -120,6 +123,7 @@ test("viewer keeps text input separate from explicit submission", async () => {
   press("Enter");
   await settle();
   assert.equal(press("Home"), false);
+  assert.equal(press("ArrowRight"), false);
   assert.equal(press("ArrowRight", { ctrlKey: true }), false);
   assert.equal(press("z", { ctrlKey: true }), false);
 });

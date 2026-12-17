@@ -379,10 +379,13 @@ fn parse_event(body: &str) -> Option<Event<'_>> {
         ("tab", "") => Some(Event::FocusTab { backward: false }),
         ("shift-tab", "") => Some(Event::FocusTab { backward: true }),
         (
-            "editor-home" | "editor-end" | "editor-word-left" | "editor-word-right",
+            "editor-left" | "editor-right" | "editor-home" | "editor-end" | "editor-word-left"
+            | "editor-word-right",
             "" | "extend",
         ) => {
             let motion = match kind {
+                "editor-left" => EditorMotion::GraphemeLeft,
+                "editor-right" => EditorMotion::GraphemeRight,
                 "editor-home" => EditorMotion::LineStart,
                 "editor-end" => EditorMotion::LineEnd,
                 "editor-word-left" => EditorMotion::WordLeft,

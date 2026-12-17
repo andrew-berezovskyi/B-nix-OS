@@ -119,11 +119,11 @@ impl FindPanel {
             QueryEdit::Insert(text) => self.query.paste(text.as_bytes()),
             QueryEdit::Replace(text) => self.query.replace(0..self.query.text().len(), text),
             QueryEdit::Move(direction) => {
-                self.query.move_cursor(direction, false);
+                self.query.move_grapheme(direction, false);
                 Ok(())
             }
             QueryEdit::Delete(direction) => {
-                self.query.delete(direction);
+                self.query.delete_grapheme(direction);
                 Ok(())
             }
         }

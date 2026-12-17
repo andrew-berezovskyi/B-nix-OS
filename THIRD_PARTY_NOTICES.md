@@ -10,4 +10,6 @@ The desktop asset package includes unmodified Inter Regular 4.1 by The Inter Pro
 
 The portable text layout library uses fontdue 0.9.3 and foldhash 0.1.5 under Zlib. It uses allocator-api2 0.2.22, equivalent 1.0.3, hashbrown 0.15.5, and ttf-parser 0.21.1 under MIT. The original texts and copyright notices are kept in [the Rust text notices](docs/third-party/rust-text/). Distribution of the text renderer must include those notices.
 
+The text buffer uses unicode-segmentation 1.13.3 under MIT or Apache-2.0 for extended grapheme boundaries. The [original license notices](docs/third-party/rust-text/) are retained with the Rust text dependencies. [Registry release](https://docs.rs/crate/unicode-segmentation/1.13.3)
+
 The desktop asset package includes 18 original Fluent System Icons Regular SVGs from Microsoft release 1.1.348 under MIT. Exact revisions and source file hashes are recorded in the [Fluent manifest](assets/icons/fluent/manifest.json). Preserve the original [LICENSE](assets/icons/fluent/LICENSE) and [NOTICE](assets/icons/fluent/NOTICE) with distributions. [Microsoft Fluent System Icons](https://github.com/microsoft/fluentui-system-icons/tree/b9d852d0c2b4d4a8e3c23873b83afae8964d74e1)

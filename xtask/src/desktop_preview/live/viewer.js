@@ -111,7 +111,10 @@ editor.addEventListener("keydown", (event) => {
     }
     const motion = event.ctrlKey
       ? { ArrowLeft: "editor-word-left", ArrowRight: "editor-word-right" }[event.key]
-      : { Home: "editor-home", End: "editor-end" }[event.key];
+      : {
+          ArrowLeft: "editor-left", ArrowRight: "editor-right",
+          Home: "editor-home", End: "editor-end",
+        }[event.key];
     if (motion) {
       event.preventDefault();
       action(event.shiftKey ? motion + " extend" : motion);

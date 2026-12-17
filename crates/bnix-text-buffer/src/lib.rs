@@ -3,14 +3,15 @@
 
 //! Bounded UTF-8 editing state for a native text buffer.
 //!
-//! Positions are byte offsets on Unicode scalar boundaries. The model does
-//! not segment grapheme clusters or apply visual bidirectional cursor motion.
+//! Positions are byte offsets on Unicode scalar boundaries. Interactive
+//! operations can opt into extended grapheme boundaries in logical order.
 
 use core::ops::Range;
 
 pub mod document;
 pub mod edit_history;
 pub mod find_panel;
+mod grapheme;
 pub mod search;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

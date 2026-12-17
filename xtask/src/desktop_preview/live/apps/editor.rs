@@ -73,13 +73,15 @@ impl Default for Editor {
 impl Editor {
     pub(super) fn select(&mut self, anchor: usize, cursor: usize) -> bool {
         let selection = Selection { anchor, cursor };
-        let changed = self.document.buffer().selection() != selection || self.find_open();
-        if changed && self.document.buffer_mut().set_selection(selection).is_ok() {
-            self.find.close();
-            true
-        } else {
-            false
+        let was_find = self.find_open();
+        let buffer = self.document.buffer_mut();
+        let previous = buffer.selection();
+        if buffer.set_grapheme_selection(selection).is_err() {
+            return false;
         }
+        let changed = buffer.selection() != previous;
+        self.find.close();
+        changed || was_find
     }
 
     #[cfg(test)]
@@ -95,7 +97,7 @@ impl Editor {
             for scalar in input.chars() {
                 match scalar {
                     '\u{8}' => {
-                        buffer.delete(Direction::Earlier);
+                        buffer.delete_grapheme(Direction::Earlier);
                     }
                     '\r' => {}
                     scalar if !scalar.is_control() || matches!(scalar, '\n' | '\t') => {
@@ -203,11 +205,11 @@ impl Editor {
             3 => self
                 .document
                 .buffer_mut()
-                .move_cursor(Direction::Earlier, false),
+                .move_grapheme(Direction::Earlier, false),
             4 => self
                 .document
                 .buffer_mut()
-                .move_cursor(Direction::Later, false),
+                .move_grapheme(Direction::Later, false),
             _ => {}
         }
     }
@@ -256,6 +258,8 @@ impl Editor {
     fn move_document_cursor(&mut self, motion: EditorMotion, extend: bool) {
         let buffer = self.document.buffer_mut();
         match motion {
+            EditorMotion::GraphemeLeft => buffer.move_grapheme(Direction::Earlier, extend),
+            EditorMotion::GraphemeRight => buffer.move_grapheme(Direction::Later, extend),
             EditorMotion::LineStart => buffer.move_to_line_edge(Direction::Earlier, extend),
             EditorMotion::LineEnd => buffer.move_to_line_edge(Direction::Later, extend),
             EditorMotion::WordLeft => buffer.move_word(Direction::Earlier, extend),
@@ -520,6 +524,30 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backspace_and_history_keep_an_extended_grapheme_together() {
+        let mut editor = Editor::default();
+        let cluster = "\u{456}\u{308}";
+        editor.text(cluster);
+        editor.text("\u{8}");
+        assert_eq!(editor.contents().0, "");
+        editor.replay_edit(false);
+        assert_eq!(editor.contents().0, cluster);
+        assert!(editor.key(Event::EditorMotion {
+            motion: EditorMotion::GraphemeLeft,
+            extend: true,
+        }));
+        assert_eq!(
+            editor.contents().1,
+            Selection {
+                anchor: cluster.len(),
+                cursor: 0
+            }
+        );
+        assert!(editor.select(2, 2));
+        assert_eq!(editor.contents().1, Selection::default());
+    }
 
     #[test]
     fn toolbar_labels_fit_the_painted_button_text_bounds() {

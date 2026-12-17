@@ -1,6 +1,70 @@
 use super::*;
 
 #[test]
+fn grapheme_motion_keeps_combining_marks_emoji_and_crlf_together() {
+    let combined = "\u{456}\u{308}";
+    let emoji = "\u{1f469}\u{200d}\u{1f4bb}";
+    let input = "\u{456}\u{308}\u{1f469}\u{200d}\u{1f4bb}\r\nZ";
+    let mut buffer = TextBuffer::<64>::from_utf8(input.as_bytes()).unwrap();
+    buffer.move_grapheme(Direction::Later, false);
+    assert_eq!(buffer.selection().cursor, combined.len());
+    buffer.move_grapheme(Direction::Later, true);
+    assert_eq!(
+        buffer.selection().range(),
+        combined.len()..combined.len() + emoji.len()
+    );
+    buffer.move_grapheme(Direction::Later, false);
+    assert!(buffer.delete_grapheme(Direction::Later));
+    assert_eq!(buffer.text(), "\u{456}\u{308}\u{1f469}\u{200d}\u{1f4bb}Z");
+    assert!(buffer.delete_grapheme(Direction::Earlier));
+    assert_eq!(buffer.text(), "\u{456}\u{308}Z");
+}
+
+#[test]
+fn grapheme_deletion_expands_scalar_selections_in_both_directions() {
+    let mut buffer = TextBuffer::<32>::from_utf8("x\u{456}\u{308}y".as_bytes()).unwrap();
+    buffer
+        .set_grapheme_selection(Selection {
+            anchor: 3,
+            cursor: 1,
+        })
+        .unwrap();
+    assert_eq!(
+        buffer.selection(),
+        Selection {
+            anchor: 5,
+            cursor: 1
+        }
+    );
+    assert!(buffer.delete_grapheme(Direction::Earlier));
+    assert_eq!(buffer.text(), "xy");
+
+    for direction in [Direction::Earlier, Direction::Later] {
+        let mut buffer = TextBuffer::<32>::from_utf8("x\u{456}\u{308}y".as_bytes()).unwrap();
+        buffer
+            .set_selection(Selection {
+                anchor: 3,
+                cursor: 3,
+            })
+            .unwrap();
+        assert!(buffer.delete_grapheme(direction));
+        assert_eq!(buffer.text(), "xy");
+        assert_eq!(buffer.selection().cursor, 1);
+    }
+}
+
+#[test]
+fn deleting_between_regional_indicators_keeps_the_caret_on_a_new_boundary() {
+    let mut buffer = TextBuffer::<32>::from_utf8("\u{1f1fa}x\u{1f1e6}".as_bytes()).unwrap();
+    buffer.move_grapheme(Direction::Later, false);
+    assert!(buffer.delete_grapheme(Direction::Later));
+    assert_eq!(buffer.text(), "\u{1f1fa}\u{1f1e6}");
+    assert_eq!(buffer.selection(), Selection::default());
+    buffer.move_grapheme(Direction::Later, false);
+    assert_eq!(buffer.selection().cursor, buffer.text().len());
+}
+
+#[test]
 fn word_motion_preserves_utf8_offsets_and_skips_punctuation() {
     let text = "one_two: \u{43a}\u{456}\u{442} \u{1f342} 20";
     let mut buffer = TextBuffer::<48>::from_utf8(text.as_bytes()).unwrap();
