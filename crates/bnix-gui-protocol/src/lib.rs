@@ -5,6 +5,7 @@
 pub mod buffer_pool;
 pub mod clipboard;
 pub mod damage;
+pub mod frame_queue;
 pub mod input;
 pub mod input_router;
 pub mod surface;

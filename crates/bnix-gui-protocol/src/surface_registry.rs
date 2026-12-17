@@ -183,6 +183,15 @@ impl SurfaceRegistry {
         Ok(self.current_attachment(key)?.descriptor)
     }
 
+    pub(crate) fn receiver_descriptor(
+        &self,
+        router: &InputRouter,
+        owner: Receiver,
+        key: SurfaceKey,
+    ) -> Result<Surface, RegistryError> {
+        Ok(self.owned_attachment(router, owner, key)?.descriptor)
+    }
+
     fn current_attachment(&self, key: SurfaceKey) -> Result<Attachment, RegistryError> {
         self.slots[key.slot]
             .filter(|attachment| attachment.generation == key.generation)
