@@ -185,7 +185,7 @@ pub enum Event<'a> {
     ChooseProfile(Profile<'a>),
     ChoosePrivacy(Privacy),
     ChooseUpdates(Updates),
-    ApproveFixture(Fixture),
+    ApprovePlan(Plan<'a>),
     FinishPlanning,
 }
 
@@ -235,6 +235,15 @@ impl<'a> Model<'a> {
     }
     pub const fn plan(&self) -> Option<Plan<'a>> {
         self.plan
+    }
+
+    /// Snapshot the choices shown on the confirmation screen. The caller
+    /// returns this exact snapshot only after the user confirms the review.
+    pub fn review(&self) -> Result<Plan<'a>, Error> {
+        if self.screen != Screen::Confirm {
+            return Err(Error::WrongScreen);
+        }
+        self.draft(self.fixture.ok_or(Error::IncompletePlan)?)
     }
     pub const fn final_state(&self) -> Option<Final> {
         self.final_state
@@ -298,11 +307,12 @@ impl<'a> Model<'a> {
                 self.updates = Some(updates);
                 Screen::Confirm
             }
-            (Screen::Confirm, ApproveFixture(fixture)) => {
-                if Some(fixture) != self.fixture {
+            (Screen::Confirm, ApprovePlan(reviewed)) => {
+                let current = self.review()?;
+                if current != reviewed {
                     return Err(Error::ConfirmationMismatch);
                 }
-                self.plan = Some(self.draft(fixture)?);
+                self.plan = Some(current);
                 Screen::Execution
             }
             (Screen::Execution, FinishPlanning) => {

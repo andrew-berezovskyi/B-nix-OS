@@ -29,8 +29,6 @@ pub(crate) fn capture(output: &Path) -> crate::Result {
         Event::ChooseProfile(profile),
         Event::ChoosePrivacy(Privacy::LocalOnly),
         Event::ChooseUpdates(Updates::Offline),
-        Event::ApproveFixture(fixture),
-        Event::FinishPlanning,
     ];
     let mut renderer = Renderer::new()?;
     for (theme, mode) in [("light", ColorMode::Light), ("dark", ColorMode::Dark)] {
@@ -46,6 +44,11 @@ pub(crate) fn capture(output: &Path) -> crate::Result {
         };
         write(&model, "welcome", None)?;
         for event in sequence {
+            model.apply(event).map_err(failure)?;
+            write(&model, page(model.screen()).0, None)?;
+        }
+        let reviewed = model.review().map_err(failure)?;
+        for event in [Event::ApprovePlan(reviewed), Event::FinishPlanning] {
             model.apply(event).map_err(failure)?;
             write(&model, page(model.screen()).0, None)?;
         }
@@ -151,8 +154,8 @@ fn page(
         Screen::Confirm => (
             "confirm",
             "Confirm fixture planning",
-            "The next step approves the fixture identity and revision for this plan.",
-            &["Approve the selected fixture"],
+            "Review the full plan before confirming.",
+            &["Approve this plan"],
         ),
         Screen::Execution => (
             "awaiting-executor",
@@ -209,7 +212,8 @@ fn panel(
             colors.text,
         )?;
     }
-    if let Some(plan) = model.plan() {
+    let review = model.review().ok();
+    if let Some(plan) = review.or(model.plan()) {
         ui.text(
             &format!(
                 "Local profile {} on {}",
@@ -222,13 +226,39 @@ fn panel(
             tokens::BODY,
             colors.text,
         )?;
-    } else if matches!(screen, Screen::Review | Screen::Confirm) {
+    } else if screen == Screen::Review {
         let selection = match model.components() {
             Some(Components::BaseAndDesktop) => "Proposed components · Base system and Desktop",
             Some(Components::Base) => "Proposed components · Base system",
             None => "Component choice pending",
         };
         ui.text(selection, 0, 147, 665, tokens::BODY, colors.text)?;
+    }
+    if let Some(plan) = review {
+        let locale = match plan.locale {
+            Locale::English => "English",
+            Locale::Ukrainian => "Ukrainian",
+        };
+        let keyboard = match plan.keyboard {
+            Keyboard::Us => "US keyboard",
+            Keyboard::Ukrainian => "Ukrainian keyboard",
+        };
+        let components = match plan.components {
+            Components::Base => "Base system",
+            Components::BaseAndDesktop => "Base system and Desktop",
+        };
+        ui.text(
+            &format!("{locale} · {keyboard} · {components}"),
+            0,
+            172,
+            665,
+            tokens::BODY,
+            colors.text,
+        )?;
+        let policy = match (plan.privacy, plan.updates) {
+            (Privacy::LocalOnly, Updates::Offline) => "Local data only · Offline updates",
+        };
+        ui.text(policy, 0, 197, 665, tokens::BODY, colors.text)?;
     }
     if error == Some(bnix_installer_model::Error::ReadOnlyTarget) {
         ui.text(
@@ -254,7 +284,7 @@ fn panel(
             ui.button(
                 choice,
                 0,
-                187 + index as u32 * 49,
+                if review.is_some() { 230 } else { 187 } + index as u32 * 49,
                 450,
                 index as u8,
                 index == 0,

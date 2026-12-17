@@ -42,7 +42,8 @@ fn plans_only_after_explicit_confirmation_and_reports_planning_outcome() {
     to_target(&mut model);
     to_confirm(&mut model, fixture());
     assert_eq!(model.apply(Event::FinishPlanning), Err(Error::WrongScreen));
-    model.apply(Event::ApproveFixture(fixture())).unwrap();
+    let reviewed = model.review().unwrap();
+    model.apply(Event::ApprovePlan(reviewed)).unwrap();
     assert_eq!(
         model.execution_status(),
         Some(ExecutionStatus::AwaitingExecutor)
@@ -84,6 +85,7 @@ fn confirms_identity_revision_and_capacity_and_rejects_stale_target_after_back()
     to_target(&mut model);
     let original = fixture();
     to_confirm(&mut model, original);
+    let reviewed = model.review().unwrap();
     for mismatched in [
         Fixture::new(
             original.id() + 1,
@@ -105,7 +107,10 @@ fn confirms_identity_revision_and_capacity_and_rejects_stale_target_after_back()
         .unwrap(),
     ] {
         assert_eq!(
-            model.apply(Event::ApproveFixture(mismatched)),
+            model.apply(Event::ApprovePlan(Plan {
+                fixture: mismatched,
+                ..reviewed
+            })),
             Err(Error::ConfirmationMismatch)
         );
         assert_eq!(model.screen(), Screen::Confirm);
@@ -124,11 +129,41 @@ fn confirms_identity_revision_and_capacity_and_rejects_stale_target_after_back()
     .unwrap();
     to_confirm(&mut model, current);
     assert_eq!(
-        model.apply(Event::ApproveFixture(original)),
+        model.apply(Event::ApprovePlan(reviewed)),
         Err(Error::ConfirmationMismatch)
     );
-    model.apply(Event::ApproveFixture(current)).unwrap();
+    let refreshed = model.review().unwrap();
+    model.apply(Event::ApprovePlan(refreshed)).unwrap();
     assert_eq!(model.plan().unwrap().fixture, current);
+}
+
+#[test]
+fn changed_profile_requires_a_new_review_even_when_the_fixture_matches() {
+    let mut model = Model::new();
+    to_target(&mut model);
+    to_confirm(&mut model, fixture());
+    let previous = model.review().unwrap();
+    for _ in 0..3 {
+        model.apply(Event::Back).unwrap();
+    }
+    assert_eq!(model.review(), Err(Error::WrongScreen));
+    for event in [
+        Event::ChooseProfile(Profile::new("owner", "new-host").unwrap()),
+        Event::ChoosePrivacy(Privacy::LocalOnly),
+        Event::ChooseUpdates(Updates::Offline),
+    ] {
+        model.apply(event).unwrap();
+    }
+    let current = model.review().unwrap();
+    assert_eq!(current.fixture, previous.fixture);
+    assert_eq!(
+        model.apply(Event::ApprovePlan(previous)),
+        Err(Error::ConfirmationMismatch)
+    );
+    assert_eq!(model.execution_status(), None);
+    assert_eq!(model.plan(), None);
+    model.apply(Event::ApprovePlan(current)).unwrap();
+    assert_eq!(model.plan(), Some(current));
 }
 
 #[test]
@@ -156,10 +191,7 @@ fn live_from_a_previous_target_path_never_has_a_plan() {
     assert_eq!(model.fixture(), None);
     assert_eq!(model.components(), None);
     assert_eq!(model.plan(), None);
-    assert_eq!(
-        model.apply(Event::ApproveFixture(fixture())),
-        Err(Error::WrongScreen)
-    );
+    assert_eq!(model.review(), Err(Error::WrongScreen));
 }
 
 #[test]
@@ -196,7 +228,8 @@ fn cancellation_before_approval_or_while_waiting_revokes_pending_plan() {
         to_target(&mut model);
         to_confirm(&mut model, fixture());
         if approved {
-            model.apply(Event::ApproveFixture(fixture())).unwrap();
+            let reviewed = model.review().unwrap();
+            model.apply(Event::ApprovePlan(reviewed)).unwrap();
         }
         model.apply(Event::Cancel).unwrap();
         assert_eq!(model.final_state(), Some(Final::Cancelled));

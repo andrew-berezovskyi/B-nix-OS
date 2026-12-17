@@ -22,10 +22,11 @@ fn approved(fixture: Fixture) -> Model<'static> {
         Event::ChooseProfile(Profile::new("owner", "bnix-test").unwrap()),
         Event::ChoosePrivacy(Privacy::LocalOnly),
         Event::ChooseUpdates(Updates::Offline),
-        Event::ApproveFixture(fixture),
     ] {
         wizard.apply(event).unwrap();
     }
+    let review = wizard.review().unwrap();
+    wizard.apply(Event::ApprovePlan(review)).unwrap();
     wizard
 }
 
