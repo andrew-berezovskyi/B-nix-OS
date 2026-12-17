@@ -22,6 +22,7 @@ pub(crate) const ENABLED: bool = match option_env!("BNIX_AP_ELF_TEST") {
 
 pub(crate) const FAULT_ENABLED: bool = cfg!(bnix_ap_elf_fault);
 pub(crate) const TIMER_ENABLED: bool = cfg!(bnix_ap_elf_timer);
+const CONCURRENT_ENABLED: bool = matches!(option_env!("BNIX_AP_ELF_CONCURRENT_TEST"), Some(value) if matches!(value.as_bytes(), [b'1']));
 const INTERLEAVE_ENABLED: bool = matches!(option_env!("BNIX_AP_ELF_INTERLEAVE_TEST"), Some(value) if matches!(value.as_bytes(), [b'1']));
 const DETACH_ENABLED: bool = INTERLEAVE_ENABLED
     || matches!(option_env!("BNIX_AP_ELF_DETACH_TEST"), Some(value) if matches!(value.as_bytes(), [b'1']));
@@ -38,10 +39,11 @@ const USER_UD: u32 = 6;
 const FAULT_TERMINAL: u32 = 3;
 const USER_IF: u64 = 1 << 9;
 const TIMER_DELIVERIES: u64 = 2;
+pub(crate) const TIMER_PROBE_TEXT_WINDOW: u64 = 128;
 const DETACHED_TERMINAL: u32 = 4;
 const PEER_GENERATION: u8 = 2;
 const PEER_STATUS: u32 = 29;
-const WAKE_ROUNDS: u8 = if INTERLEAVE_ENABLED {
+const WAKE_ROUNDS: u8 = if INTERLEAVE_ENABLED || CONCURRENT_ENABLED {
     1
 } else {
     ap_wake::ROUNDS
@@ -132,6 +134,9 @@ struct DetachedSlot(UnsafeCell<Option<DetachedFrame>>);
 unsafe impl Sync for DetachedSlot {}
 
 static DETACHED: DetachedSlot = DetachedSlot(UnsafeCell::new(None));
+static AP_FIRST_PROGRESS: AtomicU64 = AtomicU64::new(0);
+static BSP_IRQ: AtomicU8 = AtomicU8::new(0);
+static AP_WAIT_TICKS: AtomicU8 = AtomicU8::new(0);
 static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
 static DISPATCHER_RESUMES: AtomicU64 = AtomicU64::new(0);
 static WAKE_TARGET: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -584,7 +589,20 @@ pub(crate) fn run_wake_bsp(
     .map_err(|_| Error::Control("AP timer probe ELF rejected"))?;
     #[cfg(not(any(bnix_ap_elf_fault, bnix_ap_elf_timer)))]
     let (first, first_ip, first_sp) = load(frames, b"exit 23")?;
-    let (second, second_ip, second_sp) = match load(frames, b"exit 29") {
+    let mut second = || {
+        #[cfg(bnix_ap_elf_timer)]
+        if CONCURRENT_ENABLED {
+            return load_ap_probe(
+                tables,
+                frames,
+                include_bytes!(concat!(env!("OUT_DIR"), "/ap-timer-probe.elf")),
+                &[b"bsp-timer-probe"],
+            )
+            .map_err(|_| Error::Control("BSP timer probe ELF rejected"));
+        }
+        load(frames, b"exit 29")
+    };
+    let (second, second_ip, second_sp) = match second() {
         Ok(second) => second,
         Err(error) => {
             first.destroy(frames);
@@ -642,7 +660,12 @@ pub(crate) fn run_wake_bsp(
                 return Err("AP ELF wake accepted the first acknowledgement twice");
             }
             REQUEST.publish(generation, root, ip, sp);
-            ap_wake::send_generation(device, lapic, generation)?;
+            ap_wake::send_generation_during(device, lapic, generation, || {
+                if CONCURRENT_ENABLED {
+                    crate::process::scheduled_test::run_concurrent(&second, second_ip, second_sp)?;
+                }
+                Ok(())
+            })?;
             if !REQUEST.completed(generation, root)
                 || REQUEST.exit.load(Ordering::Relaxed) != exit
                 || REQUEST.exception.load(Ordering::Relaxed)
@@ -679,6 +702,17 @@ pub(crate) fn run_wake_bsp(
         let ticks = TIMER_TICKS.load(Ordering::Acquire);
         if ticks != TIMER_DELIVERIES {
             return Err(Error::Control("AP ELF timer witness count disagrees"));
+        }
+        if CONCURRENT_ENABLED {
+            if !concurrent_ap_progress() {
+                return Err(Error::Control(
+                    "BSP and AP hardware progress did not overlap",
+                ));
+            }
+            serial::line(format_args!(
+                "BNIX_AP_ELF_CONCURRENT_OK cpus={cpus} ap_slot={owner} tasks=2 bsp_exit=31 ap_exit=31 bsp_preempt=verified ap_progress=verified roots=distinct frames=restored"
+            ));
+            return Ok(());
         }
         if DETACH_ENABLED {
             let resumed = DISPATCHER_RESUMES.load(Ordering::Acquire);
@@ -798,7 +832,7 @@ extern "C" fn bnix_ap_elf_timer_tick(frame: *mut Frame, scratch: *const EntryScr
         || frame.ss != user::USER_SS
         || frame.flags & USER_IF == 0
         || frame.sp != REQUEST.stack.load(Ordering::Relaxed)
-        || !(entry..entry + 96).contains(&frame.ip)
+        || !(entry..entry + TIMER_PROBE_TEXT_WINDOW).contains(&frame.ip)
         || frame.registers[3] != 0x1357_9bdf // R12 sentinel
         || frame.registers[14] != delivered // RAX continuation counter
         || delivered >= TIMER_DELIVERIES
@@ -811,6 +845,23 @@ extern "C" fn bnix_ap_elf_timer_tick(frame: *mut Frame, scratch: *const EntryScr
     lapic.mask_elf_timer();
     if !lapic.acknowledge_elf_timer() {
         return 0;
+    }
+    if CONCURRENT_ENABLED {
+        let progress = frame.registers[1]; // R14, advanced by the CPL3 loop.
+        if delivered == 0 {
+            if progress == 0 {
+                return 0;
+            }
+            AP_FIRST_PROGRESS.store(progress, Ordering::Release);
+        } else if BSP_IRQ.load(Ordering::Acquire) == 0 {
+            if AP_WAIT_TICKS.fetch_add(1, Ordering::Relaxed) >= 64 {
+                return 0;
+            }
+            lapic.arm_elf_timer();
+            return 1;
+        } else if progress <= AP_FIRST_PROGRESS.load(Ordering::Relaxed) {
+            return 0;
+        }
     }
     let delivered = delivered + 1;
     frame.registers[14] = delivered;
@@ -835,4 +886,18 @@ extern "C" fn bnix_ap_elf_timer_tick(frame: *mut Frame, scratch: *const EntryScr
         lapic.arm_elf_timer();
     }
     1
+}
+
+pub(crate) fn wait_for_ap_user() -> bool {
+    wait(WAIT, || AP_FIRST_PROGRESS.load(Ordering::Acquire) != 0)
+}
+
+pub(crate) fn bsp_irq_observed() {
+    BSP_IRQ.store(1, Ordering::Release);
+}
+
+pub(crate) fn concurrent_ap_progress() -> bool {
+    TIMER_TICKS.load(Ordering::Acquire) == TIMER_DELIVERIES
+        && BSP_IRQ.load(Ordering::Acquire) == 1
+        && AP_FIRST_PROGRESS.load(Ordering::Acquire) != 0
 }

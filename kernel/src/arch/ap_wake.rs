@@ -97,6 +97,15 @@ pub(super) fn send_generation(
     id: u32,
     generation: u8,
 ) -> Result<(), &'static str> {
+    send_generation_during(lapic, id, generation, || Ok(()))
+}
+
+pub(super) fn send_generation_during(
+    lapic: &apic::Lapic,
+    id: u32,
+    generation: u8,
+    during: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let mailbox = &MAIL[id as usize];
     mailbox
         .payload
@@ -105,6 +114,7 @@ pub(super) fn send_generation(
     wait(&mailbox.armed, generation, WAIT_SPINS)?;
     lapic.send(id)?;
     mailbox.sent.store(generation, Ordering::Release);
+    during()?;
     wait(&mailbox.ack, generation, WAIT_SPINS)
 }
 

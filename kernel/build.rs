@@ -21,10 +21,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_TIMER_TEST");
     println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_DETACH_TEST");
     println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_INTERLEAVE_TEST");
+    println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_CONCURRENT_TEST");
     if [
         "BNIX_AP_ELF_TIMER_TEST",
         "BNIX_AP_ELF_DETACH_TEST",
         "BNIX_AP_ELF_INTERLEAVE_TEST",
+        "BNIX_AP_ELF_CONCURRENT_TEST",
     ]
     .iter()
     .any(|key| env::var_os(key).as_deref() == Some(std::ffi::OsStr::new("1")))
