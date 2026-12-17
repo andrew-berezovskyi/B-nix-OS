@@ -1,0 +1,162 @@
+{
+  "upstream": "https://github.com/microsoft/fluentui-system-icons",
+  "release": "1.1.348",
+  "commit": "b9d852d0c2b4d4a8e3c23873b83afae8964d74e1",
+  "license": "MIT",
+  "files": [
+    {
+      "file": "LICENSE",
+      "source": "LICENSE",
+      "sha256": "69bc45dc42b9acb96a69823adbc6ae538374e3c0bde169b855b32c48eaaef52f"
+    },
+    {
+      "file": "NOTICE",
+      "source": "NOTICE",
+      "sha256": "2fb367a84df52c8b6f8401119708014b327f595554d41712d7407151c9ce73ef"
+    },
+    {
+      "file": "ic_fluent_dismiss_16_regular.svg",
+      "source": "assets/Dismiss/SVG/ic_fluent_dismiss_16_regular.svg",
+      "group": "Dismiss",
+      "style": "regular",
+      "size": 16,
+      "sha256": "118c94c171be3364e5104983a97ba3d37d53b21ebc4d6f127eef31dc4aa76716"
+    },
+    {
+      "file": "ic_fluent_dismiss_20_regular.svg",
+      "source": "assets/Dismiss/SVG/ic_fluent_dismiss_20_regular.svg",
+      "group": "Dismiss",
+      "style": "regular",
+      "size": 20,
+      "sha256": "e84ad771fa8afba8e3ef52c98d9ab2d8ef4fc8e23c5954766a1c4e88fc13b355"
+    },
+    {
+      "file": "ic_fluent_dismiss_24_regular.svg",
+      "source": "assets/Dismiss/SVG/ic_fluent_dismiss_24_regular.svg",
+      "group": "Dismiss",
+      "style": "regular",
+      "size": 24,
+      "sha256": "f23a501be08e93ad334f1705be0c9e8224a8e7457bd884fe59263db1c6a4f3dc"
+    },
+    {
+      "file": "ic_fluent_search_16_regular.svg",
+      "source": "assets/Search/SVG/ic_fluent_search_16_regular.svg",
+      "group": "Search",
+      "style": "regular",
+      "size": 16,
+      "sha256": "ecd3bbdde12dc18e8672317582ac61d9fb4dd4f2755e4279511fd5fa31e60040"
+    },
+    {
+      "file": "ic_fluent_search_20_regular.svg",
+      "source": "assets/Search/SVG/ic_fluent_search_20_regular.svg",
+      "group": "Search",
+      "style": "regular",
+      "size": 20,
+      "sha256": "5ac1eac82df532662cd1bad2c8e55763846e1b258740bcbb0612a48d22630d40"
+    },
+    {
+      "file": "ic_fluent_search_24_regular.svg",
+      "source": "assets/Search/SVG/ic_fluent_search_24_regular.svg",
+      "group": "Search",
+      "style": "regular",
+      "size": 24,
+      "sha256": "dc8ec761e8cdc52032b86e15c424716ded96d168970b5b611257253a41484b62"
+    },
+    {
+      "file": "ic_fluent_settings_16_regular.svg",
+      "source": "assets/Settings/SVG/ic_fluent_settings_16_regular.svg",
+      "group": "Settings",
+      "style": "regular",
+      "size": 16,
+      "sha256": "40ff3be0796d839fcfa2876c9ee4c585260e884bc864aa523c9159a0134c06ba"
+    },
+    {
+      "file": "ic_fluent_settings_20_regular.svg",
+      "source": "assets/Settings/SVG/ic_fluent_settings_20_regular.svg",
+      "group": "Settings",
+      "style": "regular",
+      "size": 20,
+      "sha256": "ac5bdb808bed91dc8c0b6f346e7a0a1ee1901fc4b50f5641987498a65e200685"
+    },
+    {
+      "file": "ic_fluent_settings_24_regular.svg",
+      "source": "assets/Settings/SVG/ic_fluent_settings_24_regular.svg",
+      "group": "Settings",
+      "style": "regular",
+      "size": 24,
+      "sha256": "5ac05e6e11c9ec9f24703091c42ca1f5c91f4032cb0eee35c892d1872a38871b"
+    },
+    {
+      "file": "ic_fluent_square_16_regular.svg",
+      "source": "assets/Square/SVG/ic_fluent_square_16_regular.svg",
+      "group": "Square",
+      "style": "regular",
+      "size": 16,
+      "sha256": "474c2b224afeec2a522542335ab93bf5cdf0dda6b3b525347eec254be0cb44b1"
+    },
+    {
+      "file": "ic_fluent_square_20_regular.svg",
+      "source": "assets/Square/SVG/ic_fluent_square_20_regular.svg",
+      "group": "Square",
+      "style": "regular",
+      "size": 20,
+      "sha256": "6c9a157db4987d07e029f2fa0271f8b504fdae2e31423647defc0a4536d0130b"
+    },
+    {
+      "file": "ic_fluent_square_24_regular.svg",
+      "source": "assets/Square/SVG/ic_fluent_square_24_regular.svg",
+      "group": "Square",
+      "style": "regular",
+      "size": 24,
+      "sha256": "12323ea35cf41e62d11a2e73303d20e03dec20cb3727eb3a41be6a6c954be30f"
+    },
+    {
+      "file": "ic_fluent_square_multiple_16_regular.svg",
+      "source": "assets/Square Multiple/SVG/ic_fluent_square_multiple_16_regular.svg",
+      "group": "Square Multiple",
+      "style": "regular",
+      "size": 16,
+      "sha256": "3e10bcc784b7bfa841f171837a164eae5caf174a64281b1a397947ddfc528e7b"
+    },
+    {
+      "file": "ic_fluent_square_multiple_20_regular.svg",
+      "source": "assets/Square Multiple/SVG/ic_fluent_square_multiple_20_regular.svg",
+      "group": "Square Multiple",
+      "style": "regular",
+      "size": 20,
+      "sha256": "1531d8153716d09a5441adedb1b1fea4d2ee7484d407d2c368ffbf8d66b05709"
+    },
+    {
+      "file": "ic_fluent_square_multiple_24_regular.svg",
+      "source": "assets/Square Multiple/SVG/ic_fluent_square_multiple_24_regular.svg",
+      "group": "Square Multiple",
+      "style": "regular",
+      "size": 24,
+      "sha256": "6d32afd497461779653097ed32bf2fa282e47ec63c11210345de935a3de77cba"
+    },
+    {
+      "file": "ic_fluent_subtract_16_regular.svg",
+      "source": "assets/Subtract/SVG/ic_fluent_subtract_16_regular.svg",
+      "group": "Subtract",
+      "style": "regular",
+      "size": 16,
+      "sha256": "663f8030c439784943e978023348c52c5e24f629b4d85e85da70b61ffb3e5f6f"
+    },
+    {
+      "file": "ic_fluent_subtract_20_regular.svg",
+      "source": "assets/Subtract/SVG/ic_fluent_subtract_20_regular.svg",
+      "group": "Subtract",
+      "style": "regular",
+      "size": 20,
+      "sha256": "cdba492b0fe35494b23b8b0934a9b38af3b52058852777d4820ee8ced991c24f"
+    },
+    {
+      "file": "ic_fluent_subtract_24_regular.svg",
+      "source": "assets/Subtract/SVG/ic_fluent_subtract_24_regular.svg",
+      "group": "Subtract",
+      "style": "regular",
+      "size": 24,
+      "sha256": "8c2e073d38e1442d7726f60dd7886dff5b498550cdf030fae6102adac5859f0c"
+    }
+  ]
+}
