@@ -52,6 +52,31 @@ def main():
         index.write_bytes(index_data)
         partial_index = root / "partial.index"
         partial_index.write_bytes(index_data.replace(b"complete", b"partial"))
+        plan_root_data = manifest_data.replace(
+            b"file\tdoc/", b"dep\truntime\t1.0.0\nfile\tdoc/", 1
+        )
+        runtime_data = manifest_data.replace(b"reader", b"runtime")
+        plan_root = root / "plan-reader.manifest"
+        runtime = root / "runtime.manifest"
+        missing_root = root / "missing-reader.manifest"
+        plan_root.write_bytes(plan_root_data)
+        runtime.write_bytes(runtime_data)
+        missing_root.write_bytes(plan_root_data.replace(b"runtime\t1.0.0", b"runtime\t9.0.0"))
+
+        def make_plan_index(path, root_manifest):
+            with path.open("xb") as output:
+                output.write(b"BNIX-CATALOG\t1\tstable\tcomplete\n")
+                for name, source in [("reader", root_manifest), ("runtime", runtime)]:
+                    data = source.read_bytes()
+                    output.write(
+                        f"release\t{name}\t1.0.0\tstable\t{len(data)}\t".encode()
+                        + hashlib.sha256(data).hexdigest().encode() + b"\n"
+                    )
+
+        plan_index = root / "plan.index"
+        missing_index = root / "missing.index"
+        make_plan_index(plan_index, plan_root)
+        make_plan_index(missing_index, missing_root)
         manifest.write_bytes(manifest_data)
         archive = root / "reader.bnpkg"
         archive_data = pack(manifest_data)
@@ -98,16 +123,18 @@ def main():
             older = signed(1)
             newer = signed(3)
             partial = signed(4, partial_index)
+            plan_signed = signed(5, plan_index)
+            missing_signed = signed(6, missing_index)
             private.unlink()
         finally:
             os.umask(previous_umask)
 
-        def activate(mode, signed_files=latest, now=105, pinned_repo=repo, expected=None, index_path=index):
+        def activate(mode, signed_files=latest, now=105, pinned_repo=repo, expected=None, index_path=index, releases=("stable", manifest)):
             statement, envelope = signed_files
             result = subprocess.run(
                 [tool, "activate", flock, store, openssl, pinned_repo.hex(), "stable",
                  key_id.hex(), public, str(now), "30", "30", mode, statement,
-                 index_path, envelope, "stable", manifest],
+                 index_path, envelope, *releases],
                 capture_output=True, text=True,
             )
             if expected is None:
@@ -176,6 +203,25 @@ def main():
             assert result.returncode != 0 and expected in result.stderr, result.stderr
             assert not result.stdout, result.stdout
 
+        plan_releases = ("stable", plan_root, "stable", runtime)
+
+        def dependency_plan(*installed, package="reader", version="1.0.0", os_version="1.0.0",
+                            signed_files=plan_signed, index_path=plan_index,
+                            releases=plan_releases, expected=None):
+            statement, envelope = signed_files
+            result = subprocess.run(
+                [tool, "plan", flock, store, openssl, repo.hex(), "stable",
+                 key_id.hex(), public, "105", "30", "30", statement, index_path, envelope,
+                 package, version, "user", os_version, str(len(installed)), *installed, *releases],
+                capture_output=True, text=True, timeout=15,
+            )
+            if expected is None:
+                assert result.returncode == 0, result.stderr
+                return result.stdout.strip()
+            assert result.returncode != 0 and expected in result.stderr, result.stderr
+            assert not result.stdout, result.stdout
+
+        dependency_plan(expected="no durable checkpoint")
         updates(current, expected="no durable checkpoint")
         verify_archive(expected="no durable checkpoint")
         offer(expected="no durable checkpoint")
@@ -299,7 +345,40 @@ def main():
         partial_update = updates(current, signed_files=partial, index_path=partial_index)
         assert partial_update == "Catalogue sequence 4: update report\nunknown reader 1.0.0"
         assert record.read_bytes() == partial_checkpoint
-    print(*answers, version_check, *update_rows, partial_update, sep="\n")
+        dependency_plan(signed_files=partial, index_path=partial_index,
+                        releases=("stable", manifest), expected="complete signed catalogue coverage")
+        dependency_plan(expected="not the current durable checkpoint")
+        assert record.read_bytes() == partial_checkpoint
+
+        activate("resume", signed_files=plan_signed, index_path=plan_index, releases=plan_releases)
+        plan_checkpoint = record.read_bytes()
+        plans = [dependency_plan(), dependency_plan(plan_root, runtime), dependency_plan(old)]
+        assert plans == [
+            "Catalogue sequence 5: dependency plan\ninstall runtime 1.0.0 (stable)\ninstall reader 1.0.0 (stable)",
+            "Catalogue sequence 5: dependency plan\nkeep runtime 1.0.0 (stable)\nkeep reader 1.0.0 (stable)",
+            "Catalogue sequence 5: dependency plan\ninstall runtime 1.0.0 (stable)\nupgrade reader 1.0.0 (stable)",
+        ], plans
+        dependency_plan(ahead, expected="Downgrade")
+        dependency_plan(old, old, expected="InstalledOrder")
+        dependency_plan(os_version="0.5.0", expected="MinimumOs")
+        dependency_plan(package="missing", expected="Missing")
+        consumer = write_installed(
+            "consumer.manifest",
+            runtime_data.replace(b"runtime", b"consumer").replace(
+                b"file\tdoc/", b"dep\treader\t0.5.0\nfile\tdoc/", 1
+            ),
+        )
+        dependency_plan(consumer, old, expected='Graph(Version { consumer: "consumer"')
+        assert record.read_bytes() == plan_checkpoint
+        assert list(store.iterdir()) == [record]
+
+        missing_releases = ("stable", missing_root, "stable", runtime)
+        activate("resume", signed_files=missing_signed, index_path=missing_index,
+                 releases=missing_releases)
+        dependency_plan(signed_files=missing_signed, index_path=missing_index,
+                        releases=missing_releases, expected="Missing { catalog_parent: Some")
+        assert record.read_bytes() == missing_signed[0].read_bytes()
+    print(*answers, version_check, *update_rows, partial_update, *plans, sep="\n")
     print("Signed catalogue activated; bootstrap/resume, scope, clock, tampering and rollback checks passed")
 
 

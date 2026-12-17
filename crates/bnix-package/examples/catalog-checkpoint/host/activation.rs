@@ -3,7 +3,7 @@ use std::{env, ffi::OsString, path::Path};
 use bnix_package::{
     Architecture, Dependency, MAX_BYTES, Manifest, Scope as InstallScope, Version,
     archive::Archive,
-    catalog_index::{MAX_INDEX_BYTES, Releases},
+    catalog_index::{self, MAX_INDEX_BYTES, Releases},
     catalog_signature::{self, Algorithm, ENVELOPE_BYTES, Envelope, SignedEvidence},
     catalog_snapshot::{BrowseRelease, Snapshot},
     catalog_trust::{Baseline, Checkpoint, Evidence, Policy, STATEMENT_BYTES, Scope},
@@ -12,12 +12,13 @@ use bnix_package::{
 };
 use core::num::NonZeroU64;
 
-use super::{Result, archive_check, crypto, provider::Store, updates};
+use super::{Result, archive_check, crypto, plan, provider::Store, updates};
 
 const ACTIVATE_USAGE: &str = "usage: catalog-checkpoint activate FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY bootstrap|resume STATEMENT INDEX ENVELOPE [RELEASE_CHANNEL MANIFEST]...";
 const OFFER_USAGE: &str = "usage: catalog-checkpoint offer FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE PACKAGE_ID user|system OS_VERSION [RELEASE_CHANNEL MANIFEST]...";
 const ARCHIVE_USAGE: &str = "usage: catalog-checkpoint verify-archive FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE PACKAGE_ID RELEASE_VERSION user|system OS_VERSION ARCHIVE [RELEASE_CHANNEL MANIFEST]...";
 const UPDATES_USAGE: &str = "usage: catalog-checkpoint updates FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE user|system OS_VERSION INSTALLED_COUNT INSTALLED_MANIFEST... [RELEASE_CHANNEL MANIFEST]...";
+const PLAN_USAGE: &str = "usage: catalog-checkpoint plan FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE PACKAGE_ID RELEASE_VERSION user|system OS_VERSION INSTALLED_COUNT INSTALLED_MANIFEST... [RELEASE_CHANNEL MANIFEST]...";
 const MAX_RELEASES: usize = 128;
 pub(super) const MAX_ARGUMENTS: usize = 1 + 18 + updates::MAX_INSTALLED + 2 * MAX_RELEASES;
 
@@ -25,12 +26,18 @@ pub(super) const MAX_ARGUMENTS: usize = 1 + 18 + updates::MAX_INSTALLED + 2 * MA
 pub(super) enum Command {
     Activate,
     Offer,
+    Plan,
     Updates,
     VerifyArchive,
 }
 
 enum Operation<'a> {
     Activate(&'a OsString),
+    Plan {
+        release: Dependency<'a>,
+        target: Target,
+        installed: &'a [OsString],
+    },
     Updates {
         target: Target,
         installed: &'a [OsString],
@@ -50,6 +57,7 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
     let usage = match command {
         Command::Activate => ACTIVATE_USAGE,
         Command::Offer => OFFER_USAGE,
+        Command::Plan => PLAN_USAGE,
         Command::Updates => UPDATES_USAGE,
         Command::VerifyArchive => ARCHIVE_USAGE,
     };
@@ -95,13 +103,7 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
             ],
         ) => (
             Operation::VerifyArchive {
-                release: Dependency {
-                    id: package_id(id)?,
-                    version: version
-                        .to_str()
-                        .and_then(Version::parse)
-                        .ok_or("expected release version")?,
-                },
+                release: release(id, version)?,
                 target: target(scope, os)?,
                 path: Path::new(archive),
             },
@@ -111,17 +113,36 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
             release_args,
         ),
         (Command::Updates, [statement, index, envelope, scope, os, count, paths @ ..]) => {
-            let count = count
-                .to_str()
-                .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
-                .and_then(|value| value.parse::<usize>().ok())
-                .filter(|value| (1..=updates::MAX_INSTALLED).contains(value))
-                .ok_or("supply from 1 to 128 installed manifests")?;
-            let (installed, release_args) = paths
-                .split_at_checked(count)
-                .ok_or("installed manifest count exceeds supplied paths")?;
+            let (installed, release_args) = installed_paths(count, paths, false)?;
             (
                 Operation::Updates {
+                    target: target(scope, os)?,
+                    installed,
+                },
+                statement,
+                index,
+                envelope,
+                release_args,
+            )
+        }
+        (
+            Command::Plan,
+            [
+                statement,
+                index,
+                envelope,
+                id,
+                version,
+                scope,
+                os,
+                count,
+                paths @ ..,
+            ],
+        ) => {
+            let (installed, release_args) = installed_paths(count, paths, true)?;
+            (
+                Operation::Plan {
+                    release: release(id, version)?,
                     target: target(scope, os)?,
                     installed,
                 },
@@ -203,9 +224,10 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
             Baseline::Resume(store.current(scope)?.ok_or("no checkpoint to resume")?)
         }
         Operation::Activate(_) => return Err("select bootstrap or resume explicitly".into()),
-        Operation::Updates { .. } | Operation::Offer { .. } | Operation::VerifyArchive { .. } => {
-            Baseline::Resume(checkpoint)
-        }
+        Operation::Plan { .. }
+        | Operation::Updates { .. }
+        | Operation::Offer { .. }
+        | Operation::VerifyArchive { .. } => Baseline::Resume(checkpoint),
     };
 
     let mut digest_error = None;
@@ -256,7 +278,9 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
             .transpose()
             .map_err(|error| format!("invalid package archive: {error:?}"))?;
         let installed_bytes = match operation {
-            Operation::Updates { installed, .. } => updates::read(installed)?,
+            Operation::Plan { installed, .. } | Operation::Updates { installed, .. } => {
+                updates::read(installed)?
+            }
             _ => Vec::new(),
         };
         let installed = installed_bytes
@@ -275,6 +299,17 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
                 .map_err(|error| format!("catalogue acknowledgement rejected: {error:?}"))?;
             active
                 .with_snapshot(now, Some(durable), |snapshot| match operation {
+                    Operation::Plan {
+                        release, target, ..
+                    } => plan::report(
+                        snapshot,
+                        catalog_index::coverage(&index)
+                            .map_err(|error| format!("invalid catalogue coverage: {error:?}"))?,
+                        release,
+                        &installed,
+                        target,
+                        scope.channel,
+                    ),
                     Operation::Updates { target, .. } => {
                         updates::report(snapshot, &installed, target, scope.channel)
                     }
@@ -338,6 +373,38 @@ fn browse(snapshot: &Snapshot<'_>, id: &str, target: Target, channel: Channel) -
         "{status} {} {major}.{minor}.{patch} ({channel})",
         manifest.id
     ))
+}
+
+fn installed_paths<'a>(
+    count: &OsString,
+    paths: &'a [OsString],
+    allow_empty: bool,
+) -> Result<(&'a [OsString], &'a [OsString])> {
+    let minimum = usize::from(!allow_empty);
+    let count = count
+        .to_str()
+        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (minimum..=updates::MAX_INSTALLED).contains(value))
+        .ok_or_else(|| {
+            format!(
+                "supply from {minimum} to {} installed manifests",
+                updates::MAX_INSTALLED
+            )
+        })?;
+    paths
+        .split_at_checked(count)
+        .ok_or_else(|| "installed manifest count exceeds supplied paths".into())
+}
+
+fn release<'a>(id: &'a OsString, version: &OsString) -> Result<Dependency<'a>> {
+    Ok(Dependency {
+        id: package_id(id)?,
+        version: version
+            .to_str()
+            .and_then(Version::parse)
+            .ok_or("expected release version")?,
+    })
 }
 
 fn package_id(input: &OsString) -> Result<&str> {

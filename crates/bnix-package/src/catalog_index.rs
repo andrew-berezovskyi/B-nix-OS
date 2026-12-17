@@ -173,6 +173,12 @@ pub fn coverage_channel(index: &[u8]) -> Result<Channel, Error> {
     records(index).map(|(channel, _, _)| channel)
 }
 
+/// Decode the bounded index header's completeness claim. Interpret it only
+/// after verifying the signed index and binding its supplied manifests.
+pub fn coverage(index: &[u8]) -> Result<Coverage, Error> {
+    records(index).map(|(_, coverage, _)| coverage)
+}
+
 fn records(index: &[u8]) -> Result<(Channel, Coverage, core::str::Split<'_, char>), Error> {
     if index.len() > MAX_INDEX_BYTES {
         return Err(Error::Limit);
