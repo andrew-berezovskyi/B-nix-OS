@@ -143,7 +143,8 @@ impl WindowStack {
         self.focused
     }
 
-    pub(crate) const fn output_extent(&self) -> (u32, u32) {
+    /// Physical dimensions of the output used for window clipping.
+    pub const fn output_extent(&self) -> (u32, u32) {
         self.output
     }
 
