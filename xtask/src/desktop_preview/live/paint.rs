@@ -221,10 +221,13 @@ impl Renderer {
             tokens::BUTTON,
             theme.text,
         )?;
-        for (index, workspace) in workspace_panel::tabs(&session.workspaces)
-            .enumerate()
-            .filter(|_| !hides_desktop)
-        {
+        let painted_workspace_tabs = if hides_desktop {
+            [None; 2]
+        } else {
+            workspace_panel::tabs(&session.workspaces)
+        };
+        for (index, workspace) in painted_workspace_tabs.into_iter().enumerate() {
+            let Some(workspace) = workspace else { continue };
             let tab = workspace_tab(index);
             let active = session.workspaces.active() == workspace;
             if active {
@@ -329,6 +332,7 @@ impl Renderer {
             ui.text(notice.title, 0, 0, 360, tokens::BUTTON, theme.text)?;
             ui.text(notice.body, 0, 26, 360, tokens::BODY, theme.secondary_text)?;
         }
+        session.painted_workspace_tabs = painted_workspace_tabs;
         Ok(&self.scratch)
     }
 

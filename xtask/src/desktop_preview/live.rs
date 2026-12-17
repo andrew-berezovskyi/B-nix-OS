@@ -220,6 +220,7 @@ struct Session {
     overlay_map: Vec<Target<Command>>,
     overlay_focus: Option<Command>,
     workspace_name: Option<workspace_panel::Draft>,
+    painted_workspace_tabs: [Option<WorkspaceId>; 2],
     notices: notices::Center,
     query: String,
     launcher_selected: Option<App>,
@@ -256,6 +257,7 @@ impl Session {
             overlay_map: Vec::new(),
             overlay_focus: None,
             workspace_name: None,
+            painted_workspace_tabs: [None; 2],
             notices: notices::Center::new(),
             query: String::new(),
             launcher_selected: None,
@@ -531,11 +533,13 @@ impl Session {
             return self.command(Command::Overlay(Overlay::Notifications));
         }
         if y < TITLEBAR_HEIGHT {
-            let workspace = workspace_panel::tabs(&self.workspaces)
+            let workspace = self
+                .painted_workspace_tabs
+                .into_iter()
                 .enumerate()
-                .find_map(|(index, workspace)| {
-                    contains(arrangement::workspace_tab(index), x, y).then_some(workspace)
-                });
+                .find(|(index, _)| contains(arrangement::workspace_tab(*index), x, y))
+                .and_then(|(_, workspace)| workspace)
+                .filter(|workspace| self.workspaces.ids().any(|id| id == *workspace));
             if let Some(workspace) = workspace {
                 return self.select_workspace(workspace);
             }

@@ -114,7 +114,7 @@ impl Session {
     }
 }
 
-pub(super) fn tabs(model: &Workspaces) -> impl Iterator<Item = WorkspaceId> + '_ {
+pub(super) fn tabs(model: &Workspaces) -> [Option<WorkspaceId>; 2] {
     let mut ids = model.ids();
     let first = ids.next();
     let second = ids.next();
@@ -126,7 +126,7 @@ pub(super) fn tabs(model: &Workspaces) -> impl Iterator<Item = WorkspaceId> + '_
     } else {
         Some(active)
     };
-    [first, second].into_iter().flatten()
+    [first, second]
 }
 
 impl Session {
@@ -382,13 +382,13 @@ mod tests {
         assert_eq!(session.workspaces.active(), last);
         assert_eq!(session.active(), None);
         session.launch(App::Editor)?;
-        assert!(tabs(&session.workspaces).eq([first, last]));
+        assert_eq!(tabs(&session.workspaces), [Some(first), Some(last)]);
         painter.frame(&mut session)?;
         let left = workspace_tab(0);
         session.event(Event::Down(left.x as u32 + 1, left.y as u32 + 1))?;
         assert_eq!(session.workspaces.active(), first);
         assert_eq!(session.active(), Some(App::Files));
-        assert!(tabs(&session.workspaces).eq([first, second]));
+        assert_eq!(tabs(&session.workspaces), [Some(first), Some(second)]);
         painter.frame(&mut session)?;
         let right = workspace_tab(1);
         session.event(Event::Down(right.x as u32 + 1, right.y as u32 + 1))?;
@@ -454,6 +454,54 @@ mod tests {
         assert_eq!(session.overlay, Some(Overlay::Lock));
         assert_eq!(session.workspaces.active(), first);
         assert!(session.workspaces.ids().eq([first, second]));
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_tabs_follow_the_painted_identity_until_a_new_frame() -> crate::Result {
+        let mut session = Session::new(Mode::Dark, false)?;
+        let mut painter = Renderer::new()?;
+        let first = session.workspaces.active();
+        let second = session.workspaces.ids().nth(1).unwrap();
+        let third = session.workspaces.create().unwrap();
+        let right = workspace_tab(1);
+        let press_right = |session: &mut Session| {
+            session.event(Event::Down(right.x as u32 + 1, right.y as u32 + 1))
+        };
+
+        painter.frame(&mut session)?;
+        session.event(Event::WorkspacePrevious)?;
+        assert_eq!(session.workspaces.active(), third);
+        assert_eq!(tabs(&session.workspaces), [Some(first), Some(third)]);
+        press_right(&mut session)?;
+        assert_eq!(session.workspaces.active(), second);
+
+        session.event(Event::WorkspacePrevious)?;
+        painter.frame(&mut session)?;
+        session.event(Event::Controls)?;
+        session.command(Command::Overlay(Overlay::Overview))?;
+        session.command(Command::Overlay(Overlay::WorkspaceManager))?;
+        session.command(Command::RemoveWorkspace(second))?;
+        session.command(Command::RemoveWorkspace(third))?;
+        session.command(Command::CreateWorkspace)?;
+        let replacement = session.workspaces.ids().nth(1).unwrap();
+        assert_ne!(replacement, second);
+        session.event(Event::Escape)?;
+        press_right(&mut session)?;
+        assert_eq!(session.workspaces.active(), first);
+        painter.frame(&mut session)?;
+        press_right(&mut session)?;
+        assert_eq!(session.workspaces.active(), replacement);
+
+        session.event(Event::WorkspacePrevious)?;
+        for overlay in [Overlay::Lock, Overlay::Welcome] {
+            painter.frame(&mut session)?;
+            session.command(Command::Overlay(overlay))?;
+            painter.frame(&mut session)?;
+            session.command(Command::Dismiss)?;
+            press_right(&mut session)?;
+            assert_eq!(session.workspaces.active(), first);
+        }
         Ok(())
     }
 }
