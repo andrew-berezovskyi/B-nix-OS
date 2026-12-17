@@ -3,14 +3,26 @@
 version = 4
 
 [[package]]
+name = "bnix-abi"
+version = "0.1.0"
+
+[[package]]
 name = "bnix-render"
 version = "0.1.0"
+
+[[package]]
+name = "bnix-runtime"
+version = "0.1.0"
+dependencies = [
+ "bnix-abi",
+]
 
 [[package]]
 name = "bnix-sdk-ui-components"
 version = "0.1.0"
 dependencies = [
  "bnix-render",
+ "bnix-runtime",
  "bnix-ui-theme",
 ]
 
