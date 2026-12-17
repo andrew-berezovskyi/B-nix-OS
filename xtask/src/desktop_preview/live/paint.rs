@@ -20,7 +20,7 @@ use super::{
     arrangement::{app_input, compact_body_end, workspace_tab},
     failure,
 };
-use crate::desktop_preview::{Paint, Profile, rgb};
+use crate::desktop_preview::{EditText, Paint, Profile, rgb};
 
 const WALL_WIDTH: usize = 640;
 const WALL_HEIGHT: usize = 360;
@@ -436,6 +436,36 @@ impl Ui<'_, '_> {
         self.painter
             .paint_text(face, &printable, bounds, style, color)?;
         Ok(())
+    }
+
+    pub(super) fn edit_text(
+        &mut self,
+        run: EditText<'_>,
+        (x, y, width): (u32, u32, u32),
+        style: tokens::TextStyle,
+    ) -> crate::Result {
+        let bounds = self.bounds(x, y, width, style.line_height);
+        let face = match style.face {
+            tokens::Typeface::Inter => &mut self.inter,
+            tokens::Typeface::JetBrainsMono => &mut self.mono,
+        };
+        self.painter.paint_edit_text(face, run, bounds, style)
+    }
+
+    pub(super) fn edit_field(
+        &mut self,
+        run: EditText<'_>,
+        (x, y, width): (u32, u32, u32),
+    ) -> crate::Result {
+        let bounds = self.bounds(x, y, width, 34);
+        self.painter.control(
+            Control::TextField { invalid: false },
+            bounds,
+            self.theme(),
+            Interaction::Rest,
+            run.caret.is_some(),
+        );
+        self.edit_text(run, (x + 10, y + 7, width - 20), tokens::BODY)
     }
 
     pub(super) fn field(&mut self, value: &str, x: u32, y: u32, w: u32) -> crate::Result {
