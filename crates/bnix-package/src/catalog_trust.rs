@@ -1,6 +1,6 @@
 //! Catalogue freshness and rollback policy over a caller-authenticated statement.
 
-use core::num::NonZeroU64;
+use core::{num::NonZeroU64, ops::Range};
 
 use crate::{
     catalog_index::{self, Releases},
@@ -10,6 +10,12 @@ use crate::{
 
 pub const STATEMENT_BYTES: usize = 98;
 const SIGNED_MAGIC: &[u8; 9] = b"BNIXTRST\x01";
+const REPOSITORY: Range<usize> = 9..41;
+const CHANNEL: usize = 41;
+const SEQUENCE: Range<usize> = 42..50;
+const ISSUED: Range<usize> = 50..58;
+const EXPIRY: Range<usize> = 58..66;
+const DIGEST: Range<usize> = 66..STATEMENT_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Scope {
@@ -25,6 +31,29 @@ pub struct Checkpoint {
     pub issued_at: u64,
     pub expires_at: u64,
     pub index_sha256: [u8; 32],
+}
+
+impl Checkpoint {
+    /// Encode the exact canonical v1 statement bytes for an external signer.
+    /// The caller supplies the digest of the complete catalog index.
+    pub fn encode_statement(self) -> Result<[u8; STATEMENT_BYTES], Error> {
+        if self.issued_at >= self.expires_at {
+            return Err(Error::InvalidValidity);
+        }
+        let mut bytes = [0; STATEMENT_BYTES];
+        bytes[..SIGNED_MAGIC.len()].copy_from_slice(SIGNED_MAGIC);
+        bytes[REPOSITORY].copy_from_slice(&self.scope.repository);
+        bytes[CHANNEL] = match self.scope.channel {
+            Channel::Stable => 0,
+            Channel::Beta => 1,
+            Channel::Development => 2,
+        };
+        bytes[SEQUENCE].copy_from_slice(&self.sequence.get().to_le_bytes());
+        bytes[ISSUED].copy_from_slice(&self.issued_at.to_le_bytes());
+        bytes[EXPIRY].copy_from_slice(&self.expires_at.to_le_bytes());
+        bytes[DIGEST].copy_from_slice(&self.index_sha256);
+        Ok(bytes)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -175,10 +204,10 @@ impl<'a> Pending<'a> {
 
 fn statement(bytes: &[u8]) -> Option<Checkpoint> {
     let bytes: &[u8; STATEMENT_BYTES] = bytes.try_into().ok()?;
-    if &bytes[..9] != SIGNED_MAGIC {
+    if &bytes[..SIGNED_MAGIC.len()] != SIGNED_MAGIC {
         return None;
     }
-    let channel = match bytes[41] {
+    let channel = match bytes[CHANNEL] {
         0 => Channel::Stable,
         1 => Channel::Beta,
         2 => Channel::Development,
@@ -186,13 +215,13 @@ fn statement(bytes: &[u8]) -> Option<Checkpoint> {
     };
     Some(Checkpoint {
         scope: Scope {
-            repository: bytes[9..41].try_into().ok()?,
+            repository: bytes[REPOSITORY].try_into().ok()?,
             channel,
         },
-        sequence: NonZeroU64::new(u64::from_le_bytes(bytes[42..50].try_into().ok()?))?,
-        issued_at: u64::from_le_bytes(bytes[50..58].try_into().ok()?),
-        expires_at: u64::from_le_bytes(bytes[58..66].try_into().ok()?),
-        index_sha256: bytes[66..98].try_into().ok()?,
+        sequence: NonZeroU64::new(u64::from_le_bytes(bytes[SEQUENCE].try_into().ok()?))?,
+        issued_at: u64::from_le_bytes(bytes[ISSUED].try_into().ok()?),
+        expires_at: u64::from_le_bytes(bytes[EXPIRY].try_into().ok()?),
+        index_sha256: bytes[DIGEST].try_into().ok()?,
     })
 }
 
