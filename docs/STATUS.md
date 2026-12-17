@@ -2,6 +2,8 @@
 
 The multi-agent kernel work extends the initramfs baseline `0d2d8b7`. The [kernel handoff](RESUME_KERNEL.md) and [team task board](coordination/BOARD.md) record implementation and acceptance. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
 
+The current owner-directed cycle pauses low-level implementation and advances independent M5 and M7 components. The [high-level handoff](RESUME_HIGH_LEVEL.md) records verified components, host previews and the preserved low-level worktrees. Native acceptance remains open for M4, M5 and M7.
+
 | Milestone | State | Evidence or next check |
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
@@ -9,7 +11,9 @@ The multi-agent kernel work extends the initramfs baseline `0d2d8b7`. The [kerne
 | M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
 | M3 | VERIFIED | The exact `7163ee1` clean build passed 180 host cases, 64 distinct QEMU cases, independent production/IPC/nesting replays and reproducible boot artifacts. |
 | M4 | IN PROGRESS | Isolated QEMU profiles verify AP dispatch, live read-only VirtIO DMA and GPT recovery. Production SMP scheduling, VFS and persistent writes are open. |
-| M5–M11 | PLANNED | Portable software rendering, input routing and application models have component evidence. Native integration and acceptance follow [SPEC.md](SPEC.md). |
+| M5 | COMPONENTS AND HOST PREVIEWS VERIFIED | Software shell, Toolkit, typography and app models have host evidence. Native display, input and compositor acceptance remain open. |
+| M7 | COMPONENTS VERIFIED | Offline manifest, dependency plans, update and Store models have host evidence. Native services and acceptance remain open. |
+| M6, M8–M11 | PLANNED | Native integration and acceptance follow [SPEC.md](SPEC.md). |
 
 ## M5 Silver Birch control appearance
 

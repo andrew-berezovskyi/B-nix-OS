@@ -4,7 +4,13 @@ mod png;
 
 use std::{fs, path::Path, time::Instant};
 
-use bnix_render::{Layout, PixelFormat, Rect, Surface, SurfaceMut};
+use bnix_render::{
+    Coverage, Layout, PixelFormat, Rect, Surface, SurfaceMut,
+    presentation::{OutputBuffer, OutputFormat},
+    scale::Extent,
+    scene::{Scene, shell},
+    shell_layout::{Items, ShellLayout},
+};
 use bnix_text_layout::{Align, Face, Options, Overflow};
 use bnix_ui_theme::{
     Color, Mode, Theme,
@@ -66,16 +72,62 @@ pub(super) fn run(output: &Path) -> crate::Result {
         let layout = Layout::new(width, height, width as usize * 4, PixelFormat::Rgba8888)
             .map_err(|error| format!("preview buffer layout: {error:?}"))?;
         let mut pixels = vec![0; layout.required_bytes()];
+        let mut output_bytes = vec![0; layout.required_bytes()];
         let mut samples = Vec::new();
+        let theme = profile.mode.theme();
+        let show_menu = profile.mode == Mode::HighContrast;
+        let chrome = ShellLayout::new(
+            Extent { width, height },
+            Items {
+                apps: 3,
+                open_menu_items: u8::from(show_menu) * 3,
+                ..Items::default()
+            },
+        )
+        .map_err(|error| format!("preview shell layout: {error:?}"))?;
+        let slots = ChromeSlots {
+            dock: std::array::from_fn(|index| chrome.dock_app(index as u8).unwrap()),
+            menu: show_menu
+                .then(|| std::array::from_fn(|index| chrome.menu_item(index as u8).unwrap())),
+        };
+        let shell = shell::Shell::new(
+            chrome,
+            shell::Palette {
+                panel: rgb(theme.elevated),
+                dock: rgb(theme.elevated),
+                menu: rgb(theme.elevated),
+                selected: rgb(theme.selection.background),
+            },
+            shell::Selection {
+                app: Some(2),
+                menu: show_menu.then_some(0),
+                ..shell::Selection::default()
+            },
+        )
+        .map_err(|error| format!("preview shell: {error:?}"))?;
+        let format = OutputFormat::rgb(0, 8, 16)
+            .map_err(|error| format!("preview output format: {error:?}"))?;
+        let mut packed =
+            OutputBuffer::new(width, height, width as usize * 4, format, &mut output_bytes)
+                .map_err(|error| format!("preview output buffer: {error:?}"))?;
+        let mut scene = Scene::new(layout, rgb(theme.background))
+            .map_err(|error| format!("preview scene: {error:?}"))?;
+        scene
+            .set_shell(Some(shell))
+            .map_err(|error| format!("preview shell geometry: {error:?}"))?;
         for _ in 0..5 {
             let started = Instant::now();
             let mut surface = SurfaceMut::new(layout, &mut pixels)
                 .map_err(|error| format!("preview surface: {error:?}"))?;
+            scene.invalidate_output();
+            scene
+                .repaint(&[], &mut surface, &mut packed)
+                .map_err(|error| format!("preview shell paint: {error:?}"))?;
             Paint {
                 surface: &mut surface,
                 profile: &profile,
             }
-            .scene(&mut inter, &mut mono)?;
+            .scene(&mut inter, &mut mono, &slots)?;
             samples.push(started.elapsed());
         }
         samples.sort_unstable();
@@ -88,6 +140,11 @@ pub(super) fn run(output: &Path) -> crate::Result {
         );
     }
     Ok(())
+}
+
+struct ChromeSlots {
+    dock: [Coverage; 3],
+    menu: Option<[Coverage; 3]>,
 }
 
 struct Paint<'a, 'surface> {
@@ -106,13 +163,9 @@ impl Paint<'_, '_> {
         }
     }
 
-    fn scene(&mut self, inter: &mut Face, mono: &mut Face) -> crate::Result {
+    fn scene(&mut self, inter: &mut Face, mono: &mut Face, slots: &ChromeSlots) -> crate::Result {
         let theme = self.profile.mode.theme();
         let full = self.rect(0, 0, 1280, 720);
-        self.surface
-            .fill_rounded(full, 0, rgb(theme.background), full);
-        let bar = self.rect(0, 0, 1280, 36);
-        self.surface.fill_rounded(bar, 0, rgb(theme.elevated), full);
         let card = self.rect(320, 136, 640, 416);
         self.surface
             .fill_rounded(card, 16 * self.profile.scale / 2, rgb(theme.elevated), full);
@@ -149,6 +202,28 @@ impl Paint<'_, '_> {
             tokens::BODY,
             theme.secondary_text,
         )?;
+        for (index, (label, bounds)) in ["F", ">_", "S"].into_iter().zip(slots.dock).enumerate() {
+            let color = if index == 2 {
+                theme.selection.foreground
+            } else {
+                theme.text
+            };
+            self.label(mono, label, inset_slot(bounds, 11, 12), tokens::CODE, color)?;
+        }
+        if let Some(menu) = slots.menu {
+            for (index, (label, bounds)) in ["Settings", "Files", "Terminal"]
+                .into_iter()
+                .zip(menu)
+                .enumerate()
+            {
+                let color = if index == 0 {
+                    theme.selection.foreground
+                } else {
+                    theme.text
+                };
+                self.label(inter, label, inset_slot(bounds, 12, 7), tokens::BODY, color)?;
+            }
+        }
         self.label(
             inter,
             words[1],
@@ -317,6 +392,15 @@ impl Paint<'_, '_> {
             );
         }
         Ok(())
+    }
+}
+
+fn inset_slot(bounds: Coverage, x: u32, y: u32) -> Rect {
+    Rect {
+        x: (bounds.x + x) as i32,
+        y: (bounds.y + y) as i32,
+        width: bounds.width - x,
+        height: bounds.height - y,
     }
 }
 

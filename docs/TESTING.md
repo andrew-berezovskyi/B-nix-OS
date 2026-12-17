@@ -204,3 +204,15 @@ The spawn suite requires two actual archived ELF children to emit their expected
 The spawn-args suite checks a real child shell executing `-c echo` with three arguments on both CPU models. The kernel rejects seven argument errors before publishing the next PID. Guest and host checks require shell output, status zero, stable identity, and exact frame recovery.
 
 `bash tools/qa/compare-images.test.sh` checks the artifact comparison utility. `bash tools/qa/compare-images.sh FIRST_BUILD_ROOT SECOND_BUILD_ROOT` compares the ISO, kernel, and initramfs after two clean builds.
+
+## Desktop host previews
+
+Run the locked host renderer twice and compare the fresh output directories.
+
+```sh
+cargo run --locked --release -p xtask -- desktop-preview target/bnix/desktop-preview
+cargo run --locked --release -p xtask -- desktop-preview target/bnix/desktop-preview-replay
+python3 tools/qa/desktop-preview.py target/bnix/desktop-preview target/bnix/desktop-preview-replay
+```
+
+The five Silver Birch profiles cover 1280×720 and 1920×1080, 100% and 150% scale, English and Ukrainian, and light, dark, and high-contrast colors. The validator checks the image inventory, exact replay, encoding, dimensions, and reference colors. The command records the median of five redraws per profile and excludes PNG encoding from the sample. Timings depend on the host. These images show the software-painted Toolkit and actual font assets in a host process. Native graphical tests and QEMU screenshots require the display, input, compositor and app-service integration in the [desktop specification](M5_DESKTOP_SPEC.md).

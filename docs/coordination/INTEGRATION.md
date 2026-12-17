@@ -10,6 +10,8 @@ The archived execution plan SHA-256 is `602305dbc4ab69ed0f9656b97cf494052c7e8a54
 
 Review and test desktop and platform preparation as freestanding libraries. Integrate the kernel slice with the guest verifier after reviewing feature gating and every exit path. Run shared host, build and relevant guest regressions against the combined tree. Record tested commits here and update [project status](../STATUS.md) before advancing any milestone gate.
 
+The M5/M7 high-level cycle isolates low-level work and serializes the shared Cargo workspace and CI. See the [current integration evidence and handoff](../RESUME_HIGH_LEVEL.md) for worker-to-main checkpoints, preview reproducibility, and the QEMU baseline.
+
 | Task | Worker checkpoint | Evidence |
 | --- | --- | --- |
 | D-501 | `95a65409c4d3299ba9554510849068de549ea41d` | Six renderer reference tests, formatting, host and freestanding Clippy, and `x86_64-unknown-none` library build exited zero in the desktop worktree. See [the desktop handoff](agents/03-desktop.md). |

@@ -31,6 +31,12 @@ jobs:
         run: bash tools/qa/check-lock.sh
       - name: Lint and test independently of the kernel target
         run: bash tools/qa/host-checks.sh
+      - name: Render and verify desktop host previews
+        run: |
+          replay=$(mktemp -d)
+          cargo run --locked --release -p xtask -- desktop-preview target/bnix/desktop-preview
+          cargo run --locked --release -p xtask -- desktop-preview "$replay"
+          python3 tools/qa/desktop-preview.py target/bnix/desktop-preview "$replay"
       - name: Verify inputs and rebuild UEFI image
         run: |
           cargo xtask fetch
@@ -76,6 +82,7 @@ jobs:
             target/bnix/**/readelf.txt
             target/bnix/artifact-sha256.txt
             target/bnix/root-crash-evidence.tar
+            target/bnix/desktop-preview/*.png
             target/bnix/normal/bnix.iso
             target/bnix/normal/initramfs.bnix
             target/bnix/normal/cargo/x86_64-unknown-none/release/bnix-kernel

@@ -122,3 +122,13 @@ The starting baseline is `0d2d8b7`. M0–M3 are verified. Native M4 work and lat
 | A-518 | 01 | VERIFIED COMPONENT | Silver Birch control tokens and clipped software painting cover buttons, fields, switches and menus. Host pixel and contrast checks cover both themes. The native Toolkit adapter remains open. |
 
 Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kernel share the scoped MMIO contract for the first live VirtIO register reads. Desktop and Apps can continue verifying the software scene and application data models while the M4 gate is open.
+
+## Current high-level cycle
+
+| Task | Owner | State | Evidence or next check |
+| --- | --- | --- | --- |
+| D-521 / D-522 / D-523 / D-525 | 03 | VERIFIED COMPONENT | Shell composition, mirror order, Snap/restore, reduced-motion transitions and workspace focus. Integrated workspace checkpoint `0aff187`. |
+| D-524 | 03 | VERIFIED COMPONENT | 18 pinned Fluent SVGs in `2080311` with checks and notices. Bibata import remains conditional. |
+| A-517 / A-519 | 05 | VERIFIED COMPONENT | Declarative layout and focused tab activation at `3c3c6c1` and `903b2f2`. |
+| A-520 / P-701 / P-702 | 05 / 04 | VERIFIED COMPONENT | Offline Store, manifest/resolver and channel selection. Localized browsing at `83c8518`. |
+| Q-654 / Q-655 | 06 | VERIFIED HOST PREVIEW | Five exact PNG replay profiles, dimensions, encoding, reference colors and independent visual checks. Verifier at `3e6e2ea`. |
