@@ -327,3 +327,12 @@ The live host session now uses the renderer inbox and sliding-window admission. 
 Command-driven overlay transitions clear the prior pointer targets immediately. A click before the new view is drawn cannot invoke controls from the previous view. The rendered preview Resume button still returns to the same host session.
 
 On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p xtask` passed 48 tests. The host tests exercise painted toast opening, dismissal, Do Not Disturb, lock and Resume, and the pre-paint stale-control case. Strict locked offline Clippy and formatting exited 0. Incremental and profile debug output were disabled to conserve disk space. See `target/desktop-d540/validation.log`. No new browser captures, native notification service or graphical QEMU run were used.
+
+
+## D-542 compositor-owned modal routing
+
+The window stack can create one live modal child per visible parent under the same authenticated client. New modal identities inherit an existing parent, bounding nesting by the window capacity and preventing cycles. Foreground focus requests resolve to the deepest modal. Background modal creation preserves unrelated window order and focus. A blocked parent hit consumes the geometric target without delivering input to the parent or another layer, and a new modal cancels capture held by its direct parent.
+
+Focused modal closure restores the parent, and an open chain must be unwound from its leaf before hiding or closing the parent. Disconnect removes the complete same-client chain and capture while preserving other clients. Toolkit widget focus, workspace integration and authenticated native IPC remain caller concerns.
+
+On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 94 tests. New fixtures cover nested focus restoration, parent and unrelated pointer routing, an overlapping foreground sibling, capture cancellation, foreign and stale ownership, atomic rejection and disconnect recovery. Formatting, strict locked offline host and freestanding Clippy, and the locked `x86_64-unknown-none` build exited 0. See `target/desktop-d542/validation.log`. No desktop preview or QEMU paths were changed or exercised for this slice.
