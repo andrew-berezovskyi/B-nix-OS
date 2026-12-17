@@ -2,6 +2,8 @@
 
 ## Current baseline
 
+Low-level M4 implementation remains paused by the owner. Read the [M4 resume and integration record](M4_RESUME_AND_INTEGRATION.md) for exact paused refs, the separate RootFS integrity and `RootFlush` findings, and ordered prerequisites for native graphics and storage. The [December 17 checkpoint](checkpoints/2026-12-17.md) records final Git and CI status.
+
 M0 through M3 are verified. M3 acceptance tested `7163ee1`. Normal init uses a resumable process table to launch, authorize, wait for and reap a separately loaded Ring 3 shell. QEMU exercises blocking serial input and a real boot mailbox in the normal image. Separate profiles cover 16 concurrent process roots, hardware preemption, nested IRQs, timer wakeup, controlled faults and extended register state. M4 starts with AP rendezvous and PCI discovery. See [STATUS.md](STATUS.md) for the gate record.
 
 | Completed work | Source and decisions |

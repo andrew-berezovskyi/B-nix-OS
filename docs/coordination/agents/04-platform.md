@@ -1,5 +1,9 @@
 # Agent 04 platform handoff
 
+## December 17 stop
+
+Verified Stage admission `b8f9d5dfb153bbaa6ad209358993bfcf267dfbb6` and EFI evidence `689373576be73f8bed0a2e1d22f9e50690d7b669` are integrated in the stabilization source. Independent QA passed 81 package unit tests, three compile-fail tests and 46 installer model tests. The future service owns durable reservations and target writes. M4 platform experiments remain paused at the exact refs in the [M4 handoff](../../M4_RESUME_AND_INTEGRATION.md). Begin future native work in the order recorded in the [master plan](../../NATIVE_INTEGRATION_MASTER_PLAN.md).
+
 ## P-401 read-only GPT parser
 
 - Worktree `C:/Users/aa200/.codex/worktrees/team-platform/OS`, branch `codex/team-platform`, base `0d2d8b7`.

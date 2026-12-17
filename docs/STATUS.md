@@ -4,6 +4,8 @@ The multi-agent kernel work extends the initramfs baseline `0d2d8b7`. The [kerne
 
 The current owner-directed cycle prioritizes native-ready M5 components and advances independent M7, M8 and M10 work while low-level implementation is paused. The [high-level handoff](RESUME_HIGH_LEVEL.md) records verified components, host previews and preserved low-level worktrees. Native acceptance for these milestones and M4 remains open.
 
+Active development is paused at the [December 17 checkpoint](checkpoints/2026-12-17.md). See the [M4 resume record](M4_RESUME_AND_INTEGRATION.md) for experimental storage, SMP and display and the [master integration plan](NATIVE_INTEGRATION_MASTER_PLAN.md) for native service dependencies.
+
 | Milestone | State | Evidence or next check |
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
@@ -14,7 +16,7 @@ The current owner-directed cycle prioritizes native-ready M5 components and adva
 | M5 | IN PROGRESS | The shared compositor validates receiver-owned damage and supports stable workspace ordering, names and visibility. Host Files has localized tabs and independent panes. Task Monitor uses exact painted process identities. Native display, input, VFS and compositor acceptance remain open. |
 | M6 | PLANNED | Native networking acceptance follows [SPEC.md](SPEC.md). |
 | M7 | IN PROGRESS | The local Linux tool verifies scoped Ed25519 statements and exact catalogue bytes, expiry and sequence under an anchored lock. Verified plans retain original archive bytes and check conservative staging fit. Trusted provisioning, trusted time and native package transactions remain open. |
-| M8 | IN PROGRESS | The model checks full-plan approval, reconciles uncertain execution, binds Live session receipts and versions first-run locale and keyboard drafts. OVMF booted the normal OS from a disposable GPT/FAT32 VirtIO disk without optical media on `qemu64` and `max`. Native installation, Live startup and preference persistence remain gated. |
+| M8 | IN PROGRESS | The model checks full-plan approval and versions first-run and EFI fixture evidence. OVMF booted the normal shell from a disposable GPT/FAT32 VirtIO disk without optical media on `qemu64` and `max`. Native installation, Live startup and preference persistence remain gated. |
 | M9 | PLANNED | Native graphics acceleration and device acceptance follow [SPEC.md](SPEC.md). |
 | M10 | IN PROGRESS | Reproducible SDK builds include a validated static CLI, a package archive and a freestanding UI sample. Separate QEMU images run the CLI and verify Silver Birch controls and approved boot contour pixels in private Ring 3 memory. Runtime package launch and native GUI IPC and presentation remain open. |
 | M11 | PLANNED | Native compatibility work and acceptance follow [SPEC.md](SPEC.md). |

@@ -2,10 +2,12 @@
 
 The kernel and presentation tracks have independent restart points.
 
+Begin with the [December 17 stabilization checkpoint](checkpoints/2026-12-17.md) and its branch inventory. It records active owner priorities, verified revisions, retained branches and the exact order for restarting integration.
+
 | Track | Current state | Resume documentation |
 | --- | --- | --- |
-| Kernel | M0–M3 verified in QEMU. M4 verifies AP dispatch and wake, read-only native VFS, and disposable VirtIO write, flush and restart. Next steps are production SMP, a persistent filesystem and fault testing. | [Kernel handoff](RESUME_KERNEL.md) · [Status](STATUS.md) · [Specification](SPEC.md) |
-| Desktop, packages, installer and SDK | Interactive M5 host session, M7 offline Store and transaction models, M8 fixture setup and M10 SDK examples. Native acceptance is open. | [High-level handoff](RESUME_HIGH_LEVEL.md) · [Owner's parallel plan](coordination/M5_M7_M8_M10_PARALLEL_DEVELOPMENT.md) · [Native integration gates](NATIVE_HIGH_LEVEL_INTEGRATION.md) |
+| Kernel | M0–M3 verified in QEMU. Low-level M4 implementation remains paused. The current baseline has focused AP, native archive VFS and disposable storage evidence. | [M4 integration handoff](M4_RESUME_AND_INTEGRATION.md) · [Kernel handoff](RESUME_KERNEL.md) · [Status](STATUS.md) · [Specification](SPEC.md) |
+| Desktop, packages, installer and SDK | Interactive M5 host session, M7 offline Store and transaction models, M8 fixture setup and M10 SDK examples. Native acceptance is open. | [High-level handoff](RESUME_HIGH_LEVEL.md) · [Native integration master plan](NATIVE_INTEGRATION_MASTER_PLAN.md) · [Owner's parallel plan](coordination/M5_M7_M8_M10_PARALLEL_DEVELOPMENT.md) |
 | Branding and website | Final brand and GitHub Pages published. Verified draft release attachments and OS artwork integration remain open. | [Branding handoff](RESUME_BRANDING.md) · [Status](BRANDING_STATUS.md) · [Specification](BRANDING_SPEC.md) |
 
 1. Read [AGENTS.md](../AGENTS.md), verify the GitHub identity `andrew-berezovskyi`, and confirm `origin` is `https://github.com/andrew-berezovskyi/B-nix-OS.git`.

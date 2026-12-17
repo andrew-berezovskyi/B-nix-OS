@@ -1,5 +1,9 @@
 # Desktop and UI handoff
 
+## December 17 stop
+
+I-527 `c98464a0ae19844696b89d1d495388377e6b5ef5` is integrated after independent testing. The Rust selector captures the live source workspace and focused leaf, requires a deliberate destination and leaves the original workspace active. QA passed ten panel cases, including stale input and cover. D-565 stopped at a proposal for a conditional BNWS settings record. No implementation started. Native endpoint authentication, buffer rights and display ownership remain gated. [December 17 checkpoint](../../checkpoints/2026-12-17.md)
+
 ## D-501 scalar software composition
 
 Base `0d2d8b7`. Branch `codex/team-desktop` uses the isolated `team-desktop/OS` checkout. The commit containing this handoff carries the renderer checkpoint.

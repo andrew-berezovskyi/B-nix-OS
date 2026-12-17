@@ -21,6 +21,8 @@ The current cycle temporarily pauses low-level implementation and prioritizes M5
 
 The [owner's parallel development plan](docs/coordination/M5_M7_M8_M10_PARALLEL_DEVELOPMENT.md) adds independent M8 installer planning and [M10 SDK work](sdk/README.md) to this cycle. Native milestones keep their acceptance order.
 
+Resume from the [December 17 checkpoint](docs/checkpoints/2026-12-17.md). The [M4 handoff](docs/M4_RESUME_AND_INTEGRATION.md) and [native integration master plan](docs/NATIVE_INTEGRATION_MASTER_PLAN.md) describe the dependency order and acceptance tests.
+
 The current QEMU baseline independently verifies read-only UEFI boot from
 prepared GPT/FAT32 media and Silver Birch Toolkit pixel checks inside a
 guest process. Native desktop presentation, installer execution and

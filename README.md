@@ -18,9 +18,9 @@
 
 ## Overview
 
-B-nix OS boots its own modular monolithic Rust kernel through UEFI and Limine. It is developed independently of Linux. The current image reaches a verified kernel boot in QEMU, with serial diagnostics, interrupts, physical frame allocation and kernel-owned paging.
+B-nix OS boots its own modular monolithic Rust kernel through UEFI and Limine. It is developed independently of Linux. The normal image boots in QEMU and starts an interactive native Ring 3 shell over the serial console. The kernel owns physical memory, page tables, interrupts and process isolation.
 
-The graphical desktop, native applications, networking and compatibility layers are roadmap milestones. The current boot indicator and serial diagnostics are the available visual and diagnostic output. [Current status and verification record](docs/STATUS.md)
+The shared Rust renderer and Toolkit drive an interactive host-side Silver Birch desktop. Separate QEMU images verify a native CLI example and UI rendering in private process memory. Native graphical display, storage integration, networking and compatibility remain roadmap milestones. [Current status and verification record](docs/STATUS.md) · [Native integration plan](docs/NATIVE_INTEGRATION_MASTER_PLAN.md)
 
 ## Architecture
 
@@ -30,7 +30,8 @@ flowchart TD
     Limine --> Kernel["B-nix OS Rust kernel · Ring 0"]
     Kernel --> Memory["Physical allocator and four-level paging"]
     Kernel --> Diagnostics["COM1, timer, and CPU exception handlers"]
-    Kernel -. "Planned native userspace" .-> Userspace["Processes, services, and graphical desktop"]
+    Kernel --> Userspace["Native Ring 3 init and serial shell"]
+    Userspace -. "Pending native services" .-> Desktop["Silver Birch graphical desktop"]
 ```
 
 | Area | Status |
@@ -45,7 +46,9 @@ flowchart TD
 | Static ELF64 startup and guarded argument stack | Verified in the focused QEMU loader case |
 | Read-only initramfs and native `/sbin/init` | Verified in QEMU with malformed archive rejection |
 | Native scheduler and process lifecycle | On the normal image, init launches a separate Ring 3 shell and waits for its exit. The shell accepts `help`, `echo TEXT`, and `exit [STATUS]` over the serial console. QEMU test profiles also cover 16 private processes and bounded IPC. |
-| Native processes, storage, networking and desktop | Planned |
+| Persistent storage and SMP | Separate QEMU profiles exercise AP execution and disposable VirtIO storage. Production SMP and mounted persistent RootFS remain open. |
+| Graphical desktop and applications | Shared Rust renderer and application logic verified on the host. Native display, input and application services remain open. |
+| Networking | Planned |
 | Linux and Windows application compatibility | Long-term research |
 
 [Architecture](docs/ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Native ABI status](docs/ABI.md)

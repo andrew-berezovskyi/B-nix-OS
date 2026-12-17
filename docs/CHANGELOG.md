@@ -2,6 +2,11 @@
 
 ## 2.0.0-dev
 
+- Expanded the shared desktop renderer with stable shell and workspace identities, independent Files panes, bounded Calculator editing, Terminal selection, and Task Monitor input tied to painted process identities.
+- Added checkpoint-guarded signed catalogue queries, immutable package verification and guarded staging admission. The SDK smoke exports the verified root executable and runs it in separate native QEMU profiles.
+- Verified read-only EFI fixture dispatch and boot of the normal shell from a disposable GPT/FAT32 VirtIO disk. First-run draft persistence remains a separate Linux fixture. Native installer and desktop acceptance remain open.
+- Recorded experimental M4 state and the [December 17 checkpoint](checkpoints/2026-12-17.md), including the strict RootFS interruption test and its recorded runner failure.
+
 - Preserved the C baseline and reproduced clean builds and QEMU login screens.
 - Added an independent Rust workspace, x86-64 UEFI kernel, boot validation, timer probe, and exception diagnostics.
 - Added physical range reservations and a sparse physical frame allocator. Added host and QEMU coverage for exhaustion, duplicate frees, and memory above 4 GiB.

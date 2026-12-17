@@ -1,5 +1,7 @@
 # 02 Kernel Engineer
 
+The owner paused low-level implementation. No kernel work was started during the high-level stabilization. Resume from the exact refs, VM requirements and collision checks in the [M4 handoff](../../M4_RESUME_AND_INTEGRATION.md) after the owner authorizes it.
+
 K-301 on `codex/team-kernel`, based on `0d2d8b7`, implements eager extended-state isolation for the existing synchronous BSP Ring 3 transition. The context frame on the kernel stack retains the host FXSAVE64 area, FS/GS selectors and hidden bases. Each user invocation receives reset x87/SSE state and null FS/GS selectors and bases. Exit and terminal faults restore the host frame. Returning system calls keep the user's extended state in registers under the no-FP and no-FS/GS-relative kernel policy. No scheduling or interrupt-time user context switching is available yet.
 
 CPU setup validates x87, FXSR, SSE and SSE2. It enables legacy hardware state and enables FSGSBASE only when CPUID advertises it. XSAVE/AVX and AMD fast FXSAVE are disabled. FNINIT before restoring the reset image prevents exposure of old x87 FIP/FDP/FOP on hardware that skips restoring them. The kernel does not expose a TLS setter on machines without FSGSBASE. Establishing kernel-owned selectors before the first transition was necessary because the first real VM exposed invalid inherited Limine selectors after the GDT replacement.
