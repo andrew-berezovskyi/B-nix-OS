@@ -64,6 +64,7 @@ pub enum StackError {
     Unknown,
     Hidden,
     ModalActive,
+    ModalRootRequired,
     NotPointerTarget,
     CaptureBusy,
     NoCapture,
@@ -492,27 +493,70 @@ impl WindowStack {
         Ok(())
     }
 
-    /// Unwind a live modal chain before hiding any window in it.
+    /// Change an independent window. Modal chains change visibility together.
     pub fn set_visible(&mut self, id: WindowId, visible: bool) -> Result<(), StackError> {
         let index = self.index(id)?;
-        if !visible
-            && (self.windows[index].modal_parent.is_some() || self.modal_child(id).is_some())
-        {
-            return Err(StackError::ModalActive);
-        }
-        let window = &mut self.windows[index];
+        let window = self.windows[index];
         if window.visible == visible {
             return Ok(());
         }
-        self.damage.mark(window.bounds);
-        window.visible = visible;
-        if !visible {
-            self.cancel_capture_for(id);
+        if window.modal_parent.is_some() || self.modal_child(id).is_some() {
+            return Err(StackError::ModalActive);
         }
+        self.change_visibility(index, visible);
         if self.focused == Some(id) && !visible || self.focused.is_none() {
             self.restore_focus();
         }
         Ok(())
+    }
+
+    /// Change a top-level window and all its modal descendants as one unit.
+    ///
+    /// The caller owns authorization and workspace policy. Hiding cancels
+    /// capture for that family and chooses fallback focus after all members
+    /// are hidden. Showing preserves existing focus. Call focus on the root
+    /// when the user explicitly activates the family and its current leaf.
+    pub fn set_family_visible(&mut self, root: WindowId, visible: bool) -> Result<(), StackError> {
+        let root_index = self.index(root)?;
+        if self.windows[root_index].modal_parent.is_some() {
+            return Err(StackError::ModalRootRequired);
+        }
+        if self.windows[root_index].visible == visible {
+            return Ok(());
+        }
+
+        let mut family = [0; MAX_WINDOWS];
+        let mut count = 0;
+        let mut next = Some(root_index);
+        // Resolve all indices before mutating visibility. The fresh-child
+        // creation policy makes a chain acyclic and bounds it by the stack.
+        while let Some(index) = next {
+            family[count] = index;
+            count += 1;
+            next = self
+                .modal_child(self.windows[index].id)
+                .map(|child| self.index(child))
+                .transpose()?;
+        }
+        let mut hid_focus = false;
+        for &index in &family[..count] {
+            hid_focus |= !visible && self.focused == Some(self.windows[index].id);
+            self.change_visibility(index, visible);
+        }
+        if hid_focus || self.focused.is_none() {
+            self.restore_focus();
+        }
+        Ok(())
+    }
+
+    fn change_visibility(&mut self, index: usize, visible: bool) {
+        let window = &mut self.windows[index];
+        self.damage.mark(window.bounds);
+        window.visible = visible;
+        let id = window.id;
+        if !visible {
+            self.cancel_capture_for(id);
+        }
     }
 
     /// Close from the leaf of a modal chain to preserve any open dialog.

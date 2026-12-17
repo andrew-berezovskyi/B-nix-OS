@@ -331,3 +331,110 @@ fn modal_workspace_membership_and_remembered_focus_follow_the_root_lifetime() {
             .eq([other])
     );
 }
+
+#[test]
+fn activation_switches_modal_families_and_restores_focus_without_unminimizing() {
+    let mut workspaces = Workspaces::new();
+    let source = workspaces.active();
+    let destination = workspaces.create().unwrap();
+    let mut stack = stack();
+    let client_a = stack.connect_client().unwrap();
+    let client_b = stack.connect_client().unwrap();
+    let root_a = stack.insert_owned(client_a, bounds(1)).unwrap();
+    let root_b = stack.insert_owned(client_b, bounds(20)).unwrap();
+    let minimized = stack.insert_owned(client_b, bounds(42)).unwrap();
+    let shell = stack.insert(bounds(62)).unwrap();
+    for (root, workspace) in [
+        (root_a, source),
+        (root_b, destination),
+        (minimized, destination),
+    ] {
+        workspaces.track(&stack, root, workspace).unwrap();
+    }
+    stack.focus(root_a).unwrap();
+    let modal_a = stack.insert_modal(client_a, root_a, bounds(2)).unwrap();
+    let modal_b = stack.insert_modal(client_b, root_b, bounds(21)).unwrap();
+    let modal_minimized = stack.insert_modal(client_b, minimized, bounds(43)).unwrap();
+    stack.capture_pointer(client_a, modal_a, (3, 4)).unwrap();
+
+    assert_eq!(
+        workspaces.activate_workspace(&mut stack, destination, &[minimized]),
+        Ok(Some(modal_b))
+    );
+    assert_eq!(workspaces.active(), destination);
+    assert_eq!(stack.focused_root(), Some(root_b));
+    assert_eq!(stack.focused(), Some(modal_b));
+    assert_eq!(
+        stack.release_pointer(client_a, modal_a),
+        Err(crate::window_stack::StackError::NoCapture)
+    );
+    for id in [root_a, modal_a, minimized, modal_minimized] {
+        assert_eq!(stack.clipped_bounds(id), Ok(None));
+    }
+    assert!(stack.clipped_bounds(shell).unwrap().is_some());
+
+    assert_eq!(
+        workspaces.activate_workspace(&mut stack, source, &[]),
+        Ok(Some(modal_a))
+    );
+    assert_eq!(stack.focused_root(), Some(root_a));
+    assert_eq!(
+        workspaces.activate_workspace(&mut stack, destination, &[minimized]),
+        Ok(Some(modal_b))
+    );
+    assert_eq!(stack.clipped_bounds(modal_minimized), Ok(None));
+    assert!(stack.clipped_bounds(modal_b).unwrap().is_some());
+}
+
+#[test]
+fn activation_rejects_stale_or_invalid_members_before_changing_the_scene() {
+    let mut workspaces = Workspaces::new();
+    let source = workspaces.active();
+    let destination = workspaces.create().unwrap();
+    let unknown = workspaces.create().unwrap();
+    workspaces.remove(unknown).unwrap();
+    let mut stack = stack();
+    let first = stack.insert(bounds(1)).unwrap();
+    let next = stack.insert(bounds(2)).unwrap();
+    let stale = stack.insert(bounds(3)).unwrap();
+    workspaces.track(&stack, first, source).unwrap();
+    workspaces.track(&stack, next, destination).unwrap();
+    workspaces.track(&stack, stale, destination).unwrap();
+    stack.close(stale).unwrap();
+    stack.clear_damage();
+    let before = [stack.windows()[0], stack.windows()[1]];
+
+    assert_eq!(
+        workspaces.activate_workspace(&mut stack, unknown, &[]),
+        Err(Error::UnknownWorkspace)
+    );
+    assert_eq!(
+        workspaces.activate_workspace(&mut stack, destination, &[first]),
+        Err(Error::InvalidMinimizedRoots)
+    );
+    assert_eq!(
+        workspaces.activate_workspace(&mut stack, destination, &[next, next]),
+        Err(Error::InvalidMinimizedRoots)
+    );
+    assert_eq!(
+        workspaces.activate_workspace(&mut stack, destination, &[]),
+        Err(Error::UnknownWindow)
+    );
+    assert_eq!(workspaces.active(), source);
+    assert_eq!(stack.focused(), Some(first));
+    assert_eq!(stack.windows(), &before);
+    assert!(stack.damage().is_empty());
+
+    workspaces.prune_closed(&stack);
+    assert_eq!(
+        workspaces.activate_workspace(&mut stack, destination, &[next]),
+        Ok(None)
+    );
+    assert!(stack.focused().is_none());
+    assert_eq!(workspaces.active(), destination);
+    assert_eq!(
+        workspaces.activate_workspace(&mut stack, destination, &[]),
+        Ok(Some(next))
+    );
+    assert_eq!(stack.focused(), Some(next));
+}
