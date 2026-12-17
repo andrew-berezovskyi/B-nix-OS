@@ -46,6 +46,14 @@ jobs:
           python3 crates/bnix-package/examples/catalog-checkpoint/test-activate.py \
             target/debug/examples/catalog-checkpoint --envelope target/debug/examples/catalog-envelope \
             --openssl "$(command -v openssl)" --flock "$(command -v flock)"
+      - name: Recover and confirm a disposable first-run draft
+        run: |
+          set -o pipefail
+          cargo build --locked --offline -p bnix-installer-model --example first-run-fixture
+          mkdir -p target/bnix
+          python3 crates/bnix-installer-model/examples/first-run-fixture/test-fixture.py \
+            target/debug/examples/first-run-fixture --flock "$(command -v flock)" \
+            | tee target/bnix/first-run-fixture.result.txt
       - name: Render and verify desktop host previews
         run: |
           replay=$(mktemp -d)
@@ -75,7 +83,9 @@ jobs:
           done
           diff -u "$(dirname "$first")/SHA256SUMS" "$(dirname "$second")/SHA256SUMS" \
             | tee "$evidence/replay.log"
-          cp "$(dirname "$first")/cli/bin/hello-bnix" "$RUNNER_TEMP/hello-bnix"
+          python3 tools/qa/sdk-catalog-smoke.py "$(dirname "$first")" target/debug/examples \
+            "$RUNNER_TEMP/hello-bnix" --openssl "$(command -v openssl)" --flock "$(command -v flock)" \
+            | tee "$evidence/signed-cli.result.txt"
           cp "$(dirname "$first")/bnix-sdk-ui-native" "$RUNNER_TEMP/bnix-sdk-ui-native"
           grep -E '^[a-f0-9]{64}  bnix-sdk-ui-native$' "$(dirname "$first")/SHA256SUMS" \
             > "$RUNNER_TEMP/bnix-sdk-ui-native.sha256"
@@ -90,7 +100,9 @@ jobs:
       - name: Verify prepared UEFI media and reject altered fixtures
         run: |
           set -o pipefail
+          cargo build --locked --offline -p bnix-installer-model --example efi-inventory
           python3 tools/installer/test-verify-boot-fixture.py target/release/xtask target/bnix/normal/iso \
+            --decoder target/debug/examples/efi-inventory \
             | tee target/bnix/uefi-fixture-readback.result.txt
       - name: Boot the normal image from a disposable UEFI disk without an ISO
         run: bash tools/qa/uefi-disk-boot.sh target/release/xtask target/bnix/normal/iso target/bnix/uefi-disk-boot

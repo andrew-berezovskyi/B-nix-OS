@@ -16,6 +16,8 @@ The command prints the path to a report after every check passes. It stages and 
 
 GitHub Actions runs this command with two fresh output directories, verifies every artifact against its recorded SHA-256, and compares the two checksum files. Both reports are retained under `target/bnix/sdk-verification` in the workflow evidence. The native UI smoke test rechecks the reported checksum of the staged ELF before running that exact file in QEMU. A separate clean source checkout also rebuilds and byte-compares the ELF. Run the two verification builds locally with distinct output directories. Native window behavior, desktop resolution checks, and guest installation have separate milestone criteria.
 
+The workflow validates the staged CLI package under a disposable Ed25519-signed catalogue using the exact dependency plan. The test compares the verified archive bytes with the staged CLI and hands the identical ELF to the isolated guest run. A deliberately altered payload must fail the same plan before the test writes the executable. See the `signed-cli.result.txt` workflow evidence.
+
 ## Build and validate
 
 On Linux or WSL2, install Rustup and the pinned toolchain. The staging script uses Bash and GNU Coreutils. Install GNU binutils if you want to inspect the executable with `readelf`.
