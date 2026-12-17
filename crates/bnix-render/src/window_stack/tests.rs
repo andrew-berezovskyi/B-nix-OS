@@ -804,3 +804,95 @@ fn invalid_modal_operations_are_atomic_and_disconnect_reclaims_the_owned_chain()
         new_parent
     );
 }
+
+#[test]
+fn modal_family_hide_and_restore_preserve_focus_capture_and_pending_resize_policy() {
+    let mut stack = stack();
+    let owner = stack.connect_client().unwrap();
+    let another_client = stack.connect_client().unwrap();
+    let sibling = stack
+        .insert_owned(another_client, rect(0, 0, 10, 9))
+        .unwrap();
+    let parent = stack.insert_owned(owner, rect(0, 0, 10, 9)).unwrap();
+    let independent = stack.insert_owned(owner, rect(13, 0, 6, 8)).unwrap();
+    let child = stack.insert_modal(owner, parent, rect(1, 1, 6, 6)).unwrap();
+    let nested = stack.insert_modal(owner, child, rect(2, 2, 4, 4)).unwrap();
+    let limits = ResizeLimits::new((1, 1), (8, 8)).unwrap();
+    let ticket = stack.request_resize(owner, nested, (2, 2), limits).unwrap();
+    stack.focus(parent).unwrap();
+    stack.capture_pointer(owner, nested, (3, 3)).unwrap();
+    let order: [WindowId; 5] = core::array::from_fn(|index| stack.windows()[index].id);
+    stack.clear_damage();
+
+    assert_eq!(
+        stack.set_family_visible(child, false),
+        Err(StackError::ModalRootRequired)
+    );
+    assert!(stack.damage().is_empty());
+    stack.set_family_visible(parent, false).unwrap();
+    assert_eq!(stack.focused(), Some(independent));
+    assert_eq!(stack.focused_root(), Some(independent));
+    assert_eq!(
+        stack.release_pointer(owner, nested),
+        Err(StackError::NoCapture)
+    );
+    assert_eq!(stack.focus_target(parent), Err(StackError::Hidden));
+    assert_eq!(stack.pointer_target(3, 3).unwrap().unwrap().window, sibling);
+    assert_eq!(
+        stack.pointer_target(14, 3).unwrap().unwrap().window,
+        independent
+    );
+    let modal_damage = Coverage {
+        x: 2,
+        y: 2,
+        width: 4,
+        height: 4,
+    };
+    assert!(stack.damage().contains(&modal_damage));
+    assert!(stack.windows().iter().map(|window| window.id).eq(order));
+    stack.clear_damage();
+    assert_eq!(stack.set_visible(child, true), Err(StackError::ModalActive));
+    stack.set_family_visible(parent, false).unwrap();
+    assert!(stack.damage().is_empty());
+
+    let layout = Layout::new(2, 2, 8, PixelFormat::Rgba8888).unwrap();
+    let frame = Surface::new(layout, &[0; 16]).unwrap();
+    stack.commit_resize(owner, ticket, &frame).unwrap();
+    assert!(stack.damage().is_empty());
+    stack.set_family_visible(parent, true).unwrap();
+    assert_eq!(stack.focused(), Some(independent));
+    stack.focus(parent).unwrap();
+    assert_eq!(stack.focused_root(), Some(parent));
+    assert_eq!(stack.focused(), Some(nested));
+    assert_eq!(stack.pointer_target(3, 3).unwrap().unwrap().window, nested);
+    assert!(stack.windows().iter().map(|window| window.id).eq(order));
+}
+
+#[test]
+fn showing_the_only_family_resolves_its_leaf_and_hidden_disconnect_does_not_restore_it() {
+    let mut stack = stack();
+    let owner = stack.connect_client().unwrap();
+    let parent = stack.insert_owned(owner, rect(0, 0, 8, 8)).unwrap();
+    let child = stack.insert_modal(owner, parent, rect(2, 2, 4, 4)).unwrap();
+    stack.set_family_visible(parent, false).unwrap();
+    assert_eq!(stack.focused(), None);
+    stack.set_family_visible(parent, true).unwrap();
+    assert_eq!(stack.focused(), Some(child));
+
+    stack.set_family_visible(parent, false).unwrap();
+    stack.clear_damage();
+    assert_eq!(stack.disconnect_client(owner), Ok(2));
+    assert!(stack.damage().is_empty());
+    assert_eq!(
+        stack.set_family_visible(parent, true),
+        Err(StackError::Unknown)
+    );
+    let new_owner = stack.connect_client().unwrap();
+    let replacement = stack.insert_owned(new_owner, rect(0, 0, 8, 8)).unwrap();
+    assert_ne!(replacement, parent);
+    assert_eq!(stack.focused_root(), Some(replacement));
+    assert_eq!(
+        stack.pointer_target(3, 3).unwrap().unwrap().window,
+        replacement
+    );
+}
