@@ -42,6 +42,21 @@ if ! grep -Fq 'manifest and payload SHA-256 digests differ' "$run/tamper.log"; t
     exit 1
 fi
 
+# Matching package metadata still leaves the native loader contract to check.
+cp -R -- "$run/tampered-cli" "$run/malformed-cli"
+original_digest=$(sha256sum < "$run/cli/bin/hello-bnix")
+malformed_digest=$(sha256sum < "$run/malformed-cli/bin/hello-bnix")
+sed -i "s/${original_digest%% *}$/${malformed_digest%% *}/" "$run/malformed-cli/manifest.tsv"
+if cargo run --locked --offline --manifest-path "$cli_manifest" --target-dir "$target/cli-cargo" \
+    --example verify-stage -- "$run/malformed-cli" >"$run/malformed-elf.log" 2>&1; then
+    printf 'The CLI verifier accepted the malformed ELF. See %s\n' "$run/malformed-elf.log" >&2
+    exit 1
+fi
+if ! grep -Fq 'ELF: Header' "$run/malformed-elf.log"; then
+    cat -- "$run/malformed-elf.log" >&2
+    exit 1
+fi
+
 ui_manifest="$sdk/ui-components/Cargo.toml"
 ui_target="$target/ui-cargo"
 {
@@ -69,6 +84,7 @@ ui_target="$target/ui-cargo"
         grep -F 'Validated org.bnix.sdk.hello at ELF entry ' cli-build.log
         printf 'The stage verifier also accepted the validated executable at a renamed manifest entry.\n'
         printf 'Tamper check passed. The existing verifier rejected a same-size payload with an altered byte.\n'
+        printf 'ELF header check rejected the malformed executable after package digest verification.\n'
         printf 'Shared-renderer PPM files passed the header and size checks at 392 x 128 for all three themes.\n'
         printf 'Toolkit reference-pixel regression passed.\n'
         printf 'Scope: local package and ELF validation and host rendering. Guest installation and launch are pending.\n'
