@@ -18,7 +18,18 @@ fn exercises_preview_fixture_navigation_and_content_selection() {
 #[test]
 fn terminal_retains_real_output_and_draft_recall_without_host_execution() {
     let mut apps = Apps::new().unwrap();
-    apps.text(App::Terminal, "echo hello\n");
+    apps.terminal_key(Event::Text("echo hello\necho unexpected"));
+    assert_eq!(apps.terminal.input.text(), "");
+    assert!(
+        apps.terminal
+            .screen
+            .row(2)
+            .unwrap()
+            .iter()
+            .all(|cell| cell.scalar.is_none())
+    );
+    apps.terminal_key(Event::Text("echo hello"));
+    apps.terminal_key(Event::Enter);
     let line: String = apps
         .terminal
         .screen
@@ -29,10 +40,10 @@ fn terminal_retains_real_output_and_draft_recall_without_host_execution() {
         .collect();
     assert_eq!(line.trim_end(), "hello");
     apps.text(App::Terminal, "draft");
-    apps.activate(App::Terminal, TERM_PREVIOUS);
-    assert_eq!(apps.terminal.input, "echo hello");
-    apps.activate(App::Terminal, TERM_NEXT);
-    assert_eq!(apps.terminal.input, "draft");
+    apps.terminal_key(Event::UpKey);
+    assert_eq!(apps.terminal.input.text(), "echo hello");
+    apps.terminal_key(Event::DownKey);
+    assert_eq!(apps.terminal.input.text(), "draft");
 }
 
 #[test]

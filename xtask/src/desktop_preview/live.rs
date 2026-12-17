@@ -579,13 +579,18 @@ impl Session {
                 Event::WorkspaceMoveNext => return self.move_active_window(),
                 _ => {}
             }
+            let active = self.active();
+            if active == Some(App::Terminal) {
+                self.apps.terminal_key(event);
+                return Ok(());
+            }
             let text = match event {
                 Event::Text(text) => Some(text),
                 Event::Backspace => Some("\u{8}"),
                 Event::Enter => Some("\n"),
                 _ => None,
             };
-            if let (Some(app), Some(text)) = (self.active(), text) {
+            if let (Some(app), Some(text)) = (active, text) {
                 self.apps.text(app, text);
             }
         }

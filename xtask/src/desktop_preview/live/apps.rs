@@ -1,6 +1,6 @@
 //! Interactive host preview app state, using bounded portable app models.
 
-use std::{mem, num::NonZeroU64};
+use std::{convert::Infallible, num::NonZeroU64};
 
 use bnix_files_path::{
     actions::{Entry, EntryName, Identity},
@@ -17,10 +17,10 @@ use bnix_preferences::{
     Locale, Preferences, Theme as PreferenceTheme,
     panel::{Effect, Input, Panel, ROWS, Row},
 };
-use bnix_terminal_model::{Decoder, history::History, viewport::Viewport};
+use bnix_terminal_model::{Decoder, Direction, history::CommandLine, viewport::Viewport};
 use bnix_ui_theme::{Mode, tokens};
 
-use super::{App, Ui};
+use super::{App, Event, Ui};
 
 mod calculator;
 mod editor;
@@ -244,9 +244,7 @@ impl Files {
 struct Terminal {
     screen: Viewport<TERMINAL_ROWS, TERMINAL_COLUMNS>,
     decoder: Decoder,
-    history: History<16, MAX_COMMAND>,
-    input: String,
-    draft: Option<String>,
+    input: CommandLine<16, MAX_COMMAND>,
 }
 
 impl Terminal {
@@ -254,9 +252,7 @@ impl Terminal {
         let mut terminal = Self {
             screen: Viewport::new().map_err(|_| "invalid Terminal preview viewport")?,
             decoder: Decoder::default(),
-            history: History::default(),
-            input: String::new(),
-            draft: None,
+            input: CommandLine::default(),
         };
         terminal.output("Host preview commands: help, echo TEXT, clear\r\n");
         Ok(terminal)
@@ -268,61 +264,46 @@ impl Terminal {
     }
 
     fn execute(&mut self) {
-        let input = mem::take(&mut self.input);
-        self.draft = None;
-        let command = input.trim();
-        if command.is_empty() || self.history.record(command).is_err() {
-            return;
-        }
-        if command == "clear" {
-            self.screen = Viewport::new().expect("fixed nonempty viewport");
-            self.decoder = Decoder::default();
-            return;
-        }
-        self.output("$ ");
-        self.output(command);
-        self.output("\r\n");
-        match command {
-            "help" => self.output("help   echo TEXT   clear\r\n"),
-            "echo" => self.output("\r\n"),
-            _ if command.starts_with("echo ") => {
-                self.output(&command[5..]);
-                self.output("\r\n");
+        let screen = &mut self.screen;
+        let decoder = &mut self.decoder;
+        let result = self.input.submit(true, |command| {
+            let command = command.trim();
+            if command == "clear" {
+                *screen = Viewport::new().expect("fixed nonempty viewport");
+                *decoder = Decoder::default();
+                return Ok(());
             }
-            _ => self.output("Command unavailable in this preview. Try help.\r\n"),
-        }
+            let mut output = |text: &str| {
+                decoder.feed(text.as_bytes(), |event| screen.apply(event));
+            };
+            output("$ ");
+            output(command);
+            output("\r\n");
+            match command {
+                "help" => output("help   echo TEXT   clear\r\n"),
+                "echo" => output("\r\n"),
+                _ if command.starts_with("echo ") => {
+                    output(&command[5..]);
+                    output("\r\n");
+                }
+                _ => output("Command unavailable in this preview. Try help.\r\n"),
+            }
+            Ok::<_, Infallible>(())
+        });
+        let _ = result.unwrap();
     }
 
     fn activate(&mut self, action: u8) {
         match action {
             TERM_RUN => self.execute(),
-            TERM_PREVIOUS => {
-                if self.draft.is_none() {
-                    self.draft = Some(self.input.clone());
-                }
-                if let Some(history) = self.history.previous() {
-                    self.input = history.to_owned();
-                }
-            }
-            TERM_NEXT => {
-                if let Some(history) = self.history.next_newer() {
-                    self.input = history.to_owned();
-                } else if let Some(draft) = self.draft.take() {
-                    self.input = draft;
-                }
-            }
+            TERM_PREVIOUS => self.input.navigate(Direction::Up),
+            TERM_NEXT => self.input.navigate(Direction::Down),
             _ => {}
         }
     }
 
     fn text(&mut self, input: &str) {
-        for scalar in input.chars() {
-            if scalar == '\n' {
-                self.execute();
-            } else {
-                edit(&mut self.input, scalar, MAX_COMMAND);
-            }
-        }
+        let _ = self.input.insert(input);
     }
 
     fn draw(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
@@ -352,7 +333,7 @@ impl Terminal {
                 theme.text,
             )?;
         }
-        let prompt = format!("$ {}", self.input);
+        let prompt = format!("$ {}", self.input.text());
         ui.field(&prompt, 20, 308, 594)?;
         ui.button("Run", 626, 308, 100, TERM_RUN, false)?;
         ui.button("Previous", 20, 354, 110, TERM_PREVIOUS, false)?;
@@ -866,6 +847,19 @@ impl Apps {
             App::Calculator => self.calculator.text(input),
             App::Editor => self.editor.text(input),
             App::Settings | App::Monitor => {}
+        }
+    }
+
+    pub(super) fn terminal_key(&mut self, event: Event<'_>) {
+        match event {
+            Event::Text(text) => self.text(App::Terminal, text),
+            Event::Enter => self.terminal.activate(TERM_RUN),
+            Event::UpKey => self.terminal.activate(TERM_PREVIOUS),
+            Event::DownKey => self.terminal.activate(TERM_NEXT),
+            Event::Backspace => {
+                self.terminal.input.backspace();
+            }
+            _ => {}
         }
     }
 }
