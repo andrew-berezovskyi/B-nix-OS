@@ -77,7 +77,34 @@ retaining the verified bytes for execution require their own service operations.
 [open(2)](https://man7.org/linux/man-pages/man2/open.2.html) ·
 [openssl-dgst(1)](https://docs.openssl.org/3.0/man1/openssl-dgst/)
 
-After building the examples, an opt-in local end-to-end check makes an ephemeral external signing key, verifies the signed fixture, and exercises scope, time, tampering, bootstrap/resume, rollback, the authenticated offer query, and local archive verification. Its only generated files are in a fresh temporary directory.
+## Report updates for explicitly supplied installed manifests
+
+Use `updates` on x86-64 Linux or WSL to compare exact local installed-manifest
+evidence with the authenticated current catalogue. Supply the target scope and
+OS version followed by a count and that many installed manifest paths, in
+strictly increasing package ID order. The catalogue release-channel and
+original-manifest pairs follow. The command accepts 1–128 installed regular
+files, up to 64 KiB each and 2 MiB in total. It reads them only after catalogue
+authentication and rejects a terminal symlink or special file before opening
+it for I/O.
+
+```sh
+cargo run --locked --offline -p bnix-package --example catalog-checkpoint -- \
+  updates /usr/bin/flock "$CHECKPOINT_DIRECTORY" /usr/bin/openssl \
+  "$REPOSITORY_HEX" stable "$KEY_ID_HEX" public.der \
+  "$UTC_SECONDS" "$MAX_AGE_SECONDS" "$MAX_VALIDITY_SECONDS" \
+  statement.bin repo.index envelope.bin user 1.0.0 1 current-reader.manifest \
+  stable reader.manifest
+```
+
+The report identifies the observed catalogue sequence and shows `available`,
+`current`, `ahead`, `blocked`, or `unknown` for each supplied package ID and
+version. An available row includes the selected release version. A matching
+release in partial coverage can still report unknown. The installed evidence
+is supplied by the caller. A package service must establish that it represents
+the desired installed scope and resolve dependencies before any transaction.
+
+After building the examples, an opt-in local end-to-end check makes an ephemeral external signing key, verifies the signed fixture, and exercises scope, time, tampering, bootstrap/resume, rollback, authenticated offers, local archive verification, and installed-version update reports. Its only generated files are in a fresh temporary directory.
 
 ```sh
 cargo build --locked --offline -p bnix-package --example catalog-checkpoint --example catalog-envelope

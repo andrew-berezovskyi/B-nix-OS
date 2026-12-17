@@ -11,7 +11,9 @@ mod activation;
 mod archive_check;
 #[path = "../support/catalog_crypto.rs"]
 mod crypto;
+mod local_input;
 mod provider;
+mod updates;
 use provider::{Store, read_checkpoint};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -25,6 +27,7 @@ pub(super) fn run() -> Result<()> {
     if let [mode, args @ ..] = args.as_slice() {
         let command = match mode.to_str() {
             Some("activate") => Some(activation::Command::Activate),
+            Some("updates") => Some(activation::Command::Updates),
             Some("offer") => Some(activation::Command::Offer),
             Some("verify-archive") => Some(activation::Command::VerifyArchive),
             _ => None,

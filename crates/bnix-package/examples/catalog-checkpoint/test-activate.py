@@ -50,6 +50,8 @@ def main():
         index = root / "catalog.index"
         manifest = root / "reader.manifest"
         index.write_bytes(index_data)
+        partial_index = root / "partial.index"
+        partial_index.write_bytes(index_data.replace(b"complete", b"partial"))
         manifest.write_bytes(manifest_data)
         archive = root / "reader.bnpkg"
         archive_data = pack(manifest_data)
@@ -69,18 +71,18 @@ def main():
             run_openssl("genpkey", "-provider", "default", "-algorithm", "ED25519", "-out", private)
             run_openssl("pkey", "-provider", "default", "-in", private, "-pubout", "-outform", "DER", "-out", public)
 
-            def signed(sequence):
+            def signed(sequence, index_path=index):
                 statement = root / f"{sequence}.statement"
                 signature = root / f"{sequence}.signature"
                 envelope = root / f"{sequence}.envelope"
                 statement.write_bytes(
                     b"BNIXTRST\x01" + repo + bytes(1)
                     + struct.pack("<QQQ", sequence, 100, 130)
-                    + hashlib.sha256(index_data).digest()
+                    + hashlib.sha256(index_path.read_bytes()).digest()
                 )
                 run_openssl("pkeyutl", "-provider", "default", "-sign", "-rawin",
                             "-inkey", private, "-in", statement, "-out", signature)
-                common = [openssl, repo.hex(), "stable", key_id.hex(), public, statement, index]
+                common = [openssl, repo.hex(), "stable", key_id.hex(), public, statement, index_path]
                 subprocess.run(
                     [envelope_tool, "wrap", *common, signature, envelope],
                     check=True, capture_output=True,
@@ -95,16 +97,17 @@ def main():
             latest = signed(2)
             older = signed(1)
             newer = signed(3)
+            partial = signed(4, partial_index)
             private.unlink()
         finally:
             os.umask(previous_umask)
 
-        def activate(mode, signed_files=latest, now=105, pinned_repo=repo, expected=None):
+        def activate(mode, signed_files=latest, now=105, pinned_repo=repo, expected=None, index_path=index):
             statement, envelope = signed_files
             result = subprocess.run(
                 [tool, "activate", flock, store, openssl, pinned_repo.hex(), "stable",
                  key_id.hex(), public, str(now), "30", "30", mode, statement,
-                 index, envelope, "stable", manifest],
+                 index_path, envelope, "stable", manifest],
                 capture_output=True, text=True,
             )
             if expected is None:
@@ -142,6 +145,38 @@ def main():
             assert result.returncode != 0 and expected in result.stderr, result.stderr
             assert not result.stdout, result.stdout
 
+        def write_installed(filename, original=manifest_data):
+            path = root / filename
+            path.write_bytes(original)
+            return path
+
+        current = write_installed("current.manifest")
+        old = write_installed(
+            "old.manifest", manifest_data.replace(b"version\t1.0.0", b"version\t0.5.0")
+        )
+        ahead = write_installed(
+            "ahead.manifest", manifest_data.replace(b"version\t1.0.0", b"version\t2.0.0")
+        )
+        unknown = write_installed(
+            "unknown.manifest", manifest_data.replace(b"id\treader", b"id\tunknown")
+        )
+
+        def updates(*installed, version="1.0.0", signed_files=latest,
+                    index_path=index, expected=None):
+            statement, envelope = signed_files
+            result = subprocess.run(
+                [tool, "updates", flock, store, openssl, repo.hex(), "stable",
+                 key_id.hex(), public, "105", "30", "30", statement, index_path, envelope,
+                 "user", version, str(len(installed)), *installed, "stable", manifest],
+                capture_output=True, text=True, timeout=15,
+            )
+            if expected is None:
+                assert result.returncode == 0, result.stderr
+                return result.stdout.strip()
+            assert result.returncode != 0 and expected in result.stderr, result.stderr
+            assert not result.stdout, result.stdout
+
+        updates(current, expected="no durable checkpoint")
         verify_archive(expected="no durable checkpoint")
         offer(expected="no durable checkpoint")
         assert not list(store.iterdir())
@@ -194,6 +229,35 @@ def main():
         verify_archive(version="0.9.0", expected="IneligibleRelease")
         verify_archive(signed_files=newer, expected="not the current durable checkpoint")
         verify_archive(signed_files=older, expected="not the current durable checkpoint")
+        update_rows = [
+            updates(old, unknown), updates(current), updates(ahead),
+            updates(old, version="0.9.0"),
+        ]
+        assert update_rows == [
+            "Catalogue sequence 2: update report\navailable reader 0.5.0 -> 1.0.0\nunknown unknown 1.0.0",
+            "Catalogue sequence 2: update report\ncurrent reader 1.0.0",
+            "Catalogue sequence 2: update report\nahead reader 2.0.0",
+            "Catalogue sequence 2: update report\nblocked reader 0.5.0",
+        ], update_rows
+        updates(current, signed_files=newer, expected="not the current durable checkpoint")
+        updates(current, signed_files=older, expected="not the current durable checkpoint")
+        updates(current, current, expected="InstalledOrder")
+        updates(unknown, current, expected="InstalledOrder")
+        foreign = write_installed("foreign.manifest", manifest_data.replace(b"scope\tuser", b"scope\tsystem"))
+        updates(foreign, expected="WrongScope")
+        invalid = write_installed("invalid.manifest", b"invalid installed evidence")
+        updates(current, invalid, expected="installed manifest 2")
+        installed_link = root / "installed-link"
+        installed_link.symlink_to(current)
+        updates(current, installed_link, expected="local regular files")
+        installed_fifo = root / "installed-fifo"
+        os.mkfifo(installed_fifo)
+        updates(current, installed_fifo, expected="local regular files")
+        padded = root / "padded.manifest"
+        with padded.open("xb") as data:
+            data.truncate(64 * 1024)
+        updates(*[padded] * 33, expected="installed manifest 33: input exceeds its size limit")
+        assert current.read_bytes() == manifest_data
         assert archive.read_bytes() == archive_data
         archive.write_bytes(pack(manifest_data.replace(b"title\tReader", b"title\tViewer")))
         verify_archive(expected="ManifestMismatch")
@@ -213,7 +277,7 @@ def main():
         too_large = root / "large.bnpkg"
         with too_large.open("xb") as data:
             data.truncate(16 * 1024 * 1024 + 1)
-        verify_archive(file=too_large, expected="16 MiB")
+        verify_archive(file=too_large, expected="size limit")
         envelope.write_bytes(forged_envelope)
         manifest.unlink()
         activate("resume", expected="signature verification failed")
@@ -227,7 +291,15 @@ def main():
             after.st_ino, after.st_mtime_ns, after.st_ctime_ns
         )
         assert record.read_bytes() == previous_bytes
-    print(*answers, version_check, sep="\n")
+        updates(current, expected="signature verification failed")
+        envelope.write_bytes(original_envelope)
+        manifest.write_bytes(manifest_data)
+        activate("resume", signed_files=partial, index_path=partial_index)
+        partial_checkpoint = record.read_bytes()
+        partial_update = updates(current, signed_files=partial, index_path=partial_index)
+        assert partial_update == "Catalogue sequence 4: update report\nunknown reader 1.0.0"
+        assert record.read_bytes() == partial_checkpoint
+    print(*answers, version_check, *update_rows, partial_update, sep="\n")
     print("Signed catalogue activated; bootstrap/resume, scope, clock, tampering and rollback checks passed")
 
 

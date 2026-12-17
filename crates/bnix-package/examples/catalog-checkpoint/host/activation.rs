@@ -12,23 +12,29 @@ use bnix_package::{
 };
 use core::num::NonZeroU64;
 
-use super::{Result, archive_check, crypto, provider::Store};
+use super::{Result, archive_check, crypto, provider::Store, updates};
 
 const ACTIVATE_USAGE: &str = "usage: catalog-checkpoint activate FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY bootstrap|resume STATEMENT INDEX ENVELOPE [RELEASE_CHANNEL MANIFEST]...";
 const OFFER_USAGE: &str = "usage: catalog-checkpoint offer FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE PACKAGE_ID user|system OS_VERSION [RELEASE_CHANNEL MANIFEST]...";
 const ARCHIVE_USAGE: &str = "usage: catalog-checkpoint verify-archive FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE PACKAGE_ID RELEASE_VERSION user|system OS_VERSION ARCHIVE [RELEASE_CHANNEL MANIFEST]...";
+const UPDATES_USAGE: &str = "usage: catalog-checkpoint updates FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE user|system OS_VERSION INSTALLED_COUNT INSTALLED_MANIFEST... [RELEASE_CHANNEL MANIFEST]...";
 const MAX_RELEASES: usize = 128;
-pub(super) const MAX_ARGUMENTS: usize = 1 + 18 + 2 * MAX_RELEASES;
+pub(super) const MAX_ARGUMENTS: usize = 1 + 18 + updates::MAX_INSTALLED + 2 * MAX_RELEASES;
 
 #[derive(Clone, Copy)]
 pub(super) enum Command {
     Activate,
     Offer,
+    Updates,
     VerifyArchive,
 }
 
 enum Operation<'a> {
     Activate(&'a OsString),
+    Updates {
+        target: Target,
+        installed: &'a [OsString],
+    },
     Offer {
         id: &'a str,
         target: Target,
@@ -44,6 +50,7 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
     let usage = match command {
         Command::Activate => ACTIVATE_USAGE,
         Command::Offer => OFFER_USAGE,
+        Command::Updates => UPDATES_USAGE,
         Command::VerifyArchive => ARCHIVE_USAGE,
     };
     let [
@@ -103,6 +110,27 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
             envelope,
             release_args,
         ),
+        (Command::Updates, [statement, index, envelope, scope, os, count, paths @ ..]) => {
+            let count = count
+                .to_str()
+                .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|value| (1..=updates::MAX_INSTALLED).contains(value))
+                .ok_or("supply from 1 to 128 installed manifests")?;
+            let (installed, release_args) = paths
+                .split_at_checked(count)
+                .ok_or("installed manifest count exceeds supplied paths")?;
+            (
+                Operation::Updates {
+                    target: target(scope, os)?,
+                    installed,
+                },
+                statement,
+                index,
+                envelope,
+                release_args,
+            )
+        }
         (Command::Activate, [mode, statement, index, envelope, release_args @ ..]) => (
             Operation::Activate(mode),
             statement,
@@ -175,7 +203,9 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
             Baseline::Resume(store.current(scope)?.ok_or("no checkpoint to resume")?)
         }
         Operation::Activate(_) => return Err("select bootstrap or resume explicitly".into()),
-        Operation::Offer { .. } | Operation::VerifyArchive { .. } => Baseline::Resume(checkpoint),
+        Operation::Updates { .. } | Operation::Offer { .. } | Operation::VerifyArchive { .. } => {
+            Baseline::Resume(checkpoint)
+        }
     };
 
     let mut digest_error = None;
@@ -225,6 +255,18 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
             .map(Archive::parse)
             .transpose()
             .map_err(|error| format!("invalid package archive: {error:?}"))?;
+        let installed_bytes = match operation {
+            Operation::Updates { installed, .. } => updates::read(installed)?,
+            _ => Vec::new(),
+        };
+        let installed = installed_bytes
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| {
+                Manifest::parse(bytes)
+                    .map_err(|error| format!("installed manifest {}: {error:?}", index + 1))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         let output = store.with_durable_checkpoint(checkpoint, |durable| {
             let mut active = pending
                 .activate(now, |previous, candidate| {
@@ -233,6 +275,9 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
                 .map_err(|error| format!("catalogue acknowledgement rejected: {error:?}"))?;
             active
                 .with_snapshot(now, Some(durable), |snapshot| match operation {
+                    Operation::Updates { target, .. } => {
+                        updates::report(snapshot, &installed, target, scope.channel)
+                    }
                     Operation::Offer { id, target } => browse(snapshot, id, target, scope.channel),
                     Operation::VerifyArchive {
                         release, target, ..
