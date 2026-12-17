@@ -270,11 +270,11 @@ impl Session {
         let id = if let Some(window) = self.windows[index] {
             let owner = self.workspace_for(window.id)?;
             self.select_workspace(owner)?;
-            self.windows[index].as_mut().expect("open app").minimized = false;
             self.scene
                 .windows()
-                .set_visible(window.id, true)
+                .set_family_visible(window.id, true)
                 .map_err(failure)?;
+            self.windows[index].as_mut().expect("open app").minimized = false;
             window.id
         } else {
             let area = Self::shell_layout()?.workspace();

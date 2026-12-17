@@ -21,6 +21,9 @@ fn selection_cycles_and_removal_uses_an_adjacent_survivor() {
     let second = set.create().unwrap();
     let third = set.create().unwrap();
     assert!(set.ids().eq([first, second, third]));
+    assert_eq!(set.adjacent(Direction::Previous), third);
+    assert_eq!(set.adjacent(Direction::Next), second);
+    assert_eq!(set.active(), first);
     assert_eq!(set.cycle(Direction::Previous), third);
     assert_eq!(set.cycle(Direction::Next), first);
     assert_eq!(set.cycle(Direction::Next), second);

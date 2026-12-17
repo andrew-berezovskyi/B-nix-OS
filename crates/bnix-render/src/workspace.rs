@@ -183,12 +183,21 @@ impl Workspaces {
         Ok(target)
     }
 
+    /// Find the wrapped neighbor without changing focus or selection.
+    pub fn adjacent(&self, direction: Direction) -> WorkspaceId {
+        self.workspaces[self.adjacent_index(direction)].id
+    }
+
     pub fn cycle(&mut self, direction: Direction) -> WorkspaceId {
-        self.active = match direction {
+        self.active = self.adjacent_index(direction);
+        self.active()
+    }
+
+    fn adjacent_index(&self, direction: Direction) -> usize {
+        match direction {
             Direction::Previous => (self.active + self.count - 1) % self.count,
             Direction::Next => (self.active + 1) % self.count,
-        };
-        self.active()
+        }
     }
 
     /// Track a top-level window. Its modal descendants inherit membership.

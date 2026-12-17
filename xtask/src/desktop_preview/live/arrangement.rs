@@ -57,7 +57,7 @@ impl Session {
             .expect("open application");
         self.scene
             .windows()
-            .set_visible(record.id, false)
+            .set_family_visible(record.id, false)
             .map_err(failure)?;
         record.minimized = true;
         Ok(())
@@ -68,46 +68,34 @@ impl Session {
             return Ok(());
         }
         let stack = self.scene.windows();
-        if let Some(id) = stack.focused() {
-            self.workspaces.remember_focus(stack, id).map_err(failure)?;
-        }
-        self.workspaces.select(target).map_err(failure)?;
-        self.overlay = None;
-        self.drag = None;
-
-        let mut members = [None; APP_COUNT];
-        for (member, window) in members
-            .iter_mut()
-            .zip(self.workspaces.overview(stack, target).map_err(failure)?)
-        {
-            *member = Some(window.id);
-        }
-        for record in self.windows.iter().flatten() {
-            let visible = !record.minimized && members.contains(&Some(record.id));
-            stack.set_visible(record.id, visible).map_err(failure)?;
-        }
-        if let Some(focus) = self
+        let minimized: Vec<_> = self
             .workspaces
-            .preferred_focus(stack, target)
+            .overview(stack, target)
             .map_err(failure)?
-        {
-            stack.focus(focus).map_err(failure)?;
-        }
+            .filter(|window| {
+                self.windows
+                    .iter()
+                    .flatten()
+                    .any(|record| record.id == window.id && record.minimized)
+            })
+            .map(|window| window.id)
+            .collect();
+        self.workspaces
+            .activate_workspace(stack, target, &minimized)
+            .map_err(failure)?;
+        self.overlay = None;
+        self.overlay_map.clear();
+        self.drag = None;
         Ok(())
     }
 
     pub(super) fn cycle_workspace(&mut self, direction: WorkspaceDirection) -> crate::Result {
-        // The preview provisions two workspaces, so Previous and Next both
-        // visit the other workspace, with wrap-around at either end.
-        let previous = self.workspaces.active();
-        let target = self.workspaces.cycle(direction);
-        self.workspaces.select(previous).map_err(failure)?;
-        self.select_workspace(target)
+        self.select_workspace(self.workspaces.adjacent(direction))
     }
 
     pub(super) fn move_active_window(&mut self) -> crate::Result {
         let stack = self.scene.windows();
-        let Some(id) = stack.focused() else {
+        let Some(id) = stack.focused_root() else {
             return Ok(());
         };
         let previous = self.workspaces.active();
@@ -118,7 +106,7 @@ impl Session {
             .expect("two workspaces");
         // Hide this window before changing workspace so the switch can
         // remember the best surviving focus in the source workspace.
-        stack.set_visible(id, false).map_err(failure)?;
+        stack.set_family_visible(id, false).map_err(failure)?;
         self.workspaces
             .move_window(stack, id, target)
             .map_err(failure)?;
@@ -325,6 +313,16 @@ mod tests {
         session.event(Event::WorkspacePrevious)?;
         assert_eq!(session.active(), Some(App::Files));
         assert_eq!(bounds(&mut session, App::Files), files);
+        let terminal = session.windows[App::Terminal.offset()].unwrap();
+        assert!(terminal.minimized);
+        assert!(
+            session
+                .scene
+                .windows()
+                .windows()
+                .iter()
+                .any(|window| { window.id == terminal.id && !window.visible })
+        );
         session.launch(App::Terminal)?;
         assert_eq!(session.active(), Some(App::Terminal));
         session.event(Event::WorkspaceMoveNext)?;
