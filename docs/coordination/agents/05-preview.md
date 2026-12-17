@@ -13,3 +13,9 @@ Store now opens a package by its stable fixture ID after checking the current lo
 Host appearance events update the clean Settings panel's theme, locale, and reduced-motion values while preserving the saved scale and focused row. A dirty panel retains its draft and last acknowledged values until the user applies or discards the draft. The event loop can read the last acknowledged preferences after Apply. This preview stores preferences in memory.
 
 Under WSL2 with pinned Rust 1.88.0, rustfmt and all five locked offline harness tests passed. Strict Clippy passed. The host harness run checked panel bounds, the package information and unavailable status sent for rendering, the Back-only action on the detail panel, and the restored filtered list. See `target/apps-a528/validation.log`. Full event loop and browser verification use the integration checkout.
+
+## A-529 Calculator, Text Editor, and Task Monitor panels
+
+Calculator evaluates typed and keypad expressions through the bounded fixed-point calculator and reports syntax, limits, overflow, and division errors. Text Editor supports UTF-8 insertion and deletion, scalar cursor movement, line numbers, and saving and restoring a bounded snapshot in this preview session. Task Monitor uses the portable decoder and view model to sort and select three explicitly labeled sample processes. Unavailable sample metrics show N/A. No host process, file, or native telemetry access is involved.
+
+Pinned Rust 1.88.0 on WSL2 passed rustfmt, eight locked offline app tests, and strict Clippy in a disposable host harness. Its run verified input dispatch, representative paint calls at 330 × 310 logical pixels, the evaluated result, editor save status, and visible sample and unavailable metric labels. See `target/apps-a529/checks.log`. The integration owner supplies the three extra xtask dependencies and App variants, then checks the real host event loop and visual fit.
