@@ -896,3 +896,87 @@ fn showing_the_only_family_resolves_its_leaf_and_hidden_disconnect_does_not_rest
         replacement
     );
 }
+
+#[test]
+fn placement_offers_preserve_geometry_until_exact_commit_and_cancel_only_on_changed_moves() {
+    let mut stack = stack();
+    let owner = stack.connect_client().unwrap();
+    let foreign = stack.connect_client().unwrap();
+    let original = rect(1, 1, 4, 4);
+    let window = stack.insert_owned(owner, original).unwrap();
+    let limits = ResizeLimits::new((1, 1), (6, 6)).unwrap();
+    let destination = rect(13, 6, 2, 2);
+    let layout = Layout::new(2, 2, 8, PixelFormat::Rgba8888).unwrap();
+    let frame = Surface::new(layout, &[0; 16]).unwrap();
+    stack.clear_damage();
+
+    let offer = stack
+        .request_placement(owner, window, destination, limits)
+        .unwrap();
+    assert_eq!(
+        stack.request_placement(owner, window, rect(i32::MAX, 0, 2, 2), limits),
+        Err(StackError::PlacementBounds)
+    );
+    assert_eq!(
+        stack.request_placement(owner, window, rect(0, i32::MAX - 1, 2, 2), limits),
+        Err(StackError::PlacementBounds)
+    );
+    assert_eq!(
+        stack.commit_resize(foreign, offer, &frame),
+        Err(StackError::ForeignWindow)
+    );
+    stack.move_to(window, original.x, original.y).unwrap();
+    assert_eq!(stack.windows()[0].bounds, original);
+    assert!(stack.damage().is_empty());
+    stack.commit_resize(owner, offer, &frame).unwrap();
+    assert_eq!(stack.windows()[0].bounds, destination);
+
+    let old = stack
+        .request_placement(owner, window, original, limits)
+        .unwrap();
+    let latest = stack
+        .request_placement(owner, window, rect(2, 2, 2, 2), limits)
+        .unwrap();
+    assert_eq!(
+        stack.commit_resize(owner, old, &frame),
+        Err(StackError::StaleResize)
+    );
+    stack.move_to(window, 6, 5).unwrap();
+    stack.clear_damage();
+    assert_eq!(
+        stack.commit_resize(owner, latest, &frame),
+        Err(StackError::StaleResize)
+    );
+    assert_eq!(stack.windows()[0].bounds, rect(6, 5, 2, 2));
+    assert!(stack.damage().is_empty());
+
+    let dimensions_only = stack.request_resize(owner, window, (2, 2), limits).unwrap();
+    stack.move_to(window, 3, 2).unwrap();
+    stack.commit_resize(owner, dimensions_only, &frame).unwrap();
+    assert_eq!(stack.windows()[0].bounds, rect(3, 2, 2, 2));
+}
+
+#[test]
+fn placement_of_hidden_modal_preserves_family_visibility_and_resolved_focus() {
+    let mut stack = stack();
+    let owner = stack.connect_client().unwrap();
+    let parent = stack.insert_owned(owner, rect(0, 0, 8, 8)).unwrap();
+    let modal = stack.insert_modal(owner, parent, rect(2, 2, 4, 4)).unwrap();
+    stack.set_family_visible(parent, false).unwrap();
+    stack.clear_damage();
+    let limits = ResizeLimits::new((1, 1), (6, 6)).unwrap();
+    let next = rect(5, 4, 2, 2);
+    let ticket = stack.request_placement(owner, modal, next, limits).unwrap();
+    let frame = Surface::new(
+        Layout::new(2, 2, 8, PixelFormat::Rgba8888).unwrap(),
+        &[0; 16],
+    )
+    .unwrap();
+    stack.commit_resize(owner, ticket, &frame).unwrap();
+    assert_eq!(stack.clipped_bounds(modal), Ok(None));
+    assert!(stack.damage().is_empty());
+    stack.set_family_visible(parent, true).unwrap();
+    assert_eq!(stack.focused(), Some(modal));
+    assert_eq!(stack.focused_root(), Some(parent));
+    assert_eq!(stack.hit_test(5, 4), Some(modal));
+}
