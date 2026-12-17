@@ -9,6 +9,7 @@
 //! All multibyte fields use little endian. Flag bit 0 means reduced motion.
 
 pub mod edit;
+pub mod panel;
 
 const MAGIC: [u8; 4] = *b"BNXP";
 const VERSION: u16 = 1;
