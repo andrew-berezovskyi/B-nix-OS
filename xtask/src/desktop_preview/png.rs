@@ -7,7 +7,7 @@ pub(super) fn write(path: &Path, width: u32, height: u32, rgba: &[u8]) -> crate:
     Ok(())
 }
 
-fn encode(width: u32, height: u32, rgba: &[u8]) -> crate::Result<Vec<u8>> {
+pub(super) fn encode(width: u32, height: u32, rgba: &[u8]) -> crate::Result<Vec<u8>> {
     if !(1..=1920).contains(&width)
         || !(1..=1080).contains(&height)
         || rgba.len() != width as usize * height as usize * 4

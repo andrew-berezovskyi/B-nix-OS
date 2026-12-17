@@ -121,6 +121,10 @@ impl Face {
         self.cache.len()
     }
 
+    pub fn supports(&self, character: char) -> bool {
+        self.font.has_glyph(character)
+    }
+
     /// Position simple English and Ukrainian labels and paragraphs.
     /// LF and ASCII space delimit lines and words without splitting UTF-8.
     pub fn layout(&self, text: &str, options: Options) -> Result<Layout, Error> {
@@ -237,8 +241,7 @@ impl Face {
     }
 
     fn require(&self, character: char) -> Result<(), Error> {
-        self.font
-            .has_glyph(character)
+        self.supports(character)
             .then_some(())
             .ok_or(Error::MissingGlyph(character))
     }

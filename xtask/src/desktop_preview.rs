@@ -1,6 +1,7 @@
 //! Reproducible host-only previews using the Silver Birch renderer and typefaces.
 
 mod png;
+pub(super) mod store;
 
 use std::{fs, path::Path, time::Instant};
 
@@ -342,6 +343,20 @@ impl Paint<'_, '_> {
         style: tokens::TextStyle,
         color: Color,
     ) -> crate::Result {
+        if self.paint_text(face, text, bounds, style, color)? {
+            return Err(format!("preview label exceeds its bounds: {text:?}").into());
+        }
+        Ok(())
+    }
+
+    fn paint_text(
+        &mut self,
+        face: &mut Face,
+        text: &str,
+        bounds: Rect,
+        style: tokens::TextStyle,
+        color: Color,
+    ) -> crate::Result<bool> {
         let scale = self.profile.scale;
         let px = (style.size * scale).div_ceil(2) as u16;
         let settings = Options {
@@ -355,9 +370,6 @@ impl Paint<'_, '_> {
         let layout = face
             .layout(text, settings)
             .map_err(|error| format!("preview text: {error:?}"))?;
-        if layout.clipped {
-            return Err(format!("preview label exceeds its bounds: {text:?}").into());
-        }
         for glyph in layout.glyphs {
             let bitmap = face
                 .rasterize(glyph.character, px)
@@ -391,7 +403,7 @@ impl Paint<'_, '_> {
                 bounds,
             );
         }
-        Ok(())
+        Ok(layout.clipped)
     }
 }
 
