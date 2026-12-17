@@ -72,6 +72,12 @@ pub struct Catalog<'a, 'm> {
     coverage: Coverage,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AdmittedRelease {
+    pub(crate) index: usize,
+    pub(crate) compatible: bool,
+}
+
 #[derive(Debug)]
 pub struct UpdatePlan<'a> {
     pub candidate: Candidate<'a>,
@@ -111,24 +117,13 @@ impl<'a, 'm> Catalog<'a, 'm> {
         installed: Dependency<'_>,
         environment: Environment,
     ) -> Result<Selection<'m>, Error> {
-        if !identifier(installed.id) {
-            return Err(Error::InvalidPackage);
-        }
-        let start = self
-            .manifests
-            .partition_point(|manifest| manifest.id < installed.id);
-        let end = self
-            .manifests
-            .partition_point(|manifest| manifest.id <= installed.id);
         let mut newer_blocked = false;
         let mut exact = false;
         let mut older = false;
-        for index in (start..end).rev() {
-            if self.channels[index] > environment.channel {
-                continue;
-            }
+        for AdmittedRelease { index, compatible } in
+            self.admitted_releases(installed.id, environment)?
+        {
             let manifest = &self.manifests[index];
-            let compatible = Self::compatible(manifest, environment);
             if manifest.version > installed.version {
                 if compatible {
                     return Ok(Selection::Available(Candidate {
@@ -155,6 +150,21 @@ impl<'a, 'm> Catalog<'a, 'm> {
         } else {
             Ok(Selection::Unknown)
         }
+    }
+
+    pub(crate) fn browse_release(
+        &self,
+        id: &str,
+        environment: Environment,
+    ) -> Result<Option<AdmittedRelease>, Error> {
+        let mut releases = self.admitted_releases(id, environment)?;
+        let Some(newest) = releases.next() else {
+            return Ok(None);
+        };
+        if newest.compatible {
+            return Ok(Some(newest));
+        }
+        Ok(releases.find(|release| release.compatible).or(Some(newest)))
     }
 
     /// Revalidate the selection and installed root, then resolve one offline
@@ -184,8 +194,9 @@ impl<'a, 'm> Catalog<'a, 'm> {
             .map_err(Error::Dependencies)?;
         for step in dependencies.steps() {
             let index = step.catalog_index;
-            if self.channels[index] > environment.channel
-                || !Self::compatible(&self.manifests[index], environment)
+            if !self
+                .admission(index, environment)
+                .is_some_and(|release| release.compatible)
             {
                 return Err(Error::DisallowedDependency {
                     catalog_index: index,
@@ -198,8 +209,31 @@ impl<'a, 'm> Catalog<'a, 'm> {
         })
     }
 
-    fn compatible(manifest: &Manifest<'_>, environment: Environment) -> bool {
-        environment.architecture == Some(manifest.architecture) && manifest.min_os <= environment.os
+    fn admitted_releases(
+        &self,
+        id: &str,
+        environment: Environment,
+    ) -> Result<impl Iterator<Item = AdmittedRelease> + '_, Error> {
+        if !identifier(id) {
+            return Err(Error::InvalidPackage);
+        }
+        let start = self.manifests.partition_point(|manifest| manifest.id < id);
+        let end = self.manifests.partition_point(|manifest| manifest.id <= id);
+        Ok((start..end)
+            .rev()
+            .filter_map(move |index| self.admission(index, environment)))
+    }
+
+    fn admission(&self, index: usize, environment: Environment) -> Option<AdmittedRelease> {
+        if self.channels[index] > environment.channel {
+            return None;
+        }
+        let manifest = &self.manifests[index];
+        Some(AdmittedRelease {
+            index,
+            compatible: environment.architecture == Some(manifest.architecture)
+                && manifest.min_os <= environment.os,
+        })
     }
 }
 
