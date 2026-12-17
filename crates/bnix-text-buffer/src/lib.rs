@@ -9,6 +9,7 @@
 use core::ops::Range;
 
 pub mod document;
+pub mod search;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
