@@ -133,3 +133,70 @@ fn extreme_and_empty_rectangles_preserve_destination() {
     }
     assert_eq!(bytes, [20, 30, 40, 50]);
 }
+
+#[test]
+fn coverage_mask_matches_the_premultiplied_reference_with_clipping() {
+    let color = [231, 88, 52];
+    let coverage = [0u8, 255, 1, 115, 0, 71, 128, 229, 200, 17, 255, 0];
+    let rgba: [u8; 48] = core::array::from_fn(|index| {
+        let alpha = coverage[index / 4];
+        match index % 4 {
+            3 => alpha,
+            channel => ((u16::from(color[channel]) * u16::from(alpha) + 127) / 255) as u8,
+        }
+    });
+    let area = Rect {
+        x: -1,
+        y: 0,
+        width: 4,
+        height: 3,
+    };
+    let clip = Rect { y: 1, ..ALL };
+    let source = Surface::new(Layout::new(4, 3, 16, RGBA).unwrap(), &rgba).unwrap();
+    for format in [RGBA, BGRA] {
+        let layout = Layout::new(4, 3, 19, format).unwrap();
+        let mut reference = [180; 60];
+        let mut destination = reference;
+        let expected = SurfaceMut::new(layout, &mut reference)
+            .unwrap()
+            .composite_over(source, area.x, area.y, clip);
+        let actual = SurfaceMut::new(layout, &mut destination)
+            .unwrap()
+            .composite_mask(&coverage, area, color, clip);
+        assert_eq!(actual, Ok(expected));
+        assert_eq!(destination, reference);
+    }
+}
+
+#[test]
+fn rejects_invalid_coverage_before_drawing_visible_pixels() {
+    let mut destination = [20; 11];
+    let layout = Layout::new(2, 1, 11, RGBA).unwrap();
+    let mut surface = SurfaceMut::new(layout, &mut destination).unwrap();
+    let area = Rect {
+        width: 3,
+        height: 1,
+        ..ALL
+    };
+    assert_eq!(
+        surface.composite_mask(&[255; 2], area, [31, 67, 110], ALL),
+        Err(LayoutError::ShortBuffer)
+    );
+    assert_eq!(
+        surface.composite_mask(&[], Rect { width: 0, ..area }, [0; 3], ALL),
+        Err(LayoutError::Empty)
+    );
+    assert_eq!(
+        surface.composite_mask(
+            &[255; 3],
+            Rect {
+                x: i32::MIN,
+                ..area
+            },
+            [0; 3],
+            ALL
+        ),
+        Ok(None)
+    );
+    assert_eq!(destination, [20; 11]);
+}

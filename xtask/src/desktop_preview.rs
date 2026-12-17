@@ -7,7 +7,7 @@ pub(super) mod store;
 use std::{fs, path::Path, time::Instant};
 
 use bnix_render::{
-    Coverage, Layout, PixelFormat, Rect, Surface, SurfaceMut,
+    Coverage, Layout, PixelFormat, Rect, SurfaceMut,
     presentation::{OutputBuffer, OutputFormat},
     scale::Extent,
     scene::{Scene, shell},
@@ -532,30 +532,19 @@ impl Paint<'_, '_> {
             if m.width == 0 || m.height == 0 {
                 continue;
             }
-            let rgba: Vec<u8> = bitmap
-                .alpha
-                .iter()
-                .flat_map(|&alpha| {
-                    let premul = rgb(color)
-                        .map(|value| ((u16::from(value) * u16::from(alpha) + 127) / 255) as u8);
-                    [premul[0], premul[1], premul[2], alpha]
-                })
-                .collect();
-            let layout = Layout::new(
-                m.width as u32,
-                m.height as u32,
-                m.width * 4,
-                PixelFormat::Rgba8888,
-            )
-            .map_err(|error| format!("preview glyph layout: {error:?}"))?;
-            let glyph_surface = Surface::new(layout, &rgba)
-                .map_err(|error| format!("preview glyph surface: {error:?}"))?;
-            self.surface.composite_over(
-                glyph_surface,
-                bounds.x + i32::from(glyph.x) + m.xmin,
-                bounds.y + glyph.baseline as i32 - m.height as i32 - m.ymin,
-                clip,
-            );
+            self.surface
+                .composite_mask(
+                    &bitmap.alpha,
+                    Rect {
+                        x: bounds.x + i32::from(glyph.x) + m.xmin,
+                        y: bounds.y + glyph.baseline as i32 - m.height as i32 - m.ymin,
+                        width: m.width as u32,
+                        height: m.height as u32,
+                    },
+                    rgb(color),
+                    clip,
+                )
+                .map_err(|error| format!("preview glyph mask: {error:?}"))?;
         }
         Ok(())
     }

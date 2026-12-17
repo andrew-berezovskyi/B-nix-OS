@@ -191,25 +191,22 @@ impl<'a> SurfaceMut<'a> {
         y: i32,
         clip: Rect,
     ) -> Option<Coverage> {
-        let left = i64::from(x).max(i64::from(clip.x)).max(0);
-        let top = i64::from(y).max(i64::from(clip.y)).max(0);
-        let right = (i64::from(x) + i64::from(source.layout.width))
-            .min(i64::from(clip.x) + i64::from(clip.width))
-            .min(i64::from(self.layout.width));
-        let bottom = (i64::from(y) + i64::from(source.layout.height))
-            .min(i64::from(clip.y) + i64::from(clip.height))
-            .min(i64::from(self.layout.height));
-        if left >= right || top >= bottom {
-            return None;
-        }
-
-        let row_bytes = (right - left) as usize * PIXEL_BYTES;
-        let source_x = (left - i64::from(x)) as usize;
-        for row in top..bottom {
+        let covered = self.clipped(
+            Rect {
+                x,
+                y,
+                width: source.layout.width,
+                height: source.layout.height,
+            },
+            clip,
+        )?;
+        let row_bytes = covered.width as usize * PIXEL_BYTES;
+        let source_x = (i64::from(covered.x) - i64::from(x)) as usize;
+        for row in covered.y..covered.y + covered.height {
             let src = source
                 .layout
-                .offset(source_x, (row - i64::from(y)) as usize);
-            let dst = self.layout.offset(left as usize, row as usize);
+                .offset(source_x, (i64::from(row) - i64::from(y)) as usize);
+            let dst = self.layout.offset(covered.x as usize, row as usize);
             let src_pixels = source.bytes[src..src + row_bytes].as_chunks::<4>().0;
             let dst_pixels = self.bytes[dst..dst + row_bytes].as_chunks_mut::<4>().0;
 
@@ -218,12 +215,78 @@ impl<'a> SurfaceMut<'a> {
                     continue;
                 }
                 let src = source.layout.format.rgba(src);
-                let old = self.layout.format.rgba(*dst);
-                let out = core::array::from_fn(|channel| {
-                    blend_sample(src[channel].min(src[3]), old[channel].min(old[3]), src[3])
-                });
-                *dst = self.layout.format.rgba(out);
+                blend_over(self.layout.format, src, dst);
             }
+        }
+        Some(covered)
+    }
+
+    /// Composite an opaque RGB color through a tightly packed 8-bit coverage
+    /// mask. `bounds` describes the whole mask before clipping. Validation
+    /// happens before any destination write. No temporary RGBA surface is needed.
+    pub fn composite_mask(
+        &mut self,
+        mask: &[u8],
+        bounds: Rect,
+        color: [u8; 3],
+        clip: Rect,
+    ) -> Result<Option<Coverage>, LayoutError> {
+        if bounds.width == 0 || bounds.height == 0 {
+            return Err(LayoutError::Empty);
+        }
+        let stride = bounds.width as usize;
+        let required = stride
+            .checked_mul(bounds.height as usize)
+            .ok_or(LayoutError::Overflow)?;
+        if mask.len() < required {
+            return Err(LayoutError::ShortBuffer);
+        }
+        let Some(covered) = self.clipped(bounds, clip) else {
+            return Ok(None);
+        };
+        let width = covered.width as usize;
+        let source_x = (i64::from(covered.x) - i64::from(bounds.x)) as usize;
+        let opaque = self.layout.format.rgba([color[0], color[1], color[2], 255]);
+        for row in covered.y..covered.y + covered.height {
+            let source_y = (i64::from(row) - i64::from(bounds.y)) as usize;
+            let src = source_y * stride + source_x;
+            let dst = self.layout.offset(covered.x as usize, row as usize);
+            let pixels = self.bytes[dst..dst + width * PIXEL_BYTES]
+                .as_chunks_mut::<4>()
+                .0;
+            for (&alpha, pixel) in mask[src..src + width].iter().zip(pixels) {
+                match alpha {
+                    0 => (),
+                    255 => *pixel = opaque,
+                    _ => {
+                        let destination_alpha = pixel[3];
+                        for channel in 0..3 {
+                            let source =
+                                ((u16::from(opaque[channel]) * u16::from(alpha) + 127) / 255) as u8;
+                            pixel[channel] =
+                                blend_sample(source, pixel[channel].min(destination_alpha), alpha);
+                        }
+                        pixel[3] = blend_sample(alpha, destination_alpha, alpha);
+                    }
+                }
+            }
+        }
+        Ok(Some(covered))
+    }
+
+    fn clipped(&self, bounds: Rect, clip: Rect) -> Option<Coverage> {
+        let x = i64::from(bounds.x);
+        let y = i64::from(bounds.y);
+        let left = x.max(i64::from(clip.x)).max(0);
+        let top = y.max(i64::from(clip.y)).max(0);
+        let right = (x + i64::from(bounds.width))
+            .min(i64::from(clip.x) + i64::from(clip.width))
+            .min(i64::from(self.layout.width));
+        let bottom = (y + i64::from(bounds.height))
+            .min(i64::from(clip.y) + i64::from(clip.height))
+            .min(i64::from(self.layout.height));
+        if left >= right || top >= bottom {
+            return None;
         }
         Some(Coverage {
             x: left as u32,
@@ -232,6 +295,15 @@ impl<'a> SurfaceMut<'a> {
             height: (bottom - top) as u32,
         })
     }
+}
+
+fn blend_over(format: PixelFormat, source: [u8; 4], dest: &mut [u8; 4]) {
+    let old = format.rgba(*dest);
+    let alpha = source[3];
+    let out = core::array::from_fn(|channel| {
+        blend_sample(source[channel].min(alpha), old[channel].min(old[3]), alpha)
+    });
+    *dest = format.rgba(out);
 }
 
 fn blend_sample(source: u8, destination: u8, alpha: u8) -> u8 {
