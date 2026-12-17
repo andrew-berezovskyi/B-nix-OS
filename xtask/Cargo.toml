@@ -7,4 +7,7 @@ publish = false
 [dependencies]
 bnix-gpt = { path = "../crates/bnix-gpt" }
 bnix-initramfs = { path = "../crates/bnix-initramfs" }
+bnix-render = { path = "../crates/bnix-render" }
 bnix-rootfs = { path = "../crates/bnix-rootfs" }
+bnix-text-layout = { path = "../crates/bnix-text-layout" }
+bnix-ui-theme = { path = "../crates/bnix-ui-theme" }
