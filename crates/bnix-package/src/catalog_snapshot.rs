@@ -4,6 +4,7 @@ use crate::{
     Dependency, Manifest, Version,
     installed_graph::{self, Target},
     resolver::{self, Action},
+    store,
     update::{self, Channel, Coverage, Environment},
 };
 
@@ -110,6 +111,42 @@ pub enum Selection<'a> {
     Unknown,
 }
 
+/// Browsable catalogue evidence for a package ID in this installation scope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BrowseOffer<'a> {
+    pub installed_version: Option<Version>,
+    pub release: BrowseRelease<'a>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BrowseRelease<'a> {
+    Available {
+        manifest: &'a Manifest<'a>,
+        channel: Channel,
+    },
+    Incompatible {
+        manifest: &'a Manifest<'a>,
+        channel: Channel,
+    },
+    /// The supplied catalogue has no release in an admitted channel for this ID.
+    Absent,
+}
+
+impl<'a> BrowseRelease<'a> {
+    /// Project the borrowed display metadata into an existing Store browse row.
+    pub fn store_offer(self) -> Option<store::Offer<'a>> {
+        let (manifest, availability) = match self {
+            Self::Available { manifest, .. } => (manifest, store::Availability::Available),
+            Self::Incompatible { manifest, .. } => (manifest, store::Availability::Incompatible),
+            Self::Absent => return None,
+        };
+        Some(store::Offer {
+            manifest,
+            availability,
+        })
+    }
+}
+
 pub struct Available<'a> {
     session: &'a Session<'a>,
     candidate: update::Candidate<'a>,
@@ -136,12 +173,35 @@ impl<'a> Available<'a> {
 }
 
 impl<'a> Session<'a> {
+    /// Prefer the newest compatible release among admitted channels. If only
+    /// incompatible versions are admitted, report the newest for display.
+    /// A display offer may be older than the installed version. Installation
+    /// and upgrade planning remain subject to the resolver and installed graph.
+    pub fn browse_offer(&self, id: &str) -> Result<BrowseOffer<'_>, Error<'_>> {
+        let admitted = self
+            .snapshot
+            .updates
+            .browse_release(id, self.environment())
+            .map_err(Error::Update)?;
+        let release = if let Some(admitted) = admitted {
+            let manifest = &self.snapshot.manifests[admitted.index];
+            let channel = self.snapshot.channels[admitted.index];
+            if admitted.compatible {
+                BrowseRelease::Available { manifest, channel }
+            } else {
+                BrowseRelease::Incompatible { manifest, channel }
+            }
+        } else {
+            BrowseRelease::Absent
+        };
+        Ok(BrowseOffer {
+            installed_version: self.installed_manifest(id).map(|manifest| manifest.version),
+            release,
+        })
+    }
+
     pub fn select(&self, id: &str) -> Result<Selection<'_>, Error<'_>> {
-        let index = self
-            .installed
-            .binary_search_by_key(&id, |manifest| manifest.id)
-            .map_err(|_| Error::UnknownInstalled)?;
-        let installed = identity(&self.installed[index]);
+        let installed = identity(self.installed_manifest(id).ok_or(Error::UnknownInstalled)?);
         match self
             .snapshot
             .updates
@@ -157,6 +217,14 @@ impl<'a> Session<'a> {
             update::Selection::Blocked => Ok(Selection::Blocked),
             update::Selection::Unknown => Ok(Selection::Unknown),
         }
+    }
+
+    fn installed_manifest(&self, id: &str) -> Option<&Manifest<'a>> {
+        let index = self
+            .installed
+            .binary_search_by_key(&id, |manifest| manifest.id)
+            .ok()?;
+        Some(&self.installed[index])
     }
 
     pub fn plan(&self, roots: &[Dependency<'_>]) -> Result<BoundPlan<'_>, Error<'_>> {

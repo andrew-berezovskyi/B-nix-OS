@@ -169,3 +169,148 @@ fn partial_provenance_cannot_report_current_and_install_order_is_checked() {
         Some(Error::InstalledOrder)
     );
 }
+
+#[test]
+fn browsing_uninstalled_packages_ranks_compatible_admitted_versions() {
+    let sources = [
+        input("reader", 2, "", "lib/reader"),
+        input("reader", 9, "", "lib/reader"),
+        input("reader", 10, "", "lib/reader"),
+        input("reader", 11, "", "lib/reader").replace("min-os\t1.0.0", "min-os\t3.0.0"),
+    ];
+    let catalogue = sources.each_ref().map(parse);
+    let channels = [
+        Channel::Stable,
+        Channel::Beta,
+        Channel::Beta,
+        Channel::Stable,
+    ];
+    for (request, expected, release_channel) in [
+        (Channel::Stable, &catalogue[0], Channel::Stable),
+        (Channel::Beta, &catalogue[2], Channel::Beta),
+        (Channel::Development, &catalogue[2], Channel::Beta),
+    ] {
+        let snapshot =
+            Snapshot::for_index(&catalogue, &channels, Coverage::Partial, request).unwrap();
+        let session = snapshot.session(&[], TARGET, request).unwrap();
+        let offer = session.browse_offer("reader").unwrap();
+        assert_eq!(offer.installed_version, None);
+        assert_eq!(
+            offer.release,
+            BrowseRelease::Available {
+                manifest: expected,
+                channel: release_channel
+            }
+        );
+        let row = offer.release.store_offer().unwrap();
+        assert!(core::ptr::eq(row.manifest, expected));
+        assert_eq!(row.availability, store::Availability::Available);
+    }
+}
+
+#[test]
+fn browsing_distinguishes_incompatible_absent_and_channel_excluded_offers() {
+    let sources = [
+        input("hidden", 5, "", "lib/hidden"),
+        input("reader", 3, "", "lib/reader").replace("min-os\t1.0.0", "min-os\t3.0.0"),
+        input("reader", 7, "", "lib/reader").replace("min-os\t1.0.0", "min-os\t3.0.0"),
+    ];
+    let catalogue = sources.each_ref().map(parse);
+    let snapshot = Snapshot::for_index(
+        &catalogue,
+        &[Channel::Development, Channel::Stable, Channel::Stable],
+        Coverage::Complete,
+        Channel::Stable,
+    )
+    .unwrap();
+    assert_eq!(
+        snapshot.session(&[], TARGET, Channel::Beta).err(),
+        Some(Error::WrongCoverageChannel)
+    );
+    let session = snapshot.session(&[], TARGET, Channel::Stable).unwrap();
+    let offer = session.browse_offer("reader").unwrap();
+    assert_eq!(
+        offer.release,
+        BrowseRelease::Incompatible {
+            manifest: &catalogue[2],
+            channel: Channel::Stable
+        }
+    );
+    assert_eq!(
+        offer.release.store_offer().unwrap().availability,
+        store::Availability::Incompatible
+    );
+    for absent in ["hidden", "missing"] {
+        assert_eq!(
+            session.browse_offer(absent).unwrap().release,
+            BrowseRelease::Absent
+        );
+        assert!(
+            session
+                .browse_offer(absent)
+                .unwrap()
+                .release
+                .store_offer()
+                .is_none()
+        );
+    }
+    assert_eq!(
+        session.browse_offer("bad/id").err(),
+        Some(Error::Update(update::Error::InvalidPackage))
+    );
+}
+
+#[test]
+fn browsing_installed_versions_preserves_update_and_store_semantics() {
+    let sources = [
+        input("portable", 2, "", "lib/portable"),
+        input("reader", 3, "", "lib/reader"),
+    ];
+    let catalogue = sources.each_ref().map(parse);
+    let existing = [
+        input("portable", 3, "", "lib/portable"),
+        input("reader", 2, "", "lib/reader"),
+    ];
+    let installed = existing.each_ref().map(parse);
+    let snapshot = Snapshot::new(&catalogue, &[Channel::Stable; 2], Coverage::Complete).unwrap();
+    let session = snapshot
+        .session(&installed, TARGET, Channel::Stable)
+        .unwrap();
+
+    let portable = session.browse_offer("portable").unwrap();
+    let reader = session.browse_offer("reader").unwrap();
+    assert_eq!(portable.installed_version, Some(Version(3, 0, 0)));
+    assert_eq!(portable.release.store_offer().unwrap().manifest.version, V2);
+    assert_eq!(reader.installed_version, Some(V2));
+    assert!(matches!(
+        session.select("portable").unwrap(),
+        Selection::Ahead
+    ));
+    let Selection::Available(update) = session.select("reader").unwrap() else {
+        panic!("expected update")
+    };
+    assert!(core::ptr::eq(
+        update.release(),
+        reader.release.store_offer().unwrap().manifest
+    ));
+
+    let offers = [
+        portable.release.store_offer().unwrap(),
+        reader.release.store_offer().unwrap(),
+    ];
+    let installed_rows = installed.each_ref();
+    let store = store::Catalog::new(&offers, &installed_rows).unwrap();
+    let updates = store
+        .browse::<2>(store::Filter {
+            section: store::Section::Updates,
+            query: "",
+            category: None,
+            sort: store::Sort::PackageId,
+        })
+        .unwrap();
+    assert_eq!(updates.rows().len(), 1);
+    assert!(core::ptr::eq(
+        updates.rows().next().unwrap().manifest,
+        &catalogue[1]
+    ));
+}
