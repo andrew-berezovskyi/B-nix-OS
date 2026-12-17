@@ -7,6 +7,11 @@ extern crate alloc;
 use alloc::{collections::VecDeque, vec::Vec};
 use fontdue::{Font, FontSettings, Metrics};
 
+mod caret;
+
+use caret::CaretRows;
+pub use caret::{Caret, CaretLayout};
+
 const SUBPIXELS: u32 = 64;
 const CACHE_ENTRIES: usize = 128;
 const CACHE_PIXELS: usize = 512 * 1024;
@@ -128,6 +133,27 @@ impl Face {
     /// Position simple English and Ukrainian labels and paragraphs.
     /// LF and ASCII space delimit lines and words without splitting UTF-8.
     pub fn layout(&self, text: &str, options: Options) -> Result<Layout, Error> {
+        self.layout_rows(text, options, None)
+    }
+
+    /// Lay out visible text and collect source stops during the same pass.
+    /// Coordinates correspond to the current left-to-right scalar layout.
+    pub fn layout_with_carets(&self, text: &str, options: Options) -> Result<CaretLayout, Error> {
+        let mut rows = CaretRows::default();
+        let layout = self.layout_rows(text, options, Some(&mut rows))?;
+        Ok(CaretLayout {
+            layout,
+            rows,
+            line_height: options.line_height,
+        })
+    }
+
+    fn layout_rows(
+        &self,
+        text: &str,
+        options: Options,
+        mut carets: Option<&mut CaretRows>,
+    ) -> Result<Layout, Error> {
         check_size(options.pixels)?;
         if options.width == 0
             || options.line_height < options.pixels
@@ -149,6 +175,7 @@ impl Face {
             lines: Vec::new(),
             clipped: false,
         };
+        let mut paragraph_start = 0;
         for paragraph in text.split('\n') {
             let mut remaining = paragraph;
             loop {
@@ -157,13 +184,22 @@ impl Face {
                     return Ok(output);
                 }
                 let (row, next, clipped) = self.fit(remaining, options)?;
-                self.append(&mut output, row, options, ascent)?;
+                let source = paragraph_start + paragraph.len() - remaining.len();
+                self.append(
+                    &mut output,
+                    row,
+                    options,
+                    ascent,
+                    source,
+                    carets.as_deref_mut(),
+                )?;
                 output.clipped |= clipped;
                 match next {
                     Some(tail) => remaining = tail,
                     None => break,
                 }
             }
+            paragraph_start += paragraph.len() + 1;
         }
         Ok(output)
     }
@@ -206,13 +242,20 @@ impl Face {
         row: &str,
         options: Options,
         ascent: u32,
+        source: usize,
+        mut carets: Option<&mut CaretRows>,
     ) -> Result<(), Error> {
         let baseline = ascent + u32::from(options.line_height) * output.lines.len() as u32;
         let first = output.glyphs.len();
         let mut pen = 0;
         let mut previous = None;
-        for character in row.trim_end_matches(' ').chars() {
+        let row = row.trim_end_matches(' ');
+        let first_caret = carets.as_ref().map_or(0, |rows| rows.len());
+        for (byte, character) in row.char_indices() {
             let (origin, next) = self.advance(pen, previous, character, options.pixels)?;
+            if let Some(rows) = carets.as_deref_mut() {
+                rows.push(source + byte, (origin / SUBPIXELS) as u16);
+            }
             if character != ' ' {
                 output.glyphs.push(Glyph {
                     character,
@@ -232,6 +275,9 @@ impl Face {
         };
         for glyph in &mut output.glyphs[first..] {
             glyph.x += offset;
+        }
+        if let Some(rows) = carets {
+            rows.finish(first_caret, source + row.len(), width, offset);
         }
         output.lines.push(Line {
             glyphs: first..output.glyphs.len(),

@@ -124,3 +124,130 @@ fn rejects_non_text_and_out_of_budget_input() {
         Err(Error::MissingGlyph('\u{10ffff}'))
     );
 }
+
+#[test]
+fn caret_hits_use_the_same_glyph_origins_and_alignment_as_painting() {
+    let face = Face::from_bytes(MONO).unwrap();
+    let text = "A \u{457}B";
+    let opts = Options {
+        pixels: 20,
+        line_height: 24,
+        ..options(180)
+    };
+    let plain = face.layout(text, opts).unwrap();
+    for align in [Align::Start, Align::Center, Align::End] {
+        let opts = Options { align, ..opts };
+        let mapped = face.layout_with_carets(text, opts).unwrap();
+        assert_eq!(mapped.layout(), &face.layout(text, opts).unwrap());
+        let gap = opts.width - plain.lines[0].width;
+        let origin = match align {
+            Align::Start => 0,
+            Align::Center => gap / 2,
+            Align::End => gap,
+        };
+        for (byte, glyph) in [0, 2, 4].into_iter().zip(&mapped.layout().glyphs) {
+            let caret = Caret {
+                byte_offset: byte,
+                x: glyph.x,
+                top: 0,
+                height: 24,
+            };
+            assert_eq!(mapped.caret_at(byte), Some(caret));
+            assert_eq!(mapped.hit_test(i32::from(glyph.x), 0), caret);
+        }
+        assert_eq!(mapped.caret_at(3), None);
+        assert_eq!(mapped.hit_test(i32::MIN, i32::MIN).x, origin);
+        assert_eq!(mapped.hit_test(i32::MAX, i32::MAX).byte_offset, text.len());
+        assert_eq!(
+            mapped.caret_at(text.len()).unwrap().x,
+            origin + plain.lines[0].width
+        );
+        assert_eq!(mapped.hit_test(i32::from(origin) + 6, 0).byte_offset, 1);
+    }
+}
+
+#[test]
+fn caret_offsets_follow_hard_wrap_and_skipped_separators() {
+    let face = Face::from_bytes(MONO).unwrap();
+    let width = face.layout("A", options(200)).unwrap().lines[0].width;
+    let mapped = face
+        .layout_with_carets("\u{457}\u{457}\u{457}", options(width))
+        .unwrap();
+    assert_eq!(mapped.layout().lines.len(), 3);
+    assert_eq!(mapped.caret_at(2).unwrap().top, 22);
+    assert_eq!(
+        mapped.hit_test(i32::MAX, 0),
+        Caret {
+            byte_offset: 2,
+            x: width,
+            top: 0,
+            height: 22
+        }
+    );
+    assert_eq!(mapped.hit_test(0, 21).byte_offset, 0);
+    assert_eq!(mapped.hit_test(0, 22).byte_offset, 2);
+    assert_eq!(mapped.hit_test(i32::MAX, i32::MAX).byte_offset, 6);
+
+    let word_wrap = face.layout_with_carets("A   B", options(width)).unwrap();
+    assert_eq!(word_wrap.caret_at(1).unwrap().top, 0);
+    assert_eq!(word_wrap.caret_at(2), None);
+    assert_eq!(word_wrap.caret_at(3), None);
+    assert_eq!(word_wrap.caret_at(4).unwrap().top, 22);
+}
+
+#[test]
+fn blank_rows_and_clipped_suffixes_expose_only_visible_source_stops() {
+    let face = Face::from_bytes(MONO).unwrap();
+    let width = face.layout("A", options(200)).unwrap().lines[0].width;
+    let opts = Options {
+        overflow: Overflow::Clip,
+        ..options(width)
+    };
+    let clipped = face.layout_with_carets("A\u{457}B\nB", opts).unwrap();
+    assert!(clipped.layout().clipped);
+    assert_eq!(clipped.hit_test(i32::MAX, 0).byte_offset, 1);
+    for hidden in 2..=4 {
+        assert_eq!(clipped.caret_at(hidden), None);
+    }
+    assert_eq!(clipped.caret_at(5).unwrap().top, 22);
+    let limited = face
+        .layout_with_carets(
+            "A\nB",
+            Options {
+                max_lines: 1,
+                ..opts
+            },
+        )
+        .unwrap();
+    assert!(limited.layout().clipped);
+    assert_eq!(limited.caret_at(2), None);
+    assert_eq!(limited.hit_test(0, i32::MAX).byte_offset, 0);
+
+    let blank = face.layout_with_carets("A\n\nB  ", options(40)).unwrap();
+    assert_eq!(blank.hit_test(20, 22).byte_offset, 2);
+    assert_eq!(blank.caret_at(3).unwrap().top, 44);
+    assert_eq!(blank.caret_at(5), None);
+    assert_eq!(blank.hit_test(i32::MAX, 45).byte_offset, 4);
+    let empty = face
+        .layout_with_carets(
+            "",
+            Options {
+                align: Align::End,
+                ..options(40)
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        empty.hit_test(0, 0),
+        Caret {
+            byte_offset: 0,
+            x: 40,
+            top: 0,
+            height: 22
+        }
+    );
+    let omitted = face.layout_with_carets("\u{407}", options(1)).unwrap();
+    assert!(omitted.layout().clipped);
+    assert_eq!(omitted.hit_test(0, 0).byte_offset, 0);
+    assert_eq!(omitted.caret_at(2), None);
+}
