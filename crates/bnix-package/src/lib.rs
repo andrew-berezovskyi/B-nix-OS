@@ -3,6 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod catalog_snapshot;
 pub mod check_schedule;
 pub mod installed_graph;
 pub mod presentation;
