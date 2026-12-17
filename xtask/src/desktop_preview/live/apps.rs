@@ -117,6 +117,7 @@ struct DirectoryView {
     id: u64,
     query: String,
     selected: Option<Identity>,
+    opened: Option<Identity>,
 }
 
 impl DirectoryView {
@@ -125,6 +126,7 @@ impl DirectoryView {
             id,
             query: String::new(),
             selected: None,
+            opened: None,
         }
     }
 }
@@ -194,8 +196,68 @@ impl Files {
             .selected
             .is_some_and(|identity| !self.visible(identity))
         {
-            self.history.current_state_mut().selected = None;
+            let view = self.history.current_state_mut();
+            view.selected = None;
+            view.opened = None;
         }
+    }
+
+    fn step_selection(&mut self, previous: bool) -> crate::Result {
+        let entries = self.items()?;
+        let listing = self.listing(&entries)?;
+        let last = listing.entries().len().checked_sub(1);
+        let current = self
+            .view()
+            .selected
+            .and_then(|identity| listing.index_of(identity));
+        let next = match (previous, current, last) {
+            (_, _, None) => None,
+            (true, Some(index), _) => Some(index.saturating_sub(1)),
+            (false, Some(index), Some(last)) => Some((index + 1).min(last)),
+            (true, None, last) => last,
+            (false, None, Some(_)) => Some(0),
+        };
+        let selection = next
+            .and_then(|index| listing.entries().nth(index))
+            .map(|row| row.entry.identity);
+        let view = self.history.current_state_mut();
+        if view.selected != selection {
+            view.selected = selection;
+            view.opened = None;
+        }
+        Ok(())
+    }
+
+    fn open_entry(&mut self, identity: Identity) {
+        if !self.visible(identity) {
+            self.revalidate_selection();
+            return;
+        }
+        if let Some(file) = FILES.iter().find(|file| file.identity() == identity) {
+            if file.text.is_none() {
+                self.change_directory(file.id);
+            } else {
+                let view = self.history.current_state_mut();
+                view.selected = Some(identity);
+                view.opened = Some(identity);
+            }
+        }
+    }
+
+    fn key(&mut self, event: Event<'_>) -> crate::Result {
+        match event {
+            Event::Text(text) => self.edit_query(text),
+            Event::Backspace => self.edit_query("\u{8}"),
+            Event::UpKey => self.step_selection(true)?,
+            Event::DownKey => self.step_selection(false)?,
+            Event::Enter => {
+                if let Some(identity) = self.view().selected {
+                    self.open_entry(identity);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn visible(&self, identity: Identity) -> bool {
@@ -321,7 +383,7 @@ impl Files {
             )?;
         }
         if let Some(selected) = view
-            .selected
+            .opened
             .filter(|&identity| listing.index_of(identity).is_some())
             && let Some(file) = FILES.iter().find(|file| file.identity() == selected)
             && let Some(text) = file.text
@@ -338,6 +400,14 @@ impl Files {
                 )?;
             }
         }
+        ui.text(
+            "Arrow keys to select / Enter to open",
+            20,
+            228,
+            346,
+            tokens::CAPTION,
+            theme.secondary_text,
+        )?;
         Ok(())
     }
 
@@ -363,13 +433,8 @@ impl Files {
                 if let Some(file) = FILES
                     .iter()
                     .find(|file| file.id == id && file.directory == self.view().id)
-                    && self.visible(file.identity())
                 {
-                    if file.text.is_none() {
-                        self.change_directory(id);
-                    } else {
-                        self.history.current_state_mut().selected = Some(file.identity());
-                    }
+                    self.open_entry(file.identity());
                 }
             }
             _ => {}
@@ -1078,6 +1143,10 @@ impl Apps {
 
     pub(super) fn editor_key(&mut self, event: Event<'_>) -> bool {
         self.editor.key(event)
+    }
+
+    pub(super) fn files_key(&mut self, event: Event<'_>) -> crate::Result {
+        self.files.key(event)
     }
 
     pub(super) fn terminal_key(&mut self, event: Event<'_>) {

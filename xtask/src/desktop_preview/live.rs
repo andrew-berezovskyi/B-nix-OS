@@ -737,6 +737,9 @@ impl Session {
                 _ => {}
             }
             let active = self.active();
+            if active == Some(App::Files) {
+                return self.apps.files_key(event);
+            }
             if active == Some(App::Editor) {
                 if self.apps.editor_key(event) {
                     self.editor_hits.clear();
