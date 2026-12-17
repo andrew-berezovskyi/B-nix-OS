@@ -143,6 +143,12 @@ impl WindowStack {
         self.output
     }
 
+    pub(crate) fn replace_output(&mut self, output: Layout) {
+        self.output = (output.width, output.height);
+        self.damage = Damage::new(output);
+        self.invalidate_output();
+    }
+
     pub(crate) fn invalidate_output(&mut self) {
         let (width, height) = self.output;
         self.damage.mark(Rect {

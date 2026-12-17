@@ -851,3 +851,176 @@ fn window_local_damage_repaints_a_changed_pixel_under_a_translucent_layer() {
     assert_eq!(target[changed + 4..], previous[changed + 4..]);
     assert!(scene.windows().damage().is_empty());
 }
+
+#[test]
+fn output_resize_reclips_windows_and_keeps_owners_focus_and_resize_tickets() {
+    use crate::window_stack::ResizeLimits;
+
+    let mut scene = Scene::new(scratch_layout(), BG).unwrap();
+    let owner = scene.windows().connect_client().unwrap();
+    let lower = scene.windows().insert(bounds(1, 0)).unwrap();
+    let upper = scene.windows().insert_owned(owner, bounds(4, 2)).unwrap();
+    scene.windows().focus(upper).unwrap();
+    let limits = ResizeLimits::new((1, 1), (4, 4)).unwrap();
+    let ticket = scene
+        .windows()
+        .request_resize(owner, upper, (1, 1), limits)
+        .unwrap();
+    let layers = [
+        Layer {
+            window: lower,
+            surface: frame(&BASE),
+        },
+        Layer {
+            window: upper,
+            surface: frame(&TOP),
+        },
+    ];
+    let mut scratch = [0xa5; SCRATCH_PITCH * HEIGHT as usize];
+    let mut target = [0x5a; OUTPUT_PITCH * HEIGHT as usize];
+    repaint(&mut scene, &layers, &mut scratch, &mut target).unwrap();
+
+    let small = Layout::new(2, 2, 9, PixelFormat::Bgra8888).unwrap();
+    scene.reconfigure_output(small, None, None).unwrap();
+    let full_small = Coverage {
+        x: 0,
+        y: 0,
+        width: 2,
+        height: 2,
+    };
+    assert_eq!(scene.windows().damage(), &[full_small]);
+    assert_eq!(scene.windows().clipped_bounds(upper), Ok(None));
+    assert_eq!(scene.windows().focused(), Some(upper));
+    assert_eq!(scene.windows().authorize(owner, upper), Ok(()));
+    assert_eq!(
+        repaint(&mut scene, &layers, &mut scratch, &mut target),
+        Err(SceneError::OutputGeometry)
+    );
+    assert_eq!(scene.windows().damage(), &[full_small]);
+
+    let mut small_scratch = [0xa5; 18];
+    let mut small_target = [0x5a; 20];
+    scene
+        .repaint(
+            &layers,
+            &mut SurfaceMut::new(small, &mut small_scratch).unwrap(),
+            &mut OutputBuffer::new(2, 2, 10, format(), &mut small_target).unwrap(),
+        )
+        .unwrap();
+    let baseline = reference(&[(bounds(1, 0), &BASE), (bounds(4, 2), &TOP)]);
+    assert_eq!(&small_target[..8], &baseline[..8]);
+    assert_eq!(
+        &small_target[10..18],
+        &baseline[OUTPUT_PITCH..OUTPUT_PITCH + 8]
+    );
+    assert_eq!(&small_target[8..10], &[0x5a; 2]);
+    assert_eq!(&small_target[18..20], &[0x5a; 2]);
+
+    scene
+        .reconfigure_output(scratch_layout(), None, None)
+        .unwrap();
+    assert_eq!(scene.windows().hit_test(5, 3), Some(upper));
+    target.fill(0x5a);
+    repaint(&mut scene, &layers, &mut scratch, &mut target).unwrap();
+    assert_eq!(target, baseline);
+    assert_eq!(scene.windows().focused(), Some(upper));
+    let replacement = Layout::new(1, 1, 4, PixelFormat::Rgba8888).unwrap();
+    scene
+        .windows()
+        .commit_resize(
+            owner,
+            ticket,
+            &Surface::new(replacement, &BASE[..4]).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(scene.windows().windows()[1].bounds.width, 1);
+}
+
+#[test]
+fn bad_shell_or_output_leaves_active_damage_and_chrome_unchanged() {
+    use crate::{
+        scale::Extent,
+        shell_layout::{Items, ShellLayout},
+    };
+
+    let layout =
+        |width| Layout::new(width, 48, width as usize * 4 + 1, PixelFormat::Bgra8888).unwrap();
+    let make_shell = |width| {
+        let layout = ShellLayout::new(Extent { width, height: 48 }, Items::default()).unwrap();
+        shell::Shell::new(
+            layout,
+            shell::Palette {
+                panel: [34, 61, 93],
+                dock: BG,
+                menu: BG,
+                selected: BG,
+            },
+            shell::Selection::default(),
+        )
+        .unwrap()
+    };
+    let mut scene = Scene::new(layout(80), BG).unwrap();
+    scene.set_shell(Some(make_shell(80))).unwrap();
+    let cursor = Cursor::new((1, 1), (0, 0), (1, 1)).unwrap();
+    scene.set_cursor(Some(cursor));
+    scene.windows().clear_damage();
+    scene.windows().invalidate_rect(bounds(7, 3));
+    let old_damage = Coverage {
+        x: 7,
+        y: 3,
+        width: 2,
+        height: 2,
+    };
+
+    let invalid_width = i32::MAX as u32 + 1;
+    let invalid = Layout::new(
+        invalid_width,
+        1,
+        invalid_width as usize * 4,
+        PixelFormat::Rgba8888,
+    )
+    .unwrap();
+    assert_eq!(
+        scene.reconfigure_output(invalid, None, None),
+        Err(SceneError::OutputGeometry)
+    );
+    assert_eq!(
+        scene.reconfigure_output(layout(64), Some(make_shell(80)), None),
+        Err(SceneError::Shell(shell::Error::OutputGeometry))
+    );
+    assert_eq!(scene.windows().output_extent(), (80, 48));
+    assert_eq!(scene.windows().damage(), &[old_damage]);
+    assert_eq!(scene.cursor, Some(cursor));
+    assert_eq!(scene.shell.as_ref().unwrap().layout().panel().width, 80);
+
+    let next = layout(64);
+    let cursor = Cursor::new((0, 0), (0, 0), (1, 1)).unwrap();
+    scene
+        .reconfigure_output(next, Some(make_shell(64)), Some(cursor))
+        .unwrap();
+    assert_eq!(
+        scene.windows().damage(),
+        &[Coverage {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 48
+        }]
+    );
+    let mut scratch = [0xa5; 257 * 48];
+    let mut target = [0x5a; 259 * 48];
+    let cursor_layout = Layout::new(1, 1, 4, PixelFormat::Rgba8888).unwrap();
+    scene
+        .repaint_with_shell(
+            &[],
+            Some(Surface::new(cursor_layout, &BASE[..4]).unwrap()),
+            &[],
+            &mut SurfaceMut::new(next, &mut scratch).unwrap(),
+            &mut OutputBuffer::new(64, 48, 259, format(), &mut target).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(&target[..4], &[2, 4, 8, 0]);
+    assert_eq!(&target[4..8], &[93, 61, 34, 0]);
+    assert_eq!(&target[256..259], &[0x5a; 3]);
+    assert!(scene.windows().damage().is_empty());
+}
