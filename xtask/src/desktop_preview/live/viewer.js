@@ -101,6 +101,14 @@ editor.addEventListener("keydown", (event) => {
     return;
   }
   if (editorNavigation && !event.altKey && !event.metaKey && !event.isComposing) {
+    if (event.ctrlKey) {
+      const key = event.code || ("Key" + event.key.toUpperCase());
+      if (key === "KeyZ" || key === "KeyY") {
+        event.preventDefault();
+        action(key === "KeyY" || event.shiftKey ? "editor-redo" : "editor-undo");
+        return;
+      }
+    }
     const motion = event.ctrlKey
       ? { ArrowLeft: "editor-word-left", ArrowRight: "editor-word-right" }[event.key]
       : { Home: "editor-home", End: "editor-end" }[event.key];

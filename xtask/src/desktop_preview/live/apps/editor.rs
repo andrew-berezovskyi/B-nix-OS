@@ -19,6 +19,31 @@ const UNDO: u8 = 10;
 const REDO: u8 = 11;
 const LINES: usize = 7;
 const COLUMNS: usize = 28;
+const TOOLBAR_WIDTH: u32 = 144;
+const TOOLBAR_LABELS: [(u8, &str, &str); 6] = [
+    (
+        1,
+        "Save session",
+        "\u{417}\u{431}\u{435}\u{440}\u{435}\u{433}\u{442}\u{438}",
+    ),
+    (
+        2,
+        "Restore",
+        "\u{412}\u{456}\u{434}\u{43d}\u{43e}\u{432}\u{438}\u{442}\u{438}",
+    ),
+    (3, "Left", "\u{412}\u{43b}\u{456}\u{432}\u{43e}"),
+    (4, "Right", "\u{412}\u{43f}\u{440}\u{430}\u{432}\u{43e}"),
+    (
+        UNDO,
+        "Undo",
+        "\u{421}\u{43a}\u{430}\u{441}\u{443}\u{432}\u{430}\u{442}\u{438}",
+    ),
+    (
+        REDO,
+        "Redo",
+        "\u{41f}\u{43e}\u{432}\u{442}\u{43e}\u{440}\u{438}\u{442}\u{438}",
+    ),
+];
 
 pub(super) struct Editor {
     document: Document<CAPACITY>,
@@ -198,6 +223,7 @@ impl Editor {
                 Event::Enter => self.text("\n"),
                 Event::Backspace => self.text("\u{8}"),
                 Event::EditorMotion { motion, extend } => self.move_document_cursor(motion, extend),
+                Event::EditorHistory { redo } => self.replay_edit(redo),
                 _ => return false,
             }
             return true;
@@ -474,66 +500,19 @@ impl Editor {
         if open {
             return Ok(());
         }
-        for (x, width, label, action) in [
-            (
-                20,
-                90,
-                t(
-                    uk,
-                    "Save session",
-                    "\u{417}\u{431}\u{435}\u{440}\u{435}\u{433}\u{442}\u{438}",
-                ),
-                1,
-            ),
-            (
-                118,
-                74,
-                t(
-                    uk,
-                    "Restore",
-                    "\u{412}\u{456}\u{434}\u{43d}\u{43e}\u{432}\u{438}\u{442}\u{438}",
-                ),
-                2,
-            ),
-            (
-                200,
-                54,
-                t(uk, "Left", "\u{412}\u{43b}\u{456}\u{432}\u{43e}"),
-                3,
-            ),
-            (
-                262,
-                58,
-                t(uk, "Right", "\u{412}\u{43f}\u{440}\u{430}\u{432}\u{43e}"),
-                4,
-            ),
-        ] {
-            ui.button(label, x, 268, width, action, action == 1)?;
+        for (index, (action, english, ukrainian)) in TOOLBAR_LABELS.into_iter().enumerate() {
+            let index = index as u32;
+            let x = 20 + (index % 2) * (TOOLBAR_WIDTH + 12);
+            let y = 268 + (index / 2) * 40;
+            ui.button(
+                t(uk, english, ukrainian),
+                x,
+                y,
+                TOOLBAR_WIDTH,
+                action,
+                action == 1,
+            )?;
         }
-        ui.button(
-            t(
-                uk,
-                "Undo",
-                "\u{421}\u{43a}\u{430}\u{441}\u{443}\u{432}\u{430}\u{442}\u{438}",
-            ),
-            20,
-            308,
-            90,
-            UNDO,
-            false,
-        )?;
-        ui.button(
-            t(
-                uk,
-                "Redo",
-                "\u{41f}\u{43e}\u{432}\u{442}\u{43e}\u{440}\u{438}\u{442}\u{438}",
-            ),
-            118,
-            308,
-            90,
-            REDO,
-            false,
-        )?;
         Ok(())
     }
 }
@@ -541,6 +520,51 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toolbar_labels_fit_the_painted_button_text_bounds() {
+        use bnix_text_layout::{Align, Face, Options, Overflow};
+
+        let face = Face::from_bytes(include_bytes!(
+            "../../../../../assets/fonts/Inter-Regular.ttf"
+        ))
+        .unwrap();
+        for scale in [2, 3] {
+            let options = Options {
+                pixels: (tokens::BUTTON.size * scale).div_ceil(2) as u16,
+                width: ((TOOLBAR_WIDTH - 20) * scale / 2) as u16,
+                line_height: (tokens::BUTTON.line_height * scale).div_ceil(2) as u16,
+                max_lines: 1,
+                align: Align::Start,
+                overflow: Overflow::Clip,
+            };
+            for (_, english, ukrainian) in TOOLBAR_LABELS {
+                for label in [english, ukrainian] {
+                    let layout = face.layout(label, options).unwrap();
+                    assert!(!layout.clipped, "{label} clipped at scale {scale}/2");
+                    assert_eq!(
+                        layout.glyphs.len(),
+                        label.chars().filter(|&ch| ch != ' ').count()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_history_is_available_only_to_the_document() {
+        let mut editor = Editor::default();
+        editor.text("a\u{457}");
+        editor.text("!");
+        assert!(editor.key(Event::EditorHistory { redo: false }));
+        assert_eq!(editor.document.buffer().text(), "a\u{457}");
+        editor.activate(5);
+        assert!(!editor.key(Event::EditorHistory { redo: true }));
+        assert_eq!(editor.document.buffer().text(), "a\u{457}");
+        editor.key(Event::Escape);
+        assert!(editor.key(Event::EditorHistory { redo: true }));
+        assert_eq!(editor.document.buffer().text(), "a\u{457}!");
+    }
 
     #[test]
     fn undo_redo_buttons_use_rust_pointer_routing_and_preserve_lock_scope() -> crate::Result {
@@ -595,6 +619,7 @@ mod tests {
         renderer.frame(&mut session)?;
         session.command(Command::Overlay(Overlay::Lock))?;
         session.event(Event::Down(undo_x, undo_y))?;
+        session.event(Event::EditorHistory { redo: false })?;
         assert_eq!(session.apps.editor_contents().0, "a\u{1f680}\nlast!");
         Ok(())
     }

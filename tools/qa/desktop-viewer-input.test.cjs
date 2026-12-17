@@ -88,6 +88,7 @@ test("viewer keeps text input separate from explicit submission", async () => {
   assert.equal(events.at(-1), "escape");
   assert.equal(press("Home"), false);
   assert.equal(press("ArrowLeft", { ctrlKey: true }), false);
+  assert.equal(press("z", { ctrlKey: true }), false);
 
   editorNavigation = true;
   press("Enter");
@@ -105,10 +106,20 @@ test("viewer keeps text input separate from explicit submission", async () => {
     "editor-word-right extend", "workspace-previous",
   ]);
 
+  assert.equal(press("z", { ctrlKey: true }), true);
+  assert.equal(press("Z", { ctrlKey: true, shiftKey: true }), true);
+  assert.equal(press("y", { ctrlKey: true }), true);
+  assert.equal(press("\u{44f}", { code: "KeyZ", ctrlKey: true }), true);
+  assert.equal(press("z", { ctrlKey: true, altKey: true }), false);
+  assert.equal(press("z", { metaKey: true }), false);
+  await settle();
+  assert.deepEqual(events.slice(-4), ["editor-undo", "editor-redo", "editor-redo", "editor-undo"]);
+
   editorNavigation = false;
   findTab = true;
   press("Enter");
   await settle();
   assert.equal(press("Home"), false);
   assert.equal(press("ArrowRight", { ctrlKey: true }), false);
+  assert.equal(press("z", { ctrlKey: true }), false);
 });

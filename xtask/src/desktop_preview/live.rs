@@ -168,6 +168,7 @@ enum Event<'a> {
     Backspace,
     FocusTab { backward: bool },
     EditorMotion { motion: EditorMotion, extend: bool },
+    EditorHistory { redo: bool },
     Escape,
     UpKey,
     DownKey,
