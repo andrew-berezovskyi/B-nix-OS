@@ -258,6 +258,21 @@ The capture command generates both themes without starting the listener. Its loc
 
 ## Installer and SDK preparation
 
+Create a private directory in Linux or WSL2 to generate a reproducible
+64 MiB guided installer GPT fixture.
+
+```bash
+scratch=$(mktemp -d)
+cargo xtask installer-gpt-fixture "$scratch/guided.raw"
+fdisk -l "$scratch/guided.raw"
+```
+
+The command creates a new regular file and refuses existing paths. It
+validates both GPT copies before writing the protective MBR and metadata for
+the aligned EFI and root extents. The root type is fixture-only. Formatting,
+bootloader installation and restart are separate native acceptance checks.
+See [UEFI 2.11 GPT disk layout](https://uefi.org/specs/UEFI/2.11/05_GUID_Partition_Table_Format.html).
+
 `cargo run --locked --release -p xtask -- installer-preview target/bnix/installer-preview` follows explicit fixture events through the shared renderer. It exports review, confirmation, unavailable executor, plan-ready, error, cancellation and Live Mode states in both themes. The model consumes typed fixture metadata in memory.
 
 `bash sdk/rust-cli/stage.sh` builds a static x86-64 ELF and stages a validated package manifest. See [the SDK instructions](../sdk/README.md) for the existing ABI and guest-launch boundary.
