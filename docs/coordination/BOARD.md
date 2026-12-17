@@ -221,3 +221,7 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | S-1009 | 01 | P2 | Validated SDK ELF and normal kernel | Isolated native CLI | `9c5064d` exercises SDK output, exit and frame recovery under QEMU on both CPU models. Installation into a running guest remains open. |
 | P-718 | 04/06 | P1 | Canonical catalogue statement | Detached signature envelope | `b1b7897` validates the envelope and passes exact bytes to the scoped verifier. Trust keys and native providers remain open. |
 | A-544 | 05/06 | P0 | Portable Text Editor | Undo and redo | `bb520d9` implements bounded edit transactions and `b59bb56` binds Undo and Redo in the shared Rust app. |
+| A-545 | 05/06 | P0 | A-544 and locale typography | Editor keyboard and toolbar | `690f1af` fits the labels in both locales at 720p and 1080p and scopes shortcuts to the active Editor document. |
+| D-543 | 03 | P0 | D-542 modal routing | Workspace focus | `e3c0fd7` tracks roots and resolves the current modal leaf. Atomic family visibility is next. |
+| I-519 | 01 | P0 | Shell UI and approved fonts | Shell locale | `408468c` changes rendered panel and overlay labels while retaining exact click bounds in English and Ukrainian. |
+| P-719 | 04/06 | P1 | P-718 and trusted public-key input | Local detached-signature tool | `3148afa` checks the RFC vector and verifies a real externally signed index under a pinned scope. Native trust and activation are open. |

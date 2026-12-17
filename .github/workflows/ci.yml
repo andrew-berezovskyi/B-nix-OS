@@ -25,7 +25,7 @@ jobs:
       - name: Install host tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential binutils ca-certificates curl fontconfig mtools ovmf qemu-system-x86 qemu-utils xorriso
+          sudo apt-get install -y --no-install-recommends build-essential binutils ca-certificates curl fontconfig mtools openssl ovmf qemu-system-x86 qemu-utils xorriso
           rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy --target x86_64-unknown-none
       - name: Fetch dependencies from the pinned Cargo lockfile
         run: cargo fetch --locked
@@ -33,6 +33,8 @@ jobs:
         run: bash tools/qa/check-lock.sh
       - name: Lint and test independently of the kernel target
         run: bash tools/qa/host-checks.sh
+      - name: Verify the catalogue signature provider against RFC 8032
+        run: BNIX_TEST_OPENSSL=$(command -v openssl) cargo test --locked -p bnix-package --example catalog-envelope -- --ignored
       - name: Render and verify desktop host previews
         run: |
           replay=$(mktemp -d)
