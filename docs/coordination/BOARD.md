@@ -241,3 +241,6 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | I-521 | 01/06 | P0 | Toolkit focus and localized overlays | Keyboard panel navigation | `3ae0245` navigates actionable rows, renders Toolkit focus and prevents stale notice selection or locked activation. |
 | D-550 | 03/06 | P0 | D-549 cursor policy and surface generations | Surface preference | `ad2dff5` binds a small cursor preference to the selected GUI session and live surface owner. IDs remain scoped to the matching router and registry. |
 | I-522 | 01 | P0 | Editor geometry and bounded UTF-8 | Grapheme editing | Text Editor and Find use extended grapheme boundaries. Host tests verify combining sequences, safe deletion and input ownership. |
+| A-549 | 05/06 | P0 | Files history and focus | Independent Files tabs | `97b7dec` adds four tabs. `87c172b` prevents controls rendered for the previous tab from firing before the next frame. |
+| D-551 | 03/06 | P0 | Cursor shape and damage | Versioned cursor redraw | `79a6e9e` avoids unchanged cursor damage while preserving parity at output boundaries and reconfiguration. |
+| P-810 | 04/06 | P1 | I-806 and EFI readback | Reusable prepared-media export | `a39a2a0` atomically publishes a new verified GPT/FAT32 image; the wrapper booted the exported media on both CPU models. |
