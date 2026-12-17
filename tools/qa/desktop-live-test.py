@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay the local Rust Desktop session and optionally retain its 16 frames."""
+"""Replay the local Rust Desktop session and optionally retain its 26 frames."""
 
 import argparse
 from contextlib import contextmanager
@@ -143,38 +143,65 @@ def replay(binary, evidence):
         session.frame("02-after-rejections")
         require(session.hashes["01-initial"] == session.hashes["02-after-rejections"], "Rejected input changed the frame")
 
-        for event, name in (("launcher", "03-launcher"), ("text Files", "04-filtered"),
-                            ("enter", "05-files")):
+        session.event("down 300 98")
+        session.event("move 550 250")
+        session.event("up")
+        moved = session.frame("03-dragged-terminal")
+        require(session.hashes["01-initial"] != session.hashes["03-dragged-terminal"],
+                "Terminal drag did not change the frame")
+        require(pixel(moved, 183, 140) > pixel(initial, 183, 140) + 100,
+                "Terminal border remained at its original position")
+        require(pixel(initial, 433, 300) > pixel(moved, 433, 300) + 100,
+                "Terminal did not reach its expected destination")
+
+        for event, name in (("launcher", "04-launcher"), ("text Files", "05-filtered"),
+                            ("enter", "06-files")):
             session.event(event)
             sleep(0.15)
             session.frame(name)
-        require(len({session.hashes[name] for name in ("01-initial", "03-launcher", "04-filtered", "05-files")}) == 4,
+        require(len({session.hashes[name] for name in ("03-dragged-terminal", "04-launcher", "05-filtered", "06-files")}) == 4,
                 "Launcher sequence did not produce distinct frames")
         session.click(1200, 20)
         sleep(0.15)
-        session.frame("06-controls")
-        require(session.hashes["05-files"] != session.hashes["06-controls"], "Control Center did not open")
+        session.frame("07-controls")
+        require(session.hashes["06-files"] != session.hashes["07-controls"], "Control Center did not open")
         session.click(900, 170)
-        dark = session.frame("07-dark")
+        dark = session.frame("08-dark")
         session.click(900, 130)
-        light = session.frame("08-light")
-        require(session.hashes["07-dark"] != session.hashes["08-light"], "Theme buttons did not change the frame")
+        light = session.frame("09-light")
+        require(session.hashes["08-dark"] != session.hashes["09-light"], "Theme buttons did not change the frame")
         light_level, dark_level = pixel(light, 5, 100), pixel(dark, 5, 100)
         require(light_level > dark_level + 150, f"Unexpected light/dark levels: {light_level}/{dark_level}")
         require(light_level == pixel(initial, 5, 100), "Light theme did not restore the desktop")
+        session.event("escape")
+        session.frame("10-before-lock")
+        session.click(1200, 20)
+        session.click(940, 380)
+        sleep(0.15)
+        session.frame("11-locked")
+        require(session.hashes["10-before-lock"] != session.hashes["11-locked"],
+                "Lock did not replace the visible session")
+        session.event("text blocked input")
+        session.frame("12-locked-after-input")
+        require(session.hashes["11-locked"] == session.hashes["12-locked-after-input"],
+                "Application input changed the locked frame")
+        session.click(600, 510)
+        session.frame("13-resumed")
+        require(session.hashes["10-before-lock"] == session.hashes["13-resumed"],
+                "Resume did not restore the same session")
         return session.hashes
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("xtask", type=Path)
-    parser.add_argument("--evidence", type=Path, help="retain eight captures from each session")
+    parser.add_argument("--evidence", type=Path, help="retain thirteen captures from each session")
     args = parser.parse_args()
     binary = args.xtask.resolve(strict=True)
     first = replay(binary, args.evidence / "first" if args.evidence else None)
     second = replay(binary, args.evidence / "replay" if args.evidence else None)
     require(first == second, "Desktop session frames differ on replay")
-    print("Desktop live verified (8 captures per session, identical replay outside the UTC label, 3 input rejections).")
+    print("Desktop live verified (13 captures per session, identical replay outside the UTC label, 3 input rejections, drag and lock verified).")
 
 
 if __name__ == "__main__":
