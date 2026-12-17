@@ -291,7 +291,11 @@ impl InputRouter {
         }
     }
 
-    fn require_live(&self, receiver: Receiver) -> Result<(), RouteError> {
+    pub(crate) const fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    pub(crate) fn require_live(&self, receiver: Receiver) -> Result<(), RouteError> {
         if self.receivers[receiver.slot] != Some(receiver.generation) {
             return Err(RouteError::UnknownReceiver);
         }
