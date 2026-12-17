@@ -40,6 +40,12 @@ jobs:
         run: BNIX_TEST_OPENSSL=$(command -v openssl) cargo test --locked -p bnix-package --example catalog-envelope -- --ignored
       - name: Verify local catalogue checkpoint persistence
         run: BNIX_TEST_FLOCK=$(command -v flock) cargo test --locked -p bnix-package --example catalog-checkpoint -- --ignored
+      - name: Activate an authenticated disposable catalogue
+        run: |
+          cargo build --locked -p bnix-package --example catalog-checkpoint --example catalog-envelope
+          python3 crates/bnix-package/examples/catalog-checkpoint/test-activate.py \
+            target/debug/examples/catalog-checkpoint --envelope target/debug/examples/catalog-envelope \
+            --openssl "$(command -v openssl)" --flock "$(command -v flock)"
       - name: Render and verify desktop host previews
         run: |
           replay=$(mktemp -d)
