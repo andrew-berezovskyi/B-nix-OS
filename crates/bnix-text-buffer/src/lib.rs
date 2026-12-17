@@ -9,6 +9,7 @@
 use core::ops::Range;
 
 pub mod document;
+pub mod find_panel;
 pub mod search;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
