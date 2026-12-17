@@ -5,6 +5,7 @@
 
 use core::num::NonZeroU64;
 
+pub mod confirmation;
 pub mod dialog;
 pub mod layout;
 pub mod scroll;
@@ -62,6 +63,7 @@ pub struct Focus<const TARGETS: usize, const MODALS: usize> {
     modals: [Option<Modal>; MODALS],
     depth: usize,
     current: Option<WidgetId>,
+    explicit: bool,
 }
 
 impl<const TARGETS: usize, const MODALS: usize> Default for Focus<TARGETS, MODALS> {
@@ -72,6 +74,7 @@ impl<const TARGETS: usize, const MODALS: usize> Default for Focus<TARGETS, MODAL
             modals: [None; MODALS],
             depth: 0,
             current: None,
+            explicit: false,
         }
     }
 }
@@ -102,11 +105,16 @@ impl<const TARGETS: usize, const MODALS: usize> Focus<TARGETS, MODALS> {
         Ok(())
     }
 
+    fn explicitly_focused(&self, id: WidgetId) -> bool {
+        self.explicit && self.current == Some(id)
+    }
+
     pub fn focus(&mut self, id: WidgetId) -> Result<(), Error> {
         if self.position(id).is_none() {
             return Err(Error::IneligibleTarget);
         }
         self.current = Some(id);
+        self.explicit = true;
         Ok(())
     }
 
@@ -122,11 +130,13 @@ impl<const TARGETS: usize, const MODALS: usize> Focus<TARGETS, MODALS> {
             };
             if let Some(target) = self.targets[next].filter(|target| self.eligible(*target)) {
                 self.current = Some(target.id);
+                self.explicit = true;
                 return self.current;
             }
             index = Some(next);
         }
         self.current = None;
+        self.explicit = false;
         None
     }
 
@@ -144,6 +154,7 @@ impl<const TARGETS: usize, const MODALS: usize> Focus<TARGETS, MODALS> {
             Edge::Last => eligible.next_back(),
         };
         self.current = target.map(|target| target.id);
+        self.explicit = false;
         self.current
     }
 
@@ -165,6 +176,7 @@ impl<const TARGETS: usize, const MODALS: usize> Focus<TARGETS, MODALS> {
             previous: self.current,
         });
         self.depth += 1;
+        self.explicit = false;
         self.restore(None);
         Ok(())
     }
@@ -178,6 +190,7 @@ impl<const TARGETS: usize, const MODALS: usize> Focus<TARGETS, MODALS> {
             .ok_or(Error::UnexpectedModal)?;
         self.modals[index] = None;
         self.depth = index;
+        self.explicit = false;
         self.restore(modal.previous);
         Ok(())
     }
