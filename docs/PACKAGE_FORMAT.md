@@ -114,7 +114,7 @@ The service must authenticate the original index bytes before trusting any relea
 
 ## Signed catalog trust statement version 1
 
-The catalog service can wrap a v1 index in the trust policy of `bnix_package::catalog_trust`. The signing input is the following fixed 98-byte statement. Offsets are zero-based. All integer fields are unsigned. Sign and authenticate all 98 original bytes in the expected catalog trust domain. The signature and any key identifiers are carried separately. The service chooses the signature algorithm and enforces repository key scope, key rotation, and revocation.
+The catalog service can wrap a v1 index in the trust policy of `bnix_package::catalog_trust`. The signing input is the following fixed 98-byte statement. Offsets are zero-based. All integer fields are unsigned. Sign and authenticate all 98 original bytes in the expected catalog trust domain. The signature and any key identifiers are carried separately. The service enforces its permitted algorithms, repository key scope, key rotation, and revocation.
 
 | Offset | Bytes | Signed field |
 | --- | --- | --- |
@@ -130,6 +130,22 @@ The catalog service can wrap a v1 index in the trust policy of `bnix_package::ca
 The statement has no delimiter, padding, or trailing bytes. The encoder is `Checkpoint::encode_statement`. It emits unsigned statement bytes for an external signer. The verifier requires the repository identity and channel requested by the service. The embedded index's coverage channel must equal the statement channel.
 
 Issuance is inclusive and expiry is exclusive. Expiry must follow issuance and respect the service's maximum validity interval. At preparation and activation, the supplied trusted clock must show an age within the service's maximum inclusive age. Activation rejects a clock reading earlier than preparation.
+
+### Detached signature envelope version 1
+
+The envelope carries one detached signature for the 98 original statement bytes. It is exactly 106 bytes, with no trailing bytes or padding. The algorithm and key ID are routing fields for the verification service.
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 8 | Literal ASCII `BNIXSIGN` |
+| 8 | 1 | Version byte `0x01` |
+| 9 | 1 | Algorithm byte `0x01`, plain Ed25519 as defined by RFC 8032 |
+| 10 | 32 | Opaque key ID, interpreted in the configured repository scope |
+| 42 | 64 | Raw detached Ed25519 signature |
+
+Reject unknown versions, unknown algorithms, truncation, and trailing bytes. Pass the complete original statement to plain Ed25519 without prehashing it or adding an envelope prefix. [RFC 8032, Ed25519](https://www.rfc-editor.org/rfc/rfc8032.html#section-5.1)
+
+`bnix_package::catalog_signature::prepare` validates envelope framing and passes the exact statement, expected repository and channel, key ID, algorithm, and signature bytes to the caller's verification provider. The provider must require the ID and algorithm to match a configured key authorized for that exact scope, apply key rotation and revocation policy, and verify the signature. Unknown, revoked, or incompatible keys must fail. The envelope metadata carries no trusted public key and grants no permission to try fallback keys. The existing catalogue trust policy still checks freshness, the authenticated index and the durable checkpoint before exposing the catalogue.
 
 ### Durable checkpoint
 

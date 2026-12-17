@@ -5,6 +5,7 @@
 
 pub mod archive;
 pub mod catalog_index;
+pub mod catalog_signature;
 pub mod catalog_snapshot;
 pub mod catalog_trust;
 pub mod check_schedule;
