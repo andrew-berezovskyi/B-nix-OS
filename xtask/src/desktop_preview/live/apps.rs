@@ -1709,6 +1709,10 @@ impl Apps {
         self.files.key(event)
     }
 
+    pub(super) fn monitor_step(&mut self, previous: bool) {
+        self.monitor.step_selection(previous);
+    }
+
     pub(super) fn terminal_key(&mut self, event: Event<'_>) -> bool {
         match event {
             Event::Text(text) => self.text(App::Terminal, text),

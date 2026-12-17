@@ -906,6 +906,10 @@ impl Session {
                 }
                 return Ok(());
             }
+            if active == Some(App::Monitor) && matches!(event, Event::UpKey | Event::DownKey) {
+                self.apps.monitor_step(matches!(event, Event::UpKey));
+                return Ok(());
+            }
             let text = match event {
                 Event::Text(text) => Some(text),
                 Event::Backspace => Some("\u{8}"),
