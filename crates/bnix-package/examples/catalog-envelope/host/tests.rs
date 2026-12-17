@@ -1,4 +1,6 @@
+use super::crypto::SPKI_ED25519_PREFIX;
 use super::*;
+use std::path::PathBuf;
 
 #[test]
 #[ignore = "requires an explicitly selected OpenSSL 3 executable"]
