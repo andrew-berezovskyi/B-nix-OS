@@ -1,6 +1,7 @@
 //! Interactive host session composed and painted by the B-nix renderer.
 
 mod apps;
+mod arrangement;
 pub(crate) mod installer;
 mod paint;
 mod server;
@@ -15,6 +16,7 @@ use bnix_render::{
     shell_layout::{Hit, Items, ShellLayout},
     window_chrome::{self, Side, TITLEBAR_HEIGHT, Titlebar},
     window_stack::WindowId,
+    workspace::{Direction as WorkspaceDirection, WorkspaceId, Workspaces},
 };
 use bnix_ui_theme::Mode;
 
@@ -28,6 +30,7 @@ const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 720;
 const APP_WIDTH: u32 = 800;
 const APP_HEIGHT: u32 = 532;
+const APP_COUNT: usize = App::ALL.len();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum App {
@@ -82,6 +85,8 @@ enum Command {
     Motion,
     Side,
     ClearNotices,
+    Place(window_chrome::Mode),
+    MoveWorkspace,
 }
 
 #[derive(Clone, Copy)]
@@ -93,7 +98,8 @@ struct Target<T> {
 #[derive(Clone, Copy)]
 struct AppWindow {
     id: WindowId,
-    floating: Option<Rect>,
+    placement: window_chrome::Placement,
+    minimized: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -114,6 +120,12 @@ enum Event<'a> {
     DownKey,
     Launcher,
     Controls,
+    SnapLeft,
+    SnapRight,
+    RestoreWindow,
+    WorkspacePrevious,
+    WorkspaceNext,
+    WorkspaceMoveNext,
 }
 
 struct Session {
@@ -124,8 +136,9 @@ struct Session {
     side: Side,
     reduced: bool,
     apps: Apps,
-    windows: [Option<AppWindow>; 4],
-    action_maps: [Vec<Target<u8>>; 4],
+    windows: [Option<AppWindow>; APP_COUNT],
+    workspaces: Workspaces,
+    action_maps: [Vec<Target<u8>>; APP_COUNT],
     overlay: Option<Overlay>,
     overlay_map: Vec<Target<Command>>,
     notices: Vec<&'static str>,
@@ -142,6 +155,8 @@ impl Session {
             .map_err(failure)?;
         let mut apps = Apps::new()?;
         apps.sync_appearance(mode, false, false);
+        let mut workspaces = Workspaces::new();
+        workspaces.create().map_err(failure)?;
         Ok(Self {
             scene: Scene::new(layout, rgb(mode.theme().background)).map_err(failure)?,
             layout,
@@ -150,7 +165,8 @@ impl Session {
             side: Side::Right,
             reduced: false,
             apps,
-            windows: [None; 4],
+            windows: [None; APP_COUNT],
+            workspaces,
             action_maps: std::array::from_fn(|_| Vec::new()),
             overlay: None,
             overlay_map: Vec::new(),
@@ -170,7 +186,7 @@ impl Session {
                 height: HEIGHT,
             },
             Items {
-                apps: 4,
+                apps: APP_COUNT as u8,
                 active_label_width: 330,
                 ..Items::default()
             },
@@ -195,23 +211,39 @@ impl Session {
         self.overlay = None;
         self.drag = None;
         let index = app.offset();
-        let stack = self.scene.windows();
         let id = if let Some(window) = self.windows[index] {
-            stack.set_visible(window.id, true).map_err(failure)?;
+            let owner = self.workspace_for(window.id)?;
+            self.select_workspace(owner)?;
+            self.windows[index].as_mut().expect("open app").minimized = false;
+            self.scene
+                .windows()
+                .set_visible(window.id, true)
+                .map_err(failure)?;
             window.id
         } else {
-            let id = stack
-                .insert(Rect {
-                    x: 88 + index as i32 * 95,
-                    y: 70 + index as i32 * 15,
-                    width: APP_WIDTH,
-                    height: APP_HEIGHT,
-                })
+            let area = Self::shell_layout()?.workspace();
+            let x = 88 + index as u32 * 95;
+            let y = 70 + index as u32 * 15;
+            let floating = window_chrome::Placement::new(Rect {
+                x: x.min(area.x + area.width - APP_WIDTH) as i32,
+                y: y.min(area.y + area.height - APP_HEIGHT) as i32,
+                width: APP_WIDTH,
+                height: APP_HEIGHT,
+            })
+            .map_err(failure)?;
+            let stack = self.scene.windows();
+            let id = stack.insert(floating.bounds()).map_err(failure)?;
+            self.workspaces
+                .track(stack, id, self.workspaces.active())
                 .map_err(failure)?;
-            self.windows[index] = Some(AppWindow { id, floating: None });
+            self.windows[index] = Some(AppWindow {
+                id,
+                placement: floating,
+                minimized: false,
+            });
             id
         };
-        stack.focus(id).map_err(failure)?;
+        self.scene.windows().focus(id).map_err(failure)?;
         Ok(())
     }
 
@@ -223,12 +255,9 @@ impl Session {
     }
 
     fn show_only(&mut self, active: App) -> crate::Result {
-        for (index, window) in self.windows.iter().enumerate() {
-            if let Some(window) = window.filter(|_| index != active.offset()) {
-                self.scene
-                    .windows()
-                    .set_visible(window.id, false)
-                    .map_err(failure)?;
+        for app in App::ALL.into_iter().filter(|&app| app != active) {
+            if self.windows[app.offset()].is_some() {
+                self.minimize(app)?;
             }
         }
         self.launch(active)
@@ -270,6 +299,14 @@ impl Session {
                 self.notify("Window controls moved.");
             }
             Command::ClearNotices => self.notices.clear(),
+            Command::Place(mode) => {
+                self.overlay = None;
+                self.place_active(mode)?;
+            }
+            Command::MoveWorkspace => {
+                self.overlay = None;
+                self.move_active_window()?;
+            }
         }
         if matches!(
             action,
@@ -314,6 +351,16 @@ impl Session {
             return Ok(());
         }
         if y < TITLEBAR_HEIGHT {
+            let workspace = self
+                .workspaces
+                .ids()
+                .enumerate()
+                .find_map(|(index, workspace)| {
+                    contains(arrangement::workspace_tab(index), x, y).then_some(workspace)
+                });
+            if let Some(workspace) = workspace {
+                return self.select_workspace(workspace);
+            }
             let action = match x {
                 0..=188 => Some(Overlay::Launcher),
                 1038..=1151 => Some(Overlay::Notifications),
@@ -350,7 +397,7 @@ impl Session {
                 bounds.width,
                 TITLEBAR_HEIGHT,
                 self.side,
-                window.floating.is_some(),
+                window.placement.mode() != window_chrome::Mode::Floating,
             )
             .map_err(failure)?;
             match title.hit_test(Point {
@@ -360,16 +407,16 @@ impl Session {
                 Some(window_chrome::Control::Close) => {
                     self.scene.windows().close(id).map_err(failure)?;
                     self.windows[app.offset()] = None;
+                    self.workspaces.prune_closed(self.scene.windows());
                 }
-                Some(window_chrome::Control::Minimize) => self
-                    .scene
-                    .windows()
-                    .set_visible(id, false)
-                    .map_err(failure)?,
-                Some(window_chrome::Control::Maximize | window_chrome::Control::Restore) => {
-                    self.maximize(app, bounds)?;
+                Some(window_chrome::Control::Minimize) => self.minimize(app)?,
+                Some(window_chrome::Control::Maximize) => {
+                    self.place_active(window_chrome::Mode::Maximized)?;
                 }
-                None if window.floating.is_none() => {
+                Some(window_chrome::Control::Restore) => {
+                    self.place_active(window_chrome::Mode::Floating)?;
+                }
+                None if window.placement.mode() == window_chrome::Mode::Floating => {
                     self.drag = Some(Drag::Move {
                         id,
                         offset: (local_x, local_y),
@@ -377,7 +424,8 @@ impl Session {
                 }
                 None => {}
             }
-        } else if self.windows[app.offset()].is_some_and(|window| window.floating.is_none())
+        } else if self.windows[app.offset()]
+            .is_some_and(|window| window.placement.mode() == window_chrome::Mode::Floating)
             && local_x >= bounds.width as i32 - 16
             && local_y >= bounds.height as i32 - 16
         {
@@ -385,46 +433,18 @@ impl Session {
                 id,
                 origin: (bounds.x, bounds.y),
             });
-        } else if let Some(target) = self.action_maps[app.offset()]
-            .iter()
-            .find(|hit| contains(hit.bounds, local_x as u32, local_y as u32))
+        } else if let Some((body_x, body_y)) =
+            arrangement::app_input(bounds.width, local_x as u32, local_y as u32)
+            && let Some(target) = self.action_maps[app.offset()]
+                .iter()
+                .find(|hit| contains(hit.bounds, body_x, body_y))
         {
             self.apply_app(app, target.action);
         }
         Ok(())
     }
 
-    fn maximize(&mut self, app: App, current: Rect) -> crate::Result {
-        let window = self.windows[app.offset()]
-            .as_mut()
-            .expect("open application");
-        let (bounds, floating) = if let Some(restore) = window.floating {
-            (restore, None)
-        } else {
-            let workspace = Self::shell_layout()?.workspace();
-            let placement = window_chrome::Placement::new(current)
-                .and_then(|placement| {
-                    placement.propose(
-                        window_chrome::Mode::Maximized,
-                        workspace,
-                        (APP_WIDTH, APP_HEIGHT),
-                    )
-                })
-                .map_err(failure)?;
-            (placement.bounds(), Some(current))
-        };
-        let stack = self.scene.windows();
-        stack
-            .move_to(window.id, bounds.x, bounds.y)
-            .map_err(failure)?;
-        stack
-            .resize(window.id, bounds.width, bounds.height)
-            .map_err(failure)?;
-        window.floating = floating;
-        Ok(())
-    }
-
-    fn launcher<'a>(&self, catalogue: &'a [launcher::App<'static>; 4]) -> Launcher<'a> {
+    fn launcher<'a>(&self, catalogue: &'a [launcher::App<'static>; APP_COUNT]) -> Launcher<'a> {
         let mut launcher = Launcher::new(catalogue).expect("fixed app catalogue");
         launcher
             .set_query(&self.query)
@@ -435,7 +455,7 @@ impl Session {
         launcher
     }
 
-    fn catalogue(&self) -> [launcher::App<'static>; 4] {
+    fn catalogue(&self) -> [launcher::App<'static>; APP_COUNT] {
         App::ALL.map(|app| launcher::App {
             id: app.launcher_id(),
             name: app.title(self.uk),
@@ -524,6 +544,18 @@ impl Session {
                 _ => {}
             }
         } else if self.overlay.is_none() {
+            use window_chrome::Mode as PlacementMode;
+            match event {
+                Event::SnapLeft => return self.place_active(PlacementMode::SnapLeft),
+                Event::SnapRight => return self.place_active(PlacementMode::SnapRight),
+                Event::RestoreWindow => return self.place_active(PlacementMode::Floating),
+                Event::WorkspacePrevious => {
+                    return self.cycle_workspace(WorkspaceDirection::Previous);
+                }
+                Event::WorkspaceNext => return self.cycle_workspace(WorkspaceDirection::Next),
+                Event::WorkspaceMoveNext => return self.move_active_window(),
+                _ => {}
+            }
             let text = match event {
                 Event::Text(text) => Some(text),
                 Event::Backspace => Some("\u{8}"),
@@ -582,19 +614,9 @@ pub(crate) fn capture(output: &Path, uk: bool) -> crate::Result {
             session.event(event)?;
         }
         snapshot(&mut session, "desktop")?;
-        let bounds = session
-            .scene
-            .windows()
-            .windows()
-            .iter()
-            .find(|window| {
-                Some(window.id) == session.windows[App::Terminal.offset()].map(|record| record.id)
-            })
-            .expect("Terminal opened")
-            .bounds;
-        session.maximize(App::Terminal, bounds)?;
+        session.place_active(window_chrome::Mode::Maximized)?;
         snapshot(&mut session, "terminal")?;
-        session.maximize(App::Terminal, bounds)?;
+        session.place_active(window_chrome::Mode::Floating)?;
         for (app, suffix) in [
             (App::Files, "files"),
             (App::Settings, "settings"),
