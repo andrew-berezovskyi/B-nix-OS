@@ -2,6 +2,8 @@
 
 use crate::{Coverage, Rect, scale::Point, window_stack::ResizeLimits};
 
+pub mod cursor;
+
 pub const CONTROL_WIDTH: u32 = 32;
 pub const TITLEBAR_HEIGHT: u32 = 36;
 const CONTROL_COUNT: u32 = 3;
