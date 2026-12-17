@@ -44,6 +44,48 @@ fn repaint(
     scene.repaint(layers, &mut scratch, &mut output)
 }
 
+#[test]
+fn backdrop_is_below_windows_and_wrong_extent_keeps_damage() {
+    let backdrop_layout =
+        Layout::new(WIDTH, HEIGHT, WIDTH as usize * 4, PixelFormat::Rgba8888).unwrap();
+    let pixels = [30, 50, 70, 255].repeat((WIDTH * HEIGHT) as usize);
+    let mut scene = Scene::new(scratch_layout(), BG).unwrap();
+    let window = scene.windows().insert(bounds(1, 1)).unwrap();
+    let layers = [Layer {
+        window,
+        surface: frame(&BASE),
+    }];
+    let mut scratch = [0; SCRATCH_PITCH * HEIGHT as usize];
+    let mut output = [0x5a; OUTPUT_PITCH * HEIGHT as usize];
+    let mut scratch = SurfaceMut::new(scratch_layout(), &mut scratch).unwrap();
+    let mut target = OutputBuffer::new(WIDTH, HEIGHT, OUTPUT_PITCH, format(), &mut output).unwrap();
+    assert_eq!(
+        scene.repaint_with_backdrop(
+            &layers,
+            None,
+            &[],
+            Some(frame(&TOP)),
+            &mut scratch,
+            &mut target
+        ),
+        Err(SceneError::OutputGeometry)
+    );
+    assert!(!scene.windows().damage().is_empty());
+    let backdrop = Surface::new(backdrop_layout, &pixels).unwrap();
+    scene
+        .repaint_with_backdrop(
+            &layers,
+            None,
+            &[],
+            Some(backdrop),
+            &mut scratch,
+            &mut target,
+        )
+        .unwrap();
+    assert_eq!(&output[..4], &[70, 50, 30, 0]);
+    assert_eq!(&output[OUTPUT_PITCH + 4..OUTPUT_PITCH + 8], &[2, 4, 8, 0]);
+}
+
 fn reference(layers: &[(Rect, &[u8])]) -> [u8; OUTPUT_PITCH * HEIGHT as usize] {
     let mut result = [0x5a; OUTPUT_PITCH * HEIGHT as usize];
     for y in 0..HEIGHT as i32 {

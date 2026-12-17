@@ -15,7 +15,7 @@ cargo clippy --locked -p bnix-task-monitor -p bnix-terminal-model -p bnix-virtio
 cargo clippy --locked -p bnix-vfs --features initramfs --all-targets -- -D warnings
 cargo clippy --locked -p bnix-rootfs --all-targets -- -D warnings
 cargo clippy --locked -p bnix-files-path -p bnix-lifecycle -p bnix-preferences -p bnix-text-buffer --all-targets -- -D warnings
-cargo clippy --locked -p bnix-text-layout -p bnix-package --all-targets -- -D warnings
+cargo clippy --locked -p bnix-text-layout -p bnix-package -p bnix-installer-model --all-targets -- -D warnings
 cargo clippy --locked -p bnix-shell --lib -- -D warnings
 cargo clippy --locked -p bnix-acpi -p bnix-fat32 -p bnix-render -p bnix-gpt -p bnix-gui-protocol --target x86_64-unknown-none -- -D warnings
 cargo clippy --locked -p bnix-calculator -p bnix-ui-focus -p bnix-ui-theme -p bnix-virtio-block --target x86_64-unknown-none -- -D warnings
@@ -23,7 +23,7 @@ cargo clippy --locked -p bnix-task-monitor -p bnix-terminal-model -p bnix-virtio
 cargo clippy --locked -p bnix-vfs --features initramfs --target x86_64-unknown-none -- -D warnings
 cargo clippy --locked -p bnix-rootfs --target x86_64-unknown-none -- -D warnings
 cargo clippy --locked -p bnix-files-path -p bnix-lifecycle -p bnix-preferences -p bnix-text-buffer --target x86_64-unknown-none -- -D warnings
-cargo clippy --locked -p bnix-text-layout -p bnix-package --target x86_64-unknown-none -- -D warnings
+cargo clippy --locked -p bnix-text-layout -p bnix-package -p bnix-installer-model --target x86_64-unknown-none -- -D warnings
 cargo clippy --locked -p xtask --all-targets -- -D warnings
 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none -- -D warnings
 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features vm-test -- -D warnings
@@ -34,7 +34,7 @@ cargo test --locked -p bnix-task-monitor -p bnix-terminal-model -p bnix-virtio-p
 cargo test --locked -p bnix-vfs --features initramfs
 cargo test --locked -p bnix-rootfs
 cargo test --locked -p bnix-files-path -p bnix-lifecycle -p bnix-preferences -p bnix-text-buffer
-cargo test --locked -p bnix-text-layout -p bnix-package
+cargo test --locked -p bnix-text-layout -p bnix-package -p bnix-installer-model
 python3 assets/fonts/verify.py
 python3 assets/icons/fluent/verify.py
 rustc --edition 2024 --test -D warnings kernel/src/drivers/pci.rs -o target/pci-probe-host-tests

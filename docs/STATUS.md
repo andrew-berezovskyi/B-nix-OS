@@ -14,7 +14,10 @@ The current owner-directed cycle pauses low-level implementation and advances in
 | M5 | IN PROGRESS | Software shell, Toolkit, typography and app models have verified components and host previews. Native display, input and compositor acceptance remain open. |
 | M6 | PLANNED | Native networking acceptance follows [SPEC.md](SPEC.md). |
 | M7 | IN PROGRESS | Offline manifest, dependency plans, update and Store models have verified components. Native services and acceptance remain open. |
-| M8–M11 | PLANNED | Native integration and acceptance follow [SPEC.md](SPEC.md). |
+| M8 | IN PROGRESS | The installer has a disk-free state model and fixture-driven host previews. Native target selection and execution remain gated. |
+| M9 | PLANNED | Native graphics acceleration and device acceptance follow [SPEC.md](SPEC.md). |
+| M10 | IN PROGRESS | The native Rust SDK example builds a validated static ELF64 and staged manifest. Guest launch and the native graphical SDK remain open. |
+| M11 | PLANNED | Native compatibility work and acceptance follow [SPEC.md](SPEC.md). |
 
 ## M5 Silver Birch control appearance
 

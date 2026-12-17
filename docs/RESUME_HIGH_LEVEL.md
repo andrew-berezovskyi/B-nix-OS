@@ -1,6 +1,6 @@
 # Desktop and package development handoff
 
-M5 and M7 portable work can proceed in parallel. The owner paused new kernel, driver, hardware and low-level platform implementation for this cycle. Keep M4 and native desktop and package acceptance open.
+M5 and M7 portable work can proceed in parallel with independent M8 installer and M10 SDK preparation. The owner paused new kernel, driver, hardware and low-level platform implementation for this cycle. The native acceptance gates remain open.
 
 ## Component checkpoints
 
@@ -22,6 +22,17 @@ M5 and M7 portable work can proceed in parallel. The owner paused new kernel, dr
 | Settings search | Verified component | `b5160f7` binds four existing control routes to localized queries, actual panel focus, and caller-reported capability state. Service availability defaults to missing until supplied. |
 
 ## Regression evidence
+
+### Interactive Desktop, installer planning and SDK cycle
+
+Baseline `3103282` completed the [Rust, UEFI and checkpoint interruption workflow](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/50034087578). The [owner-approved parallel plan](coordination/M5_M7_M8_M10_PARALLEL_DEVELOPMENT.md) is preserved in English, with the original filename and hash recorded.
+
+- **M5 Desktop.** The same Rust compositor and Toolkit now run an interactive loopback host session. Launcher selection, window focus/move/resize/minimize/maximize/restore/close, theme changes and four app views participate in one session. Independent QA replayed 13 frames per session over two runs, including drag, lock, rejected input and exact restoration outside the live UTC label. A separate headless Chromium run verified keyboard launcher input and a Control Center click. Desktop and application capture commands are in [TESTING.md](TESTING.md#interactive-desktop-host-session).
+- **M7 Store and package binding.** Live Store includes fixture search, installed/update views and package details. Selection and validated plan steps retain references to the original immutable catalog and installed snapshot. A transaction state model validates operation/phase receipts and requires reconciliation for uncertain commits. Package payloads, receipt authentication and durable installation need their native service.
+- **M8 Setup.** The preview renders 32 checked 1280×720 frames from the real state model across two themes, including target error, confirmation, explicit unavailable executor, plan-ready, cancelled and Live Mode. Independent QA checked the PNG profile and reviewed representative frames. No disk device enters this adapter.
+- **M10 SDK.** The Rust CLI example builds a static x86-64 ELF compatible with the existing parser. Two locked staging runs generated identical ELF and manifest files. The verifier checks the exact buffered payload's digest and ELF structure. The independent host UI example draws reference control states via the shared renderer. Use [sdk/README.md](../sdk/README.md) for pinned commands and current ABI limits.
+
+The two focused production QEMU scenarios on the unchanged native boot path passed on `qemu64` and `max`. The normal ISO matched the previous SHA-256 `b5955611e37757886574273e0692943ce83ebcb42cea9f26992a72c6359fcce1`. The Rust adapter and installer views are host-side evidence. See `target/bnix/team-parallel-qemu.log` and [native integration gates](NATIVE_HIGH_LEVEL_INTEGRATION.md).
 
 The clean `3e6e2ea` archive passed `cargo xtask doctor`, `cargo xtask test --suite boot`, `cargo xtask test --suite production`, and `cargo xtask test --suite memory-high` on WSL2 with Rust 1.88.0, QEMU 8.2.2, q35/TCG and OVMF. Eleven boot guests and the 6 GiB memory guest returned debug-exit 33. The two ordinary production guests on `qemu64` and `max` reached the expected shell verdict and were stopped by the host. The suite commands returned zero. Local log `target/bnix/team-high-level-qemu.log`; the clean scratch path is recorded in `target/bnix/team-high-level-regression-path.txt`.
 

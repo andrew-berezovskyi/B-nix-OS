@@ -226,3 +226,25 @@ python3 tools/qa/store-preview-test.py target/release/xtask
 ```
 
 The [Liquid Silver exporter](../assets/wallpapers/README.md) regenerates the original light and dark art with Python's standard library. CI generates the preview size and checks the decoded RGB fingerprints. The 4K profile can be regenerated and verified separately.
+
+## Interactive Desktop host session
+
+Run `cargo run --locked --release -p xtask -- desktop-live` and open the printed loopback URL in a browser. The viewer relays pointer and keyboard input to the Rust session and displays PNG frames from the software compositor. F2 opens the launcher, F4 opens Control Center, and Escape dismisses an open panel. Dock clicks launch or restore applications. The title bar moves a window and its lower corner resizes it. Use the window controls to close, minimize, maximize or restore.
+
+Files reads a local fixture tree, Terminal executes its bounded preview commands, Settings applies to the current session, and Store reads explicit fixture metadata. Welcome, Control Center, notifications and lock operate within the same session. The lock presentation covers application content and ignores application input until the explicit preview resume action.
+
+Export deterministic captures and exercise the live browser transport with these commands.
+
+```sh
+cargo run --locked --release -p xtask -- desktop-capture target/bnix/desktop-session
+cargo run --locked --release -p xtask -- desktop-capture target/bnix/desktop-session-uk uk
+python3 tools/qa/desktop-live-test.py target/release/xtask --evidence target/bnix/desktop-live-test
+```
+
+The capture command generates both themes without starting the listener. Its lock-frame clock is labeled as sample data. The transport test replays actual input across separate loopback sessions and verifies host policy errors, theme pixels and frame replay outside the live UTC label. Native screenshot and interaction acceptance require the Ring 3 compositor, display/input providers and application services specified in [M5_DESKTOP_SPEC.md](M5_DESKTOP_SPEC.md).
+
+## Installer and SDK preparation
+
+`cargo run --locked --release -p xtask -- installer-preview target/bnix/installer-preview` follows explicit fixture events through the shared renderer. It exports review, confirmation, unavailable executor, plan-ready, error, cancellation and Live Mode states in both themes. The model consumes typed fixture metadata in memory.
+
+`bash sdk/rust-cli/stage.sh` builds a static x86-64 ELF and stages a validated package manifest. See [the SDK instructions](../sdk/README.md) for the existing ABI and guest-launch boundary.

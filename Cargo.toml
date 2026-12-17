@@ -9,6 +9,7 @@ members = [
     "crates/bnix-gpt",
     "crates/bnix-gui-protocol",
     "crates/bnix-initramfs",
+    "crates/bnix-installer-model",
     "crates/bnix-lifecycle",
     "crates/bnix-memory",
     "crates/bnix-package",

@@ -8,17 +8,26 @@ pub(super) fn write(path: &Path, width: u32, height: u32, rgba: &[u8]) -> crate:
 }
 
 pub(super) fn encode(width: u32, height: u32, rgba: &[u8]) -> crate::Result<Vec<u8>> {
+    encode_pixels(width, height, rgba, false)
+}
+
+pub(super) fn encode_alpha(width: u32, height: u32, rgba: &[u8]) -> crate::Result<Vec<u8>> {
+    encode_pixels(width, height, rgba, true)
+}
+
+fn encode_pixels(width: u32, height: u32, rgba: &[u8], alpha: bool) -> crate::Result<Vec<u8>> {
     if !(1..=1920).contains(&width)
         || !(1..=1080).contains(&height)
         || rgba.len() != width as usize * height as usize * 4
     {
         return Err("preview PNG dimensions do not match its buffer".into());
     }
-    let mut rows = Vec::with_capacity((width as usize * 3 + 1) * height as usize);
+    let channels = if alpha { 4 } else { 3 };
+    let mut rows = Vec::with_capacity((width as usize * channels + 1) * height as usize);
     for row in rgba.chunks_exact(width as usize * 4) {
         rows.push(0);
-        for [red, green, blue, _] in row.as_chunks::<4>().0 {
-            rows.extend([*red, *green, *blue]);
+        for pixel in row.as_chunks::<4>().0 {
+            rows.extend_from_slice(&pixel[..channels]);
         }
     }
     let mut zlib = vec![0x78, 0x01];
@@ -40,7 +49,7 @@ pub(super) fn encode(width: u32, height: u32, rgba: &[u8]) -> crate::Result<Vec<
     let mut header = Vec::with_capacity(13);
     header.extend(width.to_be_bytes());
     header.extend(height.to_be_bytes());
-    header.extend([8, 2, 0, 0, 0]);
+    header.extend([8, if alpha { 6 } else { 2 }, 0, 0, 0]);
     chunk(&mut png, b"IHDR", &header);
     chunk(&mut png, b"IDAT", &zlib);
     chunk(&mut png, b"IEND", &[]);

@@ -73,7 +73,7 @@ def chunk(kind, payload):
     return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload))
 
 
-def render(variant, width, height):
+def render(variant, width, height, write_row=None):
     palette = PALETTES[variant]
     # Slow, separate reflections along the uninterrupted folds. Clamp each
     # channel through the same integer ramp so rendering is platform stable.
@@ -106,6 +106,8 @@ def render(variant, width, height):
             start = 3 * shade
             row[3 * x:3 * x + 3] = colors[section][start:start + 3]
         digest.update(row)
+        if write_row:
+            write_row(row)
         # PNG Sub filter predicts each color from the pixel to its left.
         filtered = bytes([1]) + row[:3] + bytes((b - a) & 255 for a, b in zip(row, row[3:]))
         compressed.extend(encoder.compress(filtered))

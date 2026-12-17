@@ -5,10 +5,14 @@ edition = "2024"
 publish = false
 
 [dependencies]
+bnix-files-path = { path = "../crates/bnix-files-path" }
 bnix-gpt = { path = "../crates/bnix-gpt" }
 bnix-initramfs = { path = "../crates/bnix-initramfs" }
+bnix-installer-model = { path = "../crates/bnix-installer-model" }
 bnix-package = { path = "../crates/bnix-package" }
+bnix-preferences = { path = "../crates/bnix-preferences" }
 bnix-render = { path = "../crates/bnix-render" }
 bnix-rootfs = { path = "../crates/bnix-rootfs" }
+bnix-terminal-model = { path = "../crates/bnix-terminal-model" }
 bnix-text-layout = { path = "../crates/bnix-text-layout" }
 bnix-ui-theme = { path = "../crates/bnix-ui-theme" }

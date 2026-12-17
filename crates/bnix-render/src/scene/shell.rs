@@ -45,6 +45,7 @@ pub struct Shell {
     layout: ShellLayout,
     palette: Palette,
     selected: [Option<Hit>; 3],
+    dock_radius: u32,
 }
 
 impl Shell {
@@ -57,6 +58,7 @@ impl Shell {
                 selection.status.map(Hit::Status),
                 selection.menu.map(Hit::MenuItem),
             ],
+            dock_radius: 0,
         };
         for hit in shell.selected.into_iter().flatten() {
             shell.slot(hit).ok_or(Error::Unavailable(hit))?;
@@ -66,6 +68,11 @@ impl Shell {
 
     pub fn layout(&self) -> &ShellLayout {
         &self.layout
+    }
+
+    pub fn with_dock_radius(mut self, radius: u32) -> Self {
+        self.dock_radius = radius;
+        self
     }
 
     pub(super) fn chrome(&self) -> impl Iterator<Item = Rect> {
@@ -101,7 +108,12 @@ impl Shell {
     pub(super) fn paint(&self, target: &mut SurfaceMut<'_>, area: Coverage, items: &[Art<'_>]) {
         fill_clipped(target, area, self.layout.panel(), self.palette.panel);
         if let Some(dock) = self.layout.dock() {
-            fill_clipped(target, area, dock, self.palette.dock);
+            target.fill_rounded(
+                as_rect(dock),
+                self.dock_radius,
+                self.palette.dock,
+                as_rect(area),
+            );
         }
         self.paint_items(target, area, items, false);
         if let Some(menu) = self.layout.popup() {

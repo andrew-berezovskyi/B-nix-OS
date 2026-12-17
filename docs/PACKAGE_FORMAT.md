@@ -74,6 +74,10 @@ The [offline check scheduler](coordination/agents/04-m7-check-schedule.md) accep
 
 The [separate presentation format](coordination/agents/04-m7-presentation.md) binds release notes and screenshot metadata to the authenticated package ID, version and channel. Screenshot dimensions, content hash and size are declarations to be checked by the asset loader before rendering. The host Store command reads manifest metadata from explicit local inputs and labels the resulting preview as offline.
 
+Use the [immutable catalog snapshot adapter](coordination/agents/04-m7-catalog-snapshot.md) to expose plan steps as borrowed release references. A selection or validated plan stays tied to its original catalog and installed scope. The adapter accepts authentication as a caller prerequisite.
+
+The [package transaction state model](coordination/agents/04-m7-package-transaction.md) binds receipts to a nonreused operation and phase. An uncertain commit moves to explicit reconciliation before commit or rollback is acknowledged. Service adapters own receipt authentication, replay-safe work, durable state and proof of actual activation.
+
 ## Verification
 
 Using the pinned toolchain, run `cargo test --locked -p bnix-package`, `cargo clippy --locked -p bnix-package --all-targets -- -D warnings` and `cargo build --locked -p bnix-package --target x86_64-unknown-none`. These checks exercise metadata only. Native package installation and the M7 acceptance matrix remain open.

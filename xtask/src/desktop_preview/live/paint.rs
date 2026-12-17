@@ -1,0 +1,815 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bnix_render::{
+    Layout, PixelFormat, Rect, Surface, SurfaceMut,
+    desktop_art::{Icon, paint_icon},
+    presentation::{OutputBuffer, OutputFormat},
+    scene::{Layer, shell},
+    window_chrome::{self, TITLEBAR_HEIGHT, Titlebar},
+    window_stack::Window,
+};
+use bnix_text_layout::Face;
+use bnix_ui_theme::{
+    Color, Mode, Theme,
+    controls::{Control, Interaction},
+    tokens,
+};
+
+use super::{App, Command, HEIGHT, Overlay, Session, Target, WIDTH, app_from_id, failure};
+use crate::desktop_preview::{Paint, Profile, rgb};
+
+const WALL_WIDTH: usize = 640;
+const WALL_HEIGHT: usize = 360;
+const WALL_BYTES: usize = WALL_WIDTH * WALL_HEIGHT * 3;
+const LIGHT: &[u8; WALL_BYTES] = include_bytes!("../../../../assets/wallpapers/host/light.rgb");
+const DARK: &[u8; WALL_BYTES] = include_bytes!("../../../../assets/wallpapers/host/dark.rgb");
+const LEAF: &[u8; 4096] = include_bytes!("../../../../assets/wallpapers/host/leaf.alpha");
+
+pub(super) struct Renderer {
+    inter: Face,
+    mono: Face,
+    scratch: Vec<u8>,
+    packed: Vec<u8>,
+    wallpaper: Option<(Mode, Vec<u8>)>,
+}
+
+impl Renderer {
+    pub(super) fn new() -> crate::Result<Self> {
+        Ok(Self {
+            inter: Face::from_bytes(include_bytes!("../../../../assets/fonts/Inter-Regular.ttf"))
+                .map_err(failure)?,
+            mono: Face::from_bytes(include_bytes!(
+                "../../../../assets/fonts/JetBrainsMono-Regular.ttf"
+            ))
+            .map_err(failure)?,
+            scratch: vec![0; WIDTH as usize * HEIGHT as usize * 4],
+            packed: vec![0; WIDTH as usize * HEIGHT as usize * 4],
+            wallpaper: None,
+        })
+    }
+
+    pub(super) fn installer_panel(
+        &mut self,
+        mode: Mode,
+        draw: impl FnOnce(&mut Ui<'_, '_>) -> crate::Result,
+    ) -> crate::Result<&[u8]> {
+        let profile = Profile {
+            name: "installer",
+            mode,
+            uk: false,
+            scale: 2,
+        };
+        let theme = mode.theme();
+        let image = Layout::new(WIDTH, HEIGHT, WIDTH as usize * 4, PixelFormat::Rgba8888)
+            .map_err(failure)?;
+        let mut surface = SurfaceMut::new(image, &mut self.scratch).map_err(failure)?;
+        let full = rect(0, 0, WIDTH, HEIGHT);
+        let frame = rect(268, 86, 744, 548);
+        let interior = rect(269, 87, 742, 546);
+        surface.fill_rounded(full, 0, rgb(theme.background), full);
+        surface.fill_rounded(frame, 20, rgb(theme.border), full);
+        surface.fill_rounded(interior, 19, rgb(theme.elevated), full);
+        let mut ui = Ui {
+            painter: Paint {
+                surface: &mut surface,
+                profile: &profile,
+            },
+            inter: &mut self.inter,
+            mono: &mut self.mono,
+            origin: (304, 115),
+            actions: &mut Vec::new(),
+        };
+        ui.leaf(ui.bounds(0, 0, 43, 43), theme.text)?;
+        ui.text("B-nix OS Setup", 60, 8, 590, tokens::HEADING, theme.text)?;
+        ui.origin.1 += 86;
+        draw(&mut ui)?;
+        Ok(&self.scratch)
+    }
+
+    pub(super) fn frame(&mut self, session: &mut Session) -> crate::Result<&[u8]> {
+        let theme = session.mode.theme();
+        let profile = Profile {
+            name: "host session",
+            mode: session.mode,
+            uk: session.uk,
+            scale: 2,
+        };
+        let focused = session.active();
+        let windows: Vec<_> = session
+            .scene
+            .windows()
+            .windows()
+            .iter()
+            .copied()
+            .filter(|window| window.visible)
+            .collect();
+        let mut frames = Vec::with_capacity(windows.len());
+        for window in windows {
+            let app = session
+                .app_for(window.id)
+                .expect("only host application windows");
+            frames.push(self.window_frame(session, &profile, window, app, focused == Some(app))?);
+        }
+        let layers: Vec<_> = frames
+            .iter()
+            .map(|frame| {
+                Surface::new(frame.layout, &frame.pixels).map(|surface| Layer {
+                    window: frame.window.id,
+                    surface,
+                })
+            })
+            .collect::<Result<_, _>>()
+            .map_err(failure)?;
+        if session.mode != Mode::HighContrast
+            && self.wallpaper.as_ref().map(|wall| wall.0) != Some(session.mode)
+        {
+            let source = if session.mode == Mode::Light {
+                LIGHT
+            } else {
+                DARK
+            };
+            self.wallpaper = Some((session.mode, upsample(source)));
+        }
+        let backdrop = self
+            .wallpaper
+            .as_ref()
+            .filter(|wall| wall.0 == session.mode)
+            .map(|wall| Surface::new(session.layout, &wall.1))
+            .transpose()
+            .map_err(failure)?;
+        let chrome = Session::shell_layout()?;
+        let dock_slots = App::ALL.map(|app| {
+            chrome
+                .dock_app(app.offset() as u8)
+                .expect("four dock slots")
+        });
+        let shell = shell::Shell::new(
+            chrome,
+            shell::Palette {
+                panel: rgb(theme.elevated),
+                dock: rgb(theme.elevated),
+                menu: rgb(theme.elevated),
+                selected: rgb(theme.selection.background),
+            },
+            shell::Selection::default(),
+        )
+        .map_err(failure)?
+        .with_dock_radius(13);
+        session.scene.set_background(rgb(theme.background));
+        session.scene.set_shell(Some(shell)).map_err(failure)?;
+        // A host frame is requested only after input. Window buffers currently
+        // repaint as a batch so Toolkit and shell state share the same revision.
+        session.scene.invalidate_output();
+        let mut surface = SurfaceMut::new(session.layout, &mut self.scratch).map_err(failure)?;
+        let format = OutputFormat::rgb(0, 8, 16).map_err(failure)?;
+        let mut output =
+            OutputBuffer::new(WIDTH, HEIGHT, WIDTH as usize * 4, format, &mut self.packed)
+                .map_err(failure)?;
+        session
+            .scene
+            .repaint_with_backdrop(&layers, None, &[], backdrop, &mut surface, &mut output)
+            .map_err(failure)?;
+        let mut ui = Ui {
+            painter: Paint {
+                surface: &mut surface,
+                profile: &profile,
+            },
+            inter: &mut self.inter,
+            mono: &mut self.mono,
+            origin: (0, 0),
+            actions: &mut Vec::new(),
+        };
+        ui.leaf(rect(10, 6, 24, 24), theme.text)?;
+        ui.text(
+            focused.map_or("B-nix Desktop", |app| app.title(session.uk)),
+            44,
+            9,
+            240,
+            tokens::BUTTON,
+            theme.text,
+        )?;
+        ui.text(
+            "Host preview",
+            584,
+            10,
+            125,
+            tokens::CAPTION,
+            theme.secondary_text,
+        )?;
+        ui.text("Notifications", 1046, 10, 104, tokens::CAPTION, theme.text)?;
+        ui.text("Controls", 1164, 10, 108, tokens::CAPTION, theme.text)?;
+        if session.clock.is_some() {
+            ui.text(
+                &format!("{} UTC", utc_clock(true)),
+                947,
+                10,
+                86,
+                tokens::CAPTION,
+                theme.secondary_text,
+            )?;
+        }
+        for (app, slot) in App::ALL.into_iter().zip(dock_slots) {
+            let accent = focused == Some(app);
+            let color = if accent {
+                theme.selection.foreground
+            } else {
+                theme.text
+            };
+            if accent {
+                let active = rect(slot.x + 2, slot.y + 1, slot.width - 4, slot.height - 2);
+                ui.painter.surface.fill_rounded(
+                    active,
+                    10,
+                    rgb(theme.selection.background),
+                    active,
+                );
+            }
+            ui.icon(app, slot.x + 6, slot.y + 4)?;
+            if session.windows[app.offset()].is_some() {
+                let dot = rect(slot.x + 20, slot.y + 39, 4, 3);
+                ui.painter.surface.fill_rounded(dot, 1, rgb(color), dot);
+            }
+        }
+        session.overlay_map.clear();
+        if let Some(overlay) = session.overlay {
+            draw_overlay(&mut ui, session, overlay)?;
+        }
+        Ok(&self.scratch)
+    }
+
+    fn window_frame(
+        &mut self,
+        session: &mut Session,
+        profile: &Profile,
+        window: Window,
+        app: App,
+        focused: bool,
+    ) -> crate::Result<Frame> {
+        let (width, height) = (window.bounds.width, window.bounds.height);
+        let layout = Layout::new(width, height, width as usize * 4, PixelFormat::Rgba8888)
+            .map_err(failure)?;
+        let mut pixels = vec![0; layout.required_bytes()];
+        let mut surface = SurfaceMut::new(layout, &mut pixels).map_err(failure)?;
+        let theme = profile.mode.theme();
+        let whole = rect(0, 0, width, height);
+        let inner = rect(1, 1, width - 2, height - 2);
+        surface.fill_rounded(whole, 16, rgb(theme.border), whole);
+        surface.fill_rounded(inner, 15, rgb(theme.elevated), whole);
+        let cap = rect(1, 1, width - 2, TITLEBAR_HEIGHT + 16);
+        let title_clip = rect(0, 0, width, TITLEBAR_HEIGHT);
+        let header = if focused {
+            theme.secondary_background
+        } else {
+            theme.elevated
+        };
+        surface.fill_rounded(cap, 15, rgb(header), title_clip);
+        let line = rect(1, TITLEBAR_HEIGHT - 1, width - 2, 1);
+        surface.fill_rounded(line, 0, rgb(theme.border), whole);
+        if session.windows[app.offset()].is_some_and(|record| record.floating.is_none()) {
+            for i in 0..3 {
+                let grip = rect(width - 14 + i * 3, height - 7 - i * 2, 2, 2);
+                surface.fill_rounded(grip, 1, rgb(theme.secondary_text), whole);
+            }
+        }
+        let title = Titlebar::new(
+            width,
+            TITLEBAR_HEIGHT,
+            session.side,
+            session.windows[app.offset()].is_some_and(|record| record.floating.is_some()),
+        )
+        .map_err(failure)?;
+        let actions = &mut session.action_maps[app.offset()];
+        actions.clear();
+        let mut ui = Ui {
+            painter: Paint {
+                surface: &mut surface,
+                profile,
+            },
+            inter: &mut self.inter,
+            mono: &mut self.mono,
+            origin: (0, 0),
+            actions,
+        };
+        let label_start = if session.side == window_chrome::Side::Left {
+            112
+        } else {
+            16
+        };
+        ui.text(
+            app.title(session.uk),
+            label_start,
+            9,
+            width - 148,
+            tokens::BUTTON,
+            theme.text,
+        )?;
+        for button in title.buttons() {
+            let (symbol, color) = match button.control {
+                window_chrome::Control::Close => ("x", theme.destructive),
+                window_chrome::Control::Minimize => ("-", theme.secondary_text),
+                window_chrome::Control::Maximize => ("+", theme.text),
+                window_chrome::Control::Restore => ("=", theme.text),
+            };
+            let background = rect(button.bounds.x + 4, 7, 24, 22);
+            ui.painter
+                .surface
+                .fill_rounded(background, 6, rgb(theme.secondary_background), whole);
+            ui.text(symbol, button.bounds.x + 12, 9, 16, tokens::BUTTON, color)?;
+        }
+        ui.origin = (20, TITLEBAR_HEIGHT + 15);
+        session.apps.draw(app, &mut ui)?;
+        Ok(Frame {
+            window,
+            layout,
+            pixels,
+        })
+    }
+}
+
+struct Frame {
+    window: Window,
+    layout: Layout,
+    pixels: Vec<u8>,
+}
+
+pub(super) struct Ui<'a, 'b> {
+    painter: Paint<'a, 'b>,
+    inter: &'a mut Face,
+    mono: &'a mut Face,
+    origin: (u32, u32),
+    actions: &'a mut Vec<Target<u8>>,
+}
+
+impl Ui<'_, '_> {
+    pub(super) fn theme(&self) -> Theme {
+        self.painter.profile.mode.theme()
+    }
+
+    pub(super) fn locale_uk(&self) -> bool {
+        self.painter.profile.uk
+    }
+
+    fn bounds(&self, x: u32, y: u32, w: u32, h: u32) -> Rect {
+        rect(self.origin.0 + x, self.origin.1 + y, w, h)
+    }
+
+    pub(super) fn text(
+        &mut self,
+        text: &str,
+        x: u32,
+        y: u32,
+        w: u32,
+        style: tokens::TextStyle,
+        color: Color,
+    ) -> crate::Result {
+        let bounds = self.bounds(x, y, w, style.line_height);
+        let face = match style.face {
+            tokens::Typeface::Inter => &mut self.inter,
+            tokens::Typeface::JetBrainsMono => &mut self.mono,
+        };
+        let printable = text
+            .chars()
+            .map(|character| {
+                if face.supports(character) {
+                    character
+                } else {
+                    '?'
+                }
+            })
+            .collect::<String>();
+        self.painter
+            .paint_text(face, &printable, bounds, style, color)?;
+        Ok(())
+    }
+
+    pub(super) fn field(&mut self, value: &str, x: u32, y: u32, w: u32) -> crate::Result {
+        let bounds = self.bounds(x, y, w, 34);
+        let theme = self.theme();
+        self.painter.control(
+            Control::TextField { invalid: false },
+            bounds,
+            theme,
+            Interaction::Rest,
+            false,
+        );
+        self.text(value, x + 10, y + 7, w - 20, tokens::BODY, theme.text)
+    }
+
+    pub(super) fn button(
+        &mut self,
+        caption: &str,
+        x: u32,
+        y: u32,
+        w: u32,
+        action: u8,
+        selected: bool,
+    ) -> crate::Result {
+        let bounds = self.control(caption, x, y, w, selected)?;
+        self.actions.push(Target { bounds, action });
+        Ok(())
+    }
+
+    fn control(
+        &mut self,
+        caption: &str,
+        x: u32,
+        y: u32,
+        w: u32,
+        selected: bool,
+    ) -> crate::Result<Rect> {
+        let bounds = self.bounds(x, y, w, 34);
+        let theme = self.theme();
+        self.painter.control(
+            Control::Button { primary: selected },
+            bounds,
+            theme,
+            Interaction::Rest,
+            false,
+        );
+        self.text(
+            caption,
+            x + 10,
+            y + 7,
+            w - 20,
+            tokens::BUTTON,
+            if selected {
+                theme.accent.foreground
+            } else {
+                theme.text
+            },
+        )?;
+        Ok(bounds)
+    }
+
+    fn leaf(&mut self, destination: Rect, color: Color) -> crate::Result {
+        let mut pixels = vec![0; destination.width as usize * destination.height as usize * 4];
+        for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (
+                index % destination.width as usize,
+                index / destination.width as usize,
+            );
+            let alpha = LEAF
+                [y * 64 / destination.height as usize * 64 + x * 64 / destination.width as usize];
+            let [r, g, b] =
+                rgb(color).map(|channel| (u16::from(channel) * u16::from(alpha) / 255) as u8);
+            *pixel = [r, g, b, alpha];
+        }
+        let layout = Layout::new(
+            destination.width,
+            destination.height,
+            destination.width as usize * 4,
+            PixelFormat::Rgba8888,
+        )
+        .map_err(failure)?;
+        self.painter.surface.composite_over(
+            Surface::new(layout, &pixels).map_err(failure)?,
+            destination.x,
+            destination.y,
+            destination,
+        );
+        Ok(())
+    }
+
+    fn icon(&mut self, app: App, x: u32, y: u32) -> crate::Result {
+        let icon = match app {
+            App::Files => Icon::Files,
+            App::Terminal => Icon::Terminal,
+            App::Settings => Icon::Settings,
+            App::Store => Icon::Store,
+        };
+        paint_icon(self.painter.surface, icon, (x as i32, y as i32), 32).map_err(failure)?;
+        Ok(())
+    }
+}
+
+pub(super) fn overlay_rect(overlay: Overlay) -> Rect {
+    match overlay {
+        Overlay::Launcher => rect(16, 49, 408, 306),
+        Overlay::Controls | Overlay::Notifications => rect(862, 49, 402, 376),
+        Overlay::Welcome | Overlay::Lock => rect(396, 101, 488, 476),
+    }
+}
+
+fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) -> crate::Result {
+    let theme = ui.theme();
+    let bounds = overlay_rect(overlay);
+    if let Some(opened) = session.overlay_opened.filter(|_| !session.reduced) {
+        let progress = opened.elapsed().as_millis().min(120) as u32;
+        let lift = ((120 - progress) * 8 / 120) as i32;
+        if lift != 0 {
+            let shadow = Rect {
+                y: bounds.y + lift,
+                ..bounds
+            };
+            ui.painter
+                .surface
+                .fill_rounded(shadow, 18, rgb(theme.border), shadow);
+        }
+    }
+    if matches!(overlay, Overlay::Welcome | Overlay::Lock) {
+        // Cover application surfaces during the host-only lock/welcome presentation.
+        let full = rect(0, 36, WIDTH, HEIGHT - 36);
+        ui.painter
+            .surface
+            .fill_rounded(full, 0, rgb(theme.background), full);
+    }
+    ui.painter
+        .surface
+        .fill_rounded(bounds, 17, rgb(theme.border), bounds);
+    ui.painter.surface.fill_rounded(
+        Rect {
+            x: bounds.x + 1,
+            y: bounds.y + 1,
+            width: bounds.width - 2,
+            height: bounds.height - 2,
+        },
+        16,
+        rgb(theme.elevated),
+        bounds,
+    );
+    ui.origin = (bounds.x as u32 + 20, bounds.y as u32 + 18);
+    let heading = match overlay {
+        Overlay::Launcher => "Applications",
+        Overlay::Controls => "Control Center",
+        Overlay::Notifications => "Notification Center",
+        Overlay::Welcome => "Welcome to B-nix Desktop",
+        Overlay::Lock => "Preview locked",
+    };
+    ui.text(
+        heading,
+        0,
+        0,
+        bounds.width - 40,
+        tokens::HEADING,
+        theme.text,
+    )?;
+    let button = |ui: &mut Ui<'_, '_>,
+                  controls: &mut Vec<Target<Command>>,
+                  caption: &str,
+                  row: u32,
+                  command,
+                  active|
+     -> crate::Result {
+        let bounds = ui.control(caption, 0, row, bounds.width - 40, active)?;
+        controls.push(Target {
+            bounds,
+            action: command,
+        });
+        Ok(())
+    };
+    match overlay {
+        Overlay::Launcher => {
+            let catalogue = session.catalogue();
+            let launcher = session.launcher(&catalogue);
+            ui.field(
+                if session.query.is_empty() {
+                    "Search applications"
+                } else {
+                    &session.query
+                },
+                0,
+                42,
+                368,
+            )?;
+            let apps: Vec<_> = launcher
+                .results()
+                .filter_map(|item| app_from_id(item.id))
+                .collect();
+            let selected = launcher.selected();
+            for (index, app) in apps.into_iter().enumerate() {
+                button(
+                    ui,
+                    &mut session.overlay_map,
+                    app.title(session.uk),
+                    90 + index as u32 * 42,
+                    Command::Open(app),
+                    selected == Some(app.launcher_id()),
+                )?;
+            }
+            if launcher.results().len() == 0 {
+                ui.text(
+                    "No matching applications",
+                    0,
+                    103,
+                    350,
+                    tokens::BODY,
+                    theme.secondary_text,
+                )?;
+            }
+        }
+        Overlay::Controls => {
+            let items = [
+                (
+                    "Light appearance",
+                    Command::Theme(Mode::Light),
+                    session.mode == Mode::Light,
+                ),
+                (
+                    "Dark appearance",
+                    Command::Theme(Mode::Dark),
+                    session.mode == Mode::Dark,
+                ),
+                (
+                    "High contrast",
+                    Command::Theme(Mode::HighContrast),
+                    session.mode == Mode::HighContrast,
+                ),
+                (
+                    "Alternate window controls",
+                    Command::Side,
+                    session.side == window_chrome::Side::Left,
+                ),
+                ("Reduced Motion", Command::Motion, session.reduced),
+                ("Welcome", Command::Overlay(Overlay::Welcome), false),
+                ("Lock host preview", Command::Overlay(Overlay::Lock), false),
+            ];
+            for (index, (label, command, selected)) in items.into_iter().enumerate() {
+                button(
+                    ui,
+                    &mut session.overlay_map,
+                    label,
+                    45 + index as u32 * 42,
+                    command,
+                    selected,
+                )?;
+            }
+        }
+        Overlay::Notifications => {
+            if session.notices.is_empty() {
+                ui.text(
+                    "No preview session notifications",
+                    0,
+                    54,
+                    360,
+                    tokens::BODY,
+                    theme.secondary_text,
+                )?;
+            }
+            for (index, notice) in session.notices.iter().rev().enumerate() {
+                ui.text(
+                    notice,
+                    0,
+                    54 + index as u32 * 36,
+                    360,
+                    tokens::BODY,
+                    theme.text,
+                )?;
+            }
+            button(
+                ui,
+                &mut session.overlay_map,
+                "Clear session notifications",
+                287,
+                Command::ClearNotices,
+                false,
+            )?;
+        }
+        Overlay::Welcome | Overlay::Lock => {
+            if overlay == Overlay::Welcome {
+                ui.leaf(ui.bounds(168, 57, 112, 112), theme.text)?;
+                ui.text(
+                    "Choose how to explore this host session.",
+                    0,
+                    182,
+                    430,
+                    tokens::BODY,
+                    theme.secondary_text,
+                )?;
+                button(
+                    ui,
+                    &mut session.overlay_map,
+                    "Switch between English and Ukrainian",
+                    232,
+                    Command::Locale,
+                    session.uk,
+                )?;
+                button(
+                    ui,
+                    &mut session.overlay_map,
+                    if session.mode == Mode::Dark {
+                        "Light appearance"
+                    } else {
+                        "Dark appearance"
+                    },
+                    274,
+                    Command::Theme(if session.mode == Mode::Dark {
+                        Mode::Light
+                    } else {
+                        Mode::Dark
+                    }),
+                    false,
+                )?;
+                button(
+                    ui,
+                    &mut session.overlay_map,
+                    "Reduced Motion",
+                    316,
+                    Command::Motion,
+                    session.reduced,
+                )?;
+                button(
+                    ui,
+                    &mut session.overlay_map,
+                    "Enter host preview",
+                    390,
+                    Command::Dismiss,
+                    true,
+                )?;
+            } else {
+                ui.leaf(ui.bounds(185, 58, 78, 78), theme.text)?;
+                let clock_style = tokens::TextStyle {
+                    size: 58,
+                    line_height: 69,
+                    ..tokens::HEADING
+                };
+                ui.text(
+                    &utc_clock(session.clock.is_some()),
+                    139,
+                    151,
+                    230,
+                    clock_style,
+                    theme.text,
+                )?;
+                ui.text(
+                    if session.clock.is_some() {
+                        "UTC · Host preview"
+                    } else {
+                        "UTC · Sample clock"
+                    },
+                    166,
+                    232,
+                    220,
+                    tokens::BODY,
+                    theme.secondary_text,
+                )?;
+                ui.text(
+                    "The lock view hides all application content.",
+                    0,
+                    290,
+                    440,
+                    tokens::BODY,
+                    theme.secondary_text,
+                )?;
+                ui.text(
+                    "Resume returns to the same host preview session.",
+                    0,
+                    318,
+                    440,
+                    tokens::CAPTION,
+                    theme.secondary_text,
+                )?;
+                button(
+                    ui,
+                    &mut session.overlay_map,
+                    "Resume host preview",
+                    372,
+                    Command::Dismiss,
+                    true,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn utc_clock(live: bool) -> String {
+    if !live {
+        return "09:41".into();
+    }
+    let minutes = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 60;
+    format!("{:02}:{:02}", minutes / 60 % 24, minutes % 60)
+}
+
+fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
+    Rect {
+        x: x as i32,
+        y: y as i32,
+        width,
+        height,
+    }
+}
+
+fn upsample(rgb: &[u8; WALL_BYTES]) -> Vec<u8> {
+    let mut rgba = vec![255; WIDTH as usize * HEIGHT as usize * 4];
+    for (y, row) in rgba.chunks_exact_mut(WIDTH as usize * 4).enumerate() {
+        let (row_index, fraction_y) = (y / 2, (y % 2) as u32);
+        let next_row = (row_index + 1).min(WALL_HEIGHT - 1);
+        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (column, fraction_x) = (x / 2, (x % 2) as u32);
+            let next_column = (column + 1).min(WALL_WIDTH - 1);
+            for (channel, value) in pixel[..3].iter_mut().enumerate() {
+                let at = |r, c| u32::from(rgb[(r * WALL_WIDTH + c) * 3 + channel]);
+                let north = at(row_index, column) * (2 - fraction_x)
+                    + at(row_index, next_column) * fraction_x;
+                let south = at(next_row, column) * (2 - fraction_x)
+                    + at(next_row, next_column) * fraction_x;
+                *value = ((north * (2 - fraction_y) + south * fraction_y) / 4) as u8;
+            }
+        }
+    }
+    rgba
+}

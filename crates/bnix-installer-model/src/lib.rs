@@ -214,6 +214,9 @@ impl<'a> Model<'a> {
     pub const fn fixture(&self) -> Option<Fixture> {
         self.fixture
     }
+    pub const fn components(&self) -> Option<Components> {
+        self.components
+    }
     pub const fn plan(&self) -> Option<Plan<'a>> {
         self.plan
     }

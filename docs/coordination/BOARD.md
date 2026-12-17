@@ -141,3 +141,19 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | P-705 | 04 / 06 | VERIFIED COMPONENT | Final installed graph, reverse dependencies and same-scope path collisions at `f9205ca`. Native transactional snapshot binding remains open. |
 | D-528 | 03 | VERIFIED COMPONENT | Normalized Hybrid contour stages and explicit readiness at `8f3d6eb`. Approved artwork binding remains open. |
 | A-526 | 05 | VERIFIED COMPONENT | Localized search links four implemented control routes to the existing Settings panel at `b5160f7`. System service gating remains explicit. |
+
+## Parallel M5, M7, M8 and M10 queue
+
+| ID | Owner | Priority | Dependencies | Writable scope | Deliverable and acceptance |
+| --- | --- | --- | --- | --- | --- |
+| I-508 | 01 | P0 | M5 renderer, Toolkit, application models | xtask desktop preview, renderer backdrop, CI and evidence | Run and capture the same Rust software compositor from a loopback viewer. Verify window input, theme changes and deterministic captures. |
+| A-527/A-528 | 05 | P0 | Files listing, terminal model, preferences, package catalog | Host preview application views and Apps handoff | Four usable fixture-backed panels, Store details and applied Settings state. Test browser interaction and verify preview status labels. |
+| D-529 | 03 | P0 | Silver Birch and renderer surfaces | Renderer artwork module and Desktop handoff | Original Files, Terminal, Settings, Store and pointer artwork with size, clipping and contrast tests. |
+| Q-663/Q-664 | 06 | P0 | I-508 release command | Desktop QA harness and QA handoff | Independently replay launch, input rejection, drag, lock, resume and theme changes. Verify rendered PNGs. |
+| P-706 | 04 | P1 | M7 authenticated input contract and graph validation | Package snapshot binding module and Platform handoff | Bind exposed plan actions to original catalog and installed snapshot. Verify alternate catalog, scope, channel and final-graph cases. |
+| P-801 | 04 | P1 | M8 independent planning only | Installer model crate and scoped handoff | Typed screens, checked fixture identity and confirmation, Live mode, Back and cancel outcomes. Verify no plan after Live mode or cancel. |
+| I-801 | 01 | P1 | P-801 and M5 shared Toolkit/renderer | Installer preview adapter, asset registry and tests | Render review and results from real installer model transitions. Mark fixture-only planning and exercise both themes. |
+| S-1001 | 05 | P2 | Checked x86-64 static ABI and M7 manifest format | SDK source, examples and SDK handoff | Build a genuine ELF64 developer sample and generate and validate a package manifest using existing parsers. |
+| I-509 | 01/03/05 | P0 | I-508 and available portable models | Preview/application views and capability adapters | Cover Snap, workspaces, overview and more native-app views, then carry the same components into the Ring 3 compositor after provider gates. |
+| P-707 | 04 | P1 | P-706 catalogue binding | Package transaction model and tests | Verified component at `46d8bcd`. Typed commit/rollback receipts and uncertain-commit reconciliation. Authorization and actual storage remain service tasks. |
+| S-1002 | 05 | P2 | Toolkit controls and software renderer | SDK UI example | Verified host example at `27607b7`. Renders reference pixels for three theme profiles from the shared Toolkit. |

@@ -174,6 +174,19 @@ impl Scene {
         scratch: &mut SurfaceMut<'_>,
         output: &mut OutputBuffer<'_>,
     ) -> Result<(), SceneError> {
+        self.repaint_with_backdrop(layers, cursor_frame, art, None, scratch, output)
+    }
+
+    /// Composite an optional output-sized backdrop below window layers.
+    pub fn repaint_with_backdrop(
+        &mut self,
+        layers: &[Layer<'_>],
+        cursor_frame: Option<Surface<'_>>,
+        art: &[shell::Art<'_>],
+        backdrop: Option<Surface<'_>>,
+        scratch: &mut SurfaceMut<'_>,
+        output: &mut OutputBuffer<'_>,
+    ) -> Result<(), SceneError> {
         if let Some(shell) = &self.shell {
             shell.validate_art(art).map_err(SceneError::Shell)?;
         } else if !art.is_empty() {
@@ -192,6 +205,8 @@ impl Scene {
         let output_extent = self.stack.output_extent();
         if output_extent != (scratch.layout.width, scratch.layout.height)
             || output_extent != output.extent()
+            || backdrop
+                .is_some_and(|image| output_extent != (image.layout.width, image.layout.height))
         {
             return Err(SceneError::OutputGeometry);
         }
@@ -231,6 +246,9 @@ impl Scene {
                 width: damage.width,
                 height: damage.height,
             };
+            if let Some(backdrop) = backdrop {
+                scratch.composite_over(backdrop, 0, 0, clip);
+            }
             for (window, frame) in ordered.clone() {
                 if window.visible {
                     let frame = *frame.expect("visible layer belongs to the verified frame set");

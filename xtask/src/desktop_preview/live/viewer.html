@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>B-nix Desktop Host Preview</title>
+    <link rel="stylesheet" href="/viewer.css">
+    <script src="/viewer.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <div class="toolbar">
+        <strong>B-nix Desktop Host Preview</strong>
+        <button id="launcher">Applications</button>
+        <button id="controls">Control Center</button>
+        <a href="/frame.png" download="bnix-desktop-host.png">Save frame</a>
+      </div>
+      <img id="desktop" width="1280" height="720" tabindex="0" draggable="false"
+        alt="Interactive software-rendered B-nix Desktop host session">
+      <output id="status" aria-live="polite">Click the desktop to send keyboard input. F2 opens Applications and F4 opens Control Center.</output>
+    </main>
+  </body>
+</html>

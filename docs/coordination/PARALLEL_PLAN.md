@@ -2,7 +2,7 @@
 
 The owner's six-role assignment supersedes the original four-role roster and concurrency policy. [The original execution plan](EXECUTION_PLAN.md) preserves the approved M3–M9 direction and Appendix A. [The M5 specification](../M5_DESKTOP_SPEC.md) and [master acceptance gates](../SPEC.md) continue to govern delivery.
 
-The active owner-directed cycle pauses Role 02 and low-level platform implementation and runs independent M5 and M7 work. Role 03 owns the software shell and windows, Role 04 owns offline package metadata and policy, and Role 05 owns Toolkit controls and the Store view model. Role 06 independently verifies components and previews. The lead serializes shared workspace, packaging and CI changes. Native milestone gates still apply.
+The [owner-approved M5/M7/M8/M10 plan](M5_M7_M8_M10_PARALLEL_DEVELOPMENT.md) pauses Role 02 implementation and low-level platform changes in this cycle. Role 03 owns shell and compositor components, Role 04 owns offline package policy and installer planning, Role 05 owns Toolkit, app views and the SDK scaffold, and Role 06 verifies the integrated artifacts independently. The lead serializes shared workspace, packaging and CI changes. Native milestone gates still apply.
 
 | Role | Exclusive responsibility | Work available before downstream gates |
 | --- | --- | --- |

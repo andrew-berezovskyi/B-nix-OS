@@ -42,6 +42,15 @@ jobs:
           python3 tools/qa/store-preview-test.py target/release/xtask --evidence target/bnix/store-preview
           python3 assets/wallpapers/export_liquid_silver.py --size preview --output target/bnix/liquid-silver-preview
           python3 assets/wallpapers/verify_liquid_silver.py --size preview --input target/bnix/liquid-silver-preview
+          python3 -B assets/wallpapers/export_host_assets.py
+          git diff --exit-code -- assets/wallpapers/host
+          python3 tools/qa/desktop-live-test.py target/release/xtask
+          cargo run --locked --release -p xtask -- desktop-capture target/bnix/desktop-session
+          cargo run --locked --release -p xtask -- installer-preview target/bnix/installer-preview
+      - name: Build and validate the native Rust SDK example
+        run: |
+          bash sdk/rust-cli/stage.sh
+          cargo test --locked --offline --manifest-path sdk/ui-components/Cargo.toml --target-dir target/sdk-ui-components
       - name: Verify inputs and rebuild UEFI image
         run: |
           cargo xtask fetch
@@ -90,6 +99,8 @@ jobs:
             target/bnix/desktop-preview/*.png
             target/bnix/store-preview/*.png
             target/bnix/liquid-silver-preview/*.png
+            target/bnix/desktop-session/*.png
+            target/bnix/installer-preview/*.png
             target/bnix/normal/bnix.iso
             target/bnix/normal/initramfs.bnix
             target/bnix/normal/cargo/x86_64-unknown-none/release/bnix-kernel

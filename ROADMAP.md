@@ -19,6 +19,8 @@ M0 through M3 are verified in QEMU. M4 includes hardware AP ELF execution, range
 
 The current cycle temporarily pauses low-level implementation and prepares independent M5 desktop and M7 package components. See the [desktop and packages handoff](docs/RESUME_HIGH_LEVEL.md) for component evidence and remaining native dependencies.
 
+The [owner's parallel development plan](docs/coordination/M5_M7_M8_M10_PARALLEL_DEVELOPMENT.md) adds independent M8 installer planning and [M10 SDK work](sdk/README.md) to this cycle. Native milestones keep their acceptance order.
+
 [Status and evidence](docs/STATUS.md) · [Acceptance criteria](docs/SPEC.md)
 
 [Six-role development plan](docs/coordination/PARALLEL_PLAN.md) · [Parallel task board](docs/coordination/BOARD.md) · [Integration record](docs/coordination/INTEGRATION.md)
