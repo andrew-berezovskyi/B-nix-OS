@@ -64,6 +64,8 @@ Each file consumes exactly its declared byte length. A zero-length data file con
 
 `bnix_package::archive::Archive` exposes the exact borrowed manifest for catalogue verification and the exact borrowed file slices for `payload::verify`. Use `Archive::stage` with a caller-owned slice of `StagedFile` descriptors when passing the payload to that verifier. Structural parsing provides no proof of authenticity. The caller authenticates the manifest and verifies every payload digest with trusted providers against the same immutable bytes before any use. No archive extraction, persistent staging, or installation is performed by the reader.
 
+`bnix_package::archive::encode` writes the canonical frame into a caller-owned byte buffer. The writer parses the supplied original manifest and checks exact staged paths, lengths, and SHA-256 digests with the supplied provider before making any changes to the output. The returned byte count identifies the archive prefix. Failed validation and insufficient capacity leave the buffer untouched.
+
 ## Offline dependency planning
 
 The resolver takes a catalog sorted by package ID and numeric version, explicit roots sorted by ID, a sorted snapshot of installed versions, and the current OS version. It accepts up to 128 catalog entries, 32 roots, 128 installed packages, and a traversal depth of 32. Each requested dependency must resolve to one exact catalog version. Multiple requested versions of one package, cycles, missing entries, unmet minimum OS versions, and downgrades fail the plan. Identical shared dependencies produce one step.

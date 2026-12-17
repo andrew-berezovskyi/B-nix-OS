@@ -69,11 +69,11 @@ impl<'a> VerifiedPayload<'a> {
 /// Verify a strictly path-sorted staged snapshot with a trusted SHA-256 provider.
 /// The caller authenticates the manifest and seals the staged bytes and their
 /// backing storage for the full verification and use lifetime.
-pub fn verify<'a>(
-    manifest: &'a Manifest<'a>,
-    staged: &'a [StagedFile<'a>],
+pub fn verify<'a, 'data: 'a>(
+    manifest: &'a Manifest<'data>,
+    staged: &'a [StagedFile<'data>],
     mut sha256: impl FnMut(&[u8]) -> [u8; 32],
-) -> Result<VerifiedPayload<'a>, Error<'a>> {
+) -> Result<VerifiedPayload<'a>, Error<'data>> {
     if staged.len() > MAX_FILES {
         return Err(Error::Limit);
     }
