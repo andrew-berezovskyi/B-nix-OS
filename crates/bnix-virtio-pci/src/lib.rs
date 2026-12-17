@@ -6,6 +6,7 @@
 use core::ops::Range;
 
 pub mod bar;
+pub mod binding;
 pub mod block;
 pub mod bridge;
 pub mod common_probe;
