@@ -40,7 +40,7 @@ pub(super) fn report(
     let mut output = match mode {
         Mode::Metadata => String::from("dependency plan"),
         Mode::Verify { archives, openssl } => {
-            let files = plan_archives::verify(&session, &plan, archives, openssl)?;
+            let files = plan_archives::verify(&plan, archives, openssl)?;
             format!(
                 "verified dependency plan (archives={}, payload_files={files})",
                 archives.len()

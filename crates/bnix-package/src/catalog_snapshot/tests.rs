@@ -337,11 +337,12 @@ fn digest_payload(bytes: &[u8]) -> [u8; 32] {
 }
 
 fn packed(manifest: &str) -> std::vec::Vec<u8> {
+    let parsed = Manifest::parse(manifest.as_bytes()).unwrap();
     let mut output = std::vec![0; 1024];
     let written = archive::encode(
         manifest.as_bytes(),
         &[StagedFile {
-            path: "lib/reader",
+            path: parsed.files().next().unwrap().path,
             bytes: b"hello reader",
         }],
         &mut output,
@@ -492,4 +493,127 @@ fn archive_checks_require_indexed_evidence_and_an_admitted_release() {
         Some(ArchiveError::IneligibleRelease)
     );
     assert_eq!(scratch, [UNTOUCHED]);
+}
+
+#[test]
+fn verified_plan_exposes_only_exact_bytes_in_dependency_order() {
+    let originals = [
+        input("reader", 2, "dep\truntime\t1.0.0\n", "lib/reader"),
+        input("runtime", 1, "", "lib/runtime"),
+    ];
+    let installed_source = input("reader", 1, "", "lib/reader");
+    let installed = [parse(&installed_source)];
+    let catalog = originals.each_ref().map(parse);
+    let original_bytes = originals.each_ref().map(|text| text.as_bytes());
+    let channels = [Channel::Stable; 2];
+    let snapshot = Snapshot::for_index(
+        &catalog,
+        &original_bytes,
+        &channels,
+        Coverage::Complete,
+        Channel::Stable,
+    )
+    .unwrap();
+    let session = snapshot
+        .session(&installed, TARGET, Channel::Stable)
+        .unwrap();
+    let plan = session
+        .plan(&[Dependency {
+            id: "reader",
+            version: V2,
+        }])
+        .unwrap();
+    let packages = originals.each_ref().map(|text| packed(text));
+    let archives = packages
+        .each_ref()
+        .map(|bytes| Archive::parse(bytes).unwrap());
+    let verified = plan.verify_archives(&archives, digest_payload).unwrap();
+    assert!(core::ptr::eq(verified.plan(), &plan));
+    assert!(core::ptr::eq(verified.plan().installed(), &installed));
+    let mut files = verified.files();
+    for (index, package, action) in [
+        (1, "runtime", Action::Install),
+        (0, "reader", Action::Upgrade),
+    ] {
+        let file = files.next().unwrap();
+        assert_eq!(file.release.id, package);
+        assert_eq!(file.action, action);
+        assert_eq!(file.file.kind, crate::FileKind::Data);
+        assert!(core::ptr::eq(
+            file.bytes(),
+            &packages[index][packages[index].len() - 12..]
+        ));
+    }
+    assert!(files.next().is_none());
+
+    assert_eq!(
+        plan.verify_archives(&archives[..1], |_| unreachable!())
+            .err(),
+        Some(PlanArchiveError::Missing { package: "runtime" })
+    );
+    let mut changed = packages[0].clone();
+    *changed.last_mut().unwrap() ^= 1;
+    let substituted = [
+        Archive::parse(&changed).unwrap(),
+        Archive::parse(&packages[1]).unwrap(),
+    ];
+    let mut calls = 0;
+    let rejected = plan.verify_archives(&substituted, |bytes| {
+        calls += 1;
+        digest_payload(bytes)
+    });
+    assert_eq!(calls, 2);
+    assert_eq!(
+        rejected.err(),
+        Some(PlanArchiveError::Archive {
+            package: "reader",
+            error: ArchiveError::Payload(payload::Error::Digest { path: "lib/reader" }),
+        })
+    );
+}
+
+#[test]
+fn verified_plan_requires_authentic_complete_coverage_even_for_keep() {
+    let raw = input("reader", 1, "", "lib/reader");
+    let originals = [raw.as_bytes()];
+    let manifest = [parse(&raw)];
+    let channels = [Channel::Stable];
+    let unindexed = Snapshot::new(&manifest, &channels, Coverage::Complete).unwrap();
+    let session = unindexed
+        .session(&manifest, TARGET, Channel::Stable)
+        .unwrap();
+    let plan = session.plan(&[READER]).unwrap();
+    assert_eq!(
+        plan.verify_archives(&[], |_| unreachable!()).err(),
+        Some(PlanArchiveError::NoAuthenticatedIndex)
+    );
+    let partial = Snapshot::for_index(
+        &manifest,
+        &originals,
+        &channels,
+        Coverage::Partial,
+        Channel::Stable,
+    )
+    .unwrap();
+    let session = partial.session(&manifest, TARGET, Channel::Stable).unwrap();
+    let plan = session.plan(&[READER]).unwrap();
+    assert_eq!(
+        plan.verify_archives(&[], |_| unreachable!()).err(),
+        Some(PlanArchiveError::IncompleteCoverage)
+    );
+    let complete = Snapshot::for_index(
+        &manifest,
+        &originals,
+        &channels,
+        Coverage::Complete,
+        Channel::Stable,
+    )
+    .unwrap();
+    let session = complete
+        .session(&manifest, TARGET, Channel::Stable)
+        .unwrap();
+    let plan = session.plan(&[READER]).unwrap();
+    let verified = plan.verify_archives(&[], |_| unreachable!()).unwrap();
+    assert_eq!(verified.plan().steps().next().unwrap().action, Action::Keep);
+    assert_eq!(verified.files().count(), 0);
 }

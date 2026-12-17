@@ -10,6 +10,12 @@ use crate::{
     update::{self, Channel, Coverage, Environment},
 };
 
+mod planned_payload;
+pub use planned_payload::{
+    MAX_PLAN_ARCHIVE_BYTES, MAX_PLAN_ARCHIVES, MAX_PLAN_PAYLOAD_FILES, PlanArchiveError, PlanFile,
+    VerifiedPlan,
+};
+
 const MAX_INSTALLED: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,6 +40,7 @@ pub struct Snapshot<'a> {
 
 struct IndexedSource<'a> {
     coverage_channel: Channel,
+    coverage: Coverage,
     original: &'a [&'a [u8]],
 }
 
@@ -67,6 +74,7 @@ impl<'a> Snapshot<'a> {
         let mut snapshot = Self::new(manifests, channels, coverage)?;
         snapshot.index = Some(IndexedSource {
             coverage_channel,
+            coverage,
             original,
         });
         Ok(snapshot)

@@ -3,15 +3,12 @@ use std::{ffi::OsString, path::Path};
 use bnix_package::{
     Dependency, Version,
     archive::Archive,
-    catalog_snapshot::{BoundPlan, Session},
-    resolver::Action,
+    catalog_snapshot::{BoundPlan, MAX_PLAN_ARCHIVE_BYTES, PlanArchiveError},
 };
 
-use super::{Result, archive_check, local_input};
+use super::{Result, crypto, local_input};
 
-pub(super) const MAX_ARCHIVES: usize = 16;
-const MAX_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_PAYLOAD_FILES: usize = 128;
+pub(super) use bnix_package::catalog_snapshot::MAX_PLAN_ARCHIVES as MAX_ARCHIVES;
 
 pub(super) fn paths<'a>(
     count: &OsString,
@@ -34,7 +31,7 @@ pub(super) struct Input<'a> {
 }
 
 pub(super) fn read(paths: &[OsString]) -> Result<Vec<Input<'_>>> {
-    let mut remaining = MAX_ARCHIVE_BYTES;
+    let mut remaining = MAX_PLAN_ARCHIVE_BYTES;
     let mut previous = None;
     let mut inputs = Vec::with_capacity(paths.len() / 3);
     for (index, tuple) in paths.chunks_exact(3).enumerate() {
@@ -61,7 +58,6 @@ pub(super) fn read(paths: &[OsString]) -> Result<Vec<Input<'_>>> {
 }
 
 pub(super) fn parse<'a>(inputs: &'a [Input<'_>]) -> Result<Vec<Archive<'a>>> {
-    let mut files = 0;
     let mut archives = Vec::with_capacity(inputs.len());
     for (index, input) in inputs.iter().enumerate() {
         let archive = Archive::parse(&input.bytes)
@@ -74,42 +70,40 @@ pub(super) fn parse<'a>(inputs: &'a [Input<'_>]) -> Result<Vec<Archive<'a>>> {
             )
             .into());
         }
-        files += archive.files().count();
-        if files > MAX_PAYLOAD_FILES {
-            return Err("plan archives exceed 128 payload files in total".into());
-        }
         archives.push(archive);
     }
     Ok(archives)
 }
 
 pub(super) fn verify(
-    session: &Session<'_>,
     plan: &BoundPlan<'_>,
     archives: &[Archive<'_>],
     openssl: &Path,
 ) -> Result<usize> {
-    let mut matches = Vec::with_capacity(archives.len());
-    for step in plan.steps().filter(|step| step.action != Action::Keep) {
-        let release = Dependency {
-            id: step.release.id,
-            version: step.release.version,
-        };
-        let index = archives
-            .binary_search_by_key(&release.id, |archive| archive.manifest().id)
-            .map_err(|_| format!("missing archive for {}", release.id))?;
-        if archives[index].manifest().version != release.version {
-            return Err(format!("archive version differs from the plan for {}", release.id).into());
+    let mut digest_error = None;
+    let verified = plan.verify_archives(archives, |bytes| match crypto::sha256(openssl, bytes) {
+        Ok(digest) => digest,
+        Err(error) => {
+            digest_error = Some(error);
+            [0; 32]
         }
-        matches.push((release, &archives[index]));
+    });
+    if let Some(error) = digest_error {
+        return Err(error);
     }
-    if matches.len() != archives.len() {
-        return Err("archive set contains an entry outside the install and upgrade steps".into());
-    }
-    let mut files = 0;
-    for (release, archive) in matches {
-        files += archive_check::verify_payload(session, release, archive, openssl)
-            .map_err(|error| format!("archive verification for {}: {error}", release.id))?;
-    }
-    Ok(files)
+    let verified = verified.map_err(|error| match error {
+        PlanArchiveError::Missing { package } => format!("missing archive for {package}"),
+        PlanArchiveError::Version { package } => {
+            format!("archive version differs from the plan for {package}")
+        }
+        PlanArchiveError::Unexpected => {
+            "archive set contains an entry outside the install and upgrade steps".into()
+        }
+        PlanArchiveError::FileLimit => "plan archives exceed 128 payload files in total".into(),
+        PlanArchiveError::Archive { package, error } => {
+            format!("archive verification for {package}: package archive rejected: {error:?}")
+        }
+        _ => format!("plan archives rejected: {error:?}"),
+    })?;
+    Ok(verified.files().count())
 }
