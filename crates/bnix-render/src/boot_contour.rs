@@ -1,9 +1,11 @@
 //! Portable Hybrid boot/Welcome presentation over the approved leaf contour.
 //!
-//! A caller maps normalized distances to the existing closed logo path. This
+//! The approved leaf path is available as bounded arc-length samples. This
 //! module owns no pixels, clock, measurement source, or readiness authority.
 
 use crate::animation::Motion;
+
+pub mod leaf;
 
 pub const CONTOUR_UNITS: u16 = 10_000;
 pub const SWEEP_PERIOD_MS: u64 = 2400;
