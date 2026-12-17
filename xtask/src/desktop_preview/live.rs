@@ -103,6 +103,7 @@ enum Overlay {
     WorkspaceName,
     WorkspaceManager,
     WorkspaceOrder(WorkspaceId),
+    WorkspaceTransfer(workspace_panel::Transfer),
     Notifications,
     Welcome,
     Lock,
@@ -121,7 +122,8 @@ enum Command {
     DismissNotice(NoticeId),
     ToggleDnd,
     Place(window_chrome::Mode),
-    MoveWorkspace,
+    OpenWorkspaceTransfer(workspace_panel::Transfer),
+    TransferWindow(workspace_panel::Transfer, WorkspaceId),
     ActivateOverview(WorkspaceId, WindowId),
     OpenWorkspaceName(WorkspaceId),
     EditWorkspaceName,
@@ -383,7 +385,9 @@ impl Session {
         match action {
             Command::Open(app) => self.launch(app)?,
             Command::Overlay(Overlay::Overview) if previous_overlay != Some(Overlay::Controls) => {}
-            Command::Overlay(Overlay::WorkspaceName | Overlay::WorkspaceOrder(_)) => {}
+            Command::Overlay(
+                Overlay::WorkspaceName | Overlay::WorkspaceOrder(_) | Overlay::WorkspaceTransfer(_),
+            ) => {}
             Command::Overlay(Overlay::WorkspaceManager)
                 if previous_overlay != Some(Overlay::Overview) => {}
             Command::Overlay(overlay) => {
@@ -428,9 +432,9 @@ impl Session {
                 self.overlay = None;
                 self.place_active(mode)?;
             }
-            Command::MoveWorkspace => {
-                self.overlay = None;
-                self.move_active_window()?;
+            Command::OpenWorkspaceTransfer(transfer) => self.open_workspace_transfer(transfer),
+            Command::TransferWindow(transfer, destination) => {
+                self.transfer_window(transfer, destination)?;
             }
             Command::OpenWorkspaceName(workspace) => self.open_workspace_name(workspace)?,
             Command::EditWorkspaceName => {
@@ -876,6 +880,7 @@ impl Session {
                     | Overlay::Overview
                     | Overlay::WorkspaceManager
                     | Overlay::WorkspaceOrder(_)
+                    | Overlay::WorkspaceTransfer(_)
             )
         ) {
             return self.panel_key(event);
