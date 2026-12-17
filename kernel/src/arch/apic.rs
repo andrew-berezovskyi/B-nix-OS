@@ -16,6 +16,7 @@ pub(crate) const TLB_TEST: bool = super::tlb_shootdown::ENABLED
         None => false,
     };
 pub(crate) const ENABLED: bool = super::ap_wake::ENABLED
+    || super::smp_ipc_test::ENABLED
     || super::ap_syscall::elf::WAKE_ENABLED
     || super::ap_ring3::QUEUE_TEST
     || TLB_TEST
