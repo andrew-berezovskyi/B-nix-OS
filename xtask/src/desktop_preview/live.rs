@@ -177,7 +177,7 @@ impl Session {
         let layout = Layout::new(WIDTH, HEIGHT, WIDTH as usize * 4, PixelFormat::Rgba8888)
             .map_err(failure)?;
         let mut apps = Apps::new()?;
-        apps.sync_appearance(mode, false, false);
+        apps.sync_appearance(mode, false, false, bnix_preferences::WindowControls::Right);
         let mut workspaces = Workspaces::new();
         workspaces.create().map_err(failure)?;
         Ok(Self {
@@ -333,9 +333,14 @@ impl Session {
         }
         if matches!(
             action,
-            Command::Theme(_) | Command::Locale | Command::Motion
+            Command::Theme(_) | Command::Locale | Command::Motion | Command::Side
         ) {
-            self.apps.sync_appearance(self.mode, self.uk, self.reduced);
+            let controls = match self.side {
+                Side::Right => bnix_preferences::WindowControls::Right,
+                Side::Left => bnix_preferences::WindowControls::Left,
+            };
+            self.apps
+                .sync_appearance(self.mode, self.uk, self.reduced, controls);
         }
         Ok(())
     }
@@ -347,6 +352,10 @@ impl Session {
         if applied != previous {
             self.uk = applied.locale == bnix_preferences::Locale::Ukrainian;
             self.reduced = applied.reduced_motion;
+            self.side = match applied.window_controls {
+                bnix_preferences::WindowControls::Right => Side::Right,
+                bnix_preferences::WindowControls::Left => Side::Left,
+            };
             if let Some(mode) = self.apps.mode() {
                 let _ = self.command(Command::Theme(mode));
             }

@@ -10,15 +10,17 @@ pub enum Row {
     Locale,
     Scale,
     ReducedMotion,
+    WindowControls,
     Apply,
     Discard,
 }
 
-pub const ROWS: [Row; 6] = [
+pub const ROWS: [Row; 7] = [
     Row::Theme,
     Row::Locale,
     Row::Scale,
     Row::ReducedMotion,
+    Row::WindowControls,
     Row::Apply,
     Row::Discard,
 ];
@@ -135,6 +137,12 @@ impl Panel {
                 draft.scale = next;
             }
             Row::ReducedMotion => draft.reduced_motion = !draft.reduced_motion,
+            Row::WindowControls => {
+                draft.window_controls = match draft.window_controls {
+                    WindowControls::Right => WindowControls::Left,
+                    WindowControls::Left => WindowControls::Right,
+                };
+            }
             Row::Apply | Row::Discard => return Effect::None,
         }
         self.session.set_draft(draft);

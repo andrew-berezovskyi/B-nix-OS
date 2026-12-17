@@ -283,4 +283,39 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn settings_apply_moves_the_active_titlebar_close_target() -> crate::Result {
+        use bnix_preferences::{WindowControls, panel::Row};
+
+        let mut session = Session::new(ThemeMode::Dark, false)?;
+        let mut painter = paint::Renderer::new()?;
+        session.launch(App::Settings)?;
+        painter.frame(&mut session)?;
+        let window = bounds(&mut session, App::Settings);
+        let click_row = |session: &mut Session, row: Row| {
+            let hit = session.action_maps[App::Settings.offset()]
+                .iter()
+                .find(|target| target.action == row as u8)
+                .expect("visible Settings control")
+                .bounds;
+            session.pointer_down((window.x + hit.x + 8) as u32, (window.y + hit.y + 8) as u32)
+        };
+        click_row(&mut session, Row::WindowControls)?;
+        assert_eq!(session.side, Side::Right);
+        click_row(&mut session, Row::Discard)?;
+        assert_eq!(session.side, Side::Right);
+        click_row(&mut session, Row::WindowControls)?;
+        click_row(&mut session, Row::Apply)?;
+        assert_eq!(session.side, Side::Left);
+        assert_eq!(
+            session.apps.applied_preferences().window_controls,
+            WindowControls::Left
+        );
+
+        painter.frame(&mut session)?;
+        session.pointer_down(window.x as u32 + 8, window.y as u32 + 8)?;
+        assert!(session.windows[App::Settings.offset()].is_none());
+        Ok(())
+    }
 }

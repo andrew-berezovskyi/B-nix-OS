@@ -11,6 +11,7 @@ pub enum Setting {
     Locale,
     Scale,
     ReducedMotion,
+    WindowControls,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,7 +37,7 @@ pub struct Route {
     pub english: Labels<'static>,
 }
 
-pub const ROUTES: [Route; 4] = [
+pub const ROUTES: [Route; 5] = [
     Route {
         setting: Setting::Theme,
         key: "appearance.theme",
@@ -77,6 +78,16 @@ pub const ROUTES: [Route; 4] = [
             category: "Accessibility",
         },
     },
+    Route {
+        setting: Setting::WindowControls,
+        key: "appearance.window-controls",
+        category: Category::Appearance,
+        row: Row::WindowControls,
+        english: Labels {
+            setting: "Window controls",
+            category: "Appearance",
+        },
+    },
 ];
 
 pub fn route_by_key(key: &str) -> Option<Route> {
@@ -96,6 +107,7 @@ pub struct Capabilities {
     pub locale: Availability,
     pub scale: Availability,
     pub reduced_motion: Availability,
+    pub window_controls: Availability,
 }
 
 impl Capabilities {
@@ -105,6 +117,7 @@ impl Capabilities {
             Setting::Locale => self.locale,
             Setting::Scale => self.scale,
             Setting::ReducedMotion => self.reduced_motion,
+            Setting::WindowControls => self.window_controls,
         }
     }
 }
@@ -132,7 +145,7 @@ impl<'a> Results<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidQuery;
 
-/// Search the selected category or all four real settings. The caller can
+/// Search the selected category or all settings. The caller can
 /// supply localized labels. Missing, empty, control-bearing or oversized
 /// labels fall back independently to English. Results include the caller's
 /// availability state and match displayed labels or the stable route key.

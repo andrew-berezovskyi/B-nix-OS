@@ -17,7 +17,13 @@ fn keyboard_focus_wraps_and_buttons_require_explicit_activation() {
     assert_eq!(local(&mut panel, Input::Activate), Effect::None);
     assert_eq!(local(&mut panel, Input::Next), Effect::FocusChanged);
     assert_eq!(panel.focused(), Row::Theme);
-    for row in [Row::Locale, Row::Scale, Row::ReducedMotion, Row::Apply] {
+    for row in [
+        Row::Locale,
+        Row::Scale,
+        Row::ReducedMotion,
+        Row::WindowControls,
+        Row::Apply,
+    ] {
         assert_eq!(local(&mut panel, Input::Next), Effect::FocusChanged);
         assert_eq!(panel.focused(), row);
     }
@@ -76,7 +82,8 @@ fn scale_moves_to_strictly_adjacent_presets_and_stops_at_endpoints() {
 #[test]
 fn window_controls_survive_reload_only_after_acknowledged_apply() {
     let mut panel = Panel::new(Preferences::default());
-    panel.set_window_controls(WindowControls::Left);
+    panel.focus(Row::WindowControls);
+    assert_eq!(local(&mut panel, Input::Activate), Effect::DraftChanged);
     panel.focus(Row::Apply);
     assert_eq!(
         panel.handle(Input::Activate, |_| Err("storage unavailable")),

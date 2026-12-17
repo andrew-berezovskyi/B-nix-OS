@@ -95,7 +95,7 @@ fn store_detail_is_limited_to_visible_fixtures_and_back_preserves_list() {
 #[test]
 fn external_appearance_sync_preserves_pending_drafts_and_focus() {
     let mut apps = Apps::new().unwrap();
-    apps.sync_appearance(Mode::Light, true, true);
+    apps.sync_appearance(Mode::Light, true, true, WindowControls::Left);
     let applied = apps.applied_preferences();
     assert_eq!(applied.theme, PreferenceTheme::Light);
     assert_eq!(applied.locale, Locale::Ukrainian);
@@ -103,14 +103,14 @@ fn external_appearance_sync_preserves_pending_drafts_and_focus() {
     assert!(apps.mode().is_none());
     apps.activate(App::Settings, Row::Scale as u8);
     let draft = apps.settings.panel.draft();
-    apps.sync_appearance(Mode::Dark, false, false);
+    apps.sync_appearance(Mode::Dark, false, false, WindowControls::Right);
     assert_eq!(apps.applied_preferences(), applied);
     assert_eq!(apps.settings.panel.draft(), draft);
     assert_eq!(apps.settings.panel.focused(), Row::Scale);
     apps.activate(App::Settings, Row::Apply as u8);
     assert_eq!(apps.applied_preferences(), draft);
     assert!(matches!(apps.mode(), Some(Mode::Light)));
-    apps.sync_appearance(Mode::Dark, false, false);
+    apps.sync_appearance(Mode::Dark, false, false, WindowControls::Right);
     assert_eq!(apps.applied_preferences().theme, PreferenceTheme::Dark);
     assert_eq!(apps.applied_preferences().scale, draft.scale);
     assert_eq!(apps.settings.panel.focused(), Row::Apply);

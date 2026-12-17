@@ -14,7 +14,7 @@ use bnix_package::{
     },
 };
 use bnix_preferences::{
-    Locale, Preferences, Theme as PreferenceTheme,
+    Locale, Preferences, Theme as PreferenceTheme, WindowControls,
     panel::{Effect, Input, Panel, ROWS, Row},
 };
 use bnix_terminal_model::{Decoder, Direction, history::CommandLine, viewport::Viewport};
@@ -356,7 +356,7 @@ impl Settings {
         }
     }
 
-    fn sync_appearance(&mut self, mode: Mode, uk: bool, reduced: bool) {
+    fn sync_appearance(&mut self, mode: Mode, uk: bool, reduced: bool, controls: WindowControls) {
         // External appearance events do not clear staged input choices.
         if self.panel.is_modified() {
             return;
@@ -373,6 +373,7 @@ impl Settings {
             Locale::English
         };
         applied.reduced_motion = reduced;
+        applied.window_controls = controls;
         if applied != self.panel.applied() {
             let focus = self.panel.focused();
             self.panel = Panel::new(applied);
@@ -420,12 +421,17 @@ impl Settings {
         let (numerator, denominator) = prefs.scale.ratio();
         let scale = u32::from(numerator) * 100 / u32::from(denominator);
         let motion = if prefs.reduced_motion { "On" } else { "Off" };
+        let controls = match prefs.window_controls {
+            WindowControls::Right => "Right",
+            WindowControls::Left => "Left",
+        };
         ui.text(self.status, 20, 16, 700, tokens::BODY, theme.secondary_text)?;
         for (index, caption) in [
             format!("Theme   {draft_theme}"),
             format!("Language   {locale}"),
             format!("Scale   {scale}%"),
             format!("Reduced motion   {motion}"),
+            format!("Window controls   {controls}"),
         ]
         .iter()
         .enumerate()
@@ -442,16 +448,16 @@ impl Settings {
         ui.button(
             "Apply",
             20,
-            262,
+            307,
             120,
             Row::Apply as u8,
             self.panel.is_modified(),
         )?;
-        ui.button("Discard", 152, 262, 120, Row::Discard as u8, false)?;
+        ui.button("Discard", 152, 307, 120, Row::Discard as u8, false)?;
         ui.text(
-            "Theme applies to this preview. Other values are session preferences.",
+            "Changes apply to this preview session.",
             20,
-            312,
+            358,
             708,
             tokens::CAPTION,
             theme.secondary_text,
@@ -805,8 +811,14 @@ impl Apps {
         self.settings.mode
     }
 
-    pub(super) fn sync_appearance(&mut self, mode: Mode, uk: bool, reduced: bool) {
-        self.settings.sync_appearance(mode, uk, reduced);
+    pub(super) fn sync_appearance(
+        &mut self,
+        mode: Mode,
+        uk: bool,
+        reduced: bool,
+        controls: WindowControls,
+    ) {
+        self.settings.sync_appearance(mode, uk, reduced, controls);
     }
 
     pub(super) fn applied_preferences(&self) -> Preferences {
