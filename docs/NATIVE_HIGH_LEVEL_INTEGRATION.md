@@ -16,3 +16,5 @@ The [parallel plan](coordination/M5_M7_M8_M10_PARALLEL_DEVELOPMENT.md) allows in
 2. Connect the existing compositor contracts to native transport, input and buffer ownership. Bring up normal-image readiness and headless fallback in QEMU.
 3. Connect app adapters to actual services. Preserve focus, input and display isolation across app failure, lock and logout.
 4. Use native QEMU screenshots with functional assertions for window interaction, both locales and themes, restart and cleanup. Keep local PNG replay as separate evidence for painting and interaction logic.
+
+The [installer execution coordinator](coordination/agents/04-m8-execution.md) binds acknowledgements to an approved fixture, an exclusive service lease and a specific operation. The native executor must authenticate those acknowledgements, perform the installation and verify the reboot.

@@ -23,6 +23,21 @@ M5 and M7 portable work can proceed in parallel with independent M8 installer an
 
 ## Regression evidence
 
+### Restartable Windows Desktop Preview
+
+The previous test address used a temporary loopback listener tied to the task terminal. Windows reproduced connection refusal at port 38921 after the process ended. The Windows launcher now manages a separate WSL2 client at port 47835, confirms HTTP health from Windows before reporting success, and stops only its recorded preview process. See [the launch instructions](TESTING.md#interactive-desktop-host-session) for the default address, language and resolution options, restart, shutdown and log paths.
+
+- **M5** integrates Snap placements and two session workspaces with focus restoration. It adds Calculator, Text Editor and Task Monitor to the Launcher and Dock, with original artwork and English/Ukrainian panel text. The Windows viewer forwards text insertion and keyboard/mouse input to the existing Rust compositor. The 1080p profile uses 150% output scaling and retains the same logical hit geometry.
+- **M7** validates the complete manifest path map and digests over borrowed staged payload bytes. The returned view exposes the bytes checked by the caller-provided digest provider. Production authentication and durable storage remain service boundaries.
+- **M8** binds pre-dispatch revalidation, execution and cancellation acknowledgements to a still-approved disposable fixture, a service lease and an operation. It models results reported by a future executor.
+- **M10** adds a single SDK verification command that checks the staged CLI and manifest, rejects same-sized payload tampering, and verifies the Toolkit sample and three exported color profiles.
+
+Windows Chromium exercised the real 1920×1080 frame stream, titlebar drag, workspace tabs, Launcher, Calculator input, Snap left/right/restore, Dock launch, Unicode text insertion, and theme changes. The screenshot evidence is in `target/bnix/windows-browser-preview/`. WSL-side HTTP replay independently checks actual frame pixels, app and workspace routing, and a 1920×1080 Ukrainian-profile frame. The previous baseline `a79955f` passed [kernel, UEFI and crash-recovery CI](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/50040950730) and [website CI](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/50040950613).
+
+The integrated cycle passed 504 workspace host checks (494 Rust and 10 Python), strict host and freestanding Clippy, two replay sessions of 22 frames each plus a 1080p frame, and 28 captures per locale. Windows successfully stopped a test listener, started a fresh listener, and reached both IPv4 and localhost addresses. The active preview was subsequently started at http://127.0.0.1:47835/ using the Ukrainian 1080p profile. The two production QEMU regressions completed on `qemu64` and `max`; the normal ISO hash was unchanged. The consolidated SDK script validated and hashed five artifacts and rejected its same-size payload tamper. See `target/bnix/team-desktop-final.log` and `target/bnix/windows-browser-preview.log`.
+
+New checkpoints include Desktop `2267287` and `141e67a`, Apps `14f27a2` and `3a3545f`, QA `7007efb`, Platform `d112822` and `df7c39d`, and SDK `4b6505d`. Full app localization, persisted workspaces, workspace overview, and independent 1080p layout reflow remain open.
+
 ### Interactive Desktop, installer planning and SDK cycle
 
 Baseline `3103282` completed the [Rust, UEFI and checkpoint interruption workflow](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/50034087578). The [owner-approved parallel plan](coordination/M5_M7_M8_M10_PARALLEL_DEVELOPMENT.md) is preserved in English, with the original filename and hash recorded.

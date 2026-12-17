@@ -21,11 +21,26 @@ const PAGE: &[u8] = include_bytes!("viewer.html");
 const SCRIPT: &[u8] = include_bytes!("viewer.js");
 const STYLE: &[u8] = include_bytes!("viewer.css");
 
-pub(crate) fn serve(port: u16) -> crate::Result {
+pub(crate) fn serve(port: u16, size: &str, language: &str) -> crate::Result {
+    let scale = match size {
+        "720p" => 2,
+        "1080p" => 3,
+        _ => return Err("desktop-live size must be 720p or 1080p".into()),
+    };
+    let uk = match language {
+        "en" => false,
+        "uk" => true,
+        _ => return Err("desktop-live language must be en or uk".into()),
+    };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
-    let host = listener.local_addr()?.to_string();
+    let address = listener.local_addr()?;
+    let host = address.to_string();
+    let alias = format!("localhost:{}", address.port());
     let origin = format!("http://{host}");
     let mut session = Session::new(Mode::Light, true)?;
+    if uk {
+        session.command(super::Command::Locale)?;
+    }
     let mut renderer = Renderer::new()?;
     session.launch(App::Files)?;
     session.launch(App::Terminal)?;
@@ -34,7 +49,13 @@ pub(crate) fn serve(port: u16) -> crate::Result {
         let mut stream = stream?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-        if let Err(error) = handle(&mut stream, &host, &origin, &mut session, &mut renderer) {
+        if let Err(error) = handle(
+            &mut stream,
+            [&host, &alias],
+            scale,
+            &mut session,
+            &mut renderer,
+        ) {
             if !matches!(
                 error.kind(),
                 io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
@@ -48,8 +69,8 @@ pub(crate) fn serve(port: u16) -> crate::Result {
 
 fn handle(
     stream: &mut TcpStream,
-    host: &str,
-    origin: &str,
+    hosts: [&str; 2],
+    scale: u32,
     session: &mut Session,
     renderer: &mut Renderer,
 ) -> io::Result<()> {
@@ -80,7 +101,7 @@ fn handle(
             b"Invalid preview request",
         );
     };
-    if request.host != host {
+    if !hosts.contains(&request.host) {
         return reply(
             stream,
             "403 Forbidden",
@@ -89,18 +110,24 @@ fn handle(
         );
     }
     match (request.method, request.path) {
+        ("GET", "/health") => reply(stream, "200 OK", "text/plain", b"bnix-desktop-live\n"),
         ("GET", "/") => reply(stream, "200 OK", "text/html; charset=utf-8", PAGE),
         ("GET", "/viewer.js") => reply(stream, "200 OK", "text/javascript; charset=utf-8", SCRIPT),
         ("GET", "/viewer.css") => reply(stream, "200 OK", "text/css; charset=utf-8", STYLE),
         ("GET", "/frame.png") => {
             let result = renderer
                 .frame(session)
-                .and_then(|pixels| png::encode(WIDTH, HEIGHT, pixels));
+                .and_then(|pixels| desktop_image(scale, pixels));
             image(stream, result)
         }
         ("GET", "/cursor-light.png") => image(stream, cursor(CursorStyle::Light)),
         ("GET", "/cursor-dark.png") => image(stream, cursor(CursorStyle::Dark)),
-        ("POST", "/event") if request.origin == Some(origin) => {
+        ("POST", "/event")
+            if request
+                .origin
+                .and_then(|origin| origin.strip_prefix("http://"))
+                == Some(request.host) =>
+        {
             let Some(event) = parse_event(request.body) else {
                 return reply(
                     stream,
@@ -135,6 +162,29 @@ fn handle(
             b"Unknown preview resource",
         ),
     }
+}
+
+fn desktop_image(scale: u32, pixels: &[u8]) -> crate::Result<Vec<u8>> {
+    if scale == 2 {
+        return png::encode(WIDTH, HEIGHT, pixels);
+    }
+    let (width, height) = (WIDTH * 3 / 2, HEIGHT * 3 / 2);
+    let mut scaled = vec![255; width as usize * height as usize * 4];
+    for (y, row) in scaled.chunks_exact_mut(width as usize * 4).enumerate() {
+        let (top, fy) = (y * 2 / 3, (y * 2 % 3) as u16);
+        let bottom = (top + 1).min(HEIGHT as usize - 1);
+        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (left, fx) = (x * 2 / 3, (x * 2 % 3) as u16);
+            let right = (left + 1).min(WIDTH as usize - 1);
+            for (index, channel) in pixel[..3].iter_mut().enumerate() {
+                let at = |x, y| u16::from(pixels[(y * WIDTH as usize + x) * 4 + index]);
+                let first = at(left, top) * (3 - fx) + at(right, top) * fx;
+                let second = at(left, bottom) * (3 - fx) + at(right, bottom) * fx;
+                *channel = ((first * (3 - fy) + second * fy + 4) / 9) as u8;
+            }
+        }
+    }
+    png::encode(width, height, &scaled)
 }
 
 fn image(stream: &mut TcpStream, result: crate::Result<Vec<u8>>) -> io::Result<()> {
@@ -315,6 +365,12 @@ fn parse_event(body: &str) -> Option<Event<'_>> {
         ("next", "") => Some(Event::DownKey),
         ("launcher", "") => Some(Event::Launcher),
         ("controls", "") => Some(Event::Controls),
+        ("snap-left", "") => Some(Event::SnapLeft),
+        ("snap-right", "") => Some(Event::SnapRight),
+        ("restore-window", "") => Some(Event::RestoreWindow),
+        ("workspace-previous", "") => Some(Event::WorkspacePrevious),
+        ("workspace-next", "") => Some(Event::WorkspaceNext),
+        ("workspace-move-next", "") => Some(Event::WorkspaceMoveNext),
         _ => None,
     }
 }

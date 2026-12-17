@@ -27,5 +27,6 @@ img {
   cursor: url("/cursor-light.png") 3 3, auto;
   touch-action: none;
 }
+#desktop-input { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 output { display: block; padding: 8px 0; color: #c7d0c2; }
 :focus-visible { outline: 2px solid #c7d0c2; outline-offset: 2px; }

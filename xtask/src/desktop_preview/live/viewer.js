@@ -2,6 +2,7 @@
 
 const view = document.querySelector("#desktop");
 const status = document.querySelector("#status");
+const editor = document.querySelector("#desktop-input");
 let queue = Promise.resolve();
 let activeUrl;
 let dragging = false;
@@ -42,7 +43,7 @@ function mouse(event, kind) {
 
 view.addEventListener("pointerdown", (event) => {
   if (event.button !== 0) return;
-  view.focus();
+  editor.focus({ preventScroll: true });
   view.setPointerCapture(event.pointerId);
   dragging = true;
   mouse(event, "down");
@@ -59,19 +60,52 @@ for (const event of ["pointerup", "pointercancel", "lostpointercapture"]) {
     action("up");
   });
 }
-view.addEventListener("keydown", (event) => {
+editor.addEventListener("input", (event) => {
+  if (event.isComposing) return;
+  const text = editor.value;
+  editor.value = "";
+  // The Rust host accepts bounded UTF-8 input events. Split by scalar so
+  // composed text and pastes never cut a multi-byte character in half.
+  const encoder = new TextEncoder();
+  let part = "";
+  for (const scalar of text.slice(0, 256)) {
+    if (scalar === "\n") {
+      if (part) action("text " + part);
+      part = "";
+      action("enter");
+    } else if (!/[\u0000-\u001f\u007f-\u009f]/u.test(scalar)) {
+      if (encoder.encode(part + scalar).length > 64) {
+        action("text " + part);
+        part = "";
+      }
+      part += scalar;
+    }
+  }
+  if (part) action("text " + part);
+});
+view.addEventListener("focus", () => editor.focus({ preventScroll: true }));
+
+editor.addEventListener("keydown", (event) => {
   const shortcuts = {
     F2: "launcher", F4: "controls", Enter: "enter", Escape: "escape",
     Backspace: "backspace", ArrowUp: "previous", ArrowDown: "next",
+    F6: "snap-left", F7: "restore-window", F8: "snap-right",
   };
-  const input = shortcuts[event.key] || (Array.from(event.key).length === 1 ? "text " + event.key : "");
+  if (!event.isComposing && event.ctrlKey && event.altKey && !event.metaKey &&
+      (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+    event.preventDefault();
+    action(event.shiftKey ? "workspace-move-next" :
+      (event.key === "ArrowLeft" ? "workspace-previous" : "workspace-next"));
+    return;
+  }
+  const input = shortcuts[event.key];
   if (!input || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
   event.preventDefault();
   action(input);
 });
 for (const name of ["launcher", "controls"]) {
   document.querySelector("#" + name).addEventListener("click", () => {
-    view.focus();
+    editor.focus({ preventScroll: true });
     action(name);
   });
 }

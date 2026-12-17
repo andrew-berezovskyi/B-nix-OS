@@ -11,7 +11,7 @@ The current owner-directed cycle pauses low-level implementation and advances in
 | M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
 | M3 | VERIFIED | The exact `7163ee1` clean build passed 180 host cases, 64 distinct QEMU cases, independent production/IPC/nesting replays and reproducible boot artifacts. |
 | M4 | IN PROGRESS | Isolated QEMU profiles verify AP dispatch, live read-only VirtIO DMA and GPT recovery. Production SMP scheduling, VFS and persistent writes are open. |
-| M5 | IN PROGRESS | Software shell, Toolkit, typography and app models have verified components and host previews. Native display, input and compositor acceptance remain open. |
+| M5 | IN PROGRESS | The restartable Windows/WSL2 preview verifies 720p/1080p presentation, Snap, two workspaces and seven application views. Native display, input and compositor acceptance remain open. |
 | M6 | PLANNED | Native networking acceptance follows [SPEC.md](SPEC.md). |
 | M7 | IN PROGRESS | Offline manifest, dependency plans, update and Store models have verified components. Native services and acceptance remain open. |
 | M8 | IN PROGRESS | The installer has a disk-free state model and fixture-driven host previews. Native target selection and execution remain gated. |

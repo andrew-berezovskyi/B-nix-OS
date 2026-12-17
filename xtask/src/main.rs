@@ -35,8 +35,11 @@ fn dispatch() -> Result {
         ["build"] => vm::build(vm::Profile::Normal).map(|_| ()),
         ["image"] => vm::image(vm::Profile::Normal).map(|_| ()),
         ["desktop-preview", output] => desktop_preview::run(Path::new(output)),
-        ["desktop-live"] => desktop_preview::live::serve(0),
-        ["desktop-live", port] => desktop_preview::live::serve(port.parse()?),
+        ["desktop-live"] => desktop_preview::live::serve(0, "720p", "en"),
+        ["desktop-live", port] => desktop_preview::live::serve(port.parse()?, "720p", "en"),
+        ["desktop-live", port, size, language] => {
+            desktop_preview::live::serve(port.parse()?, size, language)
+        }
         ["desktop-capture", output] | ["desktop-capture", output, "en"] => {
             desktop_preview::live::capture(Path::new(output), false)
         }
@@ -161,7 +164,7 @@ fn dispatch() -> Result {
         ["test", "--suite", "ipc"] => vm::test_ipc(),
         ["test", "--suite", "spawn"] => vm::test_spawn(),
         ["test", "--suite", "spawn-args"] => vm::test_spawn_args(),
-        _ => Err("usage: cargo xtask <doctor|fetch|build|image|desktop-preview OUTPUT|desktop-live [PORT]|desktop-capture OUTPUT [en|uk]|installer-preview OUTPUT|store-preview OUTPUT THEME LANGUAGE QUERY MANIFEST...|root-check RAW SECTOR PARTITION_ID VOLUME_ID|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|apic-ipi|apic-tlb|apic-tlb-range|ap-ring3|ap-queue|ap-stress|ap-wake|ap-owner|ap-syscall|ap-elf|ap-elf-wake|ap-elf-fault|ap-elf-timer|scoped-mmio|pci|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|virtio-fat32|virtio-flush|virtio-write|virtio-root|virtio-root-commit|virtio-file|virtio-volume|virtio-inventory|virtio-replacement|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args|vfs]>".into()),
+        _ => Err("usage: cargo xtask <doctor|fetch|build|image|desktop-preview OUTPUT|desktop-live [PORT [720p|1080p en|uk]]|desktop-capture OUTPUT [en|uk]|installer-preview OUTPUT|store-preview OUTPUT THEME LANGUAGE QUERY MANIFEST...|root-check RAW SECTOR PARTITION_ID VOLUME_ID|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|apic-ipi|apic-tlb|apic-tlb-range|ap-ring3|ap-queue|ap-stress|ap-wake|ap-owner|ap-syscall|ap-elf|ap-elf-wake|ap-elf-fault|ap-elf-timer|scoped-mmio|pci|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|virtio-fat32|virtio-flush|virtio-write|virtio-root|virtio-root-commit|virtio-file|virtio-volume|virtio-inventory|virtio-replacement|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args|vfs]>".into()),
     }
 }
 

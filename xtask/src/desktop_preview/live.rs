@@ -38,10 +38,21 @@ enum App {
     Terminal,
     Settings,
     Store,
+    Calculator,
+    Editor,
+    Monitor,
 }
 
 impl App {
-    const ALL: [Self; 4] = [Self::Files, Self::Terminal, Self::Settings, Self::Store];
+    const ALL: [Self; 7] = [
+        Self::Files,
+        Self::Terminal,
+        Self::Settings,
+        Self::Store,
+        Self::Calculator,
+        Self::Editor,
+        Self::Monitor,
+    ];
 
     const fn title(self, uk: bool) -> &'static str {
         match (self, uk) {
@@ -49,6 +60,18 @@ impl App {
             (Self::Terminal, false) => "Terminal",
             (Self::Settings, false) => "Settings",
             (Self::Store, _) => "B-nix Store",
+            (Self::Calculator, false) => "Calculator",
+            (Self::Editor, false) => "Text Editor",
+            (Self::Monitor, false) => "Task Monitor",
+            (Self::Calculator, true) => {
+                "\u{41a}\u{430}\u{43b}\u{44c}\u{43a}\u{443}\u{43b}\u{44f}\u{442}\u{43e}\u{440}"
+            }
+            (Self::Editor, true) => {
+                "\u{422}\u{435}\u{43a}\u{441}\u{442}\u{43e}\u{432}\u{438}\u{439} \u{440}\u{435}\u{434}\u{430}\u{43a}\u{442}\u{43e}\u{440}"
+            }
+            (Self::Monitor, true) => {
+                "\u{41c}\u{43e}\u{43d}\u{456}\u{442}\u{43e}\u{440} \u{437}\u{430}\u{432}\u{434}\u{430}\u{43d}\u{44c}"
+            }
             (Self::Files, true) => "\u{424}\u{430}\u{439}\u{43b}\u{438}",
             (Self::Terminal, true) => "\u{422}\u{435}\u{440}\u{43c}\u{456}\u{43d}\u{430}\u{43b}",
             (Self::Settings, true) => {
@@ -638,6 +661,19 @@ pub(crate) fn capture(output: &Path, uk: bool) -> crate::Result {
         let (x, y) = (store.bounds.x as u32 + 670, store.bounds.y as u32 + 210);
         session.event(Event::Down(x, y))?;
         snapshot(&mut session, "store-detail")?;
+        session.show_only(App::Calculator)?;
+        session.event(Event::Text("(12+30)*2"))?;
+        session.event(Event::Enter)?;
+        snapshot(&mut session, "calculator")?;
+        session.show_only(App::Editor)?;
+        snapshot(&mut session, "editor")?;
+        session.show_only(App::Monitor)?;
+        snapshot(&mut session, "task-monitor")?;
+        session.show_only(App::Files)?;
+        session.place_active(window_chrome::Mode::SnapLeft)?;
+        session.launch(App::Calculator)?;
+        session.place_active(window_chrome::Mode::SnapRight)?;
+        snapshot(&mut session, "snap")?;
         session.command(Command::Motion)?;
         session.command(Command::Side)?;
         for (overlay, suffix) in [
@@ -650,6 +686,6 @@ pub(crate) fn capture(output: &Path, uk: bool) -> crate::Result {
             snapshot(&mut session, suffix)?;
         }
     }
-    println!("Rendered 20 B-nix Desktop host session captures.");
+    println!("Rendered 28 B-nix Desktop host session captures.");
     Ok(())
 }

@@ -229,9 +229,22 @@ The [Liquid Silver exporter](../assets/wallpapers/README.md) regenerates the ori
 
 ## Interactive Desktop host session
 
-Run `cargo run --locked --release -p xtask -- desktop-live` and open the printed loopback URL in a browser. The viewer relays pointer and keyboard input to the Rust session and displays PNG frames from the software compositor. F2 opens the launcher, F4 opens Control Center, and Escape dismisses an open panel. Dock clicks launch or restore applications. The title bar moves a window and its lower corner resizes it. Use the window controls to close, minimize, maximize or restore.
+On Windows, run the PowerShell script from the checkout. It builds and starts a separate WSL2 client, checks the loopback endpoint from Windows, and opens the default browser. The stable default URL is http://127.0.0.1:47835/. It is available while the server is running. The script keeps the server active when the initiating terminal exits. Stop it explicitly before rebuilding, rebooting or shutting down WSL. The old ad hoc preview command printed a temporary address and its listener ended with the task terminal.
 
-Files reads a local fixture tree, Terminal executes its bounded preview commands, Settings applies to the current session, and Store reads explicit fixture metadata. Welcome, Control Center, notifications and lock operate within the same session. The lock presentation covers application content and ignores application input until the explicit preview resume action.
+```powershell
+.\tools\desktop-preview.ps1
+.\tools\desktop-preview.ps1 -Action Status
+.\tools\desktop-preview.ps1 -Action Stop
+.\tools\desktop-preview.ps1 -Resolution 1080p -Language uk
+```
+
+Use `-NoBrowser` to leave the browser launch to the caller and `-Distribution Ubuntu` to select a nondefault WSL distribution. With `-Port`, pass the same port to Start, Status and Stop. Startup diagnoses failures in `target/bnix/desktop-live/<port>/server.log`. The launcher preserves loopback-only access and leaves WSL forwarding and host network settings untouched.
+
+On Linux or inside WSL, run `bash tools/desktop-preview.sh run 47835 720p en` and open the printed loopback URL. Stop the foreground server with Ctrl+C. The low-level command is `cargo run --locked --release -p xtask -- desktop-live 47835 720p en`. The 1080p profile presents a 1920×1080 frame at 150% of the common logical desktop. Independent native resolution reflow remains a separate acceptance item.
+
+The viewer relays pointer and keyboard input to the Rust session and displays software-composited frames. F2 opens Launcher, F4 opens Control Center, and Escape dismisses a panel. Dock clicks launch or restore applications, including windows on the other workspace. Drag the title bar to move a window, or the lower corner to resize it. Use F6/F7/F8 to snap left, restore, or snap right. Desktop 1 and 2 appear in the top panel. Ctrl+Alt+Left/Right switches workspaces and adding Shift moves the focused window. Control Center also offers these actions.
+
+Files reads a fixture tree, Terminal executes bounded preview commands, Settings applies to the current session, and Store reads explicit fixture metadata. Calculator evaluates typed arithmetic, Text Editor edits UTF-8 and saves within the session, and Task Monitor marks its sample data as a fixture. Welcome, Control Center, notifications and lock operate within the same session.
 
 Export deterministic captures and exercise the live browser transport with these commands.
 

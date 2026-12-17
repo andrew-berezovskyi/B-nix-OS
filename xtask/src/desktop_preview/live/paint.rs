@@ -532,6 +532,9 @@ impl Ui<'_, '_> {
             App::Terminal => Icon::Terminal,
             App::Settings => Icon::Settings,
             App::Store => Icon::Store,
+            App::Calculator => Icon::Calculator,
+            App::Editor => Icon::Editor,
+            App::Monitor => Icon::Monitor,
         };
         paint_icon(self.painter.surface, icon, (x as i32, y as i32), 32).map_err(failure)?;
         Ok(())
@@ -540,7 +543,7 @@ impl Ui<'_, '_> {
 
 pub(super) fn overlay_rect(overlay: Overlay) -> Rect {
     match overlay {
-        Overlay::Launcher => rect(16, 49, 408, 306),
+        Overlay::Launcher => rect(16, 49, 408, 424),
         Overlay::Controls => rect(862, 49, 402, 472),
         Overlay::Notifications => rect(862, 49, 402, 376),
         Overlay::Welcome | Overlay::Lock => rect(396, 101, 488, 476),

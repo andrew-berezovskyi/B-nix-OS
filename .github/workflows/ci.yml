@@ -48,9 +48,7 @@ jobs:
           cargo run --locked --release -p xtask -- desktop-capture target/bnix/desktop-session
           cargo run --locked --release -p xtask -- installer-preview target/bnix/installer-preview
       - name: Build and validate the native Rust SDK example
-        run: |
-          bash sdk/rust-cli/stage.sh
-          cargo test --locked --offline --manifest-path sdk/ui-components/Cargo.toml --target-dir target/sdk-ui-components
+        run: bash sdk/verify.sh target/bnix/sdk-verification
       - name: Verify inputs and rebuild UEFI image
         run: |
           cargo xtask fetch

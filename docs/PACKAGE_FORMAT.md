@@ -78,6 +78,8 @@ Use the [immutable catalog snapshot adapter](coordination/agents/04-m7-catalog-s
 
 The [package transaction state model](coordination/agents/04-m7-package-transaction.md) binds receipts to a nonreused operation and phase. An uncertain commit moves to explicit reconciliation before commit or rollback is acknowledged. Service adapters own receipt authentication, replay-safe work, durable state and proof of actual activation.
 
+The [payload verifier](coordination/agents/04-m7-payload.md) preflights path completeness, order, and exact lengths, then checks digests using the service's supplied SHA-256 implementation. Its result borrows the exact checked payload slices. Production storage must preserve that byte identity through staging and activation.
+
 ## Verification
 
 Using the pinned toolchain, run `cargo test --locked -p bnix-package`, `cargo clippy --locked -p bnix-package --all-targets -- -D warnings` and `cargo build --locked -p bnix-package --target x86_64-unknown-none`. These checks exercise metadata only. Native package installation and the M7 acceptance matrix remain open.

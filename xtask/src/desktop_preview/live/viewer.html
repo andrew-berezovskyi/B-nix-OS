@@ -17,7 +17,10 @@
       </div>
       <img id="desktop" width="1280" height="720" tabindex="0" draggable="false"
         alt="Interactive software-rendered B-nix Desktop host session">
-      <output id="status" aria-live="polite">Click the desktop to send keyboard input. F2 opens Applications and F4 opens Control Center.</output>
+      <textarea id="desktop-input" tabindex="-1" rows="1" cols="1"
+        aria-label="Text input for the focused B-nix application" autocomplete="off"
+        spellcheck="false"></textarea>
+      <output id="status" aria-live="polite">Click the desktop to type or paste. F2 opens Applications, F4 opens Control Center, and F6/F7/F8 snap left, restore, or snap right. Use the desktop tabs to switch workspaces.</output>
     </main>
   </body>
 </html>
