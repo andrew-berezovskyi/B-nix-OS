@@ -109,10 +109,18 @@ for profile in ("present", "absent"):
         assert (identity["device"], identity["vendor"]) == (0x1042, 0x1af4), identity
         seen = re.fullmatch(r"BNIX_UEFI_PCI_ID bdf=0000:01:00\.0 vendor=1af4 device=1042 command=([a-f0-9]{4})", outputs[0])
         assert seen and int(seen[1], 16) & 4, outputs
-        assert outputs[-1] == summary + "observed bdf=0000:01:00.0 bars=2 header_unchanged=1 bind=refused reason=bus-master-enabled", outputs
+        assert outputs[-1] == summary + "observed bdf=0000:01:00.0 bars=2 header_unchanged=1 owners_unchanged=1 bind=refused reason=bus-master-enabled", outputs
         expected = {1: (32, 4096), 4: (64, 16384)}
         actual = {}
-        for line in outputs[1:-1]:
+        ownership = [line for line in outputs if line.startswith("BNIX_UEFI_PCI_OWNER ")]
+        assert ownership == [
+            f"BNIX_UEFI_PCI_OWNER protocol={protocol} present=1 by_driver=1 by_child=0 "
+            "exclusive=0 same_controller=1"
+            for protocol in ("pci-io", "virtio", "block-io")
+        ], ownership
+        for line in outputs:
+            if not line.startswith("BNIX_UEFI_PCI_BAR "):
+                continue
             bar = re.fullmatch(
                 r"BNIX_UEFI_PCI_BAR slot=(\d+) width=(\d+) base=([a-f0-9]{16}) bytes=(\d+) "
                 r"max_field=([a-f0-9]{16}) translation=0{16} prefetch=([01])", line,

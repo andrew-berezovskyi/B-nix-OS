@@ -4,6 +4,8 @@ This standalone EFI application reads the firmware resource descriptions for the
 
 The output records firmware observations. BAR extents and a stable PCI configuration header alone cannot establish exclusive ownership or DMA quiescence. OVMF left Command at `0007` on the synthetic cold device. The observer reports a binding refusal. A future trusted handoff must establish a quiescent and exclusively owned endpoint, capture all resource descriptors and CPU address translation, preserve that ownership through `ExitBootServices`, and permit live revalidation before any kernel mapping. The normal Limine path does not invoke this application. [UEFI PCI I/O protocol](https://uefi.org/specs/UEFI/2.11/14_Protocols_PCI_Bus_Support.html) · [UEFI Boot Services lifetime](https://uefi.org/specs/UEFI/2.11/04_EFI_System_Table.html)
 
+The selected endpoint's UEFI ownership is sampled before and after the BAR queries with `OpenProtocolInformation`. The application keeps bounded copies of the agent, controller, attributes and open count entries for PCI I/O, edk2 VirtIO Device and Block I/O, and frees each returned pool. The cold fixture has one same-controller `BY_DRIVER` open on each interface. A future release experiment must resolve every consumer, starting with the Block I/O consumer, before proving acknowledged reset and retiring DMA. The upstream edk2 VirtIO block stop path issues reset and proceeds to release its queue without separately waiting for acknowledgement. [UEFI Boot Services](https://uefi.org/specs/UEFI/2.11/07_Services_Boot_Services.html#efi-boot-services-openprotocolinformation) · [edk2 VirtIO block stop](https://github.com/tianocore/edk2/blob/master/OvmfPkg/VirtioBlkDxe/VirtioBlk.c)
+
 ## Reproduce with pinned Rust and OVMF
 
 Run from the repository root on Linux or WSL2 with Rust 1.88.0, `curl`, `xz`, `mtools`, `xorriso`, Python 3, `qemu-system-x86_64` and the distribution's 4 MiB OVMF firmware files. `replay.py` launches both the cold fixture and an absent-target control. It checks QMP resources, the PCI trace and the complete disposable read-only image.
@@ -36,6 +38,10 @@ rustc +1.88.0 --edition 2024 --test -D warnings "$observer/descriptor.rs" \
 rustc +1.88.0 --edition 2024 --target x86_64-unknown-uefi \
   --sysroot "$sdk/sysroot" -D warnings -C opt-level=s -C panic=abort \
   "$observer/main.rs" -o "$evidence/p442-observer.efi"
+
+rustup run 1.88.0 clippy-driver --edition 2024 --target x86_64-unknown-uefi \
+  --sysroot "$sdk/sysroot" -D warnings -C panic=abort --emit=metadata \
+  "$observer/main.rs" -o "$evidence/p443-observer.rmeta"
 
 media="$(mktemp -d /tmp/bnix-observer-media.XXXXXX)"
 truncate -s 16M "$media/efi.img"

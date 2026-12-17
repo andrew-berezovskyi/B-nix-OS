@@ -14,6 +14,11 @@ use core::{
 
 const STATUS_ERROR: usize = 1 << (usize::BITS - 1);
 const UNSUPPORTED: usize = STATUS_ERROR | 3;
+const NOT_FOUND: usize = STATUS_ERROR | 14;
+const MAX_PROTOCOL_OPENS: usize = 32;
+const BY_CHILD_CONTROLLER: u32 = 0x08;
+const BY_DRIVER: u32 = 0x10;
+const EXCLUSIVE: u32 = 0x20;
 const ABORTED: usize = STATUS_ERROR | 21;
 const BY_PROTOCOL: u32 = 2;
 const UINT32: u32 = 2;
@@ -32,6 +37,19 @@ struct Guid {
     third: u16,
     tail: [u8; 8],
 }
+
+const VIRTIO_DEVICE: Guid = Guid {
+    first: 0xfa92_0010,
+    second: 0x6785,
+    third: 0x4941,
+    tail: [0xb6, 0xec, 0x49, 0x8c, 0x57, 0x9f, 0x16, 0x0a],
+};
+const BLOCK_IO: Guid = Guid {
+    first: 0x964e_5b21,
+    second: 0x6459,
+    third: 0x11d2,
+    tail: [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
+};
 
 const PCI_IO: Guid = Guid {
     first: 0x4cf5_b200,
@@ -61,6 +79,15 @@ struct SystemTable {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct OpenEntry {
+    agent: Handle,
+    controller: Handle,
+    attributes: u32,
+    open_count: u32,
+}
+
+#[repr(C)]
 struct BootServices {
     header: TableHeader,
     _before_free_pool: [usize; 6],
@@ -75,6 +102,9 @@ struct BootServices {
         *mut usize,
         *mut Handle,
     ) -> usize,
+    _before_open_information: [usize; 14],
+    open_information:
+        unsafe extern "efiapi" fn(Handle, *const Guid, *mut *mut OpenEntry, *mut usize) -> usize,
 }
 
 #[repr(C)]
@@ -106,6 +136,8 @@ const _: () = {
     assert!(offset_of!(BootServices, free_pool) == 72);
     assert!(offset_of!(BootServices, handle_protocol) == 152);
     assert!(offset_of!(BootServices, locate_handle) == 176);
+    assert!(offset_of!(BootServices, open_information) == 296);
+    assert!(size_of::<OpenEntry>() == 24);
     assert!(offset_of!(Console, output) == 8);
     assert!(offset_of!(PciIo, read) == 48);
     assert!(offset_of!(PciIo, location) == 112);
@@ -172,7 +204,7 @@ fn is_tcg() -> bool {
 struct Devices {
     host: NonNull<PciIo>,
     port: NonNull<PciIo>,
-    target: Option<NonNull<PciIo>>,
+    target: Option<(Handle, NonNull<PciIo>)>,
 }
 
 fn locate(boot: &BootServices) -> Result<Devices, &'static str> {
@@ -213,7 +245,12 @@ fn locate(boot: &BootServices) -> Result<Devices, &'static str> {
         let destination = match location {
             HOST => &mut host,
             PORT => &mut port,
-            TARGET => &mut target,
+            TARGET => {
+                if target.replace((handle, interface)).is_some() {
+                    return Err("duplicate-pci-location");
+                }
+                continue;
+            }
             _ => continue,
         };
         if destination.replace(interface).is_some() {
@@ -225,6 +262,58 @@ fn locate(boot: &BootServices) -> Result<Devices, &'static str> {
         port: port.ok_or("root-port-missing")?,
         target,
     })
+}
+
+#[derive(Eq, PartialEq)]
+struct Ownership {
+    present: bool,
+    entries: [Option<OpenEntry>; MAX_PROTOCOL_OPENS],
+}
+
+fn owners(boot: &BootServices, handle: Handle, protocol: &Guid) -> Result<Ownership, &'static str> {
+    let mut entries = ptr::null_mut();
+    let mut count = 0;
+    // SAFETY: The handle came from LocateHandle, and both output parameters
+    // are initialized, writable stack slots for this read-only protocol query.
+    let status = unsafe { (boot.open_information)(handle, protocol, &mut entries, &mut count) };
+    let mut result = Ownership {
+        present: status == 0,
+        entries: [None; MAX_PROTOCOL_OPENS],
+    };
+    if status == NOT_FOUND {
+        return Ok(result);
+    }
+    if status != 0 {
+        return Err("protocol-information");
+    }
+    let valid = count <= MAX_PROTOCOL_OPENS && (count == 0 || !entries.is_null());
+    if valid && count != 0 {
+        // SAFETY: On success firmware provides exactly count ABI-defined
+        // entries. The count is capped before copying them to our stack.
+        let entries = unsafe { core::slice::from_raw_parts(entries, count) };
+        for (destination, entry) in result.entries.iter_mut().zip(entries) {
+            *destination = Some(*entry);
+        }
+    }
+    if let Some(pool) = NonNull::new(entries) {
+        // SAFETY: The boot service allocated this exact non-null pool pointer.
+        let freed = unsafe { (boot.free_pool)(pool.as_ptr().cast()) };
+        if freed != 0 {
+            return Err("protocol-free-pool");
+        }
+    }
+    if !valid {
+        return Err("protocol-information-bound");
+    }
+    if result
+        .entries
+        .iter()
+        .flatten()
+        .any(|item| item.agent.is_null() || item.open_count == 0)
+    {
+        return Err("protocol-entry-invalid");
+    }
+    Ok(result)
 }
 
 fn pci_location(pci: NonNull<PciIo>) -> Result<[usize; 4], &'static str> {
@@ -325,7 +414,7 @@ fn observe(boot: &BootServices, console: NonNull<Console>) -> Result<(), &'stati
     {
         return Err("unexpected-root-port");
     }
-    let Some(pci) = devices.target else {
+    let Some((handle, pci)) = devices.target else {
         return emit(
             console,
             format_args!("BNIX_UEFI_PCI_OBSERVER outcome=absent bdf=0000:01:00.0 queries=0"),
@@ -335,9 +424,24 @@ fn observe(boot: &BootServices, console: NonNull<Console>) -> Result<(), &'stati
     if before[0] != 0x1042_1af4 || before[2] >> 16 != 0x0100 || (before[3] >> 16) & 0xff != 0 {
         return Err("unexpected-target");
     }
+    let protocols = [
+        ("pci-io", &PCI_IO),
+        ("virtio", &VIRTIO_DEVICE),
+        ("block-io", &BLOCK_IO),
+    ];
+    let information = [
+        owners(boot, handle, &PCI_IO)?,
+        owners(boot, handle, &VIRTIO_DEVICE)?,
+        owners(boot, handle, &BLOCK_IO)?,
+    ];
     let mut resources = [None; 6];
     for (slot, output) in resources.iter_mut().enumerate() {
         *output = resource(boot, pci, slot as u8)?;
+    }
+    for ((_, protocol), initial) in protocols.iter().zip(&information) {
+        if owners(boot, handle, protocol)? != *initial {
+            return Err("changed-protocol-owners");
+        }
     }
     let after = config::<13>(pci)?;
     if before != after || config::<7>(devices.port)? != port || pci_location(pci)? != TARGET {
@@ -351,6 +455,31 @@ fn observe(boot: &BootServices, console: NonNull<Console>) -> Result<(), &'stati
             "BNIX_UEFI_PCI_ID bdf=0000:01:00.0 vendor=1af4 device=1042 command={command:04x}"
         ),
     )?;
+    for ((protocol, _), state) in protocols.into_iter().zip(information) {
+        let entries = state.entries.iter().flatten();
+        let driver = entries
+            .clone()
+            .filter(|entry| entry.attributes & BY_DRIVER != 0)
+            .count();
+        let child = entries
+            .clone()
+            .filter(|entry| entry.attributes & BY_CHILD_CONTROLLER != 0)
+            .count();
+        let exclusive = entries
+            .clone()
+            .filter(|entry| entry.attributes & EXCLUSIVE != 0)
+            .count();
+        let same_controller = entries
+            .filter(|entry| entry.attributes & BY_DRIVER != 0 && entry.controller == handle)
+            .count();
+        emit(
+            console,
+            format_args!(
+                "BNIX_UEFI_PCI_OWNER protocol={protocol} present={} by_driver={driver} by_child={child} exclusive={exclusive} same_controller={same_controller}",
+                u8::from(state.present),
+            ),
+        )?;
+    }
     for (slot, bar) in resources.into_iter().enumerate() {
         if let Some(bar) = bar {
             emit(
@@ -377,7 +506,7 @@ fn observe(boot: &BootServices, console: NonNull<Console>) -> Result<(), &'stati
     emit(
         console,
         format_args!(
-            "BNIX_UEFI_PCI_OBSERVER outcome=observed bdf=0000:01:00.0 bars={count} header_unchanged=1 bind=refused reason={reason}"
+            "BNIX_UEFI_PCI_OBSERVER outcome=observed bdf=0000:01:00.0 bars={count} header_unchanged=1 owners_unchanged=1 bind=refused reason={reason}"
         ),
     )
 }
