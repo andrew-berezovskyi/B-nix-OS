@@ -9,6 +9,7 @@
 use core::ops::Range;
 
 pub mod document;
+pub mod edit_history;
 pub mod find_panel;
 pub mod search;
 
@@ -39,6 +40,7 @@ pub enum Direction {
     Later,
 }
 
+#[derive(Clone)]
 pub struct TextBuffer<const CAPACITY: usize> {
     bytes: [u8; CAPACITY],
     length: usize,
