@@ -173,3 +173,4 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | D-532 | 03 | P0 | Workspace and compositor policy | Workspace window navigation | `e259b18` selects visible active-workspace windows in stable order despite restacking. Input binding remains open. |
 | P-803 | 04 | P1 | P-802 execution ticket | Installer progress | `2594690` checks monotonic progress against the exact running ticket. Terminal status remains separately acknowledged. |
 | S-1005 | 01 | P2 | M7 manifest and SDK verifier | SDK developer tools | `ec07860` verifies relocated launch entries and retains the exact ELF and payload checks. |
+| A-533 | 05 | P0 | Terminal command history | Terminal application model | `0eaa512` preserves an unfinished UTF-8 draft and cursor across recall, and keeps the command on failed submission. Native command transport and key binding remain open. |
