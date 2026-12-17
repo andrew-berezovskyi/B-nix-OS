@@ -104,15 +104,15 @@ fn external_appearance_sync_preserves_pending_drafts_and_focus() {
     apps.activate(App::Settings, Row::Scale as u8);
     let draft = apps.settings.panel.draft();
     apps.sync_appearance(Mode::Dark, false, false, WindowControls::Right);
-    assert_eq!(apps.applied_preferences(), applied);
-    assert_eq!(apps.settings.panel.draft(), draft);
+    assert_eq!(apps.applied_preferences(), Preferences::default());
+    let expected = Preferences {
+        scale: draft.scale,
+        ..Preferences::default()
+    };
+    assert_eq!(apps.settings.panel.draft(), expected);
     assert_eq!(apps.settings.panel.focused(), Row::Scale);
     apps.activate(App::Settings, Row::Apply as u8);
-    assert_eq!(apps.applied_preferences(), draft);
-    assert!(matches!(apps.mode(), Some(Mode::Light)));
-    apps.sync_appearance(Mode::Dark, false, false, WindowControls::Right);
-    assert_eq!(apps.applied_preferences().theme, PreferenceTheme::Dark);
-    assert_eq!(apps.applied_preferences().scale, draft.scale);
+    assert_eq!(apps.applied_preferences(), expected);
     assert_eq!(apps.settings.panel.focused(), Row::Apply);
     assert!(matches!(apps.mode(), Some(Mode::Dark)));
 }

@@ -39,6 +39,29 @@ impl EditSession {
         self.draft = draft;
     }
 
+    /// Observe newer acknowledged settings. Keep fields edited in this draft,
+    /// and take the observed value for fields the user has left alone.
+    pub fn observe_applied(&mut self, observed: Preferences) {
+        let applied = self.applied;
+        let draft = self.draft;
+        self.draft = Preferences {
+            theme: keep_edit(applied.theme, draft.theme, observed.theme),
+            locale: keep_edit(applied.locale, draft.locale, observed.locale),
+            scale: keep_edit(applied.scale, draft.scale, observed.scale),
+            reduced_motion: keep_edit(
+                applied.reduced_motion,
+                draft.reduced_motion,
+                observed.reduced_motion,
+            ),
+            window_controls: keep_edit(
+                applied.window_controls,
+                draft.window_controls,
+                observed.window_controls,
+            ),
+        };
+        self.applied = observed;
+    }
+
     /// Stage a complete validated import. A malformed import preserves both
     /// the applied value and any outstanding edits.
     pub fn import_draft(&mut self, bytes: &[u8]) -> Result<(), Error> {
@@ -65,6 +88,10 @@ impl EditSession {
         self.applied = self.draft;
         Ok(ApplyOutcome::Applied)
     }
+}
+
+fn keep_edit<T: Eq>(applied: T, draft: T, observed: T) -> T {
+    if draft == applied { observed } else { draft }
 }
 
 #[cfg(test)]

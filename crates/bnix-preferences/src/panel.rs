@@ -79,6 +79,10 @@ impl Panel {
         self.focus = row as usize;
     }
 
+    pub fn observe_applied(&mut self, preferences: Preferences) {
+        self.session.observe_applied(preferences);
+    }
+
     /// Stage the choice from the window appearance controls. Persistence
     /// follows the same explicit Apply flow as the other settings.
     pub fn set_window_controls(&mut self, side: WindowControls) {

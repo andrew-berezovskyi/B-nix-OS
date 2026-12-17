@@ -357,10 +357,6 @@ impl Settings {
     }
 
     fn sync_appearance(&mut self, mode: Mode, uk: bool, reduced: bool, controls: WindowControls) {
-        // External appearance events do not clear staged input choices.
-        if self.panel.is_modified() {
-            return;
-        }
         let mut applied = self.panel.applied();
         applied.theme = match mode {
             Mode::Light => PreferenceTheme::Light,
@@ -375,9 +371,7 @@ impl Settings {
         applied.reduced_motion = reduced;
         applied.window_controls = controls;
         if applied != self.panel.applied() {
-            let focus = self.panel.focused();
-            self.panel = Panel::new(applied);
-            self.panel.focus(focus);
+            self.panel.observe_applied(applied);
             self.mode = self.mode.map(|_| mode);
         }
     }
