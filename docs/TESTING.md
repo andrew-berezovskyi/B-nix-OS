@@ -3,15 +3,16 @@
 Use Linux or Ubuntu 24.04 under WSL2. Run the Linux commands from the repository root. Install Rustup from its official distribution and prepare the host packages.
 
 ```bash
-sudo apt-get install build-essential binutils ca-certificates curl ovmf qemu-system-x86 xorriso
+sudo apt-get install build-essential binutils ca-certificates curl fontconfig ovmf qemu-system-x86 qemu-utils xorriso
 rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy --target x86_64-unknown-none
+cargo fetch --locked
 cargo xtask fetch
 cargo xtask doctor
 ```
 
 `fetch` verifies the pinned Limine downloads by SHA-256. Other commands use the verified local files. `BNIX_OVMF_DIR` can point to a directory containing `OVMF_CODE_4M.fd` and `OVMF_VARS_4M.fd`.
 
-Run `bash tools/qa/host-checks.sh` to reproduce the GitHub Actions locked host and freestanding checks from the repository root.
+Run `bash tools/qa/host-checks.sh` to reproduce the GitHub Actions locked host and freestanding checks from the repository root. The lock check is offline and uses the registry cache populated by `cargo fetch --locked`.
 
 ## Offline root metadata inspection
 
@@ -221,4 +222,5 @@ Pass one to six existing manifest files formatted according to [the package form
 
 ```sh
 cargo run --locked --release -p xtask -- store-preview /tmp/store-preview.png dark en 'editor' /tmp/editor.manifest
+python3 tools/qa/store-preview-test.py target/release/xtask
 ```

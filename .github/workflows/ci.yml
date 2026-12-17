@@ -39,6 +39,7 @@ jobs:
           cargo run --locked --release -p xtask -- desktop-preview target/bnix/desktop-preview
           cargo run --locked --release -p xtask -- desktop-preview "$replay"
           python3 tools/qa/desktop-preview.py target/bnix/desktop-preview "$replay"
+          python3 tools/qa/store-preview-test.py target/release/xtask --evidence target/bnix/store-preview
       - name: Verify inputs and rebuild UEFI image
         run: |
           cargo xtask fetch
@@ -85,6 +86,7 @@ jobs:
             target/bnix/artifact-sha256.txt
             target/bnix/root-crash-evidence.tar
             target/bnix/desktop-preview/*.png
+            target/bnix/store-preview/*.png
             target/bnix/normal/bnix.iso
             target/bnix/normal/initramfs.bnix
             target/bnix/normal/cargo/x86_64-unknown-none/release/bnix-kernel

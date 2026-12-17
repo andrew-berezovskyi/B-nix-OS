@@ -168,7 +168,9 @@ pub(crate) fn run(
         )?;
     }
     let encoded = png::encode(1280, 720, &pixels)?;
-    fs::File::create_new(output)?.write_all(&encoded)?;
+    fs::File::create_new(output)
+        .map_err(|error| format!("create new Store preview {}: {error}", output.display()))?
+        .write_all(&encoded)?;
     println!(
         "{}: host Store preview, {} matching packages",
         output.display(),
