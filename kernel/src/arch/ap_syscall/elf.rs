@@ -22,7 +22,9 @@ pub(crate) const ENABLED: bool = match option_env!("BNIX_AP_ELF_TEST") {
 
 pub(crate) const FAULT_ENABLED: bool = cfg!(bnix_ap_elf_fault);
 pub(crate) const TIMER_ENABLED: bool = cfg!(bnix_ap_elf_timer);
-const DETACH_ENABLED: bool = matches!(option_env!("BNIX_AP_ELF_DETACH_TEST"), Some(value) if matches!(value.as_bytes(), [b'1']));
+const INTERLEAVE_ENABLED: bool = matches!(option_env!("BNIX_AP_ELF_INTERLEAVE_TEST"), Some(value) if matches!(value.as_bytes(), [b'1']));
+const DETACH_ENABLED: bool = INTERLEAVE_ENABLED
+    || matches!(option_env!("BNIX_AP_ELF_DETACH_TEST"), Some(value) if matches!(value.as_bytes(), [b'1']));
 pub(crate) const WAKE_ENABLED: bool = FAULT_ENABLED
     || TIMER_ENABLED
     || match option_env!("BNIX_AP_ELF_WAKE_TEST") {
@@ -37,6 +39,13 @@ const FAULT_TERMINAL: u32 = 3;
 const USER_IF: u64 = 1 << 9;
 const TIMER_DELIVERIES: u64 = 2;
 const DETACHED_TERMINAL: u32 = 4;
+const PEER_GENERATION: u8 = 2;
+const PEER_STATUS: u32 = 29;
+const WAKE_ROUNDS: u8 = if INTERLEAVE_ENABLED {
+    1
+} else {
+    ap_wake::ROUNDS
+};
 const EMPTY: u8 = 0;
 const PUBLISHED: u8 = 1;
 const RUNNING: u8 = 2;
@@ -69,23 +78,30 @@ struct Request {
 // A terminal release follows restoration of the AP's kernel root and MSRs.
 unsafe impl Sync for Request {}
 
-static REQUEST: Request = Request {
-    phase: AtomicU8::new(EMPTY),
-    generation: AtomicU8::new(0),
-    acknowledged_generation: AtomicU8::new(0),
-    owner: AtomicUsize::new(usize::MAX),
-    lapic: AtomicU32::new(u32::MAX),
-    kernel_root: AtomicU64::new(0),
-    root: AtomicU64::new(0),
-    entry: AtomicU64::new(0),
-    stack: AtomicU64::new(0),
-    rsp0: AtomicU64::new(0),
-    exit: AtomicU32::new(u32::MAX),
-    exception: AtomicU32::new(0),
-    acknowledged_root: AtomicU64::new(0),
-    rejected: AtomicUsize::new(0),
-    scratch: UnsafeCell::new(EntryScratch::new(0, 0)),
-};
+static REQUEST: Request = Request::new();
+static PEER: Request = Request::new();
+
+impl Request {
+    const fn new() -> Self {
+        Self {
+            phase: AtomicU8::new(EMPTY),
+            generation: AtomicU8::new(0),
+            acknowledged_generation: AtomicU8::new(0),
+            owner: AtomicUsize::new(usize::MAX),
+            lapic: AtomicU32::new(u32::MAX),
+            kernel_root: AtomicU64::new(0),
+            root: AtomicU64::new(0),
+            entry: AtomicU64::new(0),
+            stack: AtomicU64::new(0),
+            rsp0: AtomicU64::new(0),
+            exit: AtomicU32::new(u32::MAX),
+            exception: AtomicU32::new(0),
+            acknowledged_root: AtomicU64::new(0),
+            rejected: AtomicUsize::new(0),
+            scratch: UnsafeCell::new(EntryScratch::new(0, 0)),
+        }
+    }
+}
 
 struct DetachedFrame {
     frame: Frame,
@@ -324,6 +340,12 @@ fn run_claimed(slot: usize, lapic: u32, root: u64, rsp0: u64, generation: u8) ->
                     {
                         break;
                     }
+                    if INTERLEAVE_ENABLED
+                        && delivery == 1
+                        && !run_peer(slot, lapic, root, rsp0, scratch)
+                    {
+                        break;
+                    }
                     if delivery < TIMER_DELIVERIES {
                         timer.arm_elf_timer();
                     }
@@ -359,20 +381,88 @@ fn run_claimed(slot: usize, lapic: u32, root: u64, rsp0: u64, generation: u8) ->
     }
 }
 
+fn run_peer(
+    slot: usize,
+    lapic: u32,
+    kernel_root: u64,
+    rsp0: u64,
+    origin_scratch: *mut EntryScratch,
+) -> bool {
+    let root = PEER.root.load(Ordering::Relaxed);
+    let scratch = PEER.scratch.get();
+    if scratch == origin_scratch
+        || root == kernel_root
+        || root == REQUEST.root.load(Ordering::Relaxed)
+        || kernel_root != PEER.kernel_root.load(Ordering::Relaxed)
+        || kernel_root != paging::root()
+        || !paging::interrupts_disabled()
+        || !mp::registered_ap(slot, lapic)
+        || REQUEST.phase.load(Ordering::Acquire) != RUNNING
+        || REQUEST.generation.load(Ordering::Relaxed) != 1
+        || TIMER_TICKS.load(Ordering::Relaxed) != 1
+        || DISPATCHER_RESUMES.load(Ordering::Relaxed) != 0
+        || PEER.generation.load(Ordering::Relaxed) != PEER_GENERATION
+        || !PEER.claim(slot, lapic)
+    {
+        return false;
+    }
+
+    PEER.rsp0.store(rsp0, Ordering::Relaxed);
+    // SAFETY: The same verified AP holds both requests, the only live user
+    // continuation is detached in CPU-owned storage, and IF stays clear.
+    // The peer gets a distinct scratch and fresh FP state on hardware entry.
+    // Both roots remain pinned by the BSP until terminal acknowledgement.
+    let (terminal, owned_scratch) = unsafe {
+        scratch.write(EntryScratch::new(rsp0, scratch.addr() as u64));
+        wrmsr(KGS, scratch.addr() as u64);
+        let terminal = bnix_ap_sys_enter(
+            PEER.entry.load(Ordering::Relaxed),
+            PEER.stack.load(Ordering::Relaxed),
+            root,
+            scratch,
+            2,
+        );
+        let owned_scratch = rdmsr(KGS) == scratch.addr() as u64;
+        wrmsr(KGS, origin_scratch.addr() as u64);
+        (terminal, owned_scratch)
+    };
+    if terminal != 1
+        || !owned_scratch
+        || paging::root() != kernel_root
+        || !paging::interrupts_disabled()
+        || !mp::registered_ap(slot, lapic)
+        || REQUEST.phase.load(Ordering::Acquire) != RUNNING
+        || REQUEST.exit.load(Ordering::Relaxed) != u32::MAX
+        || PEER.exit.load(Ordering::Relaxed) != PEER_STATUS
+    {
+        return false;
+    }
+
+    PEER.acknowledged_root.store(root, Ordering::Relaxed);
+    PEER.acknowledged_generation
+        .store(PEER_GENERATION, Ordering::Relaxed);
+    PEER.phase.store(COMPLETE, Ordering::Release);
+    true
+}
+
 pub(super) fn check_exit(
     frame: *const Frame,
     scratch: *const EntryScratch,
     fs: u64,
     gs: u64,
+    xmm: u32,
 ) -> u32 {
-    if !core::ptr::eq(REQUEST.scratch.get(), scratch)
-        || REQUEST.phase.load(Ordering::Acquire) != RUNNING
+    let peer_entry = INTERLEAVE_ENABLED && core::ptr::eq(PEER.scratch.get(), scratch);
+    let request = if peer_entry { &PEER } else { &REQUEST };
+    if !core::ptr::eq(request.scratch.get(), scratch)
+        || (INTERLEAVE_ENABLED && (PEER.phase.load(Ordering::Acquire) == RUNNING) != peer_entry)
+        || request.phase.load(Ordering::Acquire) != RUNNING
         || !mp::registered_ap(
-            REQUEST.owner.load(Ordering::Relaxed),
-            REQUEST.lapic.load(Ordering::Relaxed),
+            request.owner.load(Ordering::Relaxed),
+            request.lapic.load(Ordering::Relaxed),
         )
-        || paging::root() != REQUEST.root.load(Ordering::Relaxed)
-        || REQUEST
+        || paging::root() != request.root.load(Ordering::Relaxed)
+        || request
             .rsp0
             .load(Ordering::Relaxed)
             .checked_sub(size_of::<Frame>() as u64)
@@ -383,11 +473,26 @@ pub(super) fn check_exit(
         return 2;
     }
 
+    if peer_entry {
+        let x87_status: u16;
+        // SAFETY: This reads the local status word. It neither changes AP
+        // x87 state nor accesses the suspended origin's saved FX image.
+        unsafe {
+            core::arch::asm!("fnstsw ax", out("ax") x87_status, options(nomem, nostack, preserves_flags));
+        }
+        if xmm != 0
+            || x87_status & 0x3800 != 0
+            || request.generation.load(Ordering::Relaxed) != PEER_GENERATION
+        {
+            return 2;
+        }
+    }
+
     // SAFETY: The assembly frame has the exact registered AP's RSP0 address.
     // It holds only integer values. No user pointer is dereferenced.
     let frame = unsafe { &*frame };
     let status = frame.registers[9]; // RDI
-    let timer_job = TIMER_ENABLED && REQUEST.generation.load(Ordering::Relaxed) == 1;
+    let timer_job = TIMER_ENABLED && request.generation.load(Ordering::Relaxed) == 1;
     if frame.cs != user::USER_CS
         || frame.ss != user::USER_SS
         || (frame.flags & USER_IF != 0) != timer_job
@@ -398,7 +503,7 @@ pub(super) fn check_exit(
     {
         return 2;
     }
-    REQUEST.exit.store(status as u32, Ordering::Relaxed);
+    request.exit.store(status as u32, Ordering::Relaxed);
     1
 }
 
@@ -418,7 +523,7 @@ pub(in crate::arch) fn run_wake_ap(
     {
         return;
     }
-    ap_wake::run_jobs(lapic, top, bytes, |generation| {
+    ap_wake::run_jobs(lapic, top, bytes, WAKE_ROUNDS, |generation| {
         if REQUEST.generation.load(Ordering::Relaxed) != generation
             || !REQUEST.claim(slot, lapic)
             || !run_claimed(slot, lapic, root, rsp0, generation)
@@ -504,6 +609,12 @@ pub(crate) fn run_wake_bsp(
     REQUEST.owner.store(owner, Ordering::Relaxed);
     REQUEST.lapic.store(lapic, Ordering::Relaxed);
     REQUEST.kernel_root.store(kernel_root, Ordering::Relaxed);
+    if INTERLEAVE_ENABLED {
+        PEER.owner.store(owner, Ordering::Relaxed);
+        PEER.lapic.store(lapic, Ordering::Relaxed);
+        PEER.kernel_root.store(kernel_root, Ordering::Relaxed);
+        PEER.publish(PEER_GENERATION, second_root, second_ip, second_sp);
+    }
     WAKE_TARGET.store(owner, Ordering::Release);
     // A timeout can leave an AP in the ELF root. Keep both allocations
     // until the two exact terminal and wake acknowledgements have arrived.
@@ -522,8 +633,11 @@ pub(crate) fn run_wake_bsp(
                     23
                 },
             ),
-            (2, second_root, second_ip, second_sp, 29),
-        ] {
+            (2, second_root, second_ip, second_sp, PEER_STATUS),
+        ]
+        .into_iter()
+        .take(usize::from(WAKE_ROUNDS))
+        {
             if generation == 2 && REQUEST.completed(generation, first_root) {
                 return Err("AP ELF wake accepted the first acknowledgement twice");
             }
@@ -547,6 +661,15 @@ pub(crate) fn run_wake_bsp(
         Ok(())
     })
     .map_err(Error::Control)?;
+    if INTERLEAVE_ENABLED
+        && (!PEER.completed(PEER_GENERATION, second_root)
+            || PEER.exit.load(Ordering::Relaxed) != PEER_STATUS
+            || DISPATCHER_RESUMES.load(Ordering::Acquire) != TIMER_DELIVERIES)
+    {
+        return Err(Error::Control(
+            "AP peer did not complete before original ELF",
+        ));
+    }
     first.destroy(frames);
     second.destroy(frames);
     if frames.available() != baseline {
@@ -563,6 +686,12 @@ pub(crate) fn run_wake_bsp(
                 return Err(Error::Control(
                     "AP dispatcher missed a detached continuation",
                 ));
+            }
+            if INTERLEAVE_ENABLED {
+                serial::line(format_args!(
+                    "BNIX_AP_ELF_INTERLEAVE_OK cpus={cpus} ap_slot={owner} jobs=2 wakes=1 ticks={ticks} detached={ticks} peer_between=1 resumes={resumed} peer_exit=29 origin_exit=31 eoi={ticks} roots=restored frames=restored"
+                ));
+                return Ok(());
             }
             serial::line(format_args!(
                 "BNIX_AP_ELF_DETACH_OK cpus={cpus} ap_slot={owner} jobs=2 wakes=2 ticks={ticks} detached={ticks} resumes={resumed} exits=31,29 eoi={ticks} roots=restored frames=restored"

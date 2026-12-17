@@ -354,7 +354,7 @@ extern "C" fn bnix_ap_sys_check(
         return 2;
     }
     if elf::ENABLED || elf::WAKE_ENABLED {
-        return elf::check_exit(frame, scratch, saved_fs, saved_gs);
+        return elf::check_exit(frame, scratch, saved_fs, saved_gs, xmm);
     }
     let Some((index, slot)) = SLOTS
         .iter()
