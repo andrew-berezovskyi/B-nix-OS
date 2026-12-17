@@ -13,6 +13,8 @@ mod archive_check;
 mod crypto;
 mod local_input;
 mod plan;
+#[path = "../../../../tools/support/private_store.rs"]
+mod private_store;
 mod provider;
 mod updates;
 use provider::{Store, read_checkpoint};

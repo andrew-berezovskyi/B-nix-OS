@@ -4,8 +4,12 @@ use bnix_package::{
     catalog_trust::{Baseline, Evidence, Policy},
 };
 use std::{
+    fs::{self, OpenOptions},
+    io::Write,
     num::NonZeroU64,
-    os::unix::fs::{DirBuilderExt, symlink},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, symlink},
+    path::PathBuf,
+    process::{self, Command, Stdio},
     sync::{
         Barrier,
         atomic::{AtomicU64, Ordering},
@@ -117,7 +121,7 @@ fn persists_exact_checkpoint_and_rejects_stale_or_conflicting_updates() -> io::R
     );
     assert_eq!(scratch.store().current(SCOPE)?, Some(new));
     assert_eq!(
-        fs::read(store.record_path(SCOPE))?,
+        fs::read(store.directory.anchor().join(record_name(SCOPE)))?,
         new.encode_statement().unwrap()
     );
     assert_eq!(fs::read_dir(&scratch.0)?.count(), 1);
@@ -129,7 +133,7 @@ fn persists_exact_checkpoint_and_rejects_stale_or_conflicting_updates() -> io::R
 fn malformed_wrong_scope_and_symlink_checkpoints_are_never_bootstrap() -> io::Result<()> {
     let scratch = Scratch::fresh();
     let store = scratch.store();
-    let path = store.record_path(SCOPE);
+    let path = store.directory.anchor().join(record_name(SCOPE));
     let foreign = Checkpoint {
         scope: Scope {
             channel: Channel::Beta,
@@ -205,8 +209,8 @@ fn exact_read_only_query_holds_the_directory_lock_through_its_callback() -> io::
     assert!(store.compare_and_persist(SCOPE, None, original)?);
 
     let competing_lock = || {
-        let descriptor = File::open(store.anchor())?;
-        Command::new(&store.flock)
+        let descriptor = File::open(store.directory.anchor())?;
+        Command::new(std::env::var_os("BNIX_TEST_FLOCK").expect("set BNIX_TEST_FLOCK"))
             .env_clear()
             .args(["-x", "-n", "-E", "77", "0"])
             .stdin(Stdio::from(descriptor))
