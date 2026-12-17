@@ -13,6 +13,14 @@ The owner prioritized M5 (50%), M7 (25%), M8 (15%) and M10 (5%), with up to 5% f
 - M7 trust policy `c6f3c9d` binds authenticated statements to an index and checks repository, channel, time and monotonic sequence. A trusted service must provide authentication, trusted time and durable comparison and persistence before activation.
 - M8 `f0c6837` requires confirmation of the full displayed plan, including profile and component choices. Twenty-one tests and 32 preview captures passed. The separate native storage lease and executor checks remain required.
 
+Clean archive `5d6a466` passed `bash tools/qa/host-checks.sh` under pinned WSL2 Rust (540 Rust and 10 Python checks). The [candidate workflow](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/50055480526) covers the native baseline.
+
+- M5 Editor uses the Find controller in the Rust UI from `662d746`. Host tests exercise search, direction, wrap and returning input to the editor. Light and dark captures cover both locales.
+- M5 GUI pool shutdown `2f21c77` closes the submission path and retains existing read tokens until their exact completion. Window-side preferences `432707a` add a v2 record that reads v1 with right-side defaults. An acknowledged apply is required to persist the new setting.
+- M7 `5f9af1c` adds the canonical signing payload and documents an external verification vector. `26c6b9f` checks current durable state and expiry at each scoped use. The trusted key, clock and durable-state providers remain required.
+- M10 `6066b12` adds ELF admission to SDK negative regression checks even when package metadata matches. Two clean local verification runs produced identical artifact hashes.
+- Host viewer `98d93ff` keeps pasted text separate from explicit Enter. The JS event regression and a headless Chrome input test passed.
+
 | Track | Verified result | Remaining native work |
 | --- | --- | --- |
 | M5 rendering | `3dd392a` bypasses covered lower layers only after checking the exact alpha region in the immutable source frame. The fallback retains normal source-over order. Independent QA passed 76 tests. | Normal-image framebuffer handoff and Ring 3 compositor, shared surfaces and authorized input. |

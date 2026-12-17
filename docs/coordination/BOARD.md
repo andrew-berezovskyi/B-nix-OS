@@ -181,3 +181,9 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | A-535 / I-511 | 05/01 | P0 | Portable app models | Editor and Terminal | `33b689a` adds the search controller. `4675886` routes Terminal typing, recall and explicit submission through the shared model. |
 | P-710 | 04 | P1 | Bound catalogue index | Catalogue trust | `c6f3c9d` verifies freshness and orders activation through a durable checkpoint provider. Native providers remain open. |
 | I-803 | 01 | P1 | M8 wizard and executor handoff | Installation confirmation | `f0c6837` rejects stale approval after the reviewed plan changes, even with the same fixture. |
+| D-535 | 03 | P0 | Per-session buffer ownership | GUI teardown | `2f21c77` blocks new work and requires exact queued/read completion before detach. |
+| A-536 | 05 | P0 | A-535 find controller | Editor app | `662d746` binds visible bilingual search, selection and keyboard navigation to the host-rendered Rust view. |
+| I-512 | 01 | P0 | Versioned settings | Window controls | `432707a` persists side in v2 with v1 compatibility. Live Settings binding is next. |
+| P-710 / P-711 | 04 | P1 | Trusted catalogue statement | Catalogue encoding and use | `5f9af1c` encodes the signed payload; `26c6b9f` scopes each verified use to live durable state and time. |
+| S-1006 | 01 | P2 | SDK sample package | SDK verification | `6066b12` proves matching manifest digest does not bypass ELF validation. |
+| I-513 | 01/06 | P2 | Host input regression | Viewer transport | `98d93ff` separates pasted text from explicit Enter; verified by the event test and headless Chrome. |
