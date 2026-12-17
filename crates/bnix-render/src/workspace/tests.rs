@@ -561,3 +561,99 @@ fn full_workspace_reorder_validates_every_id_before_mutating() {
     set.reorder(&reverse).unwrap();
     assert_eq!(set.active(), active);
 }
+
+#[test]
+fn workspace_definitions_are_canonical_and_restore_only_empty_layout() {
+    let mut model = Workspaces::new();
+    let first = model.active();
+    let retired = model.create().unwrap();
+    model.remove(retired).unwrap();
+    let named = model.create().unwrap();
+    model.rename(named, Some("Caf\u{e9}")).unwrap();
+    model.reorder(&[named, first]).unwrap();
+    let mut windows = stack();
+    let root = windows.insert(bounds(1)).unwrap();
+    model.track(&windows, root, named).unwrap();
+    model.select(named).unwrap();
+    model.remember_focus(&windows, root).unwrap();
+    model.select(first).unwrap();
+
+    let mut bytes = [0xA5; 24];
+    let used = model.encode_definitions(&mut bytes).unwrap();
+    assert_eq!(&bytes[..used], b"BNWS\x01\x02\x01\x00\x05Caf\xc3\xa9\x00");
+    assert!(bytes[used..].iter().all(|&byte| byte == 0xA5));
+
+    let mut restored = Workspaces::from_definitions(&bytes[..used]).unwrap();
+    let new_named = restored.ids().next().unwrap();
+    let new_default = restored.ids().nth(1).unwrap();
+    assert_ne!(new_named, named);
+    assert_eq!(restored.active(), new_default);
+    assert_eq!(restored.custom_name(new_named), Ok(Some("Caf\u{e9}")));
+    assert_eq!(restored.custom_name(new_default), Ok(None));
+    assert_eq!(restored.overview(&windows, new_named).unwrap().count(), 0);
+    assert_eq!(restored.preferred_focus(&windows, new_named), Ok(None));
+    restored.track(&windows, root, new_named).unwrap();
+    let mut encoded = [0; 24];
+    assert_eq!(restored.encode_definitions(&mut encoded), Ok(used));
+    assert_eq!(&encoded[..used], &bytes[..used]);
+}
+
+#[test]
+fn full_workspace_definition_record_has_an_exact_bounded_size() {
+    let mut model = Workspaces::new();
+    let name = "\u{e9}".repeat(32);
+    model.rename(model.active(), Some(&name)).unwrap();
+    for _ in 1..MAX_WORKSPACES {
+        let id = model.create().unwrap();
+        model.rename(id, Some(&name)).unwrap();
+        model.select(id).unwrap();
+    }
+    let mut short = [0xC3; MAX_WORKSPACE_DEFINITIONS_BYTES - 1];
+    assert_eq!(
+        model.encode_definitions(&mut short),
+        Err(DefinitionsError::OutputTooSmall)
+    );
+    assert!(short.iter().all(|&byte| byte == 0xC3));
+    let mut bytes = [0; MAX_WORKSPACE_DEFINITIONS_BYTES];
+    assert_eq!(model.encode_definitions(&mut bytes), Ok(528));
+    for end in 0..bytes.len() {
+        assert_eq!(
+            Workspaces::from_definitions(&bytes[..end]).err(),
+            Some(DefinitionsError::Truncated)
+        );
+    }
+    let loaded = Workspaces::from_definitions(&bytes).unwrap();
+    assert_eq!(loaded.ids().count(), MAX_WORKSPACES);
+    assert_eq!(loaded.ids().last(), Some(loaded.active()));
+    assert!(
+        loaded
+            .ids()
+            .all(|id| loaded.custom_name(id) == Ok(Some(name.as_str())))
+    );
+}
+
+#[test]
+fn workspace_definition_decode_rejects_ambiguous_or_invalid_records() {
+    let fixtures: &[(&[u8], DefinitionsError)] = &[
+        (b"XXWS\x01\x01\x00\x00\x00", DefinitionsError::Magic),
+        (b"BNWS\x02\x01\x00\x00\x00", DefinitionsError::Version),
+        (b"BNWS\x01\x01\x00\x01\x00", DefinitionsError::Reserved),
+        (b"BNWS\x01\x00\x00\x00\x00", DefinitionsError::Count),
+        (b"BNWS\x01\x09\x00\x00\x00", DefinitionsError::Count),
+        (b"BNWS\x01\x01\x01\x00\x00", DefinitionsError::ActiveOrdinal),
+        (b"BNWS\x01\x01\x00\x00\x41", DefinitionsError::Name),
+        (b"BNWS\x01\x01\x00\x00\x02\xc3\xff", DefinitionsError::Name),
+        (b"BNWS\x01\x01\x00\x00\x02  ", DefinitionsError::Name),
+        (
+            b"BNWS\x01\x02\x00\x00\x01a\x03\xe2\x80\xa8",
+            DefinitionsError::Name,
+        ),
+        (
+            b"BNWS\x01\x01\x00\x00\x00\x00",
+            DefinitionsError::TrailingBytes,
+        ),
+    ];
+    for &(record, error) in fixtures {
+        assert_eq!(Workspaces::from_definitions(record).err(), Some(error));
+    }
+}

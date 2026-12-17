@@ -2,6 +2,10 @@
 
 use crate::window_stack::{MAX_WINDOWS, Window, WindowId, WindowStack};
 
+mod definitions;
+
+pub use definitions::{DefinitionsError, MAX_WORKSPACE_DEFINITIONS_BYTES};
+
 pub const MAX_WORKSPACES: usize = 8;
 pub const MAX_WORKSPACE_NAME_BYTES: usize = 64;
 
