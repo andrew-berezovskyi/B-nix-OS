@@ -16,10 +16,17 @@ pub enum NavigationError {
     Disabled,
     NoTarget,
     UnexpectedPath,
+    UnexpectedDirectory,
 }
 
-pub struct Navigation<const CAPACITY: usize> {
-    paths: [Option<AbsolutePath>; CAPACITY],
+struct Visit<State> {
+    path: AbsolutePath,
+    state: State,
+}
+
+/// Navigation and optional per-visit state for one independently owned pane.
+pub struct Navigation<const CAPACITY: usize, State = ()> {
+    visits: [Option<Visit<State>>; CAPACITY],
     head: usize,
     count: usize,
     current: usize,
@@ -27,13 +34,34 @@ pub struct Navigation<const CAPACITY: usize> {
 
 impl<const CAPACITY: usize> Navigation<CAPACITY> {
     pub fn new(opened: AbsolutePath) -> Result<Self, NavigationError> {
+        Self::with_state(opened, ())
+    }
+
+    pub fn confirm_history(
+        &mut self,
+        direction: Direction,
+        opened: &AbsolutePath,
+    ) -> Result<(), NavigationError> {
+        self.confirm_history_matching(direction, opened, |_| true)
+    }
+
+    pub fn visit(&mut self, opened: AbsolutePath) -> bool {
+        self.visit_with_state(opened, ())
+    }
+}
+
+impl<const CAPACITY: usize, State> Navigation<CAPACITY, State> {
+    pub fn with_state(opened: AbsolutePath, state: State) -> Result<Self, NavigationError> {
         if CAPACITY == 0 {
             return Err(NavigationError::Disabled);
         }
-        let mut paths = [const { None }; CAPACITY];
-        paths[0] = Some(opened);
+        let mut visits = [const { None }; CAPACITY];
+        visits[0] = Some(Visit {
+            path: opened,
+            state,
+        });
         Ok(Self {
-            paths,
+            visits,
             head: 0,
             count: 1,
             current: 0,
@@ -41,39 +69,59 @@ impl<const CAPACITY: usize> Navigation<CAPACITY> {
     }
 
     pub fn current(&self) -> &AbsolutePath {
-        self.path(self.current)
+        &self.entry(self.current).path
+    }
+
+    pub fn current_state(&self) -> &State {
+        &self.entry(self.current).state
+    }
+
+    pub fn current_state_mut(&mut self) -> &mut State {
+        let index = self.index(self.current);
+        &mut self.visits[index]
+            .as_mut()
+            .expect("populated navigation entry")
+            .state
     }
 
     /// Return a path to try opening. The active directory remains unchanged.
     pub fn target(&self, direction: Direction) -> Option<&AbsolutePath> {
-        self.position(direction).map(|position| self.path(position))
+        self.position(direction)
+            .map(|position| &self.entry(position).path)
     }
 
-    /// Record the completed open for a back or forward request. Failed,
-    /// unavailable or mismatched requests leave the active directory intact.
-    pub fn confirm_history(
+    /// Record a successful history open only when the normalized path and
+    /// caller-provided identity check both match the stored visit. Errors
+    /// leave the active visit and both branches intact.
+    pub fn confirm_history_matching(
         &mut self,
         direction: Direction,
         opened: &AbsolutePath,
+        matches_directory: impl FnOnce(&State) -> bool,
     ) -> Result<(), NavigationError> {
         let next = self.position(direction).ok_or(NavigationError::NoTarget)?;
-        if self.path(next).as_str() != opened.as_str() {
+        let visit = self.entry(next);
+        if visit.path.as_str() != opened.as_str() {
             return Err(NavigationError::UnexpectedPath);
+        }
+        if !matches_directory(&visit.state) {
+            return Err(NavigationError::UnexpectedDirectory);
         }
         self.current = next;
         Ok(())
     }
 
-    /// Record a newly opened directory. A duplicate of the active path leaves
-    /// its history intact. Other visits discard the forward branch.
-    pub fn visit(&mut self, opened: AbsolutePath) -> bool {
+    /// Record a newly opened directory and its initial state. A duplicate
+    /// active path keeps its stored state and forward branch. The caller can
+    /// explicitly refresh that state after revalidating the active directory.
+    pub fn visit_with_state(&mut self, opened: AbsolutePath, state: State) -> bool {
         if self.current().as_str() == opened.as_str() {
             return false;
         }
         let retained = self.current + 1;
         for discarded in retained..self.count {
             let index = self.index(discarded);
-            self.paths[index] = None;
+            self.visits[index] = None;
         }
         self.count = retained;
         if self.count == CAPACITY {
@@ -81,14 +129,17 @@ impl<const CAPACITY: usize> Navigation<CAPACITY> {
             self.count -= 1;
         }
         let index = self.index(self.count);
-        self.paths[index] = Some(opened);
+        self.visits[index] = Some(Visit {
+            path: opened,
+            state,
+        });
         self.current = self.count;
         self.count += 1;
         true
     }
 
-    fn path(&self, position: usize) -> &AbsolutePath {
-        self.paths[self.index(position)]
+    fn entry(&self, position: usize) -> &Visit<State> {
+        self.visits[self.index(position)]
             .as_ref()
             .expect("populated navigation entry")
     }
@@ -116,6 +167,32 @@ mod tests {
 
     fn path(text: &str) -> AbsolutePath {
         AbsolutePath::normalize(text.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn restores_visit_state_only_for_the_confirmed_directory_identity() {
+        let mut tab = Navigation::<2, _>::with_state(path("/one"), (1, "root")).unwrap();
+        let other = Navigation::<2, _>::with_state(path("/one"), (1, "other tab")).unwrap();
+        assert!(tab.visit_with_state(path("/two"), (2, "")));
+        tab.current_state_mut().1 = "filter";
+        assert_eq!(
+            tab.confirm_history_matching(Direction::Back, &path("/one"), |state| state.0 == 99),
+            Err(NavigationError::UnexpectedDirectory)
+        );
+        assert_eq!(tab.current_state(), &(2, "filter"));
+        tab.confirm_history_matching(Direction::Back, &path("/one"), |state| state.0 == 1)
+            .unwrap();
+        assert_eq!(tab.current_state(), &(1, "root"));
+        assert!(!tab.visit_with_state(path("/one"), (1, "replacement")));
+        assert_eq!(tab.current_state(), &(1, "root"));
+        tab.confirm_history_matching(Direction::Forward, &path("/two"), |state| state.0 == 2)
+            .unwrap();
+        assert_eq!(tab.current_state(), &(2, "filter"));
+        assert_eq!(other.current_state(), &(1, "other tab"));
+        assert!(tab.visit_with_state(path("/three"), (3, "fresh")));
+        tab.confirm_history_matching(Direction::Back, &path("/two"), |state| state.0 == 2)
+            .unwrap();
+        assert!(tab.target(Direction::Back).is_none());
     }
 
     #[test]
