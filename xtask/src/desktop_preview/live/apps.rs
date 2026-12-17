@@ -7,11 +7,14 @@ use bnix_files_path::{
     listing::{DirectorySnapshot, Filter as FileFilter, Kind, ListedEntry},
 };
 use bnix_package::{
-    Manifest, Version,
+    Architecture, Manifest, Scope, Version,
+    catalog_snapshot::Snapshot,
+    installed_graph::Target,
     store::{
-        Availability, Catalog, Filter as StoreFilter, Language, Offer, Results as StoreResults,
+        Availability, Catalog, Filter as StoreFilter, Language, Results as StoreResults,
         Row as StoreRow, Section, Sort,
     },
+    update::{Channel, Coverage},
 };
 use bnix_preferences::{
     Locale, Preferences, Theme as PreferenceTheme, WindowControls,
@@ -471,12 +474,25 @@ const SAMPLE_EDITOR_INSTALLED: &str = concat!(
     "license\tPreview fixture\nentry\tbin/editor\nicon\t-\n",
     "file\tbin/editor\texec\t1\t0000000000000000000000000000000000000000000000000000000000000000\n",
 );
+const SAMPLE_EDITOR_BETA: &str = concat!(
+    "BNIX-PACKAGE\t1\nid\torg.bnix.editor\nversion\t3.0.0\narch\tx86_64\nkind\tapp\nscope\tuser\n",
+    "min-os\t2.0.0\ntitle\tText Editor Beta\ndescription\tBeta preview manifest\npublisher\tB-nix\ncategory\tutilities\n",
+    "license\tPreview fixture\nentry\tbin/editor\nicon\t-\n",
+    "file\tbin/editor\texec\t1\t0000000000000000000000000000000000000000000000000000000000000000\n",
+);
 const SAMPLE_CALCULATOR: &str = concat!(
     "BNIX-PACKAGE\t1\nid\torg.bnix.calculator\nversion\t1.0.0\narch\tx86_64\nkind\tapp\nscope\tuser\n",
     "min-os\t2.0.0\ntitle\tCalculator\ndescription\tCalculator preview manifest\npublisher\tB-nix\ncategory\tutilities\n",
     "license\tPreview fixture\nentry\tbin/calculator\nicon\t-\n",
     "file\tbin/calculator\texec\t1\t0000000000000000000000000000000000000000000000000000000000000000\n",
 );
+const STORE_FIXTURE_CHANNELS: [Channel; 3] = [Channel::Stable, Channel::Stable, Channel::Beta];
+const STORE_REQUEST_CHANNEL: Channel = Channel::Stable;
+const STORE_FIXTURE_TARGET: Target = Target {
+    scope: Scope::User,
+    architecture: Architecture::X86_64,
+    os: Version(2, 0, 0),
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StoreItem {
@@ -485,6 +501,8 @@ enum StoreItem {
 }
 
 impl StoreItem {
+    const ALL: [Self; 2] = [Self::Calculator, Self::Editor];
+
     const fn action(self) -> u8 {
         match self {
             Self::Calculator => STORE_CALCULATOR,
@@ -492,17 +510,20 @@ impl StoreItem {
         }
     }
 
-    fn from_id(id: &str) -> Option<Self> {
-        match id {
-            "org.bnix.calculator" => Some(Self::Calculator),
-            "org.bnix.editor" => Some(Self::Editor),
-            _ => None,
+    const fn id(self) -> &'static str {
+        match self {
+            Self::Calculator => "org.bnix.calculator",
+            Self::Editor => "org.bnix.editor",
         }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.id() == id)
     }
 }
 
 struct Store {
-    offers: [Manifest<'static>; 2],
+    releases: [Manifest<'static>; 3],
     installed: Manifest<'static>,
     query: String,
     section: Section,
@@ -517,7 +538,11 @@ impl Store {
                 .map_err(|error| format!("Store preview manifest: {error:?}").into())
         }
         Ok(Self {
-            offers: [parse(SAMPLE_EDITOR)?, parse(SAMPLE_CALCULATOR)?],
+            releases: [
+                parse(SAMPLE_CALCULATOR)?,
+                parse(SAMPLE_EDITOR)?,
+                parse(SAMPLE_EDITOR_BETA)?,
+            ],
             installed: parse(SAMPLE_EDITOR_INSTALLED)?,
             query: String::new(),
             section: Section::Catalog,
@@ -574,16 +599,27 @@ impl Store {
     }
 
     fn browse<T>(&self, show: impl FnOnce(StoreResults<'_, 2>) -> T) -> crate::Result<T> {
-        let offers = [
-            Offer {
-                manifest: &self.offers[0],
-                availability: Availability::Offline,
-            },
-            Offer {
-                manifest: &self.offers[1],
-                availability: Availability::Offline,
-            },
-        ];
+        let snapshot = Snapshot::new(&self.releases, &STORE_FIXTURE_CHANNELS, Coverage::Partial)
+            .map_err(|error| format!("Store preview fixture snapshot: {error:?}"))?;
+        let session = snapshot
+            .session(
+                std::slice::from_ref(&self.installed),
+                STORE_FIXTURE_TARGET,
+                STORE_REQUEST_CHANNEL,
+            )
+            .map_err(|error| format!("Store preview fixture scope: {error:?}"))?;
+        let mut offers = Vec::with_capacity(StoreItem::ALL.len());
+        for item in StoreItem::ALL {
+            let choice = session
+                .browse_offer(item.id())
+                .map_err(|error| format!("Store preview fixture offer: {error:?}"))?;
+            if let Some(mut offer) = choice.release.store_offer() {
+                if offer.availability == Availability::Available {
+                    offer.availability = Availability::Offline;
+                }
+                offers.push(offer);
+            }
+        }
         let installed = [&self.installed];
         let rows = Catalog::new(&offers, &installed)
             .and_then(|catalog| {

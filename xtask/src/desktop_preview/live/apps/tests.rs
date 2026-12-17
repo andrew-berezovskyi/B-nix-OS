@@ -58,8 +58,44 @@ fn applied_settings_and_store_modes_are_explicit() {
     assert_eq!(apps.store.section, Section::Updates);
     apps.text(App::Store, "EditoX\u{8}r");
     assert_eq!(apps.store.query, "Editor");
-    assert_eq!(apps.store.offers[0].id, apps.store.installed.id);
-    assert!(apps.store.offers[0].version > apps.store.installed.version);
+    apps.store
+        .browse(|rows| {
+            let row = find_store_item(&rows, StoreItem::Editor).unwrap();
+            assert_eq!(row.manifest.id, apps.store.installed.id);
+            assert!(row.manifest.version > apps.store.installed.version);
+        })
+        .unwrap();
+}
+
+#[test]
+fn store_fixture_browse_applies_stable_selection_and_preserves_incompatible_status() {
+    let mut store = Store::new().unwrap();
+    assert_eq!(store.releases[2].version, Version(3, 0, 0));
+    assert_eq!(STORE_FIXTURE_CHANNELS[2], Channel::Beta);
+    store.releases[0].min_os = Version(3, 0, 0);
+
+    store
+        .browse(|rows| {
+            let editor = find_store_item(&rows, StoreItem::Editor).unwrap();
+            assert_eq!(editor.manifest.version, Version(2, 0, 0));
+            assert_eq!(editor.installed_version, Some(Version(1, 0, 0)));
+            assert_eq!(
+                editor.candidate.unwrap().availability,
+                Availability::Offline
+            );
+
+            let calculator = find_store_item(&rows, StoreItem::Calculator).unwrap();
+            assert_eq!(calculator.installed_version, None);
+            assert_eq!(
+                calculator.candidate.unwrap().availability,
+                Availability::Incompatible
+            );
+            assert_eq!(
+                install_status(calculator),
+                "Installation unavailable: incompatible package"
+            );
+        })
+        .unwrap();
 }
 
 #[test]
