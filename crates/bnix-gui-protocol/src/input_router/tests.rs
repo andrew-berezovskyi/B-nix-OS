@@ -29,6 +29,80 @@ fn dispatch(router: &mut InputRouter) -> (Receiver, Event) {
 }
 
 #[test]
+fn clipboard_delivery_follows_keyboard_focus_and_disconnect_revokes_source() {
+    let mut router = InputRouter::new();
+    let producer = router.attach().unwrap();
+    let consumer = router.attach().unwrap();
+    router.set_focus(Some(producer)).unwrap();
+    router.set_capture(Some(consumer)).unwrap();
+    assert_eq!(
+        router.copy_text(producer, b"draft"),
+        Err(clipboard::Error::ResyncRequired)
+    );
+    sync(&mut router);
+    let text = "line\n\u{0457}\t";
+    router.copy_text(producer, text.as_bytes()).unwrap();
+    assert_eq!(
+        router.paste_text(consumer, |_| panic!("capture does not grant focus")),
+        Err(clipboard::Error::NotFocused)
+    );
+    router.set_focus(Some(consumer)).unwrap();
+    sync(&mut router);
+    router
+        .paste_text(consumer, |pasted| assert_eq!(pasted, text))
+        .unwrap();
+    router.detach(producer).unwrap();
+    assert_eq!(
+        router.paste_text(consumer, |_| panic!("retired clipboard source")),
+        Err(clipboard::Error::Empty)
+    );
+}
+
+#[test]
+fn invalid_clipboard_input_preserves_value_and_lock_erases_it() {
+    let mut router = InputRouter::new();
+    let owner = router.attach().unwrap();
+    router.set_focus(Some(owner)).unwrap();
+    sync(&mut router);
+    let bytes = [b'a'; clipboard::MAX_TEXT_BYTES];
+    router.copy_text(owner, &bytes).unwrap();
+    assert_eq!(
+        router.copy_text(owner, &[b'b'; clipboard::MAX_TEXT_BYTES + 1]),
+        Err(clipboard::Error::TooLong)
+    );
+    for invalid in [b"\x00".as_slice(), &[0xff][..]] {
+        assert_eq!(
+            router.copy_text(owner, invalid),
+            Err(clipboard::Error::InvalidText)
+        );
+    }
+    router
+        .paste_text(owner, |text| assert_eq!(text.as_bytes(), bytes))
+        .unwrap();
+
+    let mut sibling = InputRouter::new();
+    let sibling_owner = sibling.attach().unwrap();
+    sibling.set_focus(Some(sibling_owner)).unwrap();
+    sync(&mut sibling);
+    assert_eq!(
+        sibling.paste_text(sibling_owner, |_| panic!("clipboard is session-local")),
+        Err(clipboard::Error::Empty)
+    );
+
+    router.set_clipboard_locked(true);
+    assert_eq!(router.copy_text(owner, b"x"), Err(clipboard::Error::Locked));
+    assert_eq!(
+        router.paste_text(owner, |_| panic!("clipboard is locked")),
+        Err(clipboard::Error::Locked)
+    );
+    router.set_clipboard_locked(false);
+    assert_eq!(
+        router.paste_text(owner, |_| panic!("pre-lock clipboard was cleared")),
+        Err(clipboard::Error::Empty)
+    );
+}
+
+#[test]
 fn routes_keyboard_to_focus_and_pointer_to_capture_then_falls_back() {
     let mut router = InputRouter::new();
     let a = router.attach().unwrap();

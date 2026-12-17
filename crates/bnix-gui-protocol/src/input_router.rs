@@ -1,6 +1,9 @@
 //! Bounded compositor input routing before transport delivery.
 
-use crate::input::Event;
+use crate::{
+    clipboard::{self, Clipboard},
+    input::Event,
+};
 
 pub const MAX_RECEIVERS: usize = 16;
 pub const MAX_QUEUED: usize = 32;
@@ -48,6 +51,7 @@ pub struct InputRouter {
     len: usize,
     epoch: Option<u64>,
     needs_resync: bool,
+    clipboard: Clipboard,
 }
 
 impl Default for InputRouter {
@@ -68,6 +72,7 @@ impl InputRouter {
             len: 0,
             epoch: Some(1),
             needs_resync: false,
+            clipboard: Clipboard::new(),
         }
     }
 
@@ -85,6 +90,7 @@ impl InputRouter {
 
     pub fn detach(&mut self, receiver: Receiver) -> Result<(), RouteError> {
         self.require_live(receiver)?;
+        self.clipboard.detach(receiver);
         self.receivers[receiver.slot] = None;
         let focused = self.focus == Some(receiver);
         let captured = self.capture == Some(receiver);
@@ -118,6 +124,44 @@ impl InputRouter {
         if self.capture != receiver {
             self.invalidate()?;
             self.capture = receiver;
+        }
+        Ok(())
+    }
+
+    /// The trusted compositor calls this at the session lock boundary.
+    /// Locking clears ordinary clipboard contents before authentication UI.
+    pub fn set_clipboard_locked(&mut self, locked: bool) {
+        self.clipboard.set_locked(locked);
+    }
+
+    /// Copy after an explicit user action on the authenticated focused
+    /// endpoint. The transport authenticates the endpoint and user intent.
+    pub fn copy_text(&mut self, receiver: Receiver, bytes: &[u8]) -> Result<(), clipboard::Error> {
+        self.clipboard_access(receiver)?;
+        self.clipboard.copy(receiver, bytes)
+    }
+
+    /// Deliver text synchronously after an explicit paste action. The
+    /// transport must deliver only to the authenticated focused recipient.
+    /// Paste is a text operation. The recipient decides how to edit its state.
+    pub fn paste_text<T>(
+        &self,
+        receiver: Receiver,
+        deliver: impl FnOnce(&str) -> T,
+    ) -> Result<T, clipboard::Error> {
+        self.clipboard_access(receiver)?;
+        self.clipboard.paste(deliver)
+    }
+
+    fn clipboard_access(&self, receiver: Receiver) -> Result<(), clipboard::Error> {
+        if self.clipboard.locked() {
+            return Err(clipboard::Error::Locked);
+        }
+        if self.focus != Some(receiver) || self.require_live(receiver).is_err() {
+            return Err(clipboard::Error::NotFocused);
+        }
+        if self.needs_resync || self.epoch.is_none() {
+            return Err(clipboard::Error::ResyncRequired);
         }
         Ok(())
     }

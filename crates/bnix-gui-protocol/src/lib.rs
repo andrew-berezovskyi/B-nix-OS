@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod buffer_pool;
+pub mod clipboard;
 pub mod damage;
 pub mod input;
 pub mod input_router;
