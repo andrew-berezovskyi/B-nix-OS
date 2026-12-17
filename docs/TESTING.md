@@ -224,3 +224,5 @@ Pass one to six existing manifest files formatted according to [the package form
 cargo run --locked --release -p xtask -- store-preview /tmp/store-preview.png dark en 'editor' /tmp/editor.manifest
 python3 tools/qa/store-preview-test.py target/release/xtask
 ```
+
+The [Liquid Silver exporter](../assets/wallpapers/README.md) regenerates the original light and dark art with Python's standard library. CI generates the preview size and checks the decoded RGB fingerprints. The 4K profile can be regenerated and verified separately.

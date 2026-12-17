@@ -52,7 +52,7 @@ Unknown header versions, record types and unsupported values fail closed. Add a 
 
 The resolver takes a catalog sorted by package ID and numeric version, explicit roots sorted by ID, a sorted snapshot of installed versions, and the current OS version. It accepts up to 128 catalog entries, 32 roots, 128 installed packages, and a traversal depth of 32. Each requested dependency must resolve to one exact catalog version. Multiple requested versions of one package, cycles, missing entries, unmet minimum OS versions, and downgrades fail the plan. Identical shared dependencies produce one step.
 
-A successful plan lists catalog indices in dependency-first order. Each step identifies an install, upgrade, or unchanged installed version. This covers the requested graph. A future service must authenticate the catalog and installed state, evaluate reverse dependencies of other installed packages and cross-package path ownership, and ensure that transactional execution still uses the validated snapshots.
+A successful plan lists catalog indices in dependency-first order. Each step identifies an install, upgrade, or unchanged installed version. This covers the requested graph. Before execution, supply the original catalog and a complete installed snapshot to the [installed graph validator](coordination/agents/04-m7-installed-graph.md). It checks the whole final scope, including unchanged consumers, exact reverse dependencies, cycles, and collisions between claimed file paths or their ancestors. The validator bounds the final state to 128 packages and 1,024 paths. The service is responsible for authenticating both snapshots and preserving the binding between the plan and its original catalog through transactional execution.
 
 ## Offline update selection
 
@@ -62,7 +62,7 @@ Stable admits Stable releases. Beta admits Stable and Beta releases. Development
 
 If no compatible update is available, a newer admitted release blocked by platform requirements yields Blocked. Current requires complete evidence and an exact compatible installed version in the selected channel. Ahead requires complete evidence that compatible catalog versions are all older, with no newer admitted blocked candidate. Missing or incomplete evidence otherwise yields Unknown.
 
-An available selection becomes an offline update plan only after rechecking the installed snapshot and rerunning selection under the current catalog and target policy. Exact dependency resolution then yields ordered actions. All selected dependencies must follow the same channel and target restrictions, and downgrades are refused. The plan covers the requested graph and does not indicate that content has been fetched, installed, activated, or committed. The update service must authenticate content, check reverse dependencies and path ownership, and revalidate state before transactional activation.
+An available selection becomes an offline update plan only after rechecking the installed snapshot and rerunning selection under the current catalog and target policy. Exact dependency resolution then yields ordered actions. All selected dependencies must follow the same channel and target restrictions, and downgrades are refused. The update service must authenticate content, run the installed graph validator, and revalidate state before transactional activation.
 
 ## Store snapshots
 

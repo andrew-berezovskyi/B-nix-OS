@@ -136,3 +136,6 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | D-526 | 03 | VERIFIED COMPONENT | Supplied launcher catalog, Unicode search and stable keyboard selection at `3e703da`. |
 | P-703 / P-704 | 04 | VERIFIED COMPONENT | Manual/periodic update check state and localized release/screenshot metadata at `811ffba` and `40eb372`. |
 | I-507 | 01 / 06 | VERIFIED HOST PREVIEW | Local Store metadata rendering and filtering at `03e5d7d`; exact reversed-input replay, malformed/duplicate rejection and independent visual check. |
+| A-524 / A-525 | 05 / 06 | VERIFIED COMPONENT | Checked Terminal viewport selection and Files list/tile ordering at `527b317` and `f831a83`. Native clipboard and directory binding remain open. |
+| D-527 | 03 / 06 | VERIFIED HOST EXPORT | Original light/dark Liquid Silver, 4K replay and independent preview verification at `7668a04`. |
+| P-705 | 04 / 06 | VERIFIED COMPONENT | Final installed graph, reverse dependencies and same-scope path collisions at `f9205ca`. Native transactional snapshot binding remains open. |
