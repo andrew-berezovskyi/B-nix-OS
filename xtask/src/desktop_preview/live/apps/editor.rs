@@ -7,7 +7,10 @@ use bnix_ui_theme::tokens;
 
 use crate::desktop_preview::EditText;
 
-use super::{super::Event, Ui, t};
+use super::{
+    super::{EditorMotion, Event},
+    Ui, t,
+};
 
 const CAPACITY: usize = 4096;
 const LINES: usize = 7;
@@ -152,6 +155,7 @@ impl Editor {
                 Event::Text(text) => self.text(text),
                 Event::Enter => self.text("\n"),
                 Event::Backspace => self.text("\u{8}"),
+                Event::EditorMotion { motion, extend } => self.move_document_cursor(motion, extend),
                 _ => return false,
             }
             return true;
@@ -179,6 +183,16 @@ impl Editor {
             _ => return false,
         }
         true
+    }
+
+    fn move_document_cursor(&mut self, motion: EditorMotion, extend: bool) {
+        let buffer = self.document.buffer_mut();
+        match motion {
+            EditorMotion::LineStart => buffer.move_to_line_edge(Direction::Earlier, extend),
+            EditorMotion::LineEnd => buffer.move_to_line_edge(Direction::Later, extend),
+            EditorMotion::WordLeft => buffer.move_word(Direction::Earlier, extend),
+            EditorMotion::WordRight => buffer.move_word(Direction::Later, extend),
+        }
     }
 
     fn edit_query(&mut self, edit: QueryEdit<'_>) {

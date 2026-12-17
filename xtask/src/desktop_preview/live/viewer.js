@@ -9,11 +9,17 @@ let dragging = false;
 let nextMove = 0;
 let settle;
 let findTab = false;
+let editorNavigation = false;
+
+function updateKeyboardOwner(response) {
+  findTab = response.headers.get("X-Bnix-Find-Tab") === "1";
+  editorNavigation = response.headers.get("X-Bnix-Editor-Navigation") === "1";
+}
 
 async function frame() {
   const response = await fetch("/frame.png");
   if (!response.ok) throw new Error("The host renderer could not produce a frame.");
-  findTab = response.headers.get("X-Bnix-Find-Tab") === "1";
+  updateKeyboardOwner(response);
   const next = URL.createObjectURL(await response.blob());
   if (activeUrl) URL.revokeObjectURL(activeUrl);
   activeUrl = next;
@@ -24,7 +30,7 @@ function action(body) {
   queue = queue.then(async () => {
     const response = await fetch("/event", { method: "POST", body });
     if (!response.ok) throw new Error("The host preview declined input.");
-    findTab = response.headers.get("X-Bnix-Find-Tab") === "1";
+    updateKeyboardOwner(response);
     if (body !== "up") await frame();
     if (body === "controls" || body === "launcher" || body.startsWith("down ")) {
       clearTimeout(settle);
@@ -93,6 +99,16 @@ editor.addEventListener("keydown", (event) => {
     event.preventDefault();
     action(event.shiftKey ? "shift-tab" : "tab");
     return;
+  }
+  if (editorNavigation && !event.altKey && !event.metaKey && !event.isComposing) {
+    const motion = event.ctrlKey
+      ? { ArrowLeft: "editor-word-left", ArrowRight: "editor-word-right" }[event.key]
+      : { Home: "editor-home", End: "editor-end" }[event.key];
+    if (motion) {
+      event.preventDefault();
+      action(event.shiftKey ? motion + " extend" : motion);
+      return;
+    }
   }
   const shortcuts = {
     F2: "launcher", F4: "controls", Enter: "enter", Escape: "escape",
