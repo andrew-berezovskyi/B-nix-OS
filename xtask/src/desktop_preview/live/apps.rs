@@ -905,6 +905,10 @@ impl Apps {
         self.editor.contents()
     }
 
+    pub(super) fn editor_find_open(&self) -> bool {
+        self.editor.find_open()
+    }
+
     pub(super) fn editor_key(&mut self, event: Event<'_>) -> bool {
         self.editor.key(event)
     }

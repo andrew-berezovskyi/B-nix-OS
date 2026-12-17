@@ -510,6 +510,7 @@ impl Ui<'_, '_> {
         &mut self,
         run: EditText<'_>,
         (x, y, width): (u32, u32, u32),
+        action: u8,
     ) -> crate::Result {
         let bounds = self.bounds(x, y, width, 34);
         self.painter.control(
@@ -519,7 +520,9 @@ impl Ui<'_, '_> {
             Interaction::Rest,
             run.caret.is_some(),
         );
-        self.edit_text(run, (x + 10, y + 7, width - 20), tokens::BODY, None)
+        self.edit_text(run, (x + 10, y + 7, width - 20), tokens::BODY, None)?;
+        self.actions.push(Target { bounds, action });
+        Ok(())
     }
 
     pub(super) fn field(&mut self, value: &str, x: u32, y: u32, w: u32) -> crate::Result {

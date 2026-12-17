@@ -118,10 +118,10 @@ fn handle(
             let result = renderer
                 .frame(session)
                 .and_then(|pixels| desktop_image(scale, pixels));
-            image(stream, result)
+            image(stream, result, session.editor_owns_tab())
         }
-        ("GET", "/cursor-light.png") => image(stream, cursor(CursorStyle::Light)),
-        ("GET", "/cursor-dark.png") => image(stream, cursor(CursorStyle::Dark)),
+        ("GET", "/cursor-light.png") => image(stream, cursor(CursorStyle::Light), false),
+        ("GET", "/cursor-dark.png") => image(stream, cursor(CursorStyle::Dark), false),
         ("POST", "/event")
             if request
                 .origin
@@ -137,7 +137,13 @@ fn handle(
                 );
             };
             match session.event(event) {
-                Ok(()) => reply(stream, "204 No Content", "text/plain", b""),
+                Ok(()) => reply_with_tab(
+                    stream,
+                    "204 No Content",
+                    "text/plain",
+                    b"",
+                    session.editor_owns_tab(),
+                ),
                 Err(error) => {
                     eprintln!("desktop-live input: {error}");
                     reply(
@@ -187,9 +193,9 @@ fn desktop_image(scale: u32, pixels: &[u8]) -> crate::Result<Vec<u8>> {
     png::encode(width, height, &scaled)
 }
 
-fn image(stream: &mut TcpStream, result: crate::Result<Vec<u8>>) -> io::Result<()> {
+fn image(stream: &mut TcpStream, result: crate::Result<Vec<u8>>, find_tab: bool) -> io::Result<()> {
     match result {
-        Ok(bytes) => reply(stream, "200 OK", "image/png", &bytes),
+        Ok(bytes) => reply_with_tab(stream, "200 OK", "image/png", &bytes, find_tab),
         Err(error) => {
             eprintln!("desktop-live paint: {error}");
             reply(
@@ -360,6 +366,8 @@ fn parse_event(body: &str) -> Option<Event<'_>> {
         ("up", "") => Some(Event::Up),
         ("enter", "") => Some(Event::Enter),
         ("backspace", "") => Some(Event::Backspace),
+        ("tab", "") => Some(Event::FocusTab { backward: false }),
+        ("shift-tab", "") => Some(Event::FocusTab { backward: true }),
         ("escape", "") => Some(Event::Escape),
         ("previous", "") => Some(Event::UpKey),
         ("next", "") => Some(Event::DownKey),
@@ -376,17 +384,33 @@ fn parse_event(body: &str) -> Option<Event<'_>> {
 }
 
 fn reply(stream: &mut TcpStream, status: &str, media: &str, body: &[u8]) -> io::Result<()> {
+    reply_with_tab(stream, status, media, body, false)
+}
+
+fn reply_with_tab(
+    stream: &mut TcpStream,
+    status: &str,
+    media: &str,
+    body: &[u8],
+    find_tab: bool,
+) -> io::Result<()> {
+    let keyboard_header = if find_tab {
+        "X-Bnix-Find-Tab: 1\r\n"
+    } else {
+        ""
+    };
     write!(
         stream,
         concat!(
             "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-            "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
+            "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}",
             "Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; ",
             "img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'\r\n\r\n"
         ),
         status,
         media,
-        body.len()
+        body.len(),
+        keyboard_header
     )?;
     stream.write_all(body)
 }
