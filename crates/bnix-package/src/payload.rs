@@ -119,7 +119,7 @@ pub fn verify<'a>(
     Ok(VerifiedPayload { manifest, staged })
 }
 
-fn matches_digest(actual: &[u8; 32], expected: &str) -> bool {
+pub(crate) fn matches_digest(actual: &[u8; 32], expected: &str) -> bool {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     actual
         .iter()
