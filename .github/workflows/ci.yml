@@ -45,6 +45,7 @@ jobs:
           python3 -B assets/wallpapers/export_host_assets.py
           git diff --exit-code -- assets/wallpapers/host
           python3 tools/qa/desktop-live-test.py target/release/xtask
+          node --test tools/qa/desktop-viewer-input.test.cjs
           cargo run --locked --release -p xtask -- desktop-capture target/bnix/desktop-session
           cargo run --locked --release -p xtask -- installer-preview target/bnix/installer-preview
       - name: Verify reproducible SDK example artifacts

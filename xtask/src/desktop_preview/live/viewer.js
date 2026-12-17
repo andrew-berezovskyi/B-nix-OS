@@ -64,22 +64,21 @@ editor.addEventListener("input", (event) => {
   if (event.isComposing) return;
   const text = editor.value;
   editor.value = "";
+  // Submission belongs to the Enter key handler, never to pasted text.
+  if (/[\u0000-\u001f\u007f-\u009f]/u.test(text)) return;
   // The Rust host accepts bounded UTF-8 input events. Split by scalar so
   // composed text and pastes never cut a multi-byte character in half.
   const encoder = new TextEncoder();
   let part = "";
-  for (const scalar of text.slice(0, 256)) {
-    if (scalar === "\n") {
-      if (part) action("text " + part);
+  let count = 0;
+  for (const scalar of text) {
+    if (count === 256) break;
+    count += 1;
+    if (encoder.encode(part + scalar).length > 64) {
+      action("text " + part);
       part = "";
-      action("enter");
-    } else if (!/[\u0000-\u001f\u007f-\u009f]/u.test(scalar)) {
-      if (encoder.encode(part + scalar).length > 64) {
-        action("text " + part);
-        part = "";
-      }
-      part += scalar;
     }
+    part += scalar;
   }
   if (part) action("text " + part);
 });
