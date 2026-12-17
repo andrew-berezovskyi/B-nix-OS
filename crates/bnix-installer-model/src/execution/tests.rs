@@ -34,6 +34,35 @@ fn coordinator() -> Coordinator<'static> {
     Coordinator::begin(approved(fixture(1, 2, 4096)), token(1)).unwrap()
 }
 
+fn test_estimate() -> capacity::Estimate {
+    capacity::Estimate {
+        base_bytes: NonZeroU64::new(512).unwrap(),
+        extra_desktop_bytes: None,
+        reserved_bytes: 3584,
+    }
+}
+
+#[test]
+fn oversized_plan_cannot_issue_a_write_ticket_and_exact_fit_can_retry() {
+    let mut coordinator = coordinator();
+    grant(&mut coordinator);
+    assert_eq!(
+        coordinator.start(capacity::Estimate {
+            reserved_bytes: 3585,
+            ..test_estimate()
+        }),
+        Err(Error::Capacity(capacity::Error::InsufficientCapacity {
+            required_bytes: 4608,
+            available_bytes: 4096,
+        }))
+    );
+    assert_eq!(coordinator.status(), Status::Ready { lease: token(22) });
+    let dispatch = coordinator.start(test_estimate()).unwrap();
+    assert_eq!(dispatch.phase(), Phase::Execute);
+    assert_eq!(dispatch.lease(), Some(token(22)));
+    assert_eq!(coordinator.start(test_estimate()), Err(Error::WrongState));
+}
+
 fn grant(coordinator: &mut Coordinator<'_>) {
     let check = coordinator.revalidation_ticket().unwrap();
     coordinator
@@ -78,7 +107,7 @@ fn revalidation_requires_exact_target_even_with_matching_ticket() {
         fixture(1, 2, 8192),
     ] {
         let mut coordinator = coordinator();
-        assert_eq!(coordinator.start(), Err(Error::WrongState));
+        assert_eq!(coordinator.start(test_estimate()), Err(Error::WrongState));
         let ticket = coordinator.revalidation_ticket().unwrap();
         coordinator
             .revalidate(
@@ -93,7 +122,7 @@ fn revalidation_requires_exact_target_even_with_matching_ticket() {
             coordinator.status(),
             Status::Finished(Outcome::TargetChanged)
         );
-        assert_eq!(coordinator.start(), Err(Error::WrongState));
+        assert_eq!(coordinator.start(test_estimate()), Err(Error::WrongState));
         assert_eq!(
             coordinator.revalidate(ticket, Revalidation::Denied),
             Err(Error::StaleTicket)
@@ -116,12 +145,12 @@ fn revalidation_requires_exact_target_even_with_matching_ticket() {
 fn rejects_foreign_operation_fixture_phase_and_lease_before_reporting_completion() {
     let mut coordinator = coordinator();
     grant(&mut coordinator);
-    let ticket = coordinator.start().unwrap();
+    let ticket = coordinator.start(test_estimate()).unwrap();
     assert_eq!(ticket.operation(), token(1));
     assert_eq!(ticket.fixture(), coordinator.plan().fixture);
     assert_eq!(ticket.lease(), Some(token(22)));
     assert_eq!(ticket.phase(), Phase::Execute);
-    assert_eq!(coordinator.start(), Err(Error::WrongState));
+    assert_eq!(coordinator.start(test_estimate()), Err(Error::WrongState));
     for foreign in [
         Ticket {
             operation: token(2),
@@ -182,7 +211,7 @@ fn cancels_before_dispatch_and_invalidates_late_revalidation() {
             ),
             Err(Error::StaleTicket)
         );
-        assert_eq!(coordinator.start(), Err(Error::WrongState));
+        assert_eq!(coordinator.start(test_estimate()), Err(Error::WrongState));
     }
 }
 
@@ -191,7 +220,7 @@ fn in_flight_cancel_needs_matching_terminal_acknowledgment_and_race_is_final() {
     for completed_first in [false, true] {
         let mut coordinator = coordinator();
         grant(&mut coordinator);
-        let execution = coordinator.start().unwrap();
+        let execution = coordinator.start(test_estimate()).unwrap();
         let cancellation = coordinator.cancel().unwrap().unwrap();
         assert_eq!(
             coordinator.status(),
@@ -238,7 +267,7 @@ fn in_flight_cancel_needs_matching_terminal_acknowledgment_and_race_is_final() {
 fn definite_execution_failure_conveys_no_reconciliation_or_success() {
     let mut coordinator = coordinator();
     grant(&mut coordinator);
-    let execution = coordinator.start().unwrap();
+    let execution = coordinator.start(test_estimate()).unwrap();
     coordinator
         .acknowledge_execution(execution, ExecutionResult::Failed)
         .unwrap();
@@ -254,7 +283,7 @@ fn accepts_measured_progress_monotonically_without_inferring_completion() {
     let mut coordinator = coordinator();
     assert_eq!(coordinator.progress(), None);
     grant(&mut coordinator);
-    let execution = coordinator.start().unwrap();
+    let execution = coordinator.start(test_estimate()).unwrap();
     let total = NonZeroU64::new(u64::MAX).unwrap();
     for completed in [0, 3, u64::MAX] {
         coordinator
@@ -292,7 +321,7 @@ fn fails_closed_on_foreign_tickets_and_invalid_counts() {
         Err(ProgressError::StaleTicket),
     );
     grant(&mut coordinator);
-    let execution = coordinator.start().unwrap();
+    let execution = coordinator.start(test_estimate()).unwrap();
     for invalid in [
         Ticket {
             operation: token(3),
@@ -346,7 +375,7 @@ fn fails_closed_on_foreign_tickets_and_invalid_counts() {
 fn cancellation_freezes_last_progress_and_late_reports_remain_stale() {
     let mut coordinator = coordinator();
     grant(&mut coordinator);
-    let execution = coordinator.start().unwrap();
+    let execution = coordinator.start(test_estimate()).unwrap();
     let total = NonZeroU64::new(5).unwrap();
     coordinator.observe_progress(execution, 1, total).unwrap();
     let cancel = coordinator.cancel().unwrap().unwrap();
@@ -389,7 +418,7 @@ fn reconciles_original_operation_and_lease_only_on_conclusive_evidence() {
         let mut coordinator = coordinator();
         assert!(coordinator.reconciliation_ticket().is_none());
         grant(&mut coordinator);
-        let execution = coordinator.start().unwrap();
+        let execution = coordinator.start(test_estimate()).unwrap();
         let cancel = if cancel_first {
             let cancel = coordinator.cancel().unwrap().unwrap();
             coordinator
@@ -408,7 +437,7 @@ fn reconciles_original_operation_and_lease_only_on_conclusive_evidence() {
         assert_eq!(inquiry.fixture(), execution.fixture());
         assert_eq!(inquiry.lease(), execution.lease());
         assert_eq!(inquiry.phase(), Phase::Reconcile);
-        assert_eq!(coordinator.start(), Err(Error::WrongState));
+        assert_eq!(coordinator.start(test_estimate()), Err(Error::WrongState));
         assert_eq!(coordinator.cancel(), Err(Error::WrongState));
         assert_eq!(
             coordinator.observe_progress(execution, 1, NonZeroU64::MIN),
@@ -435,7 +464,7 @@ fn reconciles_original_operation_and_lease_only_on_conclusive_evidence() {
             coordinator.acknowledge_reconciliation(inquiry, result),
             Err(Error::StaleTicket)
         );
-        assert_eq!(coordinator.start(), Err(Error::WrongState));
+        assert_eq!(coordinator.start(test_estimate()), Err(Error::WrongState));
     }
 }
 
@@ -443,7 +472,7 @@ fn reconciles_original_operation_and_lease_only_on_conclusive_evidence() {
 fn wrong_reconciliation_phase_operation_fixture_or_lease_leaves_inquiry_pending() {
     let mut coordinator = coordinator();
     grant(&mut coordinator);
-    let execution = coordinator.start().unwrap();
+    let execution = coordinator.start(test_estimate()).unwrap();
     coordinator
         .acknowledge_execution(execution, ExecutionResult::Uncertain)
         .unwrap();

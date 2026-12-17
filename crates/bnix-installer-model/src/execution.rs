@@ -2,7 +2,7 @@
 
 use core::num::{NonZeroU64, NonZeroU128};
 
-use crate::{Fixture, Model, Plan, Screen};
+use crate::{Fixture, Model, Plan, Screen, capacity};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
@@ -94,6 +94,7 @@ pub enum Error {
     NoApproval,
     WrongState,
     StaleTicket,
+    Capacity(capacity::Error),
 }
 
 /// The latest measured work counts supplied by the executor for this operation.
@@ -167,12 +168,17 @@ impl<'a> Coordinator<'a> {
         Ok(())
     }
 
-    /// Issue the one execution request. The service keeps the exact lease alive
-    /// from revalidation through execution, or rejects the request.
-    pub fn start(&mut self) -> Result<Ticket, Error> {
+    /// Issue the one execution request after checking the installed footprint
+    /// against the approved and revalidated fixture. The authorized caller
+    /// supplies estimates for its actual selected artifacts and storage
+    /// layout. The service keeps the exact lease alive through execution.
+    pub fn start(&mut self, estimate: capacity::Estimate) -> Result<Ticket, Error> {
         let Status::Ready { lease } = self.state else {
             return Err(Error::WrongState);
         };
+        self.plan
+            .check_capacity(estimate)
+            .map_err(Error::Capacity)?;
         self.state = Status::Running { lease };
         Ok(self.ticket(Phase::Execute, Some(lease)))
     }
