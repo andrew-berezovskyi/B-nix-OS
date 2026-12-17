@@ -10,6 +10,8 @@ sample=$(bash sdk/ui-components/build-native.sh)
 
 The resulting static ELF is `target/sdk-ui-cargo/x86_64-unknown-none/release/bnix-sdk-ui-native`. The build command maps checkout paths to `/bnix` in compiler diagnostics so the ELF can be compared across clean clones. It uses the same userspace linker layout and console runtime as the SDK CLI sample. Its single entry thread owns a private 200,704-byte canvas in the writable data segment. Before rendering, it checks that the canvas begins zeroed. It paints the light, dark and high-contrast frames and checks literal RGBA reference pixels for the background, primary button, focus outline and selected state.
 
+The native sample then clears the same canvas and paints one quarter of the approved Silver Birch contour using a fixed measurement fixture. It checks the exact stroke color at the path seam and transparency at an unpainted part of the stem and outside the mark. The fixture supplies neither real startup progress nor a readiness signal. The host PPM controls remain the same.
+
 After successful checks the program writes `SDK_UI_COMPONENTS: pixels verified` followed by a newline and exits 0. Exit 1 indicates console failure, 2 indicates a panic, and 3 indicates a canvas or pixel verification failure.
 
 To exercise the sample in QEMU, build the normal boot tree and then create a private test image with a fresh evidence directory.
