@@ -1,0 +1,674 @@
+//! Interactive host preview app state, using bounded portable app models.
+
+use std::{mem, num::NonZeroU64};
+
+use bnix_files_path::{
+    actions::{Entry, EntryName, Identity},
+    listing::{DirectorySnapshot, Filter as FileFilter, Kind, ListedEntry},
+};
+use bnix_package::{
+    Manifest, Version,
+    store::{Availability, Catalog, Filter as StoreFilter, Language, Offer, Section, Sort},
+};
+use bnix_preferences::{
+    Locale, Preferences, Theme as PreferenceTheme,
+    panel::{Effect, Input, Panel, ROWS, Row},
+};
+use bnix_terminal_model::{Decoder, history::History, viewport::Viewport};
+use bnix_ui_theme::{Mode, tokens};
+
+use super::{App, Ui};
+
+const FILE_BACK: u8 = 1;
+const FILE_CLEAR: u8 = 2;
+const FILE_OPEN: u8 = 16;
+const TERM_RUN: u8 = 1;
+const TERM_PREVIOUS: u8 = 2;
+const TERM_NEXT: u8 = 3;
+const STORE_CLEAR: u8 = 4;
+const TERMINAL_ROWS: usize = 11;
+const TERMINAL_COLUMNS: usize = 84;
+const MAX_COMMAND: usize = 192;
+const FILE_QUERY_BYTES: usize = 96;
+
+#[derive(Clone, Copy)]
+struct File {
+    id: u64,
+    directory: u64,
+    name: &'static str,
+    text: Option<&'static str>,
+}
+
+const FILES: [File; 5] = [
+    File {
+        id: 2,
+        directory: 1,
+        name: "Documents",
+        text: None,
+    },
+    File {
+        id: 3,
+        directory: 1,
+        name: "Welcome.txt",
+        text: Some("This is a local preview fixture.\nOpen Documents to browse further."),
+    },
+    File {
+        id: 4,
+        directory: 2,
+        name: "Notes.txt",
+        text: Some("Search this fixture directory, then select a matching file."),
+    },
+    File {
+        id: 5,
+        directory: 2,
+        name: "Readme.txt",
+        text: Some("The native Files application will use authorized VFS handles."),
+    },
+    File {
+        id: 6,
+        directory: 1,
+        name: "License.txt",
+        text: Some("This fixture does not read the host filesystem."),
+    },
+];
+
+struct Files {
+    directory: u64,
+    query: String,
+    selected: Option<u64>,
+}
+
+impl Files {
+    fn new() -> Self {
+        Self {
+            directory: 1,
+            query: String::new(),
+            selected: None,
+        }
+    }
+
+    fn items(&self) -> crate::Result<Vec<ListedEntry>> {
+        FILES
+            .iter()
+            .filter(|file| file.directory == self.directory)
+            .map(|file| {
+                let name = EntryName::parse(file.name.as_bytes())
+                    .map_err(|error| format!("invalid Files preview fixture: {error:?}"))?;
+                Ok(ListedEntry {
+                    entry: Entry {
+                        name,
+                        identity: Identity {
+                            directory: nonzero(file.directory),
+                            entry: nonzero(file.id),
+                            generation: nonzero(1),
+                        },
+                    },
+                    kind: if file.text.is_some() {
+                        Kind::File
+                    } else {
+                        Kind::Directory
+                    },
+                    hidden: false,
+                    size_bytes: file.text.map(|text| text.len() as u64),
+                })
+            })
+            .collect()
+    }
+
+    fn draw(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
+        let theme = ui.theme();
+        let location = if self.directory == 1 {
+            "/"
+        } else {
+            "/Documents"
+        };
+        ui.text(
+            &format!("Preview fixtures  /  {location}"),
+            20,
+            16,
+            700,
+            tokens::BODY,
+            theme.secondary_text,
+        )?;
+        ui.field(
+            if self.query.is_empty() {
+                "Type to filter entries"
+            } else {
+                &self.query
+            },
+            20,
+            46,
+            408,
+        )?;
+        ui.button("Clear", 440, 46, 82, FILE_CLEAR, false)?;
+        if self.directory != 1 {
+            ui.button("Parent", 534, 46, 96, FILE_BACK, false)?;
+        }
+        let entries = self.items()?;
+        let snapshot = DirectorySnapshot::new(nonzero(self.directory), &entries)
+            .map_err(|error| format!("Files preview snapshot: {error:?}"))?;
+        let listing = snapshot
+            .browse::<5>(FileFilter {
+                query: &self.query,
+                ..FileFilter::default()
+            })
+            .map_err(|error| format!("Files preview listing: {error:?}"))?;
+        for (index, listed) in listing.entries().enumerate() {
+            let id = listed.entry.identity.entry.get();
+            let caption = if listed.kind == Kind::Directory {
+                format!("{}/", listed.entry.name.as_str())
+            } else {
+                format!(
+                    "{}   {} B",
+                    listed.entry.name.as_str(),
+                    listed.size_bytes.unwrap_or_default()
+                )
+            };
+            ui.button(
+                &caption,
+                20,
+                94 + 42 * index as u32,
+                346,
+                FILE_OPEN + id as u8,
+                self.selected == Some(id),
+            )?;
+        }
+        if listing.entries().len() == 0 {
+            ui.text(
+                "No matching entries",
+                20,
+                94,
+                340,
+                tokens::BODY,
+                theme.secondary_text,
+            )?;
+        }
+        if let Some(file) = FILES.iter().find(|file| Some(file.id) == self.selected)
+            && let Some(text) = file.text
+        {
+            ui.text(file.name, 388, 96, 344, tokens::BUTTON, theme.text)?;
+            for (index, line) in text.lines().enumerate() {
+                ui.text(
+                    line,
+                    388,
+                    128 + index as u32 * 25,
+                    344,
+                    tokens::BODY,
+                    theme.secondary_text,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn activate(&mut self, action: u8) {
+        match action {
+            FILE_BACK if self.directory != 1 => {
+                self.directory = 1;
+                self.query.clear();
+                self.selected = None;
+            }
+            FILE_CLEAR => self.query.clear(),
+            FILE_OPEN..=31 => {
+                let id = u64::from(action - FILE_OPEN);
+                if let Some(file) = FILES
+                    .iter()
+                    .find(|file| file.id == id && file.directory == self.directory)
+                {
+                    if file.text.is_none() {
+                        self.directory = id;
+                        self.query.clear();
+                        self.selected = None;
+                    } else {
+                        self.selected = Some(id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Terminal {
+    screen: Viewport<TERMINAL_ROWS, TERMINAL_COLUMNS>,
+    decoder: Decoder,
+    history: History<16, MAX_COMMAND>,
+    input: String,
+    draft: Option<String>,
+}
+
+impl Terminal {
+    fn new() -> crate::Result<Self> {
+        let mut terminal = Self {
+            screen: Viewport::new().map_err(|_| "invalid Terminal preview viewport")?,
+            decoder: Decoder::default(),
+            history: History::default(),
+            input: String::new(),
+            draft: None,
+        };
+        terminal.output("Host preview commands: help, echo TEXT, clear\r\n");
+        Ok(terminal)
+    }
+
+    fn output(&mut self, text: &str) {
+        self.decoder
+            .feed(text.as_bytes(), |event| self.screen.apply(event));
+    }
+
+    fn execute(&mut self) {
+        let input = mem::take(&mut self.input);
+        self.draft = None;
+        let command = input.trim();
+        if command.is_empty() || self.history.record(command).is_err() {
+            return;
+        }
+        if command == "clear" {
+            self.screen = Viewport::new().expect("fixed nonempty viewport");
+            self.decoder = Decoder::default();
+            return;
+        }
+        self.output("$ ");
+        self.output(command);
+        self.output("\r\n");
+        match command {
+            "help" => self.output("help   echo TEXT   clear\r\n"),
+            "echo" => self.output("\r\n"),
+            _ if command.starts_with("echo ") => {
+                self.output(&command[5..]);
+                self.output("\r\n");
+            }
+            _ => self.output("Command unavailable in this preview. Try help.\r\n"),
+        }
+    }
+
+    fn activate(&mut self, action: u8) {
+        match action {
+            TERM_RUN => self.execute(),
+            TERM_PREVIOUS => {
+                if self.draft.is_none() {
+                    self.draft = Some(self.input.clone());
+                }
+                if let Some(history) = self.history.previous() {
+                    self.input = history.to_owned();
+                }
+            }
+            TERM_NEXT => {
+                if let Some(history) = self.history.next_newer() {
+                    self.input = history.to_owned();
+                } else if let Some(draft) = self.draft.take() {
+                    self.input = draft;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn text(&mut self, input: &str) {
+        for scalar in input.chars() {
+            if scalar == '\n' {
+                self.execute();
+            } else {
+                edit(&mut self.input, scalar, MAX_COMMAND);
+            }
+        }
+    }
+
+    fn draw(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
+        let theme = ui.theme();
+        ui.text(
+            "Host preview terminal",
+            20,
+            16,
+            700,
+            tokens::BODY,
+            theme.secondary_text,
+        )?;
+        for row in 0..TERMINAL_ROWS {
+            let line: String = self
+                .screen
+                .row(row)
+                .expect("in viewport")
+                .iter()
+                .map(|cell| cell.scalar.unwrap_or(' '))
+                .collect();
+            ui.text(
+                line.trim_end_matches(' '),
+                20,
+                50 + row as u32 * 22,
+                704,
+                tokens::CODE,
+                theme.text,
+            )?;
+        }
+        let prompt = format!("$ {}", self.input);
+        ui.field(&prompt, 20, 308, 594)?;
+        ui.button("Run", 626, 308, 100, TERM_RUN, false)?;
+        ui.button("Previous", 20, 354, 110, TERM_PREVIOUS, false)?;
+        ui.button("Next", 142, 354, 100, TERM_NEXT, false)
+    }
+}
+
+struct Settings {
+    panel: Panel,
+    mode: Option<Mode>,
+    status: &'static str,
+}
+
+impl Settings {
+    fn new() -> Self {
+        Self {
+            panel: Panel::new(Preferences::default()),
+            mode: None,
+            status: "Preview session settings",
+        }
+    }
+
+    fn activate(&mut self, action: u8) {
+        let Some(&row) = ROWS.get(usize::from(action)) else {
+            return;
+        };
+        self.panel.focus(row);
+        let result = self.panel.handle(Input::Activate, |bytes| {
+            Preferences::decode(bytes).map(|_| ())
+        });
+        self.status = match result {
+            Ok(Effect::Applied) => {
+                self.mode = Some(match self.panel.applied().theme {
+                    PreferenceTheme::Light => Mode::Light,
+                    PreferenceTheme::Dark => Mode::Dark,
+                    PreferenceTheme::HighContrast => Mode::HighContrast,
+                });
+                "Applied to this preview session"
+            }
+            Ok(Effect::Discarded) => "Draft discarded",
+            Ok(Effect::DraftChanged) => "Draft changes",
+            Ok(_) => "No pending changes",
+            Err(_) => "Could not apply preview settings",
+        };
+    }
+
+    fn draw(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
+        let theme = ui.theme();
+        let prefs = self.panel.draft();
+        let draft_theme = match prefs.theme {
+            PreferenceTheme::Light => "Light",
+            PreferenceTheme::Dark => "Dark",
+            PreferenceTheme::HighContrast => "High contrast",
+        };
+        let locale = match prefs.locale {
+            Locale::English => "English",
+            Locale::Ukrainian => "Ukrainian",
+        };
+        let (numerator, denominator) = prefs.scale.ratio();
+        let scale = u32::from(numerator) * 100 / u32::from(denominator);
+        let motion = if prefs.reduced_motion { "On" } else { "Off" };
+        ui.text(self.status, 20, 16, 700, tokens::BODY, theme.secondary_text)?;
+        for (index, caption) in [
+            format!("Theme   {draft_theme}"),
+            format!("Language   {locale}"),
+            format!("Scale   {scale}%"),
+            format!("Reduced motion   {motion}"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            ui.button(
+                caption,
+                20,
+                52 + 49 * index as u32,
+                454,
+                index as u8,
+                self.panel.focused() == ROWS[index],
+            )?;
+        }
+        ui.button(
+            "Apply",
+            20,
+            262,
+            120,
+            Row::Apply as u8,
+            self.panel.is_modified(),
+        )?;
+        ui.button("Discard", 152, 262, 120, Row::Discard as u8, false)?;
+        ui.text(
+            "Theme applies to this preview. Other values are session preferences.",
+            20,
+            312,
+            708,
+            tokens::CAPTION,
+            theme.secondary_text,
+        )
+    }
+}
+
+const SAMPLE_EDITOR: &str = concat!(
+    "BNIX-PACKAGE\t1\nid\torg.bnix.editor\nversion\t2.0.0\narch\tx86_64\nkind\tapp\nscope\tuser\n",
+    "min-os\t2.0.0\ntitle\tText Editor\ndescription\tEditor preview manifest\npublisher\tB-nix\ncategory\tutilities\n",
+    "license\tPreview fixture\nentry\tbin/editor\nicon\t-\n",
+    "file\tbin/editor\texec\t1\t0000000000000000000000000000000000000000000000000000000000000000\n",
+);
+const SAMPLE_EDITOR_INSTALLED: &str = concat!(
+    "BNIX-PACKAGE\t1\nid\torg.bnix.editor\nversion\t1.0.0\narch\tx86_64\nkind\tapp\nscope\tuser\n",
+    "min-os\t2.0.0\ntitle\tText Editor\ndescription\tInstalled preview record\npublisher\tB-nix\ncategory\tutilities\n",
+    "license\tPreview fixture\nentry\tbin/editor\nicon\t-\n",
+    "file\tbin/editor\texec\t1\t0000000000000000000000000000000000000000000000000000000000000000\n",
+);
+const SAMPLE_CALCULATOR: &str = concat!(
+    "BNIX-PACKAGE\t1\nid\torg.bnix.calculator\nversion\t1.0.0\narch\tx86_64\nkind\tapp\nscope\tuser\n",
+    "min-os\t2.0.0\ntitle\tCalculator\ndescription\tCalculator preview manifest\npublisher\tB-nix\ncategory\tutilities\n",
+    "license\tPreview fixture\nentry\tbin/calculator\nicon\t-\n",
+    "file\tbin/calculator\texec\t1\t0000000000000000000000000000000000000000000000000000000000000000\n",
+);
+
+struct Store {
+    offers: [Manifest<'static>; 2],
+    installed: Manifest<'static>,
+    query: String,
+    section: Section,
+}
+
+impl Store {
+    fn new() -> crate::Result<Self> {
+        fn parse(text: &'static str) -> crate::Result<Manifest<'static>> {
+            Manifest::parse(text.as_bytes())
+                .map_err(|error| format!("Store preview manifest: {error:?}").into())
+        }
+        Ok(Self {
+            offers: [parse(SAMPLE_EDITOR)?, parse(SAMPLE_CALCULATOR)?],
+            installed: parse(SAMPLE_EDITOR_INSTALLED)?,
+            query: String::new(),
+            section: Section::Catalog,
+        })
+    }
+
+    fn activate(&mut self, action: u8) {
+        match action {
+            1 => self.section = Section::Catalog,
+            2 => self.section = Section::Installed,
+            3 => self.section = Section::Updates,
+            STORE_CLEAR => self.query.clear(),
+            _ => {}
+        }
+    }
+
+    fn draw(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
+        let theme = ui.theme();
+        ui.text(
+            "Local package fixtures  /  Installation unavailable",
+            20,
+            16,
+            700,
+            tokens::BODY,
+            theme.secondary_text,
+        )?;
+        for (index, (section, caption)) in [
+            (Section::Catalog, "Catalog"),
+            (Section::Installed, "Installed"),
+            (Section::Updates, "Updates"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ui.button(
+                caption,
+                20 + 130 * index as u32,
+                45,
+                116,
+                index as u8 + 1,
+                section == self.section,
+            )?;
+        }
+        ui.field(
+            if self.query.is_empty() {
+                "Type to search package metadata"
+            } else {
+                &self.query
+            },
+            20,
+            91,
+            592,
+        )?;
+        ui.button("Clear", 624, 91, 100, STORE_CLEAR, false)?;
+        let offers = [
+            Offer {
+                manifest: &self.offers[0],
+                availability: Availability::Offline,
+            },
+            Offer {
+                manifest: &self.offers[1],
+                availability: Availability::Offline,
+            },
+        ];
+        let installed = [&self.installed];
+        let language = if ui.locale_uk() {
+            Language::Ukrainian
+        } else {
+            Language::English
+        };
+        let rows = Catalog::new(&offers, &installed)
+            .and_then(|catalog| {
+                catalog.browse_localized::<2>(
+                    StoreFilter {
+                        section: self.section,
+                        query: &self.query,
+                        category: None,
+                        sort: Sort::Name,
+                    },
+                    language,
+                )
+            })
+            .map_err(|error| format!("Store preview browse: {error:?}"))?;
+        if rows.rows().len() == 0 {
+            ui.text(
+                "No matching packages",
+                20,
+                144,
+                700,
+                tokens::BODY,
+                theme.secondary_text,
+            )?;
+        }
+        for (index, row) in rows.rows().enumerate() {
+            let y = 144 + index as u32 * 78;
+            let (title, description) = row.display_text(language);
+            let Version(major, minor, patch) = row.manifest.version;
+            let status = if row.installed_version.is_some() && self.section == Section::Updates {
+                "Update metadata / Offline"
+            } else if row.installed_version.is_some() && self.section == Section::Installed {
+                "Installed in fixture"
+            } else {
+                "Offline"
+            };
+            ui.text(title, 20, y, 700, tokens::BUTTON, theme.text)?;
+            ui.text(
+                description,
+                20,
+                y + 24,
+                700,
+                tokens::BODY,
+                theme.secondary_text,
+            )?;
+            ui.text(
+                &format!("{major}.{minor}.{patch}   {status}"),
+                20,
+                y + 46,
+                700,
+                tokens::CAPTION,
+                theme.secondary_text,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn nonzero(value: u64) -> NonZeroU64 {
+    NonZeroU64::new(value).expect("nonzero preview fixture ID")
+}
+
+fn edit(text: &mut String, scalar: char, limit: usize) {
+    if scalar == '\u{8}' {
+        text.pop();
+    } else if !scalar.is_control() && text.len() + scalar.len_utf8() <= limit {
+        text.push(scalar);
+    }
+}
+
+pub(super) struct Apps {
+    files: Files,
+    terminal: Terminal,
+    settings: Settings,
+    store: Store,
+}
+
+impl Apps {
+    pub(super) fn new() -> crate::Result<Self> {
+        Ok(Self {
+            files: Files::new(),
+            terminal: Terminal::new()?,
+            settings: Settings::new(),
+            store: Store::new()?,
+        })
+    }
+
+    pub(super) fn mode(&self) -> Option<Mode> {
+        self.settings.mode
+    }
+
+    pub(super) fn draw(&mut self, app: App, ui: &mut Ui<'_, '_>) -> crate::Result {
+        match app {
+            App::Files => self.files.draw(ui),
+            App::Terminal => self.terminal.draw(ui),
+            App::Settings => self.settings.draw(ui),
+            App::Store => self.store.draw(ui),
+        }
+    }
+
+    pub(super) fn activate(&mut self, app: App, action: u8) {
+        match app {
+            App::Files => self.files.activate(action),
+            App::Terminal => self.terminal.activate(action),
+            App::Settings => self.settings.activate(action),
+            App::Store => self.store.activate(action),
+        }
+    }
+
+    pub(super) fn text(&mut self, app: App, input: &str) {
+        match app {
+            App::Terminal => self.terminal.text(input),
+            App::Files => input
+                .chars()
+                .for_each(|scalar| edit(&mut self.files.query, scalar, FILE_QUERY_BYTES)),
+            App::Store => input.chars().for_each(|scalar| {
+                edit(
+                    &mut self.store.query,
+                    scalar,
+                    bnix_package::store::MAX_QUERY_BYTES,
+                );
+            }),
+            App::Settings => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
