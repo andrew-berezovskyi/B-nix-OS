@@ -14,6 +14,31 @@ cargo run --locked --offline -p bnix-package --example catalog-checkpoint -- \
 
 A normal update substitutes a file containing the exact previous checkpoint for `bootstrap`. The read command writes the exact current checkpoint bytes to standard output and exits unsuccessfully if the checkpoint is unavailable.
 
+## Verify and activate a signed catalogue
+
+The `activate` command combines local Ed25519 verification, the exact catalog/index binder, the catalogue trust policy, and this checkpoint provider. Install the package examples with the pinned workspace build or invoke them through Cargo. Supply the trusted util-linux and OpenSSL 3 executables by absolute path, plus the pinned repository, coverage channel, key identifier, and canonical Ed25519 public key in SPKI DER.
+
+```sh
+cargo run --locked --offline -p bnix-package --example catalog-checkpoint -- \
+  activate /usr/bin/flock "$CHECKPOINT_DIRECTORY" /usr/bin/openssl \
+  "$REPOSITORY_HEX" stable "$KEY_ID_HEX" public.der \
+  "$UTC_SECONDS" "$MAX_AGE_SECONDS" "$MAX_VALIDITY_SECONDS" resume \
+  statement.bin repo.index envelope.bin stable reader.manifest
+```
+
+Use `bootstrap` only after authorized first enrollment. It requires an absent checkpoint. `resume` reads the current durable checkpoint and fails if state is missing, malformed or outside the scope. A concurrent change before publication rejects the activation through the same compare-and-persist operation.
+
+The final arguments are up to 128 release-channel and original-manifest path pairs in exact index order. An empty index requires no pairs. The command checks the original statement signature, index digest and coverage channel, every original manifest and its digest, expiry and rollback, and reports acceptance only after the checkpoint provider confirms durability. `UTC_SECONDS` is caller-supplied UTC for this operation. For production, a trusted service must obtain the time from its clock provider and enforce the pinned key and policy. This command activates catalogue metadata. It performs no package installation.
+
+After building the examples, an opt-in local end-to-end check makes an ephemeral external signing key, verifies the signed fixture, and exercises scope, time, tampering, bootstrap/resume, and rollback rejection. Its only generated files are in a fresh temporary directory.
+
+```sh
+cargo build --locked --offline -p bnix-package --example catalog-checkpoint --example catalog-envelope
+python3 crates/bnix-package/examples/catalog-checkpoint/test-activate.py \
+  target/debug/examples/catalog-checkpoint --envelope target/debug/examples/catalog-envelope \
+  --openssl /usr/bin/openssl --flock /usr/bin/flock
+```
+
 ## Lock and durability
 
 The provider keeps a directory descriptor open and resolves its bounded filenames under that directory through `/proc/self/fd`. Each call separately opens the anchored directory inode and gives `flock` a duplicate of the new descriptor. Linux associates the lock with that open file description, so the parent retains the lock after the child exits and until the parent closes its guard. Separate calls have separate lock descriptions even when using one provider. [flock(2)](https://man7.org/linux/man-pages/man2/flock.2.html) · [flock(1)](https://man7.org/linux/man-pages/man1/flock.1.html)

@@ -5,8 +5,11 @@ use std::{
     path::Path,
 };
 
-use bnix_package::{catalog_trust::Scope, update::Channel};
+use bnix_package::catalog_trust::Scope;
 
+mod activation;
+#[path = "../support/catalog_crypto.rs"]
+mod crypto;
 mod provider;
 use provider::{Store, read_checkpoint};
 
@@ -14,7 +17,15 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const USAGE: &str = "usage: catalog-checkpoint read FLOCK DIRECTORY REPOSITORY_HEX CHANNEL\n       catalog-checkpoint compare FLOCK DIRECTORY REPOSITORY_HEX CHANNEL EXPECTED|bootstrap CANDIDATE";
 
 pub(super) fn run() -> Result<()> {
-    let args: Vec<OsString> = env::args_os().skip(1).take(8).collect();
+    let args: Vec<OsString> = env::args_os()
+        .skip(1)
+        .take(activation::MAX_ARGUMENTS + 1)
+        .collect();
+    if let [mode, args @ ..] = args.as_slice()
+        && mode == "activate"
+    {
+        return activation::run(args);
+    }
     let (common, update) = match args.as_slice() {
         [mode, common @ ..] if mode == "read" && common.len() == 4 => (common, None),
         [mode, common @ .., expected, candidate] if mode == "compare" && common.len() == 4 => {
@@ -23,13 +34,8 @@ pub(super) fn run() -> Result<()> {
         _ => return Err(USAGE.into()),
     };
     let scope = Scope {
-        repository: repository(&common[2])?,
-        channel: match common[3].to_str() {
-            Some("stable") => Channel::Stable,
-            Some("beta") => Channel::Beta,
-            Some("development") => Channel::Development,
-            _ => return Err("channel must be stable, beta or development".into()),
-        },
+        repository: crypto::hex(&common[2])?,
+        channel: crypto::parse_channel(&common[3])?,
     };
 
     let store = Store::open(Path::new(&common[1]), Path::new(&common[0]))?;
@@ -51,22 +57,4 @@ pub(super) fn run() -> Result<()> {
         io::stdout().lock().write_all(&bytes)?;
     }
     Ok(())
-}
-
-fn repository(value: &OsString) -> Result<[u8; 32]> {
-    let text = value
-        .to_str()
-        .filter(|text| text.len() == 64)
-        .ok_or("expected a 64-digit repository ID")?;
-    let mut result = [0; 32];
-    for (byte, pair) in result.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
-        let digit = |value| match value {
-            b'0'..=b'9' => Some(value - b'0'),
-            b'a'..=b'f' => Some(value - b'a' + 10),
-            _ => None,
-        };
-        *byte = (digit(pair[0]).ok_or("expected lowercase hex")? << 4)
-            | digit(pair[1]).ok_or("expected lowercase hex")?;
-    }
-    Ok(result)
 }
