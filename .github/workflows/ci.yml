@@ -61,6 +61,7 @@ jobs:
           done
           diff -u "$(dirname "$first")/SHA256SUMS" "$(dirname "$second")/SHA256SUMS" \
             | tee "$evidence/replay.log"
+          cp "$(dirname "$first")/cli/bin/hello-bnix" "$RUNNER_TEMP/hello-bnix"
       - name: Verify inputs and rebuild UEFI image
         run: |
           cargo xtask fetch
@@ -71,6 +72,8 @@ jobs:
           sha256sum -c target/bnix/artifact-sha256.txt
       - name: Boot the normal image from a disposable UEFI disk without an ISO
         run: bash tools/qa/uefi-disk-boot.sh target/release/xtask target/bnix/normal/iso target/bnix/uefi-disk-boot
+      - name: Execute the SDK CLI example as an isolated initial process
+        run: target/release/xtask sdk-cli-smoke "$RUNNER_TEMP/hello-bnix" target/bnix/sdk-cli-native
       - name: Rebuild the same commit from a separate source directory
         run: |
           source_dir=$(mktemp -d)

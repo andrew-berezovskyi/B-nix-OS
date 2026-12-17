@@ -300,4 +300,4 @@ post-install persistence need their own verification.
 
 `cargo run --locked --release -p xtask -- installer-preview target/bnix/installer-preview` follows explicit fixture events through the shared renderer. It exports review, confirmation, unavailable executor, plan-ready, error, cancellation and Live Mode states in both themes. The model consumes typed fixture metadata in memory.
 
-`bash sdk/rust-cli/stage.sh` builds a static x86-64 ELF and stages a validated package manifest. See [the SDK instructions](../sdk/README.md) for the existing ABI and guest-launch boundary.
+`bash sdk/rust-cli/stage.sh` builds a static x86-64 ELF and stages a validated package manifest. `cargo xtask sdk-cli-smoke ELF NEW_EVIDENCE_DIR` runs the sample in a private initramfs with the normal kernel under OVMF on `qemu64` and `max`. It checks exact sample output, a native zero exit and restored frames, and leaves the normal image intact. See [the SDK instructions](../sdk/README.md#run-the-cli-sample-in-an-isolated-guest) for the build order and installation boundary.

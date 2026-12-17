@@ -1,11 +1,14 @@
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Profile, READY, Result, TIMEOUT, copy_vars, image, qemu, qemu_firmware};
+use super::{
+    Profile, READY, Result, TIMEOUT, copy_vars, image, image_with_archive, initramfs, qemu,
+    qemu_firmware,
+};
 
 const BLOCKED: &str = "BNIX_BOOT_SESSION_READY console=blocked";
 const IPC_DELIVERED: &str = "BNIX_BOOT_IPC delivered=1 bytes=13";
@@ -28,7 +31,7 @@ pub(crate) fn smoke() -> Result {
     for cpu in ["qemu64", "max"] {
         let id = format!("production-{cpu}");
         let vars = copy_vars(&output, &id)?;
-        boot_case(qemu(&iso, &vars, 256, 1, true, cpu), &output, &id, cpu)?;
+        shell_case(qemu(&iso, &vars, 256, 1, true, cpu), &output, &id, cpu)?;
     }
     Ok(())
 }
@@ -54,12 +57,57 @@ pub(crate) fn disk_smoke(disk: &Path, output: &Path) -> Result {
             "-device",
             "virtio-blk-pci,drive=os,bootindex=1",
         ]);
-        boot_case(command, output, &id, cpu)?;
+        shell_case(command, output, &id, cpu)?;
     }
     Ok(())
 }
 
-fn boot_case(mut command: std::process::Command, output: &Path, id: &str, cpu: &str) -> Result {
+/// Run the standalone SDK example as the initial process of a private image.
+/// The ordinary kernel and its image remain unchanged.
+pub(crate) fn sdk_smoke(executable: &Path, output: &Path) -> Result {
+    const MAX_SAMPLE_BYTES: usize = 1024 * 1024;
+    if !fs::symlink_metadata(executable)?.is_file() {
+        return Err("SDK smoke requires a regular executable file".into());
+    }
+    let mut sample = Vec::new();
+    File::open(executable)?
+        .take((MAX_SAMPLE_BYTES + 1) as u64)
+        .read_to_end(&mut sample)?;
+    if sample.is_empty() || sample.len() > MAX_SAMPLE_BYTES {
+        return Err("SDK smoke executable falls outside the fixture size limits".into());
+    }
+    super::verify_limine(false)?;
+    let kernel = Profile::Normal.output().join("iso/boot/bnix-kernel");
+    let archive = initramfs::pack(&[(b"sbin/init", &sample)])?;
+    fs::create_dir(output)?;
+    let iso = image_with_archive(&kernel, output, &archive)?;
+    for cpu in ["qemu64", "max"] {
+        let id = format!("sdk-cli-{cpu}");
+        let vars = copy_vars(output, &id)?;
+        boot_case(
+            qemu(&iso, &vars, 256, 1, true, cpu),
+            output,
+            &id,
+            &[],
+            |log| sdk_verdict(log, cpu == "max"),
+        )?;
+    }
+    Ok(())
+}
+
+fn shell_case(command: std::process::Command, output: &Path, id: &str, cpu: &str) -> Result {
+    boot_case(command, output, id, &COMMANDS, |log| {
+        ready_verdict(log, cpu == "max")
+    })
+}
+
+fn boot_case(
+    mut command: std::process::Command,
+    output: &Path,
+    id: &str,
+    commands: &[(&str, &[u8])],
+    verdict: impl FnOnce(&str) -> Result,
+) -> Result {
     let serial_path = output.join(format!("{id}.serial.log"));
     let stderr_path = output.join(format!("{id}.qemu.log"));
     let mut guest = command
@@ -86,7 +134,7 @@ fn boot_case(mut command: std::process::Command, output: &Path, id: &str, cpu: &
                     format!("production guest exited before stop request ({status})").into(),
                 );
             }
-            if let Some((required, command)) = COMMANDS.get(sent) {
+            if let Some((required, command)) = commands.get(sent) {
                 if log.lines().any(|line| line == *required) {
                     input.write_all(command)?;
                     input.flush()?;
@@ -94,10 +142,10 @@ fn boot_case(mut command: std::process::Command, output: &Path, id: &str, cpu: &
                 }
             }
             if log.lines().any(|line| line == READY) {
-                if sent != COMMANDS.len() {
+                if sent != commands.len() {
                     return Err("production guest completed before all CLI input".into());
                 }
-                return ready_verdict(&log, cpu == "max");
+                return verdict(&log);
             }
             if started.elapsed() >= TIMEOUT {
                 return Err(format!("missing production readiness after {TIMEOUT:?}").into());
@@ -117,6 +165,25 @@ fn boot_case(mut command: std::process::Command, output: &Path, id: &str, cpu: &
     result.map_err(|error: Box<dyn std::error::Error>| {
         format!("{id}: {error}; see {}", serial_path.display()).into()
     })
+}
+
+fn sdk_verdict(log: &str, expect_smap: bool) -> Result {
+    let mut lines = log.lines();
+    if expect_smap && !lines.any(|line| line == "BNIX_USER_PROTECTIONS smep=1 smap=1") {
+        return Err("missing SMEP and SMAP on the max CPU".into());
+    }
+    for marker in [
+        "BNIX_INITRAMFS_READY path=/sbin/init mapping=ro-nx",
+        "Hello from native B-nix OS!",
+        "BNIX_BOOT_LIFECYCLE spawned=0 reaped=0",
+        "BNIX_INIT_READY abi=1 exit=0 frames=restored",
+        READY,
+    ] {
+        if !lines.any(|line| line == marker) {
+            return Err(format!("missing ordered SDK boot diagnostic: {marker}").into());
+        }
+    }
+    Ok(())
 }
 
 fn ready_verdict(log: &str, expect_smap: bool) -> Result {
@@ -192,6 +259,15 @@ fn ready_verdict(log: &str, expect_smap: bool) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdk_ready_requires_example_output_and_native_frame_recovery() {
+        let boot = "BNIX_USER_PROTECTIONS smep=1 smap=1\nBNIX_INITRAMFS_READY path=/sbin/init mapping=ro-nx\nHello from native B-nix OS!\nBNIX_BOOT_LIFECYCLE spawned=0 reaped=0\nBNIX_INIT_READY abi=1 exit=0 frames=restored\nBNIX_BOOT_OK\n";
+        assert!(sdk_verdict(boot, true).is_ok());
+        assert!(sdk_verdict(&boot.replace("Hello from native B-nix OS!", "hello"), true).is_err());
+        assert!(sdk_verdict(&boot.replace("exit=0", "exit=1"), true).is_err());
+        assert!(sdk_verdict(&boot.replace("frames=restored", "frames=lost"), true).is_err());
+    }
 
     #[test]
     fn production_ready_requires_native_output_and_scheduler_marker() {

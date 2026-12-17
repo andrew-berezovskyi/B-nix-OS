@@ -16,7 +16,7 @@ The current owner-directed cycle prioritizes native-ready M5 components and adva
 | M7 | IN PROGRESS | A bounded catalogue policy checks authenticated statement bytes, expiry, monotonic sequence and scoped use against durable state supplied by the caller. Trusted key management, time and native transaction services remain open. |
 | M8 | IN PROGRESS | The installer model checks full-plan approval and reconciles uncertain execution. OVMF booted the normal OS from a disposable GPT/FAT32 VirtIO disk without optical media on `qemu64` and `max`. Native installer execution, Live startup and persistence remain gated. |
 | M9 | PLANNED | Native graphics acceleration and device acceptance follow [SPEC.md](SPEC.md). |
-| M10 | IN PROGRESS | The SDK builds a validated static ELF64 and staged manifest. Two clean SDK builds reproduce the CLI, manifest and three Toolkit scene artifacts. Guest launch and the native graphical SDK remain open. |
+| M10 | IN PROGRESS | Reproducible SDK exports include a validated static CLI and a package archive. The CLI ran as the initial process of an isolated QEMU image with the normal kernel. Runtime package launch and the native graphical SDK remain open. |
 | M11 | PLANNED | Native compatibility work and acceptance follow [SPEC.md](SPEC.md). |
 
 ## M5 Silver Birch control appearance

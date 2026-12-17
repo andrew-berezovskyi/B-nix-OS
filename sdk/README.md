@@ -27,7 +27,7 @@ readelf -h -l -W "$stage/bin/hello-bnix"
 cat "$stage/manifest.tsv"
 ```
 
-Run these commands from the repository root. Each staging run creates a new directory under `target/sdk-rust-cli` by default. An optional target directory argument keeps Cargo output and staging files elsewhere. The staged directory contains `bin/hello-bnix` and a manifest with the actual file length and SHA-256. The script verifies the staged manifest with `bnix-package` and checks the ELF with `bnix-elf`, the parser used by the kernel loader. This is a local development artifact. Archive creation, signing and installation remain future integration work.
+Run these commands from the repository root. Each staging run creates a new directory under `target/sdk-rust-cli` by default. An optional target directory argument keeps Cargo output and staging files elsewhere. The staged directory contains `bin/hello-bnix` and a manifest with the actual file length and SHA-256. The script verifies the staged manifest with `bnix-package` and checks the ELF with `bnix-elf`, the parser used by the kernel loader. The SDK verifier also exports a provisional package archive. Signing and installation remain separate integration tasks.
 
 ## Adapt the template
 
@@ -35,7 +35,24 @@ Start with `rust-cli/src/main.rs` for application code and `rust-cli/package-hea
 
 The template uses only `write_console` and `exit` from the current [native ABI](../docs/ABI.md). It writes a short message to the bootstrap console, exits with 0 on success, and returns 1 for a console error or 2 on panic. Those are application exit codes. The current loader supplies a native entry stack and expects a fixed x86-64 executable without dynamic linking or TLS. Treat repository revision changes as potential ABI and runtime compatibility changes.
 
-The ELF is a B-nix payload. The current production launcher admits only the built-in shell, so the ordinary image cannot launch an arbitrary SDK package. The host check verifies load eligibility and staged content. Guest installation and launch of this sample await the native package and process integration.
+## Run the CLI sample in an isolated guest
+
+Use the staged ELF as the initial process of a separate test image. The command
+uses the normal kernel and a private initramfs containing the unmodified sample
+at `/sbin/init`. Both QEMU CPU profiles must report the sample's console line,
+exit 0, and full frame recovery before the test succeeds.
+
+```bash
+cargo xtask fetch
+cargo xtask image
+stage=$(bash sdk/rust-cli/stage.sh)
+evidence=$(mktemp -d)
+cargo xtask sdk-cli-smoke "$stage/bin/hello-bnix" "$evidence/results"
+```
+
+The normal image and its built-in shell remain unchanged. This exercises the
+real loader and syscall ABI under QEMU. Installing an SDK package and launching
+it from a running desktop require the native package and process integration.
 
 ## Explore UI components
 
