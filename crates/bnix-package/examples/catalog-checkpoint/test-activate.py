@@ -222,6 +222,34 @@ def main():
             assert not result.stdout, result.stdout
 
         dependency_plan(expected="no durable checkpoint")
+        plan_reader_package = root / "planned-reader.bnpkg"
+        plan_runtime_package = root / "planned-runtime.bnpkg"
+        plan_reader_bytes = pack(plan_root_data)
+        plan_runtime_bytes = pack(runtime_data)
+        plan_reader_package.write_bytes(plan_reader_bytes)
+        plan_runtime_package.write_bytes(plan_runtime_bytes)
+        reader_tuple = ("reader", "1.0.0", plan_reader_package)
+        runtime_tuple = ("runtime", "1.0.0", plan_runtime_package)
+        both_archives = (reader_tuple, runtime_tuple)
+
+        def verify_plan(*installed, archives=both_archives, os_version="1.0.0",
+                        signed_files=plan_signed, index_path=plan_index,
+                        releases=plan_releases, expected=None):
+            statement, envelope = signed_files
+            result = subprocess.run(
+                [tool, "verify-plan", flock, store, openssl, repo.hex(), "stable",
+                 key_id.hex(), public, "105", "30", "30", statement, index_path, envelope,
+                 "reader", "1.0.0", "user", os_version, str(len(installed)), str(len(archives)),
+                 *installed, *(value for archive in archives for value in archive), *releases],
+                capture_output=True, text=True, timeout=20,
+            )
+            if expected is None:
+                assert result.returncode == 0, result.stderr
+                return result.stdout.strip()
+            assert result.returncode != 0 and expected in result.stderr, result.stderr
+            assert not result.stdout, result.stdout
+
+        verify_plan(expected="no durable checkpoint")
         updates(current, expected="no durable checkpoint")
         verify_archive(expected="no durable checkpoint")
         offer(expected="no durable checkpoint")
@@ -347,6 +375,9 @@ def main():
         assert record.read_bytes() == partial_checkpoint
         dependency_plan(signed_files=partial, index_path=partial_index,
                         releases=("stable", manifest), expected="complete signed catalogue coverage")
+        verify_plan(archives=(), signed_files=partial, index_path=partial_index,
+                    releases=("stable", manifest), expected="complete signed catalogue coverage")
+        verify_plan(expected="not the current durable checkpoint")
         dependency_plan(expected="not the current durable checkpoint")
         assert record.read_bytes() == partial_checkpoint
 
@@ -358,6 +389,58 @@ def main():
             "Catalogue sequence 5: dependency plan\nkeep runtime 1.0.0 (stable)\nkeep reader 1.0.0 (stable)",
             "Catalogue sequence 5: dependency plan\ninstall runtime 1.0.0 (stable)\nupgrade reader 1.0.0 (stable)",
         ], plans
+        verified_plans = [
+            verify_plan(),
+            verify_plan(plan_root, runtime, archives=()),
+            verify_plan(old, runtime, archives=(reader_tuple,)),
+        ]
+        assert verified_plans == [
+            "Catalogue sequence 5: verified dependency plan (archives=2, payload_files=4)"
+            "\ninstall runtime 1.0.0 (stable)\ninstall reader 1.0.0 (stable)",
+            "Catalogue sequence 5: verified dependency plan (archives=0, payload_files=0)"
+            "\nkeep runtime 1.0.0 (stable)\nkeep reader 1.0.0 (stable)",
+            "Catalogue sequence 5: verified dependency plan (archives=1, payload_files=2)"
+            "\nkeep runtime 1.0.0 (stable)\nupgrade reader 1.0.0 (stable)",
+        ], verified_plans
+        verify_plan(archives=(reader_tuple,), expected="missing archive for runtime")
+        verify_plan(plan_root, runtime, expected="outside the install and upgrade steps")
+        verify_plan(archives=(reader_tuple, reader_tuple), expected="strictly increasing")
+        verify_plan(archives=(("reader", "1.0.0", plan_runtime_package),
+                              ("runtime", "1.0.0", plan_reader_package)),
+                    expected="does not match its declared package and version")
+        old_package = root / "older-reader.bnpkg"
+        old_package.write_bytes(pack(old.read_bytes()))
+        verify_plan(archives=(("reader", "0.5.0", old_package), runtime_tuple),
+                    expected="archive version differs from the plan for reader")
+        verify_plan(os_version="0.5.0", expected="MinimumOs")
+        verify_plan(archives=(reader_tuple,) * 17, expected="up to 16 archive tuples")
+        large = root / "large-plan-archive.bnpkg"
+        with large.open("xb") as data:
+            data.truncate(9 * 1024 * 1024)
+        verify_plan(archives=(("reader", "1.0.0", large), ("runtime", "1.0.0", large)),
+                    expected="plan archive 2: input exceeds its size limit")
+
+        def oversized_file_inventory(original):
+            files = b"".join(
+                f"file\tlib/file-{i:02}\tdata\t1\t".encode()
+                + hashlib.sha256(b"X").hexdigest().encode() + b"\n"
+                for i in range(65)
+            )
+            return pack(original.split(b"file\t", 1)[0] + files, b"X" * 65)
+
+        scratch_reader = root / "scratch-reader.bnpkg"
+        scratch_runtime = root / "scratch-runtime.bnpkg"
+        scratch_reader.write_bytes(oversized_file_inventory(plan_root_data))
+        scratch_runtime.write_bytes(oversized_file_inventory(runtime_data))
+        verify_plan(archives=(("reader", "1.0.0", scratch_reader),
+                              ("runtime", "1.0.0", scratch_runtime)),
+                    expected="128 payload files in total")
+        plan_reader_package.write_bytes(pack(plan_root_data.replace(b"title\tReader", b"title\tChanged")))
+        verify_plan(expected="ManifestMismatch")
+        plan_reader_package.write_bytes(plan_reader_bytes[:-1] + bytes([plan_reader_bytes[-1] ^ 1]))
+        verify_plan(expected='Digest { path: "lib/reader" }')
+        plan_reader_package.write_bytes(plan_reader_bytes)
+        assert plan_runtime_package.read_bytes() == plan_runtime_bytes
         dependency_plan(ahead, expected="Downgrade")
         dependency_plan(old, old, expected="InstalledOrder")
         dependency_plan(os_version="0.5.0", expected="MinimumOs")
@@ -378,7 +461,7 @@ def main():
         dependency_plan(signed_files=missing_signed, index_path=missing_index,
                         releases=missing_releases, expected="Missing { catalog_parent: Some")
         assert record.read_bytes() == missing_signed[0].read_bytes()
-    print(*answers, version_check, *update_rows, partial_update, *plans, sep="\n")
+    print(*answers, version_check, *update_rows, partial_update, *plans, *verified_plans, sep="\n")
     print("Signed catalogue activated; bootstrap/resume, scope, clock, tampering and rollback checks passed")
 
 

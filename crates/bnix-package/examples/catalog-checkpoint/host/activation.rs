@@ -12,15 +12,17 @@ use bnix_package::{
 };
 use core::num::NonZeroU64;
 
-use super::{Result, archive_check, crypto, plan, provider::Store, updates};
+use super::{Result, archive_check, crypto, plan, plan_archives, provider::Store, updates};
 
 const ACTIVATE_USAGE: &str = "usage: catalog-checkpoint activate FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY bootstrap|resume STATEMENT INDEX ENVELOPE [RELEASE_CHANNEL MANIFEST]...";
 const OFFER_USAGE: &str = "usage: catalog-checkpoint offer FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE PACKAGE_ID user|system OS_VERSION [RELEASE_CHANNEL MANIFEST]...";
 const ARCHIVE_USAGE: &str = "usage: catalog-checkpoint verify-archive FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE PACKAGE_ID RELEASE_VERSION user|system OS_VERSION ARCHIVE [RELEASE_CHANNEL MANIFEST]...";
 const UPDATES_USAGE: &str = "usage: catalog-checkpoint updates FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE user|system OS_VERSION INSTALLED_COUNT INSTALLED_MANIFEST... [RELEASE_CHANNEL MANIFEST]...";
 const PLAN_USAGE: &str = "usage: catalog-checkpoint plan FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE PACKAGE_ID RELEASE_VERSION user|system OS_VERSION INSTALLED_COUNT INSTALLED_MANIFEST... [RELEASE_CHANNEL MANIFEST]...";
+const VERIFY_PLAN_USAGE: &str = "usage: catalog-checkpoint verify-plan FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE PACKAGE_ID RELEASE_VERSION user|system OS_VERSION INSTALLED_COUNT ARCHIVE_COUNT INSTALLED_MANIFEST... [ARCHIVE_ID ARCHIVE_VERSION ARCHIVE_PATH]... [RELEASE_CHANNEL MANIFEST]...";
 const MAX_RELEASES: usize = 128;
-pub(super) const MAX_ARGUMENTS: usize = 1 + 18 + updates::MAX_INSTALLED + 2 * MAX_RELEASES;
+pub(super) const MAX_ARGUMENTS: usize =
+    1 + 19 + updates::MAX_INSTALLED + 3 * plan_archives::MAX_ARCHIVES + 2 * MAX_RELEASES;
 
 #[derive(Clone, Copy)]
 pub(super) enum Command {
@@ -29,6 +31,7 @@ pub(super) enum Command {
     Plan,
     Updates,
     VerifyArchive,
+    VerifyPlan,
 }
 
 enum Operation<'a> {
@@ -37,6 +40,7 @@ enum Operation<'a> {
         release: Dependency<'a>,
         target: Target,
         installed: &'a [OsString],
+        archives: Option<&'a [OsString]>,
     },
     Updates {
         target: Target,
@@ -60,6 +64,7 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
         Command::Plan => PLAN_USAGE,
         Command::Updates => UPDATES_USAGE,
         Command::VerifyArchive => ARCHIVE_USAGE,
+        Command::VerifyPlan => VERIFY_PLAN_USAGE,
     };
     let [
         flock,
@@ -145,6 +150,37 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
                     release: release(id, version)?,
                     target: target(scope, os)?,
                     installed,
+                    archives: None,
+                },
+                statement,
+                index,
+                envelope,
+                release_args,
+            )
+        }
+        (
+            Command::VerifyPlan,
+            [
+                statement,
+                index,
+                envelope,
+                id,
+                version,
+                scope,
+                os,
+                count,
+                archive_count,
+                paths @ ..,
+            ],
+        ) => {
+            let (installed, paths) = installed_paths(count, paths, true)?;
+            let (archives, release_args) = plan_archives::paths(archive_count, paths)?;
+            (
+                Operation::Plan {
+                    release: release(id, version)?,
+                    target: target(scope, os)?,
+                    installed,
+                    archives: Some(archives),
                 },
                 statement,
                 index,
@@ -291,6 +327,17 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
                     .map_err(|error| format!("installed manifest {}: {error:?}", index + 1))
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let archive_inputs = match operation {
+            Operation::Plan {
+                archives: Some(paths),
+                ..
+            } => Some(plan_archives::read(paths)?),
+            _ => None,
+        };
+        let plan_archives = archive_inputs
+            .as_deref()
+            .map(plan_archives::parse)
+            .transpose()?;
         let output = store.with_durable_checkpoint(checkpoint, |durable| {
             let mut active = pending
                 .activate(now, |previous, candidate| {
@@ -309,6 +356,10 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
                         &installed,
                         target,
                         scope.channel,
+                        match &plan_archives {
+                            Some(archives) => plan::Mode::Verify { archives, openssl },
+                            None => plan::Mode::Metadata,
+                        },
                     ),
                     Operation::Updates { target, .. } => {
                         updates::report(snapshot, &installed, target, scope.channel)
