@@ -41,4 +41,13 @@ M0 through M3 are verified. M3 acceptance tested `7163ee1`. Normal init uses a r
 5. Connect the ACPI byte decoder to a bounded read-only firmware mapping. Limine base revision 3 returns a physical RSDP and does not guarantee ACPI tables are present in the HHDM. Validate reserved firmware ranges and table sizes before borrowing bytes. Validate and record the live MADT before enabling interrupt routing based on its entries. [Limine boot protocol](https://github.com/limine-bootloader/limine-protocol/blob/42e836e30242c2c14f889fd76c6f9a57b0c18ec2/PROTOCOL.md)
 6. Keep renderer, GUI protocol and toolkit work portable until the M4 gate. Follow [M5_DESKTOP_SPEC.md](M5_DESKTOP_SPEC.md) for native desktop acceptance.
 
+## Active next integration
+
+- Q-650 reproduced a same-layout root checksum substitution on `b245a15`. Review [the status entry](STATUS.md#experimental-checkpoint-integrity-finding) before using old experimental images. Q-651 is updating checkpoint binding and both interruption suites in an isolated branch. Verify a same-LBA substituted root, the recognized v0 refusal, fallback to an intact v1 root and both real QEMU interruption profiles before promoting the new format.
+
+- `9e3f49c` passed the combined 169-guest matrix including nested inventory, scoped replacement, AP user fault and AP timer continuation. Keep its focused cases in the normal QEMU regression command.
+- Continue `codex/team-root-production`, with sixteen interruption and recovery pairs for named replacement, ordinary PCI discovery, synchronized descriptor cursors and the detached/interleaved AP IRQ profiles. Advance it only after the exact combined matrix passes.
+- Move from PCI identity detection to an explicit read-only mount after firmware BAR extent and exclusive ownership checks exist. Cold OVMF may leave bus mastering enabled. Require safe quiescence before mapping or queue setup. Continue user-visible seek, rename, unlink and error tests once normal persistent handles can be created.
+- Exercise genuine simultaneous BSP and AP native tasks, then cross-CPU allocator, wakeup and IPC stress before enabling ordinary AP placement.
+
 The normal session uses PIT-backed UART polling while blocked. The boot handshake authorizes one directional mailbox and one interactive input owner. The 1,000-cycle process test exercises actual isolated roots and exit teardown through the synchronous test owner. It leaves production-supervisor stress testing for a subsequent profile.
