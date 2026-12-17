@@ -167,6 +167,7 @@ struct FileChrome {
     clear: &'static str,
     empty: &'static str,
     keyboard: &'static str,
+    pane_keyboard: &'static str,
     bytes: &'static str,
     split: &'static str,
     single: &'static str,
@@ -183,6 +184,7 @@ const FILE_CHROME_EN: FileChrome = FileChrome {
     clear: "Clear",
     empty: "No matching entries",
     keyboard: "Arrow keys to select / Enter to open",
+    pane_keyboard: "Tab / Shift+Tab to switch panes",
     bytes: "B",
     split: "Split",
     single: "Single pane",
@@ -199,6 +201,7 @@ const FILE_CHROME_UK: FileChrome = FileChrome {
     clear: "\u{421}\u{43a}\u{438}\u{43d}\u{443}\u{442}\u{438}",
     empty: "\u{41d}\u{435}\u{43c}\u{430}\u{454} \u{437}\u{431}\u{456}\u{433}\u{456}\u{432}",
     keyboard: "\u{421}\u{442}\u{440}\u{456}\u{43b}\u{43a}\u{438} \u{2014} \u{432}\u{438}\u{431}\u{440}\u{430}\u{442}\u{438}, Enter \u{2014} \u{432}\u{456}\u{434}\u{43a}\u{440}\u{438}\u{442}\u{438}",
+    pane_keyboard: "Tab / Shift+Tab \u{43f}\u{435}\u{440}\u{435}\u{43c}\u{438}\u{43a}\u{430}\u{44e}\u{442}\u{44c} \u{43f}\u{430}\u{43d}\u{435}\u{43b}\u{456}",
     bytes: "\u{411}",
     split: "\u{414}\u{432}\u{456} \u{43f}\u{430}\u{43d}\u{435}\u{43b}\u{456}",
     single: "\u{41e}\u{434}\u{43d}\u{430} \u{43f}\u{430}\u{43d}\u{435}\u{43b}\u{44c}",
@@ -509,6 +512,11 @@ impl Files {
 
     fn key(&mut self, event: Event<'_>) -> crate::Result {
         match event {
+            Event::FocusTab { .. } if self.active_tab().split => {
+                // Forward and backward both reach the other pane in a two-pane loop.
+                let tab = self.active_tab_mut();
+                tab.right_has_focus = !tab.right_has_focus;
+            }
             Event::Text(text) => self.edit_query(text),
             Event::Backspace => self.edit_query("\u{8}"),
             Event::UpKey => self.step_selection(true)?,
@@ -631,6 +639,14 @@ impl Files {
             }
             controls_y = 268;
             tabs_y = 308;
+            ui.text(
+                chrome.pane_keyboard,
+                20,
+                287,
+                346,
+                tokens::CAPTION,
+                theme.secondary_text,
+            )?;
             Self::draw_details(ui, active, 20, 351, 712)?;
         } else {
             Self::draw_entries(ui, chrome, active, 20, 94, true)?;
@@ -1572,6 +1588,10 @@ impl Apps {
 
     pub(super) fn editor_key(&mut self, event: Event<'_>) -> bool {
         self.editor.key(event)
+    }
+
+    pub(super) fn files_claims_tab(&self) -> bool {
+        self.files.active_tab().split
     }
 
     pub(super) fn files_key(&mut self, event: Event<'_>) -> crate::Result {
