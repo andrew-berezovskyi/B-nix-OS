@@ -65,6 +65,33 @@ fn lays_out_nested_groups_and_delivers_focus_in_tree_order() {
 }
 
 #[test]
+fn focus_edges_use_layout_tree_order_across_nested_groups() {
+    let row = [
+        leaf(9, size(2, 1), 0, Some(true)),
+        leaf(100, size(3, 1), 0, None),
+        leaf(2, size(2, 1), 0, Some(true)),
+    ];
+    let column = [
+        leaf(6, size(1, 2), 0, Some(false)),
+        group(Axis::Row, 1, &row),
+        leaf(7, size(1, 2), 0, Some(false)),
+    ];
+    let layout = Layout::<5>::compile(&group(Axis::Column, 1, &column), size(9, 7)).unwrap();
+    let mut focus = crate::Focus::<5, 0>::default();
+    focus
+        .replace_targets(&layout.focus_targets().collect::<Vec<_>>())
+        .unwrap();
+    assert_eq!(focus.focus_edge(crate::Edge::Last), Some(widget(2)));
+    assert_eq!(focus.focus_edge(crate::Edge::First), Some(widget(9)));
+    let rects: Vec<_> = layout
+        .placements()
+        .filter(|placement| [widget(9), widget(2)].contains(&placement.leaf.id))
+        .map(|placement| placement.rect)
+        .collect();
+    assert_eq!(rects, [rect(0, 3, size(2, 1)), rect(7, 3, size(2, 1))]);
+}
+
+#[test]
 fn tracks_moved_changed_removed_and_added_leaf_damage() {
     let original = [
         leaf(1, size(2, 2), 1, None),
