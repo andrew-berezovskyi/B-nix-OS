@@ -3,6 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod check_schedule;
 pub mod resolver;
 pub mod update;
 

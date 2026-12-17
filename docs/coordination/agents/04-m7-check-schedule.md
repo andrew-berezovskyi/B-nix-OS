@@ -1,0 +1,9 @@
+# P-703 offline update check schedule
+
+The package library exposes a no_std scheduler parameterized by the caller's success and failure data. A caller passes a monotonic tick and a manual-only or periodic policy. A periodic check becomes due at the interval after initialization, a changed policy, a recorded completion or a cancellation. Failure counts as a completed attempt when scheduling the next check. Manual requests bypass the deadline. At most one ticket may be active.
+
+Idle has no current work or reported result. Checking identifies the ticket, trigger and start time. Failed and Checked retain the failure or result and completion time supplied by the caller. Checked records a completed attempt and may carry an unknown catalog outcome. Requests in progress remain valid after switching to manual-only. Canceling invalidates the ticket and marks the scheduler idle.
+
+Every outstanding ticket combines a caller-owned scheduler session and a never-reused generation within that session. The service must use a new session ID if outstanding tickets can survive replacement of a scheduler. Clock regression, stale or duplicate completion, foreign tickets and counter exhaustion leave the current status unchanged. If an interval exceeds the representable monotonic clock range, no automatic deadline is exposed.
+
+Pinned Rust 1.88 on WSL2 passed formatting, locked offline metadata, all 16 package host cases, strict host and x86_64-unknown-none Clippy, and a freestanding package build. Five new tests cover automatic deadlines, manual and periodic transitions, failure and cancellation, stale and foreign completion, and time boundary behavior. The scheduler needs no host or guest I/O. Connecting the schedule to an authenticated catalog fetcher and authorizing or executing downloads and installation remain separate tasks.
