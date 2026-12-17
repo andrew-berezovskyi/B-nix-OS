@@ -10,6 +10,7 @@
 
 pub mod edit;
 pub mod panel;
+pub mod search;
 
 const MAGIC: [u8; 4] = *b"BNXP";
 const VERSION: u16 = 1;
