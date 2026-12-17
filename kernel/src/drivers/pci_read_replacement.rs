@@ -268,7 +268,7 @@ fn read_fixture(
     Ok(None)
 }
 
-fn fixture_partition(
+pub(super) fn fixture_partition(
     disk: &mut impl BlockDevice<Error = DeviceError>,
 ) -> Result<Partition, &'static str> {
     let mut scratch = GptScratch::new()?;
