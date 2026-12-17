@@ -5,21 +5,8 @@ use std::{
     io::{self, BufWriter, Write},
 };
 
-use bnix_render::{Layout, PixelFormat, Rect, SurfaceMut};
-use bnix_ui_theme::{
-    Color, Mode,
-    controls::{Control, Interaction},
-    tokens,
-};
-
-const WIDTH: u32 = 392;
-const HEIGHT: u32 = 128;
-const CANVAS: Rect = Rect {
-    x: 0,
-    y: 0,
-    width: WIDTH,
-    height: HEIGHT,
-};
+use bnix_sdk_ui_components::{HEIGHT, RGBA_BYTES, WIDTH, render};
+use bnix_ui_theme::Mode;
 
 fn main() -> Result<(), Box<dyn Error>> {
     const USAGE: &str = "usage: bnix-sdk-ui-components light|dark|high-contrast OUTPUT.ppm";
@@ -35,62 +22,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some("high-contrast") => Mode::HighContrast,
         _ => return Err(USAGE.into()),
     };
-    let pixels = render(mode)?;
+    let mut pixels = vec![0; RGBA_BYTES];
+    render(mode, &mut pixels).map_err(|error| io::Error::other(format!("surface: {error:?}")))?;
     let file = BufWriter::new(File::create(output)?);
     write_ppm(file, &pixels)?;
     Ok(())
-}
-
-fn render(mode: Mode) -> io::Result<Vec<u8>> {
-    let layout = Layout::new(WIDTH, HEIGHT, WIDTH as usize * 4, PixelFormat::Rgba8888)
-        .map_err(|error| io::Error::other(format!("surface layout: {error:?}")))?;
-    let mut rgba = vec![0; layout.required_bytes()];
-    let mut surface = SurfaceMut::new(layout, &mut rgba)
-        .map_err(|error| io::Error::other(format!("surface buffer: {error:?}")))?;
-    let theme = mode.theme();
-
-    surface.fill_rounded(CANVAS, 0, rgb(theme.background), CANVAS);
-    let panel = Rect {
-        x: 12,
-        y: 12,
-        width: WIDTH - 24,
-        height: HEIGHT - 24,
-    };
-    surface.fill_rounded(panel, tokens::radius::PANEL, rgb(theme.border), CANVAS);
-    let panel_fill = Rect {
-        x: 13,
-        y: 13,
-        width: panel.width - 2,
-        height: panel.height - 2,
-    };
-    surface.fill_rounded(
-        panel_fill,
-        tokens::radius::PANEL - 1,
-        rgb(theme.secondary_background),
-        CANVAS,
-    );
-
-    let button = Control::Button { primary: true };
-    let selected = Control::MenuItem { selected: true };
-    for (x, control, focused) in [
-        (28, button, false),
-        (148, button, true),
-        (268, selected, false),
-    ] {
-        let bounds = Rect {
-            x,
-            y: 46,
-            width: 96,
-            height: tokens::CONTROL_HEIGHT,
-        };
-        let style = control.style(theme, Interaction::Rest, focused);
-        control.paint(&mut surface, bounds, panel_fill, style);
-    }
-    Ok(rgba)
-}
-
-const fn rgb(color: Color) -> [u8; 3] {
-    [color.red, color.green, color.blue]
 }
 
 fn write_ppm(mut file: impl Write, rgba: &[u8]) -> io::Result<()> {
@@ -109,31 +45,12 @@ mod tests {
     #[test]
     fn ppm_records_canvas_focus_and_selection_for_each_theme() {
         let header = b"P6\n392 128\n255\n";
-        for (mode, background, accent, focus, selection) in [
-            (
-                Mode::Light,
-                [246, 247, 249],
-                [53, 75, 55],
-                [255, 255, 255],
-                [64, 91, 66],
-            ),
-            (
-                Mode::Dark,
-                [14, 16, 19],
-                [170, 180, 160],
-                [14, 16, 19],
-                [199, 208, 194],
-            ),
-            (
-                Mode::HighContrast,
-                [14, 16, 19],
-                [246, 247, 249],
-                [14, 16, 19],
-                [255, 255, 255],
-            ),
-        ] {
+        for (mode, [background, accent, focus, selection]) in bnix_sdk_ui_components::REFERENCES {
+            let mut rgba = vec![0; RGBA_BYTES];
+            render(mode, &mut rgba).unwrap();
+            assert!(bnix_sdk_ui_components::checks_reference(mode, &rgba));
             let mut ppm = Vec::new();
-            write_ppm(&mut ppm, &render(mode).unwrap()).unwrap();
+            write_ppm(&mut ppm, &rgba).unwrap();
             let pixels = ppm.strip_prefix(header).unwrap();
             assert_eq!(pixels.len(), 392 * 128 * 3);
             let pixel = |x: usize, y: usize| {
@@ -146,5 +63,22 @@ mod tests {
             assert_eq!(pixel(196, 64), accent);
             assert_eq!(pixel(316, 64), selection);
         }
+    }
+
+    #[test]
+    fn verifier_rejects_a_corrupted_reference_and_non_frame_extent() {
+        let mut rgba = vec![0; RGBA_BYTES];
+        render(Mode::Dark, &mut rgba).unwrap();
+        assert!(bnix_sdk_ui_components::checks_reference(Mode::Dark, &rgba));
+        assert!(!bnix_sdk_ui_components::checks_reference(
+            Mode::Light,
+            &rgba
+        ));
+        assert!(!bnix_sdk_ui_components::checks_reference(
+            Mode::Dark,
+            &rgba[..RGBA_BYTES - 1]
+        ));
+        rgba[(47 * WIDTH as usize + 196) * 4 + 3] = 0;
+        assert!(!bnix_sdk_ui_components::checks_reference(Mode::Dark, &rgba));
     }
 }

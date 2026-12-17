@@ -3,9 +3,26 @@ name = "bnix-sdk-ui-components"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "bnix-sdk-ui-components"
 
 [workspace]
+
+[profile.release]
+panic = "abort"
+
+[features]
+native = ["dep:bnix-runtime"]
 
 [dependencies]
 bnix-render = { path = "../../crates/bnix-render" }
 bnix-ui-theme = { path = "../../crates/bnix-ui-theme" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+bnix-runtime = { path = "../../crates/bnix-runtime", optional = true }
+
+[[bin]]
+name = "bnix-sdk-ui-native"
+path = "src/native.rs"
+required-features = ["native"]
+test = false
+bench = false
