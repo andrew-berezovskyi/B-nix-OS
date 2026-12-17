@@ -203,3 +203,6 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | D-539 | 03/06 | P0 | D-538 inbox | Notification admission | `5ada45c` enforces per-source time windows through dismissal and clear. |
 | I-516 | 01 | P0 | Session focus and resync | Clipboard model | `17bc1ee` gates explicit text copy/paste under trusted focus. Native endpoints and gesture routing remain open. |
 | P-714 | 04 | P1 | Existing manifest and payload verification | Package archive | `c11a0b0` validates complete framing and exposes exact borrowed slices for digest checks. |
+| A-540 | 05/06 | P0 | A-539 editor geometry | Editor pointer input | `63c75fd` maps rendered hits to checked document scalar offsets in floating or snapped windows. |
+| D-540 | 03 | P0 | D-538 and D-539 | Notification Center | `97c6647` binds trusted local notices and rejects stale overlay actions before repaint. |
+| P-715 / S-1008 | 04/01 | P1 | P-714 package archive | Packing and SDK | `42670b8` validates then writes the exact frame; `39e736b` exports and round-trips the SDK example. |

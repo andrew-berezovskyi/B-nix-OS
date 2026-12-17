@@ -43,6 +43,12 @@ Exact archive `d6b312a` passed `bash tools/qa/host-checks.sh` (560 Rust and 10 P
 
 Windows volume space temporarily reached zero and interrupted disposable QA archive generation. Lead and workers reclaimed regenerable Cargo output and obsolete QA tar files under their own checkouts, preserving commits, logs and selected captures. Check remaining space before parallel capture or full clean builds. Keep incremental builds disabled for short checks and retain log paths in the handoff.
 
+Exact archive `d65bbbb` passed 569 Rust and 10 Python host checks and was fast-forwarded to main after [full CI](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/50059513366). The local native repeat was run with newly created regular-file fixtures and isolated QEMU guests. Evidence is under `target/bnix/high-level-d65bbbb-verification`.
+
+- M5 click-to-caret `63c75fd` maps the Rust-rendered editor back to the original UTF-8 selection and restores document focus. Independent tests cover floating and snapped windows. Drag selection and query-field click placement remain separate.
+- M5 Notification Center `97c6647` binds the bounded local shell inbox, dismissal and DND to the Rust view. Overlay changes also discard stale controls before the next frame. Toast expiry is applied on redraw; native event scheduling and authenticated app sources remain open.
+- M7 encoding `42670b8` verifies exact manifest and payload before writing an archive frame. M10 `39e736b` exports a sample `hello-bnix.bnpkg` and checks the decoded bytes. Two clean SDK runs matched all six artifact digests. Archive signing, guest installation and native launch have separate gates.
+
 | Track | Verified result | Remaining native work |
 | --- | --- | --- |
 | M5 rendering | `3dd392a` bypasses covered lower layers only after checking the exact alpha region in the immutable source frame. The fallback retains normal source-over order. Independent QA passed 76 tests. | Normal-image framebuffer handoff and Ring 3 compositor, shared surfaces and authorized input. |
