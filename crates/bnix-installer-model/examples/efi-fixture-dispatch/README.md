@@ -34,6 +34,27 @@ successful revalidation and exact byte-and-capacity check yields a local
 fixture ticket. No copy executor is invoked. This does not prove a native
 installation, filesystem footprint, or boot success for the target.
 
+## Round-trip EFI fixture evidence
+
+Use `evidence` in place of `verify` to obtain a canonical binary report after
+the same checks. `inspect` validates a record from standard input, recalculates
+the planned capacity and verifies the SHA-256 of the exact canonical review
+input with the explicitly supplied provider.
+
+```sh
+"$tool" evidence /usr/bin/sha256sum "$fixture/copy-target.raw" "$VERIFIED_INVENTORY" 1048576 "$STAGED_TREE" "$REVIEW_TOKEN" > "$fixture/evidence.bin"
+"$tool" inspect /usr/bin/sha256sum < "$fixture/evidence.bin"
+```
+
+The 336-byte v1 record starts with ASCII `BNIXEFID`, version byte `1` and seven
+zero bytes. It carries six unsigned 64-bit little-endian numbers for fixture ID
+and revision, capacity, reserve, required and remaining bytes. Four signed
+64-bit little-endian values record modification seconds and nanoseconds then
+change seconds and nanoseconds. They are followed by the 32-byte review digest
+and the original 208-byte measured EFI inventory. There are no trailing
+bytes. Inspection establishes report consistency. The digest does not
+authenticate its source, and neither command recreates an execution ticket.
+
 Replay against normal build artifacts with the opt-in test.
 
 ```sh

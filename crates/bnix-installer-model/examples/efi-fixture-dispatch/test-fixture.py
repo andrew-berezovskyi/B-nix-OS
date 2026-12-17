@@ -4,6 +4,7 @@ import argparse
 import hashlib
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -84,10 +85,65 @@ def main():
         assert f"files=4 required_bytes={required} " in ready, ready
         assert [digest(path) for path in (target, media, inventory)] == baseline
 
+        def evidence(approved=token, error=None):
+            result = subprocess.run(
+                [example, "evidence", sha256sum, target, inventory, str(1024 * 1024), stage, approved],
+                capture_output=True,
+                timeout=30,
+            )
+            if error is None:
+                assert result.returncode == 0, result.stderr
+                return result.stdout
+            assert result.returncode != 0 and error in result.stderr.decode(), result.stderr
+            assert not result.stdout
+
+        def inspect(record, error=None):
+            result = subprocess.run(
+                [example, "inspect", sha256sum], input=record, capture_output=True, timeout=30
+            )
+            if error is None:
+                assert result.returncode == 0, result.stderr
+                return result.stdout.decode().strip()
+            assert result.returncode != 0 and error.encode() in result.stderr, result.stderr
+            assert not result.stdout
+
+        record = evidence()
+        assert record == evidence()
+        assert len(record) == 336 and record[:16] == b"BNIXEFID\x01" + bytes(7)
+        expected = target.stat()
+        words = (
+            expected.st_dev, expected.st_ino, expected.st_size, 1024 * 1024,
+            *divmod(expected.st_mtime_ns, 1_000_000_000),
+            *divmod(expected.st_ctime_ns, 1_000_000_000),
+        )
+        canon = b"B-nix EFI fixture review v1\x00" + struct.pack("<QQQQqqqq", *words) + inventory.read_bytes()
+        assert hashlib.sha256(canon).hexdigest() == token
+        assert record[96:128] == bytes.fromhex(token)
+        assert record[128:] == inventory.read_bytes()
+        inspected = inspect(record)
+        assert inspected.startswith("verified EFI fixture evidence "), inspected
+        assert f"required_bytes={required} " in inspected and f"review={token}" in inspected
+        assert inspected.count("sha256=") == 4
+
+        inspect(record[:-1], "Size")
+        inspect(record + b"\x00", "Size")
+        inspect(record[:8] + b"\x02" + record[9:], "Format")
+        invalid = bytearray(record)
+        struct.pack_into("<QQ", invalid, 48, required + 512, expected.st_size - required - 512)
+        inspect(invalid, "Fit")
+        invalid = bytearray(record)
+        struct.pack_into("<Q", invalid, 32, 700)
+        inspect(invalid, "Target")
+        invalid = bytearray(record)
+        invalid[96] ^= 1
+        inspect(invalid, "Digest")
+        inspect(record[:-1] + bytes([record[-1] ^ 1]), "Digest")
+
         changed_file = stage / PATHS[1]
         original = changed_file.read_bytes()
         changed_file.write_bytes(bytes([original[0] ^ 1]) + original[1:])
         run("verify", stage, token, expected="Digest")
+        evidence(error="Digest")
         changed_file.write_bytes(original + b"x")
         run("verify", stage, token, expected="file length")
         changed_file.unlink()
@@ -133,7 +189,9 @@ def main():
         run("verify", stage, race_token, program=wrapper, expected="target changed during verification")
         assert target.stat().st_size == 64 * 1024 * 1024
         assert [digest(path) for path in (media, inventory)] == baseline[1:]
+        evidence(error="review token does not match")
         print(ready)
+        print("Round-tripped deterministic 336-byte evidence under separate CLI verification")
         print("Refused altered, missing, symlinked and oversized staged EFI files")
         print("Refused altered review evidence, a new or changed target and insufficient target capacity")
 

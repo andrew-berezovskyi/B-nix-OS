@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU64;
 
-use crate::{Components, FIXTURE_SECTOR_BYTES, Plan, capacity};
+use crate::{Components, Plan, capacity};
 
 const MAX_FILES: usize = 128;
 
@@ -79,10 +79,7 @@ impl Inventory<'_> {
                 Component::Desktop if plan.components == Components::BaseAndDesktop => &mut desktop,
                 Component::Desktop => return Err(Error::UnexpectedDesktop),
             };
-            let occupied = expected
-                .bytes
-                .checked_next_multiple_of(FIXTURE_SECTOR_BYTES)
-                .ok_or(Error::Capacity(capacity::Error::Overflow))?;
+            let occupied = capacity::aligned_bytes(expected.bytes).map_err(Error::Capacity)?;
             *total = total
                 .checked_add(occupied)
                 .ok_or(Error::Capacity(capacity::Error::Overflow))?;

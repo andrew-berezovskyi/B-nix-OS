@@ -70,7 +70,7 @@ impl Plan<'_> {
     }
 }
 
-fn aligned_bytes(bytes: u64) -> Result<u64, Error> {
+pub(crate) fn aligned_bytes(bytes: u64) -> Result<u64, Error> {
     bytes
         .checked_next_multiple_of(FIXTURE_SECTOR_BYTES)
         .ok_or(Error::Overflow)

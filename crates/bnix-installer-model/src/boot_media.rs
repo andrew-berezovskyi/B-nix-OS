@@ -3,6 +3,8 @@
 //! The fixed wire format carries installer fixture evidence. Trust in its
 //! provenance and binding to immutable source bytes remain provider duties.
 
+pub mod dispatch;
+
 use core::num::NonZeroU64;
 
 use crate::inventory::{Component, FileSpec};
