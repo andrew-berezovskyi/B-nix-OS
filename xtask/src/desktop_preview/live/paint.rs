@@ -20,7 +20,7 @@ use super::{
     arrangement::{app_input, compact_body_end, workspace_tab},
     failure,
 };
-use crate::desktop_preview::{EditText, Paint, Profile, rgb};
+use crate::desktop_preview::{EditHit, EditText, Paint, Profile, rgb};
 
 const WALL_WIDTH: usize = 640;
 const WALL_HEIGHT: usize = 360;
@@ -82,6 +82,7 @@ impl Renderer {
             mono: &mut self.mono,
             origin: (304, 115),
             actions: &mut Vec::new(),
+            text_hits: None,
         };
         ui.leaf(ui.bounds(0, 0, 43, 43), theme.text)?;
         ui.text("B-nix OS Setup", 60, 8, 590, tokens::HEADING, theme.text)?;
@@ -182,6 +183,7 @@ impl Renderer {
             mono: &mut self.mono,
             origin: (0, 0),
             actions: &mut Vec::new(),
+            text_hits: None,
         };
         ui.leaf(rect(10, 6, 24, 24), theme.text)?;
         ui.text(
@@ -308,6 +310,12 @@ impl Renderer {
         .map_err(failure)?;
         let actions = &mut session.action_maps[app.offset()];
         actions.clear();
+        let text_hits = if app == App::Editor {
+            session.editor_hits.clear();
+            Some(&mut session.editor_hits)
+        } else {
+            None
+        };
         let mut ui = Ui {
             painter: Paint {
                 surface: &mut surface,
@@ -317,6 +325,7 @@ impl Renderer {
             mono: &mut self.mono,
             origin: (0, 0),
             actions,
+            text_hits,
         };
         let label_start = if session.side == window_chrome::Side::Left {
             112
@@ -388,12 +397,31 @@ struct Frame {
     pixels: Vec<u8>,
 }
 
+pub(super) struct EditorHit {
+    pub(super) bounds: Rect,
+    source_start: usize,
+    hit: EditHit,
+}
+
+impl EditorHit {
+    pub(super) fn source_at(&self, x: u32, y: u32) -> Option<usize> {
+        if !super::contains(self.bounds, x, y) {
+            return None;
+        }
+        let offset = self
+            .hit
+            .source_at(x as i32 - self.bounds.x, y as i32 - self.bounds.y)?;
+        self.source_start.checked_add(offset)
+    }
+}
+
 pub(super) struct Ui<'a, 'b> {
     painter: Paint<'a, 'b>,
     inter: &'a mut Face,
     mono: &'a mut Face,
     origin: (u32, u32),
     actions: &'a mut Vec<Target<u8>>,
+    text_hits: Option<&'a mut Vec<EditorHit>>,
 }
 
 impl Ui<'_, '_> {
@@ -443,13 +471,22 @@ impl Ui<'_, '_> {
         run: EditText<'_>,
         (x, y, width): (u32, u32, u32),
         style: tokens::TextStyle,
+        source_start: Option<usize>,
     ) -> crate::Result {
         let bounds = self.bounds(x, y, width, style.line_height);
         let face = match style.face {
             tokens::Typeface::Inter => &mut self.inter,
             tokens::Typeface::JetBrainsMono => &mut self.mono,
         };
-        self.painter.paint_edit_text(face, run, bounds, style)
+        let hit = self.painter.paint_edit_text(face, run, bounds, style)?;
+        if let (Some(hits), Some(source_start)) = (&mut self.text_hits, source_start) {
+            hits.push(EditorHit {
+                bounds,
+                hit,
+                source_start,
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn edit_field(
@@ -465,7 +502,7 @@ impl Ui<'_, '_> {
             Interaction::Rest,
             run.caret.is_some(),
         );
-        self.edit_text(run, (x + 10, y + 7, width - 20), tokens::BODY)
+        self.edit_text(run, (x + 10, y + 7, width - 20), tokens::BODY, None)
     }
 
     pub(super) fn field(&mut self, value: &str, x: u32, y: u32, w: u32) -> crate::Result {

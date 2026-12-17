@@ -896,6 +896,15 @@ impl Apps {
         self.editor.activate(5);
     }
 
+    pub(super) fn place_editor_caret(&mut self, byte: usize) {
+        self.editor.place_caret(byte);
+    }
+
+    #[cfg(test)]
+    pub(super) fn editor_contents(&self) -> (&str, bnix_text_buffer::Selection) {
+        self.editor.contents()
+    }
+
     pub(super) fn editor_key(&mut self, event: Event<'_>) -> bool {
         self.editor.key(event)
     }

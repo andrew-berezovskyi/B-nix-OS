@@ -1,5 +1,5 @@
 use bnix_text_buffer::{
-    Direction, TextBuffer,
+    Direction, Selection, TextBuffer,
     document::{Document, SaveOutcome},
     find_panel::{Control, FindPanel, Outcome, QueryEdit},
 };
@@ -37,6 +37,24 @@ impl Default for Editor {
 }
 
 impl Editor {
+    pub(super) fn place_caret(&mut self, byte: usize) {
+        let selection = Selection {
+            anchor: byte,
+            cursor: byte,
+        };
+        if self.document.buffer_mut().set_selection(selection).is_ok() {
+            self.find.close();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn contents(&self) -> (&str, Selection) {
+        (
+            self.document.buffer().text(),
+            self.document.buffer().selection(),
+        )
+    }
+
     pub(super) fn text(&mut self, input: &str) {
         self.status = (
             "Editing",
@@ -348,6 +366,7 @@ impl Editor {
                 },
                 (72, y, 248),
                 tokens::CODE,
+                Some(absolute),
             )?;
         }
         let detail = if self.document.needs_save() {
