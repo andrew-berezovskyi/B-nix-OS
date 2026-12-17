@@ -405,6 +405,12 @@ impl Session {
     }
 
     fn apply_app(&mut self, app: App, action: u8) {
+        if app == App::Files {
+            // A second event can arrive before the next frame publishes the new tab or directory.
+            self.action_maps[app.offset()].clear();
+            self.apps.activate(app, action);
+            return;
+        }
         let previous = self.apps.applied_preferences();
         self.apps.activate(app, action);
         let applied = self.apps.applied_preferences();
@@ -502,6 +508,9 @@ impl Session {
                 Some(window_chrome::Control::Close) => {
                     self.scene.windows().close(id).map_err(failure)?;
                     self.windows[app.offset()] = None;
+                    if app == App::Files {
+                        self.action_maps[app.offset()].clear();
+                    }
                     if app == App::Editor {
                         self.editor_hits.clear();
                     }
@@ -749,6 +758,16 @@ impl Session {
             }
             let active = self.active();
             if active == Some(App::Files) {
+                if matches!(
+                    event,
+                    Event::Text(_)
+                        | Event::Backspace
+                        | Event::UpKey
+                        | Event::DownKey
+                        | Event::Enter
+                ) {
+                    self.action_maps[App::Files.offset()].clear();
+                }
                 return self.apps.files_key(event);
             }
             if active == Some(App::Editor) {

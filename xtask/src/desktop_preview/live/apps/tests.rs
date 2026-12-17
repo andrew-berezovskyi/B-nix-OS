@@ -1,4 +1,26 @@
 use super::*;
+use crate::desktop_preview::live::{Command, Overlay, Session, paint::Renderer};
+
+fn files_button_point(session: &mut Session, action: u8) -> (u32, u32) {
+    let id = session.windows[App::Files.offset()].unwrap().id;
+    let window = session
+        .scene
+        .windows()
+        .windows()
+        .iter()
+        .find(|window| window.id == id)
+        .expect("Files window")
+        .bounds;
+    let button = session.action_maps[App::Files.offset()]
+        .iter()
+        .find(|target| target.action == action)
+        .expect("painted Files action")
+        .bounds;
+    (
+        (window.x + button.x + 8) as u32,
+        (window.y + button.y + 8) as u32,
+    )
+}
 
 #[test]
 fn fixture_files_restores_history_filters_and_only_visible_selections() {
@@ -27,11 +49,11 @@ fn fixture_files_restores_history_filters_and_only_visible_selections() {
     );
 
     apps.activate(App::Files, FILE_BACK);
-    assert_eq!(apps.files.history.current().as_str(), "/");
+    assert_eq!(apps.files.history().current().as_str(), "/");
     assert_eq!(apps.files.view().query, "doc");
     assert!(apps.files.view().selected.is_none());
     apps.activate(App::Files, FILE_FORWARD);
-    assert_eq!(apps.files.history.current().as_str(), "/Documents");
+    assert_eq!(apps.files.history().current().as_str(), "/Documents");
     assert_eq!(apps.files.view().query, "Note");
     assert_eq!(
         apps.files
@@ -46,43 +68,25 @@ fn fixture_files_restores_history_filters_and_only_visible_selections() {
     apps.activate(App::Files, FILE_OPEN + 4);
     assert!(apps.files.view().selected.is_none());
     apps.activate(App::Files, FILE_PARENT);
-    assert_eq!(apps.files.history.current().as_str(), "/");
+    assert_eq!(apps.files.history().current().as_str(), "/");
     assert!(apps.files.view().query.is_empty());
     apps.activate(App::Files, FILE_BACK);
     assert_eq!(apps.files.view().query, "Notex");
     apps.activate(App::Files, FILE_BACK);
     assert_eq!(apps.files.view().query, "doc");
     apps.activate(App::Files, FILE_OPEN + 2);
-    assert!(apps.files.history.target(FileDirection::Forward).is_none());
+    assert!(
+        apps.files
+            .history()
+            .target(FileDirection::Forward)
+            .is_none()
+    );
     assert!(apps.files.view().selected.is_none());
     assert!(apps.files.view().query.is_empty());
 }
 
 #[test]
 fn rendered_files_history_controls_restore_the_confirmed_fixture_directory() -> crate::Result {
-    use crate::desktop_preview::live::{Session, paint::Renderer};
-
-    fn click(session: &mut Session, action: u8) -> crate::Result {
-        let id = session.windows[App::Files.offset()].unwrap().id;
-        let window = session
-            .scene
-            .windows()
-            .windows()
-            .iter()
-            .find(|window| window.id == id)
-            .expect("Files window")
-            .bounds;
-        let button = session.action_maps[App::Files.offset()]
-            .iter()
-            .find(|target| target.action == action)
-            .expect("painted Files action")
-            .bounds;
-        session.event(Event::Down(
-            (window.x + button.x + 8) as u32,
-            (window.y + button.y + 8) as u32,
-        ))
-    }
-
     let mut session = Session::new(Mode::Light, false)?;
     let mut renderer = Renderer::new()?;
     session.launch(App::Files)?;
@@ -93,15 +97,207 @@ fn rendered_files_history_controls_restore_the_confirmed_fixture_directory() -> 
             .iter()
             .any(|target| target.action == FILE_BACK)
     );
-    click(&mut session, FILE_OPEN + 2)?;
+    let (x, y) = files_button_point(&mut session, FILE_OPEN + 2);
+    session.event(Event::Down(x, y))?;
     session.event(Event::Text("Note"))?;
     renderer.frame(&mut session)?;
-    click(&mut session, FILE_BACK)?;
+    let (x, y) = files_button_point(&mut session, FILE_BACK);
+    session.event(Event::Down(x, y))?;
     assert_eq!(session.apps.files.view().query, "Doc");
     renderer.frame(&mut session)?;
-    click(&mut session, FILE_FORWARD)?;
-    assert_eq!(session.apps.files.history.current().as_str(), "/Documents");
+    let (x, y) = files_button_point(&mut session, FILE_FORWARD);
+    session.event(Event::Down(x, y))?;
+    assert_eq!(
+        session.apps.files.history().current().as_str(),
+        "/Documents"
+    );
     assert_eq!(session.apps.files.view().query, "Note");
+    Ok(())
+}
+
+#[test]
+fn files_tabs_keep_independent_filter_selection_and_navigation() -> crate::Result {
+    let mut files = Files::new();
+    files.key(Event::Text("doc"))?;
+    files.key(Event::DownKey)?;
+    let root_selected = files.view().selected;
+    files.key(Event::Enter)?;
+    files.key(Event::Text("Note"))?;
+    files.key(Event::DownKey)?;
+    files.key(Event::Enter)?;
+    let note_selected = files.view().selected;
+    assert_eq!(files.view().opened, note_selected);
+
+    files.activate(FILE_TAB_NEW);
+    assert_eq!(files.active_tab, 1);
+    assert_eq!(files.history().current().as_str(), "/Documents");
+    assert!(files.history().target(FileDirection::Back).is_none());
+    assert!(files.view().query.is_empty());
+    assert_eq!(files.view().selected, None);
+    files.activate(FILE_PARENT);
+    files.key(Event::Text("README"))?;
+
+    files.activate(FILE_TAB_SELECT);
+    assert_eq!(files.view().query, "Note");
+    assert_eq!(files.view().selected, note_selected);
+    assert_eq!(files.view().opened, note_selected);
+    files.activate(FILE_BACK);
+    assert_eq!(files.view().query, "doc");
+    assert_eq!(files.view().selected, root_selected);
+    assert!(files.history().target(FileDirection::Forward).is_some());
+
+    files.activate(FILE_TAB_SELECT + 1);
+    assert_eq!(files.view().query, "README");
+    assert!(files.history().target(FileDirection::Forward).is_none());
+    files.activate(FILE_BACK);
+    assert_eq!(files.history().current().as_str(), "/Documents");
+    assert!(files.view().query.is_empty());
+    files.activate(FILE_FORWARD);
+    assert_eq!(files.view().query, "README");
+
+    files.activate(FILE_TAB_SELECT);
+    files.activate(FILE_FORWARD);
+    assert_eq!(files.view().query, "Note");
+    assert_eq!(files.view().opened, note_selected);
+    Ok(())
+}
+
+#[test]
+fn files_tabs_enforce_capacity_and_restore_neighbor_focus_on_close() {
+    let mut files = Files::new();
+    files.activate(FILE_TAB_CLOSE);
+    assert_eq!(files.active_tab, 0);
+    assert_eq!(files.tabs.iter().flatten().count(), 1);
+    for _ in 1..FILE_TAB_CAPACITY {
+        files.activate(FILE_TAB_NEW);
+    }
+    assert_eq!(files.active_tab, 3);
+    files.activate(FILE_TAB_NEW);
+    assert_eq!(files.active_tab, 3);
+    assert_eq!(files.tabs.iter().flatten().count(), FILE_TAB_CAPACITY);
+
+    files.activate(FILE_TAB_SELECT);
+    files.activate(FILE_TAB_CLOSE);
+    assert_eq!(files.active_tab, 1);
+    files.activate(FILE_TAB_SELECT);
+    assert_eq!(files.active_tab, 1);
+    files.activate(FILE_TAB_SELECT + 2);
+    files.activate(FILE_TAB_CLOSE);
+    assert_eq!(files.active_tab, 1);
+
+    files.activate(FILE_TAB_NEW);
+    assert_eq!(files.active_tab, 0);
+    assert!(files.view().query.is_empty());
+    assert!(files.history().target(FileDirection::Back).is_none());
+}
+
+#[test]
+fn rendered_files_tabs_route_clicks_only_to_visible_app_controls() -> crate::Result {
+    let mut session = Session::new(Mode::Light, false)?;
+    let mut renderer = Renderer::new()?;
+    session.launch(App::Files)?;
+    renderer.frame(&mut session)?;
+    let (x, y) = files_button_point(&mut session, FILE_TAB_NEW);
+    assert!(
+        session.action_maps[App::Files.offset()]
+            .iter()
+            .all(|target| target.action != FILE_TAB_CLOSE)
+    );
+
+    session.command(Command::Overlay(Overlay::Controls))?;
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.tabs.iter().flatten().count(), 1);
+    session.command(Command::Overlay(Overlay::Lock))?;
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.tabs.iter().flatten().count(), 1);
+    session.command(Command::Dismiss)?;
+
+    session.uk = true;
+    renderer.frame(&mut session)?;
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.active_tab, 1);
+    session.event(Event::Text("new filter"))?;
+    renderer.frame(&mut session)?;
+    let (x, y) = files_button_point(&mut session, FILE_TAB_SELECT);
+    session.event(Event::Down(x, y))?;
+    assert!(session.apps.files.view().query.is_empty());
+    renderer.frame(&mut session)?;
+    let (x, y) = files_button_point(&mut session, FILE_TAB_SELECT + 1);
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.view().query, "new filter");
+    renderer.frame(&mut session)?;
+    let (x, y) = files_button_point(&mut session, FILE_TAB_CLOSE);
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.active_tab, 0);
+    assert_eq!(session.apps.files.tabs.iter().flatten().count(), 1);
+    Ok(())
+}
+
+#[test]
+fn files_rejects_stale_close_and_tab_switch_before_repainting() -> crate::Result {
+    let mut session = Session::new(Mode::Light, false)?;
+    let mut renderer = Renderer::new()?;
+    session.launch(App::Files)?;
+    for _ in 0..2 {
+        renderer.frame(&mut session)?;
+        let (x, y) = files_button_point(&mut session, FILE_TAB_NEW);
+        session.event(Event::Down(x, y))?;
+    }
+    assert_eq!(session.apps.files.active_tab, 2);
+
+    renderer.frame(&mut session)?;
+    let (x, y) = files_button_point(&mut session, FILE_TAB_CLOSE);
+    session.event(Event::Down(x, y))?;
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.active_tab, 1);
+    assert_eq!(session.apps.files.tabs.iter().flatten().count(), 2);
+
+    renderer.frame(&mut session)?;
+    let (previous_x, previous_y) = files_button_point(&mut session, FILE_TAB_SELECT + 1);
+    let (x, y) = files_button_point(&mut session, FILE_TAB_NEW);
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.active_tab, 2);
+    session.event(Event::Down(previous_x, previous_y))?;
+    assert_eq!(session.apps.files.active_tab, 2);
+
+    renderer.frame(&mut session)?;
+    let (x, y) = files_button_point(&mut session, FILE_TAB_SELECT + 2);
+    session.event(Event::Down(previous_x, previous_y))?;
+    assert_eq!(session.apps.files.active_tab, 1);
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.active_tab, 1);
+
+    renderer.frame(&mut session)?;
+    let (x, y) = files_button_point(&mut session, FILE_TAB_SELECT + 2);
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.active_tab, 2);
+    Ok(())
+}
+
+#[test]
+fn files_keyboard_transitions_retire_the_previous_pointer_targets() -> crate::Result {
+    let mut session = Session::new(Mode::Light, false)?;
+    let mut renderer = Renderer::new()?;
+    session.launch(App::Files)?;
+    session.event(Event::DownKey)?;
+    renderer.frame(&mut session)?;
+    let (x, y) = files_button_point(&mut session, FILE_TAB_NEW);
+
+    session.event(Event::Enter)?;
+    assert_eq!(
+        session.apps.files.history().current().as_str(),
+        "/Documents"
+    );
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.tabs.iter().flatten().count(), 1);
+
+    renderer.frame(&mut session)?;
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.tabs.iter().flatten().count(), 2);
+    assert_eq!(
+        session.apps.files.history().current().as_str(),
+        "/Documents"
+    );
     Ok(())
 }
 
@@ -135,7 +331,7 @@ fn files_keys_select_visible_identities_before_explicit_open_and_restore_history
 
     apps.files_key(Event::Text("Read"))?;
     assert_eq!(apps.files.view().selected, None);
-    let state = apps.files.history.current_state_mut();
+    let state = apps.files.history_mut().current_state_mut();
     state.selected = Some(Identity {
         directory: nonzero(2),
         entry: nonzero(5),
@@ -158,7 +354,6 @@ fn files_keys_select_visible_identities_before_explicit_open_and_restore_history
 
 #[test]
 fn files_keyboard_commands_only_reach_the_focused_uncovered_app() -> crate::Result {
-    use crate::desktop_preview::live::{Command, Overlay, Session, paint::Renderer};
     let mut session = Session::new(Mode::Light, false)?;
     let mut renderer = Renderer::new()?;
     session.launch(App::Files)?;
@@ -188,7 +383,10 @@ fn files_keyboard_commands_only_reach_the_focused_uncovered_app() -> crate::Resu
 
     session.launch(App::Files)?;
     session.event(Event::Enter)?;
-    assert_eq!(session.apps.files.history.current().as_str(), "/Documents");
+    assert_eq!(
+        session.apps.files.history().current().as_str(),
+        "/Documents"
+    );
     assert_eq!(session.apps.files.view().selected, None);
     Ok(())
 }

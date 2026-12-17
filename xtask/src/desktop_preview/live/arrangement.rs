@@ -276,8 +276,13 @@ mod tests {
         assert_eq!(bounds(&mut session, App::Files).width, WIDTH / 2);
         painter.frame(&mut session)?;
         let actions = &session.action_maps[App::Files.offset()];
-        assert_eq!(actions.len(), 1);
-        let clear = actions[0].bounds;
+        let documents = apps::FILE_OPEN + 2;
+        assert!(actions.iter().all(|target| target.action != documents));
+        let clear = actions
+            .iter()
+            .find(|target| target.action == apps::FILE_CLEAR)
+            .expect("filtered Files clear button")
+            .bounds;
         let window = bounds(&mut session, App::Files);
         let x = (1..window.width - 1)
             .find(|&x| {
@@ -289,7 +294,11 @@ mod tests {
             .expect("scaled clear button y");
         session.pointer_down(window.x as u32 + x, window.y as u32 + y)?;
         painter.frame(&mut session)?;
-        assert!(session.action_maps[App::Files.offset()].len() > 1);
+        assert!(
+            session.action_maps[App::Files.offset()]
+                .iter()
+                .any(|target| target.action == documents)
+        );
 
         session.pointer_down(490, 18)?;
         assert_eq!(session.active(), None);

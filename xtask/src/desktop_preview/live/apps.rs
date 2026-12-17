@@ -41,10 +41,15 @@ mod monitor;
 use self::{calculator::Calculator, editor::Editor, monitor::Monitor};
 
 const FILE_BACK: u8 = 1;
-const FILE_CLEAR: u8 = 2;
+pub(super) const FILE_CLEAR: u8 = 2;
 const FILE_FORWARD: u8 = 3;
 const FILE_PARENT: u8 = 4;
-const FILE_OPEN: u8 = 16;
+const FILE_TAB_NEW: u8 = 5;
+const FILE_TAB_CLOSE: u8 = 6;
+const FILE_TAB_SELECT: u8 = 7;
+const FILE_TAB_CAPACITY: usize = 4;
+const FILE_TAB_LAST: u8 = FILE_TAB_SELECT + FILE_TAB_CAPACITY as u8 - 1;
+pub(super) const FILE_OPEN: u8 = 16;
 const TERM_RUN: u8 = 1;
 const TERM_PREVIOUS: u8 = 2;
 const TERM_NEXT: u8 = 3;
@@ -131,17 +136,67 @@ impl DirectoryView {
     }
 }
 
+type FileHistory = Navigation<8, DirectoryView>;
+
 struct Files {
-    history: Box<Navigation<8, DirectoryView>>,
+    tabs: [Option<Box<FileHistory>>; FILE_TAB_CAPACITY],
+    active_tab: usize,
 }
 
 impl Files {
     fn new() -> Self {
         let (id, path) = FIXTURE_DIRECTORIES[0];
-        let history = Navigation::with_state(Self::path(path), DirectoryView::new(id))
-            .expect("Files fixture history has capacity");
+        let mut tabs = std::array::from_fn(|_| None);
+        tabs[0] = Some(Self::tab(path, id));
         Self {
-            history: Box::new(history),
+            tabs,
+            active_tab: 0,
+        }
+    }
+
+    fn tab(path: &str, id: u64) -> Box<FileHistory> {
+        Box::new(
+            Navigation::with_state(Self::path(path), DirectoryView::new(id))
+                .expect("Files fixture history has capacity"),
+        )
+    }
+
+    fn history(&self) -> &FileHistory {
+        self.tabs[self.active_tab]
+            .as_deref()
+            .expect("active Files tab")
+    }
+
+    fn history_mut(&mut self) -> &mut FileHistory {
+        self.tabs[self.active_tab]
+            .as_deref_mut()
+            .expect("active Files tab")
+    }
+
+    fn new_tab(&mut self) {
+        if let Some(index) = self.tabs.iter().position(Option::is_none) {
+            self.tabs[index] = Some(Self::tab(self.history().current().as_str(), self.view().id));
+            self.active_tab = index;
+        }
+    }
+
+    fn close_tab(&mut self) {
+        let index = self.active_tab;
+        let neighbor = (0..index)
+            .rev()
+            .chain(index + 1..self.tabs.len())
+            .find(|&candidate| self.tabs[candidate].is_some());
+        if let Some(neighbor) = neighbor {
+            self.tabs[index] = None;
+            self.active_tab = neighbor;
+            self.revalidate_selection();
+        }
+    }
+
+    fn select_tab(&mut self, index: usize) {
+        if self.tabs.get(index).is_some_and(Option::is_some) {
+            self.active_tab = index;
+            self.revalidate_selection();
         }
     }
 
@@ -150,7 +205,7 @@ impl Files {
     }
 
     fn view(&self) -> &DirectoryView {
-        self.history.current_state()
+        self.history().current_state()
     }
 
     fn change_directory(&mut self, id: u64) {
@@ -158,13 +213,13 @@ impl Files {
             .iter()
             .find(|&&(directory, _)| directory == id)
         {
-            self.history
+            self.history_mut()
                 .visit_with_state(Self::path(path), DirectoryView::new(id));
         }
     }
 
     fn move_history(&mut self, direction: FileDirection) {
-        let Some(target) = self.history.target(direction) else {
+        let Some(target) = self.history().target(direction) else {
             return;
         };
         let Some(&(id, path)) = FIXTURE_DIRECTORIES
@@ -174,7 +229,7 @@ impl Files {
             return;
         };
         if self
-            .history
+            .history_mut()
             .confirm_history_matching(direction, &Self::path(path), |view| view.id == id)
             .is_ok()
         {
@@ -183,7 +238,7 @@ impl Files {
     }
 
     fn edit_query(&mut self, input: &str) {
-        let query = &mut self.history.current_state_mut().query;
+        let query = &mut self.history_mut().current_state_mut().query;
         input
             .chars()
             .for_each(|scalar| edit(query, scalar, FILE_QUERY_BYTES));
@@ -196,7 +251,7 @@ impl Files {
             .selected
             .is_some_and(|identity| !self.visible(identity))
         {
-            let view = self.history.current_state_mut();
+            let view = self.history_mut().current_state_mut();
             view.selected = None;
             view.opened = None;
         }
@@ -220,7 +275,7 @@ impl Files {
         let selection = next
             .and_then(|index| listing.entries().nth(index))
             .map(|row| row.entry.identity);
-        let view = self.history.current_state_mut();
+        let view = self.history_mut().current_state_mut();
         if view.selected != selection {
             view.selected = selection;
             view.opened = None;
@@ -237,7 +292,7 @@ impl Files {
             if file.text.is_none() {
                 self.change_directory(file.id);
             } else {
-                let view = self.history.current_state_mut();
+                let view = self.history_mut().current_state_mut();
                 view.selected = Some(identity);
                 view.opened = Some(identity);
             }
@@ -304,7 +359,7 @@ impl Files {
     fn draw(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
         let theme = ui.theme();
         let view = self.view();
-        let location = self.history.current().as_str();
+        let location = self.history().current().as_str();
         ui.text(
             &format!("Preview fixtures  /  {location}"),
             20,
@@ -318,19 +373,19 @@ impl Files {
                 360,
                 "Back",
                 FILE_BACK,
-                self.history.target(FileDirection::Back).is_some(),
+                self.history().target(FileDirection::Back).is_some(),
             ),
             (
                 464,
                 "Forward",
                 FILE_FORWARD,
-                self.history.target(FileDirection::Forward).is_some(),
+                self.history().target(FileDirection::Forward).is_some(),
             ),
             (
                 568,
                 "Up",
                 FILE_PARENT,
-                self.history.current().parent().is_some(),
+                self.history().current().parent().is_some(),
             ),
         ] {
             if available {
@@ -408,6 +463,44 @@ impl Files {
             tokens::CAPTION,
             theme.secondary_text,
         )?;
+        self.draw_tabs(ui)
+    }
+
+    fn draw_tabs(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
+        let (name, new, close) = if ui.locale_uk() {
+            (
+                "\u{412}\u{43a}\u{43b}\u{430}\u{434}\u{43a}\u{430}",
+                "\u{41d}\u{43e}\u{432}\u{430} \u{432}\u{43a}\u{43b}\u{430}\u{434}\u{43a}\u{430}",
+                "\u{417}\u{430}\u{43a}\u{440}\u{438}\u{442}\u{438}",
+            )
+        } else {
+            ("Tab", "New tab", "Close tab")
+        };
+        for (index, tab) in self.tabs.iter().enumerate() {
+            if tab.is_some() {
+                ui.button(
+                    &format!("{name} {}", index + 1),
+                    20 + index as u32 * 104,
+                    268,
+                    98,
+                    FILE_TAB_SELECT + index as u8,
+                    index == self.active_tab,
+                )?;
+            }
+        }
+
+        let disabled = ui.theme().disabled_text;
+        let count = self.tabs.iter().flatten().count();
+        for (x, width, caption, action, available) in [
+            (444, 130, new, FILE_TAB_NEW, count < FILE_TAB_CAPACITY),
+            (582, 120, close, FILE_TAB_CLOSE, count > 1),
+        ] {
+            if available {
+                ui.button(caption, x, 268, width, action, false)?;
+            } else {
+                ui.text(caption, x + 10, 277, width - 20, tokens::BUTTON, disabled)?;
+            }
+        }
         Ok(())
     }
 
@@ -416,7 +509,7 @@ impl Files {
             FILE_BACK => self.move_history(FileDirection::Back),
             FILE_FORWARD => self.move_history(FileDirection::Forward),
             FILE_PARENT => {
-                if let Some(parent) = self.history.current().parent()
+                if let Some(parent) = self.history().current().parent()
                     && let Some(&(id, _)) = FIXTURE_DIRECTORIES
                         .iter()
                         .find(|&&(_, path)| path == parent)
@@ -425,9 +518,11 @@ impl Files {
                 }
             }
             FILE_CLEAR => {
-                self.history.current_state_mut().query.clear();
+                self.history_mut().current_state_mut().query.clear();
                 self.revalidate_selection();
             }
+            FILE_TAB_NEW => self.new_tab(),
+            FILE_TAB_CLOSE => self.close_tab(),
             FILE_OPEN..=31 => {
                 let id = u64::from(action - FILE_OPEN);
                 if let Some(file) = FILES
@@ -436,6 +531,9 @@ impl Files {
                 {
                     self.open_entry(file.identity());
                 }
+            }
+            FILE_TAB_SELECT..=FILE_TAB_LAST => {
+                self.select_tab(usize::from(action - FILE_TAB_SELECT));
             }
             _ => {}
         }
