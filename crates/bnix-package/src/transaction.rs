@@ -4,6 +4,9 @@ use core::num::NonZeroU128;
 
 use crate::{catalog_snapshot::BoundPlan, resolver::Action};
 
+mod verified;
+pub use verified::{AdmissionError, VerifiedStage, VerifiedTransaction};
+
 /// The authorizing service allocates an ID that it never reuses while any
 /// receipt for the original operation could still be delivered.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,10 +105,7 @@ pub struct Transaction<'a> {
 impl<'a> Transaction<'a> {
     /// The caller authorizes this exact plan and binds its fresh operation ID.
     pub fn new(plan: BoundPlan<'a>, operation: OperationId) -> Result<Self, Error> {
-        if !plan
-            .steps()
-            .any(|step| matches!(step.action, Action::Install | Action::Upgrade))
-        {
+        if !has_changes(&plan) {
             return Err(Error::NoChanges);
         }
         Ok(Self {
@@ -126,37 +126,46 @@ impl<'a> Transaction<'a> {
     /// uncertain commit stays behind a reconciliation gate until durable state
     /// or definite non-activation is established by the service.
     pub fn accept(&mut self, ticket: Ticket, receipt: Receipt) -> Result<(), Error> {
-        if self.status != Status::Pending(ticket) {
-            return Err(Error::StaleTicket);
-        }
-
-        let operation = ticket.operation;
-        self.status = match (ticket.phase, receipt) {
-            (Phase::Stage, Receipt::Staged) => pending(operation, Phase::Verify),
-            (Phase::Stage, Receipt::StageFailed) => {
-                pending(operation, Phase::Rollback(Cause::StageFailed))
-            }
-            (Phase::Verify, Receipt::Verified) => pending(operation, Phase::Commit),
-            (Phase::Verify, Receipt::VerificationFailed) => {
-                pending(operation, Phase::Rollback(Cause::VerificationFailed))
-            }
-            (Phase::Commit, Receipt::Commit(Commit::Durable))
-            | (Phase::ReconcileCommit, Receipt::Reconciled(Reconciliation::Durable)) => {
-                Status::Committed
-            }
-            (Phase::Commit, Receipt::Commit(Commit::NotApplied))
-            | (Phase::ReconcileCommit, Receipt::Reconciled(Reconciliation::NotApplied)) => {
-                pending(operation, Phase::Rollback(Cause::CommitNotApplied))
-            }
-            (Phase::Commit, Receipt::Commit(Commit::Uncertain)) => {
-                pending(operation, Phase::ReconcileCommit)
-            }
-            (Phase::Rollback(cause), Receipt::RolledBack) => Status::RolledBack(cause),
-            (Phase::Rollback(cause), Receipt::RollbackFailed) => Status::RollbackFailed(cause),
-            _ => return Err(Error::WrongReceipt),
-        };
-        Ok(())
+        accept_receipt(&mut self.status, ticket, receipt)
     }
+}
+
+fn has_changes(plan: &BoundPlan<'_>) -> bool {
+    plan.steps()
+        .any(|step| matches!(step.action, Action::Install | Action::Upgrade))
+}
+
+fn accept_receipt(status: &mut Status, ticket: Ticket, receipt: Receipt) -> Result<(), Error> {
+    if *status != Status::Pending(ticket) {
+        return Err(Error::StaleTicket);
+    }
+
+    let operation = ticket.operation;
+    *status = match (ticket.phase, receipt) {
+        (Phase::Stage, Receipt::Staged) => pending(operation, Phase::Verify),
+        (Phase::Stage, Receipt::StageFailed) => {
+            pending(operation, Phase::Rollback(Cause::StageFailed))
+        }
+        (Phase::Verify, Receipt::Verified) => pending(operation, Phase::Commit),
+        (Phase::Verify, Receipt::VerificationFailed) => {
+            pending(operation, Phase::Rollback(Cause::VerificationFailed))
+        }
+        (Phase::Commit, Receipt::Commit(Commit::Durable))
+        | (Phase::ReconcileCommit, Receipt::Reconciled(Reconciliation::Durable)) => {
+            Status::Committed
+        }
+        (Phase::Commit, Receipt::Commit(Commit::NotApplied))
+        | (Phase::ReconcileCommit, Receipt::Reconciled(Reconciliation::NotApplied)) => {
+            pending(operation, Phase::Rollback(Cause::CommitNotApplied))
+        }
+        (Phase::Commit, Receipt::Commit(Commit::Uncertain)) => {
+            pending(operation, Phase::ReconcileCommit)
+        }
+        (Phase::Rollback(cause), Receipt::RolledBack) => Status::RolledBack(cause),
+        (Phase::Rollback(cause), Receipt::RollbackFailed) => Status::RollbackFailed(cause),
+        _ => return Err(Error::WrongReceipt),
+    };
+    Ok(())
 }
 
 const fn pending(operation: OperationId, phase: Phase) -> Status {
