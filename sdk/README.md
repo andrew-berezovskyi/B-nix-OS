@@ -4,7 +4,7 @@ The [native Rust CLI template](rust-cli/) builds a static x86-64 ELF for the cur
 
 ## Verify both examples
 
-From the repository root, run the following on Linux or WSL2 after installing the pinned toolchain. The command uses Bash, GNU Coreutils, and locked offline Cargo builds.
+From the repository root, run the following on Linux or WSL2 after installing the pinned toolchain. The command uses Bash, GNU Coreutils, GNU sed and locked offline Cargo builds.
 
 ```bash
 report=$(bash sdk/verify.sh)

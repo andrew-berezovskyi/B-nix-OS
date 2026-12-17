@@ -169,3 +169,7 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | I-802 | 01/06 | P1 | Typed installer wizard | Live session handoff | Verified preference preservation and absence of installer execution authorization in `d34b540`. |
 | S-1004 | 01 | P2 | S-1003 | SDK and CI | Verified checksums across two clean local builds; `4e32663` enforces replay in CI. |
 | Q-667 / Q-668 | 06 | P0 | Native test baseline and portable Rust changes | Independent verification | Local paired RootFS replay passed after a CI RootFlush timeout. Scoped renderer and catalogue archive checks passed. |
+| Q-669 | 06 | P0 | Normal-image production profile | Independent verification | Exact `375e37e` passed the native shell and lifecycle checks on both QEMU CPU profiles. |
+| D-532 | 03 | P0 | Workspace and compositor policy | Workspace window navigation | `e259b18` selects visible active-workspace windows in stable order despite restacking. Input binding remains open. |
+| P-803 | 04 | P1 | P-802 execution ticket | Installer progress | `2594690` checks monotonic progress against the exact running ticket. Terminal status remains separately acknowledged. |
+| S-1005 | 01 | P2 | M7 manifest and SDK verifier | SDK developer tools | `ec07860` verifies relocated launch entries and retains the exact ELF and payload checks. |

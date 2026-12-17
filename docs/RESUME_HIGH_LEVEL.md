@@ -14,6 +14,15 @@ M5 and M7 portable work can proceed in parallel with independent M8 installer an
 
 Clean archive `e34f389` passed `bash tools/qa/host-checks.sh` (506 Rust and 10 Python cases, exit 0), five byte-identical frames against `178a5bd`, the interactive desktop regression and 32 fixture-only installer captures. Local evidence is in `target/bnix/high-level-e34f389-host.log` and `target/bnix/high-level-e34f389-visual.log`. Independent evidence is in the [QA record](coordination/agents/06-render-catalog.md).
 
+Clean `375e37e` passed the same host command (509 Rust and 10 Python cases, exit 0). Independent Q-669 ran `cargo xtask test --suite production` in WSL2, with one vCPU on both `qemu64` and `max`, and both guests reached `BNIX_BOOT_OK`, exercised native IPC and process lifecycle, and restored scheduler and init frames. The command exited 0 and the normal ISO retained SHA-256 `b5955611e37757886574273e0692943ce83ebcb42cea9f26992a72c6359fcce1`. See `target/bnix/high-level-375e37e-host.log` and `target/bnix/high-level-375e37e-production/`. This production profile covers the normal-image shell baseline.
+
+SDK follow-up `ec07860` validates a custom launch entry from the parsed manifest. Two fresh runs of `bash sdk/verify.sh` passed renamed-entry validation, matched all five artifact digests and rejected a same-size payload modification. Local logs are in `target/bnix/sdk-entry/`.
+
+The following bounded components are available for the next UI bindings:
+
+- `e259b18` picks the next and previous visible window in the active workspace. Its stable membership order survives stack raises and skips closed, minimized and off-workspace windows. The renderer suite passed 78 tests.
+- `2594690` accepts measured installer progress only for the exact running operation and lease. It rejects duplicate or decreasing counts and changed totals. The installer suite passed 16 tests. A separate terminal receipt determines the outcome.
+
 The first [native CI attempt for `178a5bd`](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/50045153927) stopped after a guest VirtIO `RootFlush` timeout in `virtio-root-commit-commit` (QEMU exit 35). The paired read-only reopen did not run on that attempt. Independent QA replayed the exact revision locally on a disposable image with both guests returning 33 and the suite returning 0. The cause of the original timeout remains open. Keep the full CI check enabled and review the deferred M4 evidence before changing low-level code.
 
 ## Component checkpoints
