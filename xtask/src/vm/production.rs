@@ -62,9 +62,31 @@ pub(crate) fn disk_smoke(disk: &Path, output: &Path) -> Result {
     Ok(())
 }
 
-/// Run the standalone SDK example as the initial process of a private image.
+#[derive(Clone, Copy)]
+pub(crate) enum SdkExample {
+    Cli,
+    Ui,
+}
+
+impl SdkExample {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Cli => "sdk-cli",
+            Self::Ui => "sdk-ui",
+        }
+    }
+
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Cli => "Hello from native B-nix OS!",
+            Self::Ui => "SDK_UI_COMPONENTS: pixels verified",
+        }
+    }
+}
+
+/// Run a standalone SDK example as the initial process of a private image.
 /// The ordinary kernel and its image remain unchanged.
-pub(crate) fn sdk_smoke(executable: &Path, output: &Path) -> Result {
+pub(crate) fn sdk_smoke(executable: &Path, output: &Path, example: SdkExample) -> Result {
     const MAX_SAMPLE_BYTES: usize = 1024 * 1024;
     if !fs::symlink_metadata(executable)?.is_file() {
         return Err("SDK smoke requires a regular executable file".into());
@@ -82,14 +104,14 @@ pub(crate) fn sdk_smoke(executable: &Path, output: &Path) -> Result {
     fs::create_dir(output)?;
     let iso = image_with_archive(&kernel, output, &archive)?;
     for cpu in ["qemu64", "max"] {
-        let id = format!("sdk-cli-{cpu}");
+        let id = format!("{}-{cpu}", example.name());
         let vars = copy_vars(output, &id)?;
         boot_case(
             qemu(&iso, &vars, 256, 1, true, cpu),
             output,
             &id,
             &[],
-            |log| sdk_verdict(log, cpu == "max"),
+            |log| sdk_verdict(log, cpu == "max", example),
         )?;
     }
     Ok(())
@@ -167,14 +189,14 @@ fn boot_case(
     })
 }
 
-fn sdk_verdict(log: &str, expect_smap: bool) -> Result {
+fn sdk_verdict(log: &str, expect_smap: bool, example: SdkExample) -> Result {
     let mut lines = log.lines();
     if expect_smap && !lines.any(|line| line == "BNIX_USER_PROTECTIONS smep=1 smap=1") {
         return Err("missing SMEP and SMAP on the max CPU".into());
     }
     for marker in [
         "BNIX_INITRAMFS_READY path=/sbin/init mapping=ro-nx",
-        "Hello from native B-nix OS!",
+        example.marker(),
         "BNIX_BOOT_LIFECYCLE spawned=0 reaped=0",
         "BNIX_INIT_READY abi=1 exit=0 frames=restored",
         READY,
@@ -263,10 +285,19 @@ mod tests {
     #[test]
     fn sdk_ready_requires_example_output_and_native_frame_recovery() {
         let boot = "BNIX_USER_PROTECTIONS smep=1 smap=1\nBNIX_INITRAMFS_READY path=/sbin/init mapping=ro-nx\nHello from native B-nix OS!\nBNIX_BOOT_LIFECYCLE spawned=0 reaped=0\nBNIX_INIT_READY abi=1 exit=0 frames=restored\nBNIX_BOOT_OK\n";
-        assert!(sdk_verdict(boot, true).is_ok());
-        assert!(sdk_verdict(&boot.replace("Hello from native B-nix OS!", "hello"), true).is_err());
-        assert!(sdk_verdict(&boot.replace("exit=0", "exit=1"), true).is_err());
-        assert!(sdk_verdict(&boot.replace("frames=restored", "frames=lost"), true).is_err());
+        assert!(sdk_verdict(boot, true, SdkExample::Cli).is_ok());
+        assert!(sdk_verdict(boot, true, SdkExample::Ui).is_err());
+        let ui = boot.replace(SdkExample::Cli.marker(), SdkExample::Ui.marker());
+        assert!(sdk_verdict(&ui, true, SdkExample::Ui).is_ok());
+        assert!(sdk_verdict(&ui.replace("exit=0", "exit=1"), true, SdkExample::Ui).is_err());
+        assert!(
+            sdk_verdict(
+                &ui.replace("frames=restored", "frames=lost"),
+                true,
+                SdkExample::Ui
+            )
+            .is_err()
+        );
     }
 
     #[test]

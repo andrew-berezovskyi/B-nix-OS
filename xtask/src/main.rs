@@ -50,7 +50,18 @@ fn dispatch() -> Result {
             vm::production::disk_smoke(Path::new(disk), Path::new(output))
         }
         ["sdk-cli-smoke", executable, output] => {
-            vm::production::sdk_smoke(Path::new(executable), Path::new(output))
+            vm::production::sdk_smoke(
+                Path::new(executable),
+                Path::new(output),
+                vm::production::SdkExample::Cli,
+            )
+        }
+        ["sdk-ui-smoke", executable, output] => {
+            vm::production::sdk_smoke(
+                Path::new(executable),
+                Path::new(output),
+                vm::production::SdkExample::Ui,
+            )
         }
         ["installer-gpt-fixture", image] => {
             installer_gpt::export(Path::new(image), installer_gpt::Profile::Reference)
@@ -177,7 +188,7 @@ fn dispatch() -> Result {
         ["test", "--suite", "ipc"] => vm::test_ipc(),
         ["test", "--suite", "spawn"] => vm::test_spawn(),
         ["test", "--suite", "spawn-args"] => vm::test_spawn_args(),
-        _ => Err("usage: cargo xtask <doctor|fetch|build|image|desktop-preview OUTPUT|desktop-live [PORT [720p|1080p en|uk]]|desktop-capture OUTPUT [en|uk]|installer-preview OUTPUT|installer-gpt-fixture NEW_RAW [boot]|uefi-disk-smoke RAW NEW_EVIDENCE_DIR|sdk-cli-smoke ELF NEW_EVIDENCE_DIR|store-preview OUTPUT THEME LANGUAGE QUERY MANIFEST...|root-check RAW SECTOR PARTITION_ID VOLUME_ID|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|apic-ipi|apic-tlb|apic-tlb-range|ap-ring3|ap-queue|ap-stress|ap-wake|ap-owner|ap-syscall|ap-elf|ap-elf-wake|ap-elf-fault|ap-elf-timer|scoped-mmio|pci|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|virtio-fat32|virtio-flush|virtio-write|virtio-root|virtio-root-commit|virtio-file|virtio-volume|virtio-inventory|virtio-replacement|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args|vfs]>".into()),
+        _ => Err("usage: cargo xtask <doctor|fetch|build|image|desktop-preview OUTPUT|desktop-live [PORT [720p|1080p en|uk]]|desktop-capture OUTPUT [en|uk]|installer-preview OUTPUT|installer-gpt-fixture NEW_RAW [boot]|uefi-disk-smoke RAW NEW_EVIDENCE_DIR|sdk-cli-smoke ELF NEW_EVIDENCE_DIR|sdk-ui-smoke ELF NEW_EVIDENCE_DIR|store-preview OUTPUT THEME LANGUAGE QUERY MANIFEST...|root-check RAW SECTOR PARTITION_ID VOLUME_ID|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|apic-ipi|apic-tlb|apic-tlb-range|ap-ring3|ap-queue|ap-stress|ap-wake|ap-owner|ap-syscall|ap-elf|ap-elf-wake|ap-elf-fault|ap-elf-timer|scoped-mmio|pci|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|virtio-fat32|virtio-flush|virtio-write|virtio-root|virtio-root-commit|virtio-file|virtio-volume|virtio-inventory|virtio-replacement|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args|vfs]>".into()),
     }
 }
 

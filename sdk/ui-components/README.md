@@ -12,4 +12,16 @@ CARGO_INCREMENTAL=0 cargo build --locked --offline --release \
 
 The resulting static ELF is `target/sdk-ui-cargo/x86_64-unknown-none/release/bnix-sdk-ui-native`. It uses the same userspace linker layout and console runtime as the SDK CLI sample. Its single entry thread owns a private 200,704-byte canvas in the writable data segment. Before rendering, it checks that the canvas begins zeroed. It paints the light, dark and high-contrast frames and checks literal RGBA reference pixels for the background, primary button, focus outline and selected state.
 
-After successful checks the program writes `SDK_UI_COMPONENTS: pixels verified` followed by a newline and exits 0. Exit 1 indicates console failure, 2 indicates a panic, and 3 indicates a canvas or pixel verification failure. Executing the ELF in a B-nix guest is a separate test from building it. The sample does not access display hardware, launch a desktop window, or negotiate GUI IPC.
+After successful checks the program writes `SDK_UI_COMPONENTS: pixels verified` followed by a newline and exits 0. Exit 1 indicates console failure, 2 indicates a panic, and 3 indicates a canvas or pixel verification failure.
+
+To exercise the sample in QEMU, build the normal boot tree and then create a private test image with a fresh evidence directory.
+
+```bash
+cargo xtask fetch
+cargo xtask image
+evidence=$(mktemp -d)
+cargo xtask sdk-ui-smoke \
+    target/sdk-ui-cargo/x86_64-unknown-none/release/bnix-sdk-ui-native "$evidence/results"
+```
+
+The two guests run the sample as the initial Ring 3 process on the ordinary kernel. The harness requires the pixel marker, exit 0 and frame recovery. This exercise renders into process memory. Screen presentation and GUI IPC have separate integration gates.

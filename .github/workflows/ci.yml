@@ -78,6 +78,12 @@ jobs:
         run: bash tools/qa/uefi-disk-boot.sh target/release/xtask target/bnix/normal/iso target/bnix/uefi-disk-boot
       - name: Execute the SDK CLI example as an isolated initial process
         run: target/release/xtask sdk-cli-smoke "$RUNNER_TEMP/hello-bnix" target/bnix/sdk-cli-native
+      - name: Verify Silver Birch SDK pixels in a native initial process
+        run: |
+          cargo build --locked --offline --release --target x86_64-unknown-none \
+            --manifest-path sdk/ui-components/Cargo.toml --features native \
+            --bin bnix-sdk-ui-native --target-dir target/sdk-ui-cargo
+          target/release/xtask sdk-ui-smoke target/sdk-ui-cargo/x86_64-unknown-none/release/bnix-sdk-ui-native target/bnix/sdk-ui-native
       - name: Rebuild the same commit from a separate source directory
         run: |
           source_dir=$(mktemp -d)

@@ -37,6 +37,7 @@ cargo test --locked -p bnix-files-path -p bnix-lifecycle -p bnix-preferences -p 
 cargo test --locked -p bnix-text-layout -p bnix-package -p bnix-installer-model
 python3 assets/fonts/verify.py
 python3 assets/icons/fluent/verify.py
+python3 crates/bnix-render/src/boot_contour/generate_leaf.py --check
 rustc --edition 2024 --test -D warnings kernel/src/drivers/pci.rs -o target/pci-probe-host-tests
 target/pci-probe-host-tests
 rustc --edition 2024 --test -D warnings kernel/src/boot/mp_topology.rs -o target/mp-topology-host-tests

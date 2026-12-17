@@ -71,6 +71,8 @@ The renderer also accepts `high-contrast`. All three modes produce 392 × 128 im
 
 For the wider desktop, run `cargo xtask desktop-preview target/sdk-desktop-preview` from the repository root to inspect generated output from the in-tree renderer and toolkit components. The [M5 desktop specification](../docs/M5_DESKTOP_SPEC.md) describes the native UI target. Native GUI application templates depend on the window and compositor integration.
 
+The [freestanding Silver Birch example](ui-components/README.md) executes the same control rendering recipe in Ring 3 under QEMU. It checks actual RGBA reference pixels in private process memory for light, dark and high contrast and reports the result over the console.
+
 ## Verification record
 
 S-1001 passed formatting, native and host Clippy with warnings denied, and two locked offline build-and-stage runs in distinct Cargo target directories under WSL2 with Rust 1.88.0. Both executables and manifests matched byte-for-byte. GNU readelf confirmed little-endian x86-64 ELF64 EXEC, entry at `0x410000`, separate RX code and R data segments, and an NX stack. The verifier rejected an incorrect digest, an unsupported package manifest header, and a corrupted ELF even when the manifest supplied its matching digest. See `target/sdk-verification/checks.log`.

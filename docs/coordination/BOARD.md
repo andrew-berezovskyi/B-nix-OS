@@ -231,3 +231,6 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | I-520 | 01/06 | P0 | Glyph coverage and software composition | Text paint | `91ac93b` removes temporary pixel buffers for glyphs and passed five byte-exact profile replays. |
 | P-808 | 04/06 | P1 | Typed Live Mode | Session receipt model | `3d796ed` binds Live launch/cancel receipts to exact attempts. Native service dispatch and session creation remain open. |
 | P-720 | 04/06 | P1 | Exact catalogue trust checkpoint | Local compare-and-persist | `de01ec0` anchors a private Linux directory, serializes peers and acknowledges durability after synchronization. Independent QA passed twelve two-process races. |
+| D-546 | 03/06 | P0 | Approved leaf artwork | Boot contour | `03a1f65` uses 376 sampled nodes from the existing master. Artwork stays unchanged and CI regenerates the derived contour to compare it. Native presentation is open. |
+| A-548 | 05/06 | P0 | Files history and focus | Keyboard access | `c6ccd2a` uses Up/Down and Enter over the current filtered listing. The host fixture labels and provider boundary remain explicit. |
+| S-1010 / D-547 | 01/03 | P2 | SDK static ABI and shared Toolkit controls | Native UI SDK proof | `ab101f0` and the QEMU runner exercised the Silver Birch renderer in guest process memory on both CPU models. Native display and IPC remain open. |
