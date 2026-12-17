@@ -43,9 +43,9 @@ M0 through M3 are verified. M3 acceptance tested `7163ee1`. Normal init uses a r
 
 ## Active next integration
 
-- The native namespace worker `codex/team-root-native-namespace` contains the nested inventory and scoped replacement profiles. Five focused guests passed at the source checkpoint `7c57eb4`. Re-run the whole candidate before promotion, including AP user-fault and local-timer continuation profiles. Preserve the independent replacement and inventory worker refs.
-- Add the eight-operation replacement transaction to the older checkpoint interruption harness. Verify both old named contents and the complete new content after a fresh read-only reopen at every cut. Keep the existing positive generation-13 verdict strict.
-- Connect a normal boot PCI identity registry to an explicit read-only filesystem mount, with stable handles and process-local cursors. Follow with user-visible seek, rename, unlink, permission and error tests. The current fault and inventory profiles use dedicated guest authority.
-- Continue native AP work with a detached IRQ continuation and exact CPU/root/generation ownership. Verify interrupt ordering, resumption, resource accounting and cross-CPU scheduler/allocator/IPC behavior before ordinary AP task placement.
+- `9e3f49c` passed the combined 169-guest matrix including nested inventory, scoped replacement, AP user fault and AP timer continuation. Keep its focused cases in the normal QEMU regression command.
+- Continue `codex/team-root-production`, with sixteen interruption and recovery pairs for named replacement, ordinary PCI discovery, synchronized descriptor cursors and the detached/interleaved AP IRQ profiles. Advance it only after the exact combined matrix passes.
+- Move from PCI identity detection to an explicit read-only mount after firmware BAR extent and exclusive ownership checks exist. Cold OVMF may leave bus mastering enabled. Require safe quiescence before mapping or queue setup. Continue user-visible seek, rename, unlink and error tests once normal persistent handles can be created.
+- Exercise genuine simultaneous BSP and AP native tasks, then cross-CPU allocator, wakeup and IPC stress before enabling ordinary AP placement.
 
 The normal session uses PIT-backed UART polling while blocked. The boot handshake authorizes one directional mailbox and one interactive input owner. The 1,000-cycle process test exercises actual isolated roots and exit teardown through the synchronous test owner. It leaves production-supervisor stress testing for a subsequent profile.

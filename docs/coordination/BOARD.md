@@ -106,10 +106,13 @@ The starting baseline is `0d2d8b7`. M0–M3 are verified. Native M4 work and lat
 | K-413 / K-414 | 01 / 02 | VERIFIED VM SLICE | `47632e4` binds the native BSP owner to a CPU slot and shares checked SYSCALL scratch and frame layout with AP entry. |
 | K-415 / K-416 | 01 / 02 | VERIFIED VM SLICE | `360d2f3` validates dense CPU registration and private AP stacks and runs a native initramfs ELF on a registered AP, then reclaims it after acknowledgement. |
 | K-417 | 01 / 02 | VERIFIED VM SLICE | `360d2f3` verifies two AP ELF jobs on distinct roots with fixed-vector wake and stale-generation rejection. |
-| K-418 / K-419 | 02 | VERIFIED WORKER SLICE | `dde904f` verifies AP user fault recovery. `0f39f75` verifies two AP-local hardware timer interrupts and resumptions. Exact combined candidate replay is in progress. |
+| K-418 / K-419 | 01 / 02 | VERIFIED VM SLICE | `9e3f49c` verifies AP user fault recovery, two AP-local hardware timer interrupts and resumptions. |
+| K-420 / K-421 | 02 | VERIFIED WORKER SLICE | `1750750` detaches an AP IRQ continuation into its dispatcher. `bc29099` executes a separately owned peer ELF before resuming it. Shared candidate replay is in progress. |
 | Q-645 / Q-646 | 01 / 06 | VERIFIED VM SLICE | `360d2f3` verifies eight native guest interruption and read-only restart pairs through a staged NBD backend. |
-| P-436 / P-437 | 01 / 04 / 06 | VERIFIED COMPONENT | `360d2f3` adds bounded nested path resolution, 1,000-file tree inventory, global cross-branch extent checks and an offline regular-image checker. Integrated native namespace replay is in progress. |
-| P-438 | 01 / 04 | IN PROGRESS | Verify native copy-on-write replacement, FLUSH, read-only reopen and exhausted reservations using fresh disposable disks. |
+| P-436 / P-437 / Q-647 | 01 / 04 / 06 | VERIFIED VM SLICE | `9e3f49c` covers 1,000 files, 41 directories, an exact nested read and cross-directory alias refusal before payload I/O. |
+| P-438 | 01 / 04 | VERIFIED VM SLICE | `9e3f49c` verifies native 700-byte replacement, two FLUSH barriers, read-only restart and reservation exhaustion on disposable files. |
+| Q-649 | 06 | VERIFIED WORKER SLICE | `5b95b7f` verifies sixteen replacement interruption and restart pairs. Shared candidate replay is in progress. |
+| P-439 / P-440 | 04 | VERIFIED WORKER SLICE | `e8c03e5` verifies ordinary read-only PCI identity discovery. `5c4651e` validates assigned BAR evidence without granting device ownership. |
 | A-513 | 05 | VERIFIED COMPONENT | `3988063` preserves applied preferences on backend refusal and retains the draft for retry. Native preferences persistence remains open. |
 | A-514 | 05 | VERIFIED COMPONENT | `3f39193` retains text, selection and acknowledged baseline when a save callback refuses the exact bytes. |
 | D-518 | 03 | VERIFIED COMPONENT | `f3aa2da` verifies pointer capture for the authenticated topmost window owner, including cancellation and occlusion behavior. |
