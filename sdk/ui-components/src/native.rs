@@ -10,9 +10,12 @@ fn main() {
 #[cfg(target_os = "none")]
 mod native {
     use bnix_render::{
-        Layout, PixelFormat, Rect, SurfaceMut,
+        Layout, PixelFormat, Rect, Surface, SurfaceMut,
         animation::Motion,
         boot_contour::{BootContour, stroke::LeafStroke},
+        thumbnail::{Access, Tile},
+        window_stack::WindowStack,
+        workspace::Workspaces,
     };
     use bnix_runtime::{exit, write_console};
     use bnix_sdk_ui_components::{HEIGHT, REFERENCES, RGBA_BYTES, WIDTH, checks_reference, render};
@@ -20,6 +23,12 @@ mod native {
 
     // Keep the canvas in process-private BSS, outside the initial user stack.
     static mut CANVAS: [u8; RGBA_BYTES] = [0; RGBA_BYTES];
+    const VIEWPORT: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: WIDTH,
+        height: HEIGHT,
+    };
 
     // Match the loader's 16-byte initial stack alignment to the System V
     // function-entry convention by using CALL. The Rust body never returns.
@@ -46,7 +55,7 @@ mod native {
                 exit(3);
             }
         }
-        if !verify_contour_fixture(pixels) {
+        if !verify_contour_fixture(pixels) || verify_thumbnail_fixture(pixels).is_none() {
             exit(3);
         }
         if write_console(b"SDK_UI_COMPONENTS: pixels verified\n").is_err() {
@@ -56,12 +65,6 @@ mod native {
     }
 
     fn verify_contour_fixture(pixels: &mut [u8; RGBA_BYTES]) -> bool {
-        const VIEWPORT: Rect = Rect {
-            x: 0,
-            y: 0,
-            width: WIDTH,
-            height: HEIGHT,
-        };
         const RGB: [u8; 3] = [70, 110, 170];
 
         pixels.fill(0);
@@ -93,14 +96,83 @@ mod native {
             return false;
         }
 
-        let pixels = black_box(&*pixels);
         // The seam lies at (70.096, 4.500) in this viewport. The far-future
         // stem and distant canvas remain transparent during this prefix.
-        let at = |x: usize, y: usize| {
-            let offset = (y * WIDTH as usize + x) * 4;
-            &pixels[offset..offset + 4]
-        };
-        at(70, 4) == [70, 110, 170, 255] && at(25, 126) == [0; 4] && at(391, 127) == [0; 4]
+        pixel_at(pixels, 70, 4) == [70, 110, 170, 255]
+            && pixel_at(pixels, 25, 126) == [0; 4]
+            && pixel_at(pixels, 391, 127) == [0; 4]
+    }
+
+    fn verify_thumbnail_fixture(pixels: &mut [u8; RGBA_BYTES]) -> Option<()> {
+        let layout = Layout::new(WIDTH, HEIGHT, WIDTH as usize * 4, PixelFormat::Rgba8888).ok()?;
+        let mut stack = WindowStack::new(layout);
+        let mut workspaces = Workspaces::new();
+        let window = stack
+            .insert(Rect {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 2,
+            })
+            .ok()?;
+        workspaces.track(&stack, window, workspaces.active()).ok()?;
+        let tile = Tile::new(
+            workspaces.active(),
+            window,
+            Rect {
+                x: 4,
+                y: 6,
+                width: 2,
+                height: 3,
+            },
+            [20, 40, 60],
+        )
+        .ok()?;
+
+        let mut source = [0; 32];
+        source[..4].copy_from_slice(&[64, 20, 30, 128]);
+        source[8..12].copy_from_slice(&[5, 10, 20, 255]);
+        let source_layout = Layout::new(4, 2, 16, PixelFormat::Rgba8888).ok()?;
+        let frame = Surface::new(source_layout, &source).ok()?;
+        pixels.fill(0);
+        let normal = tile.paint(
+            &mut SurfaceMut::new(layout, pixels).ok()?,
+            &workspaces,
+            &stack,
+            Access::Allowed,
+            VIEWPORT,
+            |requested| (requested == window).then_some(frame),
+        )?;
+        if !normal.has_frame
+            || pixel_at(pixels, 4, 7) != [74, 40, 60, 255]
+            || pixel_at(pixels, 5, 7) != [5, 10, 20, 255]
+        {
+            return None;
+        }
+
+        let mut accessed_frame = false;
+        let locked = tile.paint(
+            &mut SurfaceMut::new(layout, pixels).ok()?,
+            &workspaces,
+            &stack,
+            Access::Locked,
+            VIEWPORT,
+            |_| {
+                accessed_frame = true;
+                Some(frame)
+            },
+        )?;
+        (!accessed_frame
+            && !locked.has_frame
+            && pixel_at(pixels, 4, 7) == [20, 40, 60, 255]
+            && pixel_at(pixels, 5, 7) == [20, 40, 60, 255]
+            && pixel_at(pixels, 6, 7) == [0; 4])
+            .then_some(())
+    }
+
+    fn pixel_at(pixels: &[u8; RGBA_BYTES], x: usize, y: usize) -> &[u8] {
+        let offset = (y * WIDTH as usize + x) * 4;
+        &black_box(pixels)[offset..offset + 4]
     }
 
     #[panic_handler]
