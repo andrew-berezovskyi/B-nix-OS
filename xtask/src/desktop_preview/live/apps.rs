@@ -122,7 +122,7 @@ impl DirectoryView {
 }
 
 struct Files {
-    history: Navigation<8, DirectoryView>,
+    history: Box<Navigation<8, DirectoryView>>,
 }
 
 impl Files {
@@ -130,7 +130,9 @@ impl Files {
         let (id, path) = FIXTURE_DIRECTORIES[0];
         let history = Navigation::with_state(Self::path(path), DirectoryView::new(id))
             .expect("Files fixture history has capacity");
-        Self { history }
+        Self {
+            history: Box::new(history),
+        }
     }
 
     fn path(path: &str) -> AbsolutePath {
@@ -943,7 +945,7 @@ pub(super) struct Apps {
     settings: Settings,
     store: Store,
     calculator: Calculator,
-    editor: Editor,
+    editor: Box<Editor>,
     monitor: Monitor,
 }
 
@@ -955,7 +957,7 @@ impl Apps {
             settings: Settings::new(),
             store: Store::new()?,
             calculator: Calculator::default(),
-            editor: Editor::default(),
+            editor: Box::default(),
             monitor: Monitor::new()?,
         })
     }
