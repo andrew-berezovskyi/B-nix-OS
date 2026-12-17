@@ -393,6 +393,8 @@ fn parse_event(body: &str) -> Option<Event<'_>> {
                 extend: rest == "extend",
             })
         }
+        ("editor-undo", "") => Some(Event::EditorHistory { redo: false }),
+        ("editor-redo", "") => Some(Event::EditorHistory { redo: true }),
         ("escape", "") => Some(Event::Escape),
         ("previous", "") => Some(Event::UpKey),
         ("next", "") => Some(Event::DownKey),
