@@ -1,0 +1,24 @@
+[package]
+name = "hello-bnix"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Keep the sample runnable independently of changes to root workspace membership.
+[workspace]
+
+[profile.release]
+panic = "abort"
+
+[dependencies]
+bnix-runtime = { path = "../../crates/bnix-runtime" }
+
+[dev-dependencies]
+bnix-elf = { path = "../../crates/bnix-elf" }
+bnix-package = { path = "../../crates/bnix-package" }
+
+[[bin]]
+name = "hello-bnix"
+path = "src/main.rs"
+test = false
+bench = false

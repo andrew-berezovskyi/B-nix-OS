@@ -1,0 +1,14 @@
+BNIX-PACKAGE	1
+id	org.bnix.sdk.hello
+version	0.1.0
+arch	x86_64
+kind	app
+scope	user
+min-os	2.0.0
+title	Hello B-nix
+description	Native Rust SDK console sample
+publisher	B-nix
+category	developer-tools
+license	Project license pending
+entry	bin/hello-bnix
+icon	-

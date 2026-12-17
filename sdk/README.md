@@ -1,0 +1,32 @@
+# B-nix OS SDK
+
+The [native Rust CLI template](rust-cli/) builds a static x86-64 ELF for the current B-nix loader. It pins the same Rust toolchain as the repository, uses the in-tree runtime and linker layout, and stages package metadata in the [M7 manifest format](../docs/PACKAGE_FORMAT.md).
+
+## Build and validate
+
+On Linux or WSL2, install Rustup and the pinned toolchain. The staging script uses Bash and GNU Coreutils. Install GNU binutils if you want to inspect the executable with `readelf`.
+
+```bash
+rustup toolchain install 1.88.0 --profile minimal --component clippy,rustfmt --target x86_64-unknown-none
+stage=$(bash sdk/rust-cli/stage.sh)
+readelf -h -l -W "$stage/bin/hello-bnix"
+cat "$stage/manifest.tsv"
+```
+
+Run these commands from the repository root. Each staging run creates a new directory under `target/sdk-rust-cli` by default. An optional target directory argument keeps Cargo output and staging files elsewhere. The staged directory contains `bin/hello-bnix` and a manifest with the actual file length and SHA-256. The script verifies the staged manifest with `bnix-package` and checks the ELF with `bnix-elf`, the parser used by the kernel loader. This is a local development artifact. Archive creation, signing and installation remain future integration work.
+
+## Adapt the template
+
+Start with `rust-cli/src/main.rs` for application code and `rust-cli/package-header.tsv` for metadata. The standalone Cargo workspace uses relative paths to the checkout's B-nix crates. To rename the executable, update the binary name in the Cargo manifest, linker directives, staging script and verifier, then update the package entry path. Keep the package record format from the M7 specification.
+
+The template uses only `write_console` and `exit` from the current [native ABI](../docs/ABI.md). It writes a short message to the bootstrap console, exits with 0 on success, and returns 1 for a console error or 2 on panic. Those are application exit codes. The current loader supplies a native entry stack and expects a fixed x86-64 executable without dynamic linking or TLS. Treat repository revision changes as potential ABI and runtime compatibility changes.
+
+The ELF is a B-nix payload. The current production launcher admits only the built-in shell, so the ordinary image cannot launch an arbitrary SDK package. The host check verifies load eligibility and staged content. Guest installation and launch of this sample await the native package and process integration.
+
+## Explore UI components
+
+Run `cargo xtask desktop-preview target/sdk-desktop-preview` from the repository root to inspect generated output from the in-tree renderer and toolkit components. The [M5 desktop specification](../docs/M5_DESKTOP_SPEC.md) describes the native UI target. Native GUI application templates depend on the window and compositor integration.
+
+## Verification record
+
+S-1001 passed formatting, native and host Clippy with warnings denied, and two locked offline build-and-stage runs in distinct Cargo target directories under WSL2 with Rust 1.88.0. Both executables and manifests matched byte-for-byte. GNU readelf confirmed little-endian x86-64 ELF64 EXEC, entry at `0x410000`, separate RX code and R data segments, and an NX stack. The verifier rejected an incorrect digest, an unsupported package manifest header, and a corrupted ELF even when the manifest supplied its matching digest. See `target/sdk-verification/checks.log`.
