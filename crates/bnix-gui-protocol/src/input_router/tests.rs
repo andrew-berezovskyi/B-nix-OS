@@ -103,6 +103,82 @@ fn invalid_clipboard_input_preserves_value_and_lock_erases_it() {
 }
 
 #[test]
+fn lock_retires_old_delivery_and_pins_input_to_the_authentication_endpoint() {
+    let mut router = InputRouter::new();
+    let app = router.attach().unwrap();
+    let auth = router.attach().unwrap();
+    router.set_focus(Some(app)).unwrap();
+    router.set_capture(Some(app)).unwrap();
+    sync(&mut router);
+    router.copy_text(app, b"draft").unwrap();
+    router.enqueue(key(1)).unwrap();
+    let old_delivery = router.take_next().unwrap();
+
+    router.lock(auth).unwrap();
+    assert_eq!(
+        router.dispatch(old_delivery, |_, _| panic!("retired app input")),
+        Err(RouteError::StaleDelivery)
+    );
+    assert_eq!(router.set_focus(Some(app)), Err(RouteError::Locked));
+    assert_eq!(router.set_capture(Some(app)), Err(RouteError::Locked));
+    assert_eq!(
+        router.unlock(app, Some(app)),
+        Err(RouteError::WrongLockEndpoint)
+    );
+    router.set_clipboard_locked(false);
+    assert_eq!(
+        router.copy_text(auth, b"secret"),
+        Err(clipboard::Error::Locked)
+    );
+
+    sync(&mut router);
+    router.enqueue(key(2)).unwrap();
+    router.enqueue(pointer(3)).unwrap();
+    assert_eq!(dispatch(&mut router), (auth, key(2)));
+    assert_eq!(dispatch(&mut router), (auth, pointer(3)));
+    router.unlock(auth, Some(app)).unwrap();
+    assert_eq!(router.enqueue(key(4)), Err(RouteError::ResyncRequired));
+    sync(&mut router);
+    router.enqueue(key(4)).unwrap();
+    assert_eq!(dispatch(&mut router), (app, key(4)));
+    assert_eq!(
+        router.paste_text(app, |_| panic!("clipboard survived lock")),
+        Err(clipboard::Error::Empty)
+    );
+}
+
+#[test]
+fn loss_of_the_authentication_endpoint_keeps_ordinary_routes_closed() {
+    let mut router = InputRouter::new();
+    let app = router.attach().unwrap();
+    let auth = router.attach().unwrap();
+    router.lock(auth).unwrap();
+    sync(&mut router);
+    router.lock(auth).unwrap();
+    assert_eq!(router.pending_resync(), Ok(None));
+    router.detach(auth).unwrap();
+    sync(&mut router);
+    assert_eq!(router.enqueue(key(1)), Err(RouteError::NoReceiver));
+    assert_eq!(router.set_focus(Some(app)), Err(RouteError::Locked));
+    let replacement = router.attach().unwrap();
+    assert_ne!(replacement, auth);
+    assert_eq!(
+        router.unlock(auth, Some(app)),
+        Err(RouteError::WrongLockEndpoint)
+    );
+    router.lock(replacement).unwrap();
+    assert_eq!(router.lock(app), Err(RouteError::Locked));
+    assert_eq!(
+        router.unlock(auth, Some(app)),
+        Err(RouteError::WrongLockEndpoint)
+    );
+    router.unlock(replacement, Some(app)).unwrap();
+    sync(&mut router);
+    router.enqueue(key(2)).unwrap();
+    assert_eq!(dispatch(&mut router), (app, key(2)));
+}
+
+#[test]
 fn routes_keyboard_to_focus_and_pointer_to_capture_then_falls_back() {
     let mut router = InputRouter::new();
     let a = router.attach().unwrap();

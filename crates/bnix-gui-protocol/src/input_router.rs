@@ -32,6 +32,9 @@ pub enum RouteError {
     StaleResync,
     StaleDelivery,
     EpochExhausted,
+    Locked,
+    NotLocked,
+    WrongLockEndpoint,
 }
 
 /// An opaque queued event. It must pass the current route check at dispatch.
@@ -52,6 +55,7 @@ pub struct InputRouter {
     epoch: Option<u64>,
     needs_resync: bool,
     clipboard: Clipboard,
+    locked: bool,
 }
 
 impl Default for InputRouter {
@@ -73,6 +77,7 @@ impl InputRouter {
             epoch: Some(1),
             needs_resync: false,
             clipboard: Clipboard::new(),
+            locked: false,
         }
     }
 
@@ -107,6 +112,9 @@ impl InputRouter {
     }
 
     pub fn set_focus(&mut self, receiver: Option<Receiver>) -> Result<(), RouteError> {
+        if self.locked {
+            return Err(RouteError::Locked);
+        }
         if let Some(receiver) = receiver {
             self.require_live(receiver)?;
         }
@@ -118,6 +126,9 @@ impl InputRouter {
     }
 
     pub fn set_capture(&mut self, receiver: Option<Receiver>) -> Result<(), RouteError> {
+        if self.locked {
+            return Err(RouteError::Locked);
+        }
         if let Some(receiver) = receiver {
             self.require_live(receiver)?;
         }
@@ -131,7 +142,49 @@ impl InputRouter {
     /// The trusted compositor calls this at the session lock boundary.
     /// Locking clears ordinary clipboard contents before authentication UI.
     pub fn set_clipboard_locked(&mut self, locked: bool) {
-        self.clipboard.set_locked(locked);
+        self.clipboard.set_locked(locked || self.locked);
+    }
+
+    /// Enter the lock route using an endpoint registered by the trusted
+    /// session service for authentication UI. An existing lock route can be
+    /// reattached only after its endpoint has been detached.
+    pub fn lock(&mut self, authentication: Receiver) -> Result<(), RouteError> {
+        self.require_live(authentication)?;
+        if self.locked {
+            match self.focus {
+                Some(current) if current == authentication => return Ok(()),
+                Some(_) => return Err(RouteError::Locked),
+                None => {}
+            }
+        }
+        self.locked = true;
+        self.clipboard.set_locked(true);
+        self.focus = Some(authentication);
+        self.capture = None;
+        self.invalidate()
+    }
+
+    /// Restore ordinary input only after the trusted service has validated
+    /// authentication from the current live lock endpoint.
+    pub fn unlock(
+        &mut self,
+        authentication: Receiver,
+        focus: Option<Receiver>,
+    ) -> Result<(), RouteError> {
+        if !self.locked {
+            return Err(RouteError::NotLocked);
+        }
+        if self.focus != Some(authentication) || self.require_live(authentication).is_err() {
+            return Err(RouteError::WrongLockEndpoint);
+        }
+        if let Some(receiver) = focus {
+            self.require_live(receiver)?;
+        }
+        self.invalidate()?;
+        self.focus = focus;
+        self.locked = false;
+        self.clipboard.set_locked(false);
+        Ok(())
     }
 
     /// Copy after an explicit user action on the authenticated focused
