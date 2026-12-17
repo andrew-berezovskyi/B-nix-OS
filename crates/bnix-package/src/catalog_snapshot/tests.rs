@@ -729,4 +729,135 @@ fn staging_budget_charges_new_files_and_retains_old_space_during_upgrade() {
             .required_bytes,
         0
     );
+    use crate::transaction::{AdmissionError, OperationId, VerifiedTransaction};
+    assert_eq!(
+        VerifiedTransaction::new(
+            verified_keep,
+            OperationId::new(core::num::NonZeroU128::MIN),
+            budget,
+        )
+        .err(),
+        Some(AdmissionError::NoChanges)
+    );
+}
+
+#[test]
+fn verified_transaction_hands_exact_files_to_the_current_stage_only() {
+    use crate::transaction::{
+        AdmissionError, Commit, Error as TransactionError, OperationId, Phase, Receipt, Status,
+        VerifiedTransaction,
+    };
+    use core::num::{NonZeroU64, NonZeroU128};
+
+    let old = input("reader", 1, "", "lib/reader");
+    let updated = input("reader", 2, "", "lib/reader");
+    let originals = [updated.as_bytes()];
+    let catalog = [parse(&updated)];
+    let installed = [parse(&old)];
+    let snapshot = Snapshot::for_index(
+        &catalog,
+        &originals,
+        &[Channel::Stable],
+        Coverage::Complete,
+        Channel::Stable,
+    )
+    .unwrap();
+    let session = snapshot
+        .session(&installed, TARGET, Channel::Stable)
+        .unwrap();
+    let plan = session
+        .plan(&[Dependency {
+            id: "reader",
+            version: V2,
+        }])
+        .unwrap();
+    let bytes = packed(&updated);
+    let archives = [Archive::parse(&bytes).unwrap()];
+    let prove = || plan.verify_archives(&archives, digest_payload).unwrap();
+    let budget = StagingBudget {
+        allocation_unit: NonZeroU64::new(8).unwrap(),
+        available_bytes: 24,
+        reserved_bytes: 5,
+    };
+    let op = |value| OperationId::new(NonZeroU128::new(value).unwrap());
+    assert_eq!(
+        VerifiedTransaction::new(
+            prove(),
+            op(1),
+            StagingBudget {
+                available_bytes: 23,
+                ..budget
+            }
+        )
+        .err(),
+        Some(AdmissionError::Capacity(StagingError::Insufficient {
+            required_bytes: 24,
+            available_bytes: 23,
+        }))
+    );
+    let other = VerifiedTransaction::new(prove(), op(2), budget).unwrap();
+    let mut transaction = VerifiedTransaction::new(prove(), op(1), budget).unwrap();
+    let Status::Pending(current) = transaction.status() else {
+        panic!("expected pending stage");
+    };
+    let Status::Pending(foreign) = other.status() else {
+        panic!("expected distinct pending stage");
+    };
+    assert_eq!(
+        transaction.stage(foreign).err(),
+        Some(TransactionError::StaleTicket)
+    );
+    assert_eq!(transaction.status(), Status::Pending(current));
+    assert_eq!(current.phase(), Phase::Stage);
+    assert!(core::ptr::eq(transaction.plan(), &plan));
+    assert!(core::ptr::eq(transaction.plan().installed(), &installed));
+    {
+        let stage = transaction.stage(current).unwrap();
+        assert_eq!(stage.ticket(), current);
+        assert_eq!(stage.budget(), budget);
+        assert_eq!(stage.fit().required_bytes, 24);
+        assert_eq!(stage.fit().remaining_bytes, 0);
+        let mut files = stage.files();
+        let checked = files.next().unwrap();
+        assert!(core::ptr::eq(checked.bytes(), &bytes[bytes.len() - 12..]));
+        assert_eq!(checked.release.id, "reader");
+        assert_eq!(checked.action, Action::Upgrade);
+        assert!(files.next().is_none());
+    }
+    transaction.accept(current, Receipt::Staged).unwrap();
+    let Status::Pending(verify) = transaction.status() else {
+        panic!("expected pending verify");
+    };
+    assert_eq!(verify.phase(), Phase::Verify);
+    assert_eq!(
+        transaction.stage(current).err(),
+        Some(TransactionError::StaleTicket)
+    );
+    assert_eq!(
+        transaction.stage(verify).err(),
+        Some(TransactionError::StaleTicket)
+    );
+    assert_eq!(
+        transaction.accept(current, Receipt::Staged),
+        Err(TransactionError::StaleTicket)
+    );
+    assert_eq!(
+        transaction.accept(verify, Receipt::Commit(Commit::Durable)),
+        Err(TransactionError::WrongReceipt)
+    );
+    transaction.accept(verify, Receipt::Verified).unwrap();
+    let Status::Pending(commit) = transaction.status() else {
+        panic!("expected pending commit");
+    };
+    transaction
+        .accept(commit, Receipt::Commit(Commit::Uncertain))
+        .unwrap();
+    let Status::Pending(reconcile) = transaction.status() else {
+        panic!("expected pending reconciliation");
+    };
+    assert_eq!(reconcile.phase(), Phase::ReconcileCommit);
+    assert_eq!(
+        transaction.stage(reconcile).err(),
+        Some(TransactionError::StaleTicket)
+    );
 }
