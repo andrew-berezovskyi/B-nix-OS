@@ -1,4 +1,4 @@
-use unicode_segmentation::GraphemeCursor;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use crate::{Direction, Error, Selection, TextBuffer};
 
@@ -26,6 +26,57 @@ impl<const CAPACITY: usize> TextBuffer<CAPACITY> {
             adjacent(self.text(), selection.cursor, direction)
         };
         self.select_to(next, extend);
+        if extend {
+            self.selection = self.enclose_graphemes(self.selection);
+        }
+    }
+
+    /// Move to the adjacent logical line at a preferred extended grapheme column.
+    /// Keep the column across short lines. Reset it before unrelated navigation.
+    pub fn move_grapheme_line(
+        &mut self,
+        direction: Direction,
+        extend: bool,
+        preferred_column: &mut Option<usize>,
+    ) {
+        let text = self.text();
+        let cursor = snap(text, self.selection.cursor, Direction::Earlier);
+        let before = &text[..cursor];
+        let row = before.bytes().filter(|&byte| byte == b'\n').count();
+        let target = match direction {
+            Direction::Earlier => row.checked_sub(1),
+            Direction::Later => Some(row + 1),
+        };
+        let Some((start, line)) = target.and_then(|row| {
+            text.split('\n')
+                .scan(0, |offset, line| {
+                    let start = *offset;
+                    *offset += line.len() + 1;
+                    Some((start, line))
+                })
+                .nth(row)
+        }) else {
+            return;
+        };
+        let line = if start + line.len() < text.len() {
+            line.strip_suffix('\r').unwrap_or(line)
+        } else {
+            line
+        };
+        let column = *preferred_column.get_or_insert_with(|| {
+            before
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default()
+                .graphemes(true)
+                .count()
+        });
+        let cursor = start
+            + line
+                .grapheme_indices(true)
+                .nth(column)
+                .map_or(line.len(), |(byte, _)| byte);
+        self.select_to(cursor, extend);
         if extend {
             self.selection = self.enclose_graphemes(self.selection);
         }

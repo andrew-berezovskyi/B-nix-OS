@@ -321,44 +321,15 @@ impl Editor {
     }
 
     fn move_vertical(&mut self, up: bool, extend: bool) {
-        let buffer = self.document.buffer_mut();
-        let selection = buffer.selection();
-        let text = buffer.text();
-        let (line, column) = logical_position(&text[..selection.cursor]);
-        let column = *self.vertical_column.get_or_insert(column);
-        let next = if up {
-            line.checked_sub(1)
-        } else {
-            Some(line + 1)
-        };
-        let Some((start, line)) = next.and_then(|index| logical_lines(text).nth(index)) else {
-            return;
-        };
-        let line = if start + line.len() < text.len() {
-            line.strip_suffix('\r').unwrap_or(line)
-        } else {
-            line
-        };
-        let cursor = start
-            + line
-                .char_indices()
-                .nth(column)
-                .map_or(line.len(), |(byte, _)| byte);
-        // Use the same grapheme-safe caret snapping as a pointer placement.
-        buffer
-            .set_grapheme_selection(Selection {
-                anchor: cursor,
-                cursor,
-            })
-            .expect("logical line cursor is on a UTF-8 boundary");
-        if extend {
-            buffer
-                .set_grapheme_selection(Selection {
-                    anchor: selection.anchor,
-                    cursor: buffer.selection().cursor,
-                })
-                .expect("existing anchor and snapped cursor are valid");
-        }
+        self.document.buffer_mut().move_grapheme_line(
+            if up {
+                Direction::Earlier
+            } else {
+                Direction::Later
+            },
+            extend,
+            &mut self.vertical_column,
+        );
     }
 
     fn edit_query(&mut self, edit: QueryEdit<'_>) {
@@ -662,24 +633,29 @@ mod tests {
     #[test]
     fn vertical_motion_holds_column_across_short_crlf_and_combining_lines() {
         let mut editor = Editor::default();
-        let line1 = "ab\u{456}";
-        let line3 = "ab\u{456}\u{308}Z";
+        let line1 = "a\u{456}\u{308}Xb";
+        let line3 = "ab\u{456}\u{308}Zq";
         let text = format!("{line1}\nq\r\n{line3}\n");
         editor
             .document
             .buffer_mut()
             .paste_graphemes(text.as_bytes())
             .unwrap();
-        let start = line1.len();
-        let third = start + "\nq\r\n".len();
+        let start = line1.len() - 1;
+        let third = line1.len() + "\nq\r\n".len();
         editor.select(start, start);
         for (motion, extend, anchor, cursor) in [
-            (EditorMotion::LineDown, true, start, start + 2),
-            (EditorMotion::LineDown, true, start, third + 2),
-            (EditorMotion::LineUp, true, start, start + 2),
+            (EditorMotion::LineDown, true, start, start + 3),
+            (
+                EditorMotion::LineDown,
+                true,
+                start,
+                third + "ab\u{456}\u{308}".len(),
+            ),
+            (EditorMotion::LineUp, true, start, start + 3),
             (EditorMotion::LineUp, true, start, start),
             (EditorMotion::LineUp, true, start, start),
-            (EditorMotion::LineDown, false, start + 2, start + 2),
+            (EditorMotion::LineDown, false, start + 3, start + 3),
         ] {
             assert!(editor.key(Event::EditorMotion { motion, extend }));
             assert_eq!(
@@ -727,7 +703,7 @@ mod tests {
                 session.apps.editor_contents().1,
                 Selection {
                     anchor: 3,
-                    cursor: 7
+                    cursor: 11
                 }
             );
             assert!(session.editor_hits.is_empty());
