@@ -1,0 +1,11 @@
+# P-706 bound catalogue decisions
+
+The dependency-free `bnix_package::catalog_snapshot` adapter binds an update offer and its plan to the same immutable in-memory catalogue and installed snapshot. A provider authenticates the manifest sequence, the corresponding channel sequence, and the coverage statement as one snapshot. The provider also supplies a complete, authenticated installed snapshot. Construction checks their bounded shapes and canonical order. Each session covers one installation scope and architecture and holds a fixed OS version and channel policy.
+
+Select by installed package ID through a session. An available offer exposes its exact release manifest and carries the original session privately. Planning takes the offer without a replacement catalogue or installed snapshot parameter. Explicit roots may also be planned against that same session. Both paths enforce channel admission and validate the full final installed graph, including the exact dependencies and payload paths of unchanged packages. Only then does the bound plan expose its ordered actions with the original selected manifest and channel. The plan also exposes the installed snapshot and target used for validation. Independent catalogues can have the same index, package ID, and version while supplying different metadata, so resolving each step through the original immutable borrow matters.
+
+The raw resolver and update APIs remain available for source compatibility. The package service must use the bound adapter to avoid positional replay, authenticate input snapshots and payloads, and recheck live installed state before durable activation. These operations and package execution are outside this portable metadata slice.
+
+## Verification
+
+With the pinned WSL toolchain, formatting, locked offline metadata, all 36 package tests, strict host and freestanding Clippy, and the locked offline `x86_64-unknown-none` build returned exit code 0. Four new cases exercise identical positional offers from two catalogues with different payload paths, unchanged-consumer rejection from update and explicit-root plans, channel and scope restrictions with dependency-first order, and partial catalogue coverage plus installed ordering. No VM test is necessary for the metadata adapter.
