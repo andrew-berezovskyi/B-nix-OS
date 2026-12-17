@@ -23,14 +23,23 @@ pub struct RootDirectory {
 
 impl RootDirectory {
     pub fn searchable(self, credentials: Credentials) -> bool {
-        let bit = if credentials.uid == self.uid {
+        self.mode & self.search_bit(credentials) != 0
+    }
+
+    pub(crate) fn modifiable(self, credentials: Credentials) -> bool {
+        let search = self.search_bit(credentials);
+        let required = search | search << 1;
+        self.mode & required == required
+    }
+
+    fn search_bit(self, credentials: Credentials) -> u16 {
+        if credentials.uid == self.uid {
             0o100
         } else if credentials.gid == self.gid {
             0o010
         } else {
             0o001
-        };
-        self.mode & bit != 0
+        }
     }
 }
 

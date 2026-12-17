@@ -35,14 +35,24 @@ pub enum Error {
 }
 
 pub fn encode(owner: NonZeroU64, entries: &[Entry<'_>], sector: &mut [u8]) -> Result<(), Error> {
+    encode_entries(owner, entries.iter().copied(), sector)
+}
+
+pub(crate) fn encode_entries<'a>(
+    owner: NonZeroU64,
+    entries: impl Iterator<Item = Entry<'a>> + Clone,
+    sector: &mut [u8],
+) -> Result<(), Error> {
     validate_sector_size(sector.len())?;
     let available = sector.len() - HEADER - CHECKSUM;
     let mut previous = None;
     let mut used = 0;
-    for &entry in entries {
+    let mut count = 0_u16;
+    for entry in entries.clone() {
         validate_entry(owner, entry, previous)?;
         previous = Some(entry.name);
         used += RECORD + entry.name.len();
+        count += 1;
         if used > available {
             return Err(Error::Full);
         }
@@ -51,7 +61,7 @@ pub fn encode(owner: NonZeroU64, entries: &[Entry<'_>], sector: &mut [u8]) -> Re
     sector.fill(0);
     sector[..8].copy_from_slice(MAGIC);
     sector[8..16].copy_from_slice(&owner.get().to_le_bytes());
-    sector[16..18].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+    sector[16..18].copy_from_slice(&count.to_le_bytes());
     sector[18..20].copy_from_slice(&(used as u16).to_le_bytes());
     let mut offset = HEADER;
     for entry in entries {
@@ -111,7 +121,7 @@ impl<'a> Directory<'a> {
         self.owner
     }
 
-    pub fn entries(&self) -> impl Iterator<Item = Entry<'a>> {
+    pub fn entries(&self) -> impl Iterator<Item = Entry<'a>> + Clone {
         let mut records = self.records;
         core::iter::from_fn(move || {
             (!records.is_empty())
