@@ -275,7 +275,7 @@ See [UEFI 2.11 GPT disk layout](https://uefi.org/specs/UEFI/2.11/05_GUID_Partiti
 
 The `boot` profile creates a 128 MiB image with a 64 MiB EFI partition at
 LBA 2048 (512-byte sectors) and an empty 60 MiB root extent. Prepare standalone
-disposable boot media on Linux or WSL2 with `mtools` installed.
+disposable boot media on Linux or WSL2 with Python 3 and `mtools` installed.
 
 ```bash
 cargo xtask fetch
@@ -285,11 +285,23 @@ media=$(mktemp -d)
 bash tools/installer/prepare-boot-fixture.sh target/release/xtask target/bnix/normal/iso "$media/boot.raw"
 ```
 
-The preparation tool stages the image in the destination directory. It reads
-back the Limine fallback loader, boot configuration, kernel and initramfs from
-the embedded FAT32 partition and compares them with the normal boot tree.
-It publishes the verified image at the requested path in one operation and
-refuses any existing destination.
+The preparation tool stages the image in the destination directory and runs
+the same readback command available for an existing prepared fixture.
+
+```bash
+python3 tools/installer/verify-boot-fixture.py target/release/xtask target/bnix/normal/iso "$media/boot.raw"
+python3 tools/installer/test-verify-boot-fixture.py target/release/xtask target/bnix/normal/iso
+```
+
+Readback compares the protective MBR and both GPT metadata regions with the
+fixed boot-profile layout from the supplied `xtask`. It then reads the Limine
+fallback loader, boot configuration, kernel and initramfs from a bounded copy
+of the embedded EFI partition and compares them with the normal boot tree.
+Use the verifier on regular media files from this fixture profile. It checks
+the fixed layout and the four expected files. The preparation command publishes
+the verified image in one operation and refuses any existing destination.
+The regression command uses temporary media to check successful readback and
+rejection of altered metadata, changed payload bytes, and nonregular inputs.
 
 Run the CI helper with QEMU and OVMF installed to verify firmware boot.
 
