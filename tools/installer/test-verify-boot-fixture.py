@@ -18,6 +18,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("xtask", type=Path)
     parser.add_argument("boot_tree", type=Path)
+    parser.add_argument("--decoder", type=Path, help="consume the inventory with Rust efi-inventory")
     args = parser.parse_args()
     xtask = args.xtask.resolve(strict=True)
     tree = args.boot_tree.resolve(strict=True)
@@ -49,6 +50,36 @@ def main():
         original = digest(image)
         verify(image)
         assert digest(image) == original
+        def inventory():
+            return subprocess.run(
+                [sys.executable, tools / "verify-boot-fixture.py", "--inventory", xtask, tree, image],
+                capture_output=True,
+                timeout=60,
+            )
+
+        if args.decoder is not None:
+            decoder = args.decoder.resolve(strict=True)
+            first = inventory()
+            assert first.returncode == 0, first.stderr
+            assert first.stderr.count(b"Verified ESP bytes for ") == 4, first.stderr
+            again = inventory()
+            assert again.returncode == 0, again.stderr
+            assert first.stdout == again.stdout
+            decoded = subprocess.run(
+                [decoder], input=first.stdout, capture_output=True, check=True, timeout=10
+            ).stdout.decode().splitlines()
+            paths = (
+                "EFI/BOOT/BOOTX64.EFI",
+                "boot/limine/limine.conf",
+                "boot/bnix-kernel",
+                "boot/initramfs.bnix",
+            )
+            expected = [
+                f"{index}\t{path}\t{(tree / path).stat().st_size}\t{digest(tree / path)}"
+                for index, path in enumerate(paths, start=1)
+            ]
+            assert decoded == expected, (decoded, expected)
+            assert digest(image) == original
         alias = directory / "alias.raw"
         alias.symlink_to(image)
         verify(alias, "regular fixture file")
@@ -70,6 +101,9 @@ def main():
                 raw.seek(offset)
                 raw.write(bytes([previous[0] ^ 1]))
                 verify(image, diagnostic)
+                measured = inventory()
+                assert measured.returncode != 0 and diagnostic.encode() in measured.stderr
+                assert not measured.stdout
                 raw.seek(offset)
                 raw.write(previous)
         assert digest(image) == original
@@ -86,8 +120,14 @@ def main():
         assert changed != original
         verify(image, "ESP payload differs or is unreadable: boot/limine/limine.conf")
         assert digest(image) == changed
+        measured = inventory()
+        assert measured.returncode != 0 and b"ESP payload differs or is unreadable" in measured.stderr
+        assert not measured.stdout
+        assert digest(image) == changed
 
     print("Prepared fixture readback passed")
+    if args.decoder is not None:
+        print("Typed Rust decoder matched all four measured EFI sizes and SHA-256 digests")
     print("Rejected symlink, FIFO, wrong size, damaged MBR, both damaged GPT copies, and changed ESP payload")
 
 

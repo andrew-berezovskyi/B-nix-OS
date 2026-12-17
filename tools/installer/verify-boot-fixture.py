@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Read back the exact disposable B-nix GPT/FAT32 boot fixture."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
+import select
 import stat
+import struct
 import subprocess
+import sys
 import tempfile
+import time
 
 
 MIB = 1024 * 1024
@@ -15,6 +20,8 @@ GPT_ARRAY_SECTORS = 32
 ESP_OFFSET = 2048 * SECTOR_BYTES
 ESP_BYTES = 64 * MIB
 TOOL_TIMEOUT = 30
+READ_CHUNK = 64 * 1024
+INVENTORY_HEADER = b"BNIXEFIV\x01" + bytes(7)
 BOOT_FILES = (
     "EFI/BOOT/BOOTX64.EFI",
     "boot/limine/limine.conf",
@@ -42,7 +49,7 @@ def read_exact(image, offset, length):
     return data
 
 
-def compare_layout(image, reference):
+def compare_layout(image, reference, diagnostics):
     backup_bytes = (GPT_ARRAY_SECTORS + 1) * SECTOR_BYTES
     regions = (
         ("protective MBR", 0, SECTOR_BYTES),
@@ -52,7 +59,7 @@ def compare_layout(image, reference):
     for region, offset, length in regions:
         if read_exact(image, offset, length) != read_exact(reference, offset, length):
             raise ValueError(f"{region} differs from the boot fixture layout")
-        print(f"Verified {region} bytes")
+        print(f"Verified {region} bytes", file=diagnostics)
 
 
 def copy_esp(image, path):
@@ -68,29 +75,59 @@ def copy_esp(image, path):
         esp.truncate(ESP_BYTES)
 
 
-def compare_esp_file(directory, tree, name):
+def open_boot_source(path):
+    # Preserve normal-tree symlinks while pinning the resolved regular input.
+    handle = os.open(path, os.O_PATH)
+    try:
+        metadata = os.fstat(handle)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("boot tree payload must be a regular file")
+        return os.open(f"/proc/self/fd/{handle}", os.O_RDONLY)
+    finally:
+        os.close(handle)
+
+
+def stamp(metadata):
+    return metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns
+
+
+def compare_esp_file(directory, tree, name, diagnostics):
     source = tree / name
-    if not source.is_file():
-        raise ValueError(f"missing boot tree payload {name}")
-    with subprocess.Popen(
+    with os.fdopen(open_boot_source(source), "rb") as expected, subprocess.Popen(
         ["mtype", "-i", "esp.raw", f"::/{name}"],
         stdout=subprocess.PIPE,
         cwd=directory,
     ) as reader:
+        before = os.fstat(expected.fileno())
+        deadline = time.monotonic() + TOOL_TIMEOUT
+        measured = 0
+        digest = hashlib.sha256()
         try:
-            comparison = subprocess.run(
-                ["cmp", "--", source, "-"], stdin=reader.stdout, timeout=TOOL_TIMEOUT
-            )
-            reader.stdout.close()
-            if comparison.returncode or reader.wait(timeout=TOOL_TIMEOUT):
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([reader.stdout], [], [], remaining)[0]:
+                    raise ValueError(f"ESP readback timed out: {name}")
+                chunk = os.read(reader.stdout.fileno(), READ_CHUNK)
+                if not chunk:
+                    break
+                measured += len(chunk)
+                if measured > ESP_BYTES or expected.read(len(chunk)) != chunk:
+                    raise ValueError(f"ESP payload differs or is unreadable: {name}")
+                digest.update(chunk)
+            if (
+                expected.read(1)
+                or reader.wait(timeout=max(0, deadline - time.monotonic()))
+                or stamp(before) != stamp(os.fstat(expected.fileno()))
+            ):
                 raise ValueError(f"ESP payload differs or is unreadable: {name}")
         finally:
             if reader.poll() is None:
                 reader.kill()
-    print(f"Verified ESP bytes for {name}")
+    print(f"Verified ESP bytes for {name}", file=diagnostics)
+    return measured, digest.digest()
 
 
-def verify(path, xtask, tree):
+def verify(path, xtask, tree, diagnostics):
     image = open_fixture(path)
     try:
         before = os.fstat(image)
@@ -101,32 +138,49 @@ def verify(path, xtask, tree):
                 [xtask, "installer-gpt-fixture", reference_path, "boot"],
                 check=True,
                 timeout=TOOL_TIMEOUT,
+                stdout=diagnostics,
             )
             reference = open_fixture(reference_path)
             try:
-                compare_layout(image, reference)
+                compare_layout(image, reference, diagnostics)
             finally:
                 os.close(reference)
             copy_esp(image, directory / "esp.raw")
-            for name in BOOT_FILES:
-                compare_esp_file(directory, tree, name)
-        after = os.fstat(image)
-        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-            after.st_size, after.st_mtime_ns, after.st_ctime_ns
-        ):
+            measurements = [
+                compare_esp_file(directory, tree, name, diagnostics)
+                for name in BOOT_FILES
+            ]
+        if stamp(before) != stamp(os.fstat(image)):
             raise ValueError("boot fixture changed during verification")
+        return measurements
     finally:
         os.close(image)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inventory", action="store_true", help="emit the fixed binary EFI inventory")
     parser.add_argument("xtask", type=Path)
     parser.add_argument("boot_tree", type=Path)
     parser.add_argument("raw", type=Path)
     args = parser.parse_args()
     try:
-        verify(args.raw, args.xtask.resolve(strict=True), args.boot_tree.resolve(strict=True))
+        measurements = verify(
+            args.raw,
+            args.xtask.resolve(strict=True),
+            args.boot_tree.resolve(strict=True),
+            sys.stderr if args.inventory else sys.stdout,
+        )
+        if args.inventory:
+            if any(not length for length, _ in measurements) or sum(
+                length for length, _ in measurements
+            ) > ESP_BYTES:
+                raise ValueError("boot inventory requires four nonempty payloads within the ESP")
+            report = INVENTORY_HEADER + b"".join(
+                struct.pack("<QQ32s", file_id, length, digest)
+                for file_id, (length, digest) in enumerate(measurements, start=1)
+            )
+            sys.stdout.buffer.write(report)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Boot fixture readback failed: {error}\n")
 
