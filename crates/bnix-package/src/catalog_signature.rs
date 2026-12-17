@@ -30,6 +30,19 @@ pub enum EnvelopeError {
 }
 
 impl<'a> Envelope<'a> {
+    /// Encode a detached signature and routing information from the signer.
+    pub fn encode(self) -> [u8; ENVELOPE_BYTES] {
+        let mut bytes = [0; ENVELOPE_BYTES];
+        bytes[..8].copy_from_slice(MAGIC);
+        bytes[8] = 1;
+        bytes[9] = match self.algorithm {
+            Algorithm::Ed25519 => 1,
+        };
+        bytes[10..42].copy_from_slice(self.key_id);
+        bytes[42..].copy_from_slice(self.signature);
+        bytes
+    }
+
     /// Check the fixed wire framing. A parsed envelope grants no trust.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, EnvelopeError> {
         let bytes: &[u8; ENVELOPE_BYTES] = bytes.try_into().map_err(|_| EnvelopeError::Length)?;

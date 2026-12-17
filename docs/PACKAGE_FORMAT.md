@@ -147,6 +147,26 @@ Reject unknown versions, unknown algorithms, truncation, and trailing bytes. Pas
 
 `bnix_package::catalog_signature::prepare` validates envelope framing and passes the exact statement, expected repository and channel, key ID, algorithm, and signature bytes to the caller's verification provider. The provider must require the ID and algorithm to match a configured key authorized for that exact scope, apply key rotation and revocation policy, and verify the signature. Unknown, revoked, or incompatible keys must fail. The envelope metadata carries no trusted public key and grants no permission to try fallback keys. The existing catalogue trust policy still checks freshness, the authenticated index and the durable checkpoint before exposing the catalogue.
 
+### Local envelope authoring and verification
+
+On Linux or WSL, use the `catalog-envelope` example with an explicitly chosen OpenSSL 3 executable and a pinned Ed25519 public key in canonical SubjectPublicKeyInfo DER. Configure the expected repository, channel, and opaque key ID from a trusted local source. The repository and key ID arguments are 64 lowercase hexadecimal digits each. Keep signing keys with the external signer. The example never reads a private key.
+
+The following commands assume the caller already has a canonical `statement.bin`, its exact `repo.index`, the pinned `public.der`, and an externally generated `signature.raw`. The external signer uses plain Ed25519 over the unmodified statement file. OpenSSL 3's `pkeyutl` uses `-rawin` and a regular input file for that operation. [OpenSSL 3.0 pkeyutl manual](https://docs.openssl.org/3.0/man1/openssl-pkeyutl/#ed25519-and-ed448-algorithms)
+
+```sh
+cargo run --locked --offline -p bnix-package --example catalog-envelope -- \
+  wrap /usr/bin/openssl "$REPOSITORY_HEX" stable "$KEY_ID_HEX" \
+  public.der statement.bin repo.index signature.raw new-envelope.bin
+
+cargo run --locked --offline -p bnix-package --example catalog-envelope -- \
+  verify /usr/bin/openssl "$REPOSITORY_HEX" stable "$KEY_ID_HEX" \
+  public.der statement.bin repo.index new-envelope.bin
+```
+
+Both commands verify the detached signature, the pinned scope and the exact index digest. They reject a public key with a different algorithm encoding. The host helper accepts the canonical Ed25519 SPKI structure with absent algorithm parameters and the raw 32-byte public key. [RFC 8410, Subject Public Key Information Fields](https://www.rfc-editor.org/rfc/rfc8410.html#section-4)
+
+`wrap` publishes a fresh envelope without replacing an existing path. The helper invokes the selected provider with private temporary input files and process-local OpenSSL configuration. It performs local artifact verification only. Full release validation, repository enrollment, freshness and rollback checks still use the scoped catalogue policy and the service's durable checkpoint.
+
 ### Durable checkpoint
 
 The trust policy compares the complete checkpoint in the same repository and coverage channel. Sequence and issuance time cannot decrease. An equal sequence is accepted only when all signed fields match the previously accepted checkpoint. A higher sequence may skip values. The service selects bootstrap explicitly on first enrollment, with an expected absent checkpoint. Loss of a checkpoint for an existing repository requires recovery of the trust state.

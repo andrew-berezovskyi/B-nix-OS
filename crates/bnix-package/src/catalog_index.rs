@@ -10,7 +10,7 @@ use crate::{
     update::{Channel, Coverage},
 };
 
-pub(crate) const MAX_INDEX_BYTES: usize = 24 * 1024;
+pub const MAX_INDEX_BYTES: usize = 24 * 1024;
 const MAX_RELEASES: usize = 128;
 const MAGIC: &str = "BNIX-CATALOG";
 const VERSION: &str = "1";
@@ -132,19 +132,7 @@ pub fn bind<'a>(
         return Err(Error::Authentication);
     }
 
-    let index = core::str::from_utf8(index).map_err(|_| Error::Header)?;
-    let mut lines = index.strip_suffix('\n').ok_or(Error::Header)?.split('\n');
-    let [magic, version, coverage_channel, coverage] =
-        fields(lines.next().ok_or(Error::Header)?).ok_or(Error::Header)?;
-    if magic != MAGIC || version != VERSION {
-        return Err(Error::Header);
-    }
-    let coverage_channel = channel(coverage_channel).ok_or(Error::Header)?;
-    let coverage = match coverage {
-        COMPLETE => Coverage::Complete,
-        PARTIAL => Coverage::Partial,
-        _ => return Err(Error::Header),
-    };
+    let (coverage_channel, coverage, mut lines) = records(index)?;
     let snapshot = catalog_snapshot::Snapshot::for_index(
         manifests,
         original,
@@ -177,6 +165,32 @@ pub fn bind<'a>(
         return Err(Error::Shape);
     }
     Ok(snapshot)
+}
+
+/// Decode the bounded index header's coverage channel. Release validation
+/// and authentication are performed by `bind` with the supplied manifests.
+pub fn coverage_channel(index: &[u8]) -> Result<Channel, Error> {
+    records(index).map(|(channel, _, _)| channel)
+}
+
+fn records(index: &[u8]) -> Result<(Channel, Coverage, core::str::Split<'_, char>), Error> {
+    if index.len() > MAX_INDEX_BYTES {
+        return Err(Error::Limit);
+    }
+    let index = core::str::from_utf8(index).map_err(|_| Error::Header)?;
+    let mut lines = index.strip_suffix('\n').ok_or(Error::Header)?.split('\n');
+    let [magic, version, coverage_channel, coverage] =
+        fields(lines.next().ok_or(Error::Header)?).ok_or(Error::Header)?;
+    if magic != MAGIC || version != VERSION {
+        return Err(Error::Header);
+    }
+    let coverage_channel = channel(coverage_channel).ok_or(Error::Header)?;
+    let coverage = match coverage {
+        COMPLETE => Coverage::Complete,
+        PARTIAL => Coverage::Partial,
+        _ => return Err(Error::Header),
+    };
+    Ok((coverage_channel, coverage, lines))
 }
 
 fn check_original(
