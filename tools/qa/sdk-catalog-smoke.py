@@ -105,12 +105,18 @@ def check_archive(report, output, providers, openssl, flock, root):
     negative = subprocess.run(
         [*plan, changed, "stable", manifest], capture_output=True, timeout=30
     )
-    if negative.returncode == 0 or negative.stdout:
-        raise ValueError("Tampered SDK archive passed or emitted a partial result")
+    if (negative.returncode == 0 or negative.stdout
+            or b'Digest { path: "bin/hello-bnix" }' not in negative.stderr):
+        raise ValueError(f"Tampered SDK archive did not fail on its payload digest: {negative.stderr!r}")
     print("Same-length archive payload mutation rejected without a partial plan report.")
 
-    with output.open("xb") as target:
-        target.write(elf)
+    with tempfile.TemporaryDirectory(prefix=".bnix-sdk-elf-", dir=output.parent) as staging:
+        candidate = Path(staging) / "elf"
+        with candidate.open("xb") as target:
+            target.write(elf)
+            target.flush()
+            os.fsync(target.fileno())
+        os.link(candidate, output)
     print(f"Extracted verified SDK ELF SHA-256 {hashlib.sha256(elf).hexdigest()}")
 
 

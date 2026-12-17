@@ -100,10 +100,14 @@ jobs:
       - name: Verify prepared UEFI media and reject altered fixtures
         run: |
           set -o pipefail
-          cargo build --locked --offline -p bnix-installer-model --example efi-inventory
+          cargo build --locked --offline -p bnix-installer-model --example efi-inventory --example efi-fixture-dispatch
           python3 tools/installer/test-verify-boot-fixture.py target/release/xtask target/bnix/normal/iso \
             --decoder target/debug/examples/efi-inventory \
             | tee target/bnix/uefi-fixture-readback.result.txt
+          python3 crates/bnix-installer-model/examples/efi-fixture-dispatch/test-fixture.py \
+            target/debug/examples/efi-fixture-dispatch target/release/xtask target/bnix/normal/iso \
+            --sha256sum "$(command -v sha256sum)" \
+            | tee target/bnix/efi-fixture-dispatch.result.txt
       - name: Boot the normal image from a disposable UEFI disk without an ISO
         run: bash tools/qa/uefi-disk-boot.sh target/release/xtask target/bnix/normal/iso target/bnix/uefi-disk-boot
       - name: Execute the SDK CLI example as an isolated initial process
