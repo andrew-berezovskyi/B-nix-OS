@@ -3,6 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod boot_media;
 pub mod capacity;
 pub mod execution;
 pub mod first_run;

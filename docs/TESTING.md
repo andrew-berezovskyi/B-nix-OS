@@ -303,6 +303,27 @@ the verified image in one operation and refuses any existing destination.
 The regression command uses temporary media to check successful readback and
 rejection of altered metadata, changed payload bytes, and nonregular inputs.
 
+The readback verifier can export the four fixed EFI copy entries for the
+installer model. Diagnostics go to standard error in inventory mode. The
+binary report contains the measured lengths and SHA-256 digests of the same
+embedded ESP bytes compared with the normal boot tree. It emits no report if
+any GPT or payload check fails.
+
+```bash
+cargo build --locked -p bnix-installer-model --example efi-inventory
+python3 tools/installer/verify-boot-fixture.py --inventory target/release/xtask target/bnix/normal/iso "$media/boot.raw" > "$media/efi-inventory.bin"
+target/debug/examples/efi-inventory < "$media/efi-inventory.bin"
+python3 tools/installer/test-verify-boot-fixture.py target/release/xtask target/bnix/normal/iso --decoder target/debug/examples/efi-inventory
+```
+
+The provisional report begins with the eight ASCII bytes `BNIXEFIV`, a
+version byte of `1`, and seven zero bytes. Four 48-byte records follow in
+the order shown by `efi-inventory`. Each has a little-endian 64-bit file ID
+starting at one, a little-endian 64-bit length, and 32 SHA-256 bytes.
+The Rust decoder produces four Base `FileSpec` entries. A later installation
+service must establish trusted report provenance and stage those exact bytes
+through its inventory and approval checks.
+
 Run the CI helper with QEMU and OVMF installed to verify firmware boot.
 
 ```bash
