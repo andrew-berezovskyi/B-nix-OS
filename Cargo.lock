@@ -136,6 +136,7 @@ name = "bnix-text-layout"
 version = "0.1.0"
 dependencies = [
  "fontdue",
+ "unicode-segmentation",
 ]
 
 [[package]]

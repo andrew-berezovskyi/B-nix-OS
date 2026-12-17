@@ -79,6 +79,36 @@ fn wraps_words_and_long_tokens_and_clips_at_explicit_limits() {
 }
 
 #[test]
+fn wrapping_and_clipping_preserve_a_space_with_its_combining_mark() {
+    let face = Face::from_bytes(INTER).unwrap();
+    let text = "A  \u{308}B";
+    let width = face.layout("A", options(200)).unwrap().lines[0].width;
+    let wrapped = face.layout_with_carets(text, options(width)).unwrap();
+    let layout = wrapped.layout();
+    assert!(!layout.clipped);
+    assert_eq!(layout.glyphs[0].character, 'A');
+    assert_eq!(layout.glyphs[1].character, '\u{308}');
+    assert_eq!(layout.glyphs[1].baseline - layout.glyphs[0].baseline, 22);
+    // The first space is breakable, the second is part of the mark's cluster.
+    assert_eq!(wrapped.caret_at(2).unwrap().top, 22);
+    assert_eq!(wrapped.caret_at(3).unwrap().top, 22);
+    assert!(wrapped.caret_at(3).unwrap().x > wrapped.caret_at(2).unwrap().x);
+
+    let clipped = face
+        .layout(
+            "A \u{308}",
+            Options {
+                overflow: Overflow::Clip,
+                ..options(width)
+            },
+        )
+        .unwrap();
+    assert!(clipped.clipped);
+    assert_eq!(clipped.glyphs.len(), 1);
+    assert_eq!(clipped.glyphs[0].character, 'A');
+}
+
+#[test]
 fn alignment_and_cache_are_bounded_and_deterministic() {
     let mut face = Face::from_bytes(MONO).unwrap();
     let start = face.layout("code", options(200)).unwrap();

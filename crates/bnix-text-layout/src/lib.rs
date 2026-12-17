@@ -6,6 +6,7 @@ extern crate alloc;
 
 use alloc::{collections::VecDeque, vec::Vec};
 use fontdue::{Font, FontSettings, Metrics};
+use unicode_segmentation::UnicodeSegmentation;
 
 mod caret;
 
@@ -131,7 +132,8 @@ impl Face {
     }
 
     /// Position simple English and Ukrainian labels and paragraphs.
-    /// LF and ASCII space delimit lines and words without splitting UTF-8.
+    /// LF and standalone ASCII spaces delimit lines and words. Wrap and
+    /// clipping keep each extended grapheme cluster on a single row.
     pub fn layout(&self, text: &str, options: Options) -> Result<Layout, Error> {
         self.layout_rows(text, options, None)
     }
@@ -213,12 +215,21 @@ impl Face {
         let mut pen = 0;
         let mut previous = None;
         let mut space = None;
-        for (index, character) in text.char_indices() {
-            let (_, next) = self.advance(pen, previous, character, options.pixels)?;
-            if character == ' ' && index != 0 {
+        for (index, cluster) in text.grapheme_indices(true) {
+            if cluster == " " && index != 0 {
                 space = Some(index);
             }
-            if next > limit {
+            let mut overflowed = false;
+            for character in cluster.chars() {
+                let (_, next) = self.advance(pen, previous, character, options.pixels)?;
+                if next > limit {
+                    overflowed = true;
+                    break;
+                }
+                pen = next;
+                previous = Some(character);
+            }
+            if overflowed {
                 if options.overflow == Overflow::Clip {
                     return Ok((&text[..index], None, true));
                 }
@@ -226,12 +237,10 @@ impl Face {
                     return Ok((&text[..split], keep_tail(&text[split + 1..]), false));
                 }
                 if index == 0 {
-                    return Ok(("", keep_tail(&text[character.len_utf8()..]), true));
+                    return Ok(("", keep_tail(&text[cluster.len()..]), true));
                 }
                 return Ok((&text[..index], Some(&text[index..]), false));
             }
-            pen = next;
-            previous = Some(character);
         }
         Ok((text, None, false))
     }
@@ -249,7 +258,12 @@ impl Face {
         let first = output.glyphs.len();
         let mut pen = 0;
         let mut previous = None;
-        let row = row.trim_end_matches(' ');
+        let row_end = row
+            .grapheme_indices(true)
+            .rev()
+            .find(|(_, cluster)| *cluster != " ")
+            .map_or(0, |(index, cluster)| index + cluster.len());
+        let row = &row[..row_end];
         let first_caret = carets.as_ref().map_or(0, |rows| rows.len());
         for (byte, character) in row.char_indices() {
             let (origin, next) = self.advance(pen, previous, character, options.pixels)?;
@@ -321,8 +335,10 @@ fn check_size(pixels: u16) -> Result<(), Error> {
 }
 
 fn keep_tail(tail: &str) -> Option<&str> {
-    let rest = tail.trim_start_matches(' ');
-    (!rest.is_empty()).then_some(rest)
+    let (start, _) = tail
+        .grapheme_indices(true)
+        .find(|(_, cluster)| *cluster != " ")?;
+    Some(&tail[start..])
 }
 
 #[cfg(test)]

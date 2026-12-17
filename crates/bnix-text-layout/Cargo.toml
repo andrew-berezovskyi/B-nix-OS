@@ -6,3 +6,4 @@ publish = false
 
 [dependencies]
 fontdue = { version = "=0.9.3", default-features = false, features = ["hashbrown"] }
+unicode-segmentation = "=1.13.3"
