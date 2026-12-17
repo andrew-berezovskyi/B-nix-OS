@@ -83,9 +83,7 @@ pub struct Scene {
 
 impl Scene {
     pub fn new(output: Layout, background: [u8; 3]) -> Result<Self, SceneError> {
-        if output.width > i32::MAX as u32 || output.height > i32::MAX as u32 {
-            return Err(SceneError::OutputGeometry);
-        }
+        checked_extent(output)?;
         let mut scene = Self {
             stack: WindowStack::new(output),
             background,
@@ -98,6 +96,26 @@ impl Scene {
 
     pub fn windows(&mut self) -> &mut WindowStack {
         &mut self.stack
+    }
+
+    /// Replace the active output geometry and its output-specific chrome.
+    ///
+    /// A successful change dirties the complete new output. Window identity,
+    /// focus, frame size, placement and pending resize offers survive. The
+    /// caller can submit new window placements independently after switching.
+    /// A rejected output or shell leaves the old scene available to repaint.
+    pub fn reconfigure_output(
+        &mut self,
+        output: Layout,
+        shell: Option<shell::Shell>,
+        cursor: Option<Cursor>,
+    ) -> Result<(), SceneError> {
+        let extent = checked_extent(output)?;
+        validate_shell_extent(shell.as_ref(), extent)?;
+        self.stack.replace_output(output);
+        self.shell = shell;
+        self.cursor = cursor;
+        Ok(())
     }
 
     /// Use when the output contents have been discarded or replaced.
@@ -115,12 +133,7 @@ impl Scene {
     /// Install or remove shell chrome and invalidate its old and new regions.
     /// Reapply the shell state when its caller-supplied artwork changes.
     pub fn set_shell(&mut self, shell: Option<shell::Shell>) -> Result<(), SceneError> {
-        if let Some(shell) = &shell {
-            let panel = shell.layout().panel();
-            if (panel.width, shell.layout().output_height()) != self.stack.output_extent() {
-                return Err(SceneError::Shell(shell::Error::OutputGeometry));
-            }
-        }
+        validate_shell_extent(shell.as_ref(), self.stack.output_extent())?;
         for chrome in [self.shell.as_ref(), shell.as_ref()].into_iter().flatten() {
             for area in chrome.chrome() {
                 self.stack.invalidate_rect(area);
@@ -303,6 +316,25 @@ impl Scene {
         self.stack.clear_damage();
         Ok(())
     }
+}
+
+fn checked_extent(output: Layout) -> Result<(u32, u32), SceneError> {
+    if output.width > i32::MAX as u32 || output.height > i32::MAX as u32 {
+        return Err(SceneError::OutputGeometry);
+    }
+    Ok((output.width, output.height))
+}
+
+fn validate_shell_extent(
+    shell: Option<&shell::Shell>,
+    extent: (u32, u32),
+) -> Result<(), SceneError> {
+    if let Some(shell) = shell
+        && (shell.layout().panel().width, shell.layout().output_height()) != extent
+    {
+        return Err(SceneError::Shell(shell::Error::OutputGeometry));
+    }
+    Ok(())
 }
 
 /// Translate a complete damage region into the covering source's coordinates.
