@@ -474,6 +474,7 @@ impl Session {
         }
         if self.overlay != previous_overlay {
             self.overlay_map.clear();
+            self.action_maps[App::Monitor.offset()].clear();
             self.overlay_focus = (self.overlay == Some(Overlay::WorkspaceName))
                 .then_some(Command::EditWorkspaceName);
             if self.overlay != Some(Overlay::WorkspaceName) {
@@ -607,7 +608,7 @@ impl Session {
                 Some(window_chrome::Control::Close) => {
                     self.scene.windows().close(id).map_err(failure)?;
                     self.windows[app.offset()] = None;
-                    if app == App::Files {
+                    if matches!(app, App::Files | App::Monitor) {
                         self.action_maps[app.offset()].clear();
                     }
                     if app == App::Editor {

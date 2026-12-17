@@ -7,6 +7,7 @@ use bnix_ui_theme::tokens;
 use super::{Ui, t};
 
 const SAMPLES: usize = 3;
+const FIRST_ROW_ACTION: u8 = 16;
 
 struct Sample {
     pid: u32,
@@ -68,6 +69,7 @@ fn sample_bytes(previous: bool) -> Vec<u8> {
 pub(super) struct Monitor {
     view: View<SAMPLES>,
     sort: Sort,
+    painted_rows: [Option<Identity>; SAMPLES],
 }
 
 impl Monitor {
@@ -84,6 +86,7 @@ impl Monitor {
         Ok(Self {
             view,
             sort: Sort::Pid,
+            painted_rows: [None; SAMPLES],
         })
     }
 
@@ -93,15 +96,21 @@ impl Monitor {
                 self.sort =
                     [Sort::Pid, Sort::CpuUsage, Sort::ResidentBytes][usize::from(action - 1)];
                 self.view.sort(self.sort);
+                self.painted_rows.fill(None);
             }
-            11 | 23 | 37 => {
-                let identity = self
+            FIRST_ROW_ACTION.. => {
+                let index = usize::from(action - FIRST_ROW_ACTION);
+                let Some(&Some(painted)) = self.painted_rows.get(index) else {
+                    return;
+                };
+                if self
                     .view
                     .rows()
-                    .find(|row| row.process.pid.get() == u32::from(action))
-                    .map(|row| Identity::from(row.process));
-                if let Some(identity) = identity {
-                    self.view.select(identity);
+                    .nth(index)
+                    .map(|row| Identity::from(row.process))
+                    == Some(painted)
+                {
+                    self.view.select(painted);
                 }
             }
             _ => {}
@@ -133,7 +142,9 @@ impl Monitor {
         }
     }
 
-    pub(super) fn draw(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
+    pub(super) fn draw(&mut self, ui: &mut Ui<'_, '_>) -> crate::Result {
+        self.painted_rows.fill(None);
+        let mut painted = [None; SAMPLES];
         let theme = ui.theme();
         let uk = ui.locale_uk();
         ui.text(
@@ -177,6 +188,7 @@ impl Monitor {
             theme.secondary_text,
         )?;
         for (index, row) in self.view.rows().enumerate() {
+            let identity = Identity::from(row.process);
             let y = 118 + index as u32 * 40;
             let cpu = row.cpu_basis_points.map_or_else(
                 || t(uk, "N/A", "\u{41d}\u{435}\u{43c}\u{430}\u{454}").into(),
@@ -191,16 +203,18 @@ impl Monitor {
                 20,
                 y,
                 102,
-                row.process.pid.get() as u8,
-                self.view.selected() == Some(row.process.into()),
+                FIRST_ROW_ACTION + index as u8,
+                self.view.selected() == Some(identity),
             )?;
             ui.text(&cpu, 153, y + 7, 69, tokens::CODE, theme.text)?;
             ui.text(&resident, 258, y + 7, 70, tokens::CODE, theme.text)?;
+            painted[index] = Some(identity);
         }
         ui.text(
             t(uk, "Up / Down to select a sample", "\u{421}\u{442}\u{440}\u{456}\u{43b}\u{43a}\u{438} \u{432}\u{433}\u{43e}\u{440}\u{443} \u{456} \u{432}\u{43d}\u{438}\u{437} \u{43f}\u{435}\u{440}\u{435}\u{43c}\u{438}\u{43a}\u{430}\u{44e}\u{442}\u{44c} \u{437}\u{440}\u{430}\u{437}\u{43e}\u{43a}"),
             20, 249, 300, tokens::CAPTION, theme.secondary_text,
         )?;
+        self.painted_rows = painted;
         Ok(())
     }
 }
@@ -212,7 +226,8 @@ mod tests {
     #[test]
     fn sorts_available_sample_metrics_and_retains_raw_identity() {
         let mut monitor = Monitor::new().unwrap();
-        monitor.activate(23);
+        let selected = monitor.view.rows().nth(1).unwrap().process.into();
+        monitor.view.select(selected);
         monitor.activate(2);
         let mut cpu = monitor.view.rows();
         let first = cpu.next().unwrap();
@@ -314,6 +329,110 @@ mod tests {
         assert_eq!(selected.pid.get(), 37);
         renderer.frame(&mut session)?;
         assert_eq!(session.apps.monitor.view.selected(), Some(selected));
+        Ok(())
+    }
+    #[test]
+    fn rendered_monitor_actions_reject_stale_rows_and_follow_the_new_paint() -> crate::Result {
+        use crate::desktop_preview::live::{
+            App, Command, Event, Overlay, Session, paint::Renderer,
+        };
+        use bnix_ui_theme::Mode;
+
+        fn point(session: &mut Session, action: u8) -> (u32, u32) {
+            let id = session.windows[App::Monitor.offset()].unwrap().id;
+            let window = session
+                .scene
+                .windows()
+                .windows()
+                .iter()
+                .find(|window| window.id == id)
+                .unwrap()
+                .bounds;
+            let action = session.action_maps[App::Monitor.offset()]
+                .iter()
+                .find(|target| target.action == action)
+                .unwrap()
+                .bounds;
+            (
+                (window.x + action.x + 8) as u32,
+                (window.y + action.y + 8) as u32,
+            )
+        }
+
+        let mut session = Session::new(Mode::Light, false)?;
+        let mut renderer = Renderer::new()?;
+        session.launch(App::Monitor)?;
+        renderer.frame(&mut session)?;
+        let (first_x, first_y) = point(&mut session, FIRST_ROW_ACTION);
+        let (sort_x, sort_y) = point(&mut session, 2);
+        session.event(Event::Down(sort_x, sort_y))?;
+        session.event(Event::Down(first_x, first_y))?;
+        assert_eq!(session.apps.monitor.view.selected(), None);
+
+        renderer.frame(&mut session)?;
+        session.event(Event::Down(first_x, first_y))?;
+        assert_eq!(session.apps.monitor.view.selected().unwrap().pid.get(), 23);
+        let mut current = sample_bytes(false);
+        let generation_offset = 24 + 32 + 8;
+        current[generation_offset..generation_offset + 8].copy_from_slice(&2_u64.to_le_bytes());
+        let wide_pid_offset = 24 + 2 * 32;
+        current[wide_pid_offset..wide_pid_offset + 4].copy_from_slice(&267_u32.to_le_bytes());
+        let previous = sample_bytes(true);
+        session
+            .apps
+            .monitor
+            .view
+            .refresh(
+                &Snapshot::decode(&current).unwrap(),
+                Some(&Snapshot::decode(&previous).unwrap()),
+                Sort::Pid,
+            )
+            .unwrap();
+        let (second_x, second_y) = point(&mut session, FIRST_ROW_ACTION + 1);
+        session.event(Event::Down(first_x, first_y))?;
+        session.event(Event::Down(second_x, second_y))?;
+        assert_eq!(session.apps.monitor.view.selected(), None);
+
+        renderer.frame(&mut session)?;
+        session.event(Event::Down(second_x, second_y))?;
+        let updated = session.apps.monitor.view.selected().unwrap();
+        assert_eq!(updated.pid.get(), 23);
+        assert_eq!(updated.generation.get(), 2);
+
+        let (wide_x, wide_y) = point(&mut session, FIRST_ROW_ACTION + 2);
+        for overlay in [Overlay::Controls, Overlay::Lock] {
+            session.command(Command::Overlay(overlay))?;
+            renderer.frame(&mut session)?;
+            session.event(Event::Down(wide_x, wide_y))?;
+            session.command(Command::Dismiss)?;
+            session.event(Event::Down(wide_x, wide_y))?;
+            assert_eq!(session.apps.monitor.view.selected(), Some(updated));
+        }
+        renderer.frame(&mut session)?;
+        session.event(Event::Down(wide_x, wide_y))?;
+        assert_eq!(session.apps.monitor.view.selected().unwrap().pid.get(), 267);
+        Ok(())
+    }
+
+    #[test]
+    fn painted_identity_rejects_pid_reuse_even_when_row_index_does_not_change() -> crate::Result {
+        let mut monitor = Monitor::new()?;
+        // Model the exact row token from the current paint, independent of any
+        // later order or identity in the refreshed sample.
+        let identity = Identity::from(monitor.view.rows().nth(1).unwrap().process);
+        monitor.painted_rows[1] = Some(identity);
+        let mut current = sample_bytes(false);
+        let generation_offset = 24 + 32 + 8;
+        current[generation_offset..generation_offset + 8].copy_from_slice(&2_u64.to_le_bytes());
+        monitor
+            .view
+            .refresh(&Snapshot::decode(&current).unwrap(), None, Sort::Pid)
+            .unwrap();
+        let replacement = Identity::from(monitor.view.rows().nth(1).unwrap().process);
+        assert_eq!(replacement.pid, identity.pid);
+        assert_ne!(replacement.generation, identity.generation);
+        monitor.activate(FIRST_ROW_ACTION + 1);
+        assert_eq!(monitor.view.selected(), None);
         Ok(())
     }
 }
