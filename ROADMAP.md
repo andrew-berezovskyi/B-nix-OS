@@ -25,8 +25,9 @@ The current QEMU baseline independently verifies read-only UEFI boot from
 prepared GPT/FAT32 media and Silver Birch Toolkit pixel checks inside a
 guest process. Native desktop presentation, installer execution and
 application launch from an installed package remain acceptance gates.
-The package track verifies signed local catalogue activation and durable
-checkpoint comparisons while native services are being prepared.
+The package track verifies signed local catalogue activation, durable
+checkpoint comparisons, local archive admission and versioned update reports.
+Installation and authenticated state changes remain native service gates.
 
 [Status and evidence](docs/STATUS.md) · [Acceptance criteria](docs/SPEC.md)
 
