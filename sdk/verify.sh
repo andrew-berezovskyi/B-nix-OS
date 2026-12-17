@@ -57,6 +57,18 @@ if ! grep -Fq 'ELF: Header' "$run/malformed-elf.log"; then
     exit 1
 fi
 
+cp -R -- "$run/cli" "$run/extra-cli"
+printf 'unlisted file\n' >"$run/extra-cli/bin/unlisted"
+if cargo run --locked --offline --manifest-path "$cli_manifest" --target-dir "$target/cli-cargo" \
+    --example verify-stage -- "$run/extra-cli" >"$run/extra-entry.log" 2>&1; then
+    printf 'The CLI verifier accepted an unlisted entry. See %s\n' "$run/extra-entry.log" >&2
+    exit 1
+fi
+if ! grep -Fq 'unexpected entry in SDK staging directory' "$run/extra-entry.log"; then
+    cat -- "$run/extra-entry.log" >&2
+    exit 1
+fi
+
 ui_manifest="$sdk/ui-components/Cargo.toml"
 ui_target="$target/ui-cargo"
 {
@@ -85,6 +97,7 @@ ui_target="$target/ui-cargo"
         printf 'The stage verifier also accepted the validated executable at a renamed manifest entry.\n'
         printf 'Tamper check passed. The existing verifier rejected a same-size payload with an altered byte.\n'
         printf 'ELF header check rejected the malformed executable after package digest verification.\n'
+        printf 'Stage inventory rejected an unlisted payload file.\n'
         printf 'Shared-renderer PPM files passed the header and size checks at 392 x 128 for all three themes.\n'
         printf 'Toolkit reference-pixel regression passed.\n'
         printf 'Scope: local package and ELF validation and host rendering. Guest installation and launch are pending.\n'

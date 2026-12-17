@@ -31,7 +31,7 @@ Run these commands from the repository root. Each staging run creates a new dire
 
 ## Adapt the template
 
-Start with `rust-cli/src/main.rs` for application code and `rust-cli/package-header.tsv` for metadata. The standalone Cargo workspace uses relative paths to the checkout's B-nix crates. To rename the executable, update the binary name in the Cargo manifest, linker directives and staging script, then update the package entry path. The verifier uses the launch entry from the parsed M7 manifest and validates the matching single ELF payload in the local staging directory.
+Start with `rust-cli/src/main.rs` for application code and `rust-cli/package-header.tsv` for metadata. The standalone Cargo workspace uses relative paths to the checkout's B-nix crates. To rename the executable, update the binary name in the Cargo manifest, linker directives and staging script, then update the package entry path. The verifier uses the launch entry from the parsed M7 manifest. Keep the staging tree under your control during verification. It accepts only the manifest, the single declared regular ELF file and its containing directories.
 
 The template uses only `write_console` and `exit` from the current [native ABI](../docs/ABI.md). It writes a short message to the bootstrap console, exits with 0 on success, and returns 1 for a console error or 2 on panic. Those are application exit codes. The current loader supplies a native entry stack and expects a fixed x86-64 executable without dynamic linking or TLS. Treat repository revision changes as potential ABI and runtime compatibility changes.
 

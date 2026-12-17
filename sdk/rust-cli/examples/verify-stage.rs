@@ -1,5 +1,6 @@
 use std::{
     error::Error,
+    ffi::OsStr,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -20,6 +21,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("usage: verify-stage STAGING_DIRECTORY".into());
     }
     let directory = PathBuf::from(directory);
+    require_directory(&directory)?;
     let metadata = read_bounded(
         &directory.join("manifest.tsv"),
         bnix_package::MAX_BYTES as u64,
@@ -32,6 +34,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("expected a single executable payload matching the launch entry".into());
     }
 
+    validate_tree(&directory, entry)?;
     let payload = read_bounded(&directory.join(entry), file.bytes)?;
     if file.bytes != payload.len() as u64 {
         return Err("manifest and payload lengths differ".into());
@@ -62,8 +65,32 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn require_directory(path: &Path) -> Result<(), Box<dyn Error>> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err("expected a regular staging directory".into());
+    }
+    Ok(())
+}
+
+/// Validate the closed tree produced by the single-executable template.
+/// The caller owns the local staging directory throughout verification.
+fn validate_tree(directory: &Path, entry: &str) -> Result<(), Box<dyn Error>> {
+    let mut parent = directory.to_path_buf();
+    for (depth, component) in entry.split('/').enumerate() {
+        require_directory(&parent)?;
+        for child in parent.read_dir()? {
+            let name = child?.file_name();
+            if name != OsStr::new(component) && !(depth == 0 && name == "manifest.tsv") {
+                return Err("unexpected entry in SDK staging directory".into());
+            }
+        }
+        parent.push(component);
+    }
+    Ok(())
+}
+
 fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, Box<dyn Error>> {
-    if !fs::metadata(path)?.is_file() {
+    if !fs::symlink_metadata(path)?.is_file() {
         return Err("expected a regular staging file".into());
     }
     let mut bytes = Vec::new();
