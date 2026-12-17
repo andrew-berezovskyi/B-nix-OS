@@ -284,3 +284,61 @@ fn encodes_and_decodes_the_public_v1_test_vector() {
         Err(Error::InvalidValidity)
     );
 }
+
+#[test]
+fn retained_snapshot_requires_current_exact_checkpoint_for_each_use() {
+    let bytes = encoded(8, 100, 130);
+    let mut active = prepare(&bytes, 110, Baseline::Bootstrap)
+        .unwrap()
+        .activate(110, |_, _| true)
+        .unwrap();
+    let checkpoint = active.checkpoint();
+    let target = crate::installed_graph::Target {
+        architecture: crate::Architecture::X86_64,
+        scope: crate::Scope::User,
+        os: crate::Version(1, 0, 0),
+    };
+    assert_eq!(
+        active.with_snapshot(110, Some(checkpoint), |snapshot| {
+            assert!(snapshot.session(&[], target, Channel::Stable).is_ok());
+            snapshot.session(&[], target, Channel::Beta).err()
+                == Some(crate::catalog_snapshot::Error::WrongCoverageChannel)
+        }),
+        Ok(true),
+    );
+    for current in [
+        None,
+        statement(&encoded(9, 101, 131)),
+        Some(Checkpoint {
+            index_sha256: [0x11; 32],
+            ..checkpoint
+        }),
+    ] {
+        assert_eq!(
+            active.with_snapshot(111, current, |_| panic!("checkpoint changed")),
+            Err::<(), _>(Error::CheckpointChanged)
+        );
+    }
+}
+
+#[test]
+fn retained_snapshot_cannot_be_reused_after_expiry_age_or_clock_regression() {
+    let bytes = encoded(1, 100, 130);
+    let mut active = prepare(&bytes, 110, Baseline::Bootstrap)
+        .unwrap()
+        .activate(110, |_, _| true)
+        .unwrap();
+    let checkpoint = Some(active.checkpoint());
+    assert_eq!(active.with_snapshot(120, checkpoint, |_| 42), Ok(42));
+    for (now, expected) in [
+        (119, Error::ClockRegression),
+        (121, Error::TooOld),
+        (120, Error::ClockRegression),
+        (130, Error::Expired),
+    ] {
+        assert_eq!(
+            active.with_snapshot(now, checkpoint, |_| panic!("freshness check failed")),
+            Err::<(), _>(expected)
+        );
+    }
+}
