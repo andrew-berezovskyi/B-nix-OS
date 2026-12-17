@@ -4,6 +4,8 @@ use bnix_render::{Rect, SurfaceMut};
 
 use crate::{Color, ColorPair, Theme, tokens};
 
+pub mod range;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Interaction {
     #[default]
