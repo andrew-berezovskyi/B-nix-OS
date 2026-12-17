@@ -5,6 +5,8 @@
 
 use core::num::NonZeroU64;
 
+pub mod layout;
+
 /// The toolkit assigns a fresh identity whenever it recreates a widget.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WidgetId(pub NonZeroU64);
