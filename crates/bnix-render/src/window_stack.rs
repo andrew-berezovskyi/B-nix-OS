@@ -63,6 +63,7 @@ pub enum StackError {
     EmptyBounds,
     Unknown,
     Hidden,
+    ModalActive,
     NotPointerTarget,
     CaptureBusy,
     NoCapture,
@@ -81,6 +82,7 @@ pub struct Window {
     pub bounds: Rect,
     pub visible: bool,
     owner: Option<ClientId>,
+    modal_parent: Option<WindowId>,
     pending_resize: Option<ResizeTicket>,
 }
 
@@ -118,6 +120,7 @@ impl WindowStack {
             },
             visible: false,
             owner: None,
+            modal_parent: None,
             pending_resize: None,
         };
         Self {
@@ -280,7 +283,36 @@ impl WindowStack {
 
     pub fn insert_owned(&mut self, client: ClientId, bounds: Rect) -> Result<WindowId, StackError> {
         self.client_slot(client)?;
-        self.insert_window(Some(client), bounds)
+        self.insert_window(Some(client), None, bounds)
+    }
+
+    /// Create one visible modal child for a visible window of the same client.
+    /// A fresh identity and an existing parent keep the modal graph acyclic.
+    /// The caller owns user authorization to open the dialog and its geometry.
+    pub fn insert_modal(
+        &mut self,
+        client: ClientId,
+        parent: WindowId,
+        bounds: Rect,
+    ) -> Result<WindowId, StackError> {
+        self.authorize(client, parent)?;
+        let parent_index = self.index(parent)?;
+        if !self.windows[parent_index].visible {
+            return Err(StackError::Hidden);
+        }
+        if self.modal_child(parent).is_some() {
+            return Err(StackError::ModalActive);
+        }
+        let id = self.insert_window(Some(client), Some(parent), bounds)?;
+        self.cancel_capture_for(parent);
+        if self.focused == Some(parent) {
+            self.set_focus(Some(id));
+        } else {
+            // Opening a background dialog preserves the relative order of
+            // every unrelated window, including applications above its parent.
+            self.windows[parent_index + 1..self.count].rotate_right(1);
+        }
+        Ok(id)
     }
 
     fn client_slot(&self, client: ClientId) -> Result<usize, StackError> {
@@ -292,12 +324,13 @@ impl WindowStack {
 
     /// Insert a compositor-owned window with no client authority.
     pub fn insert(&mut self, bounds: Rect) -> Result<WindowId, StackError> {
-        self.insert_window(None, bounds)
+        self.insert_window(None, None, bounds)
     }
 
     fn insert_window(
         &mut self,
         owner: Option<ClientId>,
+        modal_parent: Option<WindowId>,
         bounds: Rect,
     ) -> Result<WindowId, StackError> {
         if self.count == MAX_WINDOWS {
@@ -316,6 +349,7 @@ impl WindowStack {
             bounds,
             visible: true,
             owner,
+            modal_parent,
             pending_resize: None,
         };
         self.count += 1;
@@ -326,12 +360,21 @@ impl WindowStack {
         Ok(id)
     }
 
-    /// Raise a visible window and select it for keyboard focus.
-    pub fn focus(&mut self, id: WindowId) -> Result<(), StackError> {
-        let index = self.index(id)?;
-        if !self.windows[index].visible {
+    /// Resolve a visible focus request to the deepest modal in that chain.
+    pub fn focus_target(&self, mut id: WindowId) -> Result<WindowId, StackError> {
+        if !self.windows[self.index(id)?].visible {
             return Err(StackError::Hidden);
         }
+        while let Some(child) = self.modal_child(id) {
+            id = child;
+        }
+        Ok(id)
+    }
+
+    /// Raise a visible window or its active modal and give it keyboard focus.
+    pub fn focus(&mut self, id: WindowId) -> Result<(), StackError> {
+        let id = self.focus_target(id)?;
+        let index = self.index(id)?;
         if index + 1 != self.count {
             self.damage.mark(self.windows[index].bounds);
             self.windows[index..self.count].rotate_left(1);
@@ -435,8 +478,14 @@ impl WindowStack {
         Ok(())
     }
 
+    /// Unwind a live modal chain before hiding any window in it.
     pub fn set_visible(&mut self, id: WindowId, visible: bool) -> Result<(), StackError> {
         let index = self.index(id)?;
+        if !visible
+            && (self.windows[index].modal_parent.is_some() || self.modal_child(id).is_some())
+        {
+            return Err(StackError::ModalActive);
+        }
         let window = &mut self.windows[index];
         if window.visible == visible {
             return Ok(());
@@ -452,14 +501,23 @@ impl WindowStack {
         Ok(())
     }
 
+    /// Close from the leaf of a modal chain to preserve any open dialog.
     pub fn close(&mut self, id: WindowId) -> Result<(), StackError> {
         let index = self.index(id)?;
-        self.mark_visible(self.windows[index]);
+        if self.modal_child(id).is_some() {
+            return Err(StackError::ModalActive);
+        }
+        let window = self.windows[index];
+        self.mark_visible(window);
         self.windows.copy_within(index + 1..self.count, index);
         self.cancel_capture_for(id);
         self.count -= 1;
         if self.focused == Some(id) {
-            self.restore_focus();
+            if let Some(parent) = window.modal_parent {
+                self.focus(parent)?;
+            } else {
+                self.restore_focus();
+            }
         }
         Ok(())
     }
@@ -476,7 +534,7 @@ impl WindowStack {
         if self.capture.is_some() {
             return Err(StackError::CaptureBusy);
         }
-        if self.hit_test(press.0, press.1) != Some(window) {
+        if self.hit_test(press.0, press.1) != Some(window) || self.modal_child(window).is_some() {
             return Err(StackError::NotPointerTarget);
         }
         self.capture = Some(window);
@@ -502,7 +560,8 @@ impl WindowStack {
     }
 
     /// Route by capture first, then by current output hit. Captured points
-    /// may lie outside the output or window and remain signed.
+    /// may lie outside the output or window and remain signed. A topmost hit
+    /// on a blocked parent does not deliver input or fall through.
     pub fn pointer_target(&self, x: i32, y: i32) -> Result<Option<PointerTarget>, StackError> {
         let target = self
             .capture
@@ -510,6 +569,9 @@ impl WindowStack {
         let Some(id) = target else {
             return Ok(None);
         };
+        if self.modal_child(id).is_some() {
+            return Ok(None);
+        }
         let window = self.windows[self.index(id)?];
         let Some(client) = window.owner else {
             return Ok(None);
@@ -553,6 +615,13 @@ impl WindowStack {
                 && y < bounds.y + bounds.height)
                 .then_some(window.id)
         })
+    }
+
+    fn modal_child(&self, parent: WindowId) -> Option<WindowId> {
+        self.windows()
+            .iter()
+            .find(|window| window.modal_parent == Some(parent))
+            .map(|window| window.id)
     }
 
     fn index(&self, id: WindowId) -> Result<usize, StackError> {

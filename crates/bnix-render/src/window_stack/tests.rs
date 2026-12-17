@@ -701,3 +701,106 @@ fn window_local_damage_inherits_the_output_tracker_fallback() {
         }]
     );
 }
+
+#[test]
+fn modal_blocks_only_parent_hits_and_restores_parent_after_nested_close() {
+    let mut stack = stack();
+    let first = stack.connect_client().unwrap();
+    let second = stack.connect_client().unwrap();
+    let underneath = stack.insert_owned(second, rect(0, 0, 8, 8)).unwrap();
+    let parent = stack.insert_owned(first, rect(0, 0, 8, 8)).unwrap();
+    let other = stack.insert_owned(second, rect(12, 0, 6, 8)).unwrap();
+    stack.focus(parent).unwrap();
+    stack.capture_pointer(first, parent, (0, 0)).unwrap();
+    let modal = stack.insert_modal(first, parent, rect(3, 3, 4, 4)).unwrap();
+    assert_eq!(stack.focused(), Some(modal));
+    assert_eq!(
+        stack.release_pointer(first, parent),
+        Err(StackError::NoCapture)
+    );
+    assert_eq!(stack.hit_test(0, 0), Some(parent));
+    assert_eq!(stack.pointer_target(0, 0), Ok(None));
+    assert_eq!(
+        stack.capture_pointer(first, parent, (0, 0)),
+        Err(StackError::NotPointerTarget)
+    );
+    assert_eq!(stack.pointer_target(3, 3).unwrap().unwrap().window, modal);
+    assert_eq!(stack.pointer_target(13, 2).unwrap().unwrap().window, other);
+
+    stack.focus(other).unwrap();
+    stack.capture_pointer(second, other, (13, 2)).unwrap();
+    let nested = stack.insert_modal(first, modal, rect(4, 4, 12, 2)).unwrap();
+    assert_eq!(stack.focused(), Some(other));
+    assert_eq!(stack.pointer_target(0, 0).unwrap().unwrap().window, other);
+    stack.release_pointer(second, other).unwrap();
+    assert_eq!(stack.pointer_target(13, 4).unwrap().unwrap().window, other);
+    assert_eq!(stack.pointer_target(3, 3), Ok(None));
+    assert_eq!(stack.pointer_target(4, 4).unwrap().unwrap().window, nested);
+    assert_eq!(stack.focus_target(parent), Ok(nested));
+
+    stack.focus(parent).unwrap();
+    assert_eq!(stack.focused(), Some(nested));
+    stack.close(nested).unwrap();
+    assert_eq!(stack.focused(), Some(modal));
+    stack.close(modal).unwrap();
+    assert_eq!(stack.focused(), Some(parent));
+    assert_eq!(stack.pointer_target(0, 0).unwrap().unwrap().window, parent);
+    assert_eq!(stack.authorize(second, underneath), Ok(()));
+}
+
+#[test]
+fn invalid_modal_operations_are_atomic_and_disconnect_reclaims_the_owned_chain() {
+    let mut stack = stack();
+    let owner = stack.connect_client().unwrap();
+    let sibling = stack.connect_client().unwrap();
+    let parent = stack.insert_owned(owner, rect(1, 1, 8, 8)).unwrap();
+    let untouched = stack.insert_owned(sibling, rect(12, 1, 6, 6)).unwrap();
+    let box_bounds = rect(3, 3, 4, 4);
+    stack.set_visible(parent, false).unwrap();
+    assert_eq!(
+        stack.insert_modal(owner, parent, box_bounds),
+        Err(StackError::Hidden)
+    );
+    stack.set_visible(parent, true).unwrap();
+    assert_eq!(
+        stack.insert_modal(sibling, parent, box_bounds),
+        Err(StackError::ForeignWindow)
+    );
+    let modal = stack.insert_modal(owner, parent, box_bounds).unwrap();
+    let nested = stack.insert_modal(owner, modal, rect(4, 4, 2, 2)).unwrap();
+    stack.focus(parent).unwrap();
+    stack.clear_damage();
+
+    assert_eq!(
+        stack.insert_modal(owner, parent, box_bounds),
+        Err(StackError::ModalActive)
+    );
+    assert_eq!(stack.close(parent), Err(StackError::ModalActive));
+    assert_eq!(
+        stack.set_visible(parent, false),
+        Err(StackError::ModalActive)
+    );
+    assert_eq!(
+        stack.set_visible(nested, false),
+        Err(StackError::ModalActive)
+    );
+    assert_eq!(stack.focused(), Some(nested));
+    assert!(stack.damage().is_empty());
+
+    stack.capture_pointer(owner, nested, (4, 4)).unwrap();
+    assert_eq!(stack.disconnect_client(owner), Ok(3));
+    assert_eq!(stack.focused(), Some(untouched));
+    assert_eq!(stack.focus_target(parent), Err(StackError::Unknown));
+    assert_eq!(stack.focus_target(nested), Err(StackError::Unknown));
+    assert_eq!(
+        stack.insert_modal(owner, parent, box_bounds),
+        Err(StackError::UnknownClient)
+    );
+    let replacement = stack.connect_client().unwrap();
+    let new_parent = stack.insert_owned(replacement, rect(1, 1, 8, 8)).unwrap();
+    assert_eq!(stack.focus_target(new_parent), Ok(new_parent));
+    assert_eq!(
+        stack.pointer_target(4, 4).unwrap().unwrap().window,
+        new_parent
+    );
+}
