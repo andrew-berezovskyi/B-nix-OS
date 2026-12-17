@@ -23,6 +23,7 @@ pub enum Error {
     UnknownWindow,
     TrackedWindow,
     ModalWindow,
+    InvalidMinimizedRoots,
     UnavailableFocus,
 }
 
@@ -124,6 +125,62 @@ impl Workspaces {
     pub fn select(&mut self, workspace: WorkspaceId) -> Result<(), Error> {
         self.active = self.index(workspace)?;
         Ok(())
+    }
+
+    /// Select and display a workspace in one compositor operation. The caller
+    /// supplies the destination's minimized top-level windows. Other tracked
+    /// families are hidden. The operation leaves untracked visibility alone.
+    ///
+    /// Invalid destination, stale membership or invalid minimized roots leave
+    /// selection, focus and scene damage unchanged. Callers may prune closed
+    /// members before retrying. The return value is the destination's chosen
+    /// keyboard target, if any. Untracked focus can remain on an empty workspace.
+    pub fn activate_workspace(
+        &mut self,
+        stack: &mut WindowStack,
+        destination: WorkspaceId,
+        minimized_roots: &[WindowId],
+    ) -> Result<Option<WindowId>, Error> {
+        let index = self.index(destination)?;
+        if minimized_roots.len() > MAX_WINDOWS
+            || minimized_roots.iter().enumerate().any(|(index, root)| {
+                !self.contains_root(*root, destination) || minimized_roots[..index].contains(root)
+            })
+        {
+            return Err(Error::InvalidMinimizedRoots);
+        }
+        for member in self.members.iter().flatten() {
+            if stack
+                .focus_root(member.window)
+                .map_err(|_| Error::UnknownWindow)?
+                != member.window
+            {
+                return Err(Error::ModalWindow);
+            }
+        }
+
+        if let Some(root) = stack.focused_root()
+            && self.contains_root(root, self.active())
+        {
+            self.workspaces[self.active].remembered = Some(root);
+        }
+        for member in self.members.iter().flatten() {
+            let visible =
+                member.workspace == destination && !minimized_roots.contains(&member.window);
+            // Preflight checked every root. Visibility changes cannot alter
+            // identities or membership while this operation owns the stack.
+            stack
+                .set_family_visible(member.window, visible)
+                .expect("validated live root");
+        }
+        self.active = index;
+        let target = self
+            .preferred_focus(stack, destination)
+            .expect("validated workspace");
+        if let Some(target) = target {
+            stack.focus(target).expect("visible focus target");
+        }
+        Ok(target)
     }
 
     pub fn cycle(&mut self, direction: Direction) -> WorkspaceId {
