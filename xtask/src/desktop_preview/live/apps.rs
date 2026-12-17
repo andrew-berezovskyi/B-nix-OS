@@ -850,6 +850,14 @@ impl Apps {
         }
     }
 
+    pub(super) fn begin_editor_find(&mut self) {
+        self.editor.activate(5);
+    }
+
+    pub(super) fn editor_key(&mut self, event: Event<'_>) -> bool {
+        self.editor.key(event)
+    }
+
     pub(super) fn terminal_key(&mut self, event: Event<'_>) {
         match event {
             Event::Text(text) => self.text(App::Terminal, text),
