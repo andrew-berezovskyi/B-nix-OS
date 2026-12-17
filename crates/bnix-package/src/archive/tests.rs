@@ -117,3 +117,91 @@ fn rejects_unknown_header_and_invalid_manifest_boundaries() {
         Some(Error::Manifest(crate::Error::Header))
     );
 }
+
+fn digest_fixture(bytes: &[u8]) -> [u8; 32] {
+    match bytes {
+        b"abc" => [0x77; 32],
+        b"" => [0x11; 32],
+        b"de" => [0x33; 32],
+        _ => [0; 32],
+    }
+}
+
+const STAGED: [StagedFile<'static>; 3] = [
+    StagedFile {
+        path: "bin/reader",
+        bytes: b"abc",
+    },
+    StagedFile {
+        path: "share/empty",
+        bytes: b"",
+    },
+    StagedFile {
+        path: "share/text",
+        bytes: b"de",
+    },
+];
+
+#[test]
+fn encodes_canonical_original_bytes_and_roundtrips_deterministically() {
+    let expected = archive(MANIFEST, b"abcde");
+    let mut output = std::vec![0xaa; expected.len() + 5];
+    let mut repeat = std::vec![0xbb; expected.len()];
+    let length = encode(MANIFEST, &STAGED, &mut output, digest_fixture).unwrap();
+    assert_eq!(length, expected.len());
+    assert_eq!(&output[..length], expected);
+    assert_eq!(&output[length..], &[0xaa; 5]);
+    assert_eq!(
+        encode(MANIFEST, &STAGED, &mut repeat, digest_fixture),
+        Ok(length)
+    );
+    assert_eq!(repeat, expected);
+
+    let read = Archive::parse(&output[..length]).unwrap();
+    assert_eq!(read.original_manifest(), MANIFEST);
+    assert!(read.files().eq(STAGED));
+    assert_eq!(read.manifest().entry, Some("bin/reader"));
+}
+
+#[test]
+fn validation_and_capacity_errors_leave_the_entire_output_untouched() {
+    let expected_length = HEADER_BYTES + MANIFEST.len() + 5;
+    let mut output = std::vec![0xab; expected_length];
+    let mut missing = STAGED;
+    missing[2].path = "share/unexpected";
+    let mut short = STAGED;
+    short[2].bytes = b"d";
+    let mut swapped = STAGED;
+    swapped.swap(0, 1);
+    let mut altered = STAGED;
+    altered[2].bytes = b"dx";
+    for (staged, error) in [
+        (&STAGED[..2], payload::Error::Missing { path: "share/text" }),
+        (&missing[..], payload::Error::Missing { path: "share/text" }),
+        (&short[..], payload::Error::Length { path: "share/text" }),
+        (&swapped[..], payload::Error::Order { path: "bin/reader" }),
+        (&altered[..], payload::Error::Digest { path: "share/text" }),
+    ] {
+        assert_eq!(
+            encode(MANIFEST, staged, &mut output, digest_fixture),
+            Err(EncodeError::Payload(error))
+        );
+        assert!(output.iter().all(|&byte| byte == 0xab));
+    }
+    assert_eq!(
+        encode(b"BNIX-PACKAGE\t2\n", &STAGED, &mut output, digest_fixture),
+        Err(EncodeError::Manifest(crate::Error::Header))
+    );
+    assert_eq!(
+        encode(
+            MANIFEST,
+            &STAGED,
+            &mut output[..expected_length - 1],
+            digest_fixture
+        ),
+        Err(EncodeError::OutputCapacity {
+            needed: expected_length
+        })
+    );
+    assert!(output.iter().all(|&byte| byte == 0xab));
+}

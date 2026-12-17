@@ -1,8 +1,12 @@
-//! Borrow a provisional, uncompressed package archive without opening files.
+//! Read and encode provisional, uncompressed package archives in memory.
 
-use crate::{MAX_BYTES, MAX_PACKAGE_BYTES, Manifest, payload::StagedFile};
+use crate::{
+    MAX_BYTES, MAX_PACKAGE_BYTES, Manifest,
+    payload::{self, StagedFile},
+};
 
 const MAGIC: &[u8; 8] = b"BNIXPKGA";
+const VERSION: u8 = 1;
 const HEADER_BYTES: usize = 13;
 const MAX_ARCHIVE_BYTES: usize = HEADER_BYTES + MAX_BYTES + MAX_PACKAGE_BYTES as usize;
 
@@ -19,6 +23,51 @@ pub enum Error {
     TruncatedPayload { index: usize },
     TrailingBytes,
     StageCapacity { needed: usize },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EncodeError<'a> {
+    Manifest(crate::Error),
+    Payload(payload::Error<'a>),
+    Size,
+    OutputCapacity { needed: usize },
+}
+
+/// Encode the exact original manifest and its canonically ordered staged files.
+/// The caller supplies the trusted SHA-256 provider. On error the entire output
+/// remains untouched. On success only the returned prefix contains the archive.
+pub fn encode<'a>(
+    original_manifest: &'a [u8],
+    staged: &[StagedFile<'a>],
+    output: &mut [u8],
+    sha256: impl FnMut(&[u8]) -> [u8; 32],
+) -> Result<usize, EncodeError<'a>> {
+    let manifest = Manifest::parse(original_manifest).map_err(EncodeError::Manifest)?;
+    let verified = payload::verify(&manifest, staged, sha256).map_err(EncodeError::Payload)?;
+    let manifest_length = u32::try_from(original_manifest.len()).map_err(|_| EncodeError::Size)?;
+    let length = verified
+        .files()
+        .try_fold(HEADER_BYTES + original_manifest.len(), |total, file| {
+            total.checked_add(file.bytes().len())
+        })
+        .filter(|&length| length <= MAX_ARCHIVE_BYTES)
+        .ok_or(EncodeError::Size)?;
+    let frame = output
+        .get_mut(..length)
+        .ok_or(EncodeError::OutputCapacity { needed: length })?;
+
+    let (header, remainder) = frame.split_at_mut(HEADER_BYTES);
+    header[..8].copy_from_slice(MAGIC);
+    header[8] = VERSION;
+    header[9..].copy_from_slice(&manifest_length.to_le_bytes());
+    let (manifest_bytes, mut remaining) = remainder.split_at_mut(original_manifest.len());
+    manifest_bytes.copy_from_slice(original_manifest);
+    for file in verified.files() {
+        let (destination, tail) = remaining.split_at_mut(file.bytes().len());
+        destination.copy_from_slice(file.bytes());
+        remaining = tail;
+    }
+    Ok(length)
 }
 
 #[derive(Debug)]
@@ -42,7 +91,7 @@ impl<'a> Archive<'a> {
         if &header[..8] != MAGIC {
             return Err(Error::Header);
         }
-        if header[8] != 1 {
+        if header[8] != VERSION {
             return Err(Error::Version);
         }
         let manifest_length = u32::from_le_bytes([header[9], header[10], header[11], header[12]]);
