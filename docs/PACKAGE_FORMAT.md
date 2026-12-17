@@ -54,6 +54,16 @@ The resolver takes a catalog sorted by package ID and numeric version, explicit 
 
 A successful plan lists catalog indices in dependency-first order. Each step identifies an install, upgrade, or unchanged installed version. This covers the requested graph. A future service must authenticate the catalog and installed state, evaluate reverse dependencies of other installed packages and cross-package path ownership, and ensure that transactional execution still uses the validated snapshots.
 
+## Offline update selection
+
+The update selector uses a caller-authenticated catalog snapshot of sorted manifests, channel metadata bound to the corresponding entries, and a completeness statement for the selected channel. The catalog is limited to 128 entries. An unavailable catalog has partial coverage. Authentication of the snapshot, its completeness, and its age remains a separate responsibility.
+
+Stable admits Stable releases. Beta admits Stable and Beta releases. Development admits all three channels. Selection considers the installed package ID and version, platform architecture, minimum OS version, and admitted channel. It chooses the highest compatible version strictly newer than the installed version. A partial snapshot can supply an available update, with the result limited to the visible entries.
+
+If no compatible update is available, a newer admitted release blocked by platform requirements yields Blocked. Current requires complete evidence and an exact compatible installed version in the selected channel. Ahead requires complete evidence that compatible catalog versions are all older, with no newer admitted blocked candidate. Missing or incomplete evidence otherwise yields Unknown.
+
+An available selection becomes an offline update plan only after rechecking the installed snapshot and rerunning selection under the current catalog and target policy. Exact dependency resolution then yields ordered actions. All selected dependencies must follow the same channel and target restrictions, and downgrades are refused. The plan covers the requested graph and does not indicate that content has been fetched, installed, activated, or committed. The update service must authenticate content, check reverse dependencies and path ownership, and revalidate state before transactional activation.
+
 ## Verification
 
 Using the pinned toolchain, run `cargo test --locked -p bnix-package`, `cargo clippy --locked -p bnix-package --all-targets -- -D warnings` and `cargo build --locked -p bnix-package --target x86_64-unknown-none`. These checks exercise metadata only. Native package installation and the M7 acceptance matrix remain open.
