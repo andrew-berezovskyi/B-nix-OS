@@ -25,7 +25,7 @@ jobs:
       - name: Install host tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential binutils ca-certificates curl fontconfig ovmf qemu-system-x86 qemu-utils xorriso
+          sudo apt-get install -y --no-install-recommends build-essential binutils ca-certificates curl fontconfig mtools ovmf qemu-system-x86 qemu-utils xorriso
           rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy --target x86_64-unknown-none
       - name: Fetch dependencies from the pinned Cargo lockfile
         run: cargo fetch --locked
@@ -69,6 +69,8 @@ jobs:
           sha256sum target/bnix/normal/{bnix.iso,initramfs.bnix,cargo/x86_64-unknown-none/release/bnix-kernel} > target/bnix/artifact-sha256.txt
           cargo xtask image
           sha256sum -c target/bnix/artifact-sha256.txt
+      - name: Boot the normal image from a disposable UEFI disk without an ISO
+        run: bash tools/qa/uefi-disk-boot.sh target/release/xtask target/bnix/normal/iso target/bnix/uefi-disk-boot
       - name: Rebuild the same commit from a separate source directory
         run: |
           source_dir=$(mktemp -d)

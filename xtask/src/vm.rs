@@ -576,35 +576,38 @@ fn drive(path: &Path, unit: u8, read_only: bool) -> String {
 }
 
 fn qemu(iso: &Path, vars: &Path, memory: u32, cpus: u8, vga: bool, cpu: &str) -> Command {
-    let mut command = Command::new("qemu-system-x86_64");
+    let mut command = qemu_firmware(vars, memory, cpus, vga, cpu);
+    command.arg("-cdrom").arg(iso);
     command
-        .args([
-            "-machine",
-            "q35",
-            "-accel",
-            "tcg",
-            "-cpu",
-            cpu,
-            "-m",
-            &memory.to_string(),
-            "-smp",
-            &cpus.to_string(),
-            "-nic",
-            "none",
-            "-display",
-            "none",
-            "-monitor",
-            "none",
-            "-no-reboot",
-            "-vga",
-            if vga { "std" } else { "none" },
-            "-drive",
-            &drive(&firmware("OVMF_CODE_4M.fd"), 0, true),
-            "-drive",
-            &drive(vars, 1, false),
-            "-cdrom",
-        ])
-        .arg(iso);
+}
+
+fn qemu_firmware(vars: &Path, memory: u32, cpus: u8, vga: bool, cpu: &str) -> Command {
+    let mut command = Command::new("qemu-system-x86_64");
+    command.args([
+        "-machine",
+        "q35",
+        "-accel",
+        "tcg",
+        "-cpu",
+        cpu,
+        "-m",
+        &memory.to_string(),
+        "-smp",
+        &cpus.to_string(),
+        "-nic",
+        "none",
+        "-display",
+        "none",
+        "-monitor",
+        "none",
+        "-no-reboot",
+        "-vga",
+        if vga { "std" } else { "none" },
+        "-drive",
+        &drive(&firmware("OVMF_CODE_4M.fd"), 0, true),
+        "-drive",
+        &drive(vars, 1, false),
+    ]);
     command
 }
 

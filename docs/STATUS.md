@@ -14,7 +14,7 @@ The current owner-directed cycle prioritizes native-ready M5 components and adva
 | M5 | IN PROGRESS | Software composition supports bounded window damage, buffer shutdown and transactional output replacement. Rust app tests exercise Editor search, Terminal input and Settings window controls. Native display, input and compositor acceptance remain open. |
 | M6 | PLANNED | Native networking acceptance follows [SPEC.md](SPEC.md). |
 | M7 | IN PROGRESS | A bounded catalogue policy checks authenticated statement bytes, expiry, monotonic sequence and scoped use against durable state supplied by the caller. Trusted key management, time and native transaction services remain open. |
-| M8 | IN PROGRESS | The fixture-only installer verifies approval against a complete reviewed plan and retains the original operation for reconciliation after an uncertain result. Native target selection, execution and Live startup remain gated. |
+| M8 | IN PROGRESS | The installer model checks full-plan approval and reconciles uncertain execution. OVMF booted the normal OS from a disposable GPT/FAT32 VirtIO disk without optical media on `qemu64` and `max`. Native installer execution, Live startup and persistence remain gated. |
 | M9 | PLANNED | Native graphics acceleration and device acceptance follow [SPEC.md](SPEC.md). |
 | M10 | IN PROGRESS | The SDK builds a validated static ELF64 and staged manifest. Two clean SDK builds reproduce the CLI, manifest and three Toolkit scene artifacts. Guest launch and the native graphical SDK remain open. |
 | M11 | PLANNED | Native compatibility work and acceptance follow [SPEC.md](SPEC.md). |

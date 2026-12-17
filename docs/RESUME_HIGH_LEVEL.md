@@ -61,6 +61,8 @@ Exact archive `b47a457` passed 593 Rust and 10 Python host checks and normal-ima
 - M5 Editor drag `c31b983` extends an exact UTF-8 selection through the last painted maps. It cancels capture on lock, geometry/focus loss and unavailable maps. Drag auto-scroll remains open.
 - M7 `3e62659` emits canonical unsigned catalogue index bytes using existing manifest validation, order and limits. A separate trusted signing provider remains required.
 
+- M8 `445e0e9` adds a 128 MiB boot-size profile of the disposable GPT exporter. On WSL2 with OVMF, q35/TCG, 256 MiB and one vCPU, `bash tools/qa/uefi-disk-boot.sh` passed on `qemu64` and `max` using the normal build contents from `d65bbbb`. The same production serial verdict checked command output, native IPC and child status 23, frame restoration and `BNIX_BOOT_OK`. Whole-image SHA-256 remained stable. The helper exited zero and direct disk smoke rejected `/dev/null` before creating output. Evidence is in `target/bnix/m8-uefi-disk-local/`, with exact replay location in `final-smoke.log`. This covers native boot of prepared media, with native installer execution and restart persistence still open. CI runs the disk path alongside the existing ISO paths.
+
 | Track | Verified result | Remaining native work |
 | --- | --- | --- |
 | M5 rendering | `3dd392a` bypasses covered lower layers only after checking the exact alpha region in the immutable source frame. The fallback retains normal source-over order. Independent QA passed 76 tests. | Normal-image framebuffer handoff and Ring 3 compositor, shared surfaces and authorized input. |

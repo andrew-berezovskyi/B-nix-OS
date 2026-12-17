@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Profile, READY, Result, TIMEOUT, copy_vars, image, qemu};
+use super::{Profile, READY, Result, TIMEOUT, copy_vars, image, qemu, qemu_firmware};
 
 const BLOCKED: &str = "BNIX_BOOT_SESSION_READY console=blocked";
 const IPC_DELIVERED: &str = "BNIX_BOOT_IPC delivered=1 bytes=13";
@@ -24,19 +24,45 @@ const COMMANDS: [(&str, &[u8]); 5] = [
 
 pub(crate) fn smoke() -> Result {
     let iso = image(Profile::Normal)?;
+    let output = Profile::Normal.output();
     for cpu in ["qemu64", "max"] {
-        boot_case(&iso, cpu)?;
+        let id = format!("production-{cpu}");
+        let vars = copy_vars(&output, &id)?;
+        boot_case(qemu(&iso, &vars, 256, 1, true, cpu), &output, &id, cpu)?;
     }
     Ok(())
 }
 
-fn boot_case(iso: &Path, cpu: &str) -> Result {
-    let output = Profile::Normal.output();
-    let id = format!("production-{cpu}");
-    let vars = copy_vars(&output, &id)?;
+pub(crate) fn disk_smoke(disk: &Path, output: &Path) -> Result {
+    if !fs::symlink_metadata(disk)?.is_file() {
+        return Err("UEFI disk smoke requires a regular raw image file".into());
+    }
+    let path = disk.canonicalize()?;
+    let path = path.to_str().ok_or("UEFI disk image path must be UTF-8")?;
+    let drive = format!(
+        "if=none,id=os,format=raw,readonly=on,file={}",
+        path.replace(',', ",,")
+    );
+    fs::create_dir(output)?;
+    for cpu in ["qemu64", "max"] {
+        let id = format!("uefi-disk-{cpu}");
+        let vars = copy_vars(output, &id)?;
+        let mut command = qemu_firmware(&vars, 256, 1, true, cpu);
+        command.args([
+            "-drive",
+            &drive,
+            "-device",
+            "virtio-blk-pci,drive=os,bootindex=1",
+        ]);
+        boot_case(command, output, &id, cpu)?;
+    }
+    Ok(())
+}
+
+fn boot_case(mut command: std::process::Command, output: &Path, id: &str, cpu: &str) -> Result {
     let serial_path = output.join(format!("{id}.serial.log"));
     let stderr_path = output.join(format!("{id}.qemu.log"));
-    let mut guest = qemu(iso, &vars, 256, 1, true, cpu)
+    let mut guest = command
         .args(["-serial", "stdio"])
         .stdin(Stdio::piped())
         .stdout(File::create(&serial_path)?)

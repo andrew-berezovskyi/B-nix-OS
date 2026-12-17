@@ -216,3 +216,4 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | I-518 | 01 | P0 | I-516 and input resync | Session lock routing | `77ade9b` isolates focused lock input and closes routes on authentication endpoint loss. |
 | A-543 | 05 | P0 | A-540 pointer geometry | Editor range selection | `c31b983` captures document drag and cancels on stale geometry or lock. |
 | P-717 | 04 | P1 | V1 catalogue index | Catalogue encoding | `3e62659` emits exact unsigned index bytes and leaves the caller buffer intact on validation failure. |
+| I-806 | 01/04/06 | P1 | I-805 checked GPT fixture | Native prepared-disk boot | The boot-size fixture and FAT32 ESP reached the production shell under OVMF without an ISO on `qemu64` and `max`. Installer service and restart persistence remain open. |
