@@ -3,6 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod catalog_index;
 pub mod catalog_snapshot;
 pub mod check_schedule;
 pub mod installed_graph;
@@ -94,7 +95,7 @@ pub struct Localized<'a> {
     pub description: &'a str,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct Manifest<'a> {
     pub id: &'a str,
     pub version: Version,

@@ -18,6 +18,7 @@ pub enum Error<'a> {
     InstalledOrder,
     UnknownInstalled,
     WrongScope { id: &'a str },
+    WrongCoverageChannel,
     DisallowedChannel { id: &'a str },
 }
 
@@ -25,6 +26,7 @@ pub struct Snapshot<'a> {
     manifests: &'a [Manifest<'a>],
     channels: &'a [Channel],
     updates: update::Catalog<'a, 'a>,
+    coverage_channel: Option<Channel>,
 }
 
 impl<'a> Snapshot<'a> {
@@ -40,7 +42,19 @@ impl<'a> Snapshot<'a> {
             manifests,
             channels,
             updates,
+            coverage_channel: None,
         })
+    }
+
+    pub(crate) fn for_index(
+        manifests: &'a [Manifest<'a>],
+        channels: &'a [Channel],
+        coverage: Coverage,
+        coverage_channel: Channel,
+    ) -> Result<Self, Error<'a>> {
+        let mut snapshot = Self::new(manifests, channels, coverage)?;
+        snapshot.coverage_channel = Some(coverage_channel);
+        Ok(snapshot)
     }
 
     /// Use a complete authenticated installed snapshot for one installation scope.
@@ -50,6 +64,12 @@ impl<'a> Snapshot<'a> {
         target: Target,
         channel: Channel,
     ) -> Result<Session<'s>, Error<'s>> {
+        if self
+            .coverage_channel
+            .is_some_and(|pinned| pinned != channel)
+        {
+            return Err(Error::WrongCoverageChannel);
+        }
         if installed.len() > MAX_INSTALLED {
             return Err(Error::InstalledLimit);
         }
