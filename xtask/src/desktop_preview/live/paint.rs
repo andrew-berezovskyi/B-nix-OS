@@ -102,14 +102,19 @@ impl Renderer {
             uk: session.uk,
             scale: 2,
         };
-        let focused = session.active();
+        let hides_desktop = matches!(session.overlay, Some(Overlay::Welcome | Overlay::Lock));
+        let focused = if hides_desktop {
+            None
+        } else {
+            session.active()
+        };
         let windows: Vec<_> = session
             .scene
             .windows()
             .windows()
             .iter()
             .copied()
-            .filter(|window| window.visible)
+            .filter(|window| !hides_desktop && window.visible)
             .collect();
         let mut frames = Vec::with_capacity(windows.len());
         for window in windows {
@@ -128,7 +133,8 @@ impl Renderer {
             })
             .collect::<Result<_, _>>()
             .map_err(failure)?;
-        if session.mode != Mode::HighContrast
+        if !hides_desktop
+            && session.mode != Mode::HighContrast
             && self.wallpaper.as_ref().map(|wall| wall.0) != Some(session.mode)
         {
             let source = if session.mode == Mode::Light {
@@ -145,38 +151,51 @@ impl Renderer {
             .map(|wall| Surface::new(session.layout, &wall.1))
             .transpose()
             .map_err(failure)?;
-        let chrome = Session::shell_layout()?;
-        let dock_slots = App::ALL.map(|app| {
-            chrome
-                .dock_app(app.offset() as u8)
-                .expect("dock slot for every application")
-        });
-        let shell = shell::Shell::new(
-            chrome,
-            shell::Palette {
-                panel: rgb(theme.elevated),
-                dock: rgb(theme.elevated),
-                menu: rgb(theme.elevated),
-                selected: rgb(theme.selection.background),
-            },
-            shell::Selection::default(),
-        )
-        .map_err(failure)?
-        .with_dock_radius(13);
-        session.scene.set_background(rgb(theme.background));
-        session.scene.set_shell(Some(shell)).map_err(failure)?;
-        // A host frame is requested only after input. Window buffers currently
-        // repaint as a batch so Toolkit and shell state share the same revision.
-        session.scene.invalidate_output();
+        session.refresh_dock()?;
+        let chrome = session.shell_layout()?;
+        let dock_slots: Vec<_> = session
+            .dock
+            .visible(&chrome)
+            .enumerate()
+            .filter(|_| !hides_desktop)
+            .map(|(index, entry)| {
+                let slot = chrome.dock_app(index as u8).expect("visible Dock slot");
+                (*entry, slot)
+            })
+            .collect();
         let mut surface = SurfaceMut::new(session.layout, &mut self.scratch).map_err(failure)?;
-        let format = OutputFormat::rgb(0, 8, 16).map_err(failure)?;
-        let mut output =
-            OutputBuffer::new(WIDTH, HEIGHT, WIDTH as usize * 4, format, &mut self.packed)
+        if hides_desktop {
+            let full = rect(0, 0, WIDTH, HEIGHT);
+            let panel = rect(0, 0, WIDTH, TITLEBAR_HEIGHT);
+            surface.fill_rounded(full, 0, rgb(theme.background), full);
+            surface.fill_rounded(panel, 0, rgb(theme.elevated), panel);
+        } else {
+            let shell = shell::Shell::new(
+                chrome,
+                shell::Palette {
+                    panel: rgb(theme.elevated),
+                    dock: rgb(theme.elevated),
+                    menu: rgb(theme.elevated),
+                    selected: rgb(theme.selection.background),
+                },
+                shell::Selection::default(),
+            )
+            .map_err(failure)?
+            .with_dock_radius(13);
+            session.scene.set_background(rgb(theme.background));
+            session.scene.set_shell(Some(shell)).map_err(failure)?;
+            // A host frame is requested only after input. Window buffers currently
+            // repaint as a batch so Toolkit and shell state share the same revision.
+            session.scene.invalidate_output();
+            let format = OutputFormat::rgb(0, 8, 16).map_err(failure)?;
+            let mut output =
+                OutputBuffer::new(WIDTH, HEIGHT, WIDTH as usize * 4, format, &mut self.packed)
+                    .map_err(failure)?;
+            session
+                .scene
+                .repaint_with_backdrop(&layers, None, &[], backdrop, &mut surface, &mut output)
                 .map_err(failure)?;
-        session
-            .scene
-            .repaint_with_backdrop(&layers, None, &[], backdrop, &mut surface, &mut output)
-            .map_err(failure)?;
+        }
         let mut ui = Ui {
             painter: Paint {
                 surface: &mut surface,
@@ -200,7 +219,12 @@ impl Renderer {
             tokens::BUTTON,
             theme.text,
         )?;
-        for (index, workspace) in session.workspaces.ids().enumerate() {
+        for (index, workspace) in session
+            .workspaces
+            .ids()
+            .enumerate()
+            .filter(|_| !hides_desktop)
+        {
             let tab = workspace_tab(index);
             let active = session.workspaces.active() == workspace;
             if active {
@@ -261,7 +285,8 @@ impl Renderer {
                 theme.secondary_text,
             )?;
         }
-        for (app, slot) in App::ALL.into_iter().zip(dock_slots) {
+        for (entry, slot) in dock_slots {
+            let app = app_from_id(entry.app).ok_or("preview Dock entry has no application")?;
             let accent = focused == Some(app);
             let color = if accent {
                 theme.selection.foreground
@@ -278,7 +303,7 @@ impl Renderer {
                 );
             }
             ui.icon(app, slot.x + 6, slot.y + 4)?;
-            if session.windows[app.offset()].is_some() {
+            if entry.running_windows != 0 {
                 let dot = rect(slot.x + 20, slot.y + 39, 4, 3);
                 ui.painter.surface.fill_rounded(dot, 1, rgb(color), dot);
             }
@@ -698,7 +723,10 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
     let bounds = overlay_rect(overlay);
     let uk = session.uk;
     let local = |english, ukrainian| if uk { ukrainian } else { english };
-    if let Some(opened) = session.overlay_opened.filter(|_| !session.reduced) {
+    if let Some(opened) = session
+        .overlay_opened
+        .filter(|_| !session.reduced && !matches!(overlay, Overlay::Welcome | Overlay::Lock))
+    {
         let progress = opened.elapsed().as_millis().min(120) as u32;
         let lift = ((120 - progress) * 8 / 120) as i32;
         if lift != 0 {
@@ -710,13 +738,6 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                 .surface
                 .fill_rounded(shadow, 18, rgb(theme.border), shadow);
         }
-    }
-    if matches!(overlay, Overlay::Welcome | Overlay::Lock) {
-        // Cover application surfaces during the host-only lock/welcome presentation.
-        let full = rect(0, 36, WIDTH, HEIGHT - 36);
-        ui.painter
-            .surface
-            .fill_rounded(full, 0, rgb(theme.background), full);
     }
     ui.painter
         .surface
@@ -1187,6 +1208,71 @@ fn upsample(rgb: &[u8; WALL_BYTES]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_paint_and_click_share_pinned_identity_and_running_state() -> crate::Result {
+        use super::super::Event;
+
+        let mut renderer = Renderer::new()?;
+        let mut session = Session::new(Mode::Dark, false)?;
+        session
+            .dock
+            .move_pin(App::Settings.launcher_id(), 0)
+            .map_err(failure)?;
+        let layout = session.shell_layout()?;
+        let slot = layout.dock_app(0).unwrap();
+        let icon = Point {
+            x: slot.x + 12,
+            y: slot.y + 12,
+        };
+        let dot = ((slot.y + 40) * WIDTH + slot.x + 21) as usize * 4;
+        let without_window = renderer.frame(&mut session)?[dot..dot + 4].to_vec();
+
+        session.event(Event::Down(icon.x, icon.y))?;
+        assert_eq!(session.active(), Some(App::Settings));
+        assert!(session.windows[App::Files.offset()].is_none());
+        let running = renderer.frame(&mut session)?[dot..dot + 4].to_vec();
+        assert_ne!(running, without_window);
+
+        session.minimize(App::Settings)?;
+        renderer.frame(&mut session)?;
+        let entry = session.dock.hit_test(&layout, icon).unwrap();
+        assert_eq!(entry.app, App::Settings.launcher_id());
+        assert_eq!(entry.running_windows, 1);
+        session.event(Event::Down(icon.x, icon.y))?;
+        assert_eq!(session.active(), Some(App::Settings));
+        Ok(())
+    }
+
+    #[test]
+    fn covered_frames_do_not_reveal_running_apps_or_workspace_selection() -> crate::Result {
+        use super::super::Event;
+
+        let mut renderer = Renderer::new()?;
+        let mut empty = Session::new(Mode::Dark, false)?;
+        let mut populated = Session::new(Mode::Dark, false)?;
+        populated.command(Command::Open(App::Editor))?;
+        let second = populated.workspaces.ids().nth(1).unwrap();
+        populated.select_workspace(second)?;
+        populated.command(Command::Open(App::Terminal))?;
+        renderer.frame(&mut populated)?;
+
+        for overlay in [Overlay::Lock, Overlay::Welcome] {
+            empty.command(Command::Overlay(overlay))?;
+            populated.command(Command::Overlay(overlay))?;
+            let private = renderer.frame(&mut empty)?.to_vec();
+            assert_eq!(private, renderer.frame(&mut populated)?, "{overlay:?}");
+        }
+
+        populated.command(Command::Overlay(Overlay::Lock))?;
+        let dock_slot = populated.shell_layout()?.dock_app(0).unwrap();
+        populated.event(Event::Down(dock_slot.x, dock_slot.y))?;
+        assert!(populated.windows[App::Files.offset()].is_none());
+        populated.command(Command::Dismiss)?;
+        renderer.frame(&mut populated)?;
+        assert_eq!(populated.active(), Some(App::Terminal));
+        Ok(())
+    }
 
     #[test]
     fn shell_locale_changes_visible_text_without_moving_controls() -> crate::Result {

@@ -12,11 +12,12 @@ use std::{fs, path::Path, time::Instant};
 
 use bnix_render::{
     Layout, PixelFormat, Rect,
+    dock::Dock,
     launcher::{self, AppId, Direction, Launcher},
     notifications::{NoticeId, NoticeView},
     scale::{Extent, Point},
     scene::Scene,
-    shell_layout::{Hit, Items, ShellLayout},
+    shell_layout::{Items, ShellLayout},
     window_chrome::{self, Side, TITLEBAR_HEIGHT, Titlebar},
     window_stack::WindowId,
     workspace::{Direction as WorkspaceDirection, WorkspaceId, Workspaces},
@@ -199,6 +200,7 @@ struct Session {
     reduced: bool,
     apps: Apps,
     windows: [Option<AppWindow>; APP_COUNT],
+    dock: Dock,
     workspaces: Workspaces,
     action_maps: [Vec<Target<u8>>; APP_COUNT],
     editor_hits: Vec<paint::EditorHit>,
@@ -221,6 +223,9 @@ impl Session {
         apps.sync_appearance(mode, false, false, bnix_preferences::WindowControls::Right);
         let mut workspaces = Workspaces::new();
         workspaces.create().map_err(failure)?;
+        let mut dock = Dock::new();
+        dock.reconcile(&App::ALL.map(App::launcher_id), &[])
+            .map_err(failure)?;
         Ok(Self {
             scene: Scene::new(layout, rgb(mode.theme().background)).map_err(failure)?,
             layout,
@@ -230,6 +235,7 @@ impl Session {
             reduced: false,
             apps,
             windows: [None; APP_COUNT],
+            dock,
             workspaces,
             action_maps: std::array::from_fn(|_| Vec::new()),
             editor_hits: Vec::new(),
@@ -245,19 +251,30 @@ impl Session {
         })
     }
 
-    fn shell_layout() -> crate::Result<ShellLayout> {
+    fn shell_layout(&self) -> crate::Result<ShellLayout> {
         Ok(ShellLayout::new(
             Extent {
                 width: WIDTH,
                 height: HEIGHT,
             },
             Items {
-                apps: APP_COUNT as u8,
+                apps: self.dock.len(),
                 active_label_width: 330,
                 ..Items::default()
             },
         )
         .map_err(failure)?)
+    }
+
+    fn refresh_dock(&mut self) -> crate::Result {
+        let pins: Vec<_> = self.dock.pinned_ids().collect();
+        let running: Vec<_> = App::ALL
+            .into_iter()
+            .filter(|app| self.windows[app.offset()].is_some())
+            .map(App::launcher_id)
+            .collect();
+        self.dock.reconcile(&pins, &running).map_err(failure)?;
+        Ok(())
     }
 
     fn active(&mut self) -> Option<App> {
@@ -287,7 +304,7 @@ impl Session {
             self.windows[index].as_mut().expect("open app").minimized = false;
             window.id
         } else {
-            let area = Self::shell_layout()?.workspace();
+            let area = self.shell_layout()?.workspace();
             let x = 88 + index as u32 * 95;
             let y = 70 + index as u32 * 15;
             let floating = window_chrome::Placement::new(Rect {
@@ -478,8 +495,12 @@ impl Session {
             }
             return Ok(());
         }
-        if let Some(Hit::DockApp(index)) = Self::shell_layout()?.hit_test(Point { x, y }) {
-            return self.launch(App::ALL[index as usize]);
+        let dock_app = self
+            .dock
+            .hit_test(&self.shell_layout()?, Point { x, y })
+            .and_then(|entry| app_from_id(entry.app));
+        if let Some(app) = dock_app {
+            return self.launch(app);
         }
         let Some(id) = self.scene.windows().hit_test(x, y) else {
             return Ok(());
@@ -666,7 +687,7 @@ impl Session {
                         .find(|window| window.id == id)
                         .map(|window| window.bounds)
                         .ok_or("dragged window closed")?;
-                    let area = Self::shell_layout()?.workspace();
+                    let area = self.shell_layout()?.workspace();
                     let left = (x as i32 - offset.0).clamp(0, (WIDTH - bounds.width) as i32);
                     let top = (y as i32 - offset.1).clamp(
                         TITLEBAR_HEIGHT as i32,
@@ -678,7 +699,7 @@ impl Session {
                         .map_err(failure)?;
                 }
                 Some(Drag::Resize { id, origin }) => {
-                    let area = Self::shell_layout()?.workspace();
+                    let area = self.shell_layout()?.workspace();
                     let (left, top) = (origin.0 as u32, origin.1 as u32);
                     let width = x.saturating_sub(left).clamp(APP_WIDTH, WIDTH - left);
                     let height = y

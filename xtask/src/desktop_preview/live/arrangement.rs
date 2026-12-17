@@ -218,7 +218,7 @@ mod tests {
         let left = bounds(&mut session, App::Files);
         session.event(Event::SnapRight)?;
         let right = bounds(&mut session, App::Files);
-        let workspace = Session::shell_layout()?.workspace();
+        let workspace = session.shell_layout()?.workspace();
         assert_eq!(left.x, workspace.x as i32);
         assert_eq!(right.x, left.x + left.width as i32);
         assert_eq!(left.width + right.width, workspace.width);
