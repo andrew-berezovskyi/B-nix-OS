@@ -4,6 +4,7 @@
 //! Native Terminal stream decoding and local session models.
 
 pub mod history;
+pub mod scrollback;
 pub mod selection;
 pub mod viewport;
 

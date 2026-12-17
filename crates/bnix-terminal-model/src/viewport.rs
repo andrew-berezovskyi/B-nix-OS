@@ -1,7 +1,7 @@
 //! Bounded visible Terminal cells driven by typed decoder events.
 //!
 //! Each Unicode scalar occupies one cell in this model. Font shaping,
-//! grapheme widths, rendering and scrollback belong to other components.
+//! grapheme widths and rendering belong to other components.
 
 use crate::{Direction, Event, Style};
 
@@ -66,11 +66,19 @@ impl<const ROWS: usize, const COLS: usize> Viewport<ROWS, COLS> {
     }
 
     pub fn apply(&mut self, event: Event) {
+        self.apply_with_eviction(event, |_| {});
+    }
+
+    pub(super) fn apply_with_eviction(
+        &mut self,
+        event: Event,
+        mut evicted: impl FnMut(&[Cell; COLS]),
+    ) {
         self.wrap_pending &= matches!(event, Event::Style(_) | Event::Text(_));
         match event {
             Event::Style(style) => self.apply_style(style),
-            Event::Text(scalar) => self.write(scalar),
-            Event::Newline => self.line_feed(),
+            Event::Text(scalar) => self.write(scalar, &mut evicted),
+            Event::Newline => self.line_feed(&mut evicted),
             Event::CarriageReturn => self.cursor.column = 0,
             Event::Backspace => self.cursor.column = self.cursor.column.saturating_sub(1),
             Event::Tab => {
@@ -85,13 +93,13 @@ impl<const ROWS: usize, const COLS: usize> Viewport<ROWS, COLS> {
         }
     }
 
-    fn write(&mut self, scalar: char) {
+    fn write(&mut self, scalar: char, evicted: &mut impl FnMut(&[Cell; COLS])) {
         if scalar.is_control() {
             return;
         }
         if self.wrap_pending {
             self.cursor.column = 0;
-            self.line_feed();
+            self.line_feed(evicted);
         }
         let index = self.index(self.cursor.row);
         self.rows[index][self.cursor.column] = Cell {
@@ -104,8 +112,9 @@ impl<const ROWS: usize, const COLS: usize> Viewport<ROWS, COLS> {
         }
     }
 
-    fn line_feed(&mut self) {
+    fn line_feed(&mut self, evicted: &mut impl FnMut(&[Cell; COLS])) {
         if self.cursor.row == ROWS - 1 {
+            evicted(&self.rows[self.top]);
             self.rows[self.top].fill(Cell {
                 scalar: None,
                 rendition: self.rendition,
