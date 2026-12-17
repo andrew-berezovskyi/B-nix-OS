@@ -1,6 +1,6 @@
 //! Offline handoff from a confirmed installer plan to an authorized service.
 
-use core::num::NonZeroU128;
+use core::num::{NonZeroU64, NonZeroU128};
 
 use crate::{Fixture, Model, Plan, Screen};
 
@@ -85,12 +85,28 @@ pub enum Error {
     StaleTicket,
 }
 
+/// The latest measured work counts supplied by the executor for this operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Progress {
+    pub completed: u64,
+    pub total: NonZeroU64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProgressError {
+    StaleTicket,
+    AboveTotal,
+    TotalChanged,
+    NonIncreasing,
+}
+
 /// Tracks confirmed planning metadata and service acknowledgements. The caller
 /// dispatches each returned ticket once, against its own authorized service.
 pub struct Coordinator<'a> {
     operation: NonZeroU128,
     plan: Plan<'a>,
     state: Status,
+    progress: Option<Progress>,
 }
 
 impl<'a> Coordinator<'a> {
@@ -105,6 +121,7 @@ impl<'a> Coordinator<'a> {
             operation,
             plan,
             state: Status::Revalidating,
+            progress: None,
         })
     }
 
@@ -113,6 +130,11 @@ impl<'a> Coordinator<'a> {
     }
     pub const fn plan(&self) -> &Plan<'a> {
         &self.plan
+    }
+
+    /// The last accepted observation, retained after cancellation or completion.
+    pub const fn progress(&self) -> Option<Progress> {
+        self.progress
     }
 
     pub fn revalidation_ticket(&self) -> Option<Ticket> {
@@ -142,6 +164,36 @@ impl<'a> Coordinator<'a> {
         };
         self.state = Status::Running { lease };
         Ok(self.ticket(Phase::Execute, Some(lease)))
+    }
+
+    /// Accept measured counts from the authorized executor while running. The
+    /// first observation fixes the total and unit for the operation. A full
+    /// count leaves the operation running until a separate terminal receipt.
+    pub fn observe_progress(
+        &mut self,
+        ticket: Ticket,
+        completed: u64,
+        total: NonZeroU64,
+    ) -> Result<(), ProgressError> {
+        let Status::Running { lease } = self.state else {
+            return Err(ProgressError::StaleTicket);
+        };
+        if ticket != self.ticket(Phase::Execute, Some(lease)) {
+            return Err(ProgressError::StaleTicket);
+        }
+        if completed > total.get() {
+            return Err(ProgressError::AboveTotal);
+        }
+        if let Some(previous) = self.progress {
+            if total != previous.total {
+                return Err(ProgressError::TotalChanged);
+            }
+            if completed <= previous.completed {
+                return Err(ProgressError::NonIncreasing);
+            }
+        }
+        self.progress = Some(Progress { completed, total });
+        Ok(())
     }
 
     /// Cancel locally before dispatch. After dispatch, issue one cancellation
