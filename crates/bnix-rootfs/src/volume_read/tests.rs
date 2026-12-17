@@ -62,7 +62,7 @@ fn disk(first_file_lba: u64) -> Disk {
             volume: VOLUME,
             generation: id(generation),
             root_lba,
-            root_checksum: crc32(&disk.blocks[root_lba as usize]),
+            root_checksum: root_checksum(&disk.blocks[root_lba as usize]),
         };
         checkpoint.encode(geometry, &mut disk.blocks[slot]).unwrap();
     }

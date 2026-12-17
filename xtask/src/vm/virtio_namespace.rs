@@ -5,8 +5,8 @@ pub(super) mod inventory;
 pub(super) mod replacement;
 
 use bnix_gpt::Geometry;
-use bnix_initramfs::crc32;
 use bnix_rootfs::Checkpoint;
+use bnix_rootfs::root_checksum;
 use std::num::NonZeroU64;
 
 use super::{
@@ -46,7 +46,7 @@ fn checkpoint(
         volume,
         generation: id(generation),
         root_lba: root,
-        root_checksum: crc32(sector(disk, root)),
+        root_checksum: root_checksum(sector(disk, root)),
     };
     record
         .encode(geometry, sector(disk, slot))

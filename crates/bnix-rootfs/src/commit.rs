@@ -1,10 +1,11 @@
 //! Experimental ordered single-sector root checkpoint publication.
 
 use bnix_gpt::{Geometry, block::BlockDevice};
-use bnix_initramfs::crc32;
 use core::num::NonZeroU64;
 
-use crate::{Checkpoint, CopyError, FIRST_ROOT_LBA, FormatError, RecoveryError, recover};
+use crate::{
+    Checkpoint, CopyError, FIRST_ROOT_LBA, FormatError, RecoveryError, recover, root_checksum,
+};
 
 /// Exclusive access to a writable partition with stable geometry. A flush
 /// succeeds only after preceding writes have reached the durable backend.
@@ -100,7 +101,7 @@ pub fn publish<D: WritableBlockDevice>(
         volume: prior.volume,
         generation,
         root_lba,
-        root_checksum: crc32(root),
+        root_checksum: root_checksum(root),
     };
     checkpoint.encode(geometry, record).map_err(Error::Format)?;
     let slot = recovered.slot ^ 1;
