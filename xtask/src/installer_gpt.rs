@@ -18,6 +18,7 @@ const ENTRY_COUNT: usize = 128;
 const ARRAY_BYTES: usize = ENTRY_BYTES * ENTRY_COUNT;
 const ARRAY_BLOCKS: u64 = (ARRAY_BYTES / BLOCK) as u64;
 const HEADER_BYTES: usize = 92;
+const MIB: u64 = 1024 * 1024;
 // GPT-wire byte order of the EFI System Partition type GUID.
 const ESP_TYPE: [u8; 16] = [
     0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
@@ -36,11 +37,22 @@ struct Metadata {
     entries: [u8; ARRAY_BYTES],
 }
 
-fn reference() -> crate::Result<Metadata> {
-    let fixture = Fixture::new(1, 1, 64 * 1024 * 1024).map_err(|e| format!("fixture {e:?}"))?;
+#[derive(Clone, Copy)]
+pub(crate) enum Profile {
+    Reference,
+    /// Blank GPT fixture for a separate disposable UEFI boot test.
+    Boot,
+}
+
+fn metadata(profile: Profile) -> crate::Result<Metadata> {
+    let (disk_mib, esp_mib, root_mib) = match profile {
+        Profile::Reference => (64, 8, 52),
+        Profile::Boot => (128, 64, 60),
+    };
+    let fixture = Fixture::new(1, 1, disk_mib * MIB).map_err(|e| format!("fixture {e:?}"))?;
     let layout = Request {
-        esp_bytes: NonZeroU64::new(8 * 1024 * 1024).unwrap(),
-        root_bytes: NonZeroU64::new(52 * 1024 * 1024).unwrap(),
+        esp_bytes: NonZeroU64::new(esp_mib * MIB).unwrap(),
+        root_bytes: NonZeroU64::new(root_mib * MIB).unwrap(),
         alignment_lbas: NonZeroU64::new(2048).unwrap(),
         primary_reserved_lbas: 2 + ARRAY_BLOCKS,
         backup_reserved_lbas: 1 + ARRAY_BLOCKS,
@@ -114,11 +126,11 @@ fn header(at: u64, peer: u64, array_lba: u64, usable: &Range<u64>, array_crc: u3
 
 /// The command exclusively creates a new regular file. Both GPT copies are
 /// parsed in memory before the file is opened. No filesystem is installed.
-pub(crate) fn export(path: &Path) -> crate::Result {
+pub(crate) fn export(path: &Path, profile: Profile) -> crate::Result {
     if path.try_exists()? {
         return Err("GPT fixture output already exists".into());
     }
-    let image = reference()?;
+    let image = metadata(profile)?;
     let primary = Header::parse(image.geometry, CopyLocation::Primary, &image.primary)
         .map_err(|e| format!("primary GPT {e:?}"))?;
     let backup = Header::parse(image.geometry, CopyLocation::Backup, &image.backup)
@@ -168,16 +180,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_copies_describe_the_same_expected_fixture_partitions() -> crate::Result {
-        let image = reference()?;
-        assert_eq!(image.geometry.block_count(), 131_072);
+    fn both_copies_preserve_reference_fixture_partitions() -> crate::Result {
+        check_fixture(
+            Profile::Reference,
+            131_072,
+            131_039,
+            2048..=18_431,
+            18_432..=124_927,
+        )
+    }
+
+    #[test]
+    fn both_copies_describe_the_boot_fixture_partitions() -> crate::Result {
+        check_fixture(
+            Profile::Boot,
+            262_144,
+            262_111,
+            2048..=133_119,
+            133_120..=255_999,
+        )
+    }
+
+    fn check_fixture(
+        profile: Profile,
+        blocks: u64,
+        backup_array: u64,
+        expected_esp: std::ops::RangeInclusive<u64>,
+        expected_root: std::ops::RangeInclusive<u64>,
+    ) -> crate::Result {
+        let image = metadata(profile)?;
+        assert_eq!(image.geometry.block_count(), blocks);
         assert_eq!(image.mbr[450], 0xee);
         assert_eq!(&image.mbr[454..458], &1_u32.to_le_bytes());
-        assert_eq!(&image.mbr[458..462], &131_071_u32.to_le_bytes());
+        assert_eq!(
+            &image.mbr[458..462],
+            &u32::try_from(blocks - 1)?.to_le_bytes()
+        );
         assert_eq!(&image.mbr[510..], &[0x55, 0xaa]);
         for (location, bytes, array_start) in [
             (CopyLocation::Primary, &image.primary, 2),
-            (CopyLocation::Backup, &image.backup, 131_039),
+            (CopyLocation::Backup, &image.backup, backup_array),
         ] {
             let header = Header::parse(image.geometry, location, bytes)
                 .map_err(|e| format!("fixture header {e:?}"))?;
@@ -190,9 +232,9 @@ mod tests {
             let efi = partitions.next().expect("EFI partition");
             let root = partitions.next().expect("root partition");
             assert_eq!(efi.type_guid, ESP_TYPE);
-            assert_eq!(efi.lbas(), 2048..=18_431);
+            assert_eq!(efi.lbas(), expected_esp);
             assert_eq!(root.type_guid, FIXTURE_ROOT_TYPE);
-            assert_eq!(root.lbas(), 18_432..=124_927);
+            assert_eq!(root.lbas(), expected_root);
             assert_ne!(efi.unique_guid, root.unique_guid);
             assert!(partitions.next().is_none());
         }
