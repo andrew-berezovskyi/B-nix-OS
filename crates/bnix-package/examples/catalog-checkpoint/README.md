@@ -156,8 +156,11 @@ the full declared archive set, and checking the authenticated manifest and
 every payload digest for each required release. The payload phase uses at
 most one OpenSSL SHA-256 process per file. The report is emitted only after
 every required archive passes. The report describes the bytes verified in
-that invocation. Installation or later use needs a separate transaction
-binding and authorization.
+that invocation. A host consumer can call `BoundPlan::verify_archives` to access the original
+verified payload slices in dependency order together with the exact bound
+plan and installed snapshot. Keep this borrowed access within the current
+`Active::with_snapshot` guard. Installation or later use needs a separate
+transaction binding and authorization.
 
 After building the examples, an opt-in local end-to-end check makes an ephemeral external signing key, verifies the signed fixture, and exercises scope, time, tampering, bootstrap/resume, rollback, authenticated offers, local archive verification, and installed-version update reports, dependency plans, and exact plan archive sets. Its only generated files are in a fresh temporary directory.
 
