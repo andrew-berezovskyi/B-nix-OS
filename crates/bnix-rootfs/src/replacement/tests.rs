@@ -1,6 +1,7 @@
 extern crate std;
 
 use super::*;
+use crate::root_checksum;
 use crate::{
     commit,
     directory::{self, Kind},
@@ -9,7 +10,6 @@ use crate::{
     volume_read::{self, Reader},
 };
 use bnix_gpt::block::BlockDevice;
-use bnix_initramfs::crc32;
 use core::{num::NonZeroU32, ops::Range};
 use std::vec::Vec;
 
@@ -103,12 +103,12 @@ fn disk() -> (Disk, Checkpoint, Checkpoint) {
         volume: [0x35; 16],
         generation: id(12),
         root_lba: 8,
-        root_checksum: crc32(&disk.sectors[8]),
+        root_checksum: root_checksum(&disk.sectors[8]),
     };
     let previous = Checkpoint {
         generation: id(7),
         root_lba: 4,
-        root_checksum: crc32(&disk.sectors[4]),
+        root_checksum: root_checksum(&disk.sectors[4]),
         ..current
     };
     current

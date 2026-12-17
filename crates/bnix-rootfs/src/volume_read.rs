@@ -1,7 +1,6 @@
 //! Resolve and read a regular file through validated root metadata.
 
 use bnix_gpt::{Geometry, block::BlockDevice};
-use bnix_initramfs::crc32;
 use core::num::{NonZeroU32, NonZeroU64};
 
 use crate::{
@@ -9,7 +8,7 @@ use crate::{
     directory::Kind,
     directory_read,
     file::{self, Credentials},
-    inode, inode_index, recover,
+    inode, inode_index, recover, root_checksum,
     space::Extent,
     volume,
 };
@@ -96,7 +95,7 @@ impl<'device, 'root, D: BlockDevice> Reader<'device, 'root, D> {
             return Err(Error::VolumeMismatch);
         }
         read_sector(device, geometry, checkpoint.root_lba, sector)?;
-        if crc32(sector) != checkpoint.root_checksum {
+        if root_checksum(sector) != checkpoint.root_checksum {
             return Err(Error::RootChanged);
         }
         let root =

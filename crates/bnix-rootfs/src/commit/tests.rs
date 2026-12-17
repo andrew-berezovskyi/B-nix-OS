@@ -1,6 +1,7 @@
 extern crate std;
 
 use super::*;
+use bnix_initramfs::crc32;
 use std::vec::Vec;
 
 const BYTES: usize = 512;
@@ -42,7 +43,7 @@ impl Disk {
                 volume: VOLUME,
                 generation: generation.try_into().unwrap(),
                 root_lba: root_index as u64,
-                root_checksum: crc32(&stable[root_index]),
+                root_checksum: root_checksum(&stable[root_index]),
             };
             checkpoint
                 .encode(
@@ -154,14 +155,14 @@ const OPS: [Op; 4] = [Op::Write(NEW_LBA), Op::Flush, Op::Write(0), Op::Flush];
 #[test]
 fn refuses_alternate_records_that_cannot_be_interpreted() {
     let mut versioned = Disk::new(7);
-    versioned.stable[0][8..10].copy_from_slice(&1_u16.to_le_bytes());
+    versioned.stable[0][8..10].copy_from_slice(&2_u16.to_le_bytes());
     let checksum = crc32(&versioned.stable[0][..60]);
     versioned.stable[0][60..64].copy_from_slice(&checksum.to_le_bytes());
     versioned.reopen();
     assert_eq!(
         publish(&mut versioned, NEW_LBA, &NEW, &mut [0; BYTES]),
         Err(Error::AlternateUncertain(CopyError::Format(
-            FormatError::UnsupportedVersion(1)
+            FormatError::UnsupportedVersion(2)
         )))
     );
     assert!(versioned.mutation.is_empty());
@@ -181,6 +182,29 @@ fn refuses_alternate_records_that_cannot_be_interpreted() {
 }
 
 #[test]
+fn mixed_legacy_and_current_records_cannot_publish() {
+    let mut disk = Disk::new(2);
+    let legacy_root = disk.stable[2];
+    crate::tests::encode_legacy_checksum(&mut disk.stable[0], &legacy_root);
+    disk.reopen();
+    let before = disk.stable;
+    let recovered = recover(&mut disk, &mut [0; BYTES]).unwrap();
+    assert_eq!(recovered.slot, 1);
+    assert_eq!(
+        recovered.other,
+        Err(CopyError::Format(FormatError::UnsupportedVersion(0)))
+    );
+    assert_eq!(
+        publish(&mut disk, NEW_LBA, &NEW, &mut [0; BYTES]),
+        Err(Error::AlternateUncertain(CopyError::Format(
+            FormatError::UnsupportedVersion(0)
+        )))
+    );
+    assert!(disk.mutation.is_empty());
+    assert_eq!(disk.stable, before);
+}
+
+#[test]
 fn publishes_exact_sequence_and_retains_both_old_roots() {
     let mut disk = Disk::new(2);
     let old = disk.stable;
@@ -193,7 +217,7 @@ fn publishes_exact_sequence_and_retains_both_old_roots() {
     assert_eq!(published.slot, 0);
     assert_eq!(published.checkpoint.generation.get(), 3);
     assert_eq!(published.checkpoint.volume, VOLUME);
-    assert_eq!(published.checkpoint.root_checksum, crc32(&NEW));
+    assert_eq!(published.checkpoint.root_checksum, root_checksum(&NEW));
     disk.reopen();
     let recovered = recover(&mut disk, &mut scratch).unwrap();
     assert_eq!(recovered.checkpoint, published.checkpoint);
@@ -368,7 +392,7 @@ fn conflicting_or_unrecoverable_checkpoint_pair_cannot_start_writing() {
         volume: [0xa9; 16],
         generation: 2.try_into().unwrap(),
         root_lba: 3,
-        root_checksum: crc32(&disk.stable[3]),
+        root_checksum: root_checksum(&disk.stable[3]),
     };
     foreign.encode(geometry, &mut disk.stable[1]).unwrap();
     disk.reopen();
