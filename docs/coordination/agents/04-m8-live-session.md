@@ -1,0 +1,9 @@
+# Live session startup handoff
+
+The portable installer model exposes a separate `live::Coordinator` for a completed Live Mode wizard. It consumes the wizard and carries only its locale and keyboard preferences. A caller-assigned nonzero request ID, incrementing attempt count and start or cancel phase correlate service acknowledgements. The caller keeps the request ID unique while any earlier receipt can arrive and authenticates and deduplicates requests and receipts at the service boundary.
+
+A Live session is reported only when the service returns its nonzero session ID. A caller can cancel locally before dispatch or after confirmed unavailability. During startup, cancellation needs its own ticket and a current service receipt. If the current attempt already started, the model reports its session ID. A confirmed stop closes the handoff as cancelled. A definite unavailability result attests no session can subsequently appear from the attempt and permits an explicit retry with a fresh attempt number. An uncertain result blocks further dispatch. Old attempt, foreign request, wrong-phase and duplicate receipts fail without changing state. A native adapter must resolve any uncertain startup before allowing a new handoff that could create a duplicate session.
+
+The model launches no session and carries no target or installation authority. Native session authentication, launch and recovery remain future service work.
+
+Pinned WSL formatting, locked offline metadata, all 33 installer tests, strict host and freestanding Clippy, and the locked `x86_64-unknown-none` build passed with incremental compilation disabled. Five new tests cover preferences and authenticated-receipt state transitions, both cancellation orderings, retry gating, stale receipts, and attempt exhaustion. No VM, disk, network or actual desktop session was used.
