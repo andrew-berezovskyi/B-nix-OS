@@ -8,6 +8,7 @@ use std::{
 use bnix_package::catalog_trust::Scope;
 
 mod activation;
+mod archive_check;
 #[path = "../support/catalog_crypto.rs"]
 mod crypto;
 mod provider;
@@ -21,10 +22,16 @@ pub(super) fn run() -> Result<()> {
         .skip(1)
         .take(activation::MAX_ARGUMENTS + 1)
         .collect();
-    if let [mode, args @ ..] = args.as_slice()
-        && (mode == "activate" || mode == "offer")
-    {
-        return activation::run(args, mode == "offer");
+    if let [mode, args @ ..] = args.as_slice() {
+        let command = match mode.to_str() {
+            Some("activate") => Some(activation::Command::Activate),
+            Some("offer") => Some(activation::Command::Offer),
+            Some("verify-archive") => Some(activation::Command::VerifyArchive),
+            _ => None,
+        };
+        if let Some(command) = command {
+            return activation::run(args, command);
+        }
     }
     let (common, update) = match args.as_slice() {
         [mode, common @ ..] if mode == "read" && common.len() == 4 => (common, None),

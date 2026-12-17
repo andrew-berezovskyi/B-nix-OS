@@ -1,7 +1,8 @@
 use std::{env, ffi::OsString, path::Path};
 
 use bnix_package::{
-    Architecture, MAX_BYTES, Manifest, Scope as InstallScope, Version,
+    Architecture, Dependency, MAX_BYTES, Manifest, Scope as InstallScope, Version,
+    archive::Archive,
     catalog_index::{MAX_INDEX_BYTES, Releases},
     catalog_signature::{self, Algorithm, ENVELOPE_BYTES, Envelope, SignedEvidence},
     catalog_snapshot::{BrowseRelease, Snapshot},
@@ -11,20 +12,40 @@ use bnix_package::{
 };
 use core::num::NonZeroU64;
 
-use super::{Result, crypto, provider::Store};
+use super::{Result, archive_check, crypto, provider::Store};
 
 const ACTIVATE_USAGE: &str = "usage: catalog-checkpoint activate FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY bootstrap|resume STATEMENT INDEX ENVELOPE [RELEASE_CHANNEL MANIFEST]...";
 const OFFER_USAGE: &str = "usage: catalog-checkpoint offer FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE PACKAGE_ID user|system OS_VERSION [RELEASE_CHANNEL MANIFEST]...";
+const ARCHIVE_USAGE: &str = "usage: catalog-checkpoint verify-archive FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE PACKAGE_ID RELEASE_VERSION user|system OS_VERSION ARCHIVE [RELEASE_CHANNEL MANIFEST]...";
 const MAX_RELEASES: usize = 128;
-pub(super) const MAX_ARGUMENTS: usize = 1 + 16 + 2 * MAX_RELEASES;
+pub(super) const MAX_ARGUMENTS: usize = 1 + 18 + 2 * MAX_RELEASES;
+
+#[derive(Clone, Copy)]
+pub(super) enum Command {
+    Activate,
+    Offer,
+    VerifyArchive,
+}
 
 enum Operation<'a> {
     Activate(&'a OsString),
-    Offer { id: &'a str, target: Target },
+    Offer {
+        id: &'a str,
+        target: Target,
+    },
+    VerifyArchive {
+        release: Dependency<'a>,
+        target: Target,
+        path: &'a Path,
+    },
 }
 
-pub(super) fn run(args: &[OsString], offer: bool) -> Result<()> {
-    let usage = if offer { OFFER_USAGE } else { ACTIVATE_USAGE };
+pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
+    let usage = match command {
+        Command::Activate => ACTIVATE_USAGE,
+        Command::Offer => OFFER_USAGE,
+        Command::VerifyArchive => ARCHIVE_USAGE,
+    };
     let [
         flock,
         directory,
@@ -41,38 +62,48 @@ pub(super) fn run(args: &[OsString], offer: bool) -> Result<()> {
     else {
         return Err(usage.into());
     };
-    let (operation, statement, index, envelope, release_args) = match operation_args {
-        [
+    let (operation, statement, index, envelope, release_args) = match (command, operation_args) {
+        (Command::Offer, [statement, index, envelope, id, scope, os, release_args @ ..]) => (
+            Operation::Offer {
+                id: package_id(id)?,
+                target: target(scope, os)?,
+            },
             statement,
             index,
             envelope,
-            id,
-            scope,
-            version,
-            release_args @ ..,
-        ] if offer => {
-            let target = Target {
-                scope: match scope.to_str() {
-                    Some("user") => InstallScope::User,
-                    Some("system") => InstallScope::System,
-                    _ => return Err("installation scope must be user or system".into()),
-                },
-                architecture: Architecture::X86_64,
-                os: version
-                    .to_str()
-                    .and_then(Version::parse)
-                    .ok_or("expected target OS version")?,
-            };
-            let id = id.to_str().ok_or("expected a UTF-8 package ID")?;
-            (
-                Operation::Offer { id, target },
+            release_args,
+        ),
+        (
+            Command::VerifyArchive,
+            [
                 statement,
                 index,
                 envelope,
-                release_args,
-            )
-        }
-        [mode, statement, index, envelope, release_args @ ..] if !offer => (
+                id,
+                version,
+                scope,
+                os,
+                archive,
+                release_args @ ..,
+            ],
+        ) => (
+            Operation::VerifyArchive {
+                release: Dependency {
+                    id: package_id(id)?,
+                    version: version
+                        .to_str()
+                        .and_then(Version::parse)
+                        .ok_or("expected release version")?,
+                },
+                target: target(scope, os)?,
+                path: Path::new(archive),
+            },
+            statement,
+            index,
+            envelope,
+            release_args,
+        ),
+        (Command::Activate, [mode, statement, index, envelope, release_args @ ..]) => (
             Operation::Activate(mode),
             statement,
             index,
@@ -144,7 +175,7 @@ pub(super) fn run(args: &[OsString], offer: bool) -> Result<()> {
             Baseline::Resume(store.current(scope)?.ok_or("no checkpoint to resume")?)
         }
         Operation::Activate(_) => return Err("select bootstrap or resume explicitly".into()),
-        Operation::Offer { .. } => Baseline::Resume(checkpoint),
+        Operation::Offer { .. } | Operation::VerifyArchive { .. } => Baseline::Resume(checkpoint),
     };
 
     let mut digest_error = None;
@@ -184,7 +215,16 @@ pub(super) fn run(args: &[OsString], offer: bool) -> Result<()> {
         return Err(error);
     }
     let pending = prepared.map_err(|error| format!("catalogue rejected: {error:?}"))?;
-    if let Operation::Offer { id, target } = operation {
+    if !matches!(operation, Operation::Activate(_)) {
+        let archive_bytes = match operation {
+            Operation::VerifyArchive { path, .. } => Some(archive_check::read(path)?),
+            _ => None,
+        };
+        let archive = archive_bytes
+            .as_deref()
+            .map(Archive::parse)
+            .transpose()
+            .map_err(|error| format!("invalid package archive: {error:?}"))?;
         let output = store.with_durable_checkpoint(checkpoint, |durable| {
             let mut active = pending
                 .activate(now, |previous, candidate| {
@@ -192,8 +232,19 @@ pub(super) fn run(args: &[OsString], offer: bool) -> Result<()> {
                 })
                 .map_err(|error| format!("catalogue acknowledgement rejected: {error:?}"))?;
             active
-                .with_snapshot(now, Some(durable), |snapshot| {
-                    browse(snapshot, id, target, scope.channel)
+                .with_snapshot(now, Some(durable), |snapshot| match operation {
+                    Operation::Offer { id, target } => browse(snapshot, id, target, scope.channel),
+                    Operation::VerifyArchive {
+                        release, target, ..
+                    } => archive_check::verify(
+                        snapshot,
+                        release,
+                        target,
+                        scope.channel,
+                        archive.as_ref().ok_or("missing archive")?,
+                        openssl,
+                    ),
+                    Operation::Activate(_) => unreachable!(),
                 })
                 .map_err(|error| format!("catalogue query rejected: {error:?}"))?
         })??;
@@ -242,6 +293,27 @@ fn browse(snapshot: &Snapshot<'_>, id: &str, target: Target, channel: Channel) -
         "{status} {} {major}.{minor}.{patch} ({channel})",
         manifest.id
     ))
+}
+
+fn package_id(input: &OsString) -> Result<&str> {
+    input
+        .to_str()
+        .ok_or_else(|| "expected a UTF-8 package ID".into())
+}
+
+fn target(scope: &OsString, os: &OsString) -> Result<Target> {
+    Ok(Target {
+        scope: match scope.to_str() {
+            Some("user") => InstallScope::User,
+            Some("system") => InstallScope::System,
+            _ => return Err("installation scope must be user or system".into()),
+        },
+        architecture: Architecture::X86_64,
+        os: os
+            .to_str()
+            .and_then(Version::parse)
+            .ok_or("expected target OS version")?,
+    })
 }
 
 fn seconds(input: &OsString) -> Result<u64> {

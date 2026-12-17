@@ -23,13 +23,20 @@ def main():
     flock = args.flock.resolve(strict=True)
     repo = bytes(range(32))
     key_id = bytes(range(32, 64))
+    artwork = b"readme"
+    content = bytes(range(256)) * 1024
     manifest_data = (
         b"BNIX-PACKAGE\t1\nid\treader\nversion\t1.0.0\narch\tx86_64\n"
         b"kind\tlibrary\nscope\tuser\nmin-os\t1.0.0\ntitle\tReader\n"
         b"description\tReader fixture\npublisher\tB-nix\ncategory\tutilities\n"
-        b"license\tExample\nentry\t-\nicon\t-\nfile\tlib/reader\tdata\t1\t"
-        + b"00" * 32 + b"\n"
+        b"license\tExample\nentry\t-\nicon\t-\n"
+        + b"file\tdoc/reader\tdata\t6\t" + hashlib.sha256(artwork).hexdigest().encode() + b"\n"
+        + b"file\tlib/reader\tdata\t262144\t" + hashlib.sha256(content).hexdigest().encode() + b"\n"
     )
+
+    def pack(original, payload=artwork + content):
+        return b"BNIXPKGA\x01" + struct.pack("<I", len(original)) + original + payload
+
     index_data = (
         b"BNIX-CATALOG\t1\tstable\tcomplete\nrelease\treader\t1.0.0\tstable\t"
         + str(len(manifest_data)).encode() + b"\t"
@@ -44,6 +51,9 @@ def main():
         manifest = root / "reader.manifest"
         index.write_bytes(index_data)
         manifest.write_bytes(manifest_data)
+        archive = root / "reader.bnpkg"
+        archive_data = pack(manifest_data)
+        archive.write_bytes(archive_data)
         private = root / "ephemeral.pem"
         public = root / "public.der"
         previous_umask = os.umask(0o077)
@@ -117,6 +127,22 @@ def main():
             assert result.returncode != 0 and expected in result.stderr, result.stderr
             assert not result.stdout, result.stdout
 
+        def verify_archive(package="reader", release="1.0.0", version="1.0.0",
+                           signed_files=latest, file=archive, expected=None):
+            statement, envelope = signed_files
+            result = subprocess.run(
+                [tool, "verify-archive", flock, store, openssl, repo.hex(), "stable",
+                 key_id.hex(), public, "105", "30", "30", statement, index, envelope,
+                 package, release, "user", version, file, "stable", manifest],
+                capture_output=True, text=True, timeout=15,
+            )
+            if expected is None:
+                assert result.returncode == 0, result.stderr
+                return result.stdout.strip()
+            assert result.returncode != 0 and expected in result.stderr, result.stderr
+            assert not result.stdout, result.stdout
+
+        verify_archive(expected="no durable checkpoint")
         offer(expected="no durable checkpoint")
         assert not list(store.iterdir())
         activate("resume", expected="no checkpoint to resume")
@@ -161,10 +187,38 @@ def main():
         manifest.write_bytes(manifest_data.replace(b"title\tReader", b"title\tViewer"))
         offer(expected="Digest")
         manifest.write_bytes(manifest_data)
+        version_check = verify_archive()
+        assert version_check == "Catalogue sequence 2: verified archive reader 1.0.0 (2 payload files)"
+        verify_archive(release="2.0.0", expected="UnknownRelease")
+        verify_archive(package="other", expected="UnknownRelease")
+        verify_archive(version="0.9.0", expected="IneligibleRelease")
+        verify_archive(signed_files=newer, expected="not the current durable checkpoint")
+        verify_archive(signed_files=older, expected="not the current durable checkpoint")
+        assert archive.read_bytes() == archive_data
+        archive.write_bytes(pack(manifest_data.replace(b"title\tReader", b"title\tViewer")))
+        verify_archive(expected="ManifestMismatch")
+        archive.write_bytes(archive_data[:-1] + bytes([archive_data[-1] ^ 1]))
+        verify_archive(expected='Digest { path: "lib/reader" }')
+        archive.write_bytes(archive_data[:-1])
+        verify_archive(expected="TruncatedPayload")
+        archive.write_bytes(archive_data + b"!")
+        verify_archive(expected="TrailingBytes")
+        archive.write_bytes(archive_data)
+        alias = root / "symlink.bnpkg"
+        alias.symlink_to(archive)
+        verify_archive(file=alias, expected="local regular files")
+        fifo = root / "fifo.bnpkg"
+        os.mkfifo(fifo)
+        verify_archive(file=fifo, expected="local regular files")
+        too_large = root / "large.bnpkg"
+        with too_large.open("xb") as data:
+            data.truncate(16 * 1024 * 1024 + 1)
+        verify_archive(file=too_large, expected="16 MiB")
         envelope.write_bytes(forged_envelope)
         manifest.unlink()
         activate("resume", expected="signature verification failed")
         offer(expected="signature verification failed")
+        verify_archive(file=root / "missing.bnpkg", expected="signature verification failed")
         saved = subprocess.check_output([tool, "read", flock, store, repo.hex(), "stable"])
         assert saved == latest[0].read_bytes()
         assert list(store.iterdir()) == [record]
@@ -173,7 +227,7 @@ def main():
             after.st_ino, after.st_mtime_ns, after.st_ctime_ns
         )
         assert record.read_bytes() == previous_bytes
-    print(*answers, sep="\n")
+    print(*answers, version_check, sep="\n")
     print("Signed catalogue activated; bootstrap/resume, scope, clock, tampering and rollback checks passed")
 
 

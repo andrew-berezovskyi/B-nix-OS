@@ -2,7 +2,6 @@
 
 use bnix_package::update::Channel;
 use std::{
-    env,
     ffi::{OsStr, OsString},
     fs::{self, DirBuilder, File},
     io::{self, Read, Write},
@@ -30,12 +29,14 @@ pub(crate) fn parse_channel(input: &OsStr) -> Result<Channel> {
 }
 
 pub(crate) fn sha256(openssl: &Path, bytes: &[u8]) -> Result<[u8; 32]> {
-    let scratch = Scratch::new(&env::temp_dir())?;
-    let path = scratch.write("digest-input", bytes)?;
-    let output = provider(openssl)
+    let mut child = provider(openssl)
         .args(["dgst", "-provider", "default", "-sha256", "-binary"])
-        .arg(path)
-        .output()?;
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let written = child.stdin.take().expect("piped stdin").write_all(bytes);
+    let output = child.wait_with_output()?;
+    written?;
     if !output.status.success() {
         return Err("OpenSSL SHA-256 failed".into());
     }
@@ -47,13 +48,7 @@ pub(crate) fn sha256(openssl: &Path, bytes: &[u8]) -> Result<[u8; 32]> {
 
 pub(crate) const SPKI_ED25519_PREFIX: &[u8] = b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00";
 pub(crate) const PUBLIC_KEY_BYTES: usize = SPKI_ED25519_PREFIX.len() + 32;
-const SCRATCH_FILES: [&str; 5] = [
-    "key.der",
-    "statement",
-    "digest-input",
-    "signature",
-    "envelope",
-];
+const SCRATCH_FILES: [&str; 4] = ["key.der", "statement", "signature", "envelope"];
 
 fn provider(openssl: &Path) -> Command {
     let mut command = Command::new(openssl);
