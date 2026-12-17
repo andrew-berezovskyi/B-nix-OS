@@ -269,7 +269,8 @@ fdisk -l "$scratch/guided.raw"
 
 The command creates a new regular file and refuses existing paths. It
 validates both GPT copies before writing the protective MBR and metadata for
-the aligned EFI and root extents. The root type is fixture-only. Formatting,
+the aligned EFI and root extents. The root entry uses the Linux filesystem-data
+type as a test placeholder. The image contains no filesystem. Formatting,
 bootloader installation and restart are separate native acceptance checks.
 See [UEFI 2.11 GPT disk layout](https://uefi.org/specs/UEFI/2.11/05_GUID_Partition_Table_Format.html).
 

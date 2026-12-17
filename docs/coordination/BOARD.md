@@ -213,3 +213,6 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | A-542 | 05/06 | P0 | I-517 and A-541 | Document keyboard navigation | `b8db6a7` routes line and word movement only to the active document and supports selection extension. |
 | P-716 | 04/06 | P1 | P-709 through P-715 | Archive verification | `f540b8a` checks the exact catalogue-authorized manifest before payload verification. Installation authorization remains separate. |
 | I-805 | 01 | P1 | P-807 guided layout | Installer GPT fixture | `c884770` materializes both checked GPT copies in a new regular-file fixture. |
+| I-518 | 01 | P0 | I-516 and input resync | Session lock routing | `77ade9b` isolates focused lock input and closes routes on authentication endpoint loss. |
+| A-543 | 05 | P0 | A-540 pointer geometry | Editor range selection | `c31b983` captures document drag and cancels on stale geometry or lock. |
+| P-717 | 04 | P1 | V1 catalogue index | Catalogue encoding | `3e62659` emits exact unsigned index bytes and leaves the caller buffer intact on validation failure. |

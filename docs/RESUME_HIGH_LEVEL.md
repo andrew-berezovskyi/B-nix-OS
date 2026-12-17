@@ -57,6 +57,9 @@ Exact archive `b47a457` passed 593 Rust and 10 Python host checks and normal-ima
 - M5 `b8db6a7` binds Home/End, Ctrl+word arrows and Shift extension to the active Editor document. Independent loopback QA verified document-key ownership and Find ownership across Control Center and lock transitions.
 - M7 `f540b8a` authenticates the identity of the selected archive against the original manifest bytes already bound to the catalogue and verifies the payload digests. It retains the trust provider and transaction authorization boundaries.
 - M8 `c884770` exports a new 64 MiB disposable GPT fixture from the guided layout, validates both copies and refuses overwrite. The existing parser and host `fdisk` independently confirmed the EFI/root extents. Native installer execution, formatting and boot acceptance remain open.
+- M5 input lock route `77ade9b` retires stale deliveries, pins focus to the authorized authentication endpoint and fails closed on detach. The trusted native compositor still needs to bind that endpoint and authenticate users.
+- M5 Editor drag `c31b983` extends an exact UTF-8 selection through the last painted maps. It cancels capture on lock, geometry/focus loss and unavailable maps. Drag auto-scroll remains open.
+- M7 `3e62659` emits canonical unsigned catalogue index bytes using existing manifest validation, order and limits. A separate trusted signing provider remains required.
 
 | Track | Verified result | Remaining native work |
 | --- | --- | --- |
