@@ -3,6 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod resolver;
+
 pub const MAX_BYTES: usize = 64 * 1024;
 const MAX_FILES: usize = 128;
 const MAX_DEPS: usize = 32;
