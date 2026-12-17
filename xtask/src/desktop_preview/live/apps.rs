@@ -1503,6 +1503,7 @@ impl Apps {
         controls: WindowControls,
     ) {
         self.settings.sync_appearance(mode, uk, reduced, controls);
+        self.editor.set_locale(uk);
     }
 
     pub(super) fn applied_preferences(&self) -> Preferences {
@@ -1557,8 +1558,16 @@ impl Apps {
         self.editor.contents()
     }
 
-    pub(super) fn editor_find_open(&self) -> bool {
-        self.editor.find_open()
+    pub(super) fn editor_claims_tab(&self) -> bool {
+        self.editor.find_open() || self.editor.restore_open()
+    }
+
+    pub(super) fn editor_restore_open(&self) -> bool {
+        self.editor.restore_open()
+    }
+
+    pub(super) fn dismiss_editor_restore(&mut self) -> bool {
+        self.editor.dismiss_restore()
     }
 
     pub(super) fn editor_key(&mut self, event: Event<'_>) -> bool {
