@@ -14,6 +14,7 @@ pub mod presentation;
 pub mod scale;
 pub mod scene;
 pub mod shell_layout;
+pub mod thumbnail;
 pub mod window_chrome;
 pub mod window_stack;
 pub mod workspace;
