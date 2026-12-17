@@ -4,6 +4,8 @@ The owner's six-role assignment supersedes the original four-role roster and con
 
 The [owner-approved M5/M7/M8/M10 plan](M5_M7_M8_M10_PARALLEL_DEVELOPMENT.md) pauses Role 02 implementation and low-level platform changes in this cycle. Role 03 owns shell and compositor components, Role 04 owns offline package policy and installer planning, Role 05 owns Toolkit, app views and the SDK scaffold, and Role 06 verifies the integrated artifacts independently. The lead serializes shared workspace, packaging and CI changes. Native milestone gates still apply.
 
+Prioritize native-ready Rust components. Maintain the Desktop Host Preview for visual checks and regression testing using the shared renderer and Toolkit. Budget roughly five percent of team effort for preview-specific maintenance unless testing is blocked. Rotate preview maintenance through the existing roles.
+
 | Role | Exclusive responsibility | Work available before downstream gates |
 | --- | --- | --- |
 | 01 Lead | Integration, shared ABI/CI/runner, acceptance evidence and milestone ownership | Native runtime, shared runner and serialized review |

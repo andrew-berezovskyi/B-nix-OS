@@ -163,3 +163,9 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | P-708 | 04 | P1 | Bound plan and manifest | Package payload validation | Verified exact borrowed payload bytes and complete manifest matching in `a305f77`. |
 | P-802 | 04 | P1 | Approved fixture plan and future native executor | Installer execution boundary | Verified fixture/lease revalidation and execution receipt coordination in `238199a`. |
 | S-1003 | 05 | P2 | Both SDK examples | SDK verification command | Verified real native sample and Toolkit outputs, including tamper rejection and source-archive replay at `be27e9f`. |
+| D-531 | 03/06 | P0 | Shared renderer and immutable frames | Scene compositor | Verified opaque damage coverage fast path in `3dd392a`; paired host frames remain byte-identical. |
+| A-531 / A-532 | 05/06 | P0 | Text buffer and save model | Text Editor model | Verified UTF-8 literal search and the document API in `a8266ea` and `7db6197`. |
+| P-709 | 04/06 | P1 | Package manifest and catalog snapshot | Bounded catalogue index | Verified byte binding in `7a3d874` and format coverage in `96f8014`. Trusted signature and freshness provider remain open. |
+| I-802 | 01/06 | P1 | Typed installer wizard | Live session handoff | Verified preference preservation and absence of installer execution authorization in `d34b540`. |
+| S-1004 | 01 | P2 | S-1003 | SDK and CI | Verified checksums across two clean local builds; `4e32663` enforces replay in CI. |
+| Q-667 / Q-668 | 06 | P0 | Native test baseline and portable Rust changes | Independent verification | Local paired RootFS replay passed after a CI RootFlush timeout. Scoped renderer and catalogue archive checks passed. |

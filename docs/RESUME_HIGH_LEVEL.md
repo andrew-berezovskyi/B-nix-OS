@@ -2,6 +2,20 @@
 
 M5 and M7 portable work can proceed in parallel with independent M8 installer and M10 SDK preparation. The owner paused new kernel, driver, hardware and low-level platform implementation for this cycle. The native acceptance gates remain open.
 
+## Native-ready checkpoint
+
+| Track | Verified result | Remaining native work |
+| --- | --- | --- |
+| M5 rendering | `3dd392a` bypasses covered lower layers only after checking the exact alpha region in the immutable source frame. The fallback retains normal source-over order. Independent QA passed 76 tests. | Normal-image framebuffer handoff and Ring 3 compositor, shared surfaces and authorized input. |
+| M5 editor | `a8266ea` and `7db6197` provide bounded, wrapping, bidirectional UTF-8 literal search and selection on a document. The last saved bytes and dirty state remain intact. All 15 buffer and document tests passed. | Bind the portable API to the editor's search controls and test with the native file service. |
+| M7 catalogue | `7a3d874` and `96f8014` bind original manifest bytes, versions, release channels and the scope of a completeness claim to an accepted index. Tests use fixture authentication and digest callbacks. | Define the signature envelope and trusted key, domain, freshness and rollback policy. Require the verified index at the Store transaction service boundary. |
+| M8 Live | `d34b540` carries the selected locale and keyboard into a typed Live request, clears installation state and cannot start the installer executor. All 13 installer model tests passed. | Connect a trusted Live session launcher and real storage/execution services independently. |
+| M10 SDK | `4e32663` checks reproducibility in CI. Two fresh local builds verified exact ELF and manifest bytes, three theme images, and rejection of same-length tampering. | Authorize a standalone SDK ELF in the guest and verify an independent GUI application against the eventual native service. |
+
+Clean archive `e34f389` passed `bash tools/qa/host-checks.sh` (506 Rust and 10 Python cases, exit 0), five byte-identical frames against `178a5bd`, the interactive desktop regression and 32 fixture-only installer captures. Local evidence is in `target/bnix/high-level-e34f389-host.log` and `target/bnix/high-level-e34f389-visual.log`. Independent evidence is in the [QA record](coordination/agents/06-render-catalog.md).
+
+The first [native CI attempt for `178a5bd`](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/50045153927) stopped after a guest VirtIO `RootFlush` timeout in `virtio-root-commit-commit` (QEMU exit 35). The paired read-only reopen did not run on that attempt. Independent QA replayed the exact revision locally on a disposable image with both guests returning 33 and the suite returning 0. The cause of the original timeout remains open. Keep the full CI check enabled and review the deferred M4 evidence before changing low-level code.
+
 ## Component checkpoints
 
 | Scope | Readiness | Evidence |
@@ -74,8 +88,8 @@ The full local QEMU baseline from clean archive `40eb372` passed 169 cases with 
 ## Resume in order
 
 1. Verify the protected GitHub account, fetch, compare branch heads and actions, and read the [task board](coordination/BOARD.md) and [integration record](coordination/INTEGRATION.md). Use the exact revision for lock and host checks.
-2. Continue M5 in the same interactive host adapter and Rust components. Bind Snap and virtual workspaces to window actions, add Calculator, Text Editor and Task Monitor views, exercise the integrated session at both target resolutions, and expand locale coverage. Add event tests for each binding.
-3. Continue M7 with catalog authentication and immutable per-file verification. Persist and reconcile authenticated transaction receipts before enabling actual Store install/update/remove actions.
-4. Continue M8 with typed installer preview input, validation errors and Back navigation. Keep physical devices outside this cycle. Add a separate native target/executor contract before real execution is possible.
-5. Continue M10 with SDK project validation and reusable GUI examples. Keep the documented static loading contract revision-scoped and defer guest application launch until the package and process services are admitted.
+2. Continue M5 in the shared Rust components. Bind document search and portable focus behavior to reusable editor controls, expand workspace and window lifecycle tests, and prepare compositor boundary integration. Use the host adapter for regression checks and keep the operating-system session the primary goal.
+3. Continue M7 with the signature envelope and trusted-catalog service integration. Persist and reconcile authenticated transaction receipts before enabling actual Store install/update/remove actions.
+4. Continue M8 with session-service consumption of typed Live preferences and planner validation using only disposable fixture descriptors. The approved target and exclusive lease remain mandatory for installer execution.
+5. Continue M10 with SDK project validation and reusable GUI examples. Keep the static loading contract revision-scoped and defer guest application launch until the package and process services are admitted.
 6. Resume the outstanding M4 gates under the [kernel handoff](RESUME_KERNEL.md) when priorities change. Use the [native integration gates](NATIVE_HIGH_LEVEL_INTEGRATION.md) to advance native acceptance in order.

@@ -2,7 +2,7 @@
 
 The multi-agent kernel work extends the initramfs baseline `0d2d8b7`. The [kernel handoff](RESUME_KERNEL.md) and [team task board](coordination/BOARD.md) record implementation and acceptance. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
 
-The current owner-directed cycle pauses low-level implementation and advances independent M5 and M7 components. The [high-level handoff](RESUME_HIGH_LEVEL.md) records verified components, host previews and the preserved low-level worktrees. Native acceptance remains open for M4, M5 and M7.
+The current owner-directed cycle prioritizes native-ready M5 components and advances independent M7, M8 and M10 work while low-level implementation is paused. The [high-level handoff](RESUME_HIGH_LEVEL.md) records verified components, host previews and preserved low-level worktrees. Native acceptance for these milestones and M4 remains open.
 
 | Milestone | State | Evidence or next check |
 |---|---|---|
@@ -11,12 +11,12 @@ The current owner-directed cycle pauses low-level implementation and advances in
 | M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
 | M3 | VERIFIED | The exact `7163ee1` clean build passed 180 host cases, 64 distinct QEMU cases, independent production/IPC/nesting replays and reproducible boot artifacts. |
 | M4 | IN PROGRESS | Isolated QEMU profiles verify AP dispatch, live read-only VirtIO DMA and GPT recovery. Production SMP scheduling, VFS and persistent writes are open. |
-| M5 | IN PROGRESS | The restartable Windows/WSL2 preview verifies 720p/1080p presentation, Snap, two workspaces and seven application views. Native display, input and compositor acceptance remain open. |
+| M5 | IN PROGRESS | The shared compositor has an exact opaque-layer repaint path. The Windows/WSL2 preview verifies 720p/1080p presentation, Snap, two workspaces and seven application views. Native display, input and compositor acceptance remain open. |
 | M6 | PLANNED | Native networking acceptance follows [SPEC.md](SPEC.md). |
-| M7 | IN PROGRESS | Offline manifest, dependency plans, update and Store models have verified components. Native services and acceptance remain open. |
-| M8 | IN PROGRESS | The installer has a disk-free state model and fixture-driven host previews. Native target selection and execution remain gated. |
+| M7 | IN PROGRESS | Verified components include manifest, dependency plans, update and Store models, and exact manifest binding for an authenticated catalogue index. Trusted key management and native transaction services remain open. |
+| M8 | IN PROGRESS | The installer has a disk-free state model, fixture-driven host previews and a typed Live preferences handoff. Native target selection, execution and session startup remain gated. |
 | M9 | PLANNED | Native graphics acceleration and device acceptance follow [SPEC.md](SPEC.md). |
-| M10 | IN PROGRESS | The native Rust SDK example builds a validated static ELF64 and staged manifest. Guest launch and the native graphical SDK remain open. |
+| M10 | IN PROGRESS | The SDK builds a validated static ELF64 and staged manifest. Two clean SDK builds reproduce the CLI, manifest and three Toolkit scene artifacts. Guest launch and the native graphical SDK remain open. |
 | M11 | PLANNED | Native compatibility work and acceptance follow [SPEC.md](SPEC.md). |
 
 ## M5 Silver Birch control appearance
