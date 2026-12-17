@@ -11,12 +11,12 @@ The current owner-directed cycle prioritizes native-ready M5 components and adva
 | M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
 | M3 | VERIFIED | The exact `7163ee1` clean build passed 180 host cases, 64 distinct QEMU cases, independent production/IPC/nesting replays and reproducible boot artifacts. |
 | M4 | IN PROGRESS | Isolated QEMU profiles verify AP dispatch, live read-only VirtIO DMA and GPT recovery. Production SMP scheduling, VFS and persistent writes are open. |
-| M5 | IN PROGRESS | Shared software composition validates modal workspace activation and draws glyph coverage without temporary pixel buffers. Rust apps exercise Files history, Terminal scrollback, Editor history and Settings. Native display, input and compositor acceptance remain open. |
+| M5 | IN PROGRESS | Shared software composition validates modal workspace activation, draws glyph masks without temporary pixel buffers, and paints the approved boot contour. Host Files supports localized tabs, navigation and sorting. Native display, input, VFS and compositor acceptance remain open. |
 | M6 | PLANNED | Native networking acceptance follows [SPEC.md](SPEC.md). |
-| M7 | IN PROGRESS | The local Linux tool verifies scoped Ed25519 statements, exact catalogue bytes, expiry and sequence, then persists an accepted checkpoint under an anchored lock. Trusted provisioning, trusted time and native package transactions remain open. |
+| M7 | IN PROGRESS | The local Linux tool verifies scoped Ed25519 statements, exact catalogue bytes, expiry and sequence. It persists an accepted checkpoint or reads a versioned offer against that exact active checkpoint under an anchored lock. Trusted provisioning, trusted time and native package transactions remain open. |
 | M8 | IN PROGRESS | The model checks full-plan approval, reconciles uncertain execution and binds Live session receipts. OVMF booted the normal OS from a disposable GPT/FAT32 VirtIO disk without optical media on `qemu64` and `max`. Native execution, Live startup and persistence remain gated. |
 | M9 | PLANNED | Native graphics acceleration and device acceptance follow [SPEC.md](SPEC.md). |
-| M10 | IN PROGRESS | Reproducible SDK exports include a validated static CLI and a package archive. Separate QEMU images run the CLI and validate Silver Birch RGBA pixels in a private Ring 3 buffer using the normal kernel. Runtime package launch and native GUI IPC and presentation remain open. |
+| M10 | IN PROGRESS | Reproducible SDK builds include a validated static CLI, a package archive and a freestanding UI sample. Separate QEMU images run the CLI and verify Silver Birch controls and approved boot contour pixels in private Ring 3 memory. Runtime package launch and native GUI IPC and presentation remain open. |
 | M11 | PLANNED | Native compatibility work and acceptance follow [SPEC.md](SPEC.md). |
 
 ## M5 Silver Birch control appearance

@@ -141,7 +141,7 @@ impl Session {
         };
         let extent = stack.output_extent();
         let Ok(limits) = ResizeLimits::new((minimum_width, APP_HEIGHT), extent) else {
-            self.notify("The window layout does not fit the workspace.");
+            self.notify(SystemNotice::Layout);
             return Ok(());
         };
         let area = ShellLayout::new(
@@ -159,7 +159,7 @@ impl Session {
         let proposal = match placement.propose_with_limits(mode, area, limits) {
             Ok(proposal) => proposal,
             Err(PlacementError::MinimumSize | PlacementError::MaximumSize) => {
-                self.notify("The window layout does not fit the workspace.");
+                self.notify(SystemNotice::Layout);
                 return Ok(());
             }
             Err(error) => return Err(failure(error).into()),

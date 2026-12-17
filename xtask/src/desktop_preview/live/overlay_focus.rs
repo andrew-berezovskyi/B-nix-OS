@@ -107,8 +107,8 @@ mod tests {
     fn notification_focus_does_not_activate_a_replacement_row() -> crate::Result {
         let mut session = Session::new(Mode::Dark, false)?;
         let mut renderer = Renderer::new()?;
-        session.notify("First local notice");
-        session.notify("Second local notice");
+        session.notices.post(0, "First local notice");
+        session.notices.post(0, "Second local notice");
         session.command(Command::Overlay(Overlay::Notifications))?;
         renderer.frame(&mut session)?;
         session.event(Event::DownKey)?;

@@ -19,6 +19,42 @@ pub(super) const TOAST_BOUNDS: Rect = Rect {
     height: 65,
 };
 
+#[derive(Clone, Copy)]
+pub(super) enum SystemNotice {
+    Appearance,
+    Locale,
+    Motion,
+    Controls,
+    Layout,
+}
+
+impl SystemNotice {
+    pub(super) const fn body(self, uk: bool) -> &'static str {
+        match (self, uk) {
+            (Self::Appearance, false) => "Appearance updated for this session.",
+            (Self::Appearance, true) => {
+                "\u{41e}\u{444}\u{43e}\u{440}\u{43c}\u{43b}\u{435}\u{43d}\u{43d}\u{44f} \u{441}\u{435}\u{430}\u{43d}\u{441}\u{443} \u{43e}\u{43d}\u{43e}\u{432}\u{43b}\u{435}\u{43d}\u{43e}."
+            }
+            (Self::Locale, false) => "Desktop language updated.",
+            (Self::Locale, true) => {
+                "\u{41c}\u{43e}\u{432}\u{443} \u{440}\u{43e}\u{431}\u{43e}\u{447}\u{43e}\u{433}\u{43e} \u{441}\u{442}\u{43e}\u{43b}\u{443} \u{437}\u{43c}\u{456}\u{43d}\u{435}\u{43d}\u{43e}."
+            }
+            (Self::Motion, false) => "Motion preference updated.",
+            (Self::Motion, true) => {
+                "\u{41d}\u{430}\u{43b}\u{430}\u{448}\u{442}\u{443}\u{432}\u{430}\u{43d}\u{43d}\u{44f} \u{430}\u{43d}\u{456}\u{43c}\u{430}\u{446}\u{456}\u{457} \u{43e}\u{43d}\u{43e}\u{432}\u{43b}\u{435}\u{43d}\u{43e}."
+            }
+            (Self::Controls, false) => "Window controls moved.",
+            (Self::Controls, true) => {
+                "\u{41a}\u{43d}\u{43e}\u{43f}\u{43a}\u{438} \u{432}\u{456}\u{43a}\u{43e}\u{43d} \u{43f}\u{435}\u{440}\u{435}\u{43c}\u{456}\u{449}\u{435}\u{43d}\u{43e}."
+            }
+            (Self::Layout, false) => "The window layout does not fit the workspace.",
+            (Self::Layout, true) => {
+                "\u{421}\u{445}\u{435}\u{43c}\u{430} \u{432}\u{456}\u{43a}\u{43e}\u{43d} \u{43d}\u{435} \u{432}\u{43c}\u{456}\u{449}\u{443}\u{454}\u{442}\u{44c}\u{441}\u{44f}."
+            }
+        }
+    }
+}
+
 pub(super) struct Center {
     inbox: Inbox,
     admission: Admission,
@@ -104,6 +140,40 @@ impl Center {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_post_notices_in_the_active_language() -> crate::Result {
+        use super::super::{Command, Session};
+        use bnix_ui_theme::Mode;
+
+        let mut session = Session::new(Mode::Dark, true)?;
+        session.command(Command::Motion)?;
+        assert_eq!(
+            session.notice_toast().unwrap().body,
+            "Motion preference updated."
+        );
+
+        session.command(Command::Locale)?;
+        assert!(session.uk);
+        assert_eq!(
+            session.notice_toast().unwrap().body,
+            "\u{41c}\u{43e}\u{432}\u{443} \u{440}\u{43e}\u{431}\u{43e}\u{447}\u{43e}\u{433}\u{43e} \u{441}\u{442}\u{43e}\u{43b}\u{443} \u{437}\u{43c}\u{456}\u{43d}\u{435}\u{43d}\u{43e}."
+        );
+        assert!(
+            session
+                .notices
+                .rows()
+                .any(|notice| notice.body == "Motion preference updated.")
+        );
+
+        session.command(Command::Locale)?;
+        assert!(!session.uk);
+        assert_eq!(
+            session.notice_toast().unwrap().body,
+            "Desktop language updated."
+        );
+        Ok(())
+    }
 
     #[test]
     fn toast_duration_lock_and_dnd_never_backfill() {

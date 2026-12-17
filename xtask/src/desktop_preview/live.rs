@@ -25,6 +25,7 @@ use bnix_ui_theme::Mode;
 
 use super::{png, rgb};
 use apps::Apps;
+use notices::SystemNotice;
 use paint::Ui;
 
 pub(crate) use server::serve;
@@ -308,9 +309,9 @@ impl Session {
         Ok(())
     }
 
-    fn notify(&mut self, text: &'static str) {
+    fn notify(&mut self, notice: SystemNotice) {
         let tick = self.notice_tick().unwrap_or(0);
-        self.notices.post(tick, text);
+        self.notices.post(tick, notice.body(self.uk));
     }
 
     fn notice_tick(&self) -> Option<u64> {
@@ -354,16 +355,16 @@ impl Session {
             Command::Theme(mode) => {
                 if self.mode != mode {
                     self.mode = mode;
-                    self.notify("Appearance updated for this preview session.");
+                    self.notify(SystemNotice::Appearance);
                 }
             }
             Command::Locale => {
                 self.uk = !self.uk;
-                self.notify("Launcher language updated.");
+                self.notify(SystemNotice::Locale);
             }
             Command::Motion => {
                 self.reduced = !self.reduced;
-                self.notify("Motion preference updated.");
+                self.notify(SystemNotice::Motion);
             }
             Command::Side => {
                 self.side = if self.side == Side::Right {
@@ -371,7 +372,7 @@ impl Session {
                 } else {
                     Side::Right
                 };
-                self.notify("Window controls moved.");
+                self.notify(SystemNotice::Controls);
             }
             Command::ClearNotices => self.notices.clear(),
             Command::DismissNotice(id) => self.notices.dismiss(id),
