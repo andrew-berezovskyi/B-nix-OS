@@ -138,6 +138,42 @@ const FILES: [File; 5] = [
     },
 ];
 
+struct FileChrome {
+    location: &'static str,
+    back: &'static str,
+    forward: &'static str,
+    parent: &'static str,
+    filter: &'static str,
+    clear: &'static str,
+    empty: &'static str,
+    keyboard: &'static str,
+    bytes: &'static str,
+}
+
+const FILE_CHROME_EN: FileChrome = FileChrome {
+    location: "Preview fixtures",
+    back: "Back",
+    forward: "Forward",
+    parent: "Up",
+    filter: "Type to filter entries",
+    clear: "Clear",
+    empty: "No matching entries",
+    keyboard: "Arrow keys to select / Enter to open",
+    bytes: "B",
+};
+
+const FILE_CHROME_UK: FileChrome = FileChrome {
+    location: "\u{414}\u{435}\u{43c}\u{43e}\u{43d}\u{441}\u{442}\u{440}\u{430}\u{446}\u{456}\u{439}\u{43d}\u{456} \u{444}\u{430}\u{439}\u{43b}\u{438}",
+    back: "\u{41d}\u{430}\u{437}\u{430}\u{434}",
+    forward: "\u{423}\u{43f}\u{435}\u{440}\u{435}\u{434}",
+    parent: "\u{412}\u{433}\u{43e}\u{440}\u{443}",
+    filter: "\u{412}\u{432}\u{435}\u{434}\u{456}\u{442}\u{44c} \u{442}\u{435}\u{43a}\u{441}\u{442} \u{434}\u{43b}\u{44f} \u{444}\u{456}\u{43b}\u{44c}\u{442}\u{440}\u{443}\u{432}\u{430}\u{43d}\u{43d}\u{44f}",
+    clear: "\u{421}\u{43a}\u{438}\u{43d}\u{443}\u{442}\u{438}",
+    empty: "\u{41d}\u{435}\u{43c}\u{430}\u{454} \u{437}\u{431}\u{456}\u{433}\u{456}\u{432}",
+    keyboard: "\u{421}\u{442}\u{440}\u{456}\u{43b}\u{43a}\u{438} \u{2014} \u{432}\u{438}\u{431}\u{440}\u{430}\u{442}\u{438}, Enter \u{2014} \u{432}\u{456}\u{434}\u{43a}\u{440}\u{438}\u{442}\u{438}",
+    bytes: "\u{411}",
+};
+
 struct DirectoryView {
     id: u64,
     query: String,
@@ -395,10 +431,12 @@ impl Files {
 
     fn draw(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
         let theme = ui.theme();
+        let uk = ui.locale_uk();
+        let chrome = if uk { &FILE_CHROME_UK } else { &FILE_CHROME_EN };
         let view = self.view();
         let location = self.history().current().as_str();
         ui.text(
-            &format!("Preview fixtures  /  {location}"),
+            &format!("{}  /  {location}", chrome.location),
             20,
             16,
             330,
@@ -408,19 +446,19 @@ impl Files {
         for (x, label, action, available) in [
             (
                 360,
-                "Back",
+                chrome.back,
                 FILE_BACK,
                 self.history().target(FileDirection::Back).is_some(),
             ),
             (
                 464,
-                "Forward",
+                chrome.forward,
                 FILE_FORWARD,
                 self.history().target(FileDirection::Forward).is_some(),
             ),
             (
                 568,
-                "Up",
+                chrome.parent,
                 FILE_PARENT,
                 self.history().current().parent().is_some(),
             ),
@@ -433,7 +471,7 @@ impl Files {
         }
         ui.field(
             if view.query.is_empty() {
-                "Type to filter entries"
+                chrome.filter
             } else {
                 &view.query
             },
@@ -441,10 +479,10 @@ impl Files {
             46,
             408,
         )?;
-        ui.button("Clear", 440, 46, 82, FILE_CLEAR, false)?;
+        ui.button(chrome.clear, 440, 46, 82, FILE_CLEAR, false)?;
         for (x, width, action, sort, english, ukrainian) in FILE_SORT_CONTROLS {
             ui.button(
-                if ui.locale_uk() { ukrainian } else { english },
+                if uk { ukrainian } else { english },
                 x,
                 46,
                 width,
@@ -460,9 +498,10 @@ impl Files {
                 format!("{}/", listed.entry.name.as_str())
             } else {
                 format!(
-                    "{}   {} B",
+                    "{}   {} {}",
                     listed.entry.name.as_str(),
-                    listed.size_bytes.unwrap_or_default()
+                    listed.size_bytes.unwrap_or_default(),
+                    chrome.bytes
                 )
             };
             ui.button(
@@ -476,7 +515,7 @@ impl Files {
         }
         if listing.entries().len() == 0 {
             ui.text(
-                "No matching entries",
+                chrome.empty,
                 20,
                 94,
                 340,
@@ -503,7 +542,7 @@ impl Files {
             }
         }
         ui.text(
-            "Arrow keys to select / Enter to open",
+            chrome.keyboard,
             20,
             228,
             346,
