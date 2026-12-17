@@ -10,7 +10,7 @@ use fontdue::{Font, FontSettings, Metrics};
 mod caret;
 
 use caret::CaretRows;
-pub use caret::{Caret, CaretLayout};
+pub use caret::{Caret, CaretLayout, SelectionRect};
 
 const SUBPIXELS: u32 = 64;
 const CACHE_ENTRIES: usize = 128;

@@ -12,6 +12,16 @@ pub struct Caret {
     pub height: u16,
 }
 
+/// One painted part of a source selection, in aligned logical pixels.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectionRect {
+    pub source: Range<usize>,
+    pub x: u16,
+    pub top: u32,
+    pub width: u16,
+    pub height: u16,
+}
+
 pub struct CaretLayout {
     pub(super) layout: Layout,
     pub(super) rows: CaretRows,
@@ -37,6 +47,42 @@ impl CaretLayout {
                     .iter()
                     .find(|stop| stop.byte == byte_offset)
                     .map(|&stop| self.caret(row, stop))
+            })
+    }
+
+    /// Yield the visible, positive-width part of a half-open selection on
+    /// each row, in visual order. Only whole visible scalars are included.
+    /// Line breaks, suppressed spaces, and clipped suffixes have no
+    /// rectangle. Reverse and empty ranges produce no rectangles.
+    ///
+    /// The iterator borrows the caret map and needs no additional storage.
+    pub fn selection_rects(
+        &self,
+        source: Range<usize>,
+    ) -> impl Iterator<Item = SelectionRect> + '_ {
+        self.rows
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(move |(row, range)| {
+                let stops = &self.rows.stops[range.clone()];
+                let start = stops.partition_point(|stop| stop.byte < source.start);
+                let end = stops.partition_point(|stop| stop.byte <= source.end);
+                let selected = stops.get(start..end)?;
+                let first = *selected.first()?;
+                let last = *selected.last()?;
+                let width = last.x - first.x;
+                if width == 0 {
+                    return None;
+                }
+                let caret = self.caret(row, first);
+                Some(SelectionRect {
+                    source: first.byte..last.byte,
+                    x: caret.x,
+                    top: caret.top,
+                    width,
+                    height: caret.height,
+                })
             })
     }
 
