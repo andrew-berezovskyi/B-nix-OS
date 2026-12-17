@@ -9,6 +9,7 @@ pub mod installed_graph;
 pub mod presentation;
 pub mod resolver;
 pub mod store;
+pub mod transaction;
 pub mod update;
 
 pub const MAX_BYTES: usize = 64 * 1024;
