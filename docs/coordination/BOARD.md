@@ -225,3 +225,8 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | D-543 | 03 | P0 | D-542 modal routing | Workspace focus | `e3c0fd7` tracks roots and resolves the current modal leaf. Atomic family visibility is next. |
 | I-519 | 01 | P0 | Shell UI and approved fonts | Shell locale | `408468c` changes rendered panel and overlay labels while retaining exact click bounds in English and Ukrainian. |
 | P-719 | 04/06 | P1 | P-718 and trusted public-key input | Local detached-signature tool | `3148afa` checks the RFC vector and verifies a real externally signed index under a pinned scope. Native trust and activation are open. |
+| D-544 / D-545 | 03/06 | P0 | D-543 root focus | Workspace activation | `cd7130e` and `72243a0` keep modal families intact and preflight visibility and activation. `68d7a5e` binds the operation to the Rust Desktop session. |
+| A-546 | 05/06 | P0 | Directory identity and Files list | Files navigation | `b793ec7` and `a9906e1` restore exact fixture visit state through rendered Back and Forward controls. VFS lookup remains a dependency. |
+| A-547 | 05/06 | P0 | Terminal viewport | Scrollback | `0c32cd5` and `cd8c6e3` retain styled rows and isolate the live draft during history browsing. |
+| I-520 | 01/06 | P0 | Glyph coverage and software composition | Text paint | `91ac93b` removes temporary pixel buffers for glyphs and passed five byte-exact profile replays. |
+| P-808 | 04/06 | P1 | Typed Live Mode | Session receipt model | `3d796ed` binds Live launch/cancel receipts to exact attempts. Native service dispatch and session creation remain open. |
