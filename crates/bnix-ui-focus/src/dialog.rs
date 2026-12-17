@@ -59,6 +59,10 @@ impl<const TARGETS: usize, const MODALS: usize> Dialogs<TARGETS, MODALS> {
         self.focus.focus(id)
     }
 
+    pub(crate) fn focus_owner(&self) -> &Focus<TARGETS, MODALS> {
+        &self.focus
+    }
+
     pub fn focused(&self) -> Option<WidgetId> {
         self.focus.current()
     }

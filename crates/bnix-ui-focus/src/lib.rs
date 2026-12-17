@@ -5,6 +5,7 @@
 
 use core::num::NonZeroU64;
 
+pub mod confirmation;
 pub mod dialog;
 pub mod layout;
 pub mod scroll;
