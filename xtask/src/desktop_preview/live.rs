@@ -135,6 +135,19 @@ enum Drag {
     Resize { id: WindowId, origin: (i32, i32) },
 }
 
+enum EditorKeys {
+    Unclaimed,
+    FindTab,
+    DocumentMotion,
+}
+
+enum EditorMotion {
+    LineStart,
+    LineEnd,
+    WordLeft,
+    WordRight,
+}
+
 enum Event<'a> {
     Down(u32, u32),
     Move(u32, u32),
@@ -143,6 +156,7 @@ enum Event<'a> {
     Enter,
     Backspace,
     FocusTab { backward: bool },
+    EditorMotion { motion: EditorMotion, extend: bool },
     Escape,
     UpKey,
     DownKey,
@@ -541,8 +555,19 @@ impl Session {
         })
     }
 
+    fn editor_keys(&mut self) -> EditorKeys {
+        if self.overlay.is_some() || self.active() != Some(App::Editor) {
+            EditorKeys::Unclaimed
+        } else if self.apps.editor_find_open() {
+            EditorKeys::FindTab
+        } else {
+            EditorKeys::DocumentMotion
+        }
+    }
+
+    #[cfg(test)]
     fn editor_owns_tab(&mut self) -> bool {
-        self.overlay.is_none() && self.active() == Some(App::Editor) && self.apps.editor_find_open()
+        matches!(self.editor_keys(), EditorKeys::FindTab)
     }
 
     fn event(&mut self, event: Event<'_>) -> crate::Result {
@@ -816,6 +841,53 @@ mod editor_pointer_tests {
             bounds.x as u32 + local_x,
             bounds.y as u32 + local_y,
         ))
+    }
+
+    #[test]
+    fn editor_shortcuts_extend_across_multibyte_words_and_newlines() -> crate::Result {
+        let mut session = Session::new(Mode::Light, false)?;
+        session.launch(App::Editor)?;
+        let original = "a \u{457}\u{441}\n\u{43a}\u{456}\u{442} z";
+        session.event(Event::Text(original))?;
+        assert!(matches!(session.editor_keys(), EditorKeys::DocumentMotion));
+        for (motion, extend, anchor, cursor) in [
+            (EditorMotion::WordLeft, false, 14, 14),
+            (EditorMotion::WordLeft, false, 7, 7),
+            (EditorMotion::LineEnd, true, 7, 15),
+            (EditorMotion::WordLeft, true, 7, 14),
+            (EditorMotion::WordLeft, true, 7, 7),
+            (EditorMotion::WordLeft, true, 7, 2),
+            (EditorMotion::LineStart, true, 7, 0),
+            (EditorMotion::WordRight, true, 7, 2),
+            (EditorMotion::LineEnd, false, 6, 6),
+        ] {
+            session.event(Event::EditorMotion { motion, extend })?;
+            assert_eq!(
+                session.apps.editor_contents(),
+                (original, Selection { anchor, cursor })
+            );
+        }
+
+        session.apps.begin_editor_find();
+        assert!(matches!(session.editor_keys(), EditorKeys::FindTab));
+        let motion = || Event::EditorMotion {
+            motion: EditorMotion::LineStart,
+            extend: true,
+        };
+        session.event(motion())?;
+        assert_eq!(session.apps.editor_contents().1.range(), 6..6);
+        session.event(Event::Escape)?;
+        session.event(Event::Text("!"))?;
+        assert_eq!(
+            session.apps.editor_contents().0,
+            "a \u{457}\u{441}!\n\u{43a}\u{456}\u{442} z"
+        );
+
+        session.command(Command::Overlay(Overlay::Lock))?;
+        assert!(matches!(session.editor_keys(), EditorKeys::Unclaimed));
+        session.event(motion())?;
+        assert_eq!(session.apps.editor_contents().1.range(), 7..7);
+        Ok(())
     }
 
     #[test]

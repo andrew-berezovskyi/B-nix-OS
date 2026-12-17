@@ -12,7 +12,9 @@ use bnix_render::{
 };
 use bnix_ui_theme::Mode;
 
-use super::{App, Event, HEIGHT, Session, WIDTH, failure, paint::Renderer};
+use super::{
+    App, EditorKeys, EditorMotion, Event, HEIGHT, Session, WIDTH, failure, paint::Renderer,
+};
 use crate::desktop_preview::png;
 
 const HEADER_MAX: usize = 4096;
@@ -118,10 +120,14 @@ fn handle(
             let result = renderer
                 .frame(session)
                 .and_then(|pixels| desktop_image(scale, pixels));
-            image(stream, result, session.editor_owns_tab())
+            image(stream, result, session.editor_keys())
         }
-        ("GET", "/cursor-light.png") => image(stream, cursor(CursorStyle::Light), false),
-        ("GET", "/cursor-dark.png") => image(stream, cursor(CursorStyle::Dark), false),
+        ("GET", "/cursor-light.png") => {
+            image(stream, cursor(CursorStyle::Light), EditorKeys::Unclaimed)
+        }
+        ("GET", "/cursor-dark.png") => {
+            image(stream, cursor(CursorStyle::Dark), EditorKeys::Unclaimed)
+        }
         ("POST", "/event")
             if request
                 .origin
@@ -137,12 +143,12 @@ fn handle(
                 );
             };
             match session.event(event) {
-                Ok(()) => reply_with_tab(
+                Ok(()) => reply_with_editor_keys(
                     stream,
                     "204 No Content",
                     "text/plain",
                     b"",
-                    session.editor_owns_tab(),
+                    session.editor_keys(),
                 ),
                 Err(error) => {
                     eprintln!("desktop-live input: {error}");
@@ -193,9 +199,13 @@ fn desktop_image(scale: u32, pixels: &[u8]) -> crate::Result<Vec<u8>> {
     png::encode(width, height, &scaled)
 }
 
-fn image(stream: &mut TcpStream, result: crate::Result<Vec<u8>>, find_tab: bool) -> io::Result<()> {
+fn image(
+    stream: &mut TcpStream,
+    result: crate::Result<Vec<u8>>,
+    editor_keys: EditorKeys,
+) -> io::Result<()> {
     match result {
-        Ok(bytes) => reply_with_tab(stream, "200 OK", "image/png", &bytes, find_tab),
+        Ok(bytes) => reply_with_editor_keys(stream, "200 OK", "image/png", &bytes, editor_keys),
         Err(error) => {
             eprintln!("desktop-live paint: {error}");
             reply(
@@ -368,6 +378,21 @@ fn parse_event(body: &str) -> Option<Event<'_>> {
         ("backspace", "") => Some(Event::Backspace),
         ("tab", "") => Some(Event::FocusTab { backward: false }),
         ("shift-tab", "") => Some(Event::FocusTab { backward: true }),
+        (
+            "editor-home" | "editor-end" | "editor-word-left" | "editor-word-right",
+            "" | "extend",
+        ) => {
+            let motion = match kind {
+                "editor-home" => EditorMotion::LineStart,
+                "editor-end" => EditorMotion::LineEnd,
+                "editor-word-left" => EditorMotion::WordLeft,
+                _ => EditorMotion::WordRight,
+            };
+            Some(Event::EditorMotion {
+                motion,
+                extend: rest == "extend",
+            })
+        }
         ("escape", "") => Some(Event::Escape),
         ("previous", "") => Some(Event::UpKey),
         ("next", "") => Some(Event::DownKey),
@@ -384,20 +409,20 @@ fn parse_event(body: &str) -> Option<Event<'_>> {
 }
 
 fn reply(stream: &mut TcpStream, status: &str, media: &str, body: &[u8]) -> io::Result<()> {
-    reply_with_tab(stream, status, media, body, false)
+    reply_with_editor_keys(stream, status, media, body, EditorKeys::Unclaimed)
 }
 
-fn reply_with_tab(
+fn reply_with_editor_keys(
     stream: &mut TcpStream,
     status: &str,
     media: &str,
     body: &[u8],
-    find_tab: bool,
+    editor_keys: EditorKeys,
 ) -> io::Result<()> {
-    let keyboard_header = if find_tab {
-        "X-Bnix-Find-Tab: 1\r\n"
-    } else {
-        ""
+    let keyboard_header = match editor_keys {
+        EditorKeys::Unclaimed => "",
+        EditorKeys::FindTab => "X-Bnix-Find-Tab: 1\r\n",
+        EditorKeys::DocumentMotion => "X-Bnix-Editor-Navigation: 1\r\n",
     };
     write!(
         stream,

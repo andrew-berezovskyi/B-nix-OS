@@ -9,6 +9,7 @@ test("viewer keeps text input separate from explicit submission", async () => {
   const elements = new Map();
   const events = [];
   let findTab = false;
+  let editorNavigation = false;
   const context = vm.createContext({
     document: {
       querySelector(selector) {
@@ -29,7 +30,13 @@ test("viewer keeps text input separate from explicit submission", async () => {
       if (url === "/event") events.push(request.body);
       return {
         ok: true, blob: async () => new Blob(),
-        headers: { get: (name) => findTab && name === "X-Bnix-Find-Tab" ? "1" : null },
+        headers: {
+          get(name) {
+            if (findTab && name === "X-Bnix-Find-Tab") return "1";
+            if (editorNavigation && name === "X-Bnix-Editor-Navigation") return "1";
+            return null;
+          },
+        },
       };
     },
   });
@@ -79,4 +86,29 @@ test("viewer keeps text input separate from explicit submission", async () => {
   await settle();
   assert.equal(press("Tab"), false);
   assert.equal(events.at(-1), "escape");
+  assert.equal(press("Home"), false);
+  assert.equal(press("ArrowLeft", { ctrlKey: true }), false);
+
+  editorNavigation = true;
+  press("Enter");
+  await settle();
+  assert.equal(press("Home"), true);
+  assert.equal(press("End", { shiftKey: true }), true);
+  assert.equal(press("ArrowLeft", { ctrlKey: true }), true);
+  assert.equal(press("ArrowRight", { ctrlKey: true, shiftKey: true }), true);
+  assert.equal(press("Home", { ctrlKey: true }), false);
+  assert.equal(press("End", { isComposing: true }), false);
+  assert.equal(press("ArrowLeft", { ctrlKey: true, altKey: true }), true);
+  await settle();
+  assert.deepEqual(events.slice(-5), [
+    "editor-home", "editor-end extend", "editor-word-left",
+    "editor-word-right extend", "workspace-previous",
+  ]);
+
+  editorNavigation = false;
+  findTab = true;
+  press("Enter");
+  await settle();
+  assert.equal(press("Home"), false);
+  assert.equal(press("ArrowRight", { ctrlKey: true }), false);
 });
