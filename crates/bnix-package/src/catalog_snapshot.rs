@@ -16,6 +16,9 @@ pub use planned_payload::{
     VerifiedPlan,
 };
 
+mod staging;
+pub use staging::{StagingBudget, StagingError, StagingFit};
+
 const MAX_INSTALLED: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
