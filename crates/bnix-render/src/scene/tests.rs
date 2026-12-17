@@ -84,6 +84,134 @@ fn backdrop_is_below_windows_and_wrong_extent_keeps_damage() {
         .unwrap();
     assert_eq!(&output[..4], &[70, 50, 30, 0]);
     assert_eq!(&output[OUTPUT_PITCH + 4..OUTPUT_PITCH + 8], &[2, 4, 8, 0]);
+    let mut translucent = pixels;
+    translucent[..4].copy_from_slice(&[15, 25, 35, 128]);
+    let backdrop = Surface::new(backdrop_layout, &translucent).unwrap();
+    let mut target = OutputBuffer::new(WIDTH, HEIGHT, OUTPUT_PITCH, format(), &mut output).unwrap();
+    scene.windows().invalidate_rect(bounds(0, 0));
+    scene
+        .repaint_with_backdrop(
+            &layers,
+            None,
+            &[],
+            Some(backdrop),
+            &mut scratch,
+            &mut target,
+        )
+        .unwrap();
+    assert_eq!(&output[..4], &[53, 37, 21, 0]);
+    assert_eq!(&output[4..8], &[70, 50, 30, 0]);
+}
+
+#[test]
+fn opaque_seed_copies_only_the_verified_rectangle_and_preserves_padding() {
+    let layout = Layout::new(2, 2, 9, PixelFormat::Rgba8888).unwrap();
+    let damage = Coverage {
+        x: 2,
+        y: 1,
+        width: 1,
+        height: 2,
+    };
+    let source_bounds = bounds(1, 1);
+    let origin = source_origin(source_bounds, damage).unwrap();
+    assert_eq!(origin, (1, 0));
+    assert_eq!(source_origin(bounds(0, 1), damage), None);
+    assert_eq!(source_origin(bounds(i32::MIN, 1), damage), None);
+    let mut pixels = [0; 17];
+    pixels[4..8].copy_from_slice(&[31, 71, 93, 255]);
+    pixels[13..17].copy_from_slice(&[90, 51, 13, 255]);
+    for format in [PixelFormat::Rgba8888, PixelFormat::Bgra8888] {
+        let mut target = [0xa5; SCRATCH_PITCH * HEIGHT as usize];
+        let scratch_layout = Layout::new(WIDTH, HEIGHT, SCRATCH_PITCH, format).unwrap();
+        let mut expected = target;
+        let first = SCRATCH_PITCH + 8;
+        expected[first..first + 4].copy_from_slice(&format.rgba([31, 71, 93, 255]));
+        let second = first + SCRATCH_PITCH;
+        expected[second..second + 4].copy_from_slice(&format.rgba([90, 51, 13, 255]));
+        assert!(copy_opaque(
+            &mut SurfaceMut::new(scratch_layout, &mut target).unwrap(),
+            damage,
+            Surface::new(layout, &pixels).unwrap(),
+            origin,
+        ));
+        assert_eq!(target, expected);
+        let mut translucent = pixels;
+        translucent[16] = 254;
+        target.fill(0x5a);
+        assert!(!copy_opaque(
+            &mut SurfaceMut::new(scratch_layout, &mut target).unwrap(),
+            damage,
+            Surface::new(layout, &translucent).unwrap(),
+            origin,
+        ));
+        assert_eq!(target, [0x5a; SCRATCH_PITCH * HEIGHT as usize]);
+    }
+}
+
+#[test]
+fn opaque_middle_layer_culls_hidden_pixels_and_keeps_translucent_upper_order() {
+    let mut scene = Scene::new(scratch_layout(), BG).unwrap();
+    let middle_bounds = bounds(-1, 1);
+    let upper_bounds = bounds(0, 0);
+    let lower = scene.windows().insert(middle_bounds).unwrap();
+    let middle = scene.windows().insert(middle_bounds).unwrap();
+    let upper = scene.windows().insert(upper_bounds).unwrap();
+    // Only the second column of the middle frame is on screen.
+    const MIDDLE: [u8; 16] = [0, 0, 0, 0, 20, 80, 50, 255, 0, 0, 0, 0, 70, 21, 95, 255];
+    const WITH_HOLE: [u8; 16] = [0, 0, 0, 0, 20, 80, 50, 255, 0, 0, 0, 0, 10, 11, 12, 64];
+    const REPLACEMENT: [u8; 16] = [
+        111, 120, 130, 255, 111, 120, 130, 255, 111, 120, 130, 255, 111, 120, 130, 255,
+    ];
+    let mut layers = [
+        Layer {
+            window: upper,
+            surface: frame(&TOP),
+        },
+        Layer {
+            window: lower,
+            surface: frame(&BASE),
+        },
+        Layer {
+            window: middle,
+            surface: frame(&MIDDLE),
+        },
+    ];
+    let mut scratch = [0xa5; SCRATCH_PITCH * HEIGHT as usize];
+    let mut target = [0x5a; OUTPUT_PITCH * HEIGHT as usize];
+    repaint(&mut scene, &layers, &mut scratch, &mut target).unwrap();
+    let initial = reference(&[
+        (middle_bounds, &BASE),
+        (middle_bounds, &MIDDLE),
+        (upper_bounds, &TOP),
+    ]);
+    assert_eq!(target, initial);
+
+    scene.windows().invalidate(lower).unwrap();
+    assert_eq!(
+        scene.windows().damage(),
+        &[Coverage {
+            x: 0,
+            y: 1,
+            width: 1,
+            height: 2
+        }]
+    );
+    layers[1].surface = frame(&REPLACEMENT);
+    repaint(&mut scene, &layers, &mut scratch, &mut target).unwrap();
+    assert_eq!(target, initial);
+
+    scene.windows().invalidate(middle).unwrap();
+    layers[2].surface = frame(&WITH_HOLE);
+    repaint(&mut scene, &layers, &mut scratch, &mut target).unwrap();
+    assert_eq!(
+        target,
+        reference(&[
+            (middle_bounds, &REPLACEMENT),
+            (middle_bounds, &WITH_HOLE),
+            (upper_bounds, &TOP)
+        ])
+    );
+    assert!(scene.windows().damage().is_empty());
 }
 
 fn reference(layers: &[(Rect, &[u8])]) -> [u8; OUTPUT_PITCH * HEIGHT as usize] {

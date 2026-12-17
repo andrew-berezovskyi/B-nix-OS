@@ -239,17 +239,48 @@ impl Scene {
         }
 
         for &damage in self.stack.damage() {
-            fill(scratch, damage, self.background);
+            let opaque_window =
+                ordered
+                    .clone()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(index, (window, frame))| {
+                        if !window.visible {
+                            return None;
+                        }
+                        let origin = source_origin(window.bounds, damage)?;
+                        Some((
+                            index,
+                            *frame.expect("visible layer belongs to the verified frame set"),
+                            origin,
+                        ))
+                    });
+            // Check one candidate window per region. A late transparent pixel
+            // falls back to regular composition without scanning more windows.
+            let first_layer = match opaque_window {
+                Some((index, surface, origin)) if copy_opaque(scratch, damage, surface, origin) => {
+                    index + 1
+                }
+                _ => 0,
+            };
             let clip = Rect {
                 x: damage.x as i32,
                 y: damage.y as i32,
                 width: damage.width,
                 height: damage.height,
             };
-            if let Some(backdrop) = backdrop {
-                scratch.composite_over(backdrop, 0, 0, clip);
+            if first_layer == 0 {
+                let backdrop_origin = (damage.x as usize, damage.y as usize);
+                if !backdrop
+                    .is_some_and(|image| copy_opaque(scratch, damage, image, backdrop_origin))
+                {
+                    fill(scratch, damage, self.background);
+                    if let Some(backdrop) = backdrop {
+                        scratch.composite_over(backdrop, 0, 0, clip);
+                    }
+                }
             }
-            for (window, frame) in ordered.clone() {
+            for (window, frame) in ordered.clone().skip(first_layer) {
                 if window.visible {
                     let frame = *frame.expect("visible layer belongs to the verified frame set");
                     scratch.composite_over(frame, window.bounds.x, window.bounds.y, clip);
@@ -272,6 +303,55 @@ impl Scene {
         self.stack.clear_damage();
         Ok(())
     }
+}
+
+/// Translate a complete damage region into the covering source's coordinates.
+fn source_origin(bounds: Rect, damage: Coverage) -> Option<(usize, usize)> {
+    let x = i64::from(damage.x) - i64::from(bounds.x);
+    let y = i64::from(damage.y) - i64::from(bounds.y);
+    (x >= 0
+        && y >= 0
+        && x + i64::from(damage.width) <= i64::from(bounds.width)
+        && y + i64::from(damage.height) <= i64::from(bounds.height))
+    .then_some((x as usize, y as usize))
+}
+
+/// The caller supplies a checked source region matching the destination
+/// damage. An opaque source replaces the destination exactly under source-over.
+fn copy_opaque(
+    scratch: &mut SurfaceMut<'_>,
+    damage: Coverage,
+    source: Surface<'_>,
+    (source_x, source_y): (usize, usize),
+) -> bool {
+    let row_bytes = damage.width as usize * PIXEL_BYTES;
+    let source_rows = (source_y..source_y + damage.height as usize).map(|y| {
+        let start = source.layout.offset(source_x, y);
+        &source.bytes[start..start + row_bytes]
+    });
+    if source_rows.clone().any(|row| {
+        row.as_chunks::<PIXEL_BYTES>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] != 255)
+    }) {
+        return false;
+    }
+
+    for (y, source_row) in (damage.y as usize..).zip(source_rows) {
+        let dst = scratch.layout.offset(damage.x as usize, y);
+        let target_row = &mut scratch.bytes[dst..dst + row_bytes];
+        if source.layout.format == scratch.layout.format {
+            target_row.copy_from_slice(source_row);
+        } else {
+            let source_pixels = source_row.as_chunks::<PIXEL_BYTES>().0;
+            let target_pixels = target_row.as_chunks_mut::<PIXEL_BYTES>().0;
+            for (&[r, g, b, a], pixel) in source_pixels.iter().zip(target_pixels) {
+                *pixel = [b, g, r, a];
+            }
+        }
+    }
+    true
 }
 
 fn fill(surface: &mut SurfaceMut<'_>, coverage: Coverage, background: [u8; 3]) {
