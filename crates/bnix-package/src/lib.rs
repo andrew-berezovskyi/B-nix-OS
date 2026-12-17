@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod check_schedule;
+pub mod installed_graph;
 pub mod presentation;
 pub mod resolver;
 pub mod store;
