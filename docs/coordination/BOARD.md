@@ -104,13 +104,16 @@ The starting baseline is `0d2d8b7`. M0–M3 are verified. Native M4 work and lat
 | P-434 / Q-643 | 01 / 04 / 06 | VERIFIED VM SLICE | `c1f329d` reads 32 MiB through native VirtIO, checks the full checksum, and rejects unauthorized reads without touching disk. Namespace integration remains separate. |
 | P-435 / Q-644 | 01 / 04 / 06 | VERIFIED VM SLICE | `47632e4` reads a named fragmented file through a recovered GPT volume and rejects a CRC-valid metadata alias before reading file data. |
 | K-413 / K-414 | 01 / 02 | VERIFIED VM SLICE | `47632e4` binds the native BSP owner to a CPU slot and shares checked SYSCALL scratch and frame layout with AP entry. |
-| K-415 / K-416 | 02 | VERIFIED WORKER SLICE | `d42f352` validates dense CPU registration and private AP entry stacks. `995e3cc` runs a real initramfs ELF on a registered AP and reclaims it after acknowledgement. Combined runner integration is next. |
-| K-417 | 02 | IN PROGRESS | Verify repeated AP ELF handoffs with fixed-vector wake and generation-tagged acknowledgements. |
-| Q-645 / Q-646 | 06 | VERIFIED WORKER SLICE | `26e47fd` records eight native guest interruption and read-only restart pairs through a staged NBD backend. Combined candidate replay remains next. |
-| P-436 / P-437 | 01 / 04 | IN PROGRESS | The portable nested path reader passed its worker tests. The lead is validating full-tree inventory and shared ownership checks for the offline checker. |
+| K-415 / K-416 | 01 / 02 | VERIFIED VM SLICE | `360d2f3` validates dense CPU registration and private AP stacks and runs a native initramfs ELF on a registered AP, then reclaims it after acknowledgement. |
+| K-417 | 01 / 02 | VERIFIED VM SLICE | `360d2f3` verifies two AP ELF jobs on distinct roots with fixed-vector wake and stale-generation rejection. |
+| K-418 / K-419 | 02 | VERIFIED WORKER SLICE | `dde904f` verifies AP user fault recovery. `0f39f75` verifies two AP-local hardware timer interrupts and resumptions. Exact combined candidate replay is in progress. |
+| Q-645 / Q-646 | 01 / 06 | VERIFIED VM SLICE | `360d2f3` verifies eight native guest interruption and read-only restart pairs through a staged NBD backend. |
+| P-436 / P-437 | 01 / 04 / 06 | VERIFIED COMPONENT | `360d2f3` adds bounded nested path resolution, 1,000-file tree inventory, global cross-branch extent checks and an offline regular-image checker. Integrated native namespace replay is in progress. |
 | P-438 | 01 / 04 | IN PROGRESS | Verify native copy-on-write replacement, FLUSH, read-only reopen and exhausted reservations using fresh disposable disks. |
 | A-513 | 05 | VERIFIED COMPONENT | `3988063` preserves applied preferences on backend refusal and retains the draft for retry. Native preferences persistence remains open. |
+| A-514 | 05 | VERIFIED COMPONENT | `3f39193` retains text, selection and acknowledged baseline when a save callback refuses the exact bytes. |
 | D-518 | 03 | VERIFIED COMPONENT | `f3aa2da` verifies pointer capture for the authenticated topmost window owner, including cancellation and occlusion behavior. |
+| D-519 | 03 | VERIFIED COMPONENT | `57685e0` preserves existing geometry until the current owner commits a correctly sized replacement frame. |
 | D-517 | 03 | VERIFIED COMPONENT | `b65578a` removes a disconnected client's windows, preserves survivor paint order and restores focus. The exposed-pixel reference passed. |
 | D-516 | 03 | VERIFIED COMPONENT | `f7a96b8` verifies portable buffer generations and exact commit/read completion ownership. Native compositor mappings remain open. |
 

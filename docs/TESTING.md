@@ -153,7 +153,21 @@ When QEMU closes the QMP socket before acknowledging a fully sent `device_add`, 
 
 `cargo xtask test --suite virtio-root` uses read-only GPT fixtures with two checkpoint records and independently generated root data. It exercises healthy redundant roots, fallback on a new root checksum error, and refusal of two damaged roots. The runner compares every byte of the raw image after each case.
 
-`cargo xtask test --suite virtio-root-commit` attaches only a freshly created regular-file image. It verifies the real new-root WRITE, FLUSH, checkpoint WRITE and FLUSH sequence. The host compares the complete file after commit and after a fresh process reopens it read-only. The guest and host check both previous roots, new generation 13 and exactly two changed sectors. This demonstrates restart under the tested backend configuration. Abrupt-reset fault injection remains separate.
+`cargo xtask test --suite virtio-root-commit` attaches only a freshly created regular-file image. It verifies the real new-root WRITE, FLUSH, checkpoint WRITE and FLUSH sequence. The host compares the complete file after commit and after a fresh process reopens it read-only. The guest and host check both previous roots, new generation 13 and exactly two changed sectors.
+
+The storage interruption job runs the same native guest against a private userspace NBD server. Prepare the ISO pair and a new initial image, then interrupt each ordered WRITE and FLUSH before and after the operation. The results include the exact native I/O failure and a successful read-only reopen. Every output is a new regular-file scratch image. The model scopes durability to completed backend flushes and verifies byte-for-byte expected snapshots.
+
+```bash
+scratch=$(mktemp -d)
+python3 tools/qa/virtio_root_crash.py --prepare-dir "$scratch/media"
+python3 tools/qa/virtio_root_crash.py \
+  --commit-iso "$scratch/media/commit.iso" \
+  --reopen-iso "$scratch/media/reopen.iso" \
+  --initial "$scratch/media/initial.raw" \
+  --run-dir "$scratch/matrix"
+```
+
+`cargo xtask test --suite ap-elf` runs an archived shell ELF under a verified AP owner. `--suite ap-elf-wake` uses two distinct roots and fixed-vector xAPIC wake, and rejects the stale completion before reclaim. Both use q35/TCG with 256 MiB and each combination of qemu64/max and 2/4 vCPUs.
 
 `cargo xtask test --suite vfs` exercises two actual Ring 3 roots on `qemu64` and `max`. It observes 16 completed file calls, rejects two invalid destinations without changing file position or the writable page edge, and verifies descriptor isolation, actual archive reads, seek, EOF, close and exact frame recovery.
 
