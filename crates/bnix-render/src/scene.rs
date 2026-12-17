@@ -6,6 +6,8 @@ use crate::{
     window_stack::{MAX_WINDOWS, WindowId, WindowStack},
 };
 
+pub mod shell;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SceneError {
     OutputGeometry,
@@ -15,6 +17,7 @@ pub enum SceneError {
     MissingLayer(WindowId),
     LayerGeometry(WindowId),
     CursorFrame,
+    Shell(shell::Error),
     Presentation(OutputError),
 }
 
@@ -75,6 +78,7 @@ pub struct Scene {
     stack: WindowStack,
     background: [u8; 3],
     cursor: Option<Cursor>,
+    shell: Option<shell::Shell>,
 }
 
 impl Scene {
@@ -86,6 +90,7 @@ impl Scene {
             stack: WindowStack::new(output),
             background,
             cursor: None,
+            shell: None,
         };
         scene.invalidate_output();
         Ok(scene)
@@ -105,6 +110,24 @@ impl Scene {
             self.background = background;
             self.invalidate_output();
         }
+    }
+
+    /// Install or remove shell chrome and invalidate its old and new regions.
+    /// Reapply the shell state when its caller-supplied artwork changes.
+    pub fn set_shell(&mut self, shell: Option<shell::Shell>) -> Result<(), SceneError> {
+        if let Some(shell) = &shell {
+            let panel = shell.layout().panel();
+            if (panel.width, shell.layout().output_height()) != self.stack.output_extent() {
+                return Err(SceneError::Shell(shell::Error::OutputGeometry));
+            }
+        }
+        for chrome in [self.shell.as_ref(), shell.as_ref()].into_iter().flatten() {
+            for area in chrome.chrome() {
+                self.stack.invalidate_rect(area);
+            }
+        }
+        self.shell = shell;
+        Ok(())
     }
 
     /// Replace, move or hide the cursor. Reapplying the same geometry
@@ -138,6 +161,24 @@ impl Scene {
         scratch: &mut SurfaceMut<'_>,
         output: &mut OutputBuffer<'_>,
     ) -> Result<(), SceneError> {
+        self.repaint_with_shell(layers, cursor_frame, &[], scratch, output)
+    }
+
+    /// Repaint the window scene, shell chrome and cursor in that order.
+    /// The artwork slice describes the complete current visible shell art.
+    pub fn repaint_with_shell(
+        &mut self,
+        layers: &[Layer<'_>],
+        cursor_frame: Option<Surface<'_>>,
+        art: &[shell::Art<'_>],
+        scratch: &mut SurfaceMut<'_>,
+        output: &mut OutputBuffer<'_>,
+    ) -> Result<(), SceneError> {
+        if let Some(shell) = &self.shell {
+            shell.validate_art(art).map_err(SceneError::Shell)?;
+        } else if !art.is_empty() {
+            return Err(SceneError::Shell(shell::Error::NoShell));
+        }
         let cursor = match (self.cursor, cursor_frame) {
             (None, None) => None,
             (Some(cursor), Some(frame))
@@ -195,6 +236,9 @@ impl Scene {
                     let frame = *frame.expect("visible layer belongs to the verified frame set");
                     scratch.composite_over(frame, window.bounds.x, window.bounds.y, clip);
                 }
+            }
+            if let Some(shell) = &self.shell {
+                shell.paint(scratch, damage, art);
             }
             if let Some((bounds, cursor)) = cursor {
                 scratch.composite_over(cursor, bounds.x, bounds.y, clip);
