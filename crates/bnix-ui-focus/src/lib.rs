@@ -8,6 +8,7 @@ use core::num::NonZeroU64;
 pub mod dialog;
 pub mod layout;
 pub mod scroll;
+pub mod semantics;
 pub mod tabs;
 
 /// The toolkit assigns a fresh identity whenever it recreates a widget.
@@ -195,12 +196,16 @@ impl<const TARGETS: usize, const MODALS: usize> Focus<TARGETS, MODALS> {
     }
 
     fn eligible(&self, target: Target) -> bool {
+        target.enabled && self.visible_in_active_scope(target)
+    }
+
+    fn visible_in_active_scope(&self, target: Target) -> bool {
         let active = self
             .depth
             .checked_sub(1)
             .and_then(|index| self.modals[index])
             .map(|modal| modal.id);
-        target.visible && target.enabled && target.modal == active
+        target.visible && target.modal == active
     }
 }
 
