@@ -34,6 +34,15 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    /// Decode statement metadata without authenticating it or checking time.
+    pub fn decode_statement(bytes: &[u8]) -> Result<Self, Error> {
+        let checkpoint = statement(bytes).ok_or(Error::Statement)?;
+        if checkpoint.issued_at >= checkpoint.expires_at {
+            return Err(Error::InvalidValidity);
+        }
+        Ok(checkpoint)
+    }
+
     /// Encode the exact canonical v1 statement bytes for an external signer.
     /// The caller supplies the digest of the complete catalog index.
     pub fn encode_statement(self) -> Result<[u8; STATEMENT_BYTES], Error> {
