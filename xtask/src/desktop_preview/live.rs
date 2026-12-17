@@ -98,6 +98,7 @@ impl App {
 enum Overlay {
     Launcher,
     Controls,
+    Overview,
     Notifications,
     Welcome,
     Lock,
@@ -117,6 +118,7 @@ enum Command {
     ToggleDnd,
     Place(window_chrome::Mode),
     MoveWorkspace,
+    ActivateOverview(WorkspaceId, WindowId),
 }
 
 #[derive(Clone, Copy)]
@@ -360,6 +362,7 @@ impl Session {
         let previous_overlay = self.overlay;
         match action {
             Command::Open(app) => self.launch(app)?,
+            Command::Overlay(Overlay::Overview) if previous_overlay != Some(Overlay::Controls) => {}
             Command::Overlay(overlay) => {
                 self.overlay = (self.overlay != Some(overlay)).then_some(overlay);
                 self.overlay_opened = self.clock.map(|_| Instant::now());
@@ -405,6 +408,23 @@ impl Session {
             Command::MoveWorkspace => {
                 self.overlay = None;
                 self.move_active_window()?;
+            }
+            Command::ActivateOverview(workspace, window) => {
+                if previous_overlay == Some(Overlay::Overview)
+                    && self.workspaces.active() == workspace
+                    && self.app_for(window).is_some()
+                {
+                    let stack = self.scene.windows();
+                    let available = self
+                        .workspaces
+                        .overview(stack, workspace)
+                        .map_err(failure)?
+                        .any(|member| member.id == window && member.visible);
+                    if available {
+                        stack.focus(window).map_err(failure)?;
+                        self.overlay = None;
+                    }
+                }
             }
         }
         if self.overlay != previous_overlay {
@@ -768,7 +788,7 @@ impl Session {
             }
         } else if matches!(
             self.overlay,
-            Some(Overlay::Controls | Overlay::Notifications)
+            Some(Overlay::Controls | Overlay::Notifications | Overlay::Overview)
         ) {
             return self.panel_key(event);
         } else if self.overlay.is_none() {
