@@ -18,7 +18,9 @@ use super::{
 use crate::desktop_preview::png;
 
 const HEADER_MAX: usize = 4096;
-const BODY_MAX: usize = 192;
+const TEXT_SCALAR_MAX: usize = 256;
+const TEXT_BYTES_MAX: usize = TEXT_SCALAR_MAX * 4;
+const BODY_MAX: usize = "text ".len() + TEXT_BYTES_MAX;
 const PAGE: &[u8] = include_bytes!("viewer.html");
 const SCRIPT: &[u8] = include_bytes!("viewer.js");
 const STYLE: &[u8] = include_bytes!("viewer.css");
@@ -369,7 +371,10 @@ fn parse_event(body: &str) -> Option<Event<'_>> {
             })
         }
         ("text", text)
-            if !text.is_empty() && text.len() <= 64 && !text.chars().any(char::is_control) =>
+            if !text.is_empty()
+                && text.len() <= TEXT_BYTES_MAX
+                && text.chars().count() <= TEXT_SCALAR_MAX
+                && !text.chars().any(char::is_control) =>
         {
             Some(Event::Text(text))
         }
@@ -443,4 +448,20 @@ fn reply_with_editor_keys(
         keyboard_header
     )?;
     stream.write_all(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_bounded_paste_reaches_rust_as_one_event() {
+        let text = "\u{1f342}".repeat(TEXT_SCALAR_MAX);
+        let body = format!("text {text}");
+        assert_eq!(body.len(), BODY_MAX);
+        assert!(matches!(parse_event(&body), Some(Event::Text(payload)) if payload == text));
+        let too_many_scalars = format!("text {}", "a".repeat(TEXT_SCALAR_MAX + 1));
+        assert!(parse_event(&too_many_scalars).is_none());
+        assert!(parse_event("text command\nmore").is_none());
+    }
 }

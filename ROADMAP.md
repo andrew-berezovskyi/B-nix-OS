@@ -21,6 +21,13 @@ The current cycle temporarily pauses low-level implementation and prioritizes M5
 
 The [owner's parallel development plan](docs/coordination/M5_M7_M8_M10_PARALLEL_DEVELOPMENT.md) adds independent M8 installer planning and [M10 SDK work](sdk/README.md) to this cycle. Native milestones keep their acceptance order.
 
+The current QEMU baseline independently verifies read-only UEFI boot from
+prepared GPT/FAT32 media and Silver Birch Toolkit pixel checks inside a
+guest process. Native desktop presentation, installer execution and
+application launch from an installed package remain acceptance gates.
+The package track verifies signed local catalogue activation and durable
+checkpoint comparisons while native services are being prepared.
+
 [Status and evidence](docs/STATUS.md) · [Acceptance criteria](docs/SPEC.md)
 
 [Six-role development plan](docs/coordination/PARALLEL_PLAN.md) · [Parallel task board](docs/coordination/BOARD.md) · [Integration record](docs/coordination/INTEGRATION.md)

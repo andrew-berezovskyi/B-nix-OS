@@ -75,21 +75,14 @@ editor.addEventListener("input", (event) => {
   editor.value = "";
   // Submission belongs to the Enter key handler, never to pasted text.
   if (/[\u0000-\u001f\u007f-\u009f]/u.test(text)) return;
-  // The Rust host accepts bounded UTF-8 input events. Split by scalar so
-  // composed text and pastes never cut a multi-byte character in half.
-  const encoder = new TextEncoder();
-  let part = "";
+  // A paste must reach Rust as one transaction so adjacent graphemes
+  // cannot move the caret between fragments of that paste.
   let count = 0;
-  for (const scalar of text) {
-    if (count === 256) break;
+  for (const _scalar of text) {
     count += 1;
-    if (encoder.encode(part + scalar).length > 64) {
-      action("text " + part);
-      part = "";
-    }
-    part += scalar;
+    if (count > 256) return;
   }
-  if (part) action("text " + part);
+  if (text) action("text " + text);
 });
 view.addEventListener("focus", () => editor.focus({ preventScroll: true }));
 

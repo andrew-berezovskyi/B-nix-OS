@@ -50,11 +50,20 @@ test("viewer keeps text input separate from explicit submission", async () => {
   assert.equal(input.value, "");
   assert.deepEqual(events, []);
 
-  const text = "a".repeat(63) + "\u{1f342}";
+  const text = "a".repeat(60) + "\u{1f1fa}!";
   input.value = text;
   input.handlers.get("input")({ isComposing: false });
   await settle();
-  assert.deepEqual(events, ["text " + "a".repeat(63), "text \u{1f342}"]);
+  assert.deepEqual(events, ["text " + text]);
+
+  input.value = "\u{1f342}".repeat(256);
+  input.handlers.get("input")({ isComposing: false });
+  await settle();
+  assert.equal(events.at(-1), "text " + "\u{1f342}".repeat(256));
+  input.value = "x".repeat(257);
+  input.handlers.get("input")({ isComposing: false });
+  await settle();
+  assert.equal(events.length, 2);
 
   input.handlers.get("keydown")({ key: "Enter", preventDefault() {} });
   await settle();

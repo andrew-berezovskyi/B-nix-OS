@@ -574,6 +574,15 @@ mod tests {
         editor.text("!");
         assert_eq!(editor.contents().0, "\u{1f1fa}\u{1f1e6}!");
 
+        let mut editor = Editor::default();
+        editor.text("\u{1f1e6}");
+        assert!(editor.select(0, 0));
+        let paste = format!("{}\u{1f1fa}!", "a".repeat(60));
+        assert!(editor.key(Event::Text(&paste)));
+        assert_eq!(editor.contents().0, format!("{paste}\u{1f1e6}"));
+        editor.replay_edit(false);
+        assert_eq!(editor.contents().0, "\u{1f1e6}");
+
         editor.activate(5);
         assert!(editor.key(Event::Text("\u{456}\u{308}")));
         assert!(editor.key(Event::EditorMotion {
