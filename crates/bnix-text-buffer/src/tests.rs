@@ -1,6 +1,47 @@
 use super::*;
 
 #[test]
+fn word_motion_preserves_utf8_offsets_and_skips_punctuation() {
+    let text = "one_two: \u{43a}\u{456}\u{442} \u{1f342} 20";
+    let mut buffer = TextBuffer::<48>::from_utf8(text.as_bytes()).unwrap();
+    let second = text.find('\u{43a}').unwrap();
+    let third = text.find("20").unwrap();
+
+    buffer.move_word(Direction::Later, false);
+    assert_eq!(
+        buffer.selection(),
+        Selection {
+            anchor: second,
+            cursor: second
+        }
+    );
+    buffer.move_word(Direction::Later, true);
+    assert_eq!(
+        buffer.selection(),
+        Selection {
+            anchor: second,
+            cursor: third
+        }
+    );
+    buffer.move_word(Direction::Earlier, false);
+    assert_eq!(buffer.selection().cursor, second);
+    buffer.move_word(Direction::Earlier, false);
+    assert_eq!(buffer.selection().cursor, 0);
+
+    buffer
+        .set_selection(Selection {
+            anchor: text.len(),
+            cursor: text.len(),
+        })
+        .unwrap();
+    buffer.move_word(Direction::Earlier, false);
+    assert_eq!(buffer.selection().cursor, third);
+    buffer.move_word(Direction::Later, false);
+    assert_eq!(buffer.selection().cursor, text.len());
+    assert_eq!(buffer.text(), text);
+}
+
+#[test]
 fn moves_and_extends_in_scalar_units_and_collapses_to_nearest_edge() {
     let mut buffer = TextBuffer::<24>::from_utf8("A\u{0416}\u{1f642}Z".as_bytes()).unwrap();
     buffer.move_cursor(Direction::Later, false);

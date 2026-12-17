@@ -95,6 +95,30 @@ impl<const CAPACITY: usize> TextBuffer<CAPACITY> {
         self.select_to(next, extend);
     }
 
+    /// Move to the start of the nearest word in the requested direction.
+    /// Letters, numbers and underscores form a word. Separators and emoji
+    /// outside those categories are skipped in logical scalar order.
+    pub fn move_word(&mut self, direction: Direction, extend: bool) {
+        let Selection { anchor, cursor } = self.selection;
+        let next = match direction {
+            Direction::Earlier if !extend && anchor != cursor => anchor.min(cursor),
+            Direction::Later if !extend && anchor != cursor => anchor.max(cursor),
+            Direction::Earlier => self.text()[..cursor]
+                .char_indices()
+                .rev()
+                .skip_while(|&(_, scalar)| !word_scalar(scalar))
+                .take_while(|&(_, scalar)| word_scalar(scalar))
+                .last()
+                .map_or(0, |(byte, _)| byte),
+            Direction::Later => self.text()[cursor..]
+                .char_indices()
+                .skip_while(|&(_, scalar)| word_scalar(scalar))
+                .find(|&(_, scalar)| word_scalar(scalar))
+                .map_or(self.length, |(byte, _)| cursor + byte),
+        };
+        self.select_to(next, extend);
+    }
+
     /// Move to the start (Earlier) or end (Later) of the cursor's logical
     /// line. A line is separated by LF, and CR immediately before LF belongs
     /// to the separator. This operation leaves the buffer bytes untouched.
@@ -209,6 +233,10 @@ impl<const CAPACITY: usize> TextBuffer<CAPACITY> {
         }
         Ok(())
     }
+}
+
+fn word_scalar(scalar: char) -> bool {
+    scalar.is_alphanumeric() || scalar == '_'
 }
 
 #[cfg(test)]
