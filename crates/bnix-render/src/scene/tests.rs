@@ -802,3 +802,52 @@ fn unavailable_oversized_and_duplicate_shell_art_fails_before_damage_is_consumed
     assert_eq!(scratch_bytes, [0xa5; 64 * 82 * 4]);
     assert_eq!(scene.windows().damage().len(), 1);
 }
+
+#[test]
+fn window_local_damage_repaints_a_changed_pixel_under_a_translucent_layer() {
+    let mut scene = Scene::new(scratch_layout(), BG).unwrap();
+    let base = scene.windows().insert(bounds(1, 1)).unwrap();
+    let top = scene.windows().insert(bounds(2, 1)).unwrap();
+    let mut scratch = [0xa5; SCRATCH_PITCH * HEIGHT as usize];
+    let mut target = [0x5a; OUTPUT_PITCH * HEIGHT as usize];
+    let mut updated = BASE;
+    let mut layers = [
+        Layer {
+            window: base,
+            surface: frame(&BASE),
+        },
+        Layer {
+            window: top,
+            surface: frame(&TOP),
+        },
+    ];
+    repaint(&mut scene, &layers, &mut scratch, &mut target).unwrap();
+    let previous = target;
+    // Change the local right pixel of the base, under the top layer's
+    // translucent left pixel. Other pixels retain the previous frame.
+    updated[4..8].copy_from_slice(&[140, 20, 90, 255]);
+    layers[0].surface = frame(&updated);
+    scene
+        .windows()
+        .invalidate_regions(
+            base,
+            (2, 2),
+            &[Coverage {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 1,
+            }],
+        )
+        .unwrap();
+    repaint(&mut scene, &layers, &mut scratch, &mut target).unwrap();
+    assert_eq!(
+        target,
+        reference(&[(bounds(1, 1), &updated), (bounds(2, 1), &TOP)])
+    );
+    let changed = OUTPUT_PITCH + 8;
+    assert_ne!(target[changed..changed + 4], previous[changed..changed + 4]);
+    assert_eq!(target[..changed], previous[..changed]);
+    assert_eq!(target[changed + 4..], previous[changed + 4..]);
+    assert!(scene.windows().damage().is_empty());
+}

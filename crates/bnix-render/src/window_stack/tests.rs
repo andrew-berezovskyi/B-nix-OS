@@ -557,3 +557,147 @@ fn resize_counter_exhaustion_preserves_a_pending_offer_and_valid_recovery() {
     );
     assert_eq!(stack.windows()[0].bounds, rect(1, 2, 1, 1));
 }
+
+#[test]
+fn window_local_damage_translates_clips_and_never_wraps_at_output_edges() {
+    let mut stack = stack();
+    let left = stack.insert(rect(-3, -2, 8, 6)).unwrap();
+    let right = stack.insert(rect(18, 8, 5, 5)).unwrap();
+    let huge = stack
+        .insert(rect(i32::MAX, i32::MIN, u32::MAX, u32::MAX))
+        .unwrap();
+    stack.clear_damage();
+    stack
+        .invalidate_regions(
+            left,
+            (8, 6),
+            &[Coverage {
+                x: 2,
+                y: 1,
+                width: 3,
+                height: 3,
+            }],
+        )
+        .unwrap();
+    stack
+        .invalidate_regions(
+            right,
+            (5, 5),
+            &[Coverage {
+                x: 1,
+                y: 0,
+                width: 3,
+                height: 4,
+            }],
+        )
+        .unwrap();
+    stack
+        .invalidate_regions(
+            huge,
+            (u32::MAX, u32::MAX),
+            &[Coverage {
+                x: u32::MAX - 1,
+                y: 1 << 31,
+                width: 1,
+                height: 1,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        stack.damage(),
+        &[
+            Coverage {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2
+            },
+            Coverage {
+                x: 19,
+                y: 8,
+                width: 1,
+                height: 2
+            }
+        ],
+    );
+}
+
+#[test]
+fn invalid_or_stale_local_damage_keeps_existing_output_damage_untouched() {
+    let mut stack = stack();
+    let id = stack.insert(rect(4, 3, 5, 5)).unwrap();
+    stack.clear_damage();
+    let prior = Coverage {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    stack.invalidate_rect(rect(0, 0, 1, 1));
+    let valid = Coverage {
+        x: 0,
+        y: 0,
+        width: 2,
+        height: 2,
+    };
+    let outside = Coverage {
+        x: u32::MAX,
+        ..valid
+    };
+    assert_eq!(
+        stack.invalidate_regions(id, (5, 5), &[valid, outside]),
+        Err(StackError::DamageBounds)
+    );
+    assert_eq!(
+        stack.invalidate_regions(id, (5, 5), &[valid; MAX_SOURCE_DAMAGE_REGIONS + 1]),
+        Err(StackError::DamageCount)
+    );
+    assert_eq!(
+        stack.invalidate_regions(id, (5, 5), &[Coverage { height: 0, ..valid }]),
+        Err(StackError::DamageBounds)
+    );
+    assert_eq!(stack.damage(), &[prior]);
+
+    stack.resize(id, 4, 4).unwrap();
+    stack.clear_damage();
+    assert_eq!(
+        stack.invalidate_regions(id, (5, 5), &[valid]),
+        Err(StackError::DamageExtent)
+    );
+    assert!(stack.damage().is_empty());
+    stack.set_visible(id, false).unwrap();
+    stack.clear_damage();
+    stack.invalidate_regions(id, (4, 4), &[valid]).unwrap();
+    assert!(stack.damage().is_empty());
+    stack.close(id).unwrap();
+    stack.insert(rect(4, 3, 4, 4)).unwrap();
+    stack.clear_damage();
+    assert_eq!(
+        stack.invalidate_regions(id, (4, 4), &[valid]),
+        Err(StackError::Unknown)
+    );
+    assert!(stack.damage().is_empty());
+}
+
+#[test]
+fn window_local_damage_inherits_the_output_tracker_fallback() {
+    let mut stack = stack();
+    let id = stack.insert(rect(0, 0, 18, 1)).unwrap();
+    stack.clear_damage();
+    let regions: [Coverage; crate::damage::CAPACITY + 1] = core::array::from_fn(|x| Coverage {
+        x: x as u32,
+        y: 0,
+        width: 1,
+        height: 1,
+    });
+    stack.invalidate_regions(id, (18, 1), &regions).unwrap();
+    assert_eq!(
+        stack.damage(),
+        &[Coverage {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 10
+        }]
+    );
+}
