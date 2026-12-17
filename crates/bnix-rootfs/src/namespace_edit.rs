@@ -1,7 +1,6 @@
 //! Copy-on-write edits for one shallow, single-leaf regular-file namespace.
 
 use bnix_gpt::{Geometry, block::BlockDevice};
-use bnix_initramfs::crc32;
 use core::num::NonZeroU64;
 
 use crate::{
@@ -11,7 +10,7 @@ use crate::{
     file::Credentials,
     inode_index::{self, Index},
     inventory::{self, DirectoryJob, Node},
-    recover,
+    recover, root_checksum,
     space::{self, Extent},
     volume::{self, Root},
 };
@@ -108,7 +107,7 @@ pub fn apply<D: WritableBlockDevice>(
     }
     let previous = recovered.other.map_err(|_| Error::AlternateUnverified)?;
     read(device, checkpoint.root_lba, root_sector)?;
-    if crc32(root_sector) != checkpoint.root_checksum {
+    if root_checksum(root_sector) != checkpoint.root_checksum {
         return Err(Error::RootChecksum);
     }
     let root = Root::parse(geometry, checkpoint.root_lba, root_sector).map_err(Error::Root)?;

@@ -1,6 +1,5 @@
 extern crate std;
 
-use bnix_initramfs::crc32;
 use std::vec::Vec;
 
 use super::*;
@@ -141,7 +140,7 @@ fn disk() -> Disk {
             volume: VOLUME,
             generation: id(7 + slot as u64),
             root_lba: location,
-            root_checksum: crc32(&disk.sectors[location as usize]),
+            root_checksum: root_checksum(&disk.sectors[location as usize]),
         };
         checkpoint
             .encode(geometry, &mut disk.sectors[slot])
