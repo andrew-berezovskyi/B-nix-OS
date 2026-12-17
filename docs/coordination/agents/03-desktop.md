@@ -296,3 +296,10 @@ On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-gui-protocol` p
 `Scene::reconfigure_output` validates a replacement extent and, when supplied, matching shell chrome before selecting the new output and cursor. Success marks the complete replacement output dirty. Existing windows, ownership, stack and focus order, geometry, and pending resize offers survive the switch. Window positions are clipped against the new output immediately. Policy for moving and resizing applications after a mode change belongs to the caller.
 
 On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 84 tests. New fixtures compare shrink and grow repaint against reference pixels, verify odd stride and retained resize offers, reject stale output buffers, and verify rollback for invalid shell or extent. Formatting, strict locked offline host and freestanding Clippy, and the `x86_64-unknown-none` build exited 0. See `target/desktop-d536/validation.log`. Hardware mode setting, native shell reflow and QEMU presentation remain separate.
+
+
+## D-537 output reflow with negotiated window dimensions
+
+`Placement::propose_with_limits` uses the same inclusive `ResizeLimits` as the managed window resize offer. The caller can reflow its current mode into a changed work area. Snap and maximize proposals require the entire assigned rectangle to fit the negotiated dimensions, so an impossible proposal leaves the previous placement available. Floating restore may shrink to the work area and maximum client size while retaining the original rectangle for a later restore. The existing minimum-only proposal API remains supported.
+
+On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 86 tests. New fixtures cover offset and odd-width work areas, exact managed resize offer dimensions, minimum and maximum failures, and recovery of floating bounds as constraints relax. Formatting, strict locked offline host and freestanding Clippy, and the locked `x86_64-unknown-none` build exited 0. See `target/desktop-d537/validation.log`. Native geometry selection, resize commit and QEMU remain separate.

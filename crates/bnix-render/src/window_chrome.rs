@@ -1,6 +1,6 @@
 //! Logical titlebar controls and workspace-constrained window placement.
 
-use crate::{Coverage, Rect, scale::Point};
+use crate::{Coverage, Rect, scale::Point, window_stack::ResizeLimits};
 
 pub const CONTROL_WIDTH: u32 = 32;
 pub const TITLEBAR_HEIGHT: u32 = 36;
@@ -32,6 +32,7 @@ pub enum Error {
     EmptyFloatingBounds,
     WorkArea,
     MinimumSize,
+    MaximumSize,
 }
 
 pub struct Titlebar {
@@ -133,6 +134,30 @@ impl Placement {
         work_area: Coverage,
         minimum: (u32, u32),
     ) -> Result<Self, Error> {
+        self.propose_bounded(mode, work_area, minimum, (u32::MAX, u32::MAX))
+    }
+
+    /// Apply the same inclusive dimension limits used for a managed resize.
+    /// For output reflow, pass the current mode. Snap and maximized bounds
+    /// must fill their assigned area. Floating bounds may shrink to fit while
+    /// retaining the original rectangle for a later restore.
+    pub fn propose_with_limits(
+        self,
+        mode: Mode,
+        work_area: Coverage,
+        limits: ResizeLimits,
+    ) -> Result<Self, Error> {
+        let (minimum, maximum) = limits.dimension_bounds();
+        self.propose_bounded(mode, work_area, minimum, maximum)
+    }
+
+    fn propose_bounded(
+        self,
+        mode: Mode,
+        work_area: Coverage,
+        minimum: (u32, u32),
+        maximum: (u32, u32),
+    ) -> Result<Self, Error> {
         let area = checked_work_area(work_area)?;
         if minimum.0 == 0 || minimum.1 == 0 {
             return Err(Error::MinimumSize);
@@ -152,8 +177,8 @@ impl Placement {
                 }
             }
             Mode::Floating => {
-                let width = self.floating.width.min(area.width);
-                let height = self.floating.height.min(area.height);
+                let width = self.floating.width.min(area.width).min(maximum.0);
+                let height = self.floating.height.min(area.height).min(maximum.1);
                 let rightmost = area.x + (area.width - width) as i32;
                 let bottommost = area.y + (area.height - height) as i32;
                 Rect {
@@ -166,6 +191,9 @@ impl Placement {
         };
         if current.width < minimum.0 || current.height < minimum.1 {
             return Err(Error::MinimumSize);
+        }
+        if current.width > maximum.0 || current.height > maximum.1 {
+            return Err(Error::MaximumSize);
         }
         Ok(Self {
             current,
