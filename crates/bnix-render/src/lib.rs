@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod animation;
+pub mod boot_contour;
 pub mod damage;
 pub mod launcher;
 pub mod presentation;
