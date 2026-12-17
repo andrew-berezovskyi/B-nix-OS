@@ -1024,3 +1024,110 @@ fn bad_shell_or_output_leaves_active_damage_and_chrome_unchanged() {
     assert_eq!(&target[256..259], &[0x5a; 3]);
     assert!(scene.windows().damage().is_empty());
 }
+
+#[test]
+fn versioned_cursor_matches_full_repaint_for_style_shape_clip_and_offscreen_updates() {
+    use crate::desktop_art::{CursorShape, CursorStyle, paint_cursor_shape};
+
+    let layout = Layout::new(32, 24, 129, PixelFormat::Rgba8888).unwrap();
+    let bitmap_layout = Layout::new(16, 16, 65, PixelFormat::Rgba8888).unwrap();
+    let mut scene = Scene::new(layout, BG).unwrap();
+    let mut scratch = [0xa5; 129 * 24];
+    let mut actual = [0x5a; 131 * 24];
+    let mut previous_hotspot = None;
+
+    for (position, shape, style, revision, changed) in [
+        ((1, 1), CursorShape::Arrow, CursorStyle::Dark, 1, true),
+        ((1, 1), CursorShape::Arrow, CursorStyle::Dark, 1, false),
+        ((1, 1), CursorShape::Arrow, CursorStyle::Light, 2, true),
+        ((1, 1), CursorShape::Text, CursorStyle::Light, 3, true),
+        ((44, 35), CursorShape::Text, CursorStyle::Light, 3, true),
+        ((46, 38), CursorShape::Text, CursorStyle::Light, 3, false),
+        ((31, 23), CursorShape::Text, CursorStyle::Light, 3, true),
+    ] {
+        let mut pixels = [0; 65 * 16];
+        let mut bitmap = SurfaceMut::new(bitmap_layout, &mut pixels).unwrap();
+        let art = paint_cursor_shape(&mut bitmap, shape, style, (0, 0), 16).unwrap();
+        if let Some((previous_shape, hotspot)) = previous_hotspot
+            && previous_shape == shape
+        {
+            assert_eq!(art.hotspot, hotspot);
+        }
+        previous_hotspot = Some((shape, art.hotspot));
+        let bitmap = Surface::new(bitmap_layout, &pixels).unwrap();
+        let cursor = Cursor::new(position, art.hotspot, (art.size, art.size)).unwrap();
+
+        let past_scratch = scratch;
+        let past_output = actual;
+        scene.set_cursor_versioned(Some((cursor, CursorRevision(revision))));
+        assert_eq!(!scene.windows().damage().is_empty(), changed);
+        scene
+            .repaint_with_cursor(
+                &[],
+                Some(bitmap),
+                &mut SurfaceMut::new(layout, &mut scratch).unwrap(),
+                &mut OutputBuffer::new(32, 24, 131, format(), &mut actual).unwrap(),
+            )
+            .unwrap();
+
+        let mut reference = Scene::new(layout, BG).unwrap();
+        let mut full_scratch = [0xa5; 129 * 24];
+        let mut full = [0x5a; 131 * 24];
+        reference.set_cursor(Some(cursor));
+        reference
+            .repaint_with_cursor(
+                &[],
+                Some(bitmap),
+                &mut SurfaceMut::new(layout, &mut full_scratch).unwrap(),
+                &mut OutputBuffer::new(32, 24, 131, format(), &mut full).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(actual, full);
+        if !changed {
+            assert_eq!(actual, past_output);
+            assert_eq!(scratch, past_scratch);
+        }
+    }
+
+    scene.set_cursor_versioned(None);
+    scene
+        .repaint_with_cursor(
+            &[],
+            None,
+            &mut SurfaceMut::new(layout, &mut scratch).unwrap(),
+            &mut OutputBuffer::new(32, 24, 131, format(), &mut actual).unwrap(),
+        )
+        .unwrap();
+    for row in actual.chunks_exact(131) {
+        assert!(
+            row[..128]
+                .chunks_exact(4)
+                .all(|pixel| pixel == [BG[2], BG[1], BG[0], 0])
+        );
+        assert_eq!(&row[128..], &[0x5a; 3]);
+    }
+}
+
+#[test]
+fn cursor_legacy_refresh_and_output_replacement_forget_the_previous_revision() {
+    let cursor = Cursor::new((2, 1), (1, 1), (2, 2)).unwrap();
+    let state = Some((cursor, CursorRevision(7)));
+    let mut scene = Scene::new(scratch_layout(), BG).unwrap();
+    scene.set_cursor_versioned(state);
+    scene.windows().clear_damage();
+    scene.set_cursor_versioned(state);
+    assert!(scene.windows().damage().is_empty());
+
+    scene.set_cursor(Some(cursor));
+    assert!(!scene.windows().damage().is_empty());
+    scene.windows().clear_damage();
+    scene.set_cursor_versioned(state);
+    assert!(!scene.windows().damage().is_empty());
+
+    scene
+        .reconfigure_output(scratch_layout(), None, Some(cursor))
+        .unwrap();
+    scene.windows().clear_damage();
+    scene.set_cursor_versioned(state);
+    assert!(!scene.windows().damage().is_empty());
+}

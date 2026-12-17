@@ -74,10 +74,16 @@ impl Cursor {
     }
 }
 
+/// A compositor-assigned identity for immutable visible cursor pixels.
+/// Within a scene, use a different revision for any change to those pixels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CursorRevision(pub u64);
+
 pub struct Scene {
     stack: WindowStack,
     background: [u8; 3],
     cursor: Option<Cursor>,
+    cursor_revision: Option<CursorRevision>,
     shell: Option<shell::Shell>,
 }
 
@@ -88,6 +94,7 @@ impl Scene {
             stack: WindowStack::new(output),
             background,
             cursor: None,
+            cursor_revision: None,
             shell: None,
         };
         scene.invalidate_output();
@@ -115,6 +122,7 @@ impl Scene {
         self.stack.replace_output(output);
         self.shell = shell;
         self.cursor = cursor;
+        self.cursor_revision = None;
         Ok(())
     }
 
@@ -146,6 +154,26 @@ impl Scene {
     /// Replace, move or hide the cursor. Reapplying the same geometry
     /// invalidates it when its pixels change without a move.
     pub fn set_cursor(&mut self, cursor: Option<Cursor>) {
+        self.update_cursor(cursor);
+        self.cursor_revision = None;
+    }
+
+    /// Update a cursor with a trusted immutable bitmap identity. Equal bounds
+    /// and equal revision add no repaint damage. In-place pixel, style and
+    /// format changes require a different revision. Present the matching
+    /// bitmap when repainting.
+    pub fn set_cursor_versioned(&mut self, cursor: Option<(Cursor, CursorRevision)>) {
+        let (geometry, revision) = cursor.map_or((None, None), |(geometry, revision)| {
+            (Some(geometry), Some(revision))
+        });
+        if self.cursor == geometry && self.cursor_revision == revision {
+            return;
+        }
+        self.update_cursor(geometry);
+        self.cursor_revision = revision;
+    }
+
+    fn update_cursor(&mut self, cursor: Option<Cursor>) {
         for old_or_new in [self.cursor, cursor].into_iter().flatten() {
             self.stack.invalidate_rect(old_or_new.bounds);
         }
