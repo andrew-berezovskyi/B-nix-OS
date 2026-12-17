@@ -11,6 +11,7 @@ members = [
     "crates/bnix-initramfs",
     "crates/bnix-lifecycle",
     "crates/bnix-memory",
+    "crates/bnix-package",
     "crates/bnix-preferences",
     "crates/bnix-render",
     "crates/bnix-rootfs",
