@@ -8,10 +8,12 @@ let activeUrl;
 let dragging = false;
 let nextMove = 0;
 let settle;
+let findTab = false;
 
 async function frame() {
   const response = await fetch("/frame.png");
   if (!response.ok) throw new Error("The host renderer could not produce a frame.");
+  findTab = response.headers.get("X-Bnix-Find-Tab") === "1";
   const next = URL.createObjectURL(await response.blob());
   if (activeUrl) URL.revokeObjectURL(activeUrl);
   activeUrl = next;
@@ -22,6 +24,7 @@ function action(body) {
   queue = queue.then(async () => {
     const response = await fetch("/event", { method: "POST", body });
     if (!response.ok) throw new Error("The host preview declined input.");
+    findTab = response.headers.get("X-Bnix-Find-Tab") === "1";
     if (body !== "up") await frame();
     if (body === "controls" || body === "launcher" || body.startsWith("down ")) {
       clearTimeout(settle);
@@ -85,6 +88,12 @@ editor.addEventListener("input", (event) => {
 view.addEventListener("focus", () => editor.focus({ preventScroll: true }));
 
 editor.addEventListener("keydown", (event) => {
+  if (event.key === "Tab" && findTab && !event.ctrlKey && !event.altKey &&
+      !event.metaKey && !event.isComposing) {
+    event.preventDefault();
+    action(event.shiftKey ? "shift-tab" : "tab");
+    return;
+  }
   const shortcuts = {
     F2: "launcher", F4: "controls", Enter: "enter", Escape: "escape",
     Backspace: "backspace", ArrowUp: "previous", ArrowDown: "next",

@@ -87,10 +87,13 @@ impl Editor {
 
     pub(super) fn activate(&mut self, action: u8) {
         match action {
-            5 | 6 => {
+            5 => {
                 self.find.open();
                 self.find_result = Outcome::Inactive;
                 self.query_rejected = false;
+            }
+            6 => {
+                self.find.set_focus(Control::Query);
             }
             7..=9 => {
                 let control =
@@ -139,14 +142,26 @@ impl Editor {
         }
     }
 
+    pub(super) fn find_open(&self) -> bool {
+        self.find.focused().is_some()
+    }
+
     pub(super) fn key(&mut self, event: Event<'_>) -> bool {
-        if self.find.focused().is_none() {
+        if !self.find_open() {
             match event {
                 Event::Text(text) => self.text(text),
                 Event::Enter => self.text("\n"),
                 Event::Backspace => self.text("\u{8}"),
                 _ => return false,
             }
+            return true;
+        }
+        if let Event::FocusTab { backward } = event {
+            self.find.step_focus(if backward {
+                Direction::Earlier
+            } else {
+                Direction::Later
+            });
             return true;
         }
         self.query_rejected = false;
@@ -201,15 +216,7 @@ impl Editor {
                 caret: focused.then_some(selection.cursor - start),
             }
         };
-        ui.edit_field(run, (20, 43, 218))?;
-        ui.button(
-            t(uk, "Edit", "\u{417}\u{430}\u{43f}\u{438}\u{442}"),
-            246,
-            43,
-            74,
-            6,
-            self.find.focused() == Some(Control::Query),
-        )?;
+        ui.edit_field(run, (20, 43, 300), 6)?;
         for (x, label, action, control) in [
             (
                 20,

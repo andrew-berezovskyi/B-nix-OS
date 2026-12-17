@@ -142,6 +142,7 @@ enum Event<'a> {
     Text(&'a str),
     Enter,
     Backspace,
+    FocusTab { backward: bool },
     Escape,
     UpKey,
     DownKey,
@@ -540,6 +541,10 @@ impl Session {
         })
     }
 
+    fn editor_owns_tab(&mut self) -> bool {
+        self.overlay.is_none() && self.active() == Some(App::Editor) && self.apps.editor_find_open()
+    }
+
     fn event(&mut self, event: Event<'_>) -> crate::Result {
         if let Event::Up = event {
             self.drag = None;
@@ -811,6 +816,69 @@ mod editor_pointer_tests {
             bounds.x as u32 + local_x,
             bounds.y as u32 + local_y,
         ))
+    }
+
+    #[test]
+    fn find_tab_activates_buttons_and_query_click_restores_text_focus() -> crate::Result {
+        let mut session = Session::new(Mode::Light, false)?;
+        let mut renderer = paint::Renderer::new()?;
+        session.launch(App::Editor)?;
+        session.event(Event::Text("cat dog cat"))?;
+        assert!(!session.editor_owns_tab());
+        session.event(Event::FocusTab { backward: false })?;
+        assert_eq!(session.apps.editor_contents().0, "cat dog cat");
+
+        session.apps.begin_editor_find();
+        assert!(session.editor_owns_tab());
+        session.event(Event::FocusTab { backward: false })?;
+        session.event(Event::Enter)?;
+        assert!(
+            !session.editor_owns_tab(),
+            "empty query skips directly to Close"
+        );
+
+        session.apps.begin_editor_find();
+        session.event(Event::Text("cat"))?;
+        session.event(Event::FocusTab { backward: false })?;
+        session.event(Event::Enter)?;
+        assert_eq!(session.apps.editor_contents().1.range(), 8..11);
+        session.event(Event::FocusTab { backward: true })?;
+        session.event(Event::Enter)?;
+        assert_eq!(session.apps.editor_contents().1.range(), 0..3);
+
+        session.event(Event::FocusTab { backward: true })?;
+        renderer.frame(&mut session)?;
+        let window_id = session.windows[App::Editor.offset()].unwrap().id;
+        let bounds = session
+            .scene
+            .windows()
+            .windows()
+            .iter()
+            .find(|window| window.id == window_id)
+            .unwrap()
+            .bounds;
+        let field = session.action_maps[App::Editor.offset()]
+            .iter()
+            .find(|target| target.action == 6)
+            .unwrap()
+            .bounds;
+        session.event(Event::Down(
+            (bounds.x + field.x + 8) as u32,
+            (bounds.y + field.y + 8) as u32,
+        ))?;
+        session.event(Event::Text("s"))?;
+        session.event(Event::Enter)?;
+        assert!(
+            session.editor_owns_tab(),
+            "query field click displaced Close focus"
+        );
+        assert_eq!(session.apps.editor_contents().0, "cat dog cat");
+
+        session.event(Event::Escape)?;
+        assert!(!session.editor_owns_tab());
+        session.event(Event::Text("fox"))?;
+        assert_eq!(session.apps.editor_contents().0, "fox dog cat");
+        Ok(())
     }
 
     #[test]
