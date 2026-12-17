@@ -296,3 +296,12 @@ On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-gui-protocol` p
 `Scene::reconfigure_output` validates a replacement extent and, when supplied, matching shell chrome before selecting the new output and cursor. Success marks the complete replacement output dirty. Existing windows, ownership, stack and focus order, geometry, and pending resize offers survive the switch. Window positions are clipped against the new output immediately. Policy for moving and resizing applications after a mode change belongs to the caller.
 
 On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 84 tests. New fixtures compare shrink and grow repaint against reference pixels, verify odd stride and retained resize offers, reject stale output buffers, and verify rollback for invalid shell or extent. Formatting, strict locked offline host and freestanding Clippy, and the `x86_64-unknown-none` build exited 0. See `target/desktop-d536/validation.log`. Hardware mode setting, native shell reflow and QEMU presentation remain separate.
+
+
+## D-538 bounded session notification inbox
+
+`bnix_render::notifications::Inbox` owns up to 16 notices, with at most three per source identity. It retains bounded UTF-8 title and body text, supplies stable non-recycled IDs and displays history newest first. Quota or capacity errors preserve existing notices. The trusted shell may dismiss one notice or clear history.
+
+A new inbox starts hidden. A locked session may present anonymous placeholders under explicit policy. Placeholders contain no source identity, notice ID or text. Do Not Disturb suppresses toasts while keeping unlocked history. UI code should recheck presentation policy before drawing a pending toast and remove rendered or cached content at lock transitions. The trusted adapter still assigns authentic source identities, supplies current lock state and schedules or rate-limits delivery.
+
+On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 87 tests. New tests cover source and total quotas, stable IDs through dismissal and exhaustion, UTF-8 limits, control rejection, anonymous redaction and live toast suppression. Formatting, strict locked offline host and freestanding Clippy, and the locked `x86_64-unknown-none` build exited 0. See `target/desktop-d538/validation.log`. Native providers, shell integration and QEMU acceptance remain separate.
