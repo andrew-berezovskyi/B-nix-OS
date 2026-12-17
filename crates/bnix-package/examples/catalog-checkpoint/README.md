@@ -50,7 +50,34 @@ cargo run --locked --offline -p bnix-package --example catalog-checkpoint -- \
   statement.bin repo.index envelope.bin reader user 1.0.0 stable reader.manifest
 ```
 
-After building the examples, an opt-in local end-to-end check makes an ephemeral external signing key, verifies the signed fixture, and exercises scope, time, tampering, bootstrap/resume, rollback, and the authenticated offer query. Its only generated files are in a fresh temporary directory.
+## Verify a local package archive
+
+Use `verify-archive` on x86-64 Linux or WSL with an explicit package ID,
+numeric release version, installation scope, and target OS version.
+
+```sh
+cargo run --locked --offline -p bnix-package --example catalog-checkpoint -- \
+  verify-archive /usr/bin/flock "$CHECKPOINT_DIRECTORY" /usr/bin/openssl \
+  "$REPOSITORY_HEX" stable "$KEY_ID_HEX" public.der \
+  "$UTC_SECONDS" "$MAX_AGE_SECONDS" "$MAX_VALIDITY_SECONDS" \
+  statement.bin repo.index envelope.bin reader 1.0.0 user 1.0.0 reader.bnpkg \
+  stable reader.manifest
+```
+
+The command authenticates the catalogue before reading the archive. It reads
+up to 16 MiB from a pinned regular archive file into memory and rejects a
+terminal symlink or special file before opening it for I/O. Under the same
+durable-checkpoint guard as `offer`, it asks the catalogue session to verify
+the exact eligible release, its original manifest, and all payload file
+digests from that same buffer. OpenSSL computes SHA-256 from the supplied
+bytes over standard input. Success identifies the observed catalogue sequence,
+package ID, version and verified payload count. The result describes the
+verified bytes in this invocation. Installation, dependency resolution, and
+retaining the verified bytes for execution require their own service operations.
+[open(2)](https://man7.org/linux/man-pages/man2/open.2.html) ·
+[openssl-dgst(1)](https://docs.openssl.org/3.0/man1/openssl-dgst/)
+
+After building the examples, an opt-in local end-to-end check makes an ephemeral external signing key, verifies the signed fixture, and exercises scope, time, tampering, bootstrap/resume, rollback, the authenticated offer query, and local archive verification. Its only generated files are in a fresh temporary directory.
 
 ```sh
 cargo build --locked --offline -p bnix-package --example catalog-checkpoint --example catalog-envelope
