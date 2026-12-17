@@ -10,6 +10,7 @@ pub mod scene;
 pub mod shell_layout;
 pub mod window_chrome;
 pub mod window_stack;
+pub mod workspace;
 
 const PIXEL_BYTES: usize = 4;
 
