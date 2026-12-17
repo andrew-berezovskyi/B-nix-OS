@@ -143,3 +143,184 @@ fn final_generation_is_used_once_without_wrap_and_failed_replace_is_atomic() {
     );
     assert_eq!(registry.descriptor(final_key), Err(RegistryError::Stale));
 }
+
+#[test]
+fn cursor_preference_uses_exact_live_owner_and_resets_on_replacement() {
+    let mut router = InputRouter::new();
+    let owner = router.attach().unwrap();
+    let other = router.attach().unwrap();
+    let mut registry = SurfaceRegistry::new();
+    let key = registry
+        .attach_for_receiver(&router, owner, descriptor(8))
+        .unwrap();
+    let sibling = registry
+        .attach_for_receiver(&router, other, descriptor(8))
+        .unwrap();
+    let shell = registry.attach(descriptor(8)).unwrap();
+    assert_eq!(
+        registry.cursor_preference(&router, owner, key),
+        Ok(CursorPreference::Default)
+    );
+
+    for cursor in [
+        CursorPreference::Arrow,
+        CursorPreference::Text,
+        CursorPreference::Link,
+        CursorPreference::NotAllowed,
+        CursorPreference::Default,
+        CursorPreference::Text,
+    ] {
+        registry
+            .set_cursor_preference(&router, owner, key, cursor)
+            .unwrap();
+        assert_eq!(registry.cursor_preference(&router, owner, key), Ok(cursor));
+    }
+    assert_eq!(
+        registry.set_cursor_preference(&router, other, key, CursorPreference::Link),
+        Err(RegistryError::WrongOwner)
+    );
+    assert_eq!(
+        registry.cursor_preference(&router, owner, shell),
+        Err(RegistryError::WrongOwner)
+    );
+    assert_eq!(
+        registry.cursor_preference(&router, other, sibling),
+        Ok(CursorPreference::Default)
+    );
+    assert_eq!(
+        registry.replace(key, descriptor(4)),
+        Err(RegistryError::ReceiverRequired)
+    );
+    assert_eq!(
+        registry.replace_for_receiver(&router, other, key, descriptor(4)),
+        Err(RegistryError::WrongOwner)
+    );
+
+    let fresh = registry
+        .replace_for_receiver(&router, owner, key, descriptor(8))
+        .unwrap();
+    assert_ne!(fresh, key);
+    assert_eq!(
+        registry.cursor_preference(&router, owner, key),
+        Err(RegistryError::Stale)
+    );
+    assert_eq!(
+        registry.set_cursor_preference(&router, owner, key, CursorPreference::Link),
+        Err(RegistryError::Stale)
+    );
+    assert_eq!(
+        registry.cursor_preference(&router, owner, fresh),
+        Ok(CursorPreference::Default)
+    );
+    assert_eq!(
+        registry.cursor_preference(&router, other, fresh),
+        Err(RegistryError::WrongOwner)
+    );
+}
+
+#[test]
+fn lock_suppresses_preference_access_without_treating_live_receivers_as_disconnected() {
+    let mut router = InputRouter::new();
+    let owner = router.attach().unwrap();
+    let auth = router.attach().unwrap();
+    let mut registry = SurfaceRegistry::new();
+    let surface = registry
+        .attach_for_receiver(&router, owner, descriptor(8))
+        .unwrap();
+    registry
+        .set_cursor_preference(&router, owner, surface, CursorPreference::Link)
+        .unwrap();
+    router.set_focus(Some(auth)).unwrap();
+    assert_eq!(
+        registry.cursor_preference(&router, owner, surface),
+        Ok(CursorPreference::Link)
+    );
+    assert_eq!(registry.prune_disconnected(&router), 0);
+
+    router.lock(auth).unwrap();
+    assert_eq!(
+        registry.cursor_preference(&router, owner, surface),
+        Err(RegistryError::Endpoint(RouteError::Locked))
+    );
+    assert_eq!(
+        registry.set_cursor_preference(&router, owner, surface, CursorPreference::Arrow),
+        Err(RegistryError::Endpoint(RouteError::Locked))
+    );
+    assert_eq!(registry.prune_disconnected(&router), 0);
+    router.unlock(auth, None).unwrap();
+    assert_eq!(
+        registry.cursor_preference(&router, owner, surface),
+        Ok(CursorPreference::Link)
+    );
+}
+
+#[test]
+fn disconnected_endpoints_cannot_read_replace_or_rebind_prior_surface_slots() {
+    let mut router = InputRouter::new();
+    let old = router.attach().unwrap();
+    let sibling = router.attach().unwrap();
+    let mut registry = SurfaceRegistry::new();
+    let former = registry
+        .attach_for_receiver(&router, old, descriptor(4))
+        .unwrap();
+    let unrelated = registry
+        .attach_for_receiver(&router, sibling, descriptor(8))
+        .unwrap();
+    registry
+        .set_cursor_preference(&router, old, former, CursorPreference::NotAllowed)
+        .unwrap();
+    registry
+        .set_cursor_preference(&router, sibling, unrelated, CursorPreference::Text)
+        .unwrap();
+    router.detach(old).unwrap();
+    let replacement = router.attach().unwrap();
+    assert_ne!(old, replacement);
+    assert_eq!(
+        registry.cursor_preference(&router, old, former),
+        Err(RegistryError::Endpoint(RouteError::UnknownReceiver))
+    );
+    assert_eq!(
+        registry.attach_for_receiver(&router, old, descriptor(4)),
+        Err(RegistryError::Endpoint(RouteError::UnknownReceiver))
+    );
+    assert_eq!(
+        registry.replace_for_receiver(&router, old, former, descriptor(4)),
+        Err(RegistryError::Endpoint(RouteError::UnknownReceiver))
+    );
+    assert_eq!(
+        registry.cursor_preference(&router, replacement, former),
+        Err(RegistryError::WrongOwner)
+    );
+    assert_eq!(registry.prune_disconnected(&router), 1);
+    assert_eq!(registry.prune_disconnected(&router), 0);
+    let fresh = registry
+        .attach_for_receiver(&router, replacement, descriptor(4))
+        .unwrap();
+    assert_eq!(fresh.slot, former.slot);
+    assert_ne!(fresh, former);
+    assert_eq!(
+        registry.cursor_preference(&router, replacement, former),
+        Err(RegistryError::Stale)
+    );
+    assert_eq!(
+        registry.cursor_preference(&router, replacement, fresh),
+        Ok(CursorPreference::Default)
+    );
+    assert_eq!(
+        registry.cursor_preference(&router, sibling, unrelated),
+        Ok(CursorPreference::Text)
+    );
+
+    let mut fresh_router = InputRouter::new();
+    let fresh_owner = fresh_router.attach().unwrap();
+    let mut fresh_registry = SurfaceRegistry::new();
+    let new_session_surface = fresh_registry
+        .attach_for_receiver(&fresh_router, fresh_owner, descriptor(4))
+        .unwrap();
+    assert_eq!(fresh_owner, old);
+    assert_eq!(new_session_surface, former);
+    assert_eq!(
+        fresh_registry.cursor_preference(&fresh_router, fresh_owner, new_session_surface),
+        Ok(CursorPreference::Default)
+    );
+}
