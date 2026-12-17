@@ -56,6 +56,32 @@ impl<const CAPACITY: usize> Document<CAPACITY> {
         self.buffer.find(query, direction)
     }
 
+    /// Send a nonempty selection to the caller's authorized clipboard.
+    /// An empty selection leaves the clipboard service untouched.
+    pub fn copy_selection<E>(
+        &self,
+        publish: impl FnOnce(&[u8]) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let range = self.buffer.selection().range();
+        if range.is_empty() {
+            return Ok(false);
+        }
+        publish(&self.buffer.text().as_bytes()[range])?;
+        Ok(true)
+    }
+
+    /// Delete the selected text only after the clipboard accepts it.
+    pub fn cut_selection<E>(
+        &mut self,
+        publish: impl FnOnce(&[u8]) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if !self.copy_selection(publish)? {
+            return Ok(false);
+        }
+        self.buffer.delete(Direction::Earlier);
+        Ok(true)
+    }
+
     pub fn saved_bytes(&self) -> Option<&[u8]> {
         self.saved_length.map(|length| &self.saved[..length])
     }
@@ -103,6 +129,40 @@ impl<const CAPACITY: usize> Document<CAPACITY> {
 mod tests {
     use super::*;
     use crate::Selection;
+
+    #[test]
+    fn cut_preserves_utf8_selection_until_clipboard_accepts() {
+        let original = "x\u{1f342}\u{0457}z";
+        let mut document = Document::<16>::open(original.as_bytes()).unwrap();
+        let selected = Selection {
+            anchor: 7,
+            cursor: 1,
+        };
+        document.buffer_mut().set_selection(selected).unwrap();
+        assert_eq!(
+            document.cut_selection(|bytes| {
+                assert_eq!(bytes, "\u{1f342}\u{0457}".as_bytes());
+                Err("clipboard locked")
+            }),
+            Err("clipboard locked")
+        );
+        assert_eq!(document.buffer().text(), original);
+        assert_eq!(document.buffer().selection(), selected);
+        assert!(!document.needs_save());
+
+        let result: Result<_, ()> = document.cut_selection(|bytes| {
+            assert_eq!(bytes, "\u{1f342}\u{0457}".as_bytes());
+            Ok(())
+        });
+        assert_eq!(result, Ok(true));
+        assert_eq!(document.buffer().text(), "xz");
+        assert_eq!(document.saved_bytes(), Some(original.as_bytes()));
+        assert!(document.needs_save());
+        assert_eq!(
+            document.cut_selection(|_| -> Result<(), ()> { panic!("empty cut") }),
+            Ok(false)
+        );
+    }
 
     #[test]
     fn search_in_loaded_document_selects_matches_and_skips_save() {
