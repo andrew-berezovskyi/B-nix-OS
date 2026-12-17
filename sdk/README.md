@@ -2,6 +2,20 @@
 
 The [native Rust CLI template](rust-cli/) builds a static x86-64 ELF for the current B-nix loader. It pins the same Rust toolchain as the repository, uses the in-tree runtime and linker layout, and stages package metadata in the [M7 manifest format](../docs/PACKAGE_FORMAT.md).
 
+## Verify both examples
+
+From the repository root, run the following on Linux or WSL2 after installing the pinned toolchain. The command uses Bash, GNU Coreutils, and locked offline Cargo builds.
+
+```bash
+report=$(bash sdk/verify.sh)
+cat "$report"
+(cd "$(dirname "$report")" && sha256sum -c SHA256SUMS)
+```
+
+The command prints the path to a report after every check passes. It stages and validates the sample ELF and M7 manifest with the existing SDK verifier, confirms rejection of a same-size tampered executable, runs the toolkit reference-pixel test, and renders and inspects the 392 × 128 PPM output in light, dark, and high contrast. The report includes the actual manifest and digests for all five artifacts. Build logs and tamper evidence are kept beside it. The output defaults to `target/sdk-verify` and can be overridden with one directory argument. Each run has its own report directory and can reuse Cargo build output in the selected directory.
+
+For a reproducibility check, run the command with two distinct output directory arguments and compare the generated `SHA256SUMS` files. The scope is the current host SDK examples. Native window behavior, desktop resolution checks, and guest installation are separate milestone checks.
+
 ## Build and validate
 
 On Linux or WSL2, install Rustup and the pinned toolchain. The staging script uses Bash and GNU Coreutils. Install GNU binutils if you want to inspect the executable with `readelf`.

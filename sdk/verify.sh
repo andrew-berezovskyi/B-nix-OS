@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Build and check the repository's two SDK examples.
+set -euo pipefail
+
+if (( $# > 1 )); then
+    printf 'Usage: bash sdk/verify.sh [OUTPUT_DIRECTORY]\n' >&2
+    exit 2
+fi
+
+sdk=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd -- "$sdk/.." && pwd)
+target=$(realpath -m -- "${1:-$repo/target/sdk-verify}")
+mkdir -p -- "$target"
+run=$(mktemp -d -- "$target/verified.XXXXXXXX")
+trap 'if (( $? != 0 )); then printf "SDK verification failed. See %s\n" "$run" >&2; fi' EXIT
+cd -- "$repo"
+
+cli_manifest="$sdk/rust-cli/Cargo.toml"
+stage=$(bash "$sdk/rust-cli/stage.sh" "$target/cli-cargo" 2>"$run/cli-build.log") || {
+    cat -- "$run/cli-build.log" >&2
+    exit 1
+}
+mv -- "$stage" "$run/cli"
+
+# Alter one byte of a private copy. The size and original manifest stay intact.
+cp -R -- "$run/cli" "$run/tampered-cli"
+printf '\000' | dd of="$run/tampered-cli/bin/hello-bnix" bs=1 count=1 conv=notrunc status=none
+if cargo run --locked --offline --manifest-path "$cli_manifest" --target-dir "$target/cli-cargo" \
+    --example verify-stage -- "$run/tampered-cli" >"$run/tamper.log" 2>&1; then
+    printf 'The CLI verifier accepted the tampered payload. See %s\n' "$run/tamper.log" >&2
+    exit 1
+fi
+if ! grep -Fq 'manifest and payload SHA-256 digests differ' "$run/tamper.log"; then
+    cat -- "$run/tamper.log" >&2
+    exit 1
+fi
+
+ui_manifest="$sdk/ui-components/Cargo.toml"
+ui_target="$target/ui-cargo"
+{
+    cargo test --locked --offline --manifest-path "$ui_manifest" --target-dir "$ui_target"
+    for mode in light dark high-contrast; do
+        image="$run/$mode.ppm"
+        cargo run --locked --offline --manifest-path "$ui_manifest" --target-dir "$ui_target" -- "$mode" "$image"
+        # Check the actual output file separately from the renderer's pixel test.
+        header=$'P6\n392 128\n255\n'
+        printf '%s' "$header" | cmp -n "${#header}" - "$image"
+        bytes=$(stat -c '%s' -- "$image")
+        if (( bytes != ${#header} + 392 * 128 * 3 )); then
+            printf 'Unexpected PPM byte count for %s\n' "$mode" >&2
+            exit 1
+        fi
+    done
+} >"$run/ui-build.log" 2>&1
+
+(
+    cd -- "$run"
+    sha256sum cli/bin/hello-bnix cli/manifest.tsv light.ppm dark.ppm high-contrast.ppm > SHA256SUMS
+    {
+        printf 'B-nix OS SDK verification\n\n'
+        rustc --version
+        grep -F 'Validated org.bnix.sdk.hello at ELF entry ' cli-build.log
+        printf 'Tamper check passed. The existing verifier rejected a same-size payload with an altered byte.\n'
+        printf 'Shared-renderer PPM files passed the header and size checks at 392 x 128 for all three themes.\n'
+        printf 'Toolkit reference-pixel regression passed.\n'
+        printf 'Scope: local package and ELF validation and host rendering. Guest installation and launch are pending.\n'
+        printf '\nVerified artifact digests\n'
+        cat SHA256SUMS
+        printf '\nGenerated M7 manifest\n'
+        cat cli/manifest.tsv
+    } > report.txt
+)
+printf '%s\n' "$run/report.txt"
