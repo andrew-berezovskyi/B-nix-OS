@@ -7,6 +7,7 @@ pub mod boot_contour;
 pub mod damage;
 pub mod desktop_art;
 pub mod dock;
+pub mod effects;
 pub mod launcher;
 pub mod notifications;
 pub mod presentation;
