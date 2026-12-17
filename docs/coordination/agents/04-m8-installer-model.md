@@ -1,0 +1,11 @@
+# P-801 portable installer planner
+
+The dependency-free `bnix-installer-model` owns typed navigation and admission for an offline preview. The screens advance from Welcome through locale, keyboard layout, mode, components, target, target review, profile, privacy, updates, final confirmation, execution status, and final status. Live Mode ends in a live-mode outcome with no installation plan. Standard mode accepts only an explicit disposable fixture. Read-only and unsupported selections report separate errors, and manual mode remains unavailable. The profile contains validated user and computer names. Local-only privacy and offline updates are the initial options.
+
+The fixture declares a nonzero opaque identity, revision, and sector-aligned capacity. No device address or filesystem path enters the model. The final approval event repeats the entire fixture identity, revision, and capacity. Back navigation from target review clears the prior fixture. Before confirmation and while awaiting an executor, cancel clears the draft and any exposed plan from the model. An approved plan contains review metadata and conveys no storage access. A real executor must revalidate current target identity, ownership, geometry, installation requirements, and approval before acting.
+
+The only execution status is AwaitingExecutor. A separate finish event produces PlanReady, the outcome of drafting a plan. There is no installed-success outcome, account creation, credentials, partitioning, storage access, network access, or executable dispatch. Connecting a real execution service, authenticating its result events, and verifying the M8 reboot and persistence criteria remain future work.
+
+## Verification
+
+The standalone crate was copied to a disposable WSL directory with the repository's Rust 1.88 toolchain pin. Offline lockfile generation, formatting, all six locked host tests, strict host and freestanding Clippy, and the locked freestanding build returned exit code 0. Tests verify valid navigation, early finish rejection, read-only and unsupported target rejection, identity/revision/capacity mismatches including selection after Back, Live Mode after prior target selection, cancellation on both sides of approval, and fixture/profile input bounds. Shared workspace membership and its lockfile are managed during integration.
