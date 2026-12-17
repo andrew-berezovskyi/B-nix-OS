@@ -7,14 +7,25 @@ verify_tree() {
     if [[ ! -f Cargo.toml ]]; then
         return
     fi
-    if [[ ! -f Cargo.lock || ! -f rust-toolchain.toml ]]; then
-        printf 'A Rust workspace requires tracked Cargo.lock and rust-toolchain.toml files.\n' >&2
+    if [[ ! -f rust-toolchain.toml ]]; then
+        printf 'A Rust workspace requires a tracked rust-toolchain.toml file.\n' >&2
         return 1
     fi
     if ! command -v cargo >/dev/null && [[ -f "$HOME/.cargo/env" ]]; then
         source "$HOME/.cargo/env"
     fi
-    cargo metadata --locked --offline --format-version 1 >/dev/null
+    local manifest workspace
+    for manifest in Cargo.toml sdk/rust-cli/Cargo.toml sdk/ui-components/Cargo.toml; do
+        if [[ ! -f "$manifest" ]]; then
+            continue
+        fi
+        workspace=$(dirname -- "$manifest")
+        if [[ ! -f "$workspace/Cargo.lock" ]]; then
+            printf 'A locked build requires %s/Cargo.lock.\n' "$workspace" >&2
+            return 1
+        fi
+        cargo metadata --manifest-path "$manifest" --locked --offline --format-version 1 >/dev/null || return
+    done
 }
 
 verify_snapshot() (

@@ -31,7 +31,7 @@ native eight-component path limit. The report covers metadata and allocation
 bounds. File payload checksums, validation of the older snapshot's entire
 tree and repair remain separate work.
 
-After editing workspace membership or dependency manifests, regenerate `Cargo.lock` with the pinned toolchain and commit it on the same branch as the manifest change. `bash tools/qa/check-lock.sh` checks the working tree. `bash tools/qa/check-lock.sh --ref HEAD` verifies the exact committed snapshot. Install `bash tools/qa/install-lock-hook.sh` once on each clone from Linux or Git Bash. The installed pre-push hook checks each outgoing commit tip in a temporary source archive and uses WSL2 when Git runs on Windows. CI runs the same Cargo metadata check before linting and keeps `--locked` on build and test commands.
+After editing workspace membership or dependency manifests, regenerate the owning workspace's `Cargo.lock` with the pinned toolchain and commit it with the manifest change. `bash tools/qa/check-lock.sh` checks the working tree. `bash tools/qa/check-lock.sh --ref HEAD` checks the exact committed snapshot, including the root and both independent SDK workspaces. Run `bash tools/qa/install-lock-hook.sh` from Linux or Git Bash to install or refresh the repository-local hook. It checks each outgoing commit tip in a temporary source archive and uses WSL2 when Git runs on Windows. CI fetches from the pinned lockfiles before running the same offline check and keeps `--locked` on build and test commands.
 
 ```bash
 cargo fmt --all -- --check

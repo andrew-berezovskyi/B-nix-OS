@@ -28,7 +28,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential binutils ca-certificates curl fontconfig mtools openssl ovmf qemu-system-x86 qemu-utils util-linux xorriso
           rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy --target x86_64-unknown-none
       - name: Fetch dependencies from the pinned Cargo lockfile
-        run: cargo fetch --locked
+        run: |
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path sdk/rust-cli/Cargo.toml
+          cargo fetch --locked --manifest-path sdk/ui-components/Cargo.toml
       - name: Verify the pinned Cargo lockfile
         run: bash tools/qa/check-lock.sh
       - name: Lint and test independently of the kernel target
@@ -80,10 +83,8 @@ jobs:
         run: target/release/xtask sdk-cli-smoke "$RUNNER_TEMP/hello-bnix" target/bnix/sdk-cli-native
       - name: Verify Silver Birch SDK pixels in a native initial process
         run: |
-          cargo build --locked --offline --release --target x86_64-unknown-none \
-            --manifest-path sdk/ui-components/Cargo.toml --features native \
-            --bin bnix-sdk-ui-native --target-dir target/sdk-ui-cargo
-          target/release/xtask sdk-ui-smoke target/sdk-ui-cargo/x86_64-unknown-none/release/bnix-sdk-ui-native target/bnix/sdk-ui-native
+          sample=$(bash sdk/ui-components/build-native.sh)
+          target/release/xtask sdk-ui-smoke "$sample" target/bnix/sdk-ui-native
       - name: Rebuild the same commit from a separate source directory
         run: |
           source_dir=$(mktemp -d)
@@ -93,6 +94,8 @@ jobs:
             cargo xtask fetch
             cargo xtask image
             sha256sum -c "$GITHUB_WORKSPACE/target/bnix/artifact-sha256.txt"
+            sample=$(bash sdk/ui-components/build-native.sh)
+            cmp "$sample" "$GITHUB_WORKSPACE/target/sdk-ui-cargo/x86_64-unknown-none/release/bnix-sdk-ui-native"
           )
       - name: Boot, exception, and paging tests
         run: cargo xtask test
