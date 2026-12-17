@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Replay the local Rust Desktop session and optionally retain its 16 frames."""
+
+import argparse
+from contextlib import contextmanager
+import hashlib
+from http.client import HTTPConnection
+from pathlib import Path
+from queue import Empty, Queue
+import re
+import struct
+import subprocess
+from threading import Thread
+from time import sleep
+import zlib
+
+WIDTH, HEIGHT = 1280, 720
+PITCH = WIDTH * 3 + 1
+MAX_RESPONSE = 3 * 1024 * 1024
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+@contextmanager
+def launch(binary):
+    with subprocess.Popen([binary, "desktop-live"], stdout=subprocess.PIPE) as child:
+        startup = Queue(maxsize=1)
+
+        def read_startup():
+            startup.put(child.stdout.readline(256))
+
+        reader = Thread(target=read_startup, daemon=True)
+        reader.start()
+        try:
+            try:
+                line = startup.get(timeout=5)
+            except Empty as error:
+                raise ValueError("Desktop startup did not advertise a port") from error
+            announcement = re.fullmatch(
+                rb"B-nix Desktop host session at http://127\.0\.0\.1:(\d{1,5})\r?\n", line
+            )
+            require(announcement is not None, f"Unexpected Desktop startup: {line!r}")
+            port = int(announcement[1])
+            require(0 < port < 65536, "Desktop advertised an invalid port")
+            yield port
+        finally:
+            child.terminate()
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=3)
+            reader.join(timeout=1)
+
+
+class Session:
+    def __init__(self, port, evidence):
+        self.port = port
+        self.origin = f"http://127.0.0.1:{port}"
+        self.evidence = evidence
+        self.hashes = {}
+
+    def request(self, method, path, status, body=None, **headers):
+        connection = HTTPConnection("127.0.0.1", self.port, timeout=4)
+        try:
+            connection.request(method, path, body=body, headers=headers)
+            response = connection.getresponse()
+            data = response.read(MAX_RESPONSE + 1)
+            require(len(data) <= MAX_RESPONSE, f"{path}: oversized response")
+            require(response.status == status, f"{method} {path} expected {status}, got {response.status}: {data[:160]!r}")
+            return data, response.getheader("Content-Type")
+        finally:
+            connection.close()
+
+    def event(self, body):
+        data, _ = self.request("POST", "/event", 204, body, Origin=self.origin)
+        require(not data, "Accepted input returned a body")
+
+    def click(self, x, y):
+        self.event(f"down {x} {y}")
+        self.event("up")
+
+    def frame(self, name):
+        png, media = self.request("GET", "/frame.png", 200)
+        require(media == "image/png", f"{name}: invalid frame media type")
+        rgb = decode(png)
+        if self.evidence is not None:
+            (self.evidence / f"{name}.png").write_bytes(png)
+        self.hashes[name] = normalized_hash(rgb)
+        return rgb
+
+
+def decode(png):
+    require(png.startswith(b"\x89PNG\r\n\x1a\n"), "Invalid frame PNG signature")
+    offset = 8
+    chunks = []
+    for tag in (b"IHDR", b"IDAT", b"IEND"):
+        require(offset + 12 <= len(png), "Truncated PNG chunk")
+        length, actual = struct.unpack_from(">I4s", png, offset)
+        end = offset + 8 + length
+        require(actual == tag and end + 4 <= len(png), "Unexpected PNG chunk")
+        require(zlib.crc32(png[offset + 4:end]) == struct.unpack_from(">I", png, end)[0], "PNG CRC mismatch")
+        chunks.append(png[offset + 8:end])
+        offset = end + 4
+    expected = struct.pack(">IIBBBBB", WIDTH, HEIGHT, 8, 2, 0, 0, 0)
+    require(chunks[0] == expected and not chunks[2] and offset == len(png), "Unexpected PNG profile")
+    decoder = zlib.decompressobj()
+    rows = decoder.decompress(chunks[1], PITCH * HEIGHT + 1)
+    require(len(rows) == PITCH * HEIGHT and decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail,
+            "Unexpected PNG decoded size")
+    require(not any(rows[::PITCH]), "Unexpected PNG row filter")
+    return rows
+
+
+def normalized_hash(rows):
+    # Mask only the live UTC label. Preserve the original frames as evidence.
+    stable = bytearray(rows)
+    for y in range(8, 29):
+        start = y * PITCH + 1 + 945 * 3
+        stable[start:start + 90 * 3] = bytes(90 * 3)
+    return hashlib.sha256(stable).digest()
+
+
+def pixel(rows, x, y):
+    start = y * PITCH + 1 + x * 3
+    return sum(rows[start:start + 3])
+
+
+def replay(binary, evidence):
+    if evidence is not None:
+        evidence.mkdir(parents=True, exist_ok=True)
+    with launch(binary) as port:
+        session = Session(port, evidence)
+        page, media = session.request("GET", "/", 200)
+        require(media.startswith("text/html") and b"viewer.js" in page, "Desktop viewer HTML is missing")
+        initial = session.frame("01-initial")
+        session.request("POST", "/event", 403, "launcher", Origin="http://localhost")
+        session.request("GET", "/", 403, Host="localhost")
+        session.request("POST", "/event", 400, "down 1280 720", Origin=session.origin)
+        session.frame("02-after-rejections")
+        require(session.hashes["01-initial"] == session.hashes["02-after-rejections"], "Rejected input changed the frame")
+
+        for event, name in (("launcher", "03-launcher"), ("text Files", "04-filtered"),
+                            ("enter", "05-files")):
+            session.event(event)
+            sleep(0.15)
+            session.frame(name)
+        require(len({session.hashes[name] for name in ("01-initial", "03-launcher", "04-filtered", "05-files")}) == 4,
+                "Launcher sequence did not produce distinct frames")
+        session.click(1200, 20)
+        sleep(0.15)
+        session.frame("06-controls")
+        require(session.hashes["05-files"] != session.hashes["06-controls"], "Control Center did not open")
+        session.click(900, 170)
+        dark = session.frame("07-dark")
+        session.click(900, 130)
+        light = session.frame("08-light")
+        require(session.hashes["07-dark"] != session.hashes["08-light"], "Theme buttons did not change the frame")
+        light_level, dark_level = pixel(light, 5, 100), pixel(dark, 5, 100)
+        require(light_level > dark_level + 150, f"Unexpected light/dark levels: {light_level}/{dark_level}")
+        require(light_level == pixel(initial, 5, 100), "Light theme did not restore the desktop")
+        return session.hashes
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("xtask", type=Path)
+    parser.add_argument("--evidence", type=Path, help="retain eight captures from each session")
+    args = parser.parse_args()
+    binary = args.xtask.resolve(strict=True)
+    first = replay(binary, args.evidence / "first" if args.evidence else None)
+    second = replay(binary, args.evidence / "replay" if args.evidence else None)
+    require(first == second, "Desktop session frames differ on replay")
+    print("Desktop live verified (8 captures per session, identical replay outside the UTC label, 3 input rejections).")
+
+
+if __name__ == "__main__":
+    main()
