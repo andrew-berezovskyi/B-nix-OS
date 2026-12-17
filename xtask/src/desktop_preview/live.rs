@@ -536,7 +536,15 @@ impl Session {
             return Ok(());
         }
         match event {
-            Event::Escape => return self.command(Command::Dismiss),
+            Event::Escape => {
+                if self.overlay.is_none()
+                    && self.active() == Some(App::Editor)
+                    && self.apps.editor_key(Event::Escape)
+                {
+                    return Ok(());
+                }
+                return self.command(Command::Dismiss);
+            }
             Event::Launcher => return self.command(Command::Overlay(Overlay::Launcher)),
             Event::Controls => return self.command(Command::Overlay(Overlay::Controls)),
             _ => {}
@@ -580,6 +588,10 @@ impl Session {
                 _ => {}
             }
             let active = self.active();
+            if active == Some(App::Editor) {
+                self.apps.editor_key(event);
+                return Ok(());
+            }
             if active == Some(App::Terminal) {
                 self.apps.terminal_key(event);
                 return Ok(());
@@ -672,6 +684,19 @@ pub(crate) fn capture(output: &Path, uk: bool) -> crate::Result {
         snapshot(&mut session, "calculator")?;
         session.show_only(App::Editor)?;
         snapshot(&mut session, "editor")?;
+        let (sample, query) = if uk {
+            (
+                "\u{411}\u{435}\u{440}\u{435}\u{437}\u{430}\n\u{421}\u{440}\u{456}\u{431}\u{43d}\u{430} \u{431}\u{435}\u{440}\u{435}\u{437}\u{430}",
+                "\u{431}\u{435}\u{440}\u{435}\u{437}\u{430}",
+            )
+        } else {
+            ("Silver Birch\nB-nix OS Silver Birch", "Birch")
+        };
+        session.event(Event::Text(sample))?;
+        session.apps.begin_editor_find();
+        session.event(Event::Text(query))?;
+        session.event(Event::Enter)?;
+        snapshot(&mut session, "editor-find")?;
         session.show_only(App::Monitor)?;
         snapshot(&mut session, "task-monitor")?;
         session.show_only(App::Files)?;
@@ -691,6 +716,6 @@ pub(crate) fn capture(output: &Path, uk: bool) -> crate::Result {
             snapshot(&mut session, suffix)?;
         }
     }
-    println!("Rendered 28 B-nix Desktop host session captures.");
+    println!("Rendered 30 B-nix Desktop host session captures.");
     Ok(())
 }

@@ -1,10 +1,11 @@
 use bnix_text_buffer::{
     Direction, TextBuffer,
     document::{Document, SaveOutcome},
+    find_panel::{Control, FindPanel, Outcome, QueryEdit},
 };
 use bnix_ui_theme::tokens;
 
-use super::{Ui, t};
+use super::{super::Event, Ui, t};
 
 const CAPACITY: usize = 4096;
 const LINES: usize = 7;
@@ -12,6 +13,9 @@ const COLUMNS: usize = 31;
 
 pub(super) struct Editor {
     document: Document<CAPACITY>,
+    find: FindPanel,
+    find_result: Outcome,
+    query_rejected: bool,
     status: (&'static str, &'static str),
 }
 
@@ -19,6 +23,9 @@ impl Default for Editor {
     fn default() -> Self {
         Self {
             document: Document::new(TextBuffer::default()),
+            find: FindPanel::default(),
+            find_result: Outcome::Inactive,
+            query_rejected: false,
             status: (
                 "Type to edit",
                 "\u{412}\u{432}\u{435}\u{434}\u{456}\u{442}\u{44c} \u{442}\u{435}\u{43a}\u{441}\u{442}",
@@ -60,6 +67,19 @@ impl Editor {
 
     pub(super) fn activate(&mut self, action: u8) {
         match action {
+            5 | 6 => {
+                self.find.open();
+                self.find_result = Outcome::Inactive;
+                self.query_rejected = false;
+            }
+            7..=9 => {
+                let control =
+                    [Control::Previous, Control::Next, Control::Close][usize::from(action - 7)];
+                if self.find.set_focus(control) {
+                    self.query_rejected = false;
+                    self.find_result = self.find.activate(&mut self.document);
+                }
+            }
             // The in-memory snapshot is the actual destination for this host session.
             1 => {
                 let saved: Result<_, core::convert::Infallible> = self.document.save(|_| Ok(()));
@@ -99,6 +119,146 @@ impl Editor {
         }
     }
 
+    pub(super) fn key(&mut self, event: Event<'_>) -> bool {
+        if self.find.focused().is_none() {
+            match event {
+                Event::Text(text) => self.text(text),
+                Event::Enter => self.text("\n"),
+                Event::Backspace => self.text("\u{8}"),
+                _ => return false,
+            }
+            return true;
+        }
+        self.query_rejected = false;
+        match event {
+            Event::Escape => self.find.close(),
+            Event::Enter => self.find_result = self.find.activate(&mut self.document),
+            Event::UpKey => {
+                self.find_result = self.find.find(&mut self.document, Direction::Earlier)
+            }
+            Event::DownKey => {
+                self.find_result = self.find.find(&mut self.document, Direction::Later)
+            }
+            Event::Text(text) => self.edit_query(QueryEdit::Insert(text)),
+            Event::Backspace => self.edit_query(QueryEdit::Delete(Direction::Earlier)),
+            _ => return false,
+        }
+        true
+    }
+
+    fn edit_query(&mut self, edit: QueryEdit<'_>) {
+        if self.find.focused() == Some(Control::Query) {
+            self.find_result = Outcome::Inactive;
+            self.query_rejected = self.find.edit_query(edit).is_err();
+        }
+    }
+
+    fn draw_find(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
+        let uk = ui.locale_uk();
+        let theme = ui.theme();
+        let mut query: Vec<_> = self
+            .find
+            .query()
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        let cursor = self.find.query()[..self.find.query_selection().cursor]
+            .chars()
+            .count();
+        if self.find.focused() == Some(Control::Query) {
+            query.insert(cursor, '|');
+        }
+        let display = if query.is_empty() {
+            t(uk, "Find in document", "\u{41f}\u{43e}\u{448}\u{443}\u{43a} \u{443} \u{434}\u{43e}\u{43a}\u{443}\u{43c}\u{435}\u{43d}\u{442}\u{456}").to_owned()
+        } else {
+            query
+                .into_iter()
+                .skip(cursor.saturating_sub(21))
+                .take(22)
+                .collect()
+        };
+        ui.field(&display, 20, 43, 218)?;
+        ui.button(
+            t(uk, "Edit", "\u{417}\u{430}\u{43f}\u{438}\u{442}"),
+            246,
+            43,
+            74,
+            6,
+            self.find.focused() == Some(Control::Query),
+        )?;
+        for (x, label, action, control) in [
+            (
+                20,
+                t(uk, "Previous", "\u{41d}\u{430}\u{437}\u{430}\u{434}"),
+                7,
+                Control::Previous,
+            ),
+            (
+                122,
+                t(uk, "Next", "\u{414}\u{430}\u{43b}\u{456}"),
+                8,
+                Control::Next,
+            ),
+            (
+                224,
+                t(
+                    uk,
+                    "Close",
+                    "\u{417}\u{430}\u{43a}\u{440}\u{438}\u{442}\u{438}",
+                ),
+                9,
+                Control::Close,
+            ),
+        ] {
+            if self.find.is_enabled(control) {
+                ui.button(
+                    label,
+                    x,
+                    81,
+                    94,
+                    action,
+                    self.find.focused() == Some(control),
+                )?;
+            }
+        }
+        let message = if self.query_rejected {
+            t(
+                uk,
+                "Query exceeds 256 bytes",
+                "\u{417}\u{430}\u{43f}\u{438}\u{442} \u{43f}\u{435}\u{440}\u{435}\u{432}\u{438}\u{449}\u{443}\u{454} 256 \u{431}\u{430}\u{439}\u{442}\u{456}\u{432}",
+            )
+        } else {
+            match &self.find_result {
+                Outcome::Inactive | Outcome::Dismissed => t(
+                    uk,
+                    "Enter to find  /  Esc to close",
+                    "Enter: \u{43f}\u{43e}\u{448}\u{443}\u{43a}  /  Esc: \u{437}\u{430}\u{43a}\u{440}\u{438}\u{442}\u{438}",
+                ),
+                Outcome::EmptyQuery => t(
+                    uk,
+                    "Enter a search query",
+                    "\u{412}\u{432}\u{435}\u{434}\u{456}\u{442}\u{44c} \u{437}\u{430}\u{43f}\u{438}\u{442}",
+                ),
+                Outcome::NoMatch => t(
+                    uk,
+                    "No matches",
+                    "\u{417}\u{431}\u{456}\u{433}\u{456}\u{432} \u{43d}\u{435}\u{43c}\u{430}\u{454}",
+                ),
+                Outcome::Match(found) if found.wrapped => t(
+                    uk,
+                    "Match selected (wrapped)",
+                    "\u{417}\u{431}\u{456}\u{433} \u{43f}\u{456}\u{441}\u{43b}\u{44f} \u{43f}\u{435}\u{440}\u{435}\u{445}\u{43e}\u{434}\u{443} \u{447}\u{435}\u{440}\u{435}\u{437} \u{43a}\u{440}\u{430}\u{439}",
+                ),
+                Outcome::Match(_) => t(
+                    uk,
+                    "Match selected",
+                    "\u{417}\u{431}\u{456}\u{433} \u{432}\u{438}\u{434}\u{456}\u{43b}\u{435}\u{43d}\u{43e}",
+                ),
+            }
+        };
+        ui.text(message, 20, 119, 300, tokens::CAPTION, theme.secondary_text)
+    }
+
     pub(super) fn draw(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
         let theme = ui.theme();
         let uk = ui.locale_uk();
@@ -111,7 +271,13 @@ impl Editor {
             .unwrap_or_default()
             .chars()
             .count();
-        let first = current_line.saturating_sub(LINES - 1);
+        let open = self.find.focused().is_some();
+        let (top, lines) = if open { (145, 3) } else { (52, LINES) };
+        let first = current_line.saturating_sub(lines - 1);
+        let highlight = match &self.find_result {
+            Outcome::Match(found) if open => Some(&found.range),
+            _ => None,
+        };
         ui.text(
             t(uk, "Untitled  /  Session storage", "\u{411}\u{435}\u{437} \u{43d}\u{430}\u{437}\u{432}\u{438}  /  \u{41a}\u{43e}\u{43f}\u{456}\u{44f} \u{441}\u{435}\u{430}\u{43d}\u{441}\u{443}"),
             20,
@@ -120,26 +286,59 @@ impl Editor {
             tokens::BODY,
             theme.text,
         )?;
-        for (line, text) in buffer
+        if open {
+            self.draw_find(ui)?;
+        } else {
+            ui.button(
+                t(uk, "Find", "\u{41f}\u{43e}\u{448}\u{443}\u{43a}"),
+                244,
+                9,
+                76,
+                5,
+                false,
+            )?;
+        }
+        for (line, (offset, text)) in buffer
             .text()
             .split('\n')
+            .scan(0, |offset, text| {
+                let start = *offset;
+                *offset += text.len() + 1;
+                Some((start, text))
+            })
             .enumerate()
             .skip(first)
-            .take(LINES)
+            .take(lines)
         {
-            let mut preview = if line == current_line {
-                let start = column.saturating_sub(COLUMNS - 1);
-                let mut visible: Vec<_> = text.chars().skip(start).take(COLUMNS).collect();
-                visible.insert(column - start, '|');
-                visible.into_iter().collect::<String>()
+            let start = if line == current_line {
+                column.saturating_sub(COLUMNS - 2)
             } else {
-                text.chars().take(COLUMNS).collect()
+                0
             };
-            preview = preview.replace('\t', " ");
+            let mut preview = String::new();
+            let mut marked = false;
+            for (byte, scalar) in text.char_indices().skip(start).take(COLUMNS) {
+                let absolute = offset + byte;
+                let selected = highlight.is_some_and(|range| range.contains(&absolute));
+                if selected != marked {
+                    preview.push(if selected { '[' } else { ']' });
+                    marked = selected;
+                }
+                if highlight.is_none() && absolute == buffer.selection().cursor {
+                    preview.push('|');
+                }
+                preview.push(if scalar == '\t' { ' ' } else { scalar });
+            }
+            if marked {
+                preview.push(']');
+            }
+            if highlight.is_none() && buffer.selection().cursor == offset + text.len() {
+                preview.push('|');
+            }
             ui.text(
                 &format!("{:>4}  {preview}", line + 1),
                 20,
-                52 + (line - first) as u32 * 22,
+                top + (line - first) as u32 * 22,
                 300,
                 tokens::CODE,
                 theme.text,
@@ -184,6 +383,9 @@ impl Editor {
             tokens::CAPTION,
             theme.secondary_text,
         )?;
+        if open {
+            return Ok(());
+        }
         for (x, width, label, action) in [
             (
                 20,
@@ -227,6 +429,27 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_keys_select_wrap_and_restore_document_input() {
+        let mut editor = Editor::default();
+        editor.key(Event::Text("cat dog cat"));
+        editor.activate(1);
+        editor.activate(5);
+        editor.key(Event::Text("cat"));
+        editor.key(Event::Enter);
+        assert_eq!(editor.document.buffer().selection().range(), 0..3);
+        assert!(matches!(&editor.find_result, Outcome::Match(found) if found.wrapped));
+        editor.activate(8);
+        assert_eq!(editor.document.buffer().selection().range(), 8..11);
+        editor.key(Event::UpKey);
+        assert_eq!(editor.document.buffer().selection().range(), 0..3);
+        assert_eq!(editor.document.buffer().text(), "cat dog cat");
+        assert!(!editor.document.needs_save());
+        editor.key(Event::Escape);
+        editor.key(Event::Text("fox"));
+        assert_eq!(editor.document.buffer().text(), "fox dog cat");
+    }
 
     #[test]
     fn unicode_cursor_edit_and_session_restore_preserve_bytes() {
