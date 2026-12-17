@@ -302,6 +302,84 @@ fn files_keyboard_transitions_retire_the_previous_pointer_targets() -> crate::Re
 }
 
 #[test]
+fn files_sort_controls_keep_per_tab_sort_and_preserve_filtered_selection() -> crate::Result {
+    let mut session = Session::new(Mode::Light, false)?;
+    let mut renderer = Renderer::new()?;
+    session.launch(App::Files)?;
+    session.event(Event::Text(".txt"))?;
+    session.event(Event::DownKey)?;
+    session.event(Event::Enter)?;
+    let selected = session.apps.files.view().selected.unwrap();
+    assert_eq!(selected.entry.get(), 6);
+    let ordered_rows = |session: &Session| {
+        session.action_maps[App::Files.offset()]
+            .iter()
+            .filter_map(|target| (target.action >= FILE_OPEN).then_some(target.action))
+            .collect::<Vec<_>>()
+    };
+    renderer.frame(&mut session)?;
+    assert_eq!(ordered_rows(&session), [FILE_OPEN + 6, FILE_OPEN + 3]);
+
+    let (x, y) = files_button_point(&mut session, FILE_SORT_SIZE);
+    let (old_row_x, old_row_y) = files_button_point(&mut session, FILE_OPEN + 3);
+    session.event(Event::Down(x, y))?;
+    // The old second row has moved. The old click must not select either entry.
+    session.event(Event::Down(old_row_x, old_row_y))?;
+    assert_eq!(session.apps.files.view().opened, Some(selected));
+    assert_eq!(session.apps.files.view().selected, Some(selected));
+    assert_eq!(session.apps.files.active_tab().sort, FileSort::Size);
+    renderer.frame(&mut session)?;
+    assert_eq!(ordered_rows(&session), [FILE_OPEN + 3, FILE_OPEN + 6]);
+
+    let (x, y) = files_button_point(&mut session, FILE_TAB_NEW);
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.active_tab().sort, FileSort::Name);
+    renderer.frame(&mut session)?;
+    let (x, y) = files_button_point(&mut session, FILE_TAB_SELECT);
+    session.event(Event::Down(x, y))?;
+    assert_eq!(session.apps.files.active_tab().sort, FileSort::Size);
+    assert_eq!(session.apps.files.view().opened, Some(selected));
+    assert_eq!(session.apps.files.view().query, ".txt");
+
+    session.apps.files.change_directory(2);
+    assert_eq!(session.apps.files.active_tab().sort, FileSort::Size);
+    session.apps.files.activate(FILE_BACK);
+    assert_eq!(session.apps.files.active_tab().sort, FileSort::Size);
+    assert_eq!(session.apps.files.view().selected, Some(selected));
+    Ok(())
+}
+
+#[test]
+fn files_sort_labels_fit_inter_at_supported_preview_scales() {
+    use bnix_text_layout::{Align, Face, Options, Overflow};
+
+    let face = Face::from_bytes(include_bytes!(
+        "../../../../../assets/fonts/Inter-Regular.ttf"
+    ))
+    .unwrap();
+    for scale in [2, 3] {
+        for (_, width, _, _, english, ukrainian) in FILE_SORT_CONTROLS {
+            let options = Options {
+                pixels: (tokens::BUTTON.size * scale).div_ceil(2) as u16,
+                width: ((width - 20) * scale / 2) as u16,
+                line_height: (tokens::BUTTON.line_height * scale).div_ceil(2) as u16,
+                max_lines: 1,
+                align: Align::Start,
+                overflow: Overflow::Clip,
+            };
+            for label in [english, ukrainian] {
+                let layout = face.layout(label, options).unwrap();
+                assert!(!layout.clipped, "{label} clipped at scale {scale}/2");
+                assert_eq!(
+                    layout.glyphs.len(),
+                    label.chars().filter(|&ch| ch != ' ').count()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn files_keys_select_visible_identities_before_explicit_open_and_restore_history() -> crate::Result
 {
     let mut apps = Apps::new()?;

@@ -7,7 +7,7 @@ use bnix_files_path::{
     actions::{Entry, EntryName, Identity},
     listing::{
         DirectorySnapshot, Filter as FileFilter, Kind, ListedEntry, Listing,
-        MAX_QUERY_BYTES as FILE_QUERY_BYTES,
+        MAX_QUERY_BYTES as FILE_QUERY_BYTES, Sort as FileSort,
     },
     navigation::{Direction as FileDirection, Navigation},
 };
@@ -49,6 +49,26 @@ const FILE_TAB_CLOSE: u8 = 6;
 const FILE_TAB_SELECT: u8 = 7;
 const FILE_TAB_CAPACITY: usize = 4;
 const FILE_TAB_LAST: u8 = FILE_TAB_SELECT + FILE_TAB_CAPACITY as u8 - 1;
+const FILE_SORT_NAME: u8 = 11;
+const FILE_SORT_SIZE: u8 = 12;
+const FILE_SORT_CONTROLS: [(u32, u32, u8, FileSort, &str, &str); 2] = [
+    (
+        532,
+        106,
+        FILE_SORT_NAME,
+        FileSort::Name,
+        "By name",
+        "\u{417}\u{430} \u{43d}\u{430}\u{437}\u{432}\u{43e}\u{44e}",
+    ),
+    (
+        644,
+        116,
+        FILE_SORT_SIZE,
+        FileSort::Size,
+        "By size",
+        "\u{417}\u{430} \u{440}\u{43e}\u{437}\u{43c}\u{456}\u{440}\u{43e}\u{43c}",
+    ),
+];
 pub(super) const FILE_OPEN: u8 = 16;
 const TERM_RUN: u8 = 1;
 const TERM_PREVIOUS: u8 = 2;
@@ -138,8 +158,13 @@ impl DirectoryView {
 
 type FileHistory = Navigation<8, DirectoryView>;
 
+struct FileTab {
+    history: Box<FileHistory>,
+    sort: FileSort,
+}
+
 struct Files {
-    tabs: [Option<Box<FileHistory>>; FILE_TAB_CAPACITY],
+    tabs: [Option<FileTab>; FILE_TAB_CAPACITY],
     active_tab: usize,
 }
 
@@ -154,23 +179,34 @@ impl Files {
         }
     }
 
-    fn tab(path: &str, id: u64) -> Box<FileHistory> {
-        Box::new(
-            Navigation::with_state(Self::path(path), DirectoryView::new(id))
-                .expect("Files fixture history has capacity"),
-        )
+    fn tab(path: &str, id: u64) -> FileTab {
+        FileTab {
+            history: Box::new(
+                Navigation::with_state(Self::path(path), DirectoryView::new(id))
+                    .expect("Files fixture history has capacity"),
+            ),
+            sort: FileSort::Name,
+        }
+    }
+
+    fn active_tab(&self) -> &FileTab {
+        self.tabs[self.active_tab]
+            .as_ref()
+            .expect("active Files tab")
+    }
+
+    fn active_tab_mut(&mut self) -> &mut FileTab {
+        self.tabs[self.active_tab]
+            .as_mut()
+            .expect("active Files tab")
     }
 
     fn history(&self) -> &FileHistory {
-        self.tabs[self.active_tab]
-            .as_deref()
-            .expect("active Files tab")
+        &self.active_tab().history
     }
 
     fn history_mut(&mut self) -> &mut FileHistory {
-        self.tabs[self.active_tab]
-            .as_deref_mut()
-            .expect("active Files tab")
+        &mut self.active_tab_mut().history
     }
 
     fn new_tab(&mut self) {
@@ -327,6 +363,7 @@ impl Files {
         snapshot
             .browse(FileFilter {
                 query: &self.view().query,
+                sort: self.active_tab().sort,
                 ..FileFilter::default()
             })
             .map_err(|error| format!("Files preview listing: {error:?}").into())
@@ -405,6 +442,16 @@ impl Files {
             408,
         )?;
         ui.button("Clear", 440, 46, 82, FILE_CLEAR, false)?;
+        for (x, width, action, sort, english, ukrainian) in FILE_SORT_CONTROLS {
+            ui.button(
+                if ui.locale_uk() { ukrainian } else { english },
+                x,
+                46,
+                width,
+                action,
+                self.active_tab().sort == sort,
+            )?;
+        }
         let entries = self.items()?;
         let listing = self.listing(&entries)?;
         for (index, listed) in listing.entries().enumerate() {
@@ -523,6 +570,8 @@ impl Files {
             }
             FILE_TAB_NEW => self.new_tab(),
             FILE_TAB_CLOSE => self.close_tab(),
+            FILE_SORT_NAME => self.active_tab_mut().sort = FileSort::Name,
+            FILE_SORT_SIZE => self.active_tab_mut().sort = FileSort::Size,
             FILE_OPEN..=31 => {
                 let id = u64::from(action - FILE_OPEN);
                 if let Some(file) = FILES
