@@ -44,7 +44,7 @@ After the header, emit zero or more locale records, zero or more dependency reco
 
 Paths have slash-separated components, up to 240 bytes overall and 64 bytes per component. Components allow ASCII letters, digits, periods, hyphens and underscores. Absolute paths, empty components, dot traversal, backslashes, links, specials and file/directory name collisions are rejected. Paths are case-sensitive. The parser rejects self-dependencies. The installer must independently validate real filesystem traversal, object types, capability scope, decompression bounds and payload hashes.
 
-Maximum manifest size is 64 KiB, with 32 dependencies and 128 files. The maximum declared length is 64 MiB per file and 256 MiB overall. SHA-256 fields represent expected file hashes. Future authenticated metadata must cover the original manifest bytes and the archive or its payload as specified by the trust policy. The parser avoids dynamic allocation and iteration yields borrowed data.
+Maximum manifest size is 64 KiB, with 32 dependencies and 128 files. The maximum declared length is 64 MiB per file and 256 MiB overall. SHA-256 fields represent expected file hashes. The authenticated catalog index binds original manifest bytes. The trust policy also needs to cover the archive or its payload. The parser avoids dynamic allocation and iteration yields borrowed data.
 
 Unknown header versions, record types and unsupported values fail closed. Add a new format version when introducing a field that changes validation or execution. This format includes no installation hooks.
 
@@ -54,13 +54,49 @@ The resolver takes a catalog sorted by package ID and numeric version, explicit 
 
 A successful plan lists catalog indices in dependency-first order. Each step identifies an install, upgrade, or unchanged installed version. This covers the requested graph. Before execution, supply the original catalog and a complete installed snapshot to the [installed graph validator](coordination/agents/04-m7-installed-graph.md). It checks the whole final scope, including unchanged consumers, exact reverse dependencies, cycles, and collisions between claimed file paths or their ancestors. The validator bounds the final state to 128 packages and 1,024 paths. The service is responsible for authenticating both snapshots and preserving the binding between the plan and its original catalog through transactional execution.
 
+## Authenticated catalog index version 1
+
+The catalog index binds an ordered set of package manifests to their release channels and records coverage for one requested update channel. The wire format uses UTF-8 without a byte-order mark. Each field separator is one ASCII tab (hex 09), and each line ends with one LF (hex 0A), including the final line. The grammar below uses `TAB` and `LF` to represent those bytes. Quoted tokens are literal and case-sensitive.
+
+```text
+index   = "BNIX-CATALOG" TAB "1" TAB channel TAB coverage LF
+          { release }
+release = "release" TAB package-id TAB version TAB channel TAB
+          manifest-length TAB manifest-sha256 LF
+channel = "stable" | "beta" | "development"
+coverage = "complete" | "partial"
+```
+
+- The header is mandatory. Zero release rows are allowed. The entire index, including delimiters, is at most 24,576 bytes, with at most 128 release rows.
+- `package-id` and `version` use the manifest grammar above. Sort rows strictly by bytewise package ID and then by the numeric version triplet. A given ID and version can appear once even when it is eligible for multiple requested channels. Rows for the same ID may carry different channels at different versions.
+- `manifest-length` is the exact number of original manifest bytes, including its final LF. Encode it as unsigned ASCII decimal from 1 through 65,536 without a sign, whitespace, or leading zeroes.
+- `manifest-sha256` is the SHA-256 digest of those complete original manifest bytes, as exactly 64 lowercase ASCII hexadecimal digits. Hash the original byte sequence before any normalization or reserialization.
+- Unknown index versions, record names, channels, and coverage values fail closed. So do missing or extra fields, blank rows, CRLF, duplicate or unordered rows, and missing final LF.
+
+For example, the following is a schematic index with a sample manifest length and digest. The column separators shown are literal tabs.
+
+```text
+BNIX-CATALOG	1	beta	partial
+release	org.bnix.sample	1.2.3	stable	512	0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+```
+
+### Coverage and trust
+
+The header channel identifies the request scope for the coverage statement. Each row channel identifies the channel of one release. A Stable request admits Stable releases. Beta admits Stable and Beta. Development admits all three. Higher-channel rows may be present in an index, but the selector ignores them for a request that does not admit them. The bound snapshot rejects sessions for a request channel different from the one in its authenticated header, even when the two admission policies overlap.
+
+`complete` asserts that the authenticated repository supplied its full candidate set for the request channel. It permits a compatible matching release to yield Current or compatible older releases to yield Ahead under the selection rules below. An empty complete index yields Unknown for an installed package. `partial` permits Available for an observed compatible newer release, or Blocked for an observed newer admitted release that fails platform checks. It cannot establish Current or Ahead.
+
+The service must authenticate the original index bytes before trusting any release or coverage claim. The caller supplies an authenticator that verifies those exact bytes in the expected repository domain under its trusted key or pinned digest policy. The trust policy governs key selection, rotation and revocation, freshness, expiry, and rollback protection. Version 1 carries no repository ID, key ID, signature, timestamp, or sequence field. Supply and authenticate any required repository identity and freshness evidence outside the index, with the evidence bound to its original bytes. Source trust and freshness cannot be inferred from a valid digest string alone.
+
+`bnix_package::catalog_index::bind` checks the complete manifest sequence, byte lengths and SHA-256 digests using the caller's trusted digest provider. It parses the original bytes and checks that their parsed fields match the manifest objects exposed to downstream selection. Package payload verification and authorization for installation are separate steps.
+
 ## Offline update selection
 
 The update selector uses a caller-authenticated catalog snapshot of sorted manifests, channel metadata bound to the corresponding entries, and a completeness statement for the selected channel. The catalog is limited to 128 entries. An unavailable catalog has partial coverage. Authentication of the snapshot, its completeness, and its age remains a separate responsibility.
 
 Stable admits Stable releases. Beta admits Stable and Beta releases. Development admits all three channels. Selection considers the installed package ID and version, platform architecture, minimum OS version, and admitted channel. It chooses the highest compatible version strictly newer than the installed version. A partial snapshot can supply an available update, with the result limited to the visible entries.
 
-If no compatible update is available, a newer admitted release blocked by platform requirements yields Blocked. Current requires complete evidence and an exact compatible installed version in the selected channel. Ahead requires complete evidence that compatible catalog versions are all older, with no newer admitted blocked candidate. Missing or incomplete evidence otherwise yields Unknown.
+If no compatible update is available, a newer admitted release blocked by platform requirements yields Blocked. Current requires complete evidence and an exact compatible installed version among the admitted releases. Ahead requires complete evidence that compatible catalog versions are all older, with no newer admitted blocked candidate. Missing or incomplete evidence otherwise yields Unknown.
 
 An available selection becomes an offline update plan only after rechecking the installed snapshot and rerunning selection under the current catalog and target policy. Exact dependency resolution then yields ordered actions. All selected dependencies must follow the same channel and target restrictions, and downgrades are refused. The update service must authenticate content, run the installed graph validator, and revalidate state before transactional activation.
 
