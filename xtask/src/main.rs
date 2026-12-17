@@ -51,6 +51,7 @@ fn dispatch() -> Result {
             vm::test_extended_state()?;
             vm::test_nested_syscall()?;
             vm::test_pci()?;
+            vm::production::pci_inventory()?;
             vm::test_pci_hotplug()?;
             vm::test_pci_assign()?;
             vm::test_scoped_mmio()?;
@@ -81,6 +82,8 @@ fn dispatch() -> Result {
             vm::test_ap_elf(vm::ApElfMode::Wake)?;
             vm::test_ap_elf(vm::ApElfMode::Fault)?;
             vm::test_ap_elf(vm::ApElfMode::Timer)?;
+            vm::test_ap_elf(vm::ApElfMode::Detach)?;
+            vm::test_ap_elf(vm::ApElfMode::Interleave)?;
             vm::test_shell()?;
             vm::test_scheduler()?;
             vm::test_wakeup()?;
@@ -121,8 +124,11 @@ fn dispatch() -> Result {
         ["test", "--suite", "ap-elf-wake"] => vm::test_ap_elf(vm::ApElfMode::Wake),
         ["test", "--suite", "ap-elf-fault"] => vm::test_ap_elf(vm::ApElfMode::Fault),
         ["test", "--suite", "ap-elf-timer"] => vm::test_ap_elf(vm::ApElfMode::Timer),
+        ["test", "--suite", "ap-elf-detach"] => vm::test_ap_elf(vm::ApElfMode::Detach),
+        ["test", "--suite", "ap-elf-interleave"] => vm::test_ap_elf(vm::ApElfMode::Interleave),
         ["test", "--suite", "vfs"] => vm::test_vfs(),
         ["test", "--suite", "pci"] => vm::test_pci(),
+        ["test", "--suite", "pci-inventory"] => vm::production::pci_inventory(),
         ["test", "--suite", "pci-hotplug"] => vm::test_pci_hotplug(),
         ["test", "--suite", "pci-assign"] => vm::test_pci_assign(),
         ["test", "--suite", "virtio-mmio"] => vm::test_virtio_mmio(),
@@ -149,7 +155,7 @@ fn dispatch() -> Result {
         ["test", "--suite", "ipc"] => vm::test_ipc(),
         ["test", "--suite", "spawn"] => vm::test_spawn(),
         ["test", "--suite", "spawn-args"] => vm::test_spawn_args(),
-        _ => Err("usage: cargo xtask <doctor|fetch|build|image|root-check RAW SECTOR PARTITION_ID VOLUME_ID|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|apic-ipi|apic-tlb|apic-tlb-range|ap-ring3|ap-queue|ap-stress|ap-wake|ap-owner|ap-syscall|ap-elf|ap-elf-wake|ap-elf-fault|ap-elf-timer|scoped-mmio|pci|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|virtio-fat32|virtio-flush|virtio-write|virtio-root|virtio-root-commit|virtio-file|virtio-volume|virtio-inventory|virtio-replacement|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args|vfs]>".into()),
+        _ => Err("usage: cargo xtask <doctor|fetch|build|image|root-check RAW SECTOR PARTITION_ID VOLUME_ID|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|apic-ipi|apic-tlb|apic-tlb-range|ap-ring3|ap-queue|ap-stress|ap-wake|ap-owner|ap-syscall|ap-elf|ap-elf-wake|ap-elf-fault|ap-elf-timer|ap-elf-detach|ap-elf-interleave|scoped-mmio|pci|pci-inventory|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|virtio-fat32|virtio-flush|virtio-write|virtio-root|virtio-root-commit|virtio-file|virtio-volume|virtio-inventory|virtio-replacement|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args|vfs]>".into()),
     }
 }
 

@@ -91,6 +91,8 @@ pub(crate) enum ApElfMode {
     Wake,
     Fault,
     Timer,
+    Detach,
+    Interleave,
 }
 
 impl ApElfMode {
@@ -100,6 +102,8 @@ impl ApElfMode {
             Self::Wake => "ap-elf-wake",
             Self::Fault => "ap-elf-fault",
             Self::Timer => "ap-elf-timer",
+            Self::Detach => "ap-elf-detach",
+            Self::Interleave => "ap-elf-interleave",
         }
     }
 }
@@ -240,6 +244,8 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_AP_ELF_WAKE_TEST")
         .env_remove("BNIX_AP_ELF_FAULT_TEST")
         .env_remove("BNIX_AP_ELF_TIMER_TEST")
+        .env_remove("BNIX_AP_ELF_DETACH_TEST")
+        .env_remove("BNIX_AP_ELF_INTERLEAVE_TEST")
         .env_remove("BNIX_SMP_LOCK_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
@@ -396,6 +402,8 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
                 ApElfMode::Wake => "BNIX_AP_ELF_WAKE_TEST",
                 ApElfMode::Fault => "BNIX_AP_ELF_FAULT_TEST",
                 ApElfMode::Timer => "BNIX_AP_ELF_TIMER_TEST",
+                ApElfMode::Detach => "BNIX_AP_ELF_DETACH_TEST",
+                ApElfMode::Interleave => "BNIX_AP_ELF_INTERLEAVE_TEST",
             },
             "1",
         );
@@ -576,11 +584,23 @@ fn drive(path: &Path, unit: u8, read_only: bool) -> String {
 }
 
 fn qemu(iso: &Path, vars: &Path, memory: u32, cpus: u8, vga: bool, cpu: &str) -> Command {
+    qemu_machine("q35", iso, vars, memory, cpus, vga, cpu)
+}
+
+fn qemu_machine(
+    machine: &str,
+    iso: &Path,
+    vars: &Path,
+    memory: u32,
+    cpus: u8,
+    vga: bool,
+    cpu: &str,
+) -> Command {
     let mut command = Command::new("qemu-system-x86_64");
     command
         .args([
             "-machine",
-            "q35",
+            machine,
             "-accel",
             "tcg",
             "-cpu",
@@ -1618,6 +1638,16 @@ fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Resul
                 ApElfMode::Timer => (
                     "BNIX_AP_ELF_TIMER_OK ",
                     format!("BNIX_AP_ELF_TIMER_OK cpus={cpus} ap_slot=1 jobs=2 wakes=2 ticks=2 resumes=2 exits=31,29 eoi=2 roots=restored frames=restored"),
+                    false,
+                ),
+                ApElfMode::Detach => (
+                    "BNIX_AP_ELF_DETACH_OK ",
+                    format!("BNIX_AP_ELF_DETACH_OK cpus={cpus} ap_slot=1 jobs=2 wakes=2 ticks=2 detached=2 resumes=2 exits=31,29 eoi=2 roots=restored frames=restored"),
+                    false,
+                ),
+                ApElfMode::Interleave => (
+                    "BNIX_AP_ELF_INTERLEAVE_OK ",
+                    format!("BNIX_AP_ELF_INTERLEAVE_OK cpus={cpus} ap_slot=1 jobs=2 wakes=1 ticks=2 detached=2 peer_between=1 resumes=2 peer_exit=29 origin_exit=31 eoi=2 roots=restored frames=restored"),
                     false,
                 ),
             }

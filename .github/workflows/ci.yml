@@ -58,12 +58,20 @@ jobs:
           scratch=$(mktemp -d)
           export evidence="$PWD/target/bnix/root-crash-evidence.tar"
           trap '(cd "$scratch" && find . -type f \( -name "*.log" -o -name "*.jsonl" \) -print0 | tar --null -T - -cf "$evidence")' EXIT
-          python3 tools/qa/virtio_root_crash.py --prepare-dir "$scratch/media"
-          python3 tools/qa/virtio_root_crash.py \
-            --commit-iso "$scratch/media/commit.iso" \
-            --reopen-iso "$scratch/media/reopen.iso" \
-            --initial "$scratch/media/initial.raw" \
-            --run-dir "$scratch/matrix" | tee target/bnix/root-crash.result.txt
+          for profile in root replacement; do
+            media="$scratch/$profile-media"
+            python3 tools/qa/virtio_root_crash.py --profile "$profile" --prepare-dir "$media"
+            published=()
+            if [[ "$profile" == replacement ]]; then
+              published=(--published "$media/published.raw")
+            fi
+            python3 tools/qa/virtio_root_crash.py --profile "$profile" \
+              --commit-iso "$media/commit.iso" \
+              --reopen-iso "$media/reopen.iso" \
+              --initial "$media/initial.raw" \
+              --run-dir "$scratch/$profile-matrix" \
+              "${published[@]}" | tee "target/bnix/$profile-crash.result.txt"
+          done
       - name: Upload build and QEMU evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
