@@ -174,3 +174,6 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | P-803 | 04 | P1 | P-802 execution ticket | Installer progress | `2594690` checks monotonic progress against the exact running ticket. Terminal status remains separately acknowledged. |
 | S-1005 | 01 | P2 | M7 manifest and SDK verifier | SDK developer tools | `ec07860` verifies relocated launch entries and retains the exact ELF and payload checks. |
 | A-533 | 05 | P0 | Terminal command history | Terminal application model | `0eaa512` preserves an unfinished UTF-8 draft and cursor across recall, and keeps the command on failed submission. Native command transport and key binding remain open. |
+| D-533 | 03 | P0 | Versioned GUI framing | GUI protocol | `6dfbb07` validates the header and bounded extent before payload reservation. Native IPC binding remains open. |
+| A-534 | 05 | P0 | Toolkit focus and tabs | Toolkit focus policy | `95e3a1d` provides Home/End with modal scope and independent tab activation. |
+| P-804 | 04 | P1 | Installer plan and fixture geometry | Installer capacity | `283cdf7` checks supplied component sizes and reserve against declared capacity. Storage geometry verification remains a service responsibility. |
