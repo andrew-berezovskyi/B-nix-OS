@@ -1,4 +1,5 @@
 use super::*;
+use crate::{Layout, PixelFormat};
 
 fn point(x: u32, y: u32) -> Point {
     Point { x, y }
@@ -23,6 +24,78 @@ fn coverage(x: u32, y: u32, width: u32, height: u32) -> Coverage {
         y,
         width,
         height,
+    }
+}
+
+#[test]
+fn width_fit_copy_matches_floor_sample_with_offsets_and_odd_strides() {
+    const SOURCE_STRIDE: usize = 35;
+    const TARGET_STRIDE: usize = 51;
+    let mut source_bytes = [0xa7; SOURCE_STRIDE * 6];
+    for y in 0..6 {
+        for x in 0..8 {
+            let at = y * SOURCE_STRIDE + x * 4;
+            source_bytes[at..at + 4].copy_from_slice(&[x as u8, y as u8, 99, 180]);
+        }
+    }
+    let source_layout = Layout::new(8, 6, SOURCE_STRIDE, PixelFormat::Rgba8888).unwrap();
+    let source = Surface::new(source_layout, &source_bytes).unwrap();
+    for format in [PixelFormat::Rgba8888, PixelFormat::Bgra8888] {
+        for width in [3, 5, 9] {
+            let fit = WidthFit::new(extent(5, 4), width).unwrap();
+            let height = 4 * width / 5;
+            assert_eq!(fit.destination(), extent(width, height));
+            let mut actual = [0xd2; TARGET_STRIDE * 10];
+            let mut expected = actual;
+            let layout = Layout::new(12, 10, TARGET_STRIDE, format).unwrap();
+            SurfaceMut::new(layout, &mut actual)
+                .unwrap()
+                .copy_width_fit(source, point(2, 1), point(1, 1), fit)
+                .unwrap();
+            for y in 0..height {
+                for x in 0..width {
+                    let sample = point(x * 5 / width, y * 5 / width);
+                    assert_eq!(fit.sample(point(x, y)), Some(sample));
+                    let color = format.rgba([(sample.x + 2) as u8, (sample.y + 1) as u8, 99, 180]);
+                    let dst = (y as usize + 1) * TARGET_STRIDE + (x as usize + 1) * 4;
+                    expected[dst..dst + 4].copy_from_slice(&color);
+                }
+            }
+            assert_eq!(actual, expected);
+            assert_eq!(fit.sample(point(width, 0)), None);
+            assert_eq!(fit.sample(point(0, height)), None);
+        }
+    }
+}
+
+#[test]
+fn invalid_fit_regions_leave_the_destination_unmodified() {
+    for (source, width) in [
+        (extent(0, 2), 1),
+        (extent(2, 0), 1),
+        (extent(9, 1), 1),
+        (extent(4, 2), 0),
+        (extent(1, u32::MAX), 2),
+    ] {
+        assert_eq!(WidthFit::new(source, width), None);
+    }
+
+    let layout = Layout::new(5, 5, 23, PixelFormat::Rgba8888).unwrap();
+    let source_bytes = [0x75; 115];
+    let source = Surface::new(layout, &source_bytes).unwrap();
+    let fit = WidthFit::new(extent(3, 3), 4).unwrap();
+    for (src, dst) in [
+        (point(3, 0), point(0, 0)),
+        (point(0, 3), point(0, 0)),
+        (point(0, 0), point(2, 0)),
+        (point(0, 0), point(0, u32::MAX)),
+    ] {
+        let mut pixels = [0x6f; 115];
+        let result = SurfaceMut::new(layout, &mut pixels)
+            .unwrap()
+            .copy_width_fit(source, src, dst, fit);
+        assert_eq!(result, Err(ScaleError::RasterBounds));
+        assert_eq!(pixels, [0x6f; 115]);
     }
 }
 

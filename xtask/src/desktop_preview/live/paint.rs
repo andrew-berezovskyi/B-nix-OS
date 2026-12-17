@@ -4,6 +4,7 @@ use bnix_render::{
     Layout, PixelFormat, Rect, Surface, SurfaceMut,
     desktop_art::{Icon, paint_icon},
     presentation::{OutputBuffer, OutputFormat},
+    scale::Point,
     scene::{Layer, shell},
     window_chrome::{self, TITLEBAR_HEIGHT, Titlebar},
     window_stack::Window,
@@ -17,7 +18,7 @@ use bnix_ui_theme::{
 
 use super::{
     APP_HEIGHT, APP_WIDTH, App, Command, HEIGHT, Overlay, Session, Target, WIDTH, app_from_id,
-    arrangement::{app_input, compact_body_end, workspace_tab},
+    arrangement::{compact_fit, workspace_tab},
     failure,
 };
 use crate::desktop_preview::{EditHit, EditText, Paint, Profile, rgb};
@@ -34,6 +35,7 @@ pub(super) struct Renderer {
     mono: Face,
     scratch: Vec<u8>,
     packed: Vec<u8>,
+    compact_canvas: Vec<u8>,
     wallpaper: Option<(Mode, Vec<u8>)>,
 }
 
@@ -48,6 +50,7 @@ impl Renderer {
             .map_err(failure)?,
             scratch: vec![0; WIDTH as usize * HEIGHT as usize * 4],
             packed: vec![0; WIDTH as usize * HEIGHT as usize * 4],
+            compact_canvas: Vec::new(),
             wallpaper: None,
         })
     }
@@ -406,22 +409,42 @@ impl Renderer {
                 PixelFormat::Rgba8888,
             )
             .map_err(failure)?;
-            let mut canvas = vec![0; canvas_layout.required_bytes()];
-            let mut body = SurfaceMut::new(canvas_layout, &mut canvas).map_err(failure)?;
-            let canvas_bounds = rect(0, 0, APP_WIDTH, APP_HEIGHT);
-            body.fill_rounded(canvas_bounds, 0, rgb(theme.elevated), canvas_bounds);
-            ui.painter.surface = &mut body;
-            ui.origin = (20, TITLEBAR_HEIGHT + 15);
-            session.apps.draw(app, &mut ui)?;
-            for y in TITLEBAR_HEIGHT..compact_body_end(width) {
-                for x in 1..width - 1 {
-                    let (app_x, app_y) = app_input(width, x, y).expect("compact body pixel");
-                    let source = ((app_y * APP_WIDTH + app_x) * 4) as usize;
-                    let destination = ((y * width + x) * 4) as usize;
-                    pixels[destination..destination + 4]
-                        .copy_from_slice(&canvas[source..source + 4]);
-                }
+            self.compact_canvas
+                .resize(canvas_layout.required_bytes(), 0);
+            let Ui {
+                inter,
+                mono,
+                actions,
+                text_hits,
+                ..
+            } = ui;
+            {
+                let mut body =
+                    SurfaceMut::new(canvas_layout, &mut self.compact_canvas).map_err(failure)?;
+                let canvas_bounds = rect(0, 0, APP_WIDTH, APP_HEIGHT);
+                body.fill_rounded(canvas_bounds, 0, rgb(theme.elevated), canvas_bounds);
+                let mut body_ui = Ui {
+                    painter: Paint {
+                        surface: &mut body,
+                        profile,
+                    },
+                    inter,
+                    mono,
+                    origin: (20, TITLEBAR_HEIGHT + 15),
+                    actions,
+                    text_hits,
+                };
+                session.apps.draw(app, &mut body_ui)?;
             }
+            let source = Surface::new(canvas_layout, &self.compact_canvas).map_err(failure)?;
+            let origin = Point {
+                x: 1,
+                y: TITLEBAR_HEIGHT,
+            };
+            let fit = compact_fit(width).ok_or("empty compact application canvas")?;
+            surface
+                .copy_width_fit(source, origin, origin, fit)
+                .map_err(failure)?;
         }
         Ok(Frame {
             window,

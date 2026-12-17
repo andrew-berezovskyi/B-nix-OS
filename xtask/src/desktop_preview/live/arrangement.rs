@@ -1,6 +1,7 @@
 //! Session-only workspace membership, window placement and compact app hit mapping.
 
 use bnix_render::{
+    scale::WidthFit,
     window_chrome::{Error as PlacementError, Mode, Placement},
     window_stack::ResizeLimits,
 };
@@ -19,20 +20,28 @@ pub(super) const fn workspace_tab(index: usize) -> Rect {
 /// Inclusive start and exclusive end for the scaled body. The frame stays
 /// unscaled and never forwards input into the body.
 pub(super) fn compact_body_end(width: u32) -> u32 {
-    TITLEBAR_HEIGHT + (APP_HEIGHT - TITLEBAR_HEIGHT) * (width - 2) / (APP_WIDTH - 2)
+    TITLEBAR_HEIGHT + compact_fit(width).map_or(0, |fit| fit.destination().height)
+}
+
+pub(super) fn compact_fit(width: u32) -> Option<WidthFit> {
+    WidthFit::new(
+        Extent {
+            width: APP_WIDTH - 2,
+            height: APP_HEIGHT - TITLEBAR_HEIGHT,
+        },
+        width.checked_sub(2)?,
+    )
 }
 
 pub(super) fn app_input(width: u32, x: u32, y: u32) -> Option<(u32, u32)> {
     if width >= APP_WIDTH {
         return Some((x, y));
     }
-    (x > 0 && x < width - 1 && (TITLEBAR_HEIGHT..compact_body_end(width)).contains(&y)).then(|| {
-        let body_width = width - 2;
-        (
-            1 + (x - 1) * (APP_WIDTH - 2) / body_width,
-            TITLEBAR_HEIGHT + (y - TITLEBAR_HEIGHT) * (APP_WIDTH - 2) / body_width,
-        )
-    })
+    let source = compact_fit(width)?.sample(Point {
+        x: x.checked_sub(1)?,
+        y: y.checked_sub(TITLEBAR_HEIGHT)?,
+    })?;
+    Some((source.x + 1, source.y + TITLEBAR_HEIGHT))
 }
 
 impl Session {

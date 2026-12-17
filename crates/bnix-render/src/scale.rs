@@ -1,6 +1,6 @@
 //! Checked output-local coordinate conversion for fractional scaling.
 
-use crate::{Coverage, Rect};
+use crate::{Coverage, PIXEL_BYTES, Rect, Surface, SurfaceMut};
 
 /// Custom scale components are bounded before coordinate arithmetic.
 pub const MAX_SCALE_COMPONENT: u32 = 1024;
@@ -11,6 +11,7 @@ pub enum ScaleError {
     Range,
     EmptyOutput,
     LogicalExtent,
+    RasterBounds,
 }
 
 /// Physical pixels per logical unit, stored as a reduced positive ratio.
@@ -100,6 +101,112 @@ pub struct Point {
 impl Extent {
     fn contains(self, point: Point) -> bool {
         point.x < self.width && point.y < self.height
+    }
+}
+
+/// A uniform nearest-neighbor fit with an exact destination width. Height is
+/// rounded down. Painting and input use the same floor-sampled source cells.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WidthFit {
+    source: Extent,
+    destination: Extent,
+}
+
+impl WidthFit {
+    pub fn new(source: Extent, width: u32) -> Option<Self> {
+        let height =
+            (u64::from(source.height) * u64::from(width)).checked_div(u64::from(source.width))?;
+        let height = u32::try_from(height).ok()?;
+        (height != 0).then_some(Self {
+            source,
+            destination: Extent { width, height },
+        })
+    }
+
+    pub const fn destination(self) -> Extent {
+        self.destination
+    }
+
+    pub fn sample(self, destination: Point) -> Option<Point> {
+        self.destination.contains(destination).then(|| Point {
+            x: self.source_coordinate(destination.x),
+            y: self.source_coordinate(destination.y),
+        })
+    }
+
+    fn source_coordinate(self, coordinate: u32) -> u32 {
+        (u64::from(coordinate) * u64::from(self.source.width) / u64::from(self.destination.width))
+            as u32
+    }
+}
+
+impl SurfaceMut<'_> {
+    /// Replace a destination region with fitted samples from a source region.
+    /// Both regions must fit before any bytes are changed. Channel order is
+    /// converted when necessary and alpha bytes are copied without blending.
+    pub fn copy_width_fit(
+        &mut self,
+        source: Surface<'_>,
+        source_origin: Point,
+        destination_origin: Point,
+        fit: WidthFit,
+    ) -> Result<(), ScaleError> {
+        let fits = |origin: Point, region: Extent, width: u32, height: u32| {
+            origin.x <= width
+                && region.width <= width - origin.x
+                && origin.y <= height
+                && region.height <= height - origin.y
+        };
+        if !fits(
+            source_origin,
+            fit.source,
+            source.layout.width,
+            source.layout.height,
+        ) || !fits(
+            destination_origin,
+            fit.destination,
+            self.layout.width,
+            self.layout.height,
+        ) {
+            return Err(ScaleError::RasterBounds);
+        }
+        let source_width = u64::from(fit.source.width);
+        let width = u64::from(fit.destination.width);
+        let advance = (source_width / width) as usize;
+        let remainder = source_width % width;
+        let swap_channels = self.layout.format != source.layout.format;
+        for y in 0..fit.destination.height {
+            let source_y = source_origin.y + fit.source_coordinate(y);
+            let src = source
+                .layout
+                .offset(source_origin.x as usize, source_y as usize);
+            let dst = self.layout.offset(
+                destination_origin.x as usize,
+                (destination_origin.y + y) as usize,
+            );
+            let src_pixels = source.bytes[src..src + fit.source.width as usize * PIXEL_BYTES]
+                .as_chunks::<4>()
+                .0;
+            let dst_pixels = self.bytes[dst..dst + fit.destination.width as usize * PIXEL_BYTES]
+                .as_chunks_mut::<4>()
+                .0;
+            let mut column = 0;
+            let mut phase = 0;
+            for pixel in dst_pixels {
+                *pixel = src_pixels[column];
+                if swap_channels {
+                    pixel.swap(0, 2);
+                }
+                // Advance across floor-sampled columns without dividing per pixel.
+                column += advance;
+                phase += remainder;
+                if phase >= width {
+                    phase -= width;
+                    column += 1;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
