@@ -18,6 +18,9 @@ pub enum Icon {
     Terminal,
     Settings,
     Store,
+    Calculator,
+    Editor,
+    Monitor,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,6 +87,9 @@ fn icon_sample(icon: Icon, p: Point) -> Color {
         Icon::Terminal => terminal(p),
         Icon::Settings => settings(p),
         Icon::Store => store(p),
+        Icon::Calculator => calculator(p),
+        Icon::Editor => editor(p),
+        Icon::Monitor => monitor(p),
     }
 }
 
@@ -178,6 +184,107 @@ fn store(p: Point) -> Color {
         material(p, 4, 12, [203, 215, 211], [98, 124, 119])
     } else {
         shadow(p, (6, 25, 27, 30))
+    }
+}
+
+fn calculator(p: Point) -> Color {
+    // The long sage key is a separate face and stays visible at Dock size.
+    const KEYS: &[(i32, i32, i32, i32)] = &[
+        (9, 13, 12, 16),
+        (14, 13, 17, 16),
+        (19, 13, 22, 16),
+        (9, 18, 12, 21),
+        (14, 18, 17, 21),
+        (9, 23, 12, 26),
+        (14, 23, 17, 26),
+    ];
+    if rounded(p, (9, 6, 23, 11), 1) {
+        material(p, 6, 11, [219, 231, 211], [145, 169, 149])
+    } else if rounded(p, (19, 18, 22, 26), 1) {
+        material(p, 18, 26, [200, 213, 195], [128, 156, 135])
+    } else if let Some(key) = KEYS.iter().find(|&&key| rounded(p, key, 1)) {
+        material(p, key.1, key.3, [237, 241, 239], [161, 177, 179])
+    } else if rounded(p, (7, 3, 25, 29), 4) {
+        material(p, 3, 29, [82, 98, 105], [25, 33, 41])
+    } else {
+        shadow(p, (6, 25, 27, 31))
+    }
+}
+
+fn editor(p: Point) -> Color {
+    if polygon(p, &[(17, 25), (17, 20), (20, 23)]) {
+        opaque([47, 61, 65])
+    } else if polygon(p, &[(17, 20), (25, 11), (28, 11), (28, 15), (20, 23)]) {
+        material(p, 11, 23, [145, 174, 152], [64, 101, 82])
+    } else if polygon(p, &[(18, 3), (24, 9), (18, 9)]) {
+        material(p, 3, 9, [169, 184, 185], [126, 145, 153])
+    } else if [(10, 13, 21, 15), (10, 17, 17, 19), (10, 21, 14, 23)]
+        .iter()
+        .any(|&line| rounded(p, line, 1))
+    {
+        opaque([108, 129, 132])
+    } else if polygon(
+        p,
+        &[
+            (7, 4),
+            (17, 4),
+            (23, 10),
+            (23, 25),
+            (21, 27),
+            (7, 27),
+            (6, 25),
+            (6, 6),
+        ],
+    ) {
+        material(p, 4, 27, [247, 250, 248], [175, 193, 194])
+    } else if polygon(
+        p,
+        &[
+            (7, 3),
+            (18, 3),
+            (24, 9),
+            (24, 26),
+            (22, 28),
+            (7, 28),
+            (5, 26),
+            (5, 5),
+        ],
+    ) {
+        material(p, 3, 28, [154, 171, 174], [92, 111, 115])
+    } else {
+        shadow(p, (6, 25, 27, 31))
+    }
+}
+
+fn monitor(p: Point) -> Color {
+    const TRACE: &[Point] = &[
+        (6, 14),
+        (10, 14),
+        (13, 9),
+        (16, 15),
+        (20, 14),
+        (23, 10),
+        (27, 10),
+        (27, 12),
+        (24, 12),
+        (21, 16),
+        (15, 17),
+        (13, 13),
+        (11, 16),
+        (6, 16),
+    ];
+    if polygon(p, TRACE) {
+        material(p, 9, 17, [217, 231, 208], [137, 179, 149])
+    } else if rounded(p, (5, 6, 28, 19), 2) {
+        material(p, 6, 19, [48, 67, 72], [19, 29, 38])
+    } else if rounded(p, (3, 4, 30, 22), 4) {
+        material(p, 4, 22, [191, 203, 205], [103, 126, 131])
+    } else if rounded(p, (10, 25, 23, 28), 1) {
+        material(p, 25, 28, [166, 187, 190], [92, 112, 119])
+    } else if polygon(p, &[(14, 21), (19, 21), (20, 25), (13, 25)]) {
+        material(p, 21, 25, [95, 112, 117], [156, 172, 178])
+    } else {
+        shadow(p, (8, 24, 26, 31))
     }
 }
 

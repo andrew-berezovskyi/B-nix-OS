@@ -5,11 +5,19 @@ use crate::{Layout, PixelFormat};
 
 #[test]
 fn sculpted_icons_are_deterministic_distinct_and_freestanding_at_small_sizes() {
-    let icons = [Icon::Files, Icon::Terminal, Icon::Settings, Icon::Store];
+    let icons = [
+        Icon::Files,
+        Icon::Terminal,
+        Icon::Settings,
+        Icon::Store,
+        Icon::Calculator,
+        Icon::Editor,
+        Icon::Monitor,
+    ];
     for size in [16, 24, 32, 48] {
         let layout = Layout::new(size, size, size as usize * 4, PixelFormat::Rgba8888).unwrap();
         let bytes = layout.required_bytes();
-        let mut previous = [[0_u8; 48 * 48 * 4]; 4];
+        let mut previous = [[0_u8; 48 * 48 * 4]; 7];
         for (index, icon) in icons.into_iter().enumerate() {
             let sample = &mut previous[index][..bytes];
             paint_icon(
@@ -53,6 +61,39 @@ fn sculpted_icons_are_deterministic_distinct_and_freestanding_at_small_sizes() {
                 assert_ne!(&sample[..bytes], &other[..bytes]);
             }
         }
+    }
+}
+
+#[test]
+fn new_app_objects_keep_recognizable_silhouettes_and_contrasting_details() {
+    const EDGE: u32 = 32;
+    let layout = Layout::new(EDGE, EDGE, EDGE as usize * 4, PixelFormat::Rgba8888).unwrap();
+    for (icon, detail, material, exterior) in [
+        (Icon::Calculator, (15, 8), (15, 11), (4, 10)),
+        (Icon::Editor, (12, 14), (12, 11), (23, 4)),
+        (Icon::Monitor, (8, 15), (8, 10), (7, 23)),
+    ] {
+        let mut pixels = [0; EDGE as usize * EDGE as usize * 4];
+        paint_icon(
+            &mut SurfaceMut::new(layout, &mut pixels).unwrap(),
+            icon,
+            (0, 0),
+            EDGE,
+        )
+        .unwrap();
+        let pixel = |(x, y): (u32, u32)| {
+            let offset = ((y * EDGE + x) * 4) as usize;
+            &pixels[offset..offset + 4]
+        };
+        let detail = pixel(detail);
+        let material = pixel(material);
+        assert_eq!(detail[3], 255);
+        assert_eq!(material[3], 255);
+        assert_eq!(pixel(exterior), [0; 4]);
+        assert!(
+            detail[1].abs_diff(material[1]) > 55,
+            "low contrast in {icon:?}"
+        );
     }
 }
 
