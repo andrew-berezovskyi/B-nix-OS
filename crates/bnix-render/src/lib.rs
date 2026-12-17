@@ -5,6 +5,7 @@
 pub mod animation;
 pub mod boot_contour;
 pub mod damage;
+pub mod desktop_art;
 pub mod launcher;
 pub mod presentation;
 pub mod scale;

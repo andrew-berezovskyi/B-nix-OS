@@ -1,0 +1,166 @@
+extern crate std;
+
+use super::*;
+use crate::{Layout, PixelFormat};
+
+#[test]
+fn sculpted_icons_are_deterministic_distinct_and_freestanding_at_small_sizes() {
+    let icons = [Icon::Files, Icon::Terminal, Icon::Settings, Icon::Store];
+    for size in [16, 24, 32, 48] {
+        let layout = Layout::new(size, size, size as usize * 4, PixelFormat::Rgba8888).unwrap();
+        let bytes = layout.required_bytes();
+        let mut previous = [[0_u8; 48 * 48 * 4]; 4];
+        for (index, icon) in icons.into_iter().enumerate() {
+            let sample = &mut previous[index][..bytes];
+            paint_icon(
+                &mut SurfaceMut::new(layout, sample).unwrap(),
+                icon,
+                (0, 0),
+                size,
+            )
+            .unwrap();
+            let mut second = [0_u8; 48 * 48 * 4];
+            paint_icon(
+                &mut SurfaceMut::new(layout, &mut second[..bytes]).unwrap(),
+                icon,
+                (0, 0),
+                size,
+            )
+            .unwrap();
+            assert_eq!(sample, &second[..bytes]);
+            let occupied = sample.chunks_exact(4).filter(|pixel| pixel[3] != 0).count();
+            let opaque = sample
+                .chunks_exact(4)
+                .filter(|pixel| pixel[3] == 255)
+                .count();
+            assert!(occupied > (size * size / 5) as usize);
+            assert!(occupied < (size * size * 3 / 4) as usize);
+            assert!(opaque > (size * size / 8) as usize);
+            assert_eq!(&sample[..4], &[0, 0, 0, 0]);
+            assert!(
+                sample
+                    .chunks_exact(4)
+                    .any(|pixel| (1..255).contains(&pixel[3]))
+            );
+            assert!(
+                sample
+                    .chunks_exact(4)
+                    .all(|pixel| pixel[..3].iter().all(|value| *value <= pixel[3]))
+            );
+        }
+        for (index, sample) in previous.iter().enumerate() {
+            for other in &previous[..index] {
+                assert_ne!(&sample[..bytes], &other[..bytes]);
+            }
+        }
+    }
+}
+
+#[test]
+fn cursor_hotspot_scales_and_light_dark_contrast_survives_composition() {
+    let light = [246, 247, 249, 255];
+    let dark = [14, 16, 19, 255];
+    for size in [16, 24, 32, 48] {
+        let layout = Layout::new(size, size, size as usize * 4, PixelFormat::Rgba8888).unwrap();
+        let bytes = layout.required_bytes();
+        let mut transparent = [0_u8; 48 * 48 * 4];
+        let a = paint_cursor(
+            &mut SurfaceMut::new(layout, &mut transparent[..bytes]).unwrap(),
+            CursorStyle::Light,
+            (0, 0),
+            size,
+        )
+        .unwrap();
+        let (x, y) = a.hotspot;
+        assert_eq!(
+            a,
+            CursorArtwork {
+                size,
+                hotspot: (3 * size / 32, 3 * size / 32)
+            }
+        );
+        assert!(transparent[layout.offset(x as usize, y as usize) + 3] > 0);
+
+        for (variant, bg, visible) in [
+            (CursorStyle::Light, dark, light),
+            (CursorStyle::Dark, light, dark),
+        ] {
+            let mut output = [0_u8; 48 * 48 * 4];
+            for pixel in output[..bytes].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&bg);
+            }
+            let returned = paint_cursor(
+                &mut SurfaceMut::new(layout, &mut output[..bytes]).unwrap(),
+                variant,
+                (0, 0),
+                size,
+            )
+            .unwrap();
+            assert_eq!(returned, a);
+            let visible_pixels = output[..bytes]
+                .chunks_exact(4)
+                .filter(|pixel| *pixel == visible)
+                .count();
+            assert!(visible_pixels >= 4);
+            assert_eq!(&output[..4], &bg);
+        }
+    }
+
+    fn luminance(pixel: [u8; 4]) -> f64 {
+        let linear = |v: u8| {
+            let x = f64::from(v) / 255.0;
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(pixel[0]) + 0.7152 * linear(pixel[1]) + 0.0722 * linear(pixel[2])
+    }
+    assert!((luminance(light) + 0.05) / (luminance(dark) + 0.05) > 7.0);
+}
+
+#[test]
+fn clipped_paint_preserves_pitch_canaries_and_supports_rgba_and_bgra() {
+    let rgba = Layout::new(12, 12, 49, PixelFormat::Rgba8888).unwrap();
+    let bgra = Layout::new(12, 12, 49, PixelFormat::Bgra8888).unwrap();
+    let mut a = [0x5a; 590];
+    let mut b = [0x5a; 590];
+    for y in 0..12 {
+        a[1 + y * 49..1 + y * 49 + 48].fill(0);
+        b[1 + y * 49..1 + y * 49 + 48].fill(0);
+    }
+    let mut x = SurfaceMut::new(rgba, &mut a[1..589]).unwrap();
+    let mut y = SurfaceMut::new(bgra, &mut b[1..589]).unwrap();
+    paint_icon(&mut x, Icon::Files, (-4, -2), 16).unwrap();
+    paint_icon(&mut y, Icon::Files, (-4, -2), 16).unwrap();
+    for row in 0..12 {
+        let offset = 1 + row * 49;
+        for (pixel_a, pixel_b) in a[offset..offset + 48]
+            .chunks_exact(4)
+            .zip(b[offset..offset + 48].chunks_exact(4))
+        {
+            assert_eq!(pixel_b, &[pixel_a[2], pixel_a[1], pixel_a[0], pixel_a[3]]);
+        }
+        assert_eq!(a[offset + 48], 0x5a);
+        assert_eq!(b[offset + 48], 0x5a);
+    }
+    assert_eq!((a[0], a[589], b[0], b[589]), (0x5a, 0x5a, 0x5a, 0x5a));
+}
+
+#[test]
+fn rejects_unsupported_sizes_before_writing_and_trims_extreme_origins() {
+    let layout = Layout::new(1, 1, 4, PixelFormat::Rgba8888).unwrap();
+    let mut pixels = [7, 8, 9, 255];
+    let mut out = SurfaceMut::new(layout, &mut pixels).unwrap();
+    assert_eq!(
+        paint_icon(&mut out, Icon::Terminal, (0, 0), MIN_ART_EDGE - 1),
+        Err(ArtError::Size)
+    );
+    assert_eq!(
+        paint_cursor(&mut out, CursorStyle::Light, (0, 0), MAX_ART_EDGE + 1),
+        Err(ArtError::Size)
+    );
+    paint_icon(&mut out, Icon::Store, (i32::MAX, i32::MIN), 32).unwrap();
+    assert_eq!(pixels, [7, 8, 9, 255]);
+}
