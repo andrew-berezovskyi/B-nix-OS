@@ -186,4 +186,4 @@ The provider compares the exact prior checkpoint or absence while locked. It wri
 
 An activation adapter passes the prior and candidate values from `Pending::activate` into `Store::compare_and_persist` and maps only `Ok(true)` to an activation acknowledgement. Preserve any I/O error in the service diagnostic. The standalone command proves neither native installation nor recovery after power loss.
 
-The opt-in tests use fresh private directories on the local Linux filesystem. Run them with `BNIX_TEST_FLOCK=/usr/bin/flock cargo test --locked --offline -p bnix-package --example catalog-checkpoint -- --ignored`.
+The opt-in tests use fresh private directories on the local Linux filesystem. Run them with `BNIX_TEST_FLOCK=/usr/bin/flock cargo test --locked --offline -p bnix-package --example catalog-checkpoint -- --ignored --test-threads=1`. This isolates the test cases because a sibling test's fork can transiently retain a close-on-exec lock descriptor until exec. The competing-writers test still launches two concurrent writers within its own case.

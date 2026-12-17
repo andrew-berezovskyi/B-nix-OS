@@ -39,7 +39,8 @@ jobs:
       - name: Verify the catalogue signature provider against RFC 8032
         run: BNIX_TEST_OPENSSL=$(command -v openssl) cargo test --locked -p bnix-package --example catalog-envelope -- --ignored
       - name: Verify local catalogue checkpoint persistence
-        run: BNIX_TEST_FLOCK=$(command -v flock) cargo test --locked -p bnix-package --example catalog-checkpoint -- --ignored
+        # A sibling test's fork can retain a close-on-exec lock descriptor until exec.
+        run: BNIX_TEST_FLOCK=$(command -v flock) cargo test --locked -p bnix-package --example catalog-checkpoint -- --ignored --test-threads=1
       - name: Activate an authenticated disposable catalogue
         run: |
           cargo build --locked -p bnix-package --example catalog-checkpoint --example catalog-envelope
