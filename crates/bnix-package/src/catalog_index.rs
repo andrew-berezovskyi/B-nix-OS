@@ -8,7 +8,7 @@ use crate::{
     update::{Channel, Coverage},
 };
 
-const MAX_INDEX_BYTES: usize = 24 * 1024;
+pub(crate) const MAX_INDEX_BYTES: usize = 24 * 1024;
 const MAX_RELEASES: usize = 128;
 
 /// These three slices describe the same release sequence. The index binds the
