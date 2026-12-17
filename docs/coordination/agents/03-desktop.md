@@ -277,3 +277,10 @@ On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 
 `bnix_gui_protocol::frame_length` checks exactly the 16-byte fixed header before a receiver reserves payload space or copies payload bytes. It accepts declared total lengths from 16 through 4096 bytes and checks the magic, framing version and reserved header bits. The common parser also serves complete-frame decoders, preserving the priority of actual frame limits, truncation, magic, framing version, declared limit, exact extent, reserved bits, opcode and typed payload validation. The receiver still has to decode the complete frame and apply endpoint identity, negotiation and resource policy.
 
 On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-gui-protocol` passed 32 tests. Targeted fixtures exercise every partial header, trailing bytes, inclusive limits and combined malformed fields. Formatting, strict locked offline host and freestanding Clippy, and the `x86_64-unknown-none` build exited 0. See `target/desktop-d533/validation.log`. Native endpoint wiring and QEMU acceptance remain separate.
+
+
+## D-535 authenticated session buffer pool shutdown
+
+The compositor's per-session GUI buffer pool now has an idempotent, terminal shutdown request. It rejects further attachments, submissions and read starts while allowing the owner to discard queued commits and complete active readers using the original exact tokens. Busy buffers cannot be detached. Shutdown completes only after every slot is detached. The owning compositor still selects the authenticated pool, cancels its own pending jobs, retires snapshots or mappings, and suppresses notifications to disconnected endpoints.
+
+On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-gui-protocol` passed 34 tests. The teardown fixtures check queued and running work, replayed completions, late starts, idempotency and unaffected sibling pools. Formatting, strict locked offline host and freestanding Clippy and the locked `x86_64-unknown-none` build exited 0. See `target/desktop-d535/validation.log`. Native IPC disconnect delivery and QEMU acceptance remain separate.

@@ -37,6 +37,7 @@ pub enum BufferError {
     StaleBuffer,
     StaleCommit,
     Busy,
+    ShuttingDown,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,6 +58,7 @@ struct Slot {
 pub struct BufferPool {
     slots: [Option<Slot>; MAX_BUFFERS],
     next_serial: Option<u64>,
+    shutting_down: bool,
 }
 
 impl Default for BufferPool {
@@ -70,10 +72,25 @@ impl BufferPool {
         Self {
             slots: [None; MAX_BUFFERS],
             next_serial: Some(1),
+            shutting_down: false,
         }
     }
 
+    /// Permanently stop admitting work for this endpoint. Repeated calls
+    /// preserve the same shutdown state. The owner discards queued commits,
+    /// waits for active readers to complete, then detaches the released keys.
+    /// Caller-owned bytes and endpoint notification are managed separately.
+    pub fn begin_shutdown(&mut self) {
+        self.shutting_down = true;
+    }
+
+    /// Report that shutdown was requested and all pool entries were detached.
+    pub fn shutdown_complete(&self) -> bool {
+        self.shutting_down && self.slots.iter().all(Option::is_none)
+    }
+
     pub fn attach(&mut self) -> Result<BufferKey, BufferError> {
+        self.check_open()?;
         let slot = self
             .slots
             .iter()
@@ -98,6 +115,7 @@ impl BufferPool {
 
     /// Queue once the caller has established an immutable view for this commit.
     pub fn submit(&mut self, buffer: BufferKey) -> Result<Commit, BufferError> {
+        self.check_open()?;
         if self.slot(buffer)?.state != State::Writable {
             return Err(BufferError::Busy);
         }
@@ -107,6 +125,7 @@ impl BufferPool {
     }
 
     pub fn begin_read(&mut self, commit: Commit) -> Result<Reading, BufferError> {
+        self.check_open()?;
         let slot = self.slot(commit.buffer)?;
         if slot.state != State::Queued(commit.serial) {
             return Err(BufferError::StaleCommit);
@@ -116,12 +135,14 @@ impl BufferPool {
     }
 
     /// Cancel work that has not begun reading. The returned key may be
-    /// released to the producer only after the caller retires the snapshot.
+    /// released to a live producer only after the caller retires the snapshot.
+    /// During shutdown the owner can detach the released key instead.
     pub fn discard(&mut self, commit: Commit) -> Result<BufferKey, BufferError> {
         self.release(commit, State::Queued(commit.serial))
     }
 
     /// Call only after the consumer has stopped accessing this exact buffer.
+    /// During shutdown the owner can detach the released key.
     pub fn finish_read(&mut self, reading: Reading) -> Result<BufferKey, BufferError> {
         let commit = reading.0;
         self.release(commit, State::Reading(commit.serial))
@@ -134,6 +155,13 @@ impl BufferPool {
         }
         slot.state = State::Writable;
         Ok(commit.buffer)
+    }
+
+    fn check_open(&self) -> Result<(), BufferError> {
+        if self.shutting_down {
+            return Err(BufferError::ShuttingDown);
+        }
+        Ok(())
     }
 
     fn slot(&mut self, key: BufferKey) -> Result<&mut Slot, BufferError> {
