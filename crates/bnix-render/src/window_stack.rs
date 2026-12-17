@@ -96,6 +96,13 @@ pub struct PointerTarget {
     pub y: i32,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PointerCapture {
+    pub(crate) window: WindowId,
+    pub(crate) press: (u32, u32),
+    pub(crate) bounds: Rect,
+}
+
 pub struct WindowStack {
     output: (u32, u32),
     windows: [Window; MAX_WINDOWS],
@@ -105,7 +112,7 @@ pub struct WindowStack {
     next_client: u64,
     next_resize: u64,
     focused: Option<WindowId>,
-    capture: Option<WindowId>,
+    capture: Option<PointerCapture>,
     damage: Damage,
 }
 
@@ -595,7 +602,11 @@ impl WindowStack {
         if self.hit_test(press.0, press.1) != Some(window) || self.modal_child(window).is_some() {
             return Err(StackError::NotPointerTarget);
         }
-        self.capture = Some(window);
+        self.capture = Some(PointerCapture {
+            window,
+            press,
+            bounds: self.windows[self.index(window)?].bounds,
+        });
         Ok(())
     }
 
@@ -605,11 +616,15 @@ impl WindowStack {
         window: WindowId,
     ) -> Result<(), StackError> {
         self.authorize(client, window)?;
-        if self.capture != Some(window) {
+        if !self.capture.is_some_and(|capture| capture.window == window) {
             return Err(StackError::NoCapture);
         }
         self.capture = None;
         Ok(())
+    }
+
+    pub(crate) const fn pointer_capture(&self) -> Option<PointerCapture> {
+        self.capture
     }
 
     /// Cancel capture after input reset or another compositor-owned event.
@@ -623,6 +638,7 @@ impl WindowStack {
     pub fn pointer_target(&self, x: i32, y: i32) -> Result<Option<PointerTarget>, StackError> {
         let target = self
             .capture
+            .map(|capture| capture.window)
             .or_else(|| self.hit_test(u32::try_from(x).ok()?, u32::try_from(y).ok()?));
         let Some(id) = target else {
             return Ok(None);
@@ -649,7 +665,7 @@ impl WindowStack {
     }
 
     fn cancel_capture_for(&mut self, window: WindowId) {
-        if self.capture == Some(window) {
+        if self.capture.is_some_and(|capture| capture.window == window) {
             self.cancel_pointer_capture();
         }
     }
