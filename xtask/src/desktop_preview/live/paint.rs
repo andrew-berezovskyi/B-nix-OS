@@ -185,9 +185,12 @@ impl Renderer {
             actions: &mut Vec::new(),
             text_hits: None,
         };
+        let uk = session.uk;
+        let local = |english, ukrainian| if uk { ukrainian } else { english };
+        let desktop = local("Desktop", "\u{421}\u{442}\u{456}\u{43b}");
         ui.leaf(rect(10, 6, 24, 24), theme.text)?;
         ui.text(
-            focused.map_or("B-nix Desktop", |app| app.title(session.uk)),
+            focused.map_or(local("B-nix Desktop", "\u{420}\u{43e}\u{431}\u{43e}\u{447}\u{438}\u{439} \u{441}\u{442}\u{456}\u{43b} B-nix"), |app| app.title(uk)),
             44,
             9,
             240,
@@ -203,7 +206,7 @@ impl Renderer {
                     .fill_rounded(tab, 6, rgb(theme.selection.background), tab);
             }
             ui.text(
-                &format!("Desktop {}", index + 1),
+                &format!("{desktop} {}", index + 1),
                 tab.x as u32 + 10,
                 10,
                 tab.width - 20,
@@ -216,15 +219,35 @@ impl Renderer {
             )?;
         }
         ui.text(
-            "Host preview",
+            local("Host preview", "\u{41f}\u{435}\u{440}\u{435}\u{433}\u{43b}\u{44f}\u{434} \u{43d}\u{430} \u{445}\u{43e}\u{441}\u{442}\u{456}"),
             584,
             10,
             125,
             tokens::CAPTION,
             theme.secondary_text,
         )?;
-        ui.text("Notifications", 1046, 10, 104, tokens::CAPTION, theme.text)?;
-        ui.text("Controls", 1164, 10, 108, tokens::CAPTION, theme.text)?;
+        ui.text(
+            local(
+                "Notifications",
+                "\u{421}\u{43f}\u{43e}\u{432}\u{456}\u{449}\u{435}\u{43d}\u{43d}\u{44f}",
+            ),
+            1046,
+            10,
+            104,
+            tokens::CAPTION,
+            theme.text,
+        )?;
+        ui.text(
+            local(
+                "Controls",
+                "\u{41a}\u{435}\u{440}\u{443}\u{432}\u{430}\u{43d}\u{43d}\u{44f}",
+            ),
+            1164,
+            10,
+            108,
+            tokens::CAPTION,
+            theme.text,
+        )?;
         if session.clock.is_some() {
             ui.text(
                 &format!("{} UTC", utc_clock(true)),
@@ -649,6 +672,8 @@ pub(super) fn overlay_rect(overlay: Overlay) -> Rect {
 fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) -> crate::Result {
     let theme = ui.theme();
     let bounds = overlay_rect(overlay);
+    let uk = session.uk;
+    let local = |english, ukrainian| if uk { ukrainian } else { english };
     if let Some(opened) = session.overlay_opened.filter(|_| !session.reduced) {
         let progress = opened.elapsed().as_millis().min(120) as u32;
         let lift = ((120 - progress) * 8 / 120) as i32;
@@ -685,11 +710,26 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
     );
     ui.origin = (bounds.x as u32 + 20, bounds.y as u32 + 18);
     let heading = match overlay {
-        Overlay::Launcher => "Applications",
-        Overlay::Controls => "Control Center",
-        Overlay::Notifications => "Notification Center",
-        Overlay::Welcome => "Welcome to B-nix Desktop",
-        Overlay::Lock => "Preview locked",
+        Overlay::Launcher => local(
+            "Applications",
+            "\u{417}\u{430}\u{441}\u{442}\u{43e}\u{441}\u{443}\u{43d}\u{43a}\u{438}",
+        ),
+        Overlay::Controls => local(
+            "Control Center",
+            "\u{426}\u{435}\u{43d}\u{442}\u{440} \u{43a}\u{435}\u{440}\u{443}\u{432}\u{430}\u{43d}\u{43d}\u{44f}",
+        ),
+        Overlay::Notifications => local(
+            "Notification Center",
+            "\u{426}\u{435}\u{43d}\u{442}\u{440} \u{441}\u{43f}\u{43e}\u{432}\u{456}\u{449}\u{435}\u{43d}\u{44c}",
+        ),
+        Overlay::Welcome => local(
+            "Welcome to B-nix Desktop",
+            "\u{412}\u{456}\u{442}\u{430}\u{454}\u{43c}\u{43e} \u{432} B-nix",
+        ),
+        Overlay::Lock => local(
+            "Preview locked",
+            "\u{41f}\u{435}\u{440}\u{435}\u{433}\u{43b}\u{44f}\u{434} \u{437}\u{430}\u{431}\u{43b}\u{43e}\u{43a}\u{43e}\u{432}\u{430}\u{43d}\u{43e}",
+        ),
     };
     ui.text(
         heading,
@@ -719,7 +759,7 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
             let launcher = session.launcher(&catalogue);
             ui.field(
                 if session.query.is_empty() {
-                    "Search applications"
+                    local("Search applications", "\u{41f}\u{43e}\u{448}\u{443}\u{43a} \u{437}\u{430}\u{441}\u{442}\u{43e}\u{441}\u{443}\u{43d}\u{43a}\u{456}\u{432}")
                 } else {
                     &session.query
                 },
@@ -744,7 +784,7 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
             }
             if launcher.results().len() == 0 {
                 ui.text(
-                    "No matching applications",
+                    local("No matching applications", "\u{417}\u{430}\u{441}\u{442}\u{43e}\u{441}\u{443}\u{43d}\u{43a}\u{456}\u{432} \u{43d}\u{435} \u{437}\u{43d}\u{430}\u{439}\u{434}\u{435}\u{43d}\u{43e}"),
                     0,
                     103,
                     350,
@@ -756,28 +796,61 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
         Overlay::Controls => {
             let items = [
                 (
-                    "Light appearance",
+                    local(
+                        "Light appearance",
+                        "\u{421}\u{432}\u{456}\u{442}\u{43b}\u{430} \u{442}\u{435}\u{43c}\u{430}",
+                    ),
                     Command::Theme(Mode::Light),
                     session.mode == Mode::Light,
                 ),
                 (
-                    "Dark appearance",
+                    local(
+                        "Dark appearance",
+                        "\u{422}\u{435}\u{43c}\u{43d}\u{430} \u{442}\u{435}\u{43c}\u{430}",
+                    ),
                     Command::Theme(Mode::Dark),
                     session.mode == Mode::Dark,
                 ),
                 (
-                    "High contrast",
+                    local(
+                        "High contrast",
+                        "\u{412}\u{438}\u{441}\u{43e}\u{43a}\u{430} \u{43a}\u{43e}\u{43d}\u{442}\u{440}\u{430}\u{441}\u{442}\u{43d}\u{456}\u{441}\u{442}\u{44c}",
+                    ),
                     Command::Theme(Mode::HighContrast),
                     session.mode == Mode::HighContrast,
                 ),
                 (
-                    "Alternate window controls",
+                    local(
+                        "Alternate window controls",
+                        "\u{417}\u{43c}\u{456}\u{43d}\u{438}\u{442}\u{438} \u{431}\u{456}\u{43a} \u{43a}\u{43d}\u{43e}\u{43f}\u{43e}\u{43a} \u{432}\u{456}\u{43a}\u{43d}\u{430}",
+                    ),
                     Command::Side,
                     session.side == window_chrome::Side::Left,
                 ),
-                ("Reduced Motion", Command::Motion, session.reduced),
-                ("Welcome", Command::Overlay(Overlay::Welcome), false),
-                ("Lock host preview", Command::Overlay(Overlay::Lock), false),
+                (
+                    local(
+                        "Reduced Motion",
+                        "\u{41c}\u{435}\u{43d}\u{448}\u{435} \u{430}\u{43d}\u{456}\u{43c}\u{430}\u{446}\u{456}\u{439}",
+                    ),
+                    Command::Motion,
+                    session.reduced,
+                ),
+                (
+                    local(
+                        "Welcome",
+                        "\u{41f}\u{440}\u{438}\u{432}\u{456}\u{442}\u{430}\u{43d}\u{43d}\u{44f}",
+                    ),
+                    Command::Overlay(Overlay::Welcome),
+                    false,
+                ),
+                (
+                    local(
+                        "Lock host preview",
+                        "\u{417}\u{430}\u{431}\u{43b}\u{43e}\u{43a}\u{443}\u{432}\u{430}\u{442}\u{438} \u{43f}\u{435}\u{440}\u{435}\u{433}\u{43b}\u{44f}\u{434}",
+                    ),
+                    Command::Overlay(Overlay::Lock),
+                    false,
+                ),
             ];
             for (index, (label, command, selected)) in items.into_iter().enumerate() {
                 button(
@@ -796,9 +869,27 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                     .placement
                     .mode();
                 for (index, (caption, placement)) in [
-                    ("Snap left", PlacementMode::SnapLeft),
-                    ("Restore", PlacementMode::Floating),
-                    ("Snap right", PlacementMode::SnapRight),
+                    (
+                        local(
+                            "Snap left",
+                            "\u{41b}\u{456}\u{432}\u{43e}\u{440}\u{443}\u{447}",
+                        ),
+                        PlacementMode::SnapLeft,
+                    ),
+                    (
+                        local(
+                            "Restore",
+                            "\u{412}\u{456}\u{434}\u{43d}\u{43e}\u{432}\u{438}\u{442}\u{438}",
+                        ),
+                        PlacementMode::Floating,
+                    ),
+                    (
+                        local(
+                            "Snap right",
+                            "\u{41f}\u{440}\u{430}\u{432}\u{43e}\u{440}\u{443}\u{447}",
+                        ),
+                        PlacementMode::SnapRight,
+                    ),
                 ]
                 .into_iter()
                 .enumerate()
@@ -813,7 +904,10 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                 button(
                     ui,
                     &mut session.overlay_map,
-                    "Move window to other desktop",
+                    local(
+                        "Move window to other desktop",
+                        "\u{41f}\u{435}\u{440}\u{435}\u{43c}\u{456}\u{441}\u{442}\u{438}\u{442}\u{438} \u{432}\u{456}\u{43a}\u{43d}\u{43e} \u{43d}\u{430} \u{456}\u{43d}\u{448}\u{438}\u{439} \u{441}\u{442}\u{456}\u{43b}",
+                    ),
                     387,
                     Command::MoveWorkspace,
                     false,
@@ -824,7 +918,10 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
             button(
                 ui,
                 &mut session.overlay_map,
-                "Do Not Disturb",
+                local(
+                    "Do Not Disturb",
+                    "\u{41d}\u{435} \u{442}\u{443}\u{440}\u{431}\u{443}\u{432}\u{430}\u{442}\u{438}",
+                ),
                 42,
                 Command::ToggleDnd,
                 session.notices.dnd(),
@@ -832,7 +929,7 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
             let mut rows = session.notices.rows().peekable();
             if rows.peek().is_none() {
                 ui.text(
-                    "No preview session notifications",
+                    local("No preview session notifications", "\u{423} \u{446}\u{44c}\u{43e}\u{43c}\u{443} \u{441}\u{435}\u{430}\u{43d}\u{441}\u{456} \u{43d}\u{435}\u{43c}\u{430}\u{454} \u{441}\u{43f}\u{43e}\u{432}\u{456}\u{449}\u{435}\u{43d}\u{44c}"),
                     0,
                     94,
                     360,
@@ -851,7 +948,16 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                     tokens::BODY,
                     theme.secondary_text,
                 )?;
-                let bounds = ui.control("Dismiss", 264, row, 98, false)?;
+                let bounds = ui.control(
+                    local(
+                        "Dismiss",
+                        "\u{417}\u{430}\u{43a}\u{440}\u{438}\u{442}\u{438}",
+                    ),
+                    264,
+                    row,
+                    98,
+                    false,
+                )?;
                 session.overlay_map.push(Target {
                     bounds,
                     action: Command::DismissNotice(notice.id),
@@ -860,7 +966,10 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
             button(
                 ui,
                 &mut session.overlay_map,
-                "Clear session notifications",
+                local(
+                    "Clear session notifications",
+                    "\u{41e}\u{447}\u{438}\u{441}\u{442}\u{438}\u{442}\u{438} \u{441}\u{43f}\u{43e}\u{432}\u{456}\u{449}\u{435}\u{43d}\u{43d}\u{44f} \u{441}\u{435}\u{430}\u{43d}\u{441}\u{443}",
+                ),
                 287,
                 Command::ClearNotices,
                 false,
@@ -870,7 +979,7 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
             if overlay == Overlay::Welcome {
                 ui.leaf(ui.bounds(168, 57, 112, 112), theme.text)?;
                 ui.text(
-                    "Choose how to explore this host session.",
+                    local("Choose how to explore this host session.", "\u{41d}\u{430}\u{43b}\u{430}\u{448}\u{442}\u{443}\u{439}\u{442}\u{435} \u{446}\u{435}\u{439} \u{441}\u{435}\u{430}\u{43d}\u{441} \u{43f}\u{435}\u{440}\u{435}\u{433}\u{43b}\u{44f}\u{434}\u{443}."),
                     0,
                     182,
                     430,
@@ -880,7 +989,10 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                 button(
                     ui,
                     &mut session.overlay_map,
-                    "Switch between English and Ukrainian",
+                    local(
+                        "Switch to Ukrainian",
+                        "\u{417}\u{43c}\u{456}\u{43d}\u{438}\u{442}\u{438} \u{43c}\u{43e}\u{432}\u{443} \u{43d}\u{430} \u{430}\u{43d}\u{433}\u{43b}\u{456}\u{439}\u{441}\u{44c}\u{43a}\u{443}",
+                    ),
                     232,
                     Command::Locale,
                     session.uk,
@@ -889,9 +1001,15 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                     ui,
                     &mut session.overlay_map,
                     if session.mode == Mode::Dark {
-                        "Light appearance"
+                        local(
+                            "Light appearance",
+                            "\u{421}\u{432}\u{456}\u{442}\u{43b}\u{430} \u{442}\u{435}\u{43c}\u{430}",
+                        )
                     } else {
-                        "Dark appearance"
+                        local(
+                            "Dark appearance",
+                            "\u{422}\u{435}\u{43c}\u{43d}\u{430} \u{442}\u{435}\u{43c}\u{430}",
+                        )
                     },
                     274,
                     Command::Theme(if session.mode == Mode::Dark {
@@ -904,7 +1022,10 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                 button(
                     ui,
                     &mut session.overlay_map,
-                    "Reduced Motion",
+                    local(
+                        "Reduced Motion",
+                        "\u{41c}\u{435}\u{43d}\u{448}\u{435} \u{430}\u{43d}\u{456}\u{43c}\u{430}\u{446}\u{456}\u{439}",
+                    ),
                     316,
                     Command::Motion,
                     session.reduced,
@@ -912,7 +1033,10 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                 button(
                     ui,
                     &mut session.overlay_map,
-                    "Enter host preview",
+                    local(
+                        "Enter host preview",
+                        "\u{41f}\u{43e}\u{447}\u{430}\u{442}\u{438} \u{43f}\u{435}\u{440}\u{435}\u{433}\u{43b}\u{44f}\u{434}",
+                    ),
                     390,
                     Command::Dismiss,
                     true,
@@ -934,9 +1058,9 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                 )?;
                 ui.text(
                     if session.clock.is_some() {
-                        "UTC · Host preview"
+                        local("UTC · Host preview", "UTC \u{b7} \u{41f}\u{435}\u{440}\u{435}\u{433}\u{43b}\u{44f}\u{434} \u{43d}\u{430} \u{445}\u{43e}\u{441}\u{442}\u{456}")
                     } else {
-                        "UTC · Sample clock"
+                        local("UTC · Sample clock", "UTC \u{b7} \u{41f}\u{440}\u{438}\u{43a}\u{43b}\u{430}\u{434} \u{447}\u{430}\u{441}\u{443}")
                     },
                     166,
                     232,
@@ -945,7 +1069,7 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                     theme.secondary_text,
                 )?;
                 ui.text(
-                    "The lock view hides all application content.",
+                    local("The lock view hides all application content.", "\u{415}\u{43a}\u{440}\u{430}\u{43d} \u{431}\u{43b}\u{43e}\u{43a}\u{443}\u{432}\u{430}\u{43d}\u{43d}\u{44f} \u{43f}\u{440}\u{438}\u{445}\u{43e}\u{432}\u{443}\u{454} \u{432}\u{43c}\u{456}\u{441}\u{442} \u{437}\u{430}\u{441}\u{442}\u{43e}\u{441}\u{443}\u{43d}\u{43a}\u{456}\u{432}."),
                     0,
                     290,
                     440,
@@ -953,7 +1077,7 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                     theme.secondary_text,
                 )?;
                 ui.text(
-                    "Resume returns to the same host preview session.",
+                    local("Resume returns to the same host preview session.", "\u{41f}\u{456}\u{441}\u{43b}\u{44f} \u{440}\u{43e}\u{437}\u{431}\u{43b}\u{43e}\u{43a}\u{443}\u{432}\u{430}\u{43d}\u{43d}\u{44f} \u{446}\u{435}\u{439} \u{441}\u{435}\u{430}\u{43d}\u{441} \u{43f}\u{440}\u{43e}\u{434}\u{43e}\u{432}\u{436}\u{438}\u{442}\u{44c}\u{441}\u{44f}."),
                     0,
                     318,
                     440,
@@ -963,7 +1087,10 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                 button(
                     ui,
                     &mut session.overlay_map,
-                    "Resume host preview",
+                    local(
+                        "Resume host preview",
+                        "\u{420}\u{43e}\u{437}\u{431}\u{43b}\u{43e}\u{43a}\u{443}\u{432}\u{430}\u{442}\u{438} \u{43f}\u{435}\u{440}\u{435}\u{433}\u{43b}\u{44f}\u{434}",
+                    ),
                     372,
                     Command::Dismiss,
                     true,
@@ -1014,4 +1141,57 @@ fn upsample(rgb: &[u8; WALL_BYTES]) -> Vec<u8> {
         }
     }
     rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_locale_changes_visible_text_without_moving_controls() -> crate::Result {
+        fn pixels(frame: &[u8], bounds: Rect) -> Vec<u8> {
+            (bounds.y as usize..bounds.y as usize + bounds.height as usize)
+                .flat_map(|y| {
+                    let start = (y * WIDTH as usize + bounds.x as usize) * 4;
+                    &frame[start..start + bounds.width as usize * 4]
+                })
+                .copied()
+                .collect()
+        }
+
+        let mut renderer = Renderer::new()?;
+        for mode in [Mode::Light, Mode::Dark] {
+            let mut english = Session::new(mode, false)?;
+            let mut ukrainian = Session::new(mode, false)?;
+            ukrainian.uk = true;
+            for overlay in [
+                Overlay::Launcher,
+                Overlay::Controls,
+                Overlay::Notifications,
+                Overlay::Welcome,
+                Overlay::Lock,
+            ] {
+                english.command(Command::Overlay(overlay))?;
+                ukrainian.command(Command::Overlay(overlay))?;
+                let bounds = overlay_rect(overlay);
+                let heading = rect(bounds.x as u32 + 20, bounds.y as u32 + 18, 300, 28);
+                let panel = rect(1046, 10, 220, 16);
+                let expected = renderer.frame(&mut english)?;
+                let title_pixels = pixels(expected, heading);
+                let panel_pixels = pixels(expected, panel);
+                let actual = renderer.frame(&mut ukrainian)?;
+                assert!(title_pixels != pixels(actual, heading), "{overlay:?}");
+                assert!(panel_pixels != pixels(actual, panel), "{overlay:?}");
+                assert!(
+                    english
+                        .overlay_map
+                        .iter()
+                        .map(|target| target.bounds)
+                        .eq(ukrainian.overlay_map.iter().map(|target| target.bounds)),
+                    "{overlay:?}"
+                );
+            }
+        }
+        Ok(())
+    }
 }
