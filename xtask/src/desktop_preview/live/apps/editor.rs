@@ -1,6 +1,7 @@
 use bnix_text_buffer::{
     Direction, Selection, TextBuffer,
     document::{Document, SaveOutcome},
+    edit_history::EditHistory,
     find_panel::{Control, FindPanel, Outcome, QueryEdit},
 };
 use bnix_ui_theme::tokens;
@@ -13,11 +14,15 @@ use super::{
 };
 
 const CAPACITY: usize = 4096;
+const HISTORY_STEPS: usize = 8;
+const UNDO: u8 = 10;
+const REDO: u8 = 11;
 const LINES: usize = 7;
 const COLUMNS: usize = 28;
 
 pub(super) struct Editor {
     document: Document<CAPACITY>,
+    history: EditHistory<CAPACITY, HISTORY_STEPS>,
     find: FindPanel,
     find_result: Outcome,
     query_rejected: bool,
@@ -28,6 +33,7 @@ impl Default for Editor {
     fn default() -> Self {
         Self {
             document: Document::new(TextBuffer::default()),
+            history: EditHistory::default(),
             find: FindPanel::default(),
             find_result: Outcome::Inactive,
             query_rejected: false,
@@ -60,37 +66,71 @@ impl Editor {
     }
 
     pub(super) fn text(&mut self, input: &str) {
-        self.status = (
-            "Editing",
-            "\u{420}\u{435}\u{434}\u{430}\u{433}\u{443}\u{432}\u{430}\u{43d}\u{43d}\u{44f}",
-        );
-        let buffer = self.document.buffer_mut();
-        for scalar in input.chars() {
-            match scalar {
-                '\u{8}' => {
-                    buffer.delete(Direction::Earlier);
-                }
-                '\r' => {}
-                scalar if !scalar.is_control() || matches!(scalar, '\n' | '\t') => {
-                    let mut utf8 = [0; 4];
-                    if buffer
-                        .paste(scalar.encode_utf8(&mut utf8).as_bytes())
-                        .is_err()
-                    {
-                        self.status = (
-                            "Document capacity reached (4096 bytes)",
-                            "\u{41b}\u{456}\u{43c}\u{456}\u{442} \u{434}\u{43e}\u{43a}\u{443}\u{43c}\u{435}\u{43d}\u{442}\u{430}: 4096 \u{431}\u{430}\u{439}\u{442}\u{456}\u{432}",
-                        );
-                        break;
+        let edited = self.history.transact(&mut self.document, |buffer| {
+            for scalar in input.chars() {
+                match scalar {
+                    '\u{8}' => {
+                        buffer.delete(Direction::Earlier);
                     }
+                    '\r' => {}
+                    scalar if !scalar.is_control() || matches!(scalar, '\n' | '\t') => {
+                        let mut utf8 = [0; 4];
+                        buffer.paste(scalar.encode_utf8(&mut utf8).as_bytes())?;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+            Ok::<(), bnix_text_buffer::Error>(())
+        });
+        self.status = match edited {
+            Ok(_) => (
+                "Editing",
+                "\u{420}\u{435}\u{434}\u{430}\u{433}\u{443}\u{432}\u{430}\u{43d}\u{43d}\u{44f}",
+            ),
+            Err(_) => (
+                "Document capacity reached (4096 bytes)",
+                "\u{41b}\u{456}\u{43c}\u{456}\u{442} \u{434}\u{43e}\u{43a}\u{443}\u{43c}\u{435}\u{43d}\u{442}\u{430}: 4096 \u{431}\u{430}\u{439}\u{442}\u{456}\u{432}",
+            ),
+        };
+    }
+
+    fn replay_edit(&mut self, redo: bool) {
+        if self.find_open() {
+            return;
         }
+        let result = if redo {
+            self.history.redo(&mut self.document)
+        } else {
+            self.history.undo(&mut self.document)
+        };
+        self.status = match (redo, result) {
+            (false, Ok(true)) => (
+                "Edit undone",
+                "\u{414}\u{456}\u{44e} \u{441}\u{43a}\u{430}\u{441}\u{43e}\u{432}\u{430}\u{43d}\u{43e}",
+            ),
+            (true, Ok(true)) => (
+                "Edit redone",
+                "\u{414}\u{456}\u{44e} \u{43f}\u{43e}\u{432}\u{442}\u{43e}\u{440}\u{435}\u{43d}\u{43e}",
+            ),
+            (false, Ok(false)) => (
+                "Nothing to undo",
+                "\u{41d}\u{435}\u{43c}\u{430}\u{454} \u{434}\u{456}\u{439} \u{434}\u{43b}\u{44f} \u{441}\u{43a}\u{430}\u{441}\u{443}\u{432}\u{430}\u{43d}\u{43d}\u{44f}",
+            ),
+            (true, Ok(false)) => (
+                "Nothing to redo",
+                "\u{41d}\u{435}\u{43c}\u{430}\u{454} \u{434}\u{456}\u{439} \u{434}\u{43b}\u{44f} \u{43f}\u{43e}\u{432}\u{442}\u{43e}\u{440}\u{435}\u{43d}\u{43d}\u{44f}",
+            ),
+            (_, Err(_)) => (
+                "Edit history is out of date",
+                "\u{406}\u{441}\u{442}\u{43e}\u{440}\u{456}\u{44f} \u{437}\u{43c}\u{456}\u{43d} \u{437}\u{430}\u{441}\u{442}\u{430}\u{440}\u{456}\u{43b}\u{430}",
+            ),
+        };
     }
 
     pub(super) fn activate(&mut self, action: u8) {
         match action {
+            UNDO => self.replay_edit(false),
+            REDO => self.replay_edit(true),
             5 => {
                 self.find.open();
                 self.find_result = Outcome::Inactive;
@@ -123,6 +163,7 @@ impl Editor {
             }
             2 => {
                 self.status = if self.document.restore_saved() {
+                    self.history.clear();
                     (
                         "Restored session snapshot",
                         "\u{41a}\u{43e}\u{43f}\u{456}\u{44e} \u{441}\u{435}\u{430}\u{43d}\u{441}\u{443} \u{432}\u{456}\u{434}\u{43d}\u{43e}\u{432}\u{43b}\u{435}\u{43d}\u{43e}",
@@ -469,6 +510,30 @@ impl Editor {
         ] {
             ui.button(label, x, 268, width, action, action == 1)?;
         }
+        ui.button(
+            t(
+                uk,
+                "Undo",
+                "\u{421}\u{43a}\u{430}\u{441}\u{443}\u{432}\u{430}\u{442}\u{438}",
+            ),
+            20,
+            308,
+            90,
+            UNDO,
+            false,
+        )?;
+        ui.button(
+            t(
+                uk,
+                "Redo",
+                "\u{41f}\u{43e}\u{432}\u{442}\u{43e}\u{440}\u{438}\u{442}\u{438}",
+            ),
+            118,
+            308,
+            90,
+            REDO,
+            false,
+        )?;
         Ok(())
     }
 }
@@ -476,6 +541,97 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_redo_buttons_use_rust_pointer_routing_and_preserve_lock_scope() -> crate::Result {
+        use crate::desktop_preview::live::{
+            App, Command, Event, Overlay, Session, paint::Renderer,
+        };
+        use bnix_ui_theme::Mode;
+
+        fn button_point(session: &mut Session, action: u8) -> (u32, u32) {
+            let window_id = session.windows[App::Editor.offset()].unwrap().id;
+            let window = session
+                .scene
+                .windows()
+                .windows()
+                .iter()
+                .find(|window| window.id == window_id)
+                .unwrap()
+                .bounds;
+            let bounds = session.action_maps[App::Editor.offset()]
+                .iter()
+                .find(|target| target.action == action)
+                .unwrap()
+                .bounds;
+            (
+                (window.x + bounds.x + 8) as u32,
+                (window.y + bounds.y + 8) as u32,
+            )
+        }
+
+        let mut session = Session::new(Mode::Light, false)?;
+        let mut renderer = Renderer::new()?;
+        session.launch(App::Editor)?;
+        session.event(Event::Text("a\u{1f680}\nlast"))?;
+        session.event(Event::Text("!"))?;
+        renderer.frame(&mut session)?;
+        let (undo_x, undo_y) = button_point(&mut session, UNDO);
+        session.event(Event::Down(undo_x, undo_y))?;
+        assert_eq!(session.apps.editor_contents().0, "a\u{1f680}\nlast");
+
+        renderer.frame(&mut session)?;
+        let (redo_x, redo_y) = button_point(&mut session, REDO);
+        session.event(Event::Down(redo_x, redo_y))?;
+        assert_eq!(session.apps.editor_contents().0, "a\u{1f680}\nlast!");
+        session.apps.begin_editor_find();
+        renderer.frame(&mut session)?;
+        assert!(
+            !session.action_maps[App::Editor.offset()]
+                .iter()
+                .any(|target| matches!(target.action, UNDO | REDO))
+        );
+        session.event(Event::Escape)?;
+        renderer.frame(&mut session)?;
+        session.command(Command::Overlay(Overlay::Lock))?;
+        session.event(Event::Down(undo_x, undo_y))?;
+        assert_eq!(session.apps.editor_contents().0, "a\u{1f680}\nlast!");
+        Ok(())
+    }
+
+    #[test]
+    fn edit_history_replays_reversed_selection_and_forks_after_new_typing() {
+        let mut editor = Editor::default();
+        editor.text("a\u{1f680}\u{457}\nZ");
+        editor.activate(1);
+        editor.select(7, 1);
+        editor.text("\u{03b2}");
+        assert_eq!(editor.document.buffer().text(), "a\u{03b2}\nZ");
+        editor.activate(UNDO);
+        assert_eq!(
+            editor.document.buffer().selection(),
+            Selection {
+                anchor: 7,
+                cursor: 1
+            }
+        );
+        assert!(!editor.document.needs_save());
+
+        editor.text(&"x".repeat(CAPACITY));
+        assert_eq!(editor.document.buffer().text(), "a\u{1f680}\u{457}\nZ");
+        assert!(editor.history.can_redo());
+        editor.activate(REDO);
+        assert_eq!(editor.document.buffer().text(), "a\u{03b2}\nZ");
+        assert_eq!(editor.document.buffer().selection().cursor, 3);
+        editor.activate(UNDO);
+        editor.text("!");
+        editor.activate(REDO);
+        assert_eq!(editor.document.buffer().text(), "a!\nZ");
+        editor.activate(2);
+        assert!(!editor.history.can_undo());
+        assert!(!editor.history.can_redo());
+        assert_eq!(editor.document.buffer().text(), "a\u{1f680}\u{457}\nZ");
+    }
 
     #[test]
     fn find_keys_select_wrap_and_restore_document_input() {
@@ -510,7 +666,7 @@ mod tests {
         assert_eq!(editor.document.buffer().text(), "a\u{1f680}\nlast");
         assert!(!editor.document.needs_save());
         editor.text(&"x".repeat(CAPACITY));
-        assert_eq!(editor.document.buffer().text().len(), CAPACITY);
+        assert_eq!(editor.document.buffer().text(), "a\u{1f680}\nlast");
         assert!(editor.status.0.starts_with("Document capacity"));
     }
 }
