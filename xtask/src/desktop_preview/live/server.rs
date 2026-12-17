@@ -440,6 +440,7 @@ fn reply_with_keyboard_owner(
         KeyboardOwner::FindTab => "X-Bnix-Find-Tab: 1\r\n",
         KeyboardOwner::DocumentMotion => "X-Bnix-Editor-Navigation: 1\r\n",
         KeyboardOwner::TerminalPaging => "X-Bnix-Terminal-Paging: 1\r\n",
+        KeyboardOwner::FilesPaneTab => "X-Bnix-Files-Pane-Tab: 1\r\n",
     };
     write!(
         stream,

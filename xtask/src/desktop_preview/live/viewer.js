@@ -11,11 +11,13 @@ let settle;
 let findTab = false;
 let editorNavigation = false;
 let terminalPaging = false;
+let filesPaneTab = false;
 
 function updateKeyboardOwner(response) {
   findTab = response.headers.get("X-Bnix-Find-Tab") === "1";
   editorNavigation = response.headers.get("X-Bnix-Editor-Navigation") === "1";
   terminalPaging = response.headers.get("X-Bnix-Terminal-Paging") === "1";
+  filesPaneTab = response.headers.get("X-Bnix-Files-Pane-Tab") === "1";
 }
 
 async function frame() {
@@ -97,7 +99,7 @@ editor.addEventListener("keydown", (event) => {
     return;
   }
   const graphemeMotion = { ArrowLeft: "editor-left", ArrowRight: "editor-right" }[event.key];
-  if (event.key === "Tab" && findTab && !event.ctrlKey && !event.altKey &&
+  if (event.key === "Tab" && (findTab || filesPaneTab) && !event.ctrlKey && !event.altKey &&
       !event.metaKey && !event.isComposing) {
     event.preventDefault();
     action(event.shiftKey ? "shift-tab" : "tab");

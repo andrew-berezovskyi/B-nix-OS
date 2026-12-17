@@ -162,6 +162,7 @@ enum KeyboardOwner {
     FindTab,
     DocumentMotion,
     TerminalPaging,
+    FilesPaneTab,
 }
 
 enum EditorMotion {
@@ -718,6 +719,7 @@ impl Session {
             Some(App::Editor) if self.apps.editor_claims_tab() => KeyboardOwner::FindTab,
             Some(App::Editor) => KeyboardOwner::DocumentMotion,
             Some(App::Terminal) => KeyboardOwner::TerminalPaging,
+            Some(App::Files) if self.apps.files_claims_tab() => KeyboardOwner::FilesPaneTab,
             _ => KeyboardOwner::Unclaimed,
         }
     }
@@ -863,7 +865,8 @@ impl Session {
                         | Event::UpKey
                         | Event::DownKey
                         | Event::Enter
-                ) {
+                ) || (matches!(event, Event::FocusTab { .. }) && self.apps.files_claims_tab())
+                {
                     self.action_maps[App::Files.offset()].clear();
                 }
                 return self.apps.files_key(event);

@@ -425,6 +425,7 @@ fn files_chrome_labels_fit_both_locales_at_supported_preview_scales() {
             (chrome.clear, 62, tokens::BUTTON),
             (chrome.empty, 340, tokens::BODY),
             (chrome.keyboard, 346, tokens::CAPTION),
+            (chrome.pane_keyboard, 346, tokens::CAPTION),
             (file.as_str(), 326, tokens::BUTTON),
             (chrome.split, 112, tokens::BUTTON),
             (chrome.single, 112, tokens::BUTTON),
@@ -632,6 +633,82 @@ fn files_split_panes_hold_independent_paths_and_retire_stale_targets() -> crate:
         assert!(session.apps.files.active_tab().right_has_focus);
         assert_eq!(session.apps.files.view().query, "Wel");
     }
+    Ok(())
+}
+
+#[test]
+fn files_split_claims_tab_only_while_active_and_retires_stale_pane_targets() -> crate::Result {
+    use crate::desktop_preview::live::KeyboardOwner;
+    let mut session = Session::new(Mode::Light, false)?;
+    let mut renderer = Renderer::new()?;
+    session.launch(App::Files)?;
+    session.event(Event::Text("Welcome"))?;
+    let tab = |backward| Event::FocusTab { backward };
+    assert!(matches!(session.keyboard_owner(), KeyboardOwner::Unclaimed));
+    session.event(tab(false))?;
+    assert!(!session.apps.files.active_tab().right_has_focus);
+    assert_eq!(session.apps.files.view().query, "Welcome");
+
+    renderer.frame(&mut session)?;
+    let (x, y) = files_button_point(&mut session, FILE_SPLIT);
+    session.event(Event::Down(x, y))?;
+    assert!(matches!(
+        session.keyboard_owner(),
+        KeyboardOwner::FilesPaneTab
+    ));
+    renderer.frame(&mut session)?;
+    let (old_x, old_y) = files_button_point(&mut session, FILE_OPEN + 3);
+    session.event(tab(false))?;
+    assert!(session.action_maps[App::Files.offset()].is_empty());
+    session.event(Event::Down(old_x, old_y))?;
+    assert!(session.apps.files.active_tab().right_has_focus);
+    assert_eq!(session.apps.files.view().opened, None);
+
+    session.event(Event::Text("Doc"))?;
+    session.event(Event::DownKey)?;
+    session.event(Event::Enter)?;
+    assert_eq!(
+        session.apps.files.history().current().as_str(),
+        "/Documents"
+    );
+    session.event(tab(true))?;
+    assert!(!session.apps.files.active_tab().right_has_focus);
+    assert_eq!(session.apps.files.view().query, "Welcome");
+    session.event(tab(true))?;
+    assert!(session.apps.files.active_tab().right_has_focus);
+    assert_eq!(
+        session.apps.files.history().current().as_str(),
+        "/Documents"
+    );
+
+    for overlay in [Overlay::Controls, Overlay::Lock] {
+        session.command(Command::Overlay(overlay))?;
+        assert!(matches!(session.keyboard_owner(), KeyboardOwner::Unclaimed));
+        session.event(tab(false))?;
+        assert!(session.apps.files.active_tab().right_has_focus);
+    }
+    session.command(Command::Dismiss)?;
+    session.launch(App::Editor)?;
+    session.apps.begin_editor_find();
+    assert!(matches!(session.keyboard_owner(), KeyboardOwner::FindTab));
+    session.event(tab(false))?;
+    assert!(session.apps.files.active_tab().right_has_focus);
+    session.launch(App::Terminal)?;
+    assert!(matches!(
+        session.keyboard_owner(),
+        KeyboardOwner::TerminalPaging
+    ));
+    session.event(tab(false))?;
+    assert!(session.apps.files.active_tab().right_has_focus);
+
+    session.launch(App::Files)?;
+    renderer.frame(&mut session)?;
+    let (x, y) = files_button_point(&mut session, FILE_SPLIT);
+    session.event(Event::Down(x, y))?;
+    assert!(matches!(session.keyboard_owner(), KeyboardOwner::Unclaimed));
+    session.event(tab(true))?;
+    assert!(!session.apps.files.active_tab().right_has_focus);
+    assert_eq!(session.apps.files.view().query, "Welcome");
     Ok(())
 }
 
