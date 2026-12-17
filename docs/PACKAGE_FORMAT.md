@@ -64,6 +64,12 @@ If no compatible update is available, a newer admitted release blocked by platfo
 
 An available selection becomes an offline update plan only after rechecking the installed snapshot and rerunning selection under the current catalog and target policy. Exact dependency resolution then yields ordered actions. All selected dependencies must follow the same channel and target restrictions, and downgrades are refused. The plan covers the requested graph and does not indicate that content has been fetched, installed, activated, or committed. The update service must authenticate content, check reverse dependencies and path ownership, and revalidate state before transactional activation.
 
+## Store snapshots
+
+The Store reads bounded caller-supplied catalog offers and installed manifests. Catalog rows expose availability, including offline, incompatible, and policy-blocked offers. Installed rows remain visible without a corresponding offer. Updates displays strictly newer service-selected offers. The application detail view reuses the same manifest localization as browsing. Search accepts English or Ukrainian text, uses Unicode lowercase in the localized view, and falls back to the default manifest title and description when a translation is missing. Sorting uses lowercase code point order and package ID as the tie break.
+
+The package service must select offers with the update policy before presenting them to the Store. It owns catalog authentication, installation state, screenshot metadata, release notes, and permitted actions. There is no live Store service behind these models yet.
+
 ## Verification
 
 Using the pinned toolchain, run `cargo test --locked -p bnix-package`, `cargo clippy --locked -p bnix-package --all-targets -- -D warnings` and `cargo build --locked -p bnix-package --target x86_64-unknown-none`. These checks exercise metadata only. Native package installation and the M7 acceptance matrix remain open.

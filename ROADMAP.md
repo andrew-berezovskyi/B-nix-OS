@@ -9,13 +9,15 @@
 | M4 | SMP, VFS, VirtIO, and persistent storage |
 | M5 | Graphical desktop under the [approved desktop specification](docs/M5_DESKTOP_SPEC.md) |
 | M6 | Networking and secure web access |
-| M7 | Packages, store, and updates |
+| M7 | Packages, store, and updates under the master specification. [Offline package format and component contracts](docs/PACKAGE_FORMAT.md) |
 | M8 | Installer and validated physical hardware |
 | M9 | Graphics acceleration, multimedia, and peripherals |
 | M10 | SDK, development tools, and AI assistant |
 | M11 | Linux and Windows compatibility |
 
 M0 through M3 are verified in QEMU. M4 includes hardware AP ELF execution, range shootdown, a read-only archive VFS, and native root checkpoint publication, name-based reads and interruption recovery on disposable VirtIO images. Its remaining gates include production SMP scheduling, persistent mounts, full file operations and fault-injected recovery of mutable files. The normal image runs a native interactive shell with a directional startup mailbox. Portable M5 renderer and application work continues while native desktop acceptance remains pending. See the [kernel handoff](docs/RESUME_KERNEL.md) for the verification sequence.
+
+The current cycle temporarily pauses low-level implementation and prepares independent M5 desktop and M7 package components. See the [desktop and packages handoff](docs/RESUME_HIGH_LEVEL.md) for component evidence and remaining native dependencies.
 
 [Status and evidence](docs/STATUS.md) · [Acceptance criteria](docs/SPEC.md)
 

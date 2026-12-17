@@ -199,3 +199,41 @@ fn rejects_duplicates_limits_and_invalid_filters_without_partial_rows() {
         Some(Error::Category)
     );
 }
+
+#[test]
+fn searches_translated_cyrillic_and_exposes_consistent_details() {
+    let editor = manifest("org.bnix.edit", 1, "Editor", "utilities").replace(
+        "\nfile",
+        "\nlocale\tuk\t\u{420}\u{435}\u{434}\u{430}\u{43a}\u{442}\u{43e}\u{440}\t\u{422}\u{435}\u{43a}\u{441}\u{442}\nfile",
+    );
+    let editor = Manifest::parse(editor.as_bytes()).unwrap();
+    let offers = [Offer {
+        manifest: &editor,
+        availability: Availability::Available,
+    }];
+    let catalog = Catalog::new(&offers, &[]).unwrap();
+    let filter = Filter {
+        query: "\u{422}\u{415}\u{41a}\u{421}\u{422}",
+        ..filter(Section::Catalog)
+    };
+    let ukrainian = catalog
+        .browse_localized::<1>(filter, Language::Ukrainian)
+        .unwrap();
+    let row = ukrainian.rows().next().unwrap();
+    assert_eq!(
+        row.display_text(Language::Ukrainian).1,
+        "\u{422}\u{435}\u{43a}\u{441}\u{442}"
+    );
+    assert_eq!(
+        row.display_text(Language::English),
+        ("Editor", "Native app")
+    );
+    assert_eq!(
+        catalog
+            .browse_localized::<1>(filter, Language::English)
+            .unwrap()
+            .rows()
+            .len(),
+        0
+    );
+}

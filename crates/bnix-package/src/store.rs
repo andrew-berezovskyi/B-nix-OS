@@ -34,6 +34,21 @@ pub enum Sort {
     PackageId,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Language {
+    English,
+    Ukrainian,
+}
+
+impl Language {
+    fn code(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Ukrainian => "uk",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Filter<'a> {
     pub section: Section,
@@ -63,6 +78,12 @@ pub struct Row<'a> {
     pub installed_version: Option<Version>,
     /// None means the package service supplied no catalog offer.
     pub candidate: Option<Candidate>,
+}
+
+impl<'a> Row<'a> {
+    pub fn display_text(self, language: Language) -> (&'a str, &'a str) {
+        display_text(self.manifest, language)
+    }
 }
 
 pub struct Results<'a, const CAPACITY: usize> {
@@ -111,6 +132,25 @@ impl<'a> Catalog<'a> {
         &self,
         filter: Filter<'_>,
     ) -> Result<Results<'a, CAPACITY>, Error> {
+        self.browse_matching(filter, None)
+    }
+
+    /// Browsing and the application details page use the same translation.
+    /// Missing translations use the manifest's default title and description.
+    /// Search and sort use Unicode lowercase, with deterministic ID tie breaks.
+    pub fn browse_localized<const CAPACITY: usize>(
+        &self,
+        filter: Filter<'_>,
+        language: Language,
+    ) -> Result<Results<'a, CAPACITY>, Error> {
+        self.browse_matching(filter, Some(language))
+    }
+
+    fn browse_matching<const CAPACITY: usize>(
+        &self,
+        filter: Filter<'_>,
+        language: Option<Language>,
+    ) -> Result<Results<'a, CAPACITY>, Error> {
         if filter.query.len() > MAX_QUERY_BYTES || filter.query.chars().any(char::is_control) {
             return Err(Error::Query);
         }
@@ -128,7 +168,7 @@ impl<'a> Catalog<'a> {
         match filter.section {
             Section::Catalog => {
                 for &offer in self.offers {
-                    if matches(offer.manifest, query, filter.category) {
+                    if matches(offer.manifest, query, filter.category, language) {
                         let installed_version = self
                             .installed
                             .iter()
@@ -159,7 +199,7 @@ impl<'a> Catalog<'a> {
                     } else {
                         installed
                     };
-                    if matches(displayed, query, filter.category) {
+                    if matches(displayed, query, filter.category, language) {
                         result.push(Row {
                             manifest: displayed,
                             installed_version: Some(installed.version),
@@ -173,7 +213,11 @@ impl<'a> Catalog<'a> {
             let lhs = lhs.expect("populated browse row").manifest;
             let rhs = rhs.expect("populated browse row").manifest;
             let primary = match filter.sort {
-                Sort::Name => title_order(lhs.title, rhs.title),
+                Sort::Name => match language {
+                    Some(language) => lowercase(display_text(lhs, language).0)
+                        .cmp(lowercase(display_text(rhs, language).0)),
+                    None => title_order(lhs.title, rhs.title),
+                },
                 Sort::PackageId => Ordering::Equal,
             };
             primary.then_with(|| lhs.id.cmp(rhs.id))
@@ -198,17 +242,50 @@ fn candidate(offer: Offer<'_>) -> Candidate {
     }
 }
 
-fn matches(manifest: &Manifest<'_>, query: &str, category: Option<&str>) -> bool {
+fn display_text<'a>(manifest: &Manifest<'a>, language: Language) -> (&'a str, &'a str) {
+    manifest
+        .localized()
+        .find(|item| item.locale == language.code())
+        .map_or((manifest.title, manifest.description), |item| {
+            (item.title, item.description)
+        })
+}
+
+fn matches(
+    manifest: &Manifest<'_>,
+    query: &str,
+    category: Option<&str>,
+    language: Option<Language>,
+) -> bool {
     category.is_none_or(|category| manifest.category == category)
         && (query.is_empty()
-            || [manifest.id, manifest.title, manifest.publisher]
-                .into_iter()
-                .any(|field| {
-                    field
-                        .as_bytes()
-                        .windows(query.len())
-                        .any(|item| item.eq_ignore_ascii_case(query.as_bytes()))
-                }))
+            || match language {
+                Some(language) => {
+                    let (title, description) = display_text(manifest, language);
+                    [manifest.id, title, description, manifest.publisher]
+                        .into_iter()
+                        .any(|field| contains_lowercase(field, query))
+                }
+                None => [manifest.id, manifest.title, manifest.publisher]
+                    .into_iter()
+                    .any(|field| {
+                        field
+                            .as_bytes()
+                            .windows(query.len())
+                            .any(|item| item.eq_ignore_ascii_case(query.as_bytes()))
+                    }),
+            })
+}
+
+fn lowercase(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars().flat_map(char::to_lowercase)
+}
+
+fn contains_lowercase(field: &str, query: &str) -> bool {
+    field.char_indices().any(|(offset, _)| {
+        let mut suffix = lowercase(&field[offset..]);
+        lowercase(query).all(|character| suffix.next() == Some(character))
+    })
 }
 
 fn title_order(lhs: &str, rhs: &str) -> Ordering {
