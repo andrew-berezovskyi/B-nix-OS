@@ -720,6 +720,7 @@ pub(super) fn overlay_rect(overlay: Overlay) -> Rect {
         Overlay::Overview => rect(170, 58, 940, 584),
         Overlay::WorkspaceName => rect(415, 190, 450, 227),
         Overlay::WorkspaceManager | Overlay::WorkspaceOrder(_) => rect(360, 89, 560, 500),
+        Overlay::WorkspaceTransfer(_) => rect(360, 105, 560, 430),
         Overlay::Notifications => rect(862, 49, 402, 376),
         Overlay::Welcome | Overlay::Lock => rect(396, 101, 488, 476),
     }
@@ -1034,6 +1035,60 @@ fn draw_workspace_order(
     Ok(())
 }
 
+fn workspace_transfer_title(uk: bool) -> &'static str {
+    if uk {
+        "\u{41f}\u{435}\u{440}\u{435}\u{43c}\u{456}\u{441}\u{442}\u{438}\u{442}\u{438} \u{432}\u{456}\u{43a}\u{43d}\u{43e}"
+    } else {
+        "Move Window"
+    }
+}
+
+fn draw_workspace_transfer(
+    ui: &mut Ui<'_, '_>,
+    session: &mut Session,
+    transfer: workspace_panel::Transfer,
+) -> crate::Result {
+    let theme = ui.theme();
+    if session.current_workspace_transfer() != Some(transfer) {
+        let hint = if session.uk {
+            "\u{424}\u{43e}\u{43a}\u{443}\u{441} \u{437}\u{43c}\u{456}\u{43d}\u{438}\u{432}\u{441}\u{44f}. \u{412}\u{456}\u{434}\u{43a}\u{440}\u{438}\u{439}\u{442}\u{435} \u{43f}\u{430}\u{43d}\u{435}\u{43b}\u{44c} \u{437}\u{43d}\u{43e}\u{432}\u{443}."
+        } else {
+            "Focus changed. Open the panel again."
+        };
+        return ui.text(hint, 0, 42, 519, tokens::BODY, theme.secondary_text);
+    }
+    let root = session.scene.windows().focus_root(transfer.leaf).ok();
+    if let Some(app) = root.and_then(|id| session.app_for(id)) {
+        ui.text(
+            app.title(session.uk),
+            0,
+            42,
+            519,
+            tokens::BODY,
+            theme.secondary_text,
+        )?;
+    }
+    for (index, destination) in session
+        .workspaces
+        .ids()
+        .filter(|id| *id != transfer.source)
+        .enumerate()
+    {
+        let action = Command::TransferWindow(transfer, destination);
+        let label = workspace_panel::label(&session.workspaces, destination, session.uk);
+        let bounds = ui.control(
+            &label,
+            0,
+            79 + index as u32 * 43,
+            519,
+            false,
+            session.overlay_focus == Some(action),
+        )?;
+        session.overlay_map.push(Target { bounds, action });
+    }
+    Ok(())
+}
+
 fn draw_workspace_name(ui: &mut Ui<'_, '_>, session: &mut Session, bounds: Rect) -> crate::Result {
     let Some(draft) = &session.workspace_name else {
         return Ok(());
@@ -1152,6 +1207,7 @@ fn draw_overlay(
         Overlay::Overview => overview_title(uk),
         Overlay::WorkspaceManager => workspace_manager_title(uk),
         Overlay::WorkspaceOrder(_) => workspace_order_title(uk),
+        Overlay::WorkspaceTransfer(_) => workspace_transfer_title(uk),
         Overlay::WorkspaceName => local(
             "Rename Desktop",
             "\u{41f}\u{435}\u{440}\u{435}\u{439}\u{43c}\u{435}\u{43d}\u{443}\u{432}\u{430}\u{442}\u{438} \u{441}\u{442}\u{456}\u{43b}",
@@ -1354,15 +1410,19 @@ fn draw_overlay(
                         action: command,
                     });
                 }
+            }
+            if session.workspaces.ids().count() > 1
+                && let Some(transfer) = session.current_workspace_transfer()
+            {
                 button(
                     ui,
                     &mut session.overlay_map,
                     local(
-                        "Move window to other desktop",
-                        "\u{41f}\u{435}\u{440}\u{435}\u{43c}\u{456}\u{441}\u{442}\u{438}\u{442}\u{438} \u{432}\u{456}\u{43a}\u{43d}\u{43e} \u{43d}\u{430} \u{456}\u{43d}\u{448}\u{438}\u{439} \u{441}\u{442}\u{456}\u{43b}",
+                        "Move Window\u{2026}",
+                        "\u{41f}\u{435}\u{440}\u{435}\u{43c}\u{456}\u{441}\u{442}\u{438}\u{442}\u{438} \u{432}\u{456}\u{43a}\u{43d}\u{43e}\u{2026}",
                     ),
                     387,
-                    Command::MoveWorkspace,
+                    Command::OpenWorkspaceTransfer(transfer),
                     false,
                 )?;
             }
@@ -1379,6 +1439,7 @@ fn draw_overlay(
         Overlay::WorkspaceName => draw_workspace_name(ui, session, bounds)?,
         Overlay::WorkspaceManager => draw_workspace_manager(ui, session)?,
         Overlay::WorkspaceOrder(selected) => draw_workspace_order(ui, session, selected)?,
+        Overlay::WorkspaceTransfer(transfer) => draw_workspace_transfer(ui, session, transfer)?,
         Overlay::Notifications => {
             button(
                 ui,

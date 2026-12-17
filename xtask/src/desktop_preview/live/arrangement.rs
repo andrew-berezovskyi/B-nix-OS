@@ -110,11 +110,9 @@ impl Session {
             return Ok(());
         };
         let previous = self.workspaces.active();
-        let target = self
-            .workspaces
-            .ids()
-            .find(|id| *id != previous)
-            .expect("two workspaces");
+        let Some(target) = self.workspaces.ids().find(|id| *id != previous) else {
+            return Ok(());
+        };
         // Hide this window before changing workspace so the switch can
         // remember the best surviving focus in the source workspace.
         stack.set_family_visible(id, false).map_err(failure)?;

@@ -2,7 +2,10 @@
 
 use std::borrow::Cow;
 
-use bnix_render::workspace::{Error, MAX_WORKSPACE_NAME_BYTES, WorkspaceId, Workspaces};
+use bnix_render::{
+    window_stack::WindowId,
+    workspace::{Error, MAX_WORKSPACE_NAME_BYTES, WorkspaceId, Workspaces},
+};
 use bnix_text_buffer::{Direction, Selection, TextBuffer};
 
 use super::{Command, Event, Overlay, Session, WorkspaceDirection, failure};
@@ -109,6 +112,60 @@ impl Session {
                 return self.command(Command::SaveWorkspaceName(workspace));
             }
             _ => return self.panel_key(event),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Transfer {
+    pub(super) source: WorkspaceId,
+    pub(super) leaf: WindowId,
+}
+
+impl Session {
+    pub(super) fn current_workspace_transfer(&mut self) -> Option<Transfer> {
+        let source = self.workspaces.active();
+        let stack = self.scene.windows();
+        let leaf = stack.focused()?;
+        self.workspaces
+            .overview(stack, source)
+            .ok()?
+            .any(|window| window.visible && window.id == leaf)
+            .then_some(Transfer { source, leaf })
+    }
+
+    pub(super) fn open_workspace_transfer(&mut self, transfer: Transfer) {
+        if self.overlay == Some(Overlay::Controls)
+            && self.workspaces.ids().count() > 1
+            && self.current_workspace_transfer() == Some(transfer)
+        {
+            self.overlay = Some(Overlay::WorkspaceTransfer(transfer));
+            self.drag = None;
+        }
+    }
+
+    pub(super) fn transfer_window(
+        &mut self,
+        transfer: Transfer,
+        destination: WorkspaceId,
+    ) -> crate::Result {
+        if self.overlay != Some(Overlay::WorkspaceTransfer(transfer))
+            || transfer.source == destination
+            || self.current_workspace_transfer() != Some(transfer)
+        {
+            return Ok(());
+        }
+        match self
+            .workspaces
+            .move_focused_family(self.scene.windows(), transfer.leaf, destination)
+        {
+            Ok(()) => {
+                self.overlay = None;
+                self.drag = None;
+            }
+            Err(Error::UnknownWorkspace | Error::UnavailableFocus) => {}
+            Err(error) => return Err(failure(error).into()),
         }
         Ok(())
     }
@@ -681,6 +738,167 @@ mod tests {
         painter.frame(&mut session)?;
         click_slot(&mut session)?;
         assert_eq!(session.workspaces.active(), third);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_transfer_selects_an_explicit_destination_and_keeps_source_focus() -> crate::Result
+    {
+        use super::super::{App, paint::overlay_rect};
+        use bnix_render::workspace::MAX_WORKSPACES;
+
+        let mut session = Session::new(Mode::Dark, false)?;
+        let mut painter = Renderer::new()?;
+        let source = session.workspaces.active();
+        for _ in 2..MAX_WORKSPACES {
+            session.workspaces.create().unwrap();
+        }
+        let destination = session.workspaces.ids().last().unwrap();
+        session
+            .workspaces
+            .rename(destination, Some("Projects"))
+            .unwrap();
+        session.launch(App::Files)?;
+        session.launch(App::Editor)?;
+        let transfer = session.current_workspace_transfer().unwrap();
+        let opener = Command::OpenWorkspaceTransfer(transfer);
+        session.event(Event::Controls)?;
+        painter.frame(&mut session)?;
+        session.event(Event::UpKey)?;
+        session.event(Event::UpKey)?;
+        assert_eq!(session.overlay_focus, Some(opener));
+        session.event(Event::Enter)?;
+        painter.frame(&mut session)?;
+        let overlay = Overlay::WorkspaceTransfer(transfer);
+        assert_eq!(session.overlay, Some(overlay));
+        assert_eq!(session.overlay_focus, None);
+        session.event(Event::Enter)?;
+        assert_eq!(session.overlay, Some(overlay));
+        assert_eq!(session.active(), Some(App::Editor));
+        let bounds = overlay_rect(overlay);
+        assert!(bounds.x >= 0 && bounds.y >= 0);
+        assert!(
+            bounds.x as u32 + bounds.width <= WIDTH && bounds.y as u32 + bounds.height <= HEIGHT
+        );
+        assert_eq!(session.overlay_map.len(), MAX_WORKSPACES - 1);
+        assert!(session.overlay_map.iter().all(|target| {
+            target.bounds.x >= bounds.x
+                && target.bounds.y >= bounds.y
+                && target.bounds.x + target.bounds.width as i32 <= bounds.x + bounds.width as i32
+                && target.bounds.y + target.bounds.height as i32 <= bounds.y + bounds.height as i32
+        }));
+
+        session.event(Event::UpKey)?;
+        assert_eq!(
+            session.overlay_focus,
+            Some(Command::TransferWindow(transfer, destination))
+        );
+        session.event(Event::Enter)?;
+        assert_eq!(session.overlay, None);
+        assert_eq!(session.workspaces.active(), source);
+        assert_eq!(session.active(), Some(App::Files));
+        assert_eq!(session.workspace_for(transfer.leaf)?, destination);
+        assert_eq!(
+            session.scene.windows().clipped_bounds(transfer.leaf),
+            Ok(None)
+        );
+        session.select_workspace(destination)?;
+        assert_eq!(session.active(), Some(App::Editor));
+        assert!(
+            session
+                .scene
+                .windows()
+                .clipped_bounds(transfer.leaf)
+                .unwrap()
+                .is_some()
+        );
+
+        let back = session.current_workspace_transfer().unwrap();
+        session.event(Event::Controls)?;
+        painter.frame(&mut session)?;
+        click(&mut session, Command::OpenWorkspaceTransfer(back))?;
+        painter.frame(&mut session)?;
+        click(&mut session, Command::TransferWindow(back, source))?;
+        assert_eq!(session.workspaces.active(), destination);
+        assert_eq!(session.active(), None);
+        assert_eq!(session.workspace_for(transfer.leaf)?, source);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_transfer_rejects_stale_opener_leaf_destination_and_covered_actions()
+    -> crate::Result {
+        use super::super::App;
+
+        let mut session = Session::new(Mode::Light, false)?;
+        let mut painter = Renderer::new()?;
+        session.launch(App::Files)?;
+        let files = session.current_workspace_transfer().unwrap();
+        session.launch(App::Editor)?;
+        let editor = session.current_workspace_transfer().unwrap();
+        let destination = session.workspaces.ids().nth(1).unwrap();
+        let editor_opener = Command::OpenWorkspaceTransfer(editor);
+        let files_opener = Command::OpenWorkspaceTransfer(files);
+        session.event(Event::Controls)?;
+        painter.frame(&mut session)?;
+        session.scene.windows().focus(files.leaf).unwrap();
+        click(&mut session, editor_opener)?;
+        assert_eq!(session.overlay, Some(Overlay::Controls));
+
+        painter.frame(&mut session)?;
+        click(&mut session, files_opener)?;
+        painter.frame(&mut session)?;
+        let old_target = Command::TransferWindow(files, destination);
+        session.scene.windows().focus(editor.leaf).unwrap();
+        click(&mut session, old_target)?;
+        assert_eq!(session.workspace_for(files.leaf)?, files.source);
+        assert_eq!(session.active(), Some(App::Editor));
+
+        session.scene.windows().focus(files.leaf).unwrap();
+        session.workspaces.remove(destination).unwrap();
+        let replacement = session.workspaces.create().unwrap();
+        click(&mut session, old_target)?;
+        assert_eq!(session.workspace_for(files.leaf)?, files.source);
+        assert_ne!(destination, replacement);
+        for cover in [Overlay::Lock, Overlay::Welcome] {
+            session.command(Command::Overlay(cover))?;
+            session.command(files_opener)?;
+            session.command(Command::TransferWindow(files, replacement))?;
+            assert_eq!(session.overlay, Some(cover));
+            assert!(session.overlay_map.is_empty());
+            painter.frame(&mut session)?;
+            session.command(Command::Dismiss)?;
+        }
+        assert_eq!(session.workspaces.active(), files.source);
+        assert_eq!(session.workspace_for(editor.leaf)?, editor.source);
+        assert_eq!(session.workspace_for(files.leaf)?, files.source);
+        Ok(())
+    }
+
+    #[test]
+    fn one_workspace_has_no_transfer_target_and_follow_shortcut_keeps_focus() -> crate::Result {
+        use super::super::App;
+
+        let mut session = Session::new(Mode::Dark, false)?;
+        let mut painter = Renderer::new()?;
+        let source = session.workspaces.active();
+        let other = session.workspaces.ids().nth(1).unwrap();
+        session.workspaces.remove(other).unwrap();
+        session.launch(App::Editor)?;
+        let transfer = session.current_workspace_transfer().unwrap();
+        session.event(Event::WorkspaceMoveNext)?;
+        assert_eq!(session.workspaces.active(), source);
+        assert_eq!(session.scene.windows().focused(), Some(transfer.leaf));
+        session.event(Event::Controls)?;
+        painter.frame(&mut session)?;
+        assert!(
+            session
+                .overlay_map
+                .iter()
+                .all(|target| { !matches!(target.action, Command::OpenWorkspaceTransfer(_)) })
+        );
+        session.command(Command::OpenWorkspaceTransfer(transfer))?;
+        assert_eq!(session.overlay, Some(Overlay::Controls));
         Ok(())
     }
 }
