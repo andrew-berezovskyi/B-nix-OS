@@ -812,6 +812,13 @@ impl Session {
         match event {
             Event::Escape => {
                 if self.overlay.is_none()
+                    && self.active() == Some(App::Files)
+                    && self.apps.dismiss_files_location()
+                {
+                    self.action_maps[App::Files.offset()].clear();
+                    return Ok(());
+                }
+                if self.overlay.is_none()
                     && self.active() == Some(App::Editor)
                     && self.dispatch_editor_key(Event::Escape)
                 {

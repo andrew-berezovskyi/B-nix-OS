@@ -405,10 +405,10 @@ fn files_chrome_labels_fit_both_locales_at_supported_preview_scales() {
     ))
     .unwrap();
     for (chrome, uk) in [(&FILE_CHROME_EN, false), (&FILE_CHROME_UK, true)] {
-        let location = format!("{}  /  /Documents", chrome.location);
+        let location = format!("{} \u{b7} /Documents", chrome.location);
         let file = format!("Welcome.txt   68 {}", chrome.bytes);
-        let left = format!("{}  /  /Documents", chrome.left);
-        let right = format!("{}  /  /Documents", chrome.right);
+        let left = format!("{} \u{b7} /Documents", chrome.left);
+        let right = format!("{} \u{b7} /Documents", chrome.right);
         let view_labels = FILE_VIEW_CONTROLS.map(|(_, _, en, uk_label)| {
             (
                 if uk { uk_label } else { en },
@@ -417,7 +417,13 @@ fn files_chrome_labels_fit_both_locales_at_supported_preview_scales() {
             )
         });
         for (label, width, style) in [
-            (location.as_str(), 330, tokens::BODY),
+            (location.as_str(), 310, tokens::BUTTON),
+            (chrome.location_go, 76, tokens::BUTTON),
+            (chrome.location_cancel, 76, tokens::BUTTON),
+            (chrome.location_hint, 346, tokens::CAPTION),
+            (chrome.location_invalid, 346, tokens::CAPTION),
+            (chrome.location_long, 346, tokens::CAPTION),
+            (chrome.location_missing, 346, tokens::CAPTION),
             (chrome.back, 76, tokens::BUTTON),
             (chrome.forward, 76, tokens::BUTTON),
             (chrome.parent, 76, tokens::BUTTON),
@@ -709,6 +715,122 @@ fn files_split_claims_tab_only_while_active_and_retires_stale_pane_targets() -> 
     session.event(tab(true))?;
     assert!(!session.apps.files.active_tab().right_has_focus);
     assert_eq!(session.apps.files.view().query, "Welcome");
+    Ok(())
+}
+
+#[test]
+fn files_location_admits_only_canonical_fixture_directories_and_keeps_failed_view() -> crate::Result
+{
+    let mut files = Files::new();
+    files.key(Event::Text("Welcome"))?;
+    files.key(Event::DownKey)?;
+    files.key(Event::Enter)?;
+    let selected = files.view().selected.unwrap();
+
+    for (text, error) in [
+        ("Documents", LocationIssue::InvalidPath),
+        ("/../Documents", LocationIssue::InvalidPath),
+        ("/documents", LocationIssue::Unavailable),
+        ("/Welcome.txt", LocationIssue::Unavailable),
+        ("/Documents/\u{0}", LocationIssue::RejectedInput),
+    ] {
+        files.activate(FILE_LOCATION_EDIT);
+        files.key(Event::Text(text))?;
+        files.key(Event::Enter)?;
+        assert_eq!(
+            files.active_pane().location.as_ref().unwrap().issue(),
+            Some(error)
+        );
+        assert_eq!(files.history().current().as_str(), "/");
+        assert!(files.history().target(FileDirection::Back).is_none());
+        assert_eq!(files.view().query, "Welcome");
+        assert_eq!(files.view().opened, Some(selected));
+    }
+
+    files.activate(FILE_LOCATION_EDIT);
+    let unicode = "\u{1f680}".repeat(bnix_files_path::MAX_PATH_BYTES / 4);
+    files.key(Event::Text("/Documents"))?;
+    files.key(Event::Text(&unicode))?;
+    assert_eq!(
+        files.active_pane().location.as_ref().unwrap().draft(),
+        "/Documents"
+    );
+    files.key(Event::Enter)?;
+    assert_eq!(
+        files.active_pane().location.as_ref().unwrap().issue(),
+        Some(LocationIssue::TooLong)
+    );
+    assert_eq!(files.history().current().as_str(), "/");
+
+    files.activate(FILE_LOCATION_EDIT);
+    files.key(Event::Text("//Documents/./"))?;
+    files.key(Event::Enter)?;
+    assert!(files.active_pane().location.is_none());
+    assert_eq!(files.history().current().as_str(), "/Documents");
+    assert!(files.view().query.is_empty());
+    files.key(Event::Text("Note"))?;
+    files.activate(FILE_LOCATION_EDIT);
+    files.key(Event::Enter)?;
+    assert_eq!(files.view().query, "Note");
+    files.activate(FILE_BACK);
+    assert_eq!(files.history().current().as_str(), "/");
+    assert_eq!(files.view().query, "Welcome");
+    assert_eq!(files.view().opened, Some(selected));
+    assert!(files.history().target(FileDirection::Back).is_none());
+    Ok(())
+}
+
+#[test]
+fn rendered_files_location_routes_text_cancel_and_history_to_active_pane() -> crate::Result {
+    let mut session = Session::new(Mode::Light, false)?;
+    let mut renderer = Renderer::new()?;
+    session.launch(App::Files)?;
+    renderer.frame(&mut session)?;
+    let click = |session: &mut Session, action| {
+        let (x, y) = files_button_point(session, action);
+        session.event(Event::Down(x, y))
+    };
+    click(&mut session, FILE_LOCATION_EDIT)?;
+    assert!(session.action_maps[App::Files.offset()].is_empty());
+    session.event(Event::Text("/Documents"))?;
+    renderer.frame(&mut session)?;
+    let (stale_x, stale_y) = files_button_point(&mut session, FILE_LOCATION_GO);
+    session.event(Event::Escape)?;
+    assert!(session.apps.files.active_pane().location.is_none());
+    session.event(Event::Down(stale_x, stale_y))?;
+    assert_eq!(session.apps.files.history().current().as_str(), "/");
+
+    renderer.frame(&mut session)?;
+    click(&mut session, FILE_SPLIT)?;
+    renderer.frame(&mut session)?;
+    click(&mut session, FILE_LOCATION_EDIT)?;
+    session.event(Event::Text("/Documents"))?;
+    session.event(Event::FocusTab { backward: false })?;
+    assert!(session.apps.files.active_tab().right_has_focus);
+    assert!(session.apps.files.active_tab().left.location.is_none());
+    assert_eq!(session.apps.files.history().current().as_str(), "/");
+
+    renderer.frame(&mut session)?;
+    click(&mut session, FILE_LOCATION_EDIT)?;
+    session.event(Event::Text("/Documents"))?;
+    renderer.frame(&mut session)?;
+    click(&mut session, FILE_LOCATION_GO)?;
+    assert!(session.apps.files.active_tab().right_has_focus);
+    assert_eq!(
+        session.apps.files.history().current().as_str(),
+        "/Documents"
+    );
+    assert!(session.apps.files.active_pane().location.is_none());
+    session.event(Event::FocusTab { backward: true })?;
+    assert_eq!(session.apps.files.history().current().as_str(), "/");
+    assert!(
+        session
+            .apps
+            .files
+            .history()
+            .target(FileDirection::Back)
+            .is_none()
+    );
     Ok(())
 }
 

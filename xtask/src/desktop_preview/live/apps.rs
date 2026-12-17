@@ -36,9 +36,15 @@ use super::{App, Event, Ui};
 
 mod calculator;
 mod editor;
+mod files_location;
 mod monitor;
 
-use self::{calculator::Calculator, editor::Editor, monitor::Monitor};
+use self::{
+    calculator::Calculator,
+    editor::Editor,
+    files_location::{Issue as LocationIssue, LocationEdit},
+    monitor::Monitor,
+};
 
 const FILE_BACK: u8 = 1;
 pub(super) const FILE_CLEAR: u8 = 2;
@@ -90,6 +96,9 @@ pub(super) const FILE_OPEN: u8 = 16;
 const FILE_SPLIT: u8 = 32;
 const FILE_FOCUS_LEFT: u8 = 33;
 const FILE_FOCUS_RIGHT: u8 = 34;
+const FILE_LOCATION_EDIT: u8 = 35;
+const FILE_LOCATION_GO: u8 = 36;
+const FILE_LOCATION_CANCEL: u8 = 37;
 const TERM_RUN: u8 = 1;
 const TERM_PREVIOUS: u8 = 2;
 const TERM_NEXT: u8 = 3;
@@ -168,6 +177,12 @@ struct FileChrome {
     empty: &'static str,
     keyboard: &'static str,
     pane_keyboard: &'static str,
+    location_go: &'static str,
+    location_cancel: &'static str,
+    location_hint: &'static str,
+    location_invalid: &'static str,
+    location_long: &'static str,
+    location_missing: &'static str,
     bytes: &'static str,
     split: &'static str,
     single: &'static str,
@@ -185,6 +200,12 @@ const FILE_CHROME_EN: FileChrome = FileChrome {
     empty: "No matching entries",
     keyboard: "Arrow keys to select / Enter to open",
     pane_keyboard: "Tab / Shift+Tab to switch panes",
+    location_go: "Go",
+    location_cancel: "Cancel",
+    location_hint: "Enter to open / Escape to cancel",
+    location_invalid: "Enter a valid absolute path",
+    location_long: "Location exceeds the byte limit",
+    location_missing: "Fixture directory unavailable",
     bytes: "B",
     split: "Split",
     single: "Single pane",
@@ -202,6 +223,12 @@ const FILE_CHROME_UK: FileChrome = FileChrome {
     empty: "\u{41d}\u{435}\u{43c}\u{430}\u{454} \u{437}\u{431}\u{456}\u{433}\u{456}\u{432}",
     keyboard: "\u{421}\u{442}\u{440}\u{456}\u{43b}\u{43a}\u{438} \u{2014} \u{432}\u{438}\u{431}\u{440}\u{430}\u{442}\u{438}, Enter \u{2014} \u{432}\u{456}\u{434}\u{43a}\u{440}\u{438}\u{442}\u{438}",
     pane_keyboard: "Tab / Shift+Tab \u{43f}\u{435}\u{440}\u{435}\u{43c}\u{438}\u{43a}\u{430}\u{44e}\u{442}\u{44c} \u{43f}\u{430}\u{43d}\u{435}\u{43b}\u{456}",
+    location_go: "\u{41f}\u{435}\u{440}\u{435}\u{439}\u{442}\u{438}",
+    location_cancel: "\u{421}\u{43a}\u{430}\u{441}\u{443}\u{432}\u{430}\u{442}\u{438}",
+    location_hint: "Enter \u{2014} \u{43f}\u{435}\u{440}\u{435}\u{439}\u{442}\u{438}, Esc \u{2014} \u{441}\u{43a}\u{430}\u{441}\u{443}\u{432}\u{430}\u{442}\u{438}",
+    location_invalid: "\u{412}\u{432}\u{435}\u{434}\u{456}\u{442}\u{44c} \u{434}\u{456}\u{439}\u{441}\u{43d}\u{438}\u{439} \u{430}\u{431}\u{441}\u{43e}\u{43b}\u{44e}\u{442}\u{43d}\u{438}\u{439} \u{448}\u{43b}\u{44f}\u{445}",
+    location_long: "\u{428}\u{43b}\u{44f}\u{445} \u{43f}\u{435}\u{440}\u{435}\u{432}\u{438}\u{449}\u{443}\u{454} \u{43b}\u{456}\u{43c}\u{456}\u{442} \u{431}\u{430}\u{439}\u{442}\u{456}\u{432}",
+    location_missing: "\u{414}\u{435}\u{43c}\u{43e}\u{43d}\u{441}\u{442}\u{440}\u{430}\u{446}\u{456}\u{439}\u{43d}\u{438}\u{439} \u{43a}\u{430}\u{442}\u{430}\u{43b}\u{43e}\u{433} \u{43d}\u{435}\u{434}\u{43e}\u{441}\u{442}\u{443}\u{43f}\u{43d}\u{438}\u{439}",
     bytes: "\u{411}",
     split: "\u{414}\u{432}\u{456} \u{43f}\u{430}\u{43d}\u{435}\u{43b}\u{456}",
     single: "\u{41e}\u{434}\u{43d}\u{430} \u{43f}\u{430}\u{43d}\u{435}\u{43b}\u{44c}",
@@ -239,6 +266,7 @@ struct FilePane {
     history: Box<FileHistory>,
     sort: FileSort,
     view: FileView,
+    location: Option<LocationEdit>,
 }
 
 struct FileTab {
@@ -283,6 +311,7 @@ impl FilePane {
             ),
             sort: FileSort::Name,
             view: FileView::List,
+            location: None,
         }
     }
 
@@ -510,15 +539,45 @@ impl Files {
         }
     }
 
+    fn cancel_location(&mut self) -> bool {
+        self.active_pane_mut().location.take().is_some()
+    }
+
+    fn admit_location(&mut self) {
+        let Some(editor) = &mut self.active_pane_mut().location else {
+            return;
+        };
+        let admitted = editor.lookup(|path| {
+            FIXTURE_DIRECTORIES
+                .iter()
+                .find_map(|&(id, known)| (known == path.as_str()).then_some(id))
+        });
+        if let Some(id) = admitted {
+            self.cancel_location();
+            if self.view().id != id {
+                self.change_directory(id);
+            }
+        }
+    }
+
     fn key(&mut self, event: Event<'_>) -> crate::Result {
         match event {
             Event::FocusTab { .. } if self.active_tab().split => {
                 // Forward and backward both reach the other pane in a two-pane loop.
+                self.cancel_location();
                 let tab = self.active_tab_mut();
                 tab.right_has_focus = !tab.right_has_focus;
             }
-            Event::Text(text) => self.edit_query(text),
-            Event::Backspace => self.edit_query("\u{8}"),
+            Event::Text(text) => self.text(text),
+            Event::Backspace => {
+                if let Some(editor) = &mut self.active_pane_mut().location {
+                    editor.backspace();
+                } else {
+                    self.edit_query("\u{8}");
+                }
+            }
+            Event::Enter if self.active_pane().location.is_some() => self.admit_location(),
+            Event::UpKey | Event::DownKey if self.active_pane().location.is_some() => {}
             Event::UpKey => self.step_selection(true)?,
             Event::DownKey => self.step_selection(false)?,
             Event::Enter => {
@@ -529,6 +588,14 @@ impl Files {
             _ => {}
         }
         Ok(())
+    }
+
+    fn text(&mut self, text: &str) {
+        if let Some(editor) = &mut self.active_pane_mut().location {
+            editor.insert(text);
+        } else {
+            self.edit_query(text);
+        }
     }
 
     fn visible(&self, identity: Identity) -> bool {
@@ -550,41 +617,7 @@ impl Files {
         let uk = ui.locale_uk();
         let chrome = if uk { &FILE_CHROME_UK } else { &FILE_CHROME_EN };
         let view = self.view();
-        let location = self.history().current().as_str();
-        ui.text(
-            &format!("{}  /  {location}", chrome.location),
-            20,
-            16,
-            330,
-            tokens::BODY,
-            theme.secondary_text,
-        )?;
-        for (x, label, action, available) in [
-            (
-                360,
-                chrome.back,
-                FILE_BACK,
-                self.history().target(FileDirection::Back).is_some(),
-            ),
-            (
-                464,
-                chrome.forward,
-                FILE_FORWARD,
-                self.history().target(FileDirection::Forward).is_some(),
-            ),
-            (
-                568,
-                chrome.parent,
-                FILE_PARENT,
-                self.history().current().parent().is_some(),
-            ),
-        ] {
-            if available {
-                ui.button(label, x, 9, 96, action, false)?;
-            } else {
-                ui.text(label, x + 10, 16, 76, tokens::BUTTON, theme.disabled_text)?;
-            }
-        }
+        self.draw_location(ui, chrome)?;
         ui.field(
             if view.query.is_empty() {
                 chrome.filter
@@ -628,7 +661,7 @@ impl Files {
                 ),
             ] {
                 ui.button(
-                    &format!("{label}  /  {}", pane.history.current().as_str()),
+                    &format!("{label} \u{b7} {}", pane.history.current().as_str()),
                     left,
                     84,
                     346,
@@ -652,8 +685,17 @@ impl Files {
             Self::draw_entries(ui, chrome, active, 20, 94, true)?;
             Self::draw_details(ui, active, 388, 96, 344)?;
         }
+        let guidance = match active.location.as_ref().map(LocationEdit::issue) {
+            None => chrome.keyboard,
+            Some(None) => chrome.location_hint,
+            Some(Some(LocationIssue::InvalidPath | LocationIssue::RejectedInput)) => {
+                chrome.location_invalid
+            }
+            Some(Some(LocationIssue::TooLong)) => chrome.location_long,
+            Some(Some(LocationIssue::Unavailable)) => chrome.location_missing,
+        };
         ui.text(
-            chrome.keyboard,
+            guidance,
             20,
             controls_y,
             346,
@@ -685,6 +727,58 @@ impl Files {
             tab.split,
         )?;
         self.draw_tabs(ui, tabs_y)
+    }
+
+    fn draw_location(&self, ui: &mut Ui<'_, '_>, chrome: &FileChrome) -> crate::Result {
+        if let Some(editor) = &self.active_pane().location {
+            ui.field(editor.draft(), 20, 9, 330)?;
+            ui.button(chrome.location_go, 360, 9, 96, FILE_LOCATION_GO, false)?;
+            return ui.button(
+                chrome.location_cancel,
+                464,
+                9,
+                96,
+                FILE_LOCATION_CANCEL,
+                false,
+            );
+        }
+        let location = self.history().current().as_str();
+        ui.button(
+            &format!("{} \u{b7} {location}", chrome.location),
+            20,
+            9,
+            330,
+            FILE_LOCATION_EDIT,
+            false,
+        )?;
+        let disabled = ui.theme().disabled_text;
+        for (x, label, action, available) in [
+            (
+                360,
+                chrome.back,
+                FILE_BACK,
+                self.history().target(FileDirection::Back).is_some(),
+            ),
+            (
+                464,
+                chrome.forward,
+                FILE_FORWARD,
+                self.history().target(FileDirection::Forward).is_some(),
+            ),
+            (
+                568,
+                chrome.parent,
+                FILE_PARENT,
+                self.history().current().parent().is_some(),
+            ),
+        ] {
+            if available {
+                ui.button(label, x, 9, 96, action, false)?;
+            } else {
+                ui.text(label, x + 10, 16, 76, tokens::BUTTON, disabled)?;
+            }
+        }
+        Ok(())
     }
 
     fn draw_entries(
@@ -834,6 +928,19 @@ impl Files {
     }
 
     fn activate(&mut self, action: u8) {
+        match action {
+            FILE_LOCATION_EDIT => {
+                self.active_pane_mut().location = Some(LocationEdit::new(self.history().current()));
+                return;
+            }
+            FILE_LOCATION_GO => {
+                self.admit_location();
+                return;
+            }
+            _ => {
+                self.cancel_location();
+            }
+        }
         match action {
             FILE_BACK => self.move_history(FileDirection::Back),
             FILE_FORWARD => self.move_history(FileDirection::Forward),
@@ -1553,7 +1660,7 @@ impl Apps {
     pub(super) fn text(&mut self, app: App, input: &str) {
         match app {
             App::Terminal => self.terminal.text(input),
-            App::Files => self.files.edit_query(input),
+            App::Files => self.files.text(input),
             App::Store => self.store.text(input),
             App::Calculator => self.calculator.text(input),
             App::Editor => self.editor.text(input),
@@ -1592,6 +1699,10 @@ impl Apps {
 
     pub(super) fn files_claims_tab(&self) -> bool {
         self.files.active_tab().split
+    }
+
+    pub(super) fn dismiss_files_location(&mut self) -> bool {
+        self.files.cancel_location()
     }
 
     pub(super) fn files_key(&mut self, event: Event<'_>) -> crate::Result {
