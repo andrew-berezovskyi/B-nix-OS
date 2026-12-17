@@ -1,5 +1,44 @@
 # 05 UI and Applications Engineer
 
+## 2026-12-17 end-of-day checkpoint
+
+Apps work paused on integration baseline `94b60a15be4ed357afb19deb66032324fd2bb177`. The changes below are reachable from that baseline. Evidence is for the portable models and the interactive Rust host preview. Native M5 application acceptance remains open.
+
+| Work item | Implementation and fixes | Integration | Verification and outcome |
+| --- | --- | --- | --- |
+| A-549 Files tabs | `97b7dec23939ea8c49c039d822cde33074094d49`, `87c172b11398ad0b57cf05b99cef72bd3003a1d8` | `ac0380c73815df63f2a0645fb29a4d4eb3d30d0d` | Four independent histories. Q-707 reproduced stale Close and slot reuse and the follow-up retires old targets before another paint. |
+| A-550 Files sort and labels | `d793861c29a2c981686b86ecb76bd2ce08b6697f`, `1d81c5988e276575e30f023638540b10b8c0a907` | `3fb6f6c73ff239c839fdcd8cb2e7a9abc0aec0c2`, `39bb7f04b8cbddca2d4bc62797b0363f7c65735d` | Q-714 and Q-716 verified sorting, language bounds and stale actions. |
+| A-551 Files List and Tiles | `07ed69d4842d150f97e2e140d3903774db0148b0` | `7aad51b17f5ba70dc4e2a33cdbe3977acbc53cce` | Q-718 passed ten focused cases. Both presentations share ordering and stable entry identity. |
+| A-552 Editor vertical navigation | `65c83ef219c7bfd922112549a85e93e791d57041`, `2f85fa0c5d94b00d9de8c1822d9193a79ddc47d5` | `ff24a32d4136ac86ab2631dfb19cf3b9eb4ccd67` | Q-721 detected scalar-column drift. Q-723 verified the grapheme-column repair across short CRLF rows. |
+| A-553 Terminal paging | `72dd07d8f69df36f627f28d8bce1cb6db8334037` | `4c51669211c56cec347954f24ef5f92a7858e844` | Q-727 verified retained output and recalled draft. The combined viewer keyboard test passed after integration. |
+| A-554 Two-pane Files | `2c4e3c3a7b7841db3fd6b451f30e9a38858bda26` | `12c6e780008ebc24118d25a58b22d842e76b672d` | Q-729 verified independent pane state and stale hit retirement in floating and compact views. |
+| A-555 Files mutation reconciliation | `e58322cdecc84dd2f36e67595c8a49d257085118` | `1f753e6b5b51fcf49e233097f9a5d34ffd0dc27c` | Q-733 verified a guarded unknown result, definite refusal retries, cancellation and replacement identity. |
+| A-556 Task Monitor termination review | `68e3eca34c0361bd74334b4a463862e8a8c0bdeb` | `d8bd1a27ebc2af0263322b900a138f63624fb112` | Q-736 passed ten checks. Acknowledgment leaves the process visible until a later trusted snapshot. |
+| A-557 Toolkit semantics | `d88547482b3fd3a3c4063768e913ba0c5884a8e1` | `2ff9b3daac553748560cd7de343228d61136bd31` | Q-740 passed 26 tests. Labels and actions follow the current modal scope. |
+| A-558 Toolkit confirmation | `4825f44a1f61adb0eae14f00d0adb6cbd6bc3265`, `6351d984e08d94527220f72b210ce6d2b2fc401a` | `3ee38f98d5b4972fa53f885b1896fd53b5159e5f` | Q-745 caught Enter on automatic fallback. Q-747 passed 33 tests after requiring deliberate Confirm focus. |
+| A-559 Editor session restore | `3ba52d283fb5a6ad1807caf65c8300130e3c2637` | `19c1b11d7c11042d59786c838bede74b8a41b267` | Q-750 verified preservation of dirty bytes across Lock and dismissal. Restore compares the exact current bytes and saved session baseline. |
+| A-560 Files pane keyboard focus | `9846a7eaa8d92f6cd128bf45b5a7504bcf65dd87` | `b26bb8cd3d8e02b87f95641945fd4fb2a6615b7d` | Q-754 verified focused Split navigation and Files, Editor, Terminal and viewer regressions. |
+| A-561 Files location editing | `d24a924aec62e1d7fba78327456118e08dc9489a` | `5a480c7895c3edda2ef899451eb787a6fec12358` | Q-756 passed 14 checks. Only the canonical preview directories are admitted. |
+| A-562 Task Monitor keyboard selection | `f558e54e0bb1dc1c924a76e95eb1f550a1cad6f4` | `c5fb2aa5f1ab5ae6798b554314ae5ec3be9385f8` | Independent QA covered PID reuse and system overlays. App validation passed 10 model and 100 xtask tests. |
+| A-563 Task Monitor painted identity | `bc8904481f609e7af410cfde43379c0819046144` | `75529324ebb38fae5a59b5832ac31658fc10e875` | Independent QA passed five exact cases. App validation passed 10 model and 102 xtask tests, including stale clicks and PID 267. |
+| A-564 Calculator caret | `9d4735d158e0547f858aa69759f6cfb84b369ae9` | `13e1010fa8d1f60c51fbb4f5fd8c5dfafbe57651` | Independent QA passed nine checks. App validation passed 4 Calculator, 28 text-buffer and 106 xtask tests. Movement and forward Delete use visible buttons. |
+| A-565 Terminal selection publication | `7b398c236b9937660eb6cfae3148c62a17472248` | `e56d524d8269292e0ed618541b50b6a1a0e7a327` | QA and Apps passed 25 unit cases and one compile-fail doctest. Selection borrows one exact visible scrollback projection and passes validated UTF-8 to a caller-owned sink. |
+
+Apps validation used pinned Rust 1.88.0 under WSL2. The scoped Cargo tests used `--locked --offline`. Formatting, strict Clippy, the applicable freestanding package checks and the exact-commit lock guard exited zero. The latest Apps logs in the `team-apps-monitor-painted/OS` worktree are `target/apps-files-tabs/monitor-painted-checks.log`, `target/apps-files-tabs/calculator-caret-checks.log` and `target/apps-files-tabs/terminal-copy-checks.log`. The worktree-local `target/` logs are outside Git.
+
+The pause audit checked all 12 Apps worktrees with `git status --porcelain` and recorded their heads. All 12 were clean, and no Apps build or validation processes remained in WSL. The recent implementation heads are retained on their `codex/team-apps-*` branches, including `codex/team-apps-monitor-painted`, `codex/team-apps-calculator-caret` and `codex/team-apps-terminal-copy`.
+
+### Stopped before A-566
+
+A-566 began with a read-only inspection of Terminal's painted viewport and the Editor's source hit maps and drag lifecycle. There is no A-566 branch, source patch or test result. The open proposal is to reuse the shared glyph hit map for Terminal, convert each painted row's UTF-8 boundaries to cells and bind the drag to that exact window and view. A repaint, output or page change, resize, focus loss or covering overlay must invalidate stale hit state before input can act on it. Verify clipped rows and compact scaling rather than assuming every stored column is visible. The host preview has no authorized clipboard service wired for this workflow.
+
+### Resume order
+
+1. Read `AGENTS.md`, the Apps entries in the team board, the integration record and the M5 desktop specification. Verify the current integration SHA and each relevant worktree before making edits. Keep the low-level pause and existing native milestone gates.
+2. Once feature work resumes, start A-566 from current integration. Bind only verified visible cells, carry exact painted view identity through a drag and cancel when that identity or scope changes. Test real output with UTF-8 cells, forward and reverse drag, compact scaling, page changes and lock or cover. Route publication through the A-565 caller-provided sink only once an authorized clipboard boundary exists.
+3. Wire the portable models to native services as their contracts become available. Files requires authorized VFS identities and reconciliation evidence. Terminal requires native PTY or equivalent process IO and clipboard authorization. Editor requires native document load and save. Settings requires authenticated persisted preferences, and Task Monitor requires trusted telemetry and process lifecycle services. Toolkit focus and semantics require native window and input integration with accessible action delivery.
+4. Run targeted locked host and freestanding checks first. Record native QEMU evidence only after using the real service paths and meeting the M5 acceptance criteria.
+
 ## A-501 Calculator arithmetic
 
 Branch `codex/team-apps` started from `a932d6e`. The first component is `crates/bnix-calculator`, an allocation-free and dependency-free `no_std` library. Its grammar supports decimal literals, unary signs, parentheses, and the four standard infix operations. It preserves precedence and left associativity. Signed 64-bit millionths represent values. Checked narrowing bounds each result and i128 intermediates keep multiplication and division precise before truncation toward zero. Inputs are capped at 256 UTF-8 bytes and 16 nested parentheses. Excess literal precision, malformed syntax, division by zero, and representational overflow are explicit errors. Canonical display drops trailing fractional zeros.
