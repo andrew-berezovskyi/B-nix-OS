@@ -2,6 +2,8 @@
 
 use core::num::NonZeroU64;
 
+pub mod admission;
+
 pub const INBOX_CAPACITY: usize = 16;
 pub const PER_SOURCE_CAPACITY: usize = 3;
 pub const MAX_TITLE_BYTES: usize = 64;
