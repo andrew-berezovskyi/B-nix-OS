@@ -14,7 +14,7 @@ cat "$report"
 
 The command prints the path to a report after every check passes. It stages and validates the sample ELF and M7 manifest with the existing SDK verifier, confirms rejection of a same-size tampered executable, runs the toolkit reference-pixel test, and renders and inspects the 392 × 128 PPM output in light, dark, and high contrast. The report includes the actual manifest and digests for all five artifacts. Build logs and tamper evidence are kept beside it. The output defaults to `target/sdk-verify` and can be overridden with one directory argument. Each run has its own report directory and can reuse Cargo build output in the selected directory.
 
-For a reproducibility check, run the command with two distinct output directory arguments and compare the generated `SHA256SUMS` files. The scope is the current host SDK examples. Native window behavior, desktop resolution checks, and guest installation are separate milestone checks.
+GitHub Actions runs this command with two fresh output directories, verifies every artifact against its recorded SHA-256, and compares the two checksum files. Both reports are retained under `target/bnix/sdk-verification` in the workflow evidence. Run the same comparison locally with two distinct output directories. The checks cover the current host SDK examples. Native window behavior, desktop resolution checks, and guest installation have separate milestone criteria.
 
 ## Build and validate
 

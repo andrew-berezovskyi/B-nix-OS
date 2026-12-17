@@ -47,8 +47,19 @@ jobs:
           python3 tools/qa/desktop-live-test.py target/release/xtask
           cargo run --locked --release -p xtask -- desktop-capture target/bnix/desktop-session
           cargo run --locked --release -p xtask -- installer-preview target/bnix/installer-preview
-      - name: Build and validate the native Rust SDK example
-        run: bash sdk/verify.sh target/bnix/sdk-verification
+      - name: Verify reproducible SDK example artifacts
+        run: |
+          first=$(bash sdk/verify.sh "$(mktemp -d)")
+          second=$(bash sdk/verify.sh "$(mktemp -d)")
+          evidence=target/bnix/sdk-verification
+          mkdir -p "$evidence"
+          cp "$first" "$evidence/first.result.txt"
+          cp "$second" "$evidence/second.result.txt"
+          for report in "$first" "$second"; do
+            (cd "$(dirname "$report")" && sha256sum --strict --check SHA256SUMS)
+          done
+          diff -u "$(dirname "$first")/SHA256SUMS" "$(dirname "$second")/SHA256SUMS" \
+            | tee "$evidence/replay.log"
       - name: Verify inputs and rebuild UEFI image
         run: |
           cargo xtask fetch
