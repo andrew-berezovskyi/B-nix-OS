@@ -1,0 +1,53 @@
+# Native package manifest version 1
+
+This format validates metadata for the experimental M7 package service. Authentication, archive decoding, authorization, installation, updates, and rollback have separate gates. A valid manifest supplies claims, including the requested installation scope. It grants no rights.
+
+## Encoding
+
+Use UTF-8 without a byte-order mark. Lines end in LF, including the final line. Use exactly one ASCII tab between columns. Blank records, extra columns, and unknown fields are rejected. Header fields are mandatory and appear in this order. The example shows a native app and uses a sample digest.
+
+```text
+BNIX-PACKAGE	1
+id	org.bnix.sample
+version	1.2.3
+arch	x86_64
+kind	app
+scope	user
+min-os	2.0.0
+title	Sample
+description	Sample native app
+publisher	B-nix
+category	utilities
+license	Proprietary label
+entry	bin/sample
+icon	-
+file	bin/sample	exec	12	0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+```
+
+IDs and categories are lowercase ASCII tokens of up to 64 bytes. Dotted segments start with a lowercase letter and permit lowercase letters, digits, and hyphens. A segment cannot end in a hyphen. The architecture is explicitly `x86_64`. Package kinds are `app`, `service` and `library`. Requested scopes are `user` and `system`. Trusted deployment policy independently decides whether to grant scope. The minimum OS field records a version for later compatibility checks.
+
+Versions are stable numeric `major.minor.patch` triplets. Components are decimal `u32` values without redundant leading zeroes. Numeric ordering applies. Prereleases, build metadata and version ranges are outside this version of the format.
+
+Titles and publishers allow up to 96 UTF-8 bytes. Descriptions allow 512 bytes. The license field is a descriptive label of up to 96 bytes. The parser does not validate SPDX expressions or the publisher's authority. Text fields are nonempty and exclude control characters and surrounding whitespace.
+
+Apps and services require a relative `entry` path naming a nonempty executable file. Libraries use `-` for entry. An optional `icon` references a nonempty data file or uses `-`.
+
+## Records
+
+After the header, emit zero or more locale records, zero or more dependency records, and one or more file records. Sort each group by its first value in increasing byte order. Duplicate keys and changes to group order are rejected.
+
+| Record | Columns after the record name |
+| --- | --- |
+| `locale` | Language code `en` or `uk`, localized title, localized description |
+| `dep` | Package ID, exact required version |
+| `file` | Relative path, `data` or `exec`, decimal byte length, lowercase SHA-256 hex digest |
+
+Paths have slash-separated components, up to 240 bytes overall and 64 bytes per component. Components allow ASCII letters, digits, periods, hyphens and underscores. Absolute paths, empty components, dot traversal, backslashes, links, specials and file/directory name collisions are rejected. Paths are case-sensitive. The parser rejects self-dependencies. The installer must independently validate real filesystem traversal, object types, capability scope, decompression bounds and payload hashes.
+
+Maximum manifest size is 64 KiB, with 32 dependencies and 128 files. The maximum declared length is 64 MiB per file and 256 MiB overall. SHA-256 fields represent expected file hashes. Future authenticated metadata must cover the original manifest bytes and the archive or its payload as specified by the trust policy. The parser avoids dynamic allocation and iteration yields borrowed data.
+
+Unknown header versions, record types and unsupported values fail closed. Add a new format version when introducing a field that changes validation or execution. This format includes no installation hooks.
+
+## Verification
+
+Using the pinned toolchain, run `cargo test --locked -p bnix-package`, `cargo clippy --locked -p bnix-package --all-targets -- -D warnings` and `cargo build --locked -p bnix-package --target x86_64-unknown-none`. These checks exercise metadata only. Native package installation and the M7 acceptance matrix remain open.
