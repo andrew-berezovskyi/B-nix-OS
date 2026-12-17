@@ -92,6 +92,7 @@ pub enum Error {
     Index(catalog_index::Error),
     IndexDigest,
     Persistence,
+    CheckpointChanged,
 }
 
 pub struct Pending<'a> {
@@ -99,6 +100,14 @@ pub struct Pending<'a> {
     previous: Option<Checkpoint>,
     candidate: Checkpoint,
     prepared_at: u64,
+    snapshot: Snapshot<'a>,
+}
+
+/// A catalog retained after the exact checkpoint was durably activated.
+pub struct Active<'a> {
+    policy: Policy,
+    checkpoint: Checkpoint,
+    checked_at: u64,
     snapshot: Snapshot<'a>,
 }
 
@@ -190,7 +199,7 @@ impl<'a> Pending<'a> {
         self,
         now: u64,
         compare_and_persist: impl FnOnce(Option<Checkpoint>, Checkpoint) -> bool,
-    ) -> Result<Snapshot<'a>, Error> {
+    ) -> Result<Active<'a>, Error> {
         if now < self.prepared_at {
             return Err(Error::ClockRegression);
         }
@@ -198,7 +207,47 @@ impl<'a> Pending<'a> {
         if !compare_and_persist(self.previous, self.candidate) {
             return Err(Error::Persistence);
         }
-        Ok(self.snapshot)
+        Ok(Active {
+            policy: self.policy,
+            checkpoint: self.candidate,
+            checked_at: now,
+            snapshot: self.snapshot,
+        })
+    }
+}
+
+impl Active<'_> {
+    /// This identity lets a service look up the current durable checkpoint.
+    pub const fn checkpoint(&self) -> Checkpoint {
+        self.checkpoint
+    }
+
+    /// Use the catalogue for one operation guarded by the caller's trusted
+    /// serialization of current durable state and UTC time. Results that borrow
+    /// the snapshot, such as sessions and bound plans, cannot leave the callback.
+    ///
+    /// ```compile_fail
+    /// use bnix_package::{catalog_snapshot::Snapshot, catalog_trust::Active};
+    /// fn escape<'a>(active: &mut Active<'a>) -> &'a Snapshot<'a> {
+    ///     let checkpoint = active.checkpoint();
+    ///     active.with_snapshot(checkpoint.issued_at, Some(checkpoint), |snapshot| snapshot).unwrap()
+    /// }
+    /// ```
+    pub fn with_snapshot<T>(
+        &mut self,
+        now: u64,
+        durable: Option<Checkpoint>,
+        use_snapshot: impl for<'s> FnOnce(&'s Snapshot<'s>) -> T,
+    ) -> Result<T, Error> {
+        if now < self.checked_at {
+            return Err(Error::ClockRegression);
+        }
+        self.checked_at = now;
+        if durable != Some(self.checkpoint) {
+            return Err(Error::CheckpointChanged);
+        }
+        self.policy.check_time(self.checkpoint, now)?;
+        Ok(use_snapshot(&self.snapshot))
     }
 }
 
