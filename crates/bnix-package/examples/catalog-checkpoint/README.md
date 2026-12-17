@@ -104,7 +104,31 @@ release in partial coverage can still report unknown. The installed evidence
 is supplied by the caller. A package service must establish that it represents
 the desired installed scope and resolve dependencies before any transaction.
 
-After building the examples, an opt-in local end-to-end check makes an ephemeral external signing key, verifies the signed fixture, and exercises scope, time, tampering, bootstrap/resume, rollback, authenticated offers, local archive verification, and installed-version update reports. Its only generated files are in a fresh temporary directory.
+## Plan dependencies for an exact release
+
+Use `plan` on x86-64 Linux or WSL with the exact package ID and release
+version, target scope and OS version, and complete installed evidence for the
+target. Supply installed files using the same caps and ordering as `updates`.
+The count `0` explicitly supplies an empty installed snapshot.
+
+```sh
+cargo run --locked --offline -p bnix-package --example catalog-checkpoint -- \
+  plan /usr/bin/flock "$CHECKPOINT_DIRECTORY" /usr/bin/openssl \
+  "$REPOSITORY_HEX" stable "$KEY_ID_HEX" public.der \
+  "$UTC_SECONDS" "$MAX_AGE_SECONDS" "$MAX_VALIDITY_SECONDS" \
+  statement.bin repo.index envelope.bin reader 1.0.0 user 1.0.0 0 \
+  stable reader.manifest stable runtime.manifest
+```
+
+Planning requires complete coverage in the signed index and the exact current
+durable checkpoint. The existing resolver and final installed-graph validator
+check the proposed metadata changes together with unchanged packages. The
+report lists dependency-ordered `install`, `keep` and `upgrade` rows for the
+observed catalogue sequence. These rows describe a proposed metadata plan.
+A package service separately verifies payloads, checks authorization and
+applies any transaction.
+
+After building the examples, an opt-in local end-to-end check makes an ephemeral external signing key, verifies the signed fixture, and exercises scope, time, tampering, bootstrap/resume, rollback, authenticated offers, local archive verification, and installed-version update reports, and dependency plans. Its only generated files are in a fresh temporary directory.
 
 ```sh
 cargo build --locked --offline -p bnix-package --example catalog-checkpoint --example catalog-envelope

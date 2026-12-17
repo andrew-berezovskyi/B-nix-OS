@@ -12,6 +12,7 @@ mod archive_check;
 #[path = "../support/catalog_crypto.rs"]
 mod crypto;
 mod local_input;
+mod plan;
 mod provider;
 mod updates;
 use provider::{Store, read_checkpoint};
@@ -28,6 +29,7 @@ pub(super) fn run() -> Result<()> {
         let command = match mode.to_str() {
             Some("activate") => Some(activation::Command::Activate),
             Some("updates") => Some(activation::Command::Updates),
+            Some("plan") => Some(activation::Command::Plan),
             Some("offer") => Some(activation::Command::Offer),
             Some("verify-archive") => Some(activation::Command::VerifyArchive),
             _ => None,
