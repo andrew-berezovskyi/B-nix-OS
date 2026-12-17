@@ -178,7 +178,7 @@ fn panel(
             "The fixture plan is ready. No installation was performed.",
         ),
         Some(Final::Cancelled) => ("Setup cancelled", "The preview discarded the fixture plan."),
-        Some(Final::Live) => (
+        Some(Final::Live(_)) => (
             "Live Mode selected",
             "Live Mode leaves the installation plan empty.",
         ),

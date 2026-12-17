@@ -146,12 +146,46 @@ fn live_from_a_previous_target_path_never_has_a_plan() {
         Err(Error::ManualUnsupported)
     );
     model.apply(Event::ChooseMode(Mode::Live)).unwrap();
-    assert_eq!(model.final_state(), Some(Final::Live));
+    assert_eq!(
+        model.final_state(),
+        Some(Final::Live(LivePreferences {
+            locale: Locale::English,
+            keyboard: Keyboard::Us,
+        }))
+    );
     assert_eq!(model.fixture(), None);
+    assert_eq!(model.components(), None);
     assert_eq!(model.plan(), None);
     assert_eq!(
         model.apply(Event::ApproveFixture(fixture())),
         Err(Error::WrongScreen)
+    );
+}
+
+#[test]
+fn live_request_uses_the_latest_language_and_keyboard_choices() {
+    let mut model = Model::new();
+    to_mode(&mut model);
+    for event in [
+        Event::Back,
+        Event::Back,
+        Event::ChooseLocale(Locale::Ukrainian),
+        Event::ChooseKeyboard(Keyboard::Ukrainian),
+        Event::ChooseMode(Mode::Live),
+    ] {
+        model.apply(event).unwrap();
+    }
+    assert_eq!(
+        model.final_state(),
+        Some(Final::Live(LivePreferences {
+            locale: Locale::Ukrainian,
+            keyboard: Keyboard::Ukrainian,
+        }))
+    );
+    assert_eq!(model.execution_status(), None);
+    assert_eq!(
+        execution::Coordinator::begin(model, core::num::NonZeroU128::MIN).err(),
+        Some(execution::Error::NoApproval)
     );
 }
 

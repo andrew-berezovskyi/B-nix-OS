@@ -140,8 +140,15 @@ pub enum ExecutionStatus {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LivePreferences {
+    pub locale: Locale,
+    pub keyboard: Keyboard,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Final {
-    Live,
+    /// Preferences for a session request. The session service owns startup.
+    Live(LivePreferences),
     Cancelled,
     PlanReady,
 }
@@ -249,8 +256,12 @@ impl<'a> Model<'a> {
                 Screen::Mode
             }
             (Screen::Mode, ChooseMode(Mode::Live)) => {
-                self.fixture = None;
-                self.final_state = Some(Final::Live);
+                let preferences = LivePreferences {
+                    locale: self.locale.ok_or(Error::IncompletePlan)?,
+                    keyboard: self.keyboard.ok_or(Error::IncompletePlan)?,
+                };
+                *self = Self::new();
+                self.final_state = Some(Final::Live(preferences));
                 Screen::Final
             }
             (Screen::Mode, ChooseMode(Mode::Manual)) => return Err(Error::ManualUnsupported),
