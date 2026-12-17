@@ -96,12 +96,11 @@ pub struct PointerTarget {
     pub y: i32,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy)]
 pub(crate) struct PointerCapture {
     pub(crate) window: WindowId,
     pub(crate) press: (u32, u32),
     pub(crate) bounds: Rect,
-    serial: u64,
 }
 
 pub struct WindowStack {
@@ -114,7 +113,6 @@ pub struct WindowStack {
     next_resize: u64,
     focused: Option<WindowId>,
     capture: Option<PointerCapture>,
-    next_capture: u64,
     damage: Damage,
 }
 
@@ -143,7 +141,6 @@ impl WindowStack {
             next_resize: 1,
             focused: None,
             capture: None,
-            next_capture: 1,
             damage: Damage::new(output),
         }
     }
@@ -605,13 +602,10 @@ impl WindowStack {
         if self.hit_test(press.0, press.1) != Some(window) || self.modal_child(window).is_some() {
             return Err(StackError::NotPointerTarget);
         }
-        let serial = self.next_capture;
-        self.next_capture = serial.checked_add(1).ok_or(StackError::IdentityExhausted)?;
         self.capture = Some(PointerCapture {
             window,
             press,
             bounds: self.windows[self.index(window)?].bounds,
-            serial,
         });
         Ok(())
     }

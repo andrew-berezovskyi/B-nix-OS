@@ -5,7 +5,7 @@ use crate::{
     Rect,
     desktop_art::CursorShape,
     scale::Point,
-    window_stack::{ClientId, PointerCapture, WindowId, WindowStack},
+    window_stack::{ClientId, WindowId, WindowStack},
 };
 
 const RESIZE_EDGE: u32 = 8;
@@ -48,41 +48,24 @@ pub struct ClientHint {
     pub shape: ClientShape,
 }
 
-/// Cursor state from one exact compositor-observed press and its live capture.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CapturedDrag {
-    capture: PointerCapture,
-    shape: CursorShape,
-}
-
-impl CapturedDrag {
-    /// Begin a move/resize cursor override after the compositor has captured
-    /// the press. Content and titlebar button presses cannot start an override.
-    pub fn from_capture(stack: &WindowStack, decoration: Decoration) -> Option<Self> {
-        let capture = stack.pointer_capture()?;
-        if capture.window != decoration.window {
-            return None;
-        }
-        let point = local(capture.bounds, capture.press)?;
-        let shape = decoration_shape(capture.bounds, point, decoration)?;
-        (shape != CursorShape::Arrow).then_some(Self { capture, shape })
-    }
-}
-
-/// Resolve the drag override, topmost window's decoration and owned content
-/// in that order. The caller handles shell chrome and activation separately.
+/// Resolve a live capture's press, topmost window decoration and owned
+/// content in that order. The compositor supplies current decoration from
+/// this stack. When it cannot classify the hovered window, use the arrow.
+/// The caller handles shell chrome and activation separately.
 pub fn resolve(
     stack: &WindowStack,
     position: (i32, i32),
     decoration: Option<Decoration>,
     hint: Option<ClientHint>,
-    drag: Option<CapturedDrag>,
 ) -> CursorShape {
     let capture = stack.pointer_capture();
-    if let Some(drag) = drag
-        && capture == Some(drag.capture)
+    if let Some(capture) = capture
+        && let Some(decoration) =
+            decoration.filter(|decoration| decoration.window == capture.window)
+        && let Some(point) = local(capture.bounds, capture.press)
+        && let Some(shape) = decoration_shape(capture.bounds, point, decoration)
     {
-        return drag.shape;
+        return shape;
     }
     let (Ok(x), Ok(y)) = (u32::try_from(position.0), u32::try_from(position.1)) else {
         return CursorShape::Arrow;
@@ -96,8 +79,10 @@ pub fn resolve(
     if stack.focus_target(hit) != Ok(hit) {
         return CursorShape::NotAllowed;
     }
-    if let Some(decoration) = decoration.filter(|decoration| decoration.window == hit)
-        && let Some(window) = stack.windows().iter().find(|window| window.id == hit)
+    let Some(decoration) = decoration.filter(|decoration| decoration.window == hit) else {
+        return CursorShape::Arrow;
+    };
+    if let Some(window) = stack.windows().iter().find(|window| window.id == hit)
         && let Some(point) = local(window.bounds, (x, y))
         && let Some(shape) = decoration_shape(window.bounds, point, decoration)
     {

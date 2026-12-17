@@ -34,15 +34,8 @@ fn trusted_titlebar_and_exclusive_edges_override_matching_client_hints() {
         shape: ClientShape::Text,
     });
     let settings = decoration(window);
-    let at = |local: (i32, i32)| {
-        resolve(
-            &stack,
-            (local.0 + 20, local.1 + 30),
-            Some(settings),
-            hint,
-            None,
-        )
-    };
+    let at =
+        |local: (i32, i32)| resolve(&stack, (local.0 + 20, local.1 + 30), Some(settings), hint);
     for (point, shape) in [
         ((0, 0), CursorShape::ResizeDiagonalNwSe),
         ((0, 129), CursorShape::ResizeDiagonalNeSw),
@@ -72,7 +65,7 @@ fn trusted_titlebar_and_exclusive_edges_override_matching_client_hints() {
         },
     ] {
         assert_eq!(
-            resolve(&stack, (21, 90), Some(settings), hint, None),
+            resolve(&stack, (21, 90), Some(settings), hint),
             CursorShape::Text
         );
     }
@@ -81,7 +74,7 @@ fn trusted_titlebar_and_exclusive_edges_override_matching_client_hints() {
         ..settings
     };
     assert_eq!(
-        resolve(&stack, (23, 38), Some(mirrored), hint, None),
+        resolve(&stack, (23, 38), Some(mirrored), hint),
         CursorShape::Arrow
     );
 }
@@ -101,11 +94,19 @@ fn only_live_hovered_owner_content_controls_its_cursor_and_modals_block_parents(
         shape: ClientShape::Link,
     };
     assert_eq!(
-        resolve(&stack, (0, 80), Some(decoration(parent)), Some(hint), None),
+        resolve(&stack, (0, 80), Some(decoration(parent)), Some(hint)),
         CursorShape::Link
     );
     assert_eq!(
-        resolve(&stack, (120, 80), Some(decoration(other)), Some(hint), None),
+        resolve(&stack, (120, 80), Some(decoration(other)), Some(hint)),
+        CursorShape::Arrow
+    );
+    assert_eq!(
+        resolve(&stack, (0, 80), None, Some(hint)),
+        CursorShape::Arrow
+    );
+    assert_eq!(
+        resolve(&stack, (0, 80), Some(decoration(other)), Some(hint)),
         CursorShape::Arrow
     );
     let forged = ClientHint {
@@ -113,17 +114,11 @@ fn only_live_hovered_owner_content_controls_its_cursor_and_modals_block_parents(
         ..hint
     };
     assert_eq!(
-        resolve(
-            &stack,
-            (120, 80),
-            Some(decoration(other)),
-            Some(forged),
-            None
-        ),
+        resolve(&stack, (120, 80), Some(decoration(other)), Some(forged),),
         CursorShape::Arrow
     );
     assert_eq!(
-        resolve(&stack, (-1, 80), None, Some(hint), None),
+        resolve(&stack, (-1, 80), None, Some(hint)),
         CursorShape::Arrow
     );
 
@@ -131,7 +126,7 @@ fn only_live_hovered_owner_content_controls_its_cursor_and_modals_block_parents(
         .insert_modal(owner, parent, bounds(40, 45, 80, 70))
         .unwrap();
     assert_eq!(
-        resolve(&stack, (0, 80), Some(decoration(parent)), Some(hint), None),
+        resolve(&stack, (0, 80), Some(decoration(parent)), Some(hint)),
         CursorShape::NotAllowed
     );
     let modal_hint = ClientHint {
@@ -139,47 +134,65 @@ fn only_live_hovered_owner_content_controls_its_cursor_and_modals_block_parents(
         ..hint
     };
     assert_eq!(
-        resolve(&stack, (60, 95), None, Some(modal_hint), None),
+        resolve(&stack, (60, 95), Some(decoration(modal)), Some(modal_hint)),
         CursorShape::Link
     );
     stack.disconnect_client(owner).unwrap();
     assert_eq!(
-        resolve(&stack, (60, 95), None, Some(modal_hint), None),
+        resolve(&stack, (60, 95), Some(decoration(modal)), Some(modal_hint)),
         CursorShape::Arrow
     );
 }
 
 #[test]
-fn captured_resize_uses_press_geometry_and_expires_on_release_or_replacement() {
+fn capture_uses_press_geometry_and_current_resize_policy() {
     let mut stack = stack();
     let owner = stack.connect_client().unwrap();
     let window = stack.insert_owned(owner, bounds(20, 30, 200, 130)).unwrap();
     let settings = decoration(window);
     stack.capture_pointer(owner, window, (219, 159)).unwrap();
     stack.move_to(window, 30, 40).unwrap();
-    let drag = CapturedDrag::from_capture(&stack, settings).unwrap();
     assert_eq!(
-        resolve(&stack, (-1, -1), Some(settings), None, Some(drag)),
+        resolve(&stack, (-1, -1), Some(settings), None),
         CursorShape::ResizeDiagonalNwSe
     );
 
+    for changed in [
+        Decoration {
+            resizable: false,
+            ..settings
+        },
+        Decoration {
+            mode: Mode::Maximized,
+            ..settings
+        },
+        Decoration {
+            mode: Mode::SnapRight,
+            ..settings
+        },
+    ] {
+        assert_eq!(
+            resolve(&stack, (-1, -1), Some(changed), None),
+            CursorShape::Arrow
+        );
+    }
+    assert_eq!(resolve(&stack, (-1, -1), None, None), CursorShape::Arrow);
+
     stack.release_pointer(owner, window).unwrap();
     assert_eq!(
-        resolve(&stack, (-1, -1), Some(settings), None, Some(drag)),
+        resolve(&stack, (-1, -1), Some(settings), None),
         CursorShape::Arrow
     );
     stack.capture_pointer(owner, window, (110, 90)).unwrap();
-    assert_eq!(CapturedDrag::from_capture(&stack, settings), None);
     assert_eq!(
-        resolve(&stack, (-1, -1), Some(settings), None, Some(drag)),
+        resolve(&stack, (-1, -1), Some(settings), None),
         CursorShape::Arrow
     );
     stack.release_pointer(owner, window).unwrap();
 
     stack.capture_pointer(owner, window, (100, 55)).unwrap();
-    let moving = CapturedDrag::from_capture(&stack, settings).unwrap();
     assert_eq!(
-        resolve(&stack, (-1, -1), None, None, Some(moving)),
+        resolve(&stack, (-1, -1), Some(settings), None),
         CursorShape::Move
     );
     stack
@@ -190,7 +203,44 @@ fn captured_resize_uses_press_geometry_and_expires_on_release_or_replacement() {
         Err(StackError::NoCapture)
     );
     assert_eq!(
-        resolve(&stack, (-1, -1), None, None, Some(moving)),
+        resolve(&stack, (-1, -1), Some(settings), None),
         CursorShape::Arrow
+    );
+}
+
+#[test]
+fn identical_stacks_derive_drag_from_their_own_current_decoration() {
+    let setup = || {
+        let mut stack = stack();
+        let owner = stack.connect_client().unwrap();
+        let window = stack.insert_owned(owner, bounds(20, 30, 200, 130)).unwrap();
+        stack.capture_pointer(owner, window, (100, 44)).unwrap();
+        (stack, window)
+    };
+    let (first, first_id) = setup();
+    let (second, second_id) = setup();
+    assert_eq!(first_id, second_id);
+    let right = decoration(first_id);
+    let left = Decoration {
+        side: Side::Left,
+        ..decoration(second_id)
+    };
+
+    assert_eq!(
+        resolve(&first, (500, 500), Some(right), None),
+        CursorShape::Move
+    );
+    assert_eq!(
+        resolve(&second, (500, 500), Some(left), None),
+        CursorShape::Arrow
+    );
+    assert_eq!(resolve(&second, (500, 500), None, None), CursorShape::Arrow);
+    assert_eq!(
+        resolve(&first, (500, 500), Some(left), None),
+        CursorShape::Arrow
+    );
+    assert_eq!(
+        resolve(&first, (500, 500), Some(right), None),
+        CursorShape::Move
     );
 }
