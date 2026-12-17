@@ -6,6 +6,7 @@ use bnix_render::{
     presentation::{OutputBuffer, OutputFormat},
     scale::Point,
     scene::{Layer, shell},
+    thumbnail::{Access, Tile},
     window_chrome::{self, TITLEBAR_HEIGHT, Titlebar},
     window_stack::Window,
 };
@@ -17,7 +18,8 @@ use bnix_ui_theme::{
 };
 
 use super::{
-    APP_HEIGHT, APP_WIDTH, App, Command, HEIGHT, Overlay, Session, Target, WIDTH, app_from_id,
+    APP_COUNT, APP_HEIGHT, APP_WIDTH, App, Command, HEIGHT, Overlay, Session, Target, WIDTH,
+    app_from_id,
     arrangement::{compact_fit, workspace_tab},
     failure,
 };
@@ -310,7 +312,7 @@ impl Renderer {
         }
         session.overlay_map.clear();
         if let Some(overlay) = session.overlay {
-            draw_overlay(&mut ui, session, overlay)?;
+            draw_overlay(&mut ui, session, overlay, &layers)?;
         } else if let Some(notice) = session.notice_toast() {
             let bounds = super::notices::TOAST_BOUNDS;
             ui.painter
@@ -712,13 +714,107 @@ impl Ui<'_, '_> {
 pub(super) fn overlay_rect(overlay: Overlay) -> Rect {
     match overlay {
         Overlay::Launcher => rect(16, 49, 408, 424),
-        Overlay::Controls => rect(862, 49, 402, 472),
+        Overlay::Controls => rect(862, 49, 402, 500),
+        Overlay::Overview => rect(170, 58, 940, 584),
         Overlay::Notifications => rect(862, 49, 402, 376),
         Overlay::Welcome | Overlay::Lock => rect(396, 101, 488, 476),
     }
 }
 
-fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) -> crate::Result {
+fn overview_title(uk: bool) -> &'static str {
+    if uk {
+        "\u{41e}\u{433}\u{43b}\u{44f}\u{434} \u{432}\u{456}\u{43a}\u{43e}\u{43d}"
+    } else {
+        "Window Overview"
+    }
+}
+
+fn draw_overview(
+    ui: &mut Ui<'_, '_>,
+    session: &mut Session,
+    clip: Rect,
+    layers: &[Layer<'_>],
+) -> crate::Result {
+    const COLUMNS: usize = 3;
+    const _: () = assert!(APP_COUNT <= COLUMNS * 3);
+
+    let theme = ui.theme();
+    let workspace = session.workspaces.active();
+    let stack = session.scene.windows();
+    let focused = stack.focused();
+    let cards = session
+        .workspaces
+        .overview(stack, workspace)
+        .map_err(failure)?
+        .rev()
+        .filter(|window| window.visible);
+    for (index, window) in cards.enumerate() {
+        let app = App::ALL
+            .into_iter()
+            .find(|app| session.windows[app.offset()].is_some_and(|entry| entry.id == window.id))
+            .expect("only host application windows");
+        let x = (index % COLUMNS) as u32 * 304;
+        let y = 46 + (index / COLUMNS) as u32 * 170;
+        let bounds = ui.bounds(x, y, 292, 158);
+        let action = Command::ActivateOverview(workspace, window.id);
+        let is_active = focused == Some(window.id);
+        ui.painter.control(
+            Control::Button { primary: is_active },
+            bounds,
+            theme,
+            Interaction::Rest,
+            session.overlay_focus == Some(action),
+        );
+        ui.text(
+            app.title(session.uk),
+            x + 10,
+            y + 7,
+            bounds.width - 20,
+            tokens::BUTTON,
+            if is_active {
+                theme.accent.foreground
+            } else {
+                theme.text
+            },
+        )?;
+        let thumbnail = ui.bounds(x + 8, y + 32, bounds.width - 16, 118);
+        let tile =
+            Tile::new(workspace, window.id, thumbnail, rgb(theme.background)).map_err(failure)?;
+        // The host session creates and owns all of these current frames.
+        tile.paint(
+            ui.painter.surface,
+            &session.workspaces,
+            stack,
+            Access::Allowed,
+            clip,
+            |id| {
+                layers
+                    .iter()
+                    .find(|layer| layer.window == id)
+                    .map(|layer| layer.surface)
+            },
+        );
+        session.overlay_map.push(Target { bounds, action });
+    }
+    if session.overlay_map.is_empty() {
+        ui.text(
+            if session.uk {
+                "\u{41d}\u{435}\u{43c}\u{430}\u{454} \u{432}\u{456}\u{434}\u{43a}\u{440}\u{438}\u{442}\u{438}\u{445} \u{432}\u{456}\u{43a}\u{43e}\u{43d}"
+            } else {
+                "No visible windows on this desktop"
+            },
+            0, 49, clip.width - 40, tokens::BODY, theme.secondary_text,
+        )?;
+    }
+    Ok(())
+}
+
+fn draw_overlay(
+    ui: &mut Ui<'_, '_>,
+    session: &mut Session,
+    overlay: Overlay,
+    layers: &[Layer<'_>],
+) -> crate::Result {
     let theme = ui.theme();
     let bounds = overlay_rect(overlay);
     let uk = session.uk;
@@ -763,6 +859,7 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
             "Control Center",
             "\u{426}\u{435}\u{43d}\u{442}\u{440} \u{43a}\u{435}\u{440}\u{443}\u{432}\u{430}\u{43d}\u{43d}\u{44f}",
         ),
+        Overlay::Overview => overview_title(uk),
         Overlay::Notifications => local(
             "Notification Center",
             "\u{426}\u{435}\u{43d}\u{442}\u{440} \u{441}\u{43f}\u{43e}\u{432}\u{456}\u{449}\u{435}\u{43d}\u{44c}",
@@ -973,7 +1070,16 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                     false,
                 )?;
             }
+            button(
+                ui,
+                &mut session.overlay_map,
+                overview_title(uk),
+                429,
+                Command::Overlay(Overlay::Overview),
+                false,
+            )?;
         }
+        Overlay::Overview => draw_overview(ui, session, bounds, layers)?,
         Overlay::Notifications => {
             button(
                 ui,
@@ -1210,6 +1316,163 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overview_paints_current_frames_and_activates_exact_mouse_and_keyboard_targets()
+    -> crate::Result {
+        use super::super::Event;
+
+        let mut renderer = Renderer::new()?;
+        let mut session = Session::new(Mode::Dark, false)?;
+        session.launch(App::Files)?;
+        session.launch(App::Editor)?;
+        let workspace = session.workspaces.active();
+        let files = session.windows[App::Files.offset()].unwrap().id;
+        let editor = session.windows[App::Editor.offset()].unwrap().id;
+        let activate_files = Command::ActivateOverview(workspace, files);
+        let activate_editor = Command::ActivateOverview(workspace, editor);
+
+        session.event(Event::Controls)?;
+        renderer.frame(&mut session)?;
+        session.event(Event::UpKey)?;
+        assert_eq!(
+            session.overlay_focus,
+            Some(Command::Overlay(Overlay::Overview))
+        );
+        session.event(Event::Enter)?;
+        let frame = renderer.frame(&mut session)?;
+        assert_eq!(session.overlay_map[0].action, activate_editor);
+        assert_eq!(session.overlay_map[1].action, activate_files);
+        for (index, color) in [
+            session.mode.theme().secondary_background,
+            session.mode.theme().elevated,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bounds = session.overlay_map[index].bounds;
+            let x = bounds.x as usize + bounds.width as usize / 2;
+            let y = bounds.y as usize + 35;
+            let offset = (y * WIDTH as usize + x) * 4;
+            let [r, g, b] = rgb(color);
+            assert_eq!(frame[offset..offset + 4], [r, g, b, 255]);
+        }
+        session.event(Event::DownKey)?;
+        session.event(Event::DownKey)?;
+        assert_eq!(session.overlay_focus, Some(activate_files));
+        session.event(Event::Enter)?;
+        assert_eq!(session.overlay, None);
+        assert_eq!(session.scene.windows().focused(), Some(files));
+
+        session.event(Event::Controls)?;
+        renderer.frame(&mut session)?;
+        let open = session
+            .overlay_map
+            .iter()
+            .find(|target| target.action == Command::Overlay(Overlay::Overview))
+            .unwrap()
+            .bounds;
+        session.event(Event::Down(open.x as u32 + 2, open.y as u32 + 2))?;
+        renderer.frame(&mut session)?;
+        let click = session
+            .overlay_map
+            .iter()
+            .find(|target| target.action == activate_editor)
+            .unwrap()
+            .bounds;
+        session.event(Event::Down(click.x as u32 + 2, click.y as u32 + 2))?;
+        assert_eq!(session.scene.windows().focused(), Some(editor));
+        assert!(session.overlay_map.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn overview_discards_stale_cards_and_clears_pixels_when_covered() -> crate::Result {
+        use super::super::Event;
+
+        let mut renderer = Renderer::new()?;
+        let mut session = Session::new(Mode::Dark, false)?;
+        let first = session.workspaces.active();
+        let second = session.workspaces.ids().nth(1).unwrap();
+        session.select_workspace(second)?;
+        session.launch(App::Monitor)?;
+        session.select_workspace(first)?;
+        session.launch(App::Files)?;
+        session.launch(App::Editor)?;
+        session.launch(App::Terminal)?;
+        session.minimize(App::Terminal)?;
+        let editor = session.windows[App::Editor.offset()].unwrap().id;
+        let files = session.windows[App::Files.offset()].unwrap().id;
+        let activate_editor = Command::ActivateOverview(first, editor);
+        session.event(Event::Controls)?;
+        session.command(Command::Overlay(Overlay::Overview))?;
+        renderer.frame(&mut session)?;
+        assert_eq!(session.overlay_map.len(), 2);
+        let stale = session.overlay_map[0];
+        assert_eq!(stale.action, activate_editor);
+
+        session.event(Event::DownKey)?;
+        session.minimize(App::Editor)?;
+        session.event(Event::Enter)?;
+        session.event(Event::Down(
+            stale.bounds.x as u32 + 2,
+            stale.bounds.y as u32 + 2,
+        ))?;
+        assert_eq!(session.overlay, Some(Overlay::Overview));
+        assert_eq!(session.scene.windows().focused(), Some(files));
+        assert!(session.windows[App::Editor.offset()].unwrap().minimized);
+
+        renderer.frame(&mut session)?;
+        assert_eq!(session.overlay_map.len(), 1);
+        assert_eq!(
+            session.overlay_map[0].action,
+            Command::ActivateOverview(first, files)
+        );
+        // A stand-alone render of the same state proves the old card area
+        // was repainted after the overlay was removed.
+        session.event(Event::Escape)?;
+        let mut fresh = Renderer::new()?;
+        assert_eq!(renderer.frame(&mut session)?, fresh.frame(&mut session)?);
+
+        session.scene.windows().close(editor).map_err(failure)?;
+        session.windows[App::Editor.offset()] = None;
+        session.workspaces.prune_closed(session.scene.windows());
+        session.launch(App::Editor)?;
+        let replacement = session.windows[App::Editor.offset()].unwrap().id;
+        assert_ne!(replacement, editor);
+        session.scene.windows().focus(files).map_err(failure)?;
+        session.event(Event::Controls)?;
+        session.command(Command::Overlay(Overlay::Overview))?;
+        renderer.frame(&mut session)?;
+        session.command(activate_editor)?;
+        assert_eq!(session.overlay, Some(Overlay::Overview));
+        assert_eq!(session.scene.windows().focused(), Some(files));
+        assert!(
+            session
+                .overlay_map
+                .iter()
+                .any(|target| { target.action == Command::ActivateOverview(first, replacement) })
+        );
+        session.event(Event::Escape)?;
+
+        for overlay in [Overlay::Lock, Overlay::Welcome] {
+            session.event(Event::Controls)?;
+            session.command(Command::Overlay(Overlay::Overview))?;
+            renderer.frame(&mut session)?;
+            session.command(Command::Overlay(overlay))?;
+            session.command(Command::Overlay(Overlay::Overview))?;
+            session.command(Command::ActivateOverview(first, files))?;
+            assert_eq!(session.overlay, Some(overlay));
+            assert!(session.overlay_map.is_empty());
+            assert_eq!(renderer.frame(&mut session)?, fresh.frame(&mut session)?);
+            assert!(session.overlay_map.iter().all(|target| !matches!(
+                target.action,
+                Command::ActivateOverview(..) | Command::Overlay(Overlay::Overview)
+            )));
+            session.command(Command::Dismiss)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dock_paint_and_click_share_pinned_identity_and_running_state() -> crate::Result {
         use super::super::Event;
 
@@ -1294,10 +1557,17 @@ mod tests {
             for overlay in [
                 Overlay::Launcher,
                 Overlay::Controls,
+                Overlay::Overview,
                 Overlay::Notifications,
                 Overlay::Welcome,
                 Overlay::Lock,
             ] {
+                if overlay == Overlay::Overview {
+                    for session in [&mut english, &mut ukrainian] {
+                        session.launch(App::Files)?;
+                        session.event(super::super::Event::Controls)?;
+                    }
+                }
                 english.command(Command::Overlay(overlay))?;
                 ukrainian.command(Command::Overlay(overlay))?;
                 let bounds = overlay_rect(overlay);
@@ -1306,7 +1576,13 @@ mod tests {
                 let expected = renderer.frame(&mut english)?;
                 let title_pixels = pixels(expected, heading);
                 let panel_pixels = pixels(expected, panel);
+                let caption = rect(200, 129, 260, 24);
+                let caption_pixels =
+                    (overlay == Overlay::Overview).then(|| pixels(expected, caption));
                 let actual = renderer.frame(&mut ukrainian)?;
+                if let Some(caption_pixels) = caption_pixels {
+                    assert_ne!(caption_pixels, pixels(actual, caption));
+                }
                 assert!(title_pixels != pixels(actual, heading), "{overlay:?}");
                 assert!(panel_pixels != pixels(actual, panel), "{overlay:?}");
                 assert!(
