@@ -1,4 +1,9 @@
-use std::{env, ffi::OsString, path::Path};
+use std::{
+    env,
+    ffi::OsString,
+    io::{self, Write as _},
+    path::Path,
+};
 
 use bnix_package::{
     Architecture, Dependency, MAX_BYTES, Manifest, Scope as InstallScope, Version,
@@ -20,6 +25,7 @@ const ARCHIVE_USAGE: &str = "usage: catalog-checkpoint verify-archive FLOCK DIRE
 const UPDATES_USAGE: &str = "usage: catalog-checkpoint updates FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE user|system OS_VERSION INSTALLED_COUNT INSTALLED_MANIFEST... [RELEASE_CHANNEL MANIFEST]...";
 const PLAN_USAGE: &str = "usage: catalog-checkpoint plan FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE PACKAGE_ID RELEASE_VERSION user|system OS_VERSION INSTALLED_COUNT INSTALLED_MANIFEST... [RELEASE_CHANNEL MANIFEST]...";
 const VERIFY_PLAN_USAGE: &str = "usage: catalog-checkpoint verify-plan FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE PACKAGE_ID RELEASE_VERSION user|system OS_VERSION INSTALLED_COUNT ARCHIVE_COUNT INSTALLED_MANIFEST... [ARCHIVE_ID ARCHIVE_VERSION ARCHIVE_PATH]... [RELEASE_CHANNEL MANIFEST]...";
+const EXPORT_PLAN_ENTRY_USAGE: &str = "usage: catalog-checkpoint export-plan-entry FLOCK DIRECTORY OPENSSL REPOSITORY_HEX CHANNEL KEY_ID_HEX PUBLIC_DER UTC MAX_AGE MAX_VALIDITY STATEMENT INDEX ENVELOPE PACKAGE_ID RELEASE_VERSION user|system OS_VERSION INSTALLED_COUNT ARCHIVE_COUNT INSTALLED_MANIFEST... [ARCHIVE_ID ARCHIVE_VERSION ARCHIVE_PATH]... [RELEASE_CHANNEL MANIFEST]...";
 const MAX_RELEASES: usize = 128;
 pub(super) const MAX_ARGUMENTS: usize =
     1 + 19 + updates::MAX_INSTALLED + 3 * plan_archives::MAX_ARCHIVES + 2 * MAX_RELEASES;
@@ -27,6 +33,7 @@ pub(super) const MAX_ARGUMENTS: usize =
 #[derive(Clone, Copy)]
 pub(super) enum Command {
     Activate,
+    ExportPlanEntry,
     Offer,
     Plan,
     Updates,
@@ -60,6 +67,7 @@ enum Operation<'a> {
 pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
     let usage = match command {
         Command::Activate => ACTIVATE_USAGE,
+        Command::ExportPlanEntry => EXPORT_PLAN_ENTRY_USAGE,
         Command::Offer => OFFER_USAGE,
         Command::Plan => PLAN_USAGE,
         Command::Updates => UPDATES_USAGE,
@@ -159,7 +167,7 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
             )
         }
         (
-            Command::VerifyPlan,
+            Command::VerifyPlan | Command::ExportPlanEntry,
             [
                 statement,
                 index,
@@ -357,14 +365,21 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
                         target,
                         scope.channel,
                         match &plan_archives {
-                            Some(archives) => plan::Mode::Verify { archives, openssl },
+                            Some(archives) => plan::Mode::Verify {
+                                archives,
+                                openssl,
+                                export_entry: matches!(command, Command::ExportPlanEntry),
+                            },
                             None => plan::Mode::Metadata,
                         },
                     ),
                     Operation::Updates { target, .. } => {
                         updates::report(snapshot, &installed, target, scope.channel)
+                            .map(plan::Output::Report)
                     }
-                    Operation::Offer { id, target } => browse(snapshot, id, target, scope.channel),
+                    Operation::Offer { id, target } => {
+                        browse(snapshot, id, target, scope.channel).map(plan::Output::Report)
+                    }
                     Operation::VerifyArchive {
                         release, target, ..
                     } => archive_check::verify(
@@ -374,12 +389,24 @@ pub(super) fn run(args: &[OsString], command: Command) -> Result<()> {
                         scope.channel,
                         archive.as_ref().ok_or("missing archive")?,
                         openssl,
-                    ),
+                    )
+                    .map(plan::Output::Report),
                     Operation::Activate(_) => unreachable!(),
                 })
                 .map_err(|error| format!("catalogue query rejected: {error:?}"))?
         })??;
-        println!("Catalogue sequence {}: {output}", checkpoint.sequence);
+        let mut stdout = io::stdout().lock();
+        match output {
+            plan::Output::Report(report) => {
+                writeln!(
+                    stdout,
+                    "Catalogue sequence {}: {report}",
+                    checkpoint.sequence
+                )?;
+            }
+            plan::Output::Entry(bytes) => stdout.write_all(&bytes)?,
+        }
+        stdout.flush()?;
         return Ok(());
     }
     let mut persistence = None;

@@ -234,10 +234,10 @@ def main():
 
         def verify_plan(*installed, archives=both_archives, os_version="1.0.0",
                         signed_files=plan_signed, index_path=plan_index,
-                        releases=plan_releases, expected=None):
+                        releases=plan_releases, expected=None, mode="verify-plan"):
             statement, envelope = signed_files
             result = subprocess.run(
-                [tool, "verify-plan", flock, store, openssl, repo.hex(), "stable",
+                [tool, mode, flock, store, openssl, repo.hex(), "stable",
                  key_id.hex(), public, "105", "30", "30", statement, index_path, envelope,
                  "reader", "1.0.0", "user", os_version, str(len(installed)), str(len(archives)),
                  *installed, *(value for archive in archives for value in archive), *releases],
@@ -403,6 +403,12 @@ def main():
             "\nkeep runtime 1.0.0 (stable)\nupgrade reader 1.0.0 (stable)",
         ], verified_plans
         verify_plan(archives=(reader_tuple,), expected="missing archive for runtime")
+        verify_plan(mode="export-plan-entry", archives=(reader_tuple,),
+                    expected="missing archive for runtime")
+        verify_plan(mode="export-plan-entry", expected="no new executable entry for its root release")
+        plan_runtime_package.write_bytes(plan_runtime_bytes[:-1] + bytes([plan_runtime_bytes[-1] ^ 1]))
+        verify_plan(mode="export-plan-entry", expected='Digest { path: "lib/runtime" }')
+        plan_runtime_package.write_bytes(plan_runtime_bytes)
         verify_plan(plan_root, runtime, expected="outside the install and upgrade steps")
         verify_plan(archives=(reader_tuple, reader_tuple), expected="strictly increasing")
         verify_plan(archives=(("reader", "1.0.0", plan_runtime_package),

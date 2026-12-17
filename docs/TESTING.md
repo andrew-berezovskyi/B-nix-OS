@@ -346,6 +346,8 @@ and post-install persistence need their own verification.
 
 `bash sdk/rust-cli/stage.sh` builds a static x86-64 ELF and stages a validated package manifest. `cargo xtask sdk-cli-smoke ELF NEW_EVIDENCE_DIR` runs the sample in a private initramfs with the normal kernel under OVMF on `qemu64` and `max`. It checks exact sample output, a native zero exit and restored frames, and leaves the normal image intact. See [the SDK instructions](../sdk/README.md#run-the-cli-sample-in-an-isolated-guest) for the build order and installation boundary.
 
+CI supplies this ELF using the signed catalogue fixture's `export-plan-entry` command. The exporter copies the exact verified root executable from the borrowed plan after every required archive passes. The host fixture then compares that executable against the staged build and publishes it without replacing an existing output. It also checks that a changed payload or a kept release produces no executable output.
+
 `cargo xtask sdk-ui-smoke ELF NEW_EVIDENCE_DIR` uses the same two QEMU
 profiles with the freestanding UI SDK binary. Its Ring 3 code checks the
 zero-initialized private canvas and literal RGBA values rendered by

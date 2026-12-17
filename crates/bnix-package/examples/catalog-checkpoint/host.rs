@@ -33,6 +33,7 @@ pub(super) fn run() -> Result<()> {
             Some("activate") => Some(activation::Command::Activate),
             Some("updates") => Some(activation::Command::Updates),
             Some("verify-plan") => Some(activation::Command::VerifyPlan),
+            Some("export-plan-entry") => Some(activation::Command::ExportPlanEntry),
             Some("plan") => Some(activation::Command::Plan),
             Some("offer") => Some(activation::Command::Offer),
             Some("verify-archive") => Some(activation::Command::VerifyArchive),

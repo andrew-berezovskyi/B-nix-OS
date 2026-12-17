@@ -3,7 +3,7 @@ use std::{ffi::OsString, path::Path};
 use bnix_package::{
     Dependency, Version,
     archive::Archive,
-    catalog_snapshot::{BoundPlan, MAX_PLAN_ARCHIVE_BYTES, PlanArchiveError},
+    catalog_snapshot::{BoundPlan, MAX_PLAN_ARCHIVE_BYTES, PlanArchiveError, VerifiedPlan},
 };
 
 use super::{Result, crypto, local_input};
@@ -75,11 +75,11 @@ pub(super) fn parse<'a>(inputs: &'a [Input<'_>]) -> Result<Vec<Archive<'a>>> {
     Ok(archives)
 }
 
-pub(super) fn verify(
-    plan: &BoundPlan<'_>,
-    archives: &[Archive<'_>],
+pub(super) fn verify<'a>(
+    plan: &'a BoundPlan<'a>,
+    archives: &'a [Archive<'a>],
     openssl: &Path,
-) -> Result<usize> {
+) -> Result<VerifiedPlan<'a>> {
     let mut digest_error = None;
     let verified = plan.verify_archives(archives, |bytes| match crypto::sha256(openssl, bytes) {
         Ok(digest) => digest,
@@ -105,5 +105,5 @@ pub(super) fn verify(
         }
         _ => format!("plan archives rejected: {error:?}"),
     })?;
-    Ok(verified.files().count())
+    Ok(verified)
 }

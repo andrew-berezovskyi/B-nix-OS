@@ -162,6 +162,13 @@ plan and installed snapshot. Keep this borrowed access within the current
 `Active::with_snapshot` guard. Installation or later use needs a separate
 transaction binding and authorization.
 
+`export-plan-entry` accepts the same arguments. It writes only the exact
+verified executable bytes for the requested root release to standard output
+after all archives have passed. A kept release or a library without an
+executable entry returns an error with no output. The command does not
+resolve an output path, install or start the executable. Treat output as
+complete only after a successful process exit.
+
 After building the examples, an opt-in local end-to-end check makes an ephemeral external signing key, verifies the signed fixture, and exercises scope, time, tampering, bootstrap/resume, rollback, authenticated offers, local archive verification, and installed-version update reports, dependency plans, and exact plan archive sets. Its only generated files are in a fresh temporary directory.
 
 ```sh

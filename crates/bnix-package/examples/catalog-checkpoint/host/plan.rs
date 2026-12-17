@@ -1,7 +1,7 @@
 use std::{fmt::Write as _, path::Path};
 
 use bnix_package::{
-    Dependency, Manifest, Version,
+    Dependency, FileKind, Manifest, Version,
     archive::Archive,
     catalog_snapshot::Snapshot,
     installed_graph::Target,
@@ -16,7 +16,13 @@ pub(super) enum Mode<'a> {
     Verify {
         archives: &'a [Archive<'a>],
         openssl: &'a Path,
+        export_entry: bool,
     },
+}
+
+pub(super) enum Output {
+    Report(String),
+    Entry(Vec<u8>),
 }
 
 pub(super) fn report(
@@ -27,7 +33,7 @@ pub(super) fn report(
     target: Target,
     channel: Channel,
     mode: Mode<'_>,
-) -> Result<String> {
+) -> Result<Output> {
     if coverage != Coverage::Complete {
         return Err("dependency planning requires complete signed catalogue coverage".into());
     }
@@ -39,8 +45,32 @@ pub(super) fn report(
         .map_err(|error| format!("dependency plan rejected: {error:?}"))?;
     let mut output = match mode {
         Mode::Metadata => String::from("dependency plan"),
-        Mode::Verify { archives, openssl } => {
-            let files = plan_archives::verify(&plan, archives, openssl)?;
+        Mode::Verify {
+            archives,
+            openssl,
+            export_entry,
+        } => {
+            let verified = plan_archives::verify(&plan, archives, openssl)?;
+            if export_entry {
+                let entry = archives
+                    .iter()
+                    .map(Archive::manifest)
+                    .find(|manifest| {
+                        manifest.id == release.id && manifest.version == release.version
+                    })
+                    .and_then(|manifest| manifest.entry)
+                    .ok_or("verified plan has no new executable entry for its root release")?;
+                let file = verified
+                    .files()
+                    .find(|file| {
+                        file.release == release
+                            && file.file.path == entry
+                            && file.file.kind == FileKind::Executable
+                    })
+                    .ok_or("verified plan has no payload for its root executable entry")?;
+                return Ok(Output::Entry(file.bytes().to_vec()));
+            }
+            let files = verified.files().count();
             format!(
                 "verified dependency plan (archives={}, payload_files={files})",
                 archives.len()
@@ -65,5 +95,5 @@ pub(super) fn report(
             step.release.id
         )?;
     }
-    Ok(output)
+    Ok(Output::Report(output))
 }

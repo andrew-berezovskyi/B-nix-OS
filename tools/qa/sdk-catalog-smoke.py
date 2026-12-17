@@ -13,8 +13,6 @@ import tempfile
 
 PACKAGE = "org.bnix.sdk.hello"
 VERSION = "0.1.0"
-ARCHIVE_HEADER = b"BNIXPKGA\x01"
-ARCHIVE_LENGTH = struct.Struct("<I")
 MAX_ARCHIVE_BYTES = 16 * 1024 * 1024
 MAX_MANIFEST_BYTES = 64 * 1024
 
@@ -80,35 +78,43 @@ def check_archive(report, output, providers, openssl, flock, root):
               "105", "30", "30"]
     print(checked(checkpoint, "activate", *common, "bootstrap", statement, index, envelope,
                   "stable", manifest))
-    plan = [checkpoint, "verify-plan", *common, statement, index, envelope, PACKAGE,
+    plan = [*common, statement, index, envelope, PACKAGE,
             VERSION, "user", "2.0.0", "0", "1", PACKAGE, VERSION]
     expected = (
         "Catalogue sequence 1: verified dependency plan (archives=1, payload_files=1)\n"
         f"install {PACKAGE} {VERSION} (stable)"
     )
-    actual = checked(*plan, archive, "stable", manifest)
+    actual = checked(checkpoint, "verify-plan", *plan, archive, "stable", manifest)
     if actual != expected:
         raise ValueError(f"Unexpected SDK dependency plan: {actual}")
     print(actual)
 
-    if not raw.startswith(ARCHIVE_HEADER):
-        raise ValueError("Verified SDK archive header changed")
-    manifest_len, = ARCHIVE_LENGTH.unpack_from(raw, len(ARCHIVE_HEADER))
-    start = len(ARCHIVE_HEADER) + ARCHIVE_LENGTH.size
-    end = start + manifest_len
-    elf = raw[end:]
-    if raw[start:end] != original or elf != capture_regular(report / "cli/bin/hello-bnix", len(elf)):
-        raise ValueError("Archive bytes differ from the verified SDK staging outputs")
+    export = [checkpoint, "export-plan-entry", *plan]
+    exported = subprocess.run([*export, archive, "stable", manifest],
+                              capture_output=True, timeout=30, check=True)
+    elf = exported.stdout
+    if elf != capture_regular(report / "cli/bin/hello-bnix", MAX_ARCHIVE_BYTES):
+        raise ValueError("Verified plan executable differs from the SDK staging output")
 
     changed = root / "changed.bnpkg"
     changed.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
     negative = subprocess.run(
-        [*plan, changed, "stable", manifest], capture_output=True, timeout=30
+        [*export, changed, "stable", manifest], capture_output=True, timeout=30
     )
     if (negative.returncode == 0 or negative.stdout
             or b'Digest { path: "bin/hello-bnix" }' not in negative.stderr):
         raise ValueError(f"Tampered SDK archive did not fail on its payload digest: {negative.stderr!r}")
-    print("Same-length archive payload mutation rejected without a partial plan report.")
+    print("Same-length archive payload mutation rejected without executable output.")
+
+    keep = subprocess.run(
+        [checkpoint, "export-plan-entry", *common, statement, index, envelope, PACKAGE,
+         VERSION, "user", "2.0.0", "1", "0", manifest, "stable", manifest],
+        capture_output=True, timeout=30,
+    )
+    if (keep.returncode == 0 or keep.stdout
+            or b"no new executable entry for its root release" not in keep.stderr):
+        raise ValueError(f"Keep-only plan did not refuse an executable export: {keep.stderr!r}")
+    print("Keep-only plan has no archive executable to export.")
 
     with tempfile.TemporaryDirectory(prefix=".bnix-sdk-elf-", dir=output.parent) as staging:
         candidate = Path(staging) / "elf"
