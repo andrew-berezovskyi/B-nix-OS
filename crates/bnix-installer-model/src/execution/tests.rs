@@ -254,3 +254,126 @@ fn failed_or_uncertain_execution_does_not_claim_completion_or_safety() {
         .unwrap();
     assert_eq!(coordinator.status(), Status::Finished(Outcome::NeedsReview));
 }
+
+#[test]
+fn accepts_measured_progress_monotonically_without_inferring_completion() {
+    let mut coordinator = coordinator();
+    assert_eq!(coordinator.progress(), None);
+    grant(&mut coordinator);
+    let execution = coordinator.start().unwrap();
+    let total = NonZeroU64::new(u64::MAX).unwrap();
+    for completed in [0, 3, u64::MAX] {
+        coordinator
+            .observe_progress(execution, completed, total)
+            .unwrap();
+        assert_eq!(coordinator.progress(), Some(Progress { completed, total }));
+        assert_eq!(coordinator.status(), Status::Running { lease: token(22) });
+    }
+    coordinator
+        .acknowledge_execution(execution, ExecutionResult::Failed)
+        .unwrap();
+    assert_eq!(
+        coordinator.status(),
+        Status::Finished(Outcome::ExecutorReportedFailure)
+    );
+    assert_eq!(
+        coordinator.progress(),
+        Some(Progress {
+            completed: u64::MAX,
+            total
+        })
+    );
+    assert_eq!(
+        coordinator.observe_progress(execution, u64::MAX, total),
+        Err(ProgressError::StaleTicket)
+    );
+}
+
+#[test]
+fn fails_closed_on_foreign_tickets_and_invalid_counts() {
+    let mut coordinator = coordinator();
+    let total = NonZeroU64::new(5).unwrap();
+    assert_eq!(
+        coordinator.observe_progress(coordinator.revalidation_ticket().unwrap(), 0, total),
+        Err(ProgressError::StaleTicket),
+    );
+    grant(&mut coordinator);
+    let execution = coordinator.start().unwrap();
+    for invalid in [
+        Ticket {
+            operation: token(3),
+            ..execution
+        },
+        Ticket {
+            fixture: fixture(2, 2, 4096),
+            ..execution
+        },
+        Ticket {
+            lease: Some(token(23)),
+            ..execution
+        },
+        Ticket {
+            phase: Phase::Cancel,
+            ..execution
+        },
+    ] {
+        assert_eq!(
+            coordinator.observe_progress(invalid, 1, total),
+            Err(ProgressError::StaleTicket)
+        );
+    }
+    assert_eq!(coordinator.progress(), None);
+    coordinator.observe_progress(execution, 2, total).unwrap();
+    for completed in [0, 1, 2] {
+        assert_eq!(
+            coordinator.observe_progress(execution, completed, total),
+            Err(ProgressError::NonIncreasing)
+        );
+    }
+    assert_eq!(
+        coordinator.observe_progress(execution, 6, total),
+        Err(ProgressError::AboveTotal)
+    );
+    assert_eq!(
+        coordinator.observe_progress(execution, 3, NonZeroU64::new(6).unwrap()),
+        Err(ProgressError::TotalChanged),
+    );
+    assert_eq!(
+        coordinator.progress(),
+        Some(Progress {
+            completed: 2,
+            total
+        })
+    );
+    coordinator.observe_progress(execution, 3, total).unwrap();
+}
+
+#[test]
+fn cancellation_freezes_last_progress_and_late_reports_remain_stale() {
+    let mut coordinator = coordinator();
+    grant(&mut coordinator);
+    let execution = coordinator.start().unwrap();
+    let total = NonZeroU64::new(5).unwrap();
+    coordinator.observe_progress(execution, 1, total).unwrap();
+    let cancel = coordinator.cancel().unwrap().unwrap();
+    for ticket in [execution, cancel] {
+        assert_eq!(
+            coordinator.observe_progress(ticket, 2, total),
+            Err(ProgressError::StaleTicket)
+        );
+    }
+    coordinator
+        .acknowledge_cancellation(cancel, CancellationResult::StoppedBeforeActivation)
+        .unwrap();
+    assert_eq!(
+        coordinator.observe_progress(execution, 3, total),
+        Err(ProgressError::StaleTicket)
+    );
+    assert_eq!(
+        coordinator.progress(),
+        Some(Progress {
+            completed: 1,
+            total
+        })
+    );
+}
