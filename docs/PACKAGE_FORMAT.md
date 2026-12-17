@@ -173,6 +173,8 @@ The trust policy compares the complete checkpoint in the same repository and cov
 
 The service must compare the exact prior checkpoint, or expected absence, against current durable state and make the replacement durable as one atomic operation. It acknowledges success only when both the comparison and durable replacement succeeded. An identical replacement still requires the comparison. A concurrent write, unreadable state, or persistence failure withholds the prepared snapshot. Authenticate and prepare again using the current durable checkpoint after a conflict.
 
+The [local Linux and WSL example](../crates/bnix-package/examples/catalog-checkpoint/README.md) implements the callback with an anchored private directory, an advisory lock, atomic replacement and file and directory synchronization. Independent CLI checks used disposable private directories with cooperating writers. Native persistence and power-loss recovery still require service integration and their own acceptance tests.
+
 `Pending::activate` returns an `Active` catalogue with its checkpoint and freshness policy attached. Each `Active::with_snapshot` use supplies the current durable checkpoint and a fresh trusted UTC reading. An exact mismatch, a time regression, or expired evidence refuses access. The callback borrows the catalogue for that operation and cannot return a borrowed session or bound plan. The caller must serialize that use with checkpoint changes and revalidate live transaction state before changing installed packages.
 
 ### Byte vector

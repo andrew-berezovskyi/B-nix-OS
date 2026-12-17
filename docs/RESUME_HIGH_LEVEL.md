@@ -81,6 +81,12 @@ Exact clean `d3ee5e4` passed 618 Rust and 10 Python host checks, locked formatti
 
 The lead retained 125 historical PNG captures with their original names and identical SHA-256 bytes inside `target/bnix/retained-preview-png-20261217.zip`. Its paths are relative to `target/bnix`. The archive covers `desktop-resume-test`, `high-level-e34f389-visual` and `desktop-live-test`; expand into a new directory when retrieving past visuals. Local build logs and active acceptance captures remain separate.
 
+Q-696 independently ran all four exact `de01ec0` Linux checkpoint provider tests and twelve two-process comparisons. Each race admitted one writer and returned a stale comparison to the other. A separate read returned the winner's exact 98 bytes. The example requires integrated authentication and may be used only in a provisioned, private and stable local directory. It does not establish power-loss recovery or native activation. See `/tmp/bnix-q696.EkWoJa/q696-{example,cli}.log` and the [Linux provider instructions](../crates/bnix-package/examples/catalog-checkpoint/README.md).
+
+The isolated glyph microbenchmark alternated seven pairs of 40,000 masked draws on fixed RGBA and BGRA buffers and compared every output byte. On this host the median time changed from 88.36 to 52.59 ms in RGBA and from 66.98 to 44.58 ms in BGRA. Whole-frame wall time varied across profiles. See `target/bnix/m5-coverage-mask/microbench.log` and its scratch-source path in `microbench-directory.txt`.
+
+Integrated source `4a2a53f` passed 640 Rust and 10 Python checks with `bash tools/qa/host-checks.sh` under WSL2. The run covered the merged Terminal scrollback, Files history, modal workspaces, Live receipts and glyph masks. See `target/bnix/high-level-4a2a53f-verification/host.log`. The documentation follow-up `8fa1748` is the [same-source integration candidate](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/50073681728).
+
 | Track | Verified result | Remaining native work |
 | --- | --- | --- |
 | M5 rendering | `3dd392a` bypasses covered lower layers only after checking the exact alpha region in the immutable source frame. The fallback retains normal source-over order. Independent QA passed 76 tests. | Normal-image framebuffer handoff and Ring 3 compositor, shared surfaces and authorized input. |

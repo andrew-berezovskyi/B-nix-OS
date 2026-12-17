@@ -230,3 +230,4 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | A-547 | 05/06 | P0 | Terminal viewport | Scrollback | `0c32cd5` and `cd8c6e3` retain styled rows and isolate the live draft during history browsing. |
 | I-520 | 01/06 | P0 | Glyph coverage and software composition | Text paint | `91ac93b` removes temporary pixel buffers for glyphs and passed five byte-exact profile replays. |
 | P-808 | 04/06 | P1 | Typed Live Mode | Session receipt model | `3d796ed` binds Live launch/cancel receipts to exact attempts. Native service dispatch and session creation remain open. |
+| P-720 | 04/06 | P1 | Exact catalogue trust checkpoint | Local compare-and-persist | `de01ec0` anchors a private Linux directory, serializes peers and acknowledges durability after synchronization. Independent QA passed twelve two-process races. |
