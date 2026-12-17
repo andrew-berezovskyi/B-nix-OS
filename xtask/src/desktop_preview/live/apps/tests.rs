@@ -106,6 +106,94 @@ fn rendered_files_history_controls_restore_the_confirmed_fixture_directory() -> 
 }
 
 #[test]
+fn files_keys_select_visible_identities_before_explicit_open_and_restore_history() -> crate::Result
+{
+    let mut apps = Apps::new()?;
+    apps.files_key(Event::Enter)?;
+    assert_eq!(apps.files.view().id, 1);
+    apps.files_key(Event::Text("doc"))?;
+    apps.files_key(Event::DownKey)?;
+    let docs = apps.files.view().selected.unwrap();
+    assert_eq!(docs.entry.get(), 2);
+    assert_eq!(apps.files.view().id, 1);
+    apps.files_key(Event::Enter)?;
+    assert_eq!(apps.files.view().id, 2);
+    assert!(apps.files.view().query.is_empty());
+
+    apps.files_key(Event::DownKey)?;
+    assert_eq!(apps.files.view().selected.unwrap().entry.get(), 4);
+    assert_eq!(apps.files.view().opened, None);
+    apps.files_key(Event::Enter)?;
+    assert_eq!(apps.files.view().opened.unwrap().entry.get(), 4);
+    apps.files_key(Event::DownKey)?;
+    apps.files_key(Event::DownKey)?;
+    assert_eq!(apps.files.view().selected.unwrap().entry.get(), 5);
+    assert_eq!(apps.files.view().opened, None);
+    apps.files_key(Event::UpKey)?;
+    apps.files_key(Event::UpKey)?;
+    assert_eq!(apps.files.view().selected.unwrap().entry.get(), 4);
+
+    apps.files_key(Event::Text("Read"))?;
+    assert_eq!(apps.files.view().selected, None);
+    let state = apps.files.history.current_state_mut();
+    state.selected = Some(Identity {
+        directory: nonzero(2),
+        entry: nonzero(5),
+        generation: nonzero(2),
+    });
+    apps.files_key(Event::Enter)?;
+    assert_eq!(apps.files.view().opened, None);
+    assert_eq!(apps.files.view().selected, None);
+    apps.files_key(Event::UpKey)?;
+    apps.files_key(Event::Enter)?;
+    assert_eq!(apps.files.view().opened.unwrap().entry.get(), 5);
+    apps.activate(App::Files, FILE_BACK);
+    assert_eq!(apps.files.view().selected, Some(docs));
+    assert_eq!(apps.files.view().query, "doc");
+    apps.activate(App::Files, FILE_FORWARD);
+    assert_eq!(apps.files.view().query, "Read");
+    assert_eq!(apps.files.view().opened.unwrap().entry.get(), 5);
+    Ok(())
+}
+
+#[test]
+fn files_keyboard_commands_only_reach_the_focused_uncovered_app() -> crate::Result {
+    use crate::desktop_preview::live::{Command, Overlay, Session, paint::Renderer};
+    let mut session = Session::new(Mode::Light, false)?;
+    let mut renderer = Renderer::new()?;
+    session.launch(App::Files)?;
+    session.event(Event::DownKey)?;
+    renderer.frame(&mut session)?;
+    let selected = session.apps.files.view().selected.unwrap();
+    assert_eq!(selected.entry.get(), 2);
+    assert_eq!(session.apps.files.view().id, 1);
+
+    session.command(Command::Overlay(Overlay::Controls))?;
+    session.event(Event::DownKey)?;
+    session.event(Event::Enter)?;
+    assert_eq!(session.apps.files.view().selected, Some(selected));
+    assert_eq!(session.apps.files.view().id, 1);
+    session.command(Command::Overlay(Overlay::Lock))?;
+    session.event(Event::Text("invisible"))?;
+    session.event(Event::Enter)?;
+    assert_eq!(session.apps.files.view().selected, Some(selected));
+    assert!(session.apps.files.view().query.is_empty());
+
+    session.command(Command::Dismiss)?;
+    session.launch(App::Terminal)?;
+    session.event(Event::UpKey)?;
+    session.event(Event::Enter)?;
+    assert_eq!(session.apps.files.view().selected, Some(selected));
+    assert_eq!(session.apps.files.view().id, 1);
+
+    session.launch(App::Files)?;
+    session.event(Event::Enter)?;
+    assert_eq!(session.apps.files.history.current().as_str(), "/Documents");
+    assert_eq!(session.apps.files.view().selected, None);
+    Ok(())
+}
+
+#[test]
 fn terminal_retains_real_output_and_draft_recall_without_host_execution() {
     let mut apps = Apps::new().unwrap();
     apps.terminal_key(Event::Text("echo hello\necho unexpected"));
