@@ -3,15 +3,17 @@
 use alloc::vec::Vec;
 use bnix_gpt::{
     Partition,
-    block::{Copies, partition::PartitionDevice},
+    block::{BlockDevice, Copies, partition::PartitionDevice},
 };
 use bnix_rootfs::{
     Checkpoint,
     file::Credentials,
     inventory, recover,
     space::Extent,
-    volume_read::{Limits, PathRequest, PathScratch, Reader},
+    volume_read,
+    volume_read::{Limits, OpenFile, PathScratch, Reader},
 };
+use bnix_vfs::{Descriptors, Error, ReadBackend, Seek};
 use bnix_virtio_pci::read::Reader as VirtioReader;
 use core::{cell::Cell, num::NonZeroU32};
 
@@ -144,18 +146,14 @@ fn read_fixture(
     if volume.checkpoint() != checkpoint {
         return Err("inventory selected checkpoint changed");
     }
-    let mut output = [0x23; 2];
-    let bytes = volume
-        .read_path(
-            PathRequest {
-                credentials: Credentials { uid: 0, gid: 0 },
-                path: "dir-00/dir-00",
-                offset: 0,
-            },
-            &mut output,
+    let mut index = scratch_vec(FILES + CHILDREN, None)?;
+    let mut open = || {
+        volume.open_path(
+            "dir-00/dir-00",
+            Credentials { uid: 0, gid: 0 },
             PathScratch {
                 extents: &mut [Extent { start: 0, end: 0 }; 2],
-                index: &mut scratch_vec(FILES + CHILDREN, None)?,
+                index: &mut index,
                 sector: &mut [0; BYTES],
                 inode: &mut [0; BYTES],
             },
@@ -165,16 +163,77 @@ fn read_fixture(
                 data_transfer: NonZeroU32::MIN,
             },
         )
-        .map_err(|error| {
-            serial::line(format_args!("Inventory nested read: {error:?}"));
-            "inventory nested file read failed"
+    };
+    let mut first = Descriptors::<OpenFile, 1>::new();
+    let mut peer = Descriptors::<OpenFile, 1>::new();
+    for descriptors in [&mut first, &mut peer] {
+        let file = open().map_err(|error| {
+            serial::line(format_args!("Inventory nested path: {error:?}"));
+            "inventory nested path lookup failed"
         })?;
-    if bytes != 1 || output != [0xa5, 0x23] || attempted_data.get() != [1, 0] {
-        return Err("unexpected inventory nested payload or data-sector trace");
+        descriptors
+            .insert(file)
+            .map_err(|_| "inventory descriptor table full")?;
+    }
+    if attempted_data.get() != [0, 0] {
+        return Err("opening an inventory descriptor read file data");
+    }
+    let mut backend = VolumeBackend {
+        volume: &mut volume,
+        inode: [0; BYTES],
+        sector: [0; BYTES],
+    };
+    let mut output = [0x23; 2];
+    if first.read_with(0, &mut output, &mut backend) != Ok(1)
+        || output != [0xa5, 0x23]
+        || first.seek_with(0, Seek::Current(0), &mut backend) != Ok(1)
+        || peer.seek_with(0, Seek::Current(0), &mut backend) != Ok(0)
+        || first.read_with(0, &mut output, &mut backend) != Ok(0)
+        || first.close(0).is_none()
+        || first.read_with(0, &mut output, &mut backend) != Err(Error::InvalidDescriptor)
+    {
+        return Err("inventory first descriptor did not preserve seek or close isolation");
+    }
+    output.fill(0x23);
+    if peer.read_with(0, &mut output, &mut backend) != Ok(1)
+        || output != [0xa5, 0x23]
+        || attempted_data.get() != [2, 0]
+    {
+        return Err("unexpected inventory peer payload or data-sector trace");
     }
     Ok(
-        "outcome=matched directories=41 files=1000 file_bytes=2 owned_blocks=1166 nested_bytes=1 data_reads=1",
+        "outcome=matched directories=41 files=1000 file_bytes=2 owned_blocks=1166 vfs_fds=2 nested_bytes=2 data_reads=2",
     )
+}
+
+struct VolumeBackend<'a, 'device, 'root, D> {
+    volume: &'a mut Reader<'device, 'root, D>,
+    inode: [u8; BYTES],
+    sector: [u8; BYTES],
+}
+
+impl<D: BlockDevice> ReadBackend<OpenFile> for VolumeBackend<'_, '_, '_, D> {
+    type Error = volume_read::Error<D::Error>;
+
+    fn length(&mut self, file: &mut OpenFile) -> Result<u64, Self::Error> {
+        Ok(file.len_bytes())
+    }
+
+    fn read_at(
+        &mut self,
+        file: &mut OpenFile,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<usize, Self::Error> {
+        self.volume.read_open(
+            file,
+            offset,
+            output,
+            &mut self.inode,
+            &mut self.sector,
+            NonZeroU32::MIN,
+        )
+    }
 }
 
 fn matched_partition(disk: &mut NativeBlocks<'_, '_, '_>) -> Result<Partition, &'static str> {

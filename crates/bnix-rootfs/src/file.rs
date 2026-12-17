@@ -100,7 +100,7 @@ pub fn read_at<D: BlockDevice>(
     Err(Error::Coverage)
 }
 
-fn may_read(metadata: Metadata, credentials: Credentials) -> bool {
+pub(crate) fn may_read(metadata: Metadata, credentials: Credentials) -> bool {
     let bit = if credentials.uid == metadata.uid {
         0o400
     } else if credentials.gid == metadata.gid {

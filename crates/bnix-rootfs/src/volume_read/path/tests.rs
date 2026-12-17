@@ -214,6 +214,92 @@ fn nested_read_has_one_index_pass_and_two_ordered_fragments() {
 }
 
 #[test]
+fn an_open_handle_reads_only_its_validated_inode_and_fragments() {
+    let mut disk = disk();
+    let mut root = [0; LBS];
+    let mut reader = Reader::open(&mut disk, VOLUME, &mut root).unwrap();
+    reader.device.reads.clear();
+    let handle = open_handle(&mut reader);
+    assert_eq!(handle.len_bytes(), 600);
+    assert_eq!(reader.device.reads, [4, 5, 6, 7, 8, 9, 10, 11]);
+    reader.device.reads.clear();
+    let mut output = UNCHANGED;
+    assert_eq!(read_handle(&mut reader, &handle, &mut output), Ok(12));
+    assert_eq!(output[..2], [0x33; 2]);
+    assert_eq!(output[2..], [0xb7; 10]);
+    assert_eq!(reader.device.reads, [11, 15, 14]);
+}
+
+#[test]
+fn stale_snapshot_and_reencoded_inode_are_refused_before_payload_reads() {
+    let mut disk = disk();
+    let handle = {
+        let mut root = [0; LBS];
+        open_handle(&mut Reader::open(&mut disk, VOLUME, &mut root).unwrap())
+    };
+    disk.set_file(16);
+    let mut root = [0; LBS];
+    let mut output = UNCHANGED;
+    {
+        let mut reader = Reader::open(&mut disk, VOLUME, &mut root).unwrap();
+        reader.device.reads.clear();
+        assert_eq!(
+            read_handle(&mut reader, &handle, &mut output),
+            Err(Error::OpenFileChanged)
+        );
+        assert_eq!(reader.device.reads, [11]);
+        assert_eq!(output, UNCHANGED);
+    }
+    let geometry = disk.geometry();
+    let mut record = Checkpoint::decode(geometry, &disk.data[1]).unwrap();
+    record.generation = id(13);
+    record.encode(geometry, &mut disk.data[1]).unwrap();
+    let mut reader = Reader::open(&mut disk, VOLUME, &mut root).unwrap();
+    reader.device.reads.clear();
+    assert_eq!(
+        read_handle(&mut reader, &handle, &mut output),
+        Err(Error::OpenFileChanged)
+    );
+    assert!(reader.device.reads.is_empty());
+    assert_eq!(output, UNCHANGED);
+}
+
+fn open_handle(reader: &mut Reader<'_, '_, Disk>) -> OpenFile {
+    reader
+        .open_path(
+            NAME,
+            ALLOWED,
+            PathScratch {
+                extents: &mut [Extent { start: 0, end: 0 }; 3],
+                index: &mut [None; 4],
+                sector: &mut [0; LBS],
+                inode: &mut [0; LBS],
+            },
+            Limits {
+                directory_blocks: NonZeroU32::new(3).unwrap(),
+                index_blocks: NonZeroU32::new(2).unwrap(),
+                data_transfer: NonZeroU32::MIN,
+            },
+        )
+        .unwrap()
+}
+
+fn read_handle(
+    reader: &mut Reader<'_, '_, Disk>,
+    handle: &OpenFile,
+    output: &mut [u8],
+) -> Result<usize, Error<()>> {
+    reader.read_open(
+        handle,
+        510,
+        output,
+        &mut [0; LBS],
+        &mut [0; LBS],
+        NonZeroU32::MIN,
+    )
+}
+
+#[test]
 fn rejects_noncanonical_paths_and_unsearchable_directories_before_their_leaves() {
     let mut disk = disk();
     for path in [

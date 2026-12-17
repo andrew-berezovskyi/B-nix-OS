@@ -15,13 +15,14 @@ use crate::{
 };
 
 mod path;
-pub use path::{MAX_PATH_DEPTH, PathRequest, PathScratch};
+pub use path::{MAX_PATH_DEPTH, OpenFile, PathRequest, PathScratch};
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error<E> {
     Recovery(RecoveryError<E>),
     VolumeMismatch,
     RootChanged,
+    OpenFileChanged,
     Volume(volume::Error),
     Directory(directory_read::Error<E>),
     Index(inode_index::Error),
