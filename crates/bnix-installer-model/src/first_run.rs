@@ -5,6 +5,8 @@
 //! rollback protection, and durable compare-and-replace. Account setup and
 //! session startup have separate state.
 
+pub mod confirmation;
+
 use core::num::{NonZeroU64, NonZeroU128};
 
 use crate::{Keyboard, Locale};
@@ -158,7 +160,8 @@ impl Pending {
 
     /// The provider compares complete encoded records (or exact absence) under
     /// the installation's storage lock. It must publish the new record atomically
-    /// and confirm crash-safe durability before returning success. An uncertain result gives no basis for automatic retry.
+    /// and confirm crash-safe durability before returning success. An uncertain
+    /// result gives no basis for automatic retry.
     pub fn persist(
         self,
         compare_and_replace: impl FnOnce(
