@@ -95,6 +95,7 @@ impl Session {
         self.overlay = None;
         self.overlay_map.clear();
         self.overlay_focus = None;
+        self.workspace_name = None;
         self.drag = None;
         Ok(())
     }

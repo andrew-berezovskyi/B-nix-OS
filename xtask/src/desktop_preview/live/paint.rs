@@ -21,7 +21,7 @@ use super::{
     APP_COUNT, APP_HEIGHT, APP_WIDTH, App, Command, HEIGHT, Overlay, Session, Target, WIDTH,
     app_from_id,
     arrangement::{compact_fit, workspace_tab},
-    failure,
+    failure, workspace_panel,
 };
 use crate::desktop_preview::{EditHit, EditText, Paint, Profile, rgb};
 
@@ -211,7 +211,7 @@ impl Renderer {
         };
         let uk = session.uk;
         let local = |english, ukrainian| if uk { ukrainian } else { english };
-        let desktop = local("Desktop", "\u{421}\u{442}\u{456}\u{43b}");
+
         ui.leaf(rect(10, 6, 24, 24), theme.text)?;
         ui.text(
             focused.map_or(local("B-nix Desktop", "\u{420}\u{43e}\u{431}\u{43e}\u{447}\u{438}\u{439} \u{441}\u{442}\u{456}\u{43b} B-nix"), |app| app.title(uk)),
@@ -235,7 +235,7 @@ impl Renderer {
                     .fill_rounded(tab, 6, rgb(theme.selection.background), tab);
             }
             ui.text(
-                &format!("{desktop} {}", index + 1),
+                &workspace_panel::label(&session.workspaces, workspace, uk),
                 tab.x as u32 + 10,
                 10,
                 tab.width - 20,
@@ -716,6 +716,7 @@ pub(super) fn overlay_rect(overlay: Overlay) -> Rect {
         Overlay::Launcher => rect(16, 49, 408, 424),
         Overlay::Controls => rect(862, 49, 402, 500),
         Overlay::Overview => rect(170, 58, 940, 584),
+        Overlay::WorkspaceName => rect(415, 190, 450, 227),
         Overlay::Notifications => rect(862, 49, 402, 376),
         Overlay::Welcome | Overlay::Lock => rect(396, 101, 488, 476),
     }
@@ -806,6 +807,86 @@ fn draw_overview(
             0, 49, clip.width - 40, tokens::BODY, theme.secondary_text,
         )?;
     }
+    let name = workspace_panel::label(&session.workspaces, workspace, session.uk);
+    ui.text(&name, 320, 7, 360, tokens::BODY, theme.secondary_text)?;
+    let action = Command::OpenWorkspaceName(workspace);
+    let control = ui.control(
+        if session.uk {
+            "\u{41f}\u{435}\u{440}\u{435}\u{439}\u{43c}\u{435}\u{43d}\u{443}\u{432}\u{430}\u{442}\u{438} \u{441}\u{442}\u{456}\u{43b}"
+        } else {
+            "Rename Desktop"
+        },
+        695, 0, 205, false, session.overlay_focus == Some(action),
+    )?;
+    session.overlay_map.push(Target {
+        bounds: control,
+        action,
+    });
+    Ok(())
+}
+
+fn draw_workspace_name(ui: &mut Ui<'_, '_>, session: &mut Session, bounds: Rect) -> crate::Result {
+    let Some(draft) = &session.workspace_name else {
+        return Ok(());
+    };
+    let theme = ui.theme();
+    let width = bounds.width - 40;
+    let uk = session.uk;
+    let local = |english, translation| if uk { translation } else { english };
+    let label = workspace_panel::label(&session.workspaces, draft.workspace, uk);
+    ui.text(&label, 0, 39, width, tokens::BODY, theme.secondary_text)?;
+
+    let focused = session.overlay_focus == Some(Command::EditWorkspaceName);
+    let field = ui.bounds(0, 79, width, 34);
+    ui.painter.control(
+        Control::TextField {
+            invalid: draft.invalid,
+        },
+        field,
+        theme,
+        Interaction::Rest,
+        focused,
+    );
+    let selection = draft.buffer.selection();
+    let placeholder = if draft.buffer.text().is_empty() && !focused {
+        local(
+            "Workspace name",
+            "\u{41d}\u{430}\u{437}\u{432}\u{430} \u{441}\u{442}\u{43e}\u{43b}\u{443}",
+        )
+    } else {
+        draft.buffer.text()
+    };
+    ui.edit_text(
+        EditText {
+            text: placeholder,
+            selection: if focused { selection.range() } else { 0..0 },
+            caret: focused.then_some(selection.cursor),
+        },
+        (10, 86, width - 20),
+        tokens::BODY,
+        None,
+    )?;
+    session.overlay_map.push(Target {
+        bounds: field,
+        action: Command::EditWorkspaceName,
+    });
+    if draft.invalid {
+        ui.text(
+            local(
+                "Use a single line of 1 to 64 UTF-8 bytes.",
+                "\u{412}\u{432}\u{435}\u{434}\u{456}\u{442}\u{44c} \u{43e}\u{434}\u{438}\u{43d} \u{440}\u{44f}\u{434}\u{43e}\u{43a} \u{434}\u{43e} 64 \u{431}\u{430}\u{439}\u{442}\u{456}\u{432} UTF-8.",
+            ),
+            0, 123, width, tokens::BODY, theme.destructive,
+        )?;
+    }
+
+    for (index, (caption, action)) in [
+        (local("Save name", "\u{417}\u{431}\u{435}\u{440}\u{435}\u{433}\u{442}\u{438} \u{43d}\u{430}\u{437}\u{432}\u{443}"), Command::SaveWorkspaceName(draft.workspace)),
+        (local("Restore default name", "\u{421}\u{43a}\u{438}\u{43d}\u{443}\u{442}\u{438} \u{43d}\u{430}\u{437}\u{432}\u{443}"), Command::ResetWorkspaceName(draft.workspace)),
+    ].into_iter().enumerate() {
+        let bounds = ui.control(caption, index as u32 * 203, 157, 192, index == 0, session.overlay_focus == Some(action))?;
+        session.overlay_map.push(Target { bounds, action });
+    }
     Ok(())
 }
 
@@ -860,6 +941,10 @@ fn draw_overlay(
             "\u{426}\u{435}\u{43d}\u{442}\u{440} \u{43a}\u{435}\u{440}\u{443}\u{432}\u{430}\u{43d}\u{43d}\u{44f}",
         ),
         Overlay::Overview => overview_title(uk),
+        Overlay::WorkspaceName => local(
+            "Rename Desktop",
+            "\u{41f}\u{435}\u{440}\u{435}\u{439}\u{43c}\u{435}\u{43d}\u{443}\u{432}\u{430}\u{442}\u{438} \u{441}\u{442}\u{456}\u{43b}",
+        ),
         Overlay::Notifications => local(
             "Notification Center",
             "\u{426}\u{435}\u{43d}\u{442}\u{440} \u{441}\u{43f}\u{43e}\u{432}\u{456}\u{449}\u{435}\u{43d}\u{44c}",
@@ -1080,6 +1165,7 @@ fn draw_overlay(
             )?;
         }
         Overlay::Overview => draw_overview(ui, session, bounds, layers)?,
+        Overlay::WorkspaceName => draw_workspace_name(ui, session, bounds)?,
         Overlay::Notifications => {
             button(
                 ui,
@@ -1405,7 +1491,7 @@ mod tests {
         session.event(Event::Controls)?;
         session.command(Command::Overlay(Overlay::Overview))?;
         renderer.frame(&mut session)?;
-        assert_eq!(session.overlay_map.len(), 2);
+        assert_eq!(session.overlay_map.len(), 3);
         let stale = session.overlay_map[0];
         assert_eq!(stale.action, activate_editor);
 
@@ -1421,7 +1507,7 @@ mod tests {
         assert!(session.windows[App::Editor.offset()].unwrap().minimized);
 
         renderer.frame(&mut session)?;
-        assert_eq!(session.overlay_map.len(), 1);
+        assert_eq!(session.overlay_map.len(), 2);
         assert_eq!(
             session.overlay_map[0].action,
             Command::ActivateOverview(first, files)

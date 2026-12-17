@@ -7,6 +7,7 @@ mod notices;
 mod overlay_focus;
 mod paint;
 mod server;
+mod workspace_panel;
 
 use std::{fs, path::Path, time::Instant};
 
@@ -99,6 +100,7 @@ enum Overlay {
     Launcher,
     Controls,
     Overview,
+    WorkspaceName,
     Notifications,
     Welcome,
     Lock,
@@ -119,6 +121,10 @@ enum Command {
     Place(window_chrome::Mode),
     MoveWorkspace,
     ActivateOverview(WorkspaceId, WindowId),
+    OpenWorkspaceName(WorkspaceId),
+    EditWorkspaceName,
+    SaveWorkspaceName(WorkspaceId),
+    ResetWorkspaceName(WorkspaceId),
 }
 
 #[derive(Clone, Copy)]
@@ -209,6 +215,7 @@ struct Session {
     overlay: Option<Overlay>,
     overlay_map: Vec<Target<Command>>,
     overlay_focus: Option<Command>,
+    workspace_name: Option<workspace_panel::Draft>,
     notices: notices::Center,
     query: String,
     launcher_selected: Option<App>,
@@ -244,6 +251,7 @@ impl Session {
             overlay: None,
             overlay_map: Vec::new(),
             overlay_focus: None,
+            workspace_name: None,
             notices: notices::Center::new(),
             query: String::new(),
             launcher_selected: None,
@@ -294,6 +302,7 @@ impl Session {
 
     fn launch(&mut self, app: App) -> crate::Result {
         self.overlay = None;
+        self.workspace_name = None;
         self.drag = None;
         let index = app.offset();
         let id = if let Some(window) = self.windows[index] {
@@ -363,6 +372,7 @@ impl Session {
         match action {
             Command::Open(app) => self.launch(app)?,
             Command::Overlay(Overlay::Overview) if previous_overlay != Some(Overlay::Controls) => {}
+            Command::Overlay(Overlay::WorkspaceName) => {}
             Command::Overlay(overlay) => {
                 self.overlay = (self.overlay != Some(overlay)).then_some(overlay);
                 self.overlay_opened = self.clock.map(|_| Instant::now());
@@ -409,6 +419,18 @@ impl Session {
                 self.overlay = None;
                 self.move_active_window()?;
             }
+            Command::OpenWorkspaceName(workspace) => self.open_workspace_name(workspace)?,
+            Command::EditWorkspaceName => {
+                if self.overlay == Some(Overlay::WorkspaceName) && self.workspace_name.is_some() {
+                    self.overlay_focus = Some(Command::EditWorkspaceName);
+                }
+            }
+            Command::SaveWorkspaceName(workspace) => {
+                self.commit_workspace_name(workspace, false)?
+            }
+            Command::ResetWorkspaceName(workspace) => {
+                self.commit_workspace_name(workspace, true)?
+            }
             Command::ActivateOverview(workspace, window) => {
                 if previous_overlay == Some(Overlay::Overview)
                     && self.workspaces.active() == workspace
@@ -429,7 +451,11 @@ impl Session {
         }
         if self.overlay != previous_overlay {
             self.overlay_map.clear();
-            self.overlay_focus = None;
+            self.overlay_focus = (self.overlay == Some(Overlay::WorkspaceName))
+                .then_some(Command::EditWorkspaceName);
+            if self.overlay != Some(Overlay::WorkspaceName) {
+                self.workspace_name = None;
+            }
             self.notices.set_locked(self.overlay == Some(Overlay::Lock));
         }
         if matches!(
@@ -760,6 +786,9 @@ impl Session {
             Event::Launcher => return self.command(Command::Overlay(Overlay::Launcher)),
             Event::Controls => return self.command(Command::Overlay(Overlay::Controls)),
             _ => {}
+        }
+        if self.overlay == Some(Overlay::WorkspaceName) {
+            return self.workspace_name_key(event);
         }
         if self.overlay == Some(Overlay::Launcher) {
             let catalogue = self.catalogue();
