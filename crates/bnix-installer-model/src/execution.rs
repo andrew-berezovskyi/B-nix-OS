@@ -2,7 +2,7 @@
 
 use core::num::{NonZeroU64, NonZeroU128};
 
-use crate::{Fixture, Model, Plan, Screen, capacity};
+use crate::{Fixture, Model, Plan, Screen, capacity, inventory};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
@@ -95,6 +95,7 @@ pub enum Error {
     WrongState,
     StaleTicket,
     Capacity(capacity::Error),
+    Inventory(inventory::Error),
 }
 
 /// The latest measured work counts supplied by the executor for this operation.
@@ -119,6 +120,31 @@ pub struct Coordinator<'a> {
     plan: Plan<'a>,
     state: Status,
     progress: Option<Progress>,
+}
+
+/// An execution ticket paired with the exact checked inventory byte slices.
+pub struct VerifiedExecution<'a> {
+    ticket: Ticket,
+    inventory: inventory::Inventory<'a>,
+    fit: capacity::Fit,
+}
+
+impl<'a> VerifiedExecution<'a> {
+    pub const fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+
+    pub const fn fit(&self) -> capacity::Fit {
+        self.fit
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = (inventory::FileSpec, &'a [u8])> + '_ {
+        self.inventory
+            .expected
+            .iter()
+            .copied()
+            .zip(self.inventory.staged.iter().map(|file| file.bytes))
+    }
 }
 
 impl<'a> Coordinator<'a> {
@@ -179,8 +205,33 @@ impl<'a> Coordinator<'a> {
         self.plan
             .check_capacity(estimate)
             .map_err(Error::Capacity)?;
+        Ok(self.dispatch(lease))
+    }
+
+    /// Derive the footprint and verify staged content before dispatch. No file
+    /// or digest failure issues a ticket or changes the approved ready state.
+    pub fn start_with_inventory<'b>(
+        &mut self,
+        inventory: inventory::Inventory<'b>,
+        sha256: impl FnMut(&[u8]) -> [u8; 32],
+    ) -> Result<VerifiedExecution<'b>, Error> {
+        let Status::Ready { lease } = self.state else {
+            return Err(Error::WrongState);
+        };
+        let fit = inventory
+            .verify(&self.plan, sha256)
+            .map_err(Error::Inventory)?;
+        let ticket = self.dispatch(lease);
+        Ok(VerifiedExecution {
+            ticket,
+            inventory,
+            fit,
+        })
+    }
+
+    fn dispatch(&mut self, lease: NonZeroU128) -> Ticket {
         self.state = Status::Running { lease };
-        Ok(self.ticket(Phase::Execute, Some(lease)))
+        self.ticket(Phase::Execute, Some(lease))
     }
 
     /// Accept measured counts from the authorized executor while running. The
