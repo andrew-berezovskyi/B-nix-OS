@@ -360,6 +360,20 @@ impl WindowStack {
         Ok(id)
     }
 
+    /// Resolve a live window to its top-level focus identity.
+    pub fn focus_root(&self, mut id: WindowId) -> Result<WindowId, StackError> {
+        while let Some(parent) = self.windows[self.index(id)?].modal_parent {
+            id = parent;
+        }
+        Ok(id)
+    }
+
+    /// Top-level window for the current focus. Keyboard delivery still uses
+    /// the actual focused window or modal leaf from the focused accessor.
+    pub fn focused_root(&self) -> Option<WindowId> {
+        self.focused.and_then(|id| self.focus_root(id).ok())
+    }
+
     /// Resolve a visible focus request to the deepest modal in that chain.
     pub fn focus_target(&self, mut id: WindowId) -> Result<WindowId, StackError> {
         if !self.windows[self.index(id)?].visible {
