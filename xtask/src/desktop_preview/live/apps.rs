@@ -3,8 +3,13 @@
 use std::{convert::Infallible, num::NonZeroU64};
 
 use bnix_files_path::{
+    AbsolutePath,
     actions::{Entry, EntryName, Identity},
-    listing::{DirectorySnapshot, Filter as FileFilter, Kind, ListedEntry},
+    listing::{
+        DirectorySnapshot, Filter as FileFilter, Kind, ListedEntry, Listing,
+        MAX_QUERY_BYTES as FILE_QUERY_BYTES,
+    },
+    navigation::{Direction as FileDirection, Navigation},
 };
 use bnix_package::{
     Architecture, Manifest, Scope, Version,
@@ -33,6 +38,8 @@ use self::{calculator::Calculator, editor::Editor, monitor::Monitor};
 
 const FILE_BACK: u8 = 1;
 const FILE_CLEAR: u8 = 2;
+const FILE_FORWARD: u8 = 3;
+const FILE_PARENT: u8 = 4;
 const FILE_OPEN: u8 = 16;
 const TERM_RUN: u8 = 1;
 const TERM_PREVIOUS: u8 = 2;
@@ -44,7 +51,6 @@ const STORE_EDITOR: u8 = 17;
 const TERMINAL_ROWS: usize = 11;
 const TERMINAL_COLUMNS: usize = 84;
 const MAX_COMMAND: usize = 192;
-const FILE_QUERY_BYTES: usize = 96;
 
 #[derive(Clone, Copy)]
 struct File {
@@ -53,6 +59,18 @@ struct File {
     name: &'static str,
     text: Option<&'static str>,
 }
+
+impl File {
+    fn identity(self) -> Identity {
+        Identity {
+            directory: nonzero(self.directory),
+            entry: nonzero(self.id),
+            generation: NonZeroU64::MIN,
+        }
+    }
+}
+
+const FIXTURE_DIRECTORIES: [(u64, &str); 2] = [(1, "/"), (2, "/Documents")];
 
 const FILES: [File; 5] = [
     File {
@@ -87,36 +105,117 @@ const FILES: [File; 5] = [
     },
 ];
 
-struct Files {
-    directory: u64,
+struct DirectoryView {
+    id: u64,
     query: String,
-    selected: Option<u64>,
+    selected: Option<Identity>,
+}
+
+impl DirectoryView {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            query: String::new(),
+            selected: None,
+        }
+    }
+}
+
+struct Files {
+    history: Navigation<8, DirectoryView>,
 }
 
 impl Files {
     fn new() -> Self {
-        Self {
-            directory: 1,
-            query: String::new(),
-            selected: None,
+        let (id, path) = FIXTURE_DIRECTORIES[0];
+        let history = Navigation::with_state(Self::path(path), DirectoryView::new(id))
+            .expect("Files fixture history has capacity");
+        Self { history }
+    }
+
+    fn path(path: &str) -> AbsolutePath {
+        AbsolutePath::normalize(path.as_bytes()).expect("canonical Files fixture directory")
+    }
+
+    fn view(&self) -> &DirectoryView {
+        self.history.current_state()
+    }
+
+    fn change_directory(&mut self, id: u64) {
+        if let Some((_, path)) = FIXTURE_DIRECTORIES
+            .iter()
+            .find(|&&(directory, _)| directory == id)
+        {
+            self.history
+                .visit_with_state(Self::path(path), DirectoryView::new(id));
         }
+    }
+
+    fn move_history(&mut self, direction: FileDirection) {
+        let Some(target) = self.history.target(direction) else {
+            return;
+        };
+        let Some(&(id, path)) = FIXTURE_DIRECTORIES
+            .iter()
+            .find(|&&(_, path)| path == target.as_str())
+        else {
+            return;
+        };
+        if self
+            .history
+            .confirm_history_matching(direction, &Self::path(path), |view| view.id == id)
+            .is_ok()
+        {
+            self.revalidate_selection();
+        }
+    }
+
+    fn edit_query(&mut self, input: &str) {
+        let query = &mut self.history.current_state_mut().query;
+        input
+            .chars()
+            .for_each(|scalar| edit(query, scalar, FILE_QUERY_BYTES));
+        self.revalidate_selection();
+    }
+
+    fn revalidate_selection(&mut self) {
+        if self
+            .view()
+            .selected
+            .is_some_and(|identity| !self.visible(identity))
+        {
+            self.history.current_state_mut().selected = None;
+        }
+    }
+
+    fn visible(&self, identity: Identity) -> bool {
+        self.items()
+            .and_then(|entries| Ok(self.listing(&entries)?.index_of(identity).is_some()))
+            .unwrap_or(false)
+    }
+
+    fn listing<'a>(&self, entries: &'a [ListedEntry]) -> crate::Result<Listing<'a, 5>> {
+        let snapshot = DirectorySnapshot::new(nonzero(self.view().id), entries)
+            .map_err(|error| format!("Files preview snapshot: {error:?}"))?;
+        snapshot
+            .browse(FileFilter {
+                query: &self.view().query,
+                ..FileFilter::default()
+            })
+            .map_err(|error| format!("Files preview listing: {error:?}").into())
     }
 
     fn items(&self) -> crate::Result<Vec<ListedEntry>> {
         FILES
             .iter()
-            .filter(|file| file.directory == self.directory)
+            .filter(|file| file.directory == self.view().id)
             .map(|file| {
                 let name = EntryName::parse(file.name.as_bytes())
                     .map_err(|error| format!("invalid Files preview fixture: {error:?}"))?;
                 Ok(ListedEntry {
                     entry: Entry {
                         name,
-                        identity: Identity {
-                            directory: nonzero(file.directory),
-                            entry: nonzero(file.id),
-                            generation: nonzero(1),
-                        },
+                        identity: file.identity(),
                     },
                     kind: if file.text.is_some() {
                         Kind::File
@@ -132,42 +231,55 @@ impl Files {
 
     fn draw(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
         let theme = ui.theme();
-        let location = if self.directory == 1 {
-            "/"
-        } else {
-            "/Documents"
-        };
+        let view = self.view();
+        let location = self.history.current().as_str();
         ui.text(
             &format!("Preview fixtures  /  {location}"),
             20,
             16,
-            700,
+            330,
             tokens::BODY,
             theme.secondary_text,
         )?;
+        for (x, label, action, available) in [
+            (
+                360,
+                "Back",
+                FILE_BACK,
+                self.history.target(FileDirection::Back).is_some(),
+            ),
+            (
+                464,
+                "Forward",
+                FILE_FORWARD,
+                self.history.target(FileDirection::Forward).is_some(),
+            ),
+            (
+                568,
+                "Up",
+                FILE_PARENT,
+                self.history.current().parent().is_some(),
+            ),
+        ] {
+            if available {
+                ui.button(label, x, 9, 96, action, false)?;
+            } else {
+                ui.text(label, x + 10, 16, 76, tokens::BUTTON, theme.disabled_text)?;
+            }
+        }
         ui.field(
-            if self.query.is_empty() {
+            if view.query.is_empty() {
                 "Type to filter entries"
             } else {
-                &self.query
+                &view.query
             },
             20,
             46,
             408,
         )?;
         ui.button("Clear", 440, 46, 82, FILE_CLEAR, false)?;
-        if self.directory != 1 {
-            ui.button("Parent", 534, 46, 96, FILE_BACK, false)?;
-        }
         let entries = self.items()?;
-        let snapshot = DirectorySnapshot::new(nonzero(self.directory), &entries)
-            .map_err(|error| format!("Files preview snapshot: {error:?}"))?;
-        let listing = snapshot
-            .browse::<5>(FileFilter {
-                query: &self.query,
-                ..FileFilter::default()
-            })
-            .map_err(|error| format!("Files preview listing: {error:?}"))?;
+        let listing = self.listing(&entries)?;
         for (index, listed) in listing.entries().enumerate() {
             let id = listed.entry.identity.entry.get();
             let caption = if listed.kind == Kind::Directory {
@@ -185,7 +297,7 @@ impl Files {
                 94 + 42 * index as u32,
                 346,
                 FILE_OPEN + id as u8,
-                self.selected == Some(id),
+                view.selected == Some(listed.entry.identity),
             )?;
         }
         if listing.entries().len() == 0 {
@@ -198,7 +310,10 @@ impl Files {
                 theme.secondary_text,
             )?;
         }
-        if let Some(file) = FILES.iter().find(|file| Some(file.id) == self.selected)
+        if let Some(selected) = view
+            .selected
+            .filter(|&identity| listing.index_of(identity).is_some())
+            && let Some(file) = FILES.iter().find(|file| file.identity() == selected)
             && let Some(text) = file.text
         {
             ui.text(file.name, 388, 96, 344, tokens::BUTTON, theme.text)?;
@@ -218,24 +333,32 @@ impl Files {
 
     fn activate(&mut self, action: u8) {
         match action {
-            FILE_BACK if self.directory != 1 => {
-                self.directory = 1;
-                self.query.clear();
-                self.selected = None;
+            FILE_BACK => self.move_history(FileDirection::Back),
+            FILE_FORWARD => self.move_history(FileDirection::Forward),
+            FILE_PARENT => {
+                if let Some(parent) = self.history.current().parent()
+                    && let Some(&(id, _)) = FIXTURE_DIRECTORIES
+                        .iter()
+                        .find(|&&(_, path)| path == parent)
+                {
+                    self.change_directory(id);
+                }
             }
-            FILE_CLEAR => self.query.clear(),
+            FILE_CLEAR => {
+                self.history.current_state_mut().query.clear();
+                self.revalidate_selection();
+            }
             FILE_OPEN..=31 => {
                 let id = u64::from(action - FILE_OPEN);
                 if let Some(file) = FILES
                     .iter()
-                    .find(|file| file.id == id && file.directory == self.directory)
+                    .find(|file| file.id == id && file.directory == self.view().id)
+                    && self.visible(file.identity())
                 {
                     if file.text.is_none() {
-                        self.directory = id;
-                        self.query.clear();
-                        self.selected = None;
+                        self.change_directory(id);
                     } else {
-                        self.selected = Some(id);
+                        self.history.current_state_mut().selected = Some(file.identity());
                     }
                 }
             }
@@ -882,9 +1005,7 @@ impl Apps {
     pub(super) fn text(&mut self, app: App, input: &str) {
         match app {
             App::Terminal => self.terminal.text(input),
-            App::Files => input
-                .chars()
-                .for_each(|scalar| edit(&mut self.files.query, scalar, FILE_QUERY_BYTES)),
+            App::Files => self.files.edit_query(input),
             App::Store => self.store.text(input),
             App::Calculator => self.calculator.text(input),
             App::Editor => self.editor.text(input),

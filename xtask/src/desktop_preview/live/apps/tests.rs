@@ -1,18 +1,108 @@
 use super::*;
 
 #[test]
-fn exercises_preview_fixture_navigation_and_content_selection() {
+fn fixture_files_restores_history_filters_and_only_visible_selections() {
     let mut apps = Apps::new().unwrap();
     assert_eq!(apps.files.items().unwrap().len(), 3);
+    apps.text(App::Files, "doc");
     apps.activate(App::Files, FILE_OPEN + 2);
-    assert_eq!(apps.files.directory, 2);
+    assert_eq!(apps.files.view().id, 2);
+    assert!(apps.files.view().query.is_empty());
     apps.text(App::Files, "Note");
-    assert_eq!(apps.files.query, "Note");
     apps.activate(App::Files, FILE_OPEN + 4);
-    assert_eq!(apps.files.selected, Some(4));
+    assert_eq!(
+        apps.files
+            .view()
+            .selected
+            .map(|identity| identity.entry.get()),
+        Some(4)
+    );
+    apps.activate(App::Files, FILE_OPEN + 5);
+    assert_eq!(
+        apps.files
+            .view()
+            .selected
+            .map(|identity| identity.entry.get()),
+        Some(4)
+    );
+
     apps.activate(App::Files, FILE_BACK);
-    assert_eq!(apps.files.directory, 1);
-    assert!(apps.files.selected.is_none());
+    assert_eq!(apps.files.history.current().as_str(), "/");
+    assert_eq!(apps.files.view().query, "doc");
+    assert!(apps.files.view().selected.is_none());
+    apps.activate(App::Files, FILE_FORWARD);
+    assert_eq!(apps.files.history.current().as_str(), "/Documents");
+    assert_eq!(apps.files.view().query, "Note");
+    assert_eq!(
+        apps.files
+            .view()
+            .selected
+            .map(|identity| identity.entry.get()),
+        Some(4)
+    );
+
+    apps.text(App::Files, "x");
+    assert!(apps.files.view().selected.is_none());
+    apps.activate(App::Files, FILE_OPEN + 4);
+    assert!(apps.files.view().selected.is_none());
+    apps.activate(App::Files, FILE_PARENT);
+    assert_eq!(apps.files.history.current().as_str(), "/");
+    assert!(apps.files.view().query.is_empty());
+    apps.activate(App::Files, FILE_BACK);
+    assert_eq!(apps.files.view().query, "Notex");
+    apps.activate(App::Files, FILE_BACK);
+    assert_eq!(apps.files.view().query, "doc");
+    apps.activate(App::Files, FILE_OPEN + 2);
+    assert!(apps.files.history.target(FileDirection::Forward).is_none());
+    assert!(apps.files.view().selected.is_none());
+    assert!(apps.files.view().query.is_empty());
+}
+
+#[test]
+fn rendered_files_history_controls_restore_the_confirmed_fixture_directory() -> crate::Result {
+    use crate::desktop_preview::live::{Session, paint::Renderer};
+
+    fn click(session: &mut Session, action: u8) -> crate::Result {
+        let id = session.windows[App::Files.offset()].unwrap().id;
+        let window = session
+            .scene
+            .windows()
+            .windows()
+            .iter()
+            .find(|window| window.id == id)
+            .expect("Files window")
+            .bounds;
+        let button = session.action_maps[App::Files.offset()]
+            .iter()
+            .find(|target| target.action == action)
+            .expect("painted Files action")
+            .bounds;
+        session.event(Event::Down(
+            (window.x + button.x + 8) as u32,
+            (window.y + button.y + 8) as u32,
+        ))
+    }
+
+    let mut session = Session::new(Mode::Light, false)?;
+    let mut renderer = Renderer::new()?;
+    session.launch(App::Files)?;
+    session.event(Event::Text("Doc"))?;
+    renderer.frame(&mut session)?;
+    assert!(
+        !session.action_maps[App::Files.offset()]
+            .iter()
+            .any(|target| target.action == FILE_BACK)
+    );
+    click(&mut session, FILE_OPEN + 2)?;
+    session.event(Event::Text("Note"))?;
+    renderer.frame(&mut session)?;
+    click(&mut session, FILE_BACK)?;
+    assert_eq!(session.apps.files.view().query, "Doc");
+    renderer.frame(&mut session)?;
+    click(&mut session, FILE_FORWARD)?;
+    assert_eq!(session.apps.files.history.current().as_str(), "/Documents");
+    assert_eq!(session.apps.files.view().query, "Note");
+    Ok(())
 }
 
 #[test]
