@@ -89,9 +89,16 @@ ui_target="$target/ui-cargo"
     done
 } >"$run/ui-build.log" 2>&1
 
+ui_elf=$(bash "$sdk/ui-components/build-native.sh" "$ui_target" 2>"$run/ui-native-build.log") || {
+    cat -- "$run/ui-native-build.log" >&2
+    exit 1
+}
+cp -- "$ui_elf" "$run/bnix-sdk-ui-native"
+
 (
     cd -- "$run"
-    sha256sum cli/bin/hello-bnix cli/manifest.tsv hello-bnix.bnpkg light.ppm dark.ppm high-contrast.ppm > SHA256SUMS
+    sha256sum cli/bin/hello-bnix cli/manifest.tsv hello-bnix.bnpkg \
+        light.ppm dark.ppm high-contrast.ppm bnix-sdk-ui-native > SHA256SUMS
     {
         printf 'B-nix OS SDK verification\n\n'
         rustc --version
@@ -103,7 +110,8 @@ ui_target="$target/ui-cargo"
         printf 'The provisional package archive round-tripped the original manifest and validated ELF.\n'
         printf 'Shared-renderer PPM files passed the header and size checks at 392 x 128 for all three themes.\n'
         printf 'Toolkit reference-pixel regression passed.\n'
-        printf 'Scope: local package and ELF validation and host rendering. Guest installation and launch are pending.\n'
+        printf 'The locked freestanding UI build is included as bnix-sdk-ui-native.\n'
+        printf 'Scope: SDK build, local package and CLI ELF validation, and host rendering. Guest execution is a separate check.\n'
         printf '\nVerified artifact digests\n'
         cat SHA256SUMS
         printf '\nGenerated M7 manifest\n'

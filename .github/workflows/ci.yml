@@ -63,6 +63,7 @@ jobs:
           cargo run --locked --release -p xtask -- installer-preview target/bnix/installer-preview
       - name: Verify reproducible SDK example artifacts
         run: |
+          set -o pipefail
           first=$(bash sdk/verify.sh "$(mktemp -d)")
           second=$(bash sdk/verify.sh "$(mktemp -d)")
           evidence=target/bnix/sdk-verification
@@ -75,6 +76,9 @@ jobs:
           diff -u "$(dirname "$first")/SHA256SUMS" "$(dirname "$second")/SHA256SUMS" \
             | tee "$evidence/replay.log"
           cp "$(dirname "$first")/cli/bin/hello-bnix" "$RUNNER_TEMP/hello-bnix"
+          cp "$(dirname "$first")/bnix-sdk-ui-native" "$RUNNER_TEMP/bnix-sdk-ui-native"
+          grep -E '^[a-f0-9]{64}  bnix-sdk-ui-native$' "$(dirname "$first")/SHA256SUMS" \
+            > "$RUNNER_TEMP/bnix-sdk-ui-native.sha256"
       - name: Verify inputs and rebuild UEFI image
         run: |
           cargo xtask fetch
@@ -83,16 +87,22 @@ jobs:
           sha256sum target/bnix/normal/{bnix.iso,initramfs.bnix,cargo/x86_64-unknown-none/release/bnix-kernel} > target/bnix/artifact-sha256.txt
           cargo xtask image
           sha256sum -c target/bnix/artifact-sha256.txt
+      - name: Verify prepared UEFI media and reject altered fixtures
+        run: |
+          set -o pipefail
+          python3 tools/installer/test-verify-boot-fixture.py target/release/xtask target/bnix/normal/iso \
+            | tee target/bnix/uefi-fixture-readback.result.txt
       - name: Boot the normal image from a disposable UEFI disk without an ISO
         run: bash tools/qa/uefi-disk-boot.sh target/release/xtask target/bnix/normal/iso target/bnix/uefi-disk-boot
       - name: Execute the SDK CLI example as an isolated initial process
         run: target/release/xtask sdk-cli-smoke "$RUNNER_TEMP/hello-bnix" target/bnix/sdk-cli-native
       - name: Verify Silver Birch SDK pixels in a native initial process
         run: |
-          sample=$(bash sdk/ui-components/build-native.sh)
-          target/release/xtask sdk-ui-smoke "$sample" target/bnix/sdk-ui-native
+          (cd "$RUNNER_TEMP" && sha256sum --strict --check bnix-sdk-ui-native.sha256)
+          target/release/xtask sdk-ui-smoke "$RUNNER_TEMP/bnix-sdk-ui-native" target/bnix/sdk-ui-native
       - name: Rebuild the same commit from a separate source directory
         run: |
+          set -o pipefail
           source_dir=$(mktemp -d)
           git archive HEAD | tar -x -C "$source_dir"
           (
@@ -101,7 +111,7 @@ jobs:
             cargo xtask image
             sha256sum -c "$GITHUB_WORKSPACE/target/bnix/artifact-sha256.txt"
             sample=$(bash sdk/ui-components/build-native.sh)
-            cmp "$sample" "$GITHUB_WORKSPACE/target/sdk-ui-cargo/x86_64-unknown-none/release/bnix-sdk-ui-native"
+            cmp "$sample" "$RUNNER_TEMP/bnix-sdk-ui-native"
           )
       - name: Boot, exception, and paging tests
         run: cargo xtask test
@@ -109,6 +119,7 @@ jobs:
         run: cargo xtask test --suite memory-high
       - name: Native storage checkpoint interruption and recovery
         run: |
+          set -o pipefail
           scratch=$(mktemp -d)
           export evidence="$PWD/target/bnix/root-crash-evidence.tar"
           trap '(cd "$scratch" && find . -type f \( -name "*.log" -o -name "*.jsonl" \) -print0 | tar --null -T - -cf "$evidence")' EXIT
