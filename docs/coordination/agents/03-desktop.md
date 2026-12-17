@@ -336,3 +336,10 @@ The window stack can create one live modal child per visible parent under the sa
 Focused modal closure restores the parent, and an open chain must be unwound from its leaf before hiding or closing the parent. Disconnect removes the complete same-client chain and capture while preserving other clients. Toolkit widget focus, workspace integration and authenticated native IPC remain caller concerns.
 
 On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 94 tests. New fixtures cover nested focus restoration, parent and unrelated pointer routing, an overlapping foreground sibling, capture cancellation, foreign and stale ownership, atomic rejection and disconnect recovery. Formatting, strict locked offline host and freestanding Clippy, and the locked `x86_64-unknown-none` build exited 0. See `target/desktop-d542/validation.log`. No desktop preview or QEMU paths were changed or exercised for this slice.
+
+
+## D-543 modal-aware workspace focus and membership
+
+The compositor exposes both the top-level focus identity and the actual keyboard target. A workspace tracks each top-level window once and its overview includes the live modal chain in painter order. A modal cannot be tracked or moved independently of its root. Keyboard cycling visits each root once, continues from the root of a focused modal, and resolves the selected root to its current live leaf. Remembered focus stores the root so dismissing or replacing a dialog does not lose the selection. The caller still applies visibility and focus when changing workspaces.
+
+On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 96 tests. New fixtures exercise forward and reverse traversal with nested dialogs, rejection of independent modal membership, workspace moves, restoration after modal replacement, and fallback after disconnect. Formatting, strict locked offline host and freestanding Clippy, and the locked `x86_64-unknown-none` build exited 0. See `target/desktop-d543/validation.log`. The host and native workspace controllers and QEMU were outside this checkpoint.

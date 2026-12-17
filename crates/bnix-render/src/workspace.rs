@@ -22,6 +22,7 @@ pub enum Error {
     LastWorkspace,
     UnknownWindow,
     TrackedWindow,
+    ModalWindow,
     UnavailableFocus,
 }
 
@@ -133,6 +134,7 @@ impl Workspaces {
         self.active()
     }
 
+    /// Track a top-level window. Its modal descendants inherit membership.
     pub fn track(
         &mut self,
         stack: &WindowStack,
@@ -140,8 +142,8 @@ impl Workspaces {
         workspace: WorkspaceId,
     ) -> Result<(), Error> {
         self.index(workspace)?;
-        if !stack.windows().iter().any(|entry| entry.id == window) {
-            return Err(Error::UnknownWindow);
+        if stack.focus_root(window).map_err(|_| Error::UnknownWindow)? != window {
+            return Err(Error::ModalWindow);
         }
         if self
             .members
@@ -160,8 +162,8 @@ impl Workspaces {
         Ok(())
     }
 
-    /// Change only membership. The window identity, ownership and painter
-    /// order remain in the compositor's window stack.
+    /// Move a top-level window and its modal chain as one workspace entry.
+    /// The caller applies visibility and focus changes independently.
     pub fn move_window(
         &mut self,
         stack: &WindowStack,
@@ -169,8 +171,8 @@ impl Workspaces {
         workspace: WorkspaceId,
     ) -> Result<(), Error> {
         self.index(workspace)?;
-        if !stack.windows().iter().any(|entry| entry.id == window) {
-            return Err(Error::UnknownWindow);
+        if stack.focus_root(window).map_err(|_| Error::UnknownWindow)? != window {
+            return Err(Error::ModalWindow);
         }
         let member = self
             .members
@@ -200,8 +202,8 @@ impl Workspaces {
         }
     }
 
-    /// Enumerate only live members in back-to-front painter order. Hidden
-    /// members retain their visibility flag for an overview to handle.
+    /// Enumerate live members and their modal descendants in painter order.
+    /// Hidden top-level windows retain their visibility flags.
     pub fn overview<'a>(
         &'a self,
         stack: &'a WindowStack,
@@ -209,50 +211,48 @@ impl Workspaces {
     ) -> Result<impl DoubleEndedIterator<Item = &'a Window>, Error> {
         self.index(workspace)?;
         Ok(stack.windows().iter().filter(move |window| {
-            self.members
-                .iter()
-                .flatten()
-                .any(|entry| entry.window == window.id && entry.workspace == workspace)
+            stack
+                .focus_root(window.id)
+                .is_ok_and(|root| self.contains_root(root, workspace))
         }))
     }
 
+    /// Remember the top-level identity so closing a modal does not lose focus.
     pub fn remember_focus(&mut self, stack: &WindowStack, window: WindowId) -> Result<(), Error> {
-        if !self
-            .overview(stack, self.active())?
-            .any(|entry| entry.id == window && entry.visible)
-        {
+        let root = stack
+            .focus_root(window)
+            .map_err(|_| Error::UnavailableFocus)?;
+        if !self.contains_root(root, self.active()) || stack.focus_target(window).is_err() {
             return Err(Error::UnavailableFocus);
         }
-        self.workspaces[self.active].remembered = Some(window);
+        self.workspaces[self.active].remembered = Some(root);
         Ok(())
     }
 
-    /// Prefer the saved live visible member, otherwise the frontmost live
-    /// visible member. The compositor applies the focus as a separate action.
+    /// Prefer the remembered visible root, otherwise the frontmost visible
+    /// member. In either case return the current modal leaf when present.
     pub fn preferred_focus(
         &self,
         stack: &WindowStack,
         workspace: WorkspaceId,
     ) -> Result<Option<WindowId>, Error> {
         let index = self.index(workspace)?;
-        let remembered = self.workspaces[index].remembered;
-        let mut visible = self
+        if let Some(target) = self.workspaces[index]
+            .remembered
+            .and_then(|root| stack.focus_target(root).ok())
+        {
+            return Ok(Some(target));
+        }
+        Ok(self
             .overview(stack, workspace)?
             .rev()
-            .filter(|window| window.visible);
-        let foremost = visible.next().map(|entry| entry.id);
-        if let Some(id) = remembered
-            && (foremost == Some(id) || visible.any(|entry| entry.id == id))
-        {
-            return Ok(Some(id));
-        }
-        Ok(foremost)
+            .find_map(|window| stack.focus_target(window.id).ok()))
     }
 
     /// Pick a keyboard focus target from the active workspace. The order
-    /// follows membership slots and survives raising windows in the stack.
-    /// Tracking a new window fills the first free slot. Hidden and closed
-    /// members are skipped, even before the caller prunes closed slots.
+    /// follows top-level membership slots and survives raising windows in
+    /// the stack. Modal descendants share their root's slot. Hidden and
+    /// closed members are skipped even before the caller prunes closed slots.
     ///
     /// Wrap at either end. With no eligible current focus, start at the
     /// first member in the requested direction. The caller applies focus.
@@ -269,10 +269,19 @@ impl Workspaces {
                     .iter()
                     .any(|window| window.id == id && window.visible)
             });
-        match direction {
-            Direction::Next => step(eligible, stack.focused()),
-            Direction::Previous => step(eligible.rev(), stack.focused()),
-        }
+        let focused = stack.focused_root();
+        let root = match direction {
+            Direction::Next => step(eligible, focused),
+            Direction::Previous => step(eligible.rev(), focused),
+        }?;
+        stack.focus_target(root).ok()
+    }
+
+    fn contains_root(&self, root: WindowId, workspace: WorkspaceId) -> bool {
+        self.members
+            .iter()
+            .flatten()
+            .any(|entry| entry.window == root && entry.workspace == workspace)
     }
 
     fn index(&self, workspace: WorkspaceId) -> Result<usize, Error> {

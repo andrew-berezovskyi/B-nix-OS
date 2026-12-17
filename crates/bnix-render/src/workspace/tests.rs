@@ -215,3 +215,119 @@ fn keyboard_navigation_skips_hidden_closed_untracked_and_other_workspaces() {
     stack.set_visible(moved, false).unwrap();
     assert_eq!(workspaces.next_window(&stack, Direction::Next), None);
 }
+
+#[test]
+fn modal_chains_take_one_workspace_cycle_slot_and_yield_the_current_leaf() {
+    let mut workspaces = Workspaces::new();
+    let active = workspaces.active();
+    let other_workspace = workspaces.create().unwrap();
+    let mut stack = stack();
+    let client = stack.connect_client().unwrap();
+    let first = stack.insert_owned(client, bounds(1)).unwrap();
+    let second = stack.insert(bounds(12)).unwrap();
+    let third = stack.insert(bounds(25)).unwrap();
+    let outside = stack.insert(bounds(39)).unwrap();
+    for (id, workspace) in [
+        (first, active),
+        (second, active),
+        (third, active),
+        (outside, other_workspace),
+    ] {
+        workspaces.track(&stack, id, workspace).unwrap();
+    }
+    stack.focus(first).unwrap();
+    let dialog = stack.insert_modal(client, first, bounds(2)).unwrap();
+    let confirmation = stack.insert_modal(client, dialog, bounds(3)).unwrap();
+    assert_eq!(stack.focused(), Some(confirmation));
+    assert_eq!(stack.focused_root(), Some(first));
+    assert_eq!(stack.focus_root(dialog), Ok(first));
+    assert_eq!(
+        workspaces.track(&stack, confirmation, other_workspace),
+        Err(Error::ModalWindow)
+    );
+    assert_eq!(
+        workspaces.move_window(&stack, dialog, other_workspace),
+        Err(Error::ModalWindow)
+    );
+    assert_eq!(
+        workspaces.preferred_focus(&stack, active),
+        Ok(Some(confirmation))
+    );
+
+    for expected in [second, third, confirmation, second, third] {
+        assert_eq!(
+            workspaces.next_window(&stack, Direction::Next),
+            Some(expected)
+        );
+        stack.focus(expected).unwrap();
+    }
+    for expected in [second, confirmation, third] {
+        assert_eq!(
+            workspaces.next_window(&stack, Direction::Previous),
+            Some(expected)
+        );
+        stack.focus(expected).unwrap();
+    }
+    workspaces.select(other_workspace).unwrap();
+    assert_eq!(
+        workspaces.next_window(&stack, Direction::Previous),
+        Some(outside)
+    );
+}
+
+#[test]
+fn modal_workspace_membership_and_remembered_focus_follow_the_root_lifetime() {
+    let mut workspaces = Workspaces::new();
+    let current = workspaces.active();
+    let target = workspaces.create().unwrap();
+    let mut stack = stack();
+    let client = stack.connect_client().unwrap();
+    let root = stack.insert_owned(client, bounds(1)).unwrap();
+    let other = stack.insert(bounds(35)).unwrap();
+    workspaces.track(&stack, root, current).unwrap();
+    workspaces.track(&stack, other, target).unwrap();
+    let dialog = stack.insert_modal(client, root, bounds(2)).unwrap();
+    workspaces.remember_focus(&stack, dialog).unwrap();
+
+    workspaces.move_window(&stack, root, target).unwrap();
+    assert!(
+        workspaces
+            .overview(&stack, current)
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert!(
+        workspaces
+            .overview(&stack, target)
+            .unwrap()
+            .map(|window| window.id)
+            .eq([root, other, dialog])
+    );
+    assert_eq!(
+        workspaces.remember_focus(&stack, dialog),
+        Err(Error::UnavailableFocus)
+    );
+    workspaces.select(target).unwrap();
+    workspaces.remember_focus(&stack, dialog).unwrap();
+
+    stack.close(dialog).unwrap();
+    stack.focus(other).unwrap();
+    assert_eq!(workspaces.preferred_focus(&stack, target), Ok(Some(root)));
+    let replacement = stack.insert_modal(client, root, bounds(3)).unwrap();
+    assert_ne!(replacement, dialog);
+    assert_eq!(
+        workspaces.preferred_focus(&stack, target),
+        Ok(Some(replacement))
+    );
+    stack.disconnect_client(client).unwrap();
+    assert_eq!(stack.focused_root(), Some(other));
+    assert_eq!(workspaces.preferred_focus(&stack, target), Ok(Some(other)));
+    assert!(
+        workspaces
+            .overview(&stack, target)
+            .unwrap()
+            .map(|window| window.id)
+            .eq([other])
+    );
+}
