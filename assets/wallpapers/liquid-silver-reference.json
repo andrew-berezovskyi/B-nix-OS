@@ -1,0 +1,54 @@
+{
+  "profiles": {
+    "1080p": {
+      "liquid-silver-dark-1920x1080.png": {
+        "bytes": 419778,
+        "height": 1080,
+        "png_sha256": "3f404bb9ae180a3bb0d11f36a13ae68fd6fdff28449145ae2e8127ca9a3031f5",
+        "rgb_sha256": "57290f707c0f9936a3f2dc511f66db49223207d5933beb15f26306badddaf8e5",
+        "width": 1920
+      },
+      "liquid-silver-light-1920x1080.png": {
+        "bytes": 496000,
+        "height": 1080,
+        "png_sha256": "4e4eb854ede21bd37842fac8476d5fa6787a0aff13d7750c50b1bd41599576f3",
+        "rgb_sha256": "1df6bf16e84e6bc372e02d65b823d5e300997c92c3b7609733956d9591f153e2",
+        "width": 1920
+      }
+    },
+    "4k": {
+      "liquid-silver-dark-3840x2160.png": {
+        "bytes": 1313300,
+        "height": 2160,
+        "png_sha256": "50567203cc8b6394b6eb865106a91763de0c75f11eb1fd367bd6e667110f4d60",
+        "rgb_sha256": "3aca811bc4d87d55a771260f2d31752a76e55cffa0fad6c0b77aabc201b28d49",
+        "width": 3840
+      },
+      "liquid-silver-light-3840x2160.png": {
+        "bytes": 1602363,
+        "height": 2160,
+        "png_sha256": "039ee0fc11a4baebf91890663c1aadfd493eae4484816f772070607823aeb980",
+        "rgb_sha256": "c7cefb54784341a1a5ffc69a71f019945be044776bb3efc417b574c7ebcb7a71",
+        "width": 3840
+      }
+    },
+    "preview": {
+      "liquid-silver-dark-960x540.png": {
+        "bytes": 140676,
+        "height": 540,
+        "png_sha256": "a30fcd9213c4e278a710714d7ca0c0ca966b03ebb4f674d9bb9584a6776ed396",
+        "rgb_sha256": "601ce835a2e420f8776f9d7f09d921cede45ab461de9b6fef1ca4edf6ecf1868",
+        "width": 960
+      },
+      "liquid-silver-light-960x540.png": {
+        "bytes": 165805,
+        "height": 540,
+        "png_sha256": "d450499bce3b226ab02d63fc363db5a8d2274144fb0336c80cd86d7dc9534d6f",
+        "rgb_sha256": "840792d512b3328e46e2e2bbd92922285fc3da3a0f1fdd40cdd7670e3a51ad1f",
+        "width": 960
+      }
+    }
+  },
+  "python": "3.12.3",
+  "zlib": "1.3"
+}
