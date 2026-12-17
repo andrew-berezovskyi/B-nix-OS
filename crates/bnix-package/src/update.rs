@@ -194,10 +194,7 @@ impl<'a, 'm> Catalog<'a, 'm> {
             .map_err(Error::Dependencies)?;
         for step in dependencies.steps() {
             let index = step.catalog_index;
-            if !self
-                .admission(index, environment)
-                .is_some_and(|release| release.compatible)
-            {
+            if !self.is_compatible(index, environment) {
                 return Err(Error::DisallowedDependency {
                     catalog_index: index,
                 });
@@ -207,6 +204,11 @@ impl<'a, 'm> Catalog<'a, 'm> {
             candidate,
             dependencies,
         })
+    }
+
+    pub(crate) fn is_compatible(&self, index: usize, environment: Environment) -> bool {
+        self.admission(index, environment)
+            .is_some_and(|release| release.compatible)
     }
 
     fn admitted_releases(
