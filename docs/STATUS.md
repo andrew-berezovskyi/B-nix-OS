@@ -11,6 +11,12 @@ The multi-agent kernel work extends the initramfs baseline `0d2d8b7`. The [kerne
 | M4 | IN PROGRESS | Isolated QEMU profiles verify AP dispatch, live read-only VirtIO DMA and GPT recovery. Production SMP scheduling, VFS and persistent writes are open. |
 | M5–M11 | PLANNED | Portable software rendering, input routing and application models have component evidence. Native integration and acceptance follow [SPEC.md](SPEC.md). |
 
+## M5 Silver Birch control appearance
+
+The portable Toolkit uses shared Silver Birch colors, spacing, typography, radii, and focus tokens. `bnix-ui-theme` resolves and paints button, text field, switch, menu, and menu-item chrome using `bnix-render`. Pixel fixtures check rounding, clipping, focus and error outlines, switch thumb position, menu selection and row padding. They use a BGRA buffer with odd stride. Contrast checks exercise the light, dark and high-contrast semantic pairs.
+
+The locked renderer, UI focus and UI theme suites, strict host and freestanding Clippy, and the freestanding theme build passed. See `target/bnix/silver-birch-controls.log`. This checkpoint is independent of native text and display presentation. No graphical QEMU session was used for this component.
+
 ## M3 acceptance evidence
 
 | Requirement | Verified VM evidence |

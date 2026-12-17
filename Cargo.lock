@@ -121,6 +121,9 @@ version = "0.1.0"
 [[package]]
 name = "bnix-ui-theme"
 version = "0.1.0"
+dependencies = [
+ "bnix-render",
+]
 
 [[package]]
 name = "bnix-vfs"

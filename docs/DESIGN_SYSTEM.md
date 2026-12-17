@@ -18,4 +18,16 @@ The website uses local Manrope Variable and a system monospace fallback for code
 
 ## Desktop
 
-B-nix Desktop will use original visual assets, semantic color tokens, keyboard access, light and dark themes, and English and Ukrainian localization. Legacy assets require provenance and license review before reuse. See [SPEC.md](SPEC.md) for the approved design direction. The current image displays a bootstrap indicator through the boot framebuffer.
+B-nix Desktop uses the approved Silver Birch palette as the basis for independent light, dark, and high-contrast semantic color roles. The portable Toolkit gets its color roles from `bnix-ui-theme::Mode` and its shared spacing, radii, control heights, focus width, and text metrics from `bnix-ui-theme::tokens`. UI text selects Inter and code selects JetBrains Mono. The metrics are logical design values. The Toolkit adapter applies output scale to geometry and text before presentation.
+
+| Token group | Initial values |
+| --- | --- |
+| Spacing | 4, 8, 12, 16, 24, 32 logical px |
+| Corner radius | 4 for menu rows, 8 for controls, 12 for menus, 16 for panels |
+| Control and menu row | 36 and 32 logical px |
+| Body, caption, heading | 14/20, 12/16, and 20/28 size/line-height |
+| Border and focus width | 1 and 2 logical px |
+
+`bnix-ui-theme::controls` resolves button, text field, switch, menu, and menu item appearance from caller-owned state. It paints bounded software surfaces with `bnix-render` and clips writes to damage. Disabled state suppresses focus decoration. Error fields retain their error outline when focused. Checked switches move the thumb. Selected menu rows retain the semantic selection pair. The host tests check text, borders, focus, indicator contrast, and pixel placement in light and dark modes with odd stride.
+
+Native Toolkit integration still needs text rasterization, per-output scaling, input routing, and display presentation. The controls accept state from that adapter and leave labels, carets, text editing, and actions to it. See [the approved M5 design](M5_DESKTOP_SPEC.md).

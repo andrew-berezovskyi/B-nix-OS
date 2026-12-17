@@ -119,5 +119,6 @@ The starting baseline is `0d2d8b7`. M0–M3 are verified. Native M4 work and lat
 | D-519 | 03 | VERIFIED COMPONENT | `57685e0` preserves existing geometry until the current owner commits a correctly sized replacement frame. |
 | D-517 | 03 | VERIFIED COMPONENT | `b65578a` removes a disconnected client's windows, preserves survivor paint order and restores focus. The exposed-pixel reference passed. |
 | D-516 | 03 | VERIFIED COMPONENT | `f7a96b8` verifies portable buffer generations and exact commit/read completion ownership. Native compositor mappings remain open. |
+| A-518 | 01 | VERIFIED COMPONENT | Silver Birch control tokens and clipped software painting cover buttons, fields, switches and menus. Host pixel and contrast checks cover both themes. The native Toolkit adapter remains open. |
 
 Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kernel share the scoped MMIO contract for the first live VirtIO register reads. Desktop and Apps can continue verifying the software scene and application data models while the M4 gate is open.

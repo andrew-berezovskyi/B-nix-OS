@@ -132,6 +132,44 @@ impl<'a> SurfaceMut<'a> {
         Ok(Self { layout, bytes })
     }
 
+    /// Paint an opaque rounded rectangle in surface pixels. The radius
+    /// clamps to half the shorter side. Corners use binary pixel coverage.
+    pub fn fill_rounded(&mut self, rect: Rect, radius: u32, rgb: [u8; 3], clip: Rect) {
+        let x = i64::from(rect.x);
+        let y = i64::from(rect.y);
+        let width = i64::from(rect.width);
+        let height = i64::from(rect.height);
+        let left = x.max(i64::from(clip.x)).max(0);
+        let top = y.max(i64::from(clip.y)).max(0);
+        let right = (x + width)
+            .min(i64::from(clip.x) + i64::from(clip.width))
+            .min(i64::from(self.layout.width));
+        let bottom = (y + height)
+            .min(i64::from(clip.y) + i64::from(clip.height))
+            .min(i64::from(self.layout.height));
+        if left >= right || top >= bottom {
+            return;
+        }
+        let radius = i64::from(radius).min(width.min(height) / 2);
+        let pixel = self.layout.format.rgba([rgb[0], rgb[1], rgb[2], 255]);
+        for row in top..bottom {
+            let near_y = (row - y).min(y + height - 1 - row);
+            for column in left..right {
+                let near_x = (column - x).min(x + width - 1 - column);
+                if near_x < radius && near_y < radius {
+                    let dx = i128::from(2 * (radius - near_x) - 1);
+                    let dy = i128::from(2 * (radius - near_y) - 1);
+                    let diameter = i128::from(2 * radius);
+                    if dx * dx + dy * dy > diameter * diameter {
+                        continue;
+                    }
+                }
+                let offset = self.layout.offset(column as usize, row as usize);
+                self.bytes[offset..offset + PIXEL_BYTES].copy_from_slice(&pixel);
+            }
+        }
+    }
+
     /// Composite source-over at the given signed position, clipped to the
     /// destination and the supplied rectangle. Returns the processed bounds.
     ///
