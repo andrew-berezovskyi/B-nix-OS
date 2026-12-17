@@ -3,8 +3,8 @@ use std::{env, ffi::OsString, path::Path};
 use bnix_package::{
     MAX_BYTES, Manifest,
     catalog_index::{MAX_INDEX_BYTES, Releases},
-    catalog_signature::{self, Algorithm, ENVELOPE_BYTES, SignedEvidence},
-    catalog_trust::{Baseline, Evidence, Policy, STATEMENT_BYTES, Scope},
+    catalog_signature::{self, Algorithm, ENVELOPE_BYTES, Envelope, SignedEvidence},
+    catalog_trust::{Baseline, Checkpoint, Evidence, Policy, STATEMENT_BYTES, Scope},
 };
 use core::num::NonZeroU64;
 
@@ -53,8 +53,29 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
     let key_id = crypto::hex(key_id)?;
     let public_key = crypto::read_exact::<{ crypto::PUBLIC_KEY_BYTES }>(Path::new(public_key))?;
     let statement = crypto::read_exact::<STATEMENT_BYTES>(Path::new(statement))?;
-    let index = crypto::read_bounded(Path::new(index), MAX_INDEX_BYTES)?;
     let envelope = crypto::read_exact::<ENVELOPE_BYTES>(Path::new(envelope))?;
+    let checkpoint = Checkpoint::decode_statement(&statement)
+        .map_err(|error| format!("invalid trust statement {error:?}"))?;
+    if checkpoint.scope != scope {
+        return Err("statement scope differs from the pinned repository or channel".into());
+    }
+    let verified_envelope = Envelope::parse(&envelope)
+        .map_err(|error| format!("invalid detached envelope {error:?}"))?;
+    if verified_envelope.algorithm != Algorithm::Ed25519 || verified_envelope.key_id != &key_id {
+        return Err("envelope algorithm or key ID differs from the pinned key".into());
+    }
+    {
+        let scratch = crypto::Scratch::new(&env::temp_dir())?;
+        crypto::verify_ed25519(
+            openssl,
+            &scratch,
+            &public_key,
+            &statement,
+            verified_envelope.signature,
+        )?;
+    }
+
+    let index = crypto::read_bounded(Path::new(index), MAX_INDEX_BYTES)?;
     let mut channels = Vec::with_capacity(release_args.len() / 2);
     let mut manifest_bytes = Vec::with_capacity(release_args.len() / 2);
     for pair in release_args.chunks_exact(2) {
@@ -77,8 +98,6 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
         _ => return Err("select bootstrap or resume explicitly".into()),
     };
 
-    let scratch = crypto::Scratch::new(&env::temp_dir())?;
-    let mut verifier_error = None;
     let mut digest_error = None;
     let prepared = catalog_signature::prepare(
         policy,
@@ -96,26 +115,11 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
         },
         now,
         baseline,
+        // Policy sees the same immutable statement and detached fields just verified above.
         |request| {
-            if request.scope != scope
-                || request.envelope.algorithm != Algorithm::Ed25519
-                || request.envelope.key_id != &key_id
-            {
-                return false;
-            }
-            match crypto::verify_ed25519(
-                openssl,
-                &scratch,
-                &public_key,
-                request.statement,
-                request.envelope.signature,
-            ) {
-                Ok(()) => true,
-                Err(error) => {
-                    verifier_error = Some(error);
-                    false
-                }
-            }
+            request.scope == scope
+                && request.envelope == verified_envelope
+                && core::ptr::eq(request.statement, &statement)
         },
         |bytes| match crypto::sha256(openssl, bytes) {
             Ok(digest) => digest,
@@ -127,7 +131,7 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
             }
         },
     );
-    if let Some(error) = verifier_error.or(digest_error) {
+    if let Some(error) = digest_error {
         return Err(error);
     }
     let pending = prepared.map_err(|error| format!("catalogue rejected: {error:?}"))?;
