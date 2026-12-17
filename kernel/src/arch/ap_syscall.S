@@ -77,12 +77,27 @@ bnix_ap_syscall_entry:
     or rax, rdx
     mov rcx, rax
     mov rdx, r10
+    .if {ipc_enabled}
+    sub rsp, 512
+    fxsave64 [rsp]
+    .endif
     call bnix_ap_sys_check
+    .if {ipc_enabled}
+    fxrstor64 [rsp]
+    add rsp, 512
+    .endif
+    cmp eax, 5
+    je .Lap_sys_park
     test eax, eax
     jnz .Lap_sys_terminal
     bnix_syscall_pop_gprs
     swapgs
     iretq
+
+.Lap_sys_park:
+    /* An attributed private receive owns the saved frame and FP image. */
+    fxsave64 [rip + BNIX_AP_DETACHED_FX]
+    jmp .Lap_sys_terminal
 
 .global bnix_ap_elf_timer_gate
 bnix_ap_elf_timer_gate:
