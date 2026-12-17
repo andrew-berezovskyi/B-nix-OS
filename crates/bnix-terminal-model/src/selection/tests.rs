@@ -77,3 +77,78 @@ fn reads_scrolled_rows_in_display_order_and_handles_empty_intervals() {
     let empty = Selection::new(&screen, point(0, 1), point(0, 1)).unwrap();
     assert_eq!(empty.extract(&screen, &mut []), Ok(""));
 }
+
+#[test]
+fn publishes_mixed_retained_and_live_rows_in_exact_visible_order() {
+    use crate::scrollback::Browse;
+
+    let mut screen = Scrollback::<2, 3, 1>::new().unwrap();
+    Decoder::default().feed("A\u{e9}\r\nB\u{1f642}\r\nC?".as_bytes(), |event| {
+        screen.apply(event)
+    });
+    assert!(screen.browse(Browse::Earlier));
+    assert_eq!(screen.offset(), 1);
+    let mut selection = screen.select_visible(point(1, 2), point(0, 0)).unwrap();
+    selection.extend(point(0, 1)).unwrap();
+    assert_eq!(selection.anchor(), point(1, 2));
+    assert_eq!(selection.extend(point(2, 0)), Err(Error::Endpoint));
+    assert_eq!(selection.head(), point(0, 1));
+
+    let expected = "\u{e9} \nB\u{1f642}";
+    let mut scratch = [0xa5; 15];
+    assert_eq!(
+        selection.publish(&mut scratch, |text| {
+            assert_eq!(text, expected);
+            Ok::<_, ()>(())
+        }),
+        Ok(true)
+    );
+    assert!(scratch[expected.len()..].iter().all(|&byte| byte == 0xa5));
+
+    assert!(screen.browse(Browse::Live));
+    let live = screen.select_visible(point(0, 1), point(1, 2)).unwrap();
+    assert_eq!(
+        live.publish(&mut scratch, |text| {
+            assert_eq!(text, "\u{1f642} \nC?");
+            Ok::<_, ()>(())
+        }),
+        Ok(true)
+    );
+}
+
+#[test]
+fn short_scratch_and_empty_selection_never_publish_and_sink_rejection_is_reported() {
+    let mut screen = Scrollback::<1, 3, 1>::new().unwrap();
+    Decoder::default().feed("\u{1f642}Y".as_bytes(), |event| screen.apply(event));
+    assert!(matches!(
+        screen.select_visible(point(0, 0), point(0, 4)),
+        Err(Error::Endpoint)
+    ));
+    let empty = screen.select_visible(point(0, 1), point(0, 1)).unwrap();
+    assert_eq!(
+        empty.publish::<()>(&mut [], |_| panic!("empty selection published")),
+        Ok(false)
+    );
+    let selection = screen.select_visible(point(0, 0), point(0, 2)).unwrap();
+
+    let mut short = [0xa5; 4];
+    assert_eq!(
+        selection.publish::<()>(&mut short, |_| panic!("partial selection published")),
+        Err(PublishError::Selection(Error::BufferTooSmall {
+            required: 5
+        }))
+    );
+    assert_eq!(short, [0xa5; 4]);
+
+    let mut exact = [0; 5];
+    let mut calls = 0;
+    assert_eq!(
+        selection.publish(&mut exact, |text| {
+            calls += 1;
+            assert_eq!(text, "\u{1f642}Y");
+            Err("sink rejected text")
+        }),
+        Err(PublishError::Sink("sink rejected text"))
+    );
+    assert_eq!(calls, 1);
+}
