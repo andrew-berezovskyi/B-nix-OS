@@ -579,7 +579,7 @@ impl Ui<'_, '_> {
         action: u8,
         selected: bool,
     ) -> crate::Result {
-        let bounds = self.control(caption, x, y, w, selected)?;
+        let bounds = self.control(caption, x, y, w, selected, false)?;
         self.actions.push(Target { bounds, action });
         Ok(())
     }
@@ -591,6 +591,7 @@ impl Ui<'_, '_> {
         y: u32,
         w: u32,
         selected: bool,
+        focused: bool,
     ) -> crate::Result<Rect> {
         let bounds = self.bounds(x, y, w, 34);
         let theme = self.theme();
@@ -599,7 +600,7 @@ impl Ui<'_, '_> {
             bounds,
             theme,
             Interaction::Rest,
-            false,
+            focused,
         );
         self.text(
             caption,
@@ -739,6 +740,7 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
         tokens::HEADING,
         theme.text,
     )?;
+    let keyboard_focus = session.overlay_focus;
     let button = |ui: &mut Ui<'_, '_>,
                   controls: &mut Vec<Target<Command>>,
                   caption: &str,
@@ -746,7 +748,14 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                   command,
                   active|
      -> crate::Result {
-        let bounds = ui.control(caption, 0, row, bounds.width - 40, active)?;
+        let bounds = ui.control(
+            caption,
+            0,
+            row,
+            bounds.width - 40,
+            active,
+            keyboard_focus == Some(command),
+        )?;
         controls.push(Target {
             bounds,
             action: command,
@@ -894,11 +903,18 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                 .into_iter()
                 .enumerate()
                 {
-                    let bounds =
-                        ui.control(caption, index as u32 * 122, 345, 118, mode == placement)?;
+                    let command = Command::Place(placement);
+                    let bounds = ui.control(
+                        caption,
+                        index as u32 * 122,
+                        345,
+                        118,
+                        mode == placement,
+                        keyboard_focus == Some(command),
+                    )?;
                     session.overlay_map.push(Target {
                         bounds,
-                        action: Command::Place(placement),
+                        action: command,
                     });
                 }
                 button(
@@ -948,6 +964,7 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                     tokens::BODY,
                     theme.secondary_text,
                 )?;
+                let command = Command::DismissNotice(notice.id);
                 let bounds = ui.control(
                     local(
                         "Dismiss",
@@ -957,10 +974,11 @@ fn draw_overlay(ui: &mut Ui<'_, '_>, session: &mut Session, overlay: Overlay) ->
                     row,
                     98,
                     false,
+                    keyboard_focus == Some(command),
                 )?;
                 session.overlay_map.push(Target {
                     bounds,
-                    action: Command::DismissNotice(notice.id),
+                    action: command,
                 });
             }
             button(

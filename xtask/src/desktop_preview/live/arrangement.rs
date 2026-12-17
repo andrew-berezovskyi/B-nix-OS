@@ -85,6 +85,7 @@ impl Session {
             .map_err(failure)?;
         self.overlay = None;
         self.overlay_map.clear();
+        self.overlay_focus = None;
         self.drag = None;
         Ok(())
     }

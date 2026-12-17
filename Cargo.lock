@@ -220,5 +220,6 @@ dependencies = [
  "bnix-terminal-model",
  "bnix-text-buffer",
  "bnix-text-layout",
+ "bnix-ui-focus",
  "bnix-ui-theme",
 ]

@@ -18,4 +18,5 @@ bnix-task-monitor = { path = "../crates/bnix-task-monitor" }
 bnix-terminal-model = { path = "../crates/bnix-terminal-model" }
 bnix-text-buffer = { path = "../crates/bnix-text-buffer" }
 bnix-text-layout = { path = "../crates/bnix-text-layout" }
+bnix-ui-focus = { path = "../crates/bnix-ui-focus" }
 bnix-ui-theme = { path = "../crates/bnix-ui-theme" }

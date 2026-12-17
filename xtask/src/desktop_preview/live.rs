@@ -4,6 +4,7 @@ mod apps;
 mod arrangement;
 pub(crate) mod installer;
 mod notices;
+mod overlay_focus;
 mod paint;
 mod server;
 
@@ -100,7 +101,7 @@ enum Overlay {
     Lock,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Command {
     Open(App),
     Overlay(Overlay),
@@ -196,6 +197,7 @@ struct Session {
     editor_hits: Vec<paint::EditorHit>,
     overlay: Option<Overlay>,
     overlay_map: Vec<Target<Command>>,
+    overlay_focus: Option<Command>,
     notices: notices::Center,
     query: String,
     launcher_selected: Option<App>,
@@ -226,6 +228,7 @@ impl Session {
             editor_hits: Vec::new(),
             overlay: None,
             overlay_map: Vec::new(),
+            overlay_focus: None,
             notices: notices::Center::new(),
             query: String::new(),
             launcher_selected: None,
@@ -382,6 +385,7 @@ impl Session {
         }
         if self.overlay != previous_overlay {
             self.overlay_map.clear();
+            self.overlay_focus = None;
             self.notices.set_locked(self.overlay == Some(Overlay::Lock));
         }
         if matches!(
@@ -723,6 +727,11 @@ impl Session {
                 }
                 _ => {}
             }
+        } else if matches!(
+            self.overlay,
+            Some(Overlay::Controls | Overlay::Notifications)
+        ) {
+            return self.panel_key(event);
         } else if self.overlay.is_none() {
             use window_chrome::Mode as PlacementMode;
             match event {
