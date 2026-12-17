@@ -162,6 +162,7 @@ struct Session {
     windows: [Option<AppWindow>; APP_COUNT],
     workspaces: Workspaces,
     action_maps: [Vec<Target<u8>>; APP_COUNT],
+    editor_hits: Vec<paint::EditorHit>,
     overlay: Option<Overlay>,
     overlay_map: Vec<Target<Command>>,
     notices: Vec<&'static str>,
@@ -191,6 +192,7 @@ impl Session {
             windows: [None; APP_COUNT],
             workspaces,
             action_maps: std::array::from_fn(|_| Vec::new()),
+            editor_hits: Vec::new(),
             overlay: None,
             overlay_map: Vec::new(),
             notices: Vec::new(),
@@ -439,6 +441,9 @@ impl Session {
                 Some(window_chrome::Control::Close) => {
                     self.scene.windows().close(id).map_err(failure)?;
                     self.windows[app.offset()] = None;
+                    if app == App::Editor {
+                        self.editor_hits.clear();
+                    }
                     self.workspaces.prune_closed(self.scene.windows());
                 }
                 Some(window_chrome::Control::Minimize) => self.minimize(app)?,
@@ -467,11 +472,24 @@ impl Session {
             });
         } else if let Some((body_x, body_y)) =
             arrangement::app_input(bounds.width, local_x as u32, local_y as u32)
-            && let Some(target) = self.action_maps[app.offset()]
+        {
+            if let Some(target) = self.action_maps[app.offset()]
                 .iter()
                 .find(|hit| contains(hit.bounds, body_x, body_y))
-        {
-            self.apply_app(app, target.action);
+            {
+                self.apply_app(app, target.action);
+                if app == App::Editor {
+                    self.editor_hits.clear();
+                }
+            } else if app == App::Editor
+                && let Some(byte) = self
+                    .editor_hits
+                    .iter()
+                    .find_map(|hit| hit.source_at(body_x, body_y))
+            {
+                self.apps.place_editor_caret(byte);
+                self.editor_hits.clear();
+            }
         }
         Ok(())
     }
@@ -550,6 +568,7 @@ impl Session {
                     && self.active() == Some(App::Editor)
                     && self.apps.editor_key(Event::Escape)
                 {
+                    self.editor_hits.clear();
                     return Ok(());
                 }
                 return self.command(Command::Dismiss);
@@ -598,7 +617,9 @@ impl Session {
             }
             let active = self.active();
             if active == Some(App::Editor) {
-                self.apps.editor_key(event);
+                if self.apps.editor_key(event) {
+                    self.editor_hits.clear();
+                }
                 return Ok(());
             }
             if active == Some(App::Terminal) {
@@ -727,4 +748,80 @@ pub(crate) fn capture(output: &Path, uk: bool) -> crate::Result {
     }
     println!("Rendered 30 B-nix Desktop host session captures.");
     Ok(())
+}
+
+#[cfg(test)]
+mod editor_pointer_tests {
+    use super::*;
+    use bnix_text_buffer::Selection;
+
+    fn click_document_byte(session: &mut Session, expected: usize) -> crate::Result {
+        let window_id = session.windows[App::Editor.offset()].unwrap().id;
+        let bounds = session
+            .scene
+            .windows()
+            .windows()
+            .iter()
+            .find(|window| window.id == window_id)
+            .unwrap()
+            .bounds;
+        let hit = &session.editor_hits[0];
+        let body_y = hit.bounds.y as u32 + 7;
+        let local_y = (TITLEBAR_HEIGHT..bounds.height)
+            .find(|&y| {
+                arrangement::app_input(bounds.width, bounds.width / 2, y)
+                    .is_some_and(|(_, y)| y == body_y)
+            })
+            .expect("rendered editor row is visible");
+        let local_x = (0..bounds.width)
+            .find(|&x| {
+                arrangement::app_input(bounds.width, x, local_y)
+                    .and_then(|(x, y)| hit.source_at(x, y))
+                    == Some(expected)
+            })
+            .expect("rendered caret stop is clickable");
+        session.event(Event::Down(
+            bounds.x as u32 + local_x,
+            bounds.y as u32 + local_y,
+        ))
+    }
+
+    #[test]
+    fn pointer_places_utf8_caret_in_floating_and_snapped_editor() -> crate::Result {
+        let mut session = Session::new(Mode::Light, false)?;
+        let mut renderer = paint::Renderer::new()?;
+        session.launch(App::Editor)?;
+        session.event(Event::Text("A\u{1f680}\u{457}\tZ"))?;
+        renderer.frame(&mut session)?;
+        click_document_byte(&mut session, 5)?;
+        assert_eq!(
+            session.apps.editor_contents().1,
+            Selection {
+                anchor: 5,
+                cursor: 5
+            }
+        );
+        assert!(session.editor_hits.is_empty());
+
+        session.event(Event::Text("#"))?;
+        session.place_active(window_chrome::Mode::SnapLeft)?;
+        session.apps.begin_editor_find();
+        session.event(Event::Text("Z"))?;
+        session.event(Event::Enter)?;
+        assert!(!session.apps.editor_contents().1.range().is_empty());
+        renderer.frame(&mut session)?;
+        click_document_byte(&mut session, 8)?;
+        assert_eq!(
+            session.apps.editor_contents().1,
+            Selection {
+                anchor: 8,
+                cursor: 8
+            }
+        );
+
+        session.event(Event::Text("!"))?;
+        assert_eq!(session.apps.editor_contents().0, "A\u{1f680}#\u{457}!\tZ");
+        assert!(session.editor_hits.is_empty());
+        Ok(())
+    }
 }

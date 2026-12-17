@@ -159,6 +159,23 @@ struct DisplayText {
     text: String,
     selection: core::ops::Range<usize>,
     caret: Option<usize>,
+    offsets: Vec<(usize, usize)>,
+}
+
+struct EditHit {
+    layout: bnix_text_layout::CaretLayout,
+    offsets: Vec<(usize, usize)>,
+}
+
+impl EditHit {
+    fn source_at(&self, x: i32, y: i32) -> Option<usize> {
+        let byte = self.layout.hit_test(x, y).byte_offset;
+        let index = self
+            .offsets
+            .binary_search_by_key(&byte, |&(_, visible)| visible)
+            .ok()?;
+        Some(self.offsets[index].0)
+    }
 }
 
 fn display_text(face: &Face, run: EditText<'_>) -> DisplayText {
@@ -169,7 +186,9 @@ fn display_text(face: &Face, run: EditText<'_>) -> DisplayText {
     ];
     let mut mapped = [None; 3];
     let mut text = String::with_capacity(run.text.len());
+    let mut offsets = Vec::new();
     for (offset, character) in run.text.char_indices() {
+        offsets.push((offset, text.len()));
         for (source, result) in requested.iter().zip(&mut mapped) {
             if *source == Some(offset) {
                 *result = Some(text.len());
@@ -188,6 +207,7 @@ fn display_text(face: &Face, run: EditText<'_>) -> DisplayText {
             _ => '?',
         });
     }
+    offsets.push((run.text.len(), text.len()));
     for (source, result) in requested.iter().zip(&mut mapped) {
         if *source == Some(run.text.len()) {
             *result = Some(text.len());
@@ -199,6 +219,7 @@ fn display_text(face: &Face, run: EditText<'_>) -> DisplayText {
         text,
         selection,
         caret,
+        offsets,
     }
 }
 
@@ -425,7 +446,7 @@ impl Paint<'_, '_> {
         run: EditText<'_>,
         bounds: Rect,
         style: tokens::TextStyle,
-    ) -> crate::Result {
+    ) -> crate::Result<EditHit> {
         let theme = self.profile.mode.theme();
         let settings = self.text_options(bounds, style);
         let display = display_text(face, run);
@@ -475,7 +496,10 @@ impl Paint<'_, '_> {
             };
             self.surface.fill_rounded(caret, 0, rgb(theme.text), bounds);
         }
-        Ok(())
+        Ok(EditHit {
+            layout,
+            offsets: display.offsets,
+        })
     }
 
     fn text_options(&self, bounds: Rect, style: tokens::TextStyle) -> Options {
