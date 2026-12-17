@@ -5,6 +5,7 @@
 
 pub mod capacity;
 pub mod execution;
+pub mod inventory;
 pub mod layout;
 pub mod live;
 

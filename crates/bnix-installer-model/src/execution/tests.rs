@@ -10,13 +10,17 @@ fn fixture(id: u64, revision: u64, capacity: u64) -> Fixture {
 }
 
 fn approved(fixture: Fixture) -> Model<'static> {
+    approved_components(fixture, Components::Base)
+}
+
+fn approved_components(fixture: Fixture, components: Components) -> Model<'static> {
     let mut wizard = Model::new();
     for event in [
         Event::Continue,
         Event::ChooseLocale(Locale::English),
         Event::ChooseKeyboard(Keyboard::Us),
         Event::ChooseMode(Mode::Install),
-        Event::ChooseComponents(Components::Base),
+        Event::ChooseComponents(components),
         Event::ChooseTarget(Target::Disposable(fixture)),
         Event::Continue,
         Event::ChooseProfile(Profile::new("owner", "bnix-test").unwrap()),
@@ -502,4 +506,217 @@ fn wrong_reconciliation_phase_operation_fixture_or_lease_leaves_inquiry_pending(
         );
         assert_eq!(coordinator.reconciliation_ticket(), Some(inquiry));
     }
+}
+
+const FIRST_FILE: NonZeroU64 = NonZeroU64::MIN;
+const SECOND_FILE: NonZeroU64 = NonZeroU64::new(2).unwrap();
+const DESKTOP_FILE: NonZeroU64 = NonZeroU64::new(3).unwrap();
+const EXPECTED: [inventory::FileSpec; 3] = [
+    inventory::FileSpec {
+        id: FIRST_FILE,
+        component: inventory::Component::Base,
+        bytes: 1,
+        sha256: [1; 32],
+    },
+    inventory::FileSpec {
+        id: SECOND_FILE,
+        component: inventory::Component::Base,
+        bytes: 1,
+        sha256: [2; 32],
+    },
+    inventory::FileSpec {
+        id: DESKTOP_FILE,
+        component: inventory::Component::Desktop,
+        bytes: 1,
+        sha256: [3; 32],
+    },
+];
+const STAGED: [inventory::StagedFile<'static>; 3] = [
+    inventory::StagedFile {
+        id: FIRST_FILE,
+        bytes: b"a",
+    },
+    inventory::StagedFile {
+        id: SECOND_FILE,
+        bytes: b"b",
+    },
+    inventory::StagedFile {
+        id: DESKTOP_FILE,
+        bytes: b"c",
+    },
+];
+
+fn fixture_digest(input: &[u8]) -> [u8; 32] {
+    match input {
+        b"a" => [1; 32],
+        b"b" => [2; 32],
+        b"c" => [3; 32],
+        _ => [0; 32],
+    }
+}
+
+#[test]
+fn inventory_dispatch_binds_exact_payload_and_rounded_footprint_to_original_lease() {
+    let target = fixture(8, 9, 4096);
+    let mut coordinator = Coordinator::begin(
+        approved_components(target, Components::BaseAndDesktop),
+        token(7),
+    )
+    .unwrap();
+    grant(&mut coordinator);
+    let staged = STAGED.each_ref().map(|file| *file);
+    let request = coordinator
+        .start_with_inventory(
+            inventory::Inventory {
+                expected: &EXPECTED,
+                staged: &staged,
+                reserved_bytes: 2560,
+            },
+            fixture_digest,
+        )
+        .unwrap();
+    assert_eq!(
+        request.fit(),
+        capacity::Fit {
+            required_bytes: 4096,
+            remaining_bytes: 0
+        }
+    );
+    assert_eq!(request.ticket().operation(), token(7));
+    assert_eq!(request.ticket().phase(), Phase::Execute);
+    assert_eq!(request.ticket().fixture(), target);
+    assert_eq!(request.ticket().lease(), Some(token(22)));
+    assert_eq!(coordinator.status(), Status::Running { lease: token(22) });
+    for ((record, bytes), input) in request.files().zip(staged) {
+        assert_eq!(record.id, input.id);
+        assert!(core::ptr::eq(bytes, input.bytes));
+    }
+    assert_eq!(request.files().count(), staged.len());
+}
+
+#[test]
+fn inventory_rejects_unapproved_components_and_inexact_file_coverage_before_hashing() {
+    let mut coordinator = coordinator();
+    grant(&mut coordinator);
+    let swapped = [EXPECTED[1], EXPECTED[0]];
+    let wrong_bytes = [inventory::StagedFile {
+        id: FIRST_FILE,
+        bytes: b"long",
+    }];
+    let wrong_id = [inventory::StagedFile {
+        id: SECOND_FILE,
+        bytes: b"a",
+    }];
+    for (expected, staged, error) in [
+        (
+            &EXPECTED[..],
+            &STAGED[..],
+            inventory::Error::UnexpectedDesktop,
+        ),
+        (&EXPECTED[..2], &STAGED[..1], inventory::Error::Coverage),
+        (&swapped[..], &STAGED[..2], inventory::Error::Order),
+        (
+            &EXPECTED[..1],
+            &wrong_bytes[..],
+            inventory::Error::Length { file: FIRST_FILE },
+        ),
+        (
+            &EXPECTED[..1],
+            &wrong_id[..],
+            inventory::Error::FileIdentity {
+                expected: FIRST_FILE,
+            },
+        ),
+    ] {
+        let result = coordinator.start_with_inventory(
+            inventory::Inventory {
+                expected,
+                staged,
+                reserved_bytes: 0,
+            },
+            |_| panic!("invalid inventory reached hashing"),
+        );
+        assert_eq!(result.err(), Some(Error::Inventory(error)));
+        assert_eq!(coordinator.status(), Status::Ready { lease: token(22) });
+    }
+
+    let mut desktop = Coordinator::begin(
+        approved_components(fixture(2, 2, 4096), Components::BaseAndDesktop),
+        token(2),
+    )
+    .unwrap();
+    grant(&mut desktop);
+    let result = desktop.start_with_inventory(
+        inventory::Inventory {
+            expected: &EXPECTED[..2],
+            staged: &STAGED[..2],
+            reserved_bytes: 0,
+        },
+        |_| panic!("missing component reached hashing"),
+    );
+    assert_eq!(
+        result.err(),
+        Some(Error::Inventory(inventory::Error::MissingComponent(
+            inventory::Component::Desktop
+        )))
+    );
+}
+
+#[test]
+fn capacity_or_digest_failure_issues_no_ticket_and_allows_corrected_inventory() {
+    let mut coordinator = coordinator();
+    grant(&mut coordinator);
+    let input = inventory::Inventory {
+        expected: &EXPECTED[..2],
+        staged: &STAGED[..2],
+        reserved_bytes: 3072,
+    };
+    let result = coordinator.start_with_inventory(
+        inventory::Inventory {
+            reserved_bytes: 3073,
+            ..input
+        },
+        |_| panic!("oversized inventory reached hashing"),
+    );
+    assert_eq!(
+        result.err(),
+        Some(Error::Inventory(inventory::Error::Capacity(
+            capacity::Error::InsufficientCapacity {
+                required_bytes: 4608,
+                available_bytes: 4096,
+            }
+        )))
+    );
+    let tampered = [
+        STAGED[0],
+        inventory::StagedFile {
+            id: SECOND_FILE,
+            bytes: b"x",
+        },
+    ];
+    let result = coordinator.start_with_inventory(
+        inventory::Inventory {
+            staged: &tampered,
+            ..input
+        },
+        fixture_digest,
+    );
+    assert_eq!(
+        result.err(),
+        Some(Error::Inventory(inventory::Error::Digest {
+            file: SECOND_FILE
+        }))
+    );
+    assert_eq!(coordinator.status(), Status::Ready { lease: token(22) });
+    assert!(
+        coordinator
+            .start_with_inventory(input, fixture_digest)
+            .is_ok()
+    );
+    assert_eq!(
+        coordinator
+            .start_with_inventory(input, |_| unreachable!())
+            .err(),
+        Some(Error::WrongState)
+    );
 }
