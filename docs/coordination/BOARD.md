@@ -177,3 +177,7 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | D-533 | 03 | P0 | Versioned GUI framing | GUI protocol | `6dfbb07` validates the header and bounded extent before payload reservation. Native IPC binding remains open. |
 | A-534 | 05 | P0 | Toolkit focus and tabs | Toolkit focus policy | `95e3a1d` provides Home/End with modal scope and independent tab activation. |
 | P-804 | 04 | P1 | Installer plan and fixture geometry | Installer capacity | `283cdf7` checks supplied component sizes and reserve against declared capacity. Storage geometry verification remains a service responsibility. |
+| D-534 | 03 | P0 | Bounded surface and damage messages | Compositor damage | `6a95ba0` validates and translates batch damage to output pixels and preserves exact output under overlap. |
+| A-535 / I-511 | 05/01 | P0 | Portable app models | Editor and Terminal | `33b689a` adds the search controller. `4675886` routes Terminal typing, recall and explicit submission through the shared model. |
+| P-710 | 04 | P1 | Bound catalogue index | Catalogue trust | `c6f3c9d` verifies freshness and orders activation through a durable checkpoint provider. Native providers remain open. |
+| I-803 | 01 | P1 | M8 wizard and executor handoff | Installation confirmation | `f0c6837` rejects stale approval after the reviewed plan changes, even with the same fixture. |

@@ -4,6 +4,15 @@ M5 and M7 portable work can proceed in parallel with independent M8 installer an
 
 ## Native-ready checkpoint
 
+### December 17 development waves
+
+The owner prioritized M5 (50%), M7 (25%), M8 (15%) and M10 (5%), with up to 5% for preview maintenance. The low-level pause continues.
+
+- M5 damage routing `6a95ba0` validates a complete batch of surface-local rectangles before changing output damage. Regression checks verify exact pixels under translucent overlap. Native endpoint authentication and surface generation checks still belong to the caller.
+- M5 editor find controller `33b689a` handles bounded query editing, search direction and focus while keeping the document save baseline intact. M5 Terminal binding `4675886` reuses the shared command-line editor and separates text insertion from explicit submission. Host capture and interaction replay passed.
+- M7 trust policy `c6f3c9d` binds authenticated statements to an index and checks repository, channel, time and monotonic sequence. A trusted service must provide authentication, trusted time and durable comparison and persistence before activation.
+- M8 `f0c6837` requires confirmation of the full displayed plan, including profile and component choices. Twenty-one tests and 32 preview captures passed. The separate native storage lease and executor checks remain required.
+
 | Track | Verified result | Remaining native work |
 | --- | --- | --- |
 | M5 rendering | `3dd392a` bypasses covered lower layers only after checking the exact alpha region in the immutable source frame. The fallback retains normal source-over order. Independent QA passed 76 tests. | Normal-image framebuffer handoff and Ring 3 compositor, shared surfaces and authorized input. |
