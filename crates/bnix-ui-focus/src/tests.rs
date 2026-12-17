@@ -44,6 +44,40 @@ fn wraps_and_skips_hidden_disabled_or_inactive_targets() {
 }
 
 #[test]
+fn focus_edges_remain_inside_modal_scope_and_skip_hidden_targets() {
+    let mut focus = Focus::<6, 2>::default();
+    let active = modal(1);
+    let empty = modal(2);
+    focus
+        .replace_targets(&[
+            target(1, None),
+            Target {
+                visible: false,
+                ..target(2, Some(active))
+            },
+            target(3, Some(active)),
+            target(4, Some(active)),
+            Target {
+                enabled: false,
+                ..target(5, Some(active))
+            },
+            target(6, None),
+        ])
+        .unwrap();
+    assert_eq!(focus.focus_edge(Edge::Last), Some(widget(6)));
+    focus.open_modal(active).unwrap();
+    assert_eq!(focus.focus_edge(Edge::Last), Some(widget(4)));
+    assert_eq!(focus.focus_edge(Edge::First), Some(widget(3)));
+    focus.open_modal(empty).unwrap();
+    assert_eq!(focus.focus_edge(Edge::First), None);
+    assert_eq!(focus.focus_edge(Edge::Last), None);
+    focus.close_modal(empty).unwrap();
+    assert_eq!(focus.current(), Some(widget(3)));
+    focus.close_modal(active).unwrap();
+    assert_eq!(focus.current(), Some(widget(6)));
+}
+
+#[test]
 fn nested_modals_restore_focus_and_an_empty_modal_captures_traversal() {
     let mut focus = Focus::<4, 3>::default();
     let first = modal(1);

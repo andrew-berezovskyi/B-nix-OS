@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU64;
 
-use crate::{Direction, Error, Focus, Target, WidgetId};
+use crate::{Direction, Edge, Error, Focus, Target, WidgetId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Tab {
@@ -66,6 +66,11 @@ impl<const CAPACITY: usize> Tabs<CAPACITY> {
         self.focus.step(direction)
     }
 
+    /// Home and End focus an eligible edge tab without activating its pane.
+    pub fn focus_edge(&mut self, edge: Edge) -> Option<WidgetId> {
+        self.focus.focus_edge(edge)
+    }
+
     /// Activate the currently focused tab. None signifies an empty strip
     /// or a strip containing only disabled tabs.
     pub fn activate_focused(&mut self) -> Option<WidgetId> {
@@ -95,6 +100,23 @@ mod tests {
             id: widget(id),
             enabled,
         }
+    }
+
+    #[test]
+    fn home_and_end_skip_disabled_edges_and_leave_the_active_pane() {
+        let mut tabs = Tabs::<4>::default();
+        tabs.replace_tabs(&[tab(19, false), tab(12, true), tab(2, true), tab(24, false)])
+            .unwrap();
+        assert_eq!(tabs.focus_edge(Edge::Last), Some(widget(2)));
+        assert_eq!(tabs.active(), Some(widget(12)));
+        assert_eq!(tabs.focus_edge(Edge::First), Some(widget(12)));
+        assert_eq!(tabs.focus_edge(Edge::Last), Some(widget(2)));
+        assert_eq!(tabs.activate_focused(), Some(widget(2)));
+        tabs.replace_tabs(&[tab(19, false), tab(24, false)])
+            .unwrap();
+        assert_eq!(tabs.focus_edge(Edge::First), None);
+        assert_eq!(tabs.focus_edge(Edge::Last), None);
+        assert_eq!(tabs.active(), None);
     }
 
     #[test]

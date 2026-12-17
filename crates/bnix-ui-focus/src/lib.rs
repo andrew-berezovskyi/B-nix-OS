@@ -34,6 +34,12 @@ pub enum Direction {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Edge {
+    First,
+    Last,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     TargetCapacity,
     DuplicateTarget,
@@ -123,6 +129,23 @@ impl<const TARGETS: usize, const MODALS: usize> Focus<TARGETS, MODALS> {
         None
     }
 
+    /// Move to the first or last eligible target in the active scope.
+    /// Controls can route Home and End here when those keys belong to
+    /// their focus navigation. An empty scope has no destination.
+    pub fn focus_edge(&mut self, edge: Edge) -> Option<WidgetId> {
+        let mut eligible = self.targets[..self.count]
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&target| self.eligible(target));
+        let target = match edge {
+            Edge::First => eligible.next(),
+            Edge::Last => eligible.next_back(),
+        };
+        self.current = target.map(|target| target.id);
+        self.current
+    }
+
     /// Enter a new scope. An empty modal still captures focus traversal.
     /// The caller may explicitly focus a preferred eligible control afterward.
     pub fn open_modal(&mut self, id: ModalId) -> Result<(), Error> {
@@ -161,7 +184,7 @@ impl<const TARGETS: usize, const MODALS: usize> Focus<TARGETS, MODALS> {
     fn restore(&mut self, previous: Option<WidgetId>) {
         self.current = previous.filter(|&id| self.position(id).is_some());
         if self.current.is_none() {
-            self.step(Direction::Forward);
+            self.focus_edge(Edge::First);
         }
     }
 
