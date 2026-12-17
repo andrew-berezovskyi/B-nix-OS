@@ -299,6 +299,50 @@ impl Workspaces {
         Ok(())
     }
 
+    /// Move the exact focused family from the active workspace without
+    /// switching desktops. The caller owns session and cover authorization.
+    ///
+    /// A stale focus leaf or a family outside the active workspace causes no
+    /// changes. A valid move to the active workspace is a no-op. The moved
+    /// family is hidden until the destination is activated explicitly.
+    pub fn move_focused_family(
+        &mut self,
+        stack: &mut WindowStack,
+        expected_leaf: WindowId,
+        destination: WorkspaceId,
+    ) -> Result<(), Error> {
+        self.index(destination)?;
+        if stack.focused() != Some(expected_leaf) {
+            return Err(Error::UnavailableFocus);
+        }
+        let root = stack
+            .focus_root(expected_leaf)
+            .map_err(|_| Error::UnavailableFocus)?;
+        let source = self.active();
+        let slot = self
+            .members
+            .iter()
+            .position(|member| {
+                member.is_some_and(|entry| entry.window == root && entry.workspace == source)
+            })
+            .ok_or(Error::UnavailableFocus)?;
+        if source == destination {
+            return Ok(());
+        }
+
+        // A visibility error occurs before mutating the modal family. After a
+        // successful hide the already-validated membership can be committed.
+        stack
+            .set_family_visible(root, false)
+            .map_err(|_| Error::UnknownWindow)?;
+        self.members[slot] = Some(Membership {
+            window: root,
+            workspace: destination,
+        });
+        self.forget_focus(root);
+        Ok(())
+    }
+
     /// Move a top-level window and its modal chain as one workspace entry.
     /// The caller applies visibility and focus changes independently.
     pub fn move_window(
