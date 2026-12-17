@@ -32,14 +32,27 @@ impl Damage {
     /// Mark the visible portion of a rectangle. Empty or fully off-screen
     /// rectangles leave the tracker unchanged.
     pub fn mark(&mut self, rectangle: Rect) {
+        self.mark_at(
+            i64::from(rectangle.x),
+            i64::from(rectangle.y),
+            rectangle.width,
+            rectangle.height,
+        );
+    }
+
+    // Window-local damage can start beyond the signed Rect coordinate range
+    // after translation. Keep that arithmetic wide until output clipping.
+    pub(crate) fn mark_at(&mut self, x: i64, y: i64, width: u32, height: u32) {
         if self.full {
             return;
         }
-        let left = i64::from(rectangle.x).max(0);
-        let top = i64::from(rectangle.y).max(0);
-        let right =
-            (i64::from(rectangle.x) + i64::from(rectangle.width)).min(i64::from(self.bounds.width));
-        let bottom = (i64::from(rectangle.y) + i64::from(rectangle.height))
+        let left = x.max(0);
+        let top = y.max(0);
+        let right = x
+            .saturating_add(i64::from(width))
+            .min(i64::from(self.bounds.width));
+        let bottom = y
+            .saturating_add(i64::from(height))
             .min(i64::from(self.bounds.height));
         if left >= right || top >= bottom {
             return;

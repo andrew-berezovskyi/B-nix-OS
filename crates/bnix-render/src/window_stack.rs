@@ -3,6 +3,7 @@
 use crate::{Coverage, Layout, Rect, Surface, damage::Damage};
 
 pub const MAX_WINDOWS: usize = 32;
+pub const MAX_SOURCE_DAMAGE_REGIONS: usize = 32;
 pub const MAX_CLIENTS: usize = 16;
 
 /// Inclusive compositor-approved dimensions for a client resize.
@@ -65,6 +66,9 @@ pub enum StackError {
     ResizeLimits,
     ResizeFrame,
     StaleResize,
+    DamageExtent,
+    DamageCount,
+    DamageBounds,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -157,6 +161,47 @@ impl WindowStack {
     pub fn invalidate(&mut self, id: WindowId) -> Result<(), StackError> {
         let index = self.index(id)?;
         self.mark_visible(self.windows[index]);
+        Ok(())
+    }
+
+    /// Mark content changes in pixels local to the window's current frame.
+    ///
+    /// The compositor must already have checked ownership and the live
+    /// attachment generation. The source extent must match current window
+    /// geometry. Validate the whole batch before changing output damage.
+    /// Valid regions of hidden or fully off-screen windows leave it unchanged.
+    pub fn invalidate_regions(
+        &mut self,
+        id: WindowId,
+        source_extent: (u32, u32),
+        regions: &[Coverage],
+    ) -> Result<(), StackError> {
+        let window = self.windows[self.index(id)?];
+        let bounds = window.bounds;
+        if source_extent != (bounds.width, bounds.height) {
+            return Err(StackError::DamageExtent);
+        }
+        if regions.len() > MAX_SOURCE_DAMAGE_REGIONS {
+            return Err(StackError::DamageCount);
+        }
+        if regions.iter().any(|region| {
+            region.width == 0
+                || region.height == 0
+                || u64::from(region.x) + u64::from(region.width) > u64::from(bounds.width)
+                || u64::from(region.y) + u64::from(region.height) > u64::from(bounds.height)
+        }) {
+            return Err(StackError::DamageBounds);
+        }
+        if window.visible {
+            for region in regions {
+                self.damage.mark_at(
+                    i64::from(bounds.x) + i64::from(region.x),
+                    i64::from(bounds.y) + i64::from(region.y),
+                    region.width,
+                    region.height,
+                );
+            }
+        }
         Ok(())
     }
 
