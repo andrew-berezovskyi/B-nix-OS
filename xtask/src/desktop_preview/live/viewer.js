@@ -94,10 +94,17 @@ editor.addEventListener("input", (event) => {
 view.addEventListener("focus", () => editor.focus({ preventScroll: true }));
 
 editor.addEventListener("keydown", (event) => {
+  const graphemeMotion = { ArrowLeft: "editor-left", ArrowRight: "editor-right" }[event.key];
   if (event.key === "Tab" && findTab && !event.ctrlKey && !event.altKey &&
       !event.metaKey && !event.isComposing) {
     event.preventDefault();
     action(event.shiftKey ? "shift-tab" : "tab");
+    return;
+  }
+  if (graphemeMotion && findTab && !event.shiftKey && !event.ctrlKey && !event.altKey &&
+      !event.metaKey && !event.isComposing) {
+    event.preventDefault();
+    action(graphemeMotion);
     return;
   }
   if (editorNavigation && !event.altKey && !event.metaKey && !event.isComposing) {
@@ -111,10 +118,7 @@ editor.addEventListener("keydown", (event) => {
     }
     const motion = event.ctrlKey
       ? { ArrowLeft: "editor-word-left", ArrowRight: "editor-word-right" }[event.key]
-      : {
-          ArrowLeft: "editor-left", ArrowRight: "editor-right",
-          Home: "editor-home", End: "editor-end",
-        }[event.key];
+      : graphemeMotion ?? { Home: "editor-home", End: "editor-end" }[event.key];
     if (motion) {
       event.preventDefault();
       action(event.shiftKey ? motion + " extend" : motion);

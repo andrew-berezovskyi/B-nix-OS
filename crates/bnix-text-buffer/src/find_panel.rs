@@ -116,7 +116,7 @@ impl FindPanel {
             return Err(QueryError::FieldNotFocused);
         }
         match edit {
-            QueryEdit::Insert(text) => self.query.paste(text.as_bytes()),
+            QueryEdit::Insert(text) => self.query.paste_graphemes(text.as_bytes()),
             QueryEdit::Replace(text) => self.query.replace(0..self.query.text().len(), text),
             QueryEdit::Move(direction) => {
                 self.query.move_grapheme(direction, false);

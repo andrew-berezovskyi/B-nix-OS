@@ -218,6 +218,10 @@ impl<const CAPACITY: usize> TextBuffer<CAPACITY> {
     /// Validate clipboard bytes before replacing the current selection.
     pub fn paste(&mut self, bytes: &[u8]) -> Result<(), Error> {
         let removed = self.selection.range();
+        self.paste_range(removed, bytes)
+    }
+
+    fn paste_range(&mut self, removed: Range<usize>, bytes: &[u8]) -> Result<(), Error> {
         let remaining = self.length - (removed.end - removed.start);
         if bytes.len() > CAPACITY - remaining {
             return Err(Error::Capacity);

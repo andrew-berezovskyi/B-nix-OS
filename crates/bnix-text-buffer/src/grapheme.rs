@@ -55,6 +55,16 @@ impl<const CAPACITY: usize> TextBuffer<CAPACITY> {
         true
     }
 
+    /// Insert one complete text edit. Keep the inserted bytes in order and
+    /// move the caret forward if the insertion joins it to the suffix.
+    pub fn paste_graphemes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let range = self.enclose_graphemes(self.selection).range();
+        self.paste_range(range, bytes)?;
+        let cursor = snap(self.text(), self.selection.cursor, Direction::Later);
+        self.select_to(cursor, false);
+        Ok(())
+    }
+
     fn enclose_graphemes(&self, selection: Selection) -> Selection {
         let text = self.text();
         let range = selection.range();

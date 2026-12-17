@@ -65,6 +65,20 @@ fn deleting_between_regional_indicators_keeps_the_caret_on_a_new_boundary() {
 }
 
 #[test]
+fn grapheme_paste_preserves_chunk_order_and_moves_out_of_a_joined_suffix() {
+    let mut buffer = TextBuffer::<32>::from_utf8("\u{1f1e6}".as_bytes()).unwrap();
+    buffer.paste_graphemes("\u{1f1fa}!".as_bytes()).unwrap();
+    assert_eq!(buffer.text(), "\u{1f1fa}!\u{1f1e6}");
+    assert_eq!(buffer.selection().cursor, 5);
+
+    let mut buffer = TextBuffer::<32>::from_utf8("\u{1f1e6}".as_bytes()).unwrap();
+    buffer.paste_graphemes("\u{1f1fa}".as_bytes()).unwrap();
+    assert_eq!(buffer.selection().cursor, 8);
+    buffer.paste_graphemes(b"!").unwrap();
+    assert_eq!(buffer.text(), "\u{1f1fa}\u{1f1e6}!");
+}
+
+#[test]
 fn word_motion_preserves_utf8_offsets_and_skips_punctuation() {
     let text = "one_two: \u{43a}\u{456}\u{442} \u{1f342} 20";
     let mut buffer = TextBuffer::<48>::from_utf8(text.as_bytes()).unwrap();

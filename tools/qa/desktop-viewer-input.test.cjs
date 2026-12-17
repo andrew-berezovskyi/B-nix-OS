@@ -123,7 +123,10 @@ test("viewer keeps text input separate from explicit submission", async () => {
   press("Enter");
   await settle();
   assert.equal(press("Home"), false);
-  assert.equal(press("ArrowRight"), false);
+  assert.equal(press("ArrowRight"), true);
+  assert.equal(press("ArrowLeft", { shiftKey: true }), false);
   assert.equal(press("ArrowRight", { ctrlKey: true }), false);
   assert.equal(press("z", { ctrlKey: true }), false);
+  await settle();
+  assert.equal(events.at(-1), "editor-right");
 });

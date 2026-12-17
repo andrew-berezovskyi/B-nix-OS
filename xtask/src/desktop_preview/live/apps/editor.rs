@@ -94,18 +94,21 @@ impl Editor {
 
     pub(super) fn text(&mut self, input: &str) {
         let edited = self.history.transact(&mut self.document, |buffer| {
-            for scalar in input.chars() {
-                match scalar {
-                    '\u{8}' => {
-                        buffer.delete_grapheme(Direction::Earlier);
-                    }
-                    '\r' => {}
-                    scalar if !scalar.is_control() || matches!(scalar, '\n' | '\t') => {
-                        let mut utf8 = [0; 4];
-                        buffer.paste(scalar.encode_utf8(&mut utf8).as_bytes())?;
-                    }
-                    _ => {}
+            let mut start = 0;
+            for (offset, scalar) in input.char_indices() {
+                if !scalar.is_control() || matches!(scalar, '\n' | '\t') {
+                    continue;
                 }
+                if start < offset {
+                    buffer.paste_graphemes(&input.as_bytes()[start..offset])?;
+                }
+                if scalar == '\u{8}' {
+                    buffer.delete_grapheme(Direction::Earlier);
+                }
+                start = offset + scalar.len_utf8();
+            }
+            if start < input.len() {
+                buffer.paste_graphemes(&input.as_bytes()[start..])?;
             }
             Ok::<(), bnix_text_buffer::Error>(())
         });
@@ -250,6 +253,18 @@ impl Editor {
             }
             Event::Text(text) => self.edit_query(QueryEdit::Insert(text)),
             Event::Backspace => self.edit_query(QueryEdit::Delete(Direction::Earlier)),
+            Event::EditorMotion {
+                motion: EditorMotion::GraphemeLeft,
+                extend: false,
+            } => {
+                self.edit_query(QueryEdit::Move(Direction::Earlier));
+            }
+            Event::EditorMotion {
+                motion: EditorMotion::GraphemeRight,
+                extend: false,
+            } => {
+                self.edit_query(QueryEdit::Move(Direction::Later));
+            }
             _ => return false,
         }
         true
@@ -547,6 +562,26 @@ mod tests {
         );
         assert!(editor.select(2, 2));
         assert_eq!(editor.contents().1, Selection::default());
+    }
+
+    #[test]
+    fn editor_and_find_snap_the_caret_after_a_grapheme_join() {
+        let mut editor = Editor::default();
+        editor.text("\u{1f1e6}");
+        assert!(editor.select(0, 0));
+        editor.text("\u{1f1fa}");
+        assert_eq!(editor.contents().1.cursor, 8);
+        editor.text("!");
+        assert_eq!(editor.contents().0, "\u{1f1fa}\u{1f1e6}!");
+
+        editor.activate(5);
+        assert!(editor.key(Event::Text("\u{456}\u{308}")));
+        assert!(editor.key(Event::EditorMotion {
+            motion: EditorMotion::GraphemeLeft,
+            extend: false,
+        }));
+        assert_eq!(editor.find.query_selection(), Selection::default());
+        assert_eq!(editor.find.query(), "\u{456}\u{308}");
     }
 
     #[test]
