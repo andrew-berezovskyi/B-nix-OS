@@ -6,6 +6,7 @@
 use crate::animation::Motion;
 
 pub mod leaf;
+pub mod stroke;
 
 pub const CONTOUR_UNITS: u16 = 10_000;
 pub const SWEEP_PERIOD_MS: u64 = 2400;
