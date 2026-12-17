@@ -380,6 +380,52 @@ fn files_sort_labels_fit_inter_at_supported_preview_scales() {
 }
 
 #[test]
+fn files_chrome_labels_fit_both_locales_at_supported_preview_scales() {
+    use bnix_text_layout::{Align, Face, Options, Overflow};
+
+    let face = Face::from_bytes(include_bytes!(
+        "../../../../../assets/fonts/Inter-Regular.ttf"
+    ))
+    .unwrap();
+    for chrome in [&FILE_CHROME_EN, &FILE_CHROME_UK] {
+        let location = format!("{}  /  /Documents", chrome.location);
+        let file = format!("Welcome.txt   68 {}", chrome.bytes);
+        for (label, width, style) in [
+            (location.as_str(), 330, tokens::BODY),
+            (chrome.back, 76, tokens::BUTTON),
+            (chrome.forward, 76, tokens::BUTTON),
+            (chrome.parent, 76, tokens::BUTTON),
+            (chrome.filter, 388, tokens::BODY),
+            (chrome.clear, 62, tokens::BUTTON),
+            (chrome.empty, 340, tokens::BODY),
+            (chrome.keyboard, 346, tokens::CAPTION),
+            (file.as_str(), 326, tokens::BUTTON),
+        ] {
+            for scale in [2, 3] {
+                let layout = face
+                    .layout(
+                        label,
+                        Options {
+                            pixels: (style.size * scale).div_ceil(2) as u16,
+                            width: (width * scale / 2) as u16,
+                            line_height: (style.line_height * scale).div_ceil(2) as u16,
+                            max_lines: 1,
+                            align: Align::Start,
+                            overflow: Overflow::Clip,
+                        },
+                    )
+                    .unwrap();
+                assert!(!layout.clipped, "{label} clipped at scale {scale}/2");
+                assert_eq!(
+                    layout.glyphs.len(),
+                    label.chars().filter(|&ch| ch != ' ').count()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn files_keys_select_visible_identities_before_explicit_open_and_restore_history() -> crate::Result
 {
     let mut apps = Apps::new()?;
