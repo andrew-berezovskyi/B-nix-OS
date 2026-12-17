@@ -1,6 +1,9 @@
 //! Transactional save state for a bounded UTF-8 document.
 
-use crate::{Error, TextBuffer};
+use crate::{
+    Direction, Error, TextBuffer,
+    search::{FindError, FindMatch},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SaveOutcome {
@@ -38,6 +41,19 @@ impl<const CAPACITY: usize> Document<CAPACITY> {
 
     pub fn buffer_mut(&mut self) -> &mut TextBuffer<CAPACITY> {
         &mut self.buffer
+    }
+
+    /// Select a literal match using the current document text.
+    ///
+    /// The search changes only the selection. The acknowledged snapshot and
+    /// whether a save is needed stay the same. See [`TextBuffer::find`] for
+    /// the traversal and wrap rules.
+    pub fn find(
+        &mut self,
+        query: &str,
+        direction: Direction,
+    ) -> Result<Option<FindMatch>, FindError> {
+        self.buffer.find(query, direction)
     }
 
     pub fn saved_bytes(&self) -> Option<&[u8]> {
@@ -87,6 +103,73 @@ impl<const CAPACITY: usize> Document<CAPACITY> {
 mod tests {
     use super::*;
     use crate::Selection;
+
+    #[test]
+    fn search_in_loaded_document_selects_matches_and_skips_save() {
+        let original = "x\u{1f642}\r\n\u{1f642}";
+        let mut document = Document::<12>::open(original.as_bytes()).unwrap();
+        assert_eq!(
+            document.find("\u{1f642}", Direction::Earlier),
+            Ok(Some(FindMatch {
+                range: 7..11,
+                wrapped: true
+            }))
+        );
+        let selected = Selection {
+            anchor: 11,
+            cursor: 7,
+        };
+        assert_eq!(document.buffer().selection(), selected);
+        assert_eq!(document.saved_bytes(), Some(original.as_bytes()));
+        assert!(!document.needs_save());
+        let skipped: Result<_, ()> = document.save(|_| panic!("selection is not a content edit"));
+        assert_eq!(skipped, Ok(SaveOutcome::Unchanged));
+        assert_eq!(document.buffer().selection(), selected);
+    }
+
+    #[test]
+    fn search_uses_unsaved_text_and_preserves_snapshot_through_save_retry() {
+        let mut document = Document::<16>::open(b"original").unwrap();
+        let revised = "A\u{03b2}Z";
+        document.buffer_mut().replace(0..8, revised).unwrap();
+        assert_eq!(document.find("original", Direction::Later), Ok(None));
+        assert_eq!(
+            document.find("\u{03b2}", Direction::Later),
+            Ok(Some(FindMatch {
+                range: 1..3,
+                wrapped: true
+            }))
+        );
+        let selected = Selection {
+            anchor: 1,
+            cursor: 3,
+        };
+        assert_eq!(
+            document.find("", Direction::Earlier),
+            Err(FindError::EmptyQuery)
+        );
+        assert_eq!(document.buffer().selection(), selected);
+        assert_eq!(document.saved_bytes(), Some(b"original".as_slice()));
+        assert!(document.needs_save());
+
+        let failed = document.save(|bytes| {
+            assert_eq!(bytes, revised.as_bytes());
+            Err("backend refused the write")
+        });
+        assert_eq!(failed, Err("backend refused the write"));
+        assert_eq!(document.saved_bytes(), Some(b"original".as_slice()));
+        assert_eq!(document.buffer().selection(), selected);
+        assert!(document.needs_save());
+
+        let saved: Result<_, ()> = document.save(|bytes| {
+            assert_eq!(bytes, revised.as_bytes());
+            Ok(())
+        });
+        assert_eq!(saved, Ok(SaveOutcome::Saved));
+        assert_eq!(document.saved_bytes(), Some(revised.as_bytes()));
+        assert_eq!(document.buffer().selection(), selected);
+        assert!(!document.needs_save());
+    }
 
     #[test]
     fn keeps_exact_utf8_and_selection_on_failed_save_then_allows_retry() {
