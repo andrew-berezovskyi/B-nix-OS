@@ -114,6 +114,63 @@ impl Session {
     }
 }
 
+pub(super) fn tabs(model: &Workspaces) -> [Option<WorkspaceId>; 2] {
+    let mut ids = model.ids();
+    let first = ids.next();
+    let second = ids.next();
+    let active = model.active();
+    // Preserve the first two slots when they include the active desktop.
+    // Beyond those slots the second one displays the active desktop.
+    let second = if first == Some(active) || second == Some(active) {
+        second
+    } else {
+        Some(active)
+    };
+    [first, second]
+}
+
+impl Session {
+    pub(super) fn create_managed_workspace(&mut self) -> crate::Result {
+        if self.overlay != Some(Overlay::WorkspaceManager) {
+            return Ok(());
+        }
+        match self.workspaces.create() {
+            Ok(_) => {
+                self.overlay_map.clear();
+                self.overlay_focus = None;
+            }
+            Err(Error::Capacity) => {}
+            Err(error) => return Err(failure(error).into()),
+        }
+        Ok(())
+    }
+
+    pub(super) fn select_managed_workspace(&mut self, id: WorkspaceId) -> crate::Result {
+        if self.overlay == Some(Overlay::WorkspaceManager)
+            && self.workspaces.ids().any(|candidate| candidate == id)
+        {
+            self.select_workspace(id)?;
+            self.overlay = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_managed_workspace(&mut self, id: WorkspaceId) -> crate::Result {
+        if self.overlay != Some(Overlay::WorkspaceManager) || self.workspaces.active() == id {
+            return Ok(());
+        }
+        match self.workspaces.remove(id) {
+            Ok(()) => {
+                self.overlay_map.clear();
+                self.overlay_focus = None;
+            }
+            Err(Error::UnknownWorkspace | Error::OccupiedWorkspace | Error::LastWorkspace) => {}
+            Err(error) => return Err(failure(error).into()),
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{HEIGHT, WIDTH, arrangement::workspace_tab, paint::Renderer};
@@ -254,6 +311,197 @@ mod tests {
         session.command(Command::SaveWorkspaceName(first))?;
         assert_eq!(session.workspaces.custom_name(first), Ok(None));
         assert_eq!(session.workspaces.custom_name(second), Ok(None));
+        Ok(())
+    }
+
+    fn open_manager(session: &mut Session, painter: &mut Renderer) -> crate::Result {
+        open_overview(session, painter)?;
+        click(session, Command::Overlay(Overlay::WorkspaceManager))?;
+        painter.frame(session)?;
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_manager_reaches_capacity_and_switches_with_keyboard_and_fixed_tabs()
+    -> crate::Result {
+        use super::super::App;
+        use bnix_render::workspace::MAX_WORKSPACES;
+
+        let mut session = Session::new(Mode::Dark, false)?;
+        let mut painter = Renderer::new()?;
+        session.launch(App::Files)?;
+        let first = session.workspaces.active();
+        let second = session.workspaces.ids().nth(1).unwrap();
+        open_manager(&mut session, &mut painter)?;
+        for count in 2..MAX_WORKSPACES {
+            let create = session
+                .overlay_map
+                .iter()
+                .find(|hit| hit.action == Command::CreateWorkspace)
+                .unwrap()
+                .bounds;
+            let point = (create.x as u32 + 1, create.y as u32 + 1);
+            session.event(Event::Down(point.0, point.1))?;
+            session.event(Event::Down(point.0, point.1))?;
+            assert_eq!(session.workspaces.ids().count(), count + 1);
+            assert_eq!(session.workspaces.active(), first);
+            painter.frame(&mut session)?;
+        }
+        assert_eq!(session.active(), Some(App::Files));
+        assert!(
+            session
+                .overlay_map
+                .iter()
+                .all(|hit| hit.action != Command::CreateWorkspace)
+        );
+        assert_eq!(
+            session
+                .overlay_map
+                .iter()
+                .filter_map(|hit| match hit.action {
+                    Command::SelectManagedWorkspace(id) => Some(id),
+                    _ => None,
+                })
+                .count(),
+            MAX_WORKSPACES,
+        );
+        session.command(Command::CreateWorkspace)?;
+        assert_eq!(session.workspaces.ids().count(), MAX_WORKSPACES);
+        let last = session.workspaces.ids().last().unwrap();
+        for _ in 0..session.overlay_map.len() {
+            session.event(Event::DownKey)?;
+            if session.overlay_focus == Some(Command::SelectManagedWorkspace(last)) {
+                break;
+            }
+        }
+        assert_eq!(
+            session.overlay_focus,
+            Some(Command::SelectManagedWorkspace(last))
+        );
+        session.event(Event::Enter)?;
+        assert_eq!(session.workspaces.active(), last);
+        assert_eq!(session.active(), None);
+        session.launch(App::Editor)?;
+        assert_eq!(tabs(&session.workspaces), [Some(first), Some(last)]);
+        painter.frame(&mut session)?;
+        let left = workspace_tab(0);
+        session.event(Event::Down(left.x as u32 + 1, left.y as u32 + 1))?;
+        assert_eq!(session.workspaces.active(), first);
+        assert_eq!(session.active(), Some(App::Files));
+        assert_eq!(tabs(&session.workspaces), [Some(first), Some(second)]);
+        painter.frame(&mut session)?;
+        let right = workspace_tab(1);
+        session.event(Event::Down(right.x as u32 + 1, right.y as u32 + 1))?;
+        assert_eq!(session.workspaces.active(), second);
+        session.event(Event::WorkspacePrevious)?;
+        session.event(Event::WorkspacePrevious)?;
+        assert_eq!(session.workspaces.active(), last);
+        assert_eq!(session.active(), Some(App::Editor));
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_manager_rejects_stale_hidden_and_active_removal() -> crate::Result {
+        use super::super::App;
+
+        let mut session = Session::new(Mode::Light, false)?;
+        let mut painter = Renderer::new()?;
+        let first = session.workspaces.active();
+        let second = session.workspaces.ids().nth(1).unwrap();
+        open_manager(&mut session, &mut painter)?;
+        let stale_remove = Command::RemoveWorkspace(second);
+        assert!(
+            session
+                .overlay_map
+                .iter()
+                .any(|target| target.action == stale_remove)
+        );
+        click(&mut session, Command::SelectManagedWorkspace(second))?;
+        session.launch(App::Terminal)?;
+        session.minimize(App::Terminal)?;
+        session.select_workspace(first)?;
+        open_manager(&mut session, &mut painter)?;
+        assert!(
+            session
+                .overlay_map
+                .iter()
+                .all(|target| target.action != stale_remove)
+        );
+        session.command(stale_remove)?;
+        session.command(Command::RemoveWorkspace(first))?;
+        assert!(session.workspaces.ids().eq([first, second]));
+
+        click(&mut session, Command::CreateWorkspace)?;
+        painter.frame(&mut session)?;
+        let third = session.workspaces.ids().last().unwrap();
+        let remove = Command::RemoveWorkspace(third);
+        let row = session
+            .overlay_map
+            .iter()
+            .find(|target| target.action == remove)
+            .unwrap()
+            .bounds;
+        session.event(Event::Down(row.x as u32 + 1, row.y as u32 + 1))?;
+        assert!(session.overlay_map.is_empty());
+        session.event(Event::Down(row.x as u32 + 1, row.y as u32 + 1))?;
+        session.command(remove)?;
+        assert!(session.workspaces.ids().eq([first, second]));
+        assert!(session.windows[App::Terminal.offset()].unwrap().minimized);
+
+        session.command(Command::Overlay(Overlay::Lock))?;
+        session.command(Command::CreateWorkspace)?;
+        session.command(Command::SelectManagedWorkspace(second))?;
+        assert_eq!(session.overlay, Some(Overlay::Lock));
+        assert_eq!(session.workspaces.active(), first);
+        assert!(session.workspaces.ids().eq([first, second]));
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_tabs_follow_the_painted_identity_until_a_new_frame() -> crate::Result {
+        let mut session = Session::new(Mode::Dark, false)?;
+        let mut painter = Renderer::new()?;
+        let first = session.workspaces.active();
+        let second = session.workspaces.ids().nth(1).unwrap();
+        let third = session.workspaces.create().unwrap();
+        let right = workspace_tab(1);
+        let press_right = |session: &mut Session| {
+            session.event(Event::Down(right.x as u32 + 1, right.y as u32 + 1))
+        };
+
+        painter.frame(&mut session)?;
+        session.event(Event::WorkspacePrevious)?;
+        assert_eq!(session.workspaces.active(), third);
+        assert_eq!(tabs(&session.workspaces), [Some(first), Some(third)]);
+        press_right(&mut session)?;
+        assert_eq!(session.workspaces.active(), second);
+
+        session.event(Event::WorkspacePrevious)?;
+        painter.frame(&mut session)?;
+        session.event(Event::Controls)?;
+        session.command(Command::Overlay(Overlay::Overview))?;
+        session.command(Command::Overlay(Overlay::WorkspaceManager))?;
+        session.command(Command::RemoveWorkspace(second))?;
+        session.command(Command::RemoveWorkspace(third))?;
+        session.command(Command::CreateWorkspace)?;
+        let replacement = session.workspaces.ids().nth(1).unwrap();
+        assert_ne!(replacement, second);
+        session.event(Event::Escape)?;
+        press_right(&mut session)?;
+        assert_eq!(session.workspaces.active(), first);
+        painter.frame(&mut session)?;
+        press_right(&mut session)?;
+        assert_eq!(session.workspaces.active(), replacement);
+
+        session.event(Event::WorkspacePrevious)?;
+        for overlay in [Overlay::Lock, Overlay::Welcome] {
+            painter.frame(&mut session)?;
+            session.command(Command::Overlay(overlay))?;
+            painter.frame(&mut session)?;
+            session.command(Command::Dismiss)?;
+            press_right(&mut session)?;
+            assert_eq!(session.workspaces.active(), first);
+        }
         Ok(())
     }
 }

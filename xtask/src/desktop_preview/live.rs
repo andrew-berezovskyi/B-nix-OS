@@ -101,6 +101,7 @@ enum Overlay {
     Controls,
     Overview,
     WorkspaceName,
+    WorkspaceManager,
     Notifications,
     Welcome,
     Lock,
@@ -125,6 +126,9 @@ enum Command {
     EditWorkspaceName,
     SaveWorkspaceName(WorkspaceId),
     ResetWorkspaceName(WorkspaceId),
+    CreateWorkspace,
+    SelectManagedWorkspace(WorkspaceId),
+    RemoveWorkspace(WorkspaceId),
 }
 
 #[derive(Clone, Copy)]
@@ -217,6 +221,7 @@ struct Session {
     overlay_map: Vec<Target<Command>>,
     overlay_focus: Option<Command>,
     workspace_name: Option<workspace_panel::Draft>,
+    painted_workspace_tabs: [Option<WorkspaceId>; 2],
     notices: notices::Center,
     query: String,
     launcher_selected: Option<App>,
@@ -253,6 +258,7 @@ impl Session {
             overlay_map: Vec::new(),
             overlay_focus: None,
             workspace_name: None,
+            painted_workspace_tabs: [None; 2],
             notices: notices::Center::new(),
             query: String::new(),
             launcher_selected: None,
@@ -374,6 +380,8 @@ impl Session {
             Command::Open(app) => self.launch(app)?,
             Command::Overlay(Overlay::Overview) if previous_overlay != Some(Overlay::Controls) => {}
             Command::Overlay(Overlay::WorkspaceName) => {}
+            Command::Overlay(Overlay::WorkspaceManager)
+                if previous_overlay != Some(Overlay::Overview) => {}
             Command::Overlay(overlay) => {
                 self.overlay = (self.overlay != Some(overlay)).then_some(overlay);
                 self.overlay_opened = self.clock.map(|_| Instant::now());
@@ -432,6 +440,11 @@ impl Session {
             Command::ResetWorkspaceName(workspace) => {
                 self.commit_workspace_name(workspace, true)?
             }
+            Command::CreateWorkspace => self.create_managed_workspace()?,
+            Command::SelectManagedWorkspace(workspace) => {
+                self.select_managed_workspace(workspace)?
+            }
+            Command::RemoveWorkspace(workspace) => self.remove_managed_workspace(workspace)?,
             Command::ActivateOverview(workspace, window) => {
                 if previous_overlay == Some(Overlay::Overview)
                     && self.workspaces.active() == workspace
@@ -526,12 +539,12 @@ impl Session {
         }
         if y < TITLEBAR_HEIGHT {
             let workspace = self
-                .workspaces
-                .ids()
+                .painted_workspace_tabs
+                .into_iter()
                 .enumerate()
-                .find_map(|(index, workspace)| {
-                    contains(arrangement::workspace_tab(index), x, y).then_some(workspace)
-                });
+                .find(|(index, _)| contains(arrangement::workspace_tab(*index), x, y))
+                .and_then(|(_, workspace)| workspace)
+                .filter(|workspace| self.workspaces.ids().any(|id| id == *workspace));
             if let Some(workspace) = workspace {
                 return self.select_workspace(workspace);
             }
@@ -840,7 +853,12 @@ impl Session {
             }
         } else if matches!(
             self.overlay,
-            Some(Overlay::Controls | Overlay::Notifications | Overlay::Overview)
+            Some(
+                Overlay::Controls
+                    | Overlay::Notifications
+                    | Overlay::Overview
+                    | Overlay::WorkspaceManager
+            )
         ) {
             return self.panel_key(event);
         } else if self.overlay.is_none() {
