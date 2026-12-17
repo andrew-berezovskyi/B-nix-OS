@@ -19,7 +19,7 @@ use bnix_ui_theme::{
 
 use super::{
     APP_COUNT, APP_HEIGHT, APP_WIDTH, App, Command, HEIGHT, Overlay, Session, Target, WIDTH,
-    app_from_id,
+    WorkspaceDirection, WorkspaceId, app_from_id,
     arrangement::{compact_fit, workspace_tab},
     failure, workspace_panel,
 };
@@ -719,7 +719,7 @@ pub(super) fn overlay_rect(overlay: Overlay) -> Rect {
         Overlay::Controls => rect(862, 49, 402, 500),
         Overlay::Overview => rect(170, 58, 940, 584),
         Overlay::WorkspaceName => rect(415, 190, 450, 227),
-        Overlay::WorkspaceManager => rect(360, 89, 560, 500),
+        Overlay::WorkspaceManager | Overlay::WorkspaceOrder(_) => rect(360, 89, 560, 500),
         Overlay::Notifications => rect(862, 49, 402, 376),
         Overlay::Welcome | Overlay::Lock => rect(396, 101, 488, 476),
     }
@@ -924,10 +924,110 @@ fn draw_workspace_manager(ui: &mut Ui<'_, '_>, session: &mut Session) -> crate::
             false,
         )?;
     }
+    push(
+        ui,
+        &mut session.overlay_map,
+        workspace_order_title(uk),
+        (195, 395, 195),
+        Command::OpenWorkspaceOrder,
+        false,
+    )?;
     ui.text(
         local(
             "Only inactive, empty desktops can be removed.",
             "\u{412}\u{438}\u{434}\u{430}\u{43b}\u{44f}\u{44e}\u{442}\u{44c}\u{441}\u{44f} \u{442}\u{456}\u{43b}\u{44c}\u{43a}\u{438} \u{43d}\u{435}\u{430}\u{43a}\u{442}\u{438}\u{432}\u{43d}\u{456} \u{43f}\u{43e}\u{440}\u{43e}\u{436}\u{43d}\u{456} \u{441}\u{442}\u{43e}\u{43b}\u{438}.",
+        ),
+        0, 442, 519, tokens::BODY, theme.secondary_text,
+    )?;
+    Ok(())
+}
+
+fn workspace_order_title(uk: bool) -> &'static str {
+    if uk {
+        "\u{41f}\u{43e}\u{440}\u{44f}\u{434}\u{43e}\u{43a} \u{441}\u{442}\u{43e}\u{43b}\u{456}\u{432}"
+    } else {
+        "Reorder Desktops"
+    }
+}
+
+fn draw_workspace_order(
+    ui: &mut Ui<'_, '_>,
+    session: &mut Session,
+    selected: WorkspaceId,
+) -> crate::Result {
+    let theme = ui.theme();
+    let count = session.workspaces.ids().count();
+    let uk = session.uk;
+    let local = |english, translation| if uk { translation } else { english };
+    let push = |ui: &mut Ui<'_, '_>,
+                targets: &mut Vec<Target<Command>>,
+                caption: &str,
+                at: (u32, u32, u32),
+                action: Command,
+                primary: bool|
+     -> crate::Result {
+        let (x, y, width) = at;
+        let bounds = ui.control(
+            caption,
+            x,
+            y,
+            width,
+            primary,
+            session.overlay_focus == Some(action),
+        )?;
+        targets.push(Target { bounds, action });
+        Ok(())
+    };
+
+    let mut selected_index = None;
+    for (index, id) in session.workspaces.ids().enumerate() {
+        if id == selected {
+            selected_index = Some(index);
+        }
+        push(
+            ui,
+            &mut session.overlay_map,
+            &workspace_panel::label(&session.workspaces, id, uk),
+            (0, 49 + index as u32 * 43, 519),
+            Command::SelectOrderedWorkspace(id),
+            id == selected,
+        )?;
+    }
+    if let Some(index) = selected_index {
+        for (direction, x, text) in [
+            (
+                WorkspaceDirection::Previous,
+                0,
+                local(
+                    "Move Earlier",
+                    "\u{41f}\u{435}\u{440}\u{435}\u{43c}\u{456}\u{441}\u{442}\u{438}\u{442}\u{438} \u{432}\u{438}\u{449}\u{435}",
+                ),
+            ),
+            (
+                WorkspaceDirection::Next,
+                200,
+                local(
+                    "Move Later",
+                    "\u{41f}\u{435}\u{440}\u{435}\u{43c}\u{456}\u{441}\u{442}\u{438}\u{442}\u{438} \u{43d}\u{438}\u{436}\u{447}\u{435}",
+                ),
+            ),
+        ] {
+            if workspace_panel::order_neighbor(index, count, direction).is_some() {
+                push(
+                    ui,
+                    &mut session.overlay_map,
+                    text,
+                    (x, 395, 187),
+                    Command::MoveOrderedWorkspace(selected, direction),
+                    false,
+                )?;
+            }
+        }
+    }
+    ui.text(
+        local(
+            "Select a desktop, then move it earlier or later.",
+            "\u{41e}\u{431}\u{435}\u{440}\u{456}\u{442}\u{44c} \u{441}\u{442}\u{456}\u{43b} \u{456} \u{43f}\u{435}\u{440}\u{435}\u{43c}\u{456}\u{441}\u{442}\u{456}\u{442}\u{44c} \u{439}\u{43e}\u{433}\u{43e} \u{432}\u{438}\u{449}\u{435} \u{430}\u{431}\u{43e} \u{43d}\u{438}\u{436}\u{447}\u{435}.",
         ),
         0, 442, 519, tokens::BODY, theme.secondary_text,
     )?;
@@ -1051,6 +1151,7 @@ fn draw_overlay(
         ),
         Overlay::Overview => overview_title(uk),
         Overlay::WorkspaceManager => workspace_manager_title(uk),
+        Overlay::WorkspaceOrder(_) => workspace_order_title(uk),
         Overlay::WorkspaceName => local(
             "Rename Desktop",
             "\u{41f}\u{435}\u{440}\u{435}\u{439}\u{43c}\u{435}\u{43d}\u{443}\u{432}\u{430}\u{442}\u{438} \u{441}\u{442}\u{456}\u{43b}",
@@ -1277,6 +1378,7 @@ fn draw_overlay(
         Overlay::Overview => draw_overview(ui, session, bounds, layers)?,
         Overlay::WorkspaceName => draw_workspace_name(ui, session, bounds)?,
         Overlay::WorkspaceManager => draw_workspace_manager(ui, session)?,
+        Overlay::WorkspaceOrder(selected) => draw_workspace_order(ui, session, selected)?,
         Overlay::Notifications => {
             button(
                 ui,
