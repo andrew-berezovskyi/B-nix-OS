@@ -657,3 +657,156 @@ fn workspace_definition_decode_rejects_ambiguous_or_invalid_records() {
         assert_eq!(Workspaces::from_definitions(record).err(), Some(error));
     }
 }
+
+#[test]
+fn focused_family_transfer_stays_on_source_and_preserves_other_focus() {
+    use crate::window_stack::StackError;
+
+    let mut set = Workspaces::new();
+    let source = set.active();
+    let destination = set.create().unwrap();
+    let mut stack = stack();
+    let client = stack.connect_client().unwrap();
+    let root = stack.insert_owned(client, bounds(1)).unwrap();
+    let dialog = stack.insert_modal(client, root, bounds(14)).unwrap();
+    let fallback = stack.insert(bounds(30)).unwrap();
+    let destination_focus = stack.insert(bounds(50)).unwrap();
+    for (id, workspace) in [
+        (root, source),
+        (fallback, source),
+        (destination_focus, destination),
+    ] {
+        set.track(&stack, id, workspace).unwrap();
+    }
+    set.activate_workspace(&mut stack, destination, &[])
+        .unwrap();
+    set.remember_focus(&stack, destination_focus).unwrap();
+    set.activate_workspace(&mut stack, source, &[]).unwrap();
+    stack.focus(root).unwrap();
+    assert_eq!(stack.focused(), Some(dialog));
+    set.remember_focus(&stack, dialog).unwrap();
+    stack.capture_pointer(client, dialog, (15, 4)).unwrap();
+    stack.clear_damage();
+
+    set.move_focused_family(&mut stack, dialog, destination)
+        .unwrap();
+    assert_eq!(set.active(), source);
+    assert_eq!(stack.focused(), Some(fallback));
+    assert_eq!(set.preferred_focus(&stack, source), Ok(Some(fallback)));
+    assert_eq!(stack.clipped_bounds(root), Ok(None));
+    assert_eq!(stack.clipped_bounds(dialog), Ok(None));
+    assert_eq!(stack.clipped_bounds(destination_focus), Ok(None));
+    assert_eq!(
+        stack.release_pointer(client, dialog),
+        Err(StackError::NoCapture)
+    );
+    assert!(!stack.damage().is_empty());
+    assert!(
+        set.overview(&stack, source)
+            .unwrap()
+            .map(|window| window.id)
+            .eq([fallback])
+    );
+    for id in [root, dialog, destination_focus] {
+        assert!(
+            set.overview(&stack, destination)
+                .unwrap()
+                .any(|window| window.id == id)
+        );
+    }
+
+    assert_eq!(
+        set.activate_workspace(&mut stack, destination, &[]),
+        Ok(Some(destination_focus))
+    );
+    assert!(stack.clipped_bounds(root).unwrap().is_some());
+    assert!(stack.clipped_bounds(dialog).unwrap().is_some());
+    assert_eq!(stack.focus_target(root), Ok(dialog));
+    assert_eq!(
+        set.activate_workspace(&mut stack, source, &[]),
+        Ok(Some(fallback))
+    );
+}
+
+#[test]
+fn focused_family_transfer_rejects_stale_hidden_untracked_and_inactive_identities() {
+    let mut set = Workspaces::new();
+    let source = set.active();
+    let destination = set.create().unwrap();
+    let retired = set.create().unwrap();
+    set.remove(retired).unwrap();
+    let mut stack = stack();
+    let client = stack.connect_client().unwrap();
+    let root = stack.insert_owned(client, bounds(1)).unwrap();
+    let prior = stack.insert_modal(client, root, bounds(2)).unwrap();
+    stack.close(prior).unwrap();
+    let leaf = stack.insert_modal(client, root, bounds(3)).unwrap();
+    let foreign = stack.insert(bounds(30)).unwrap();
+    let untracked = stack.insert(bounds(42)).unwrap();
+    set.track(&stack, root, source).unwrap();
+    set.track(&stack, foreign, destination).unwrap();
+    set.activate_workspace(&mut stack, source, &[]).unwrap();
+    stack.focus(root).unwrap();
+    stack.clear_damage();
+    let before = stack.windows().to_vec();
+
+    for id in [prior, root, foreign, untracked] {
+        assert_eq!(
+            set.move_focused_family(&mut stack, id, destination),
+            Err(Error::UnavailableFocus)
+        );
+    }
+    assert_eq!(
+        set.move_focused_family(&mut stack, leaf, retired),
+        Err(Error::UnknownWorkspace)
+    );
+    assert_eq!(stack.windows(), &before);
+    assert_eq!(stack.focused(), Some(leaf));
+    assert_eq!(set.active(), source);
+    assert!(stack.damage().is_empty());
+
+    for id in [foreign, untracked] {
+        stack.set_family_visible(id, true).unwrap();
+        stack.focus(id).unwrap();
+        stack.clear_damage();
+        assert_eq!(
+            set.move_focused_family(&mut stack, id, destination),
+            Err(Error::UnavailableFocus)
+        );
+        assert_eq!(stack.focused(), Some(id));
+        assert!(stack.damage().is_empty());
+    }
+    assert!(
+        set.overview(&stack, source)
+            .unwrap()
+            .map(|window| window.id)
+            .eq([root, leaf])
+    );
+    assert!(
+        set.overview(&stack, destination)
+            .unwrap()
+            .map(|window| window.id)
+            .eq([foreign])
+    );
+}
+
+#[test]
+fn moving_to_the_only_workspace_is_a_true_noop() {
+    let mut set = Workspaces::new();
+    let only = set.active();
+    let mut stack = stack();
+    let client = stack.connect_client().unwrap();
+    let id = stack.insert_owned(client, bounds(1)).unwrap();
+    set.track(&stack, id, only).unwrap();
+    stack.focus(id).unwrap();
+    stack.capture_pointer(client, id, (2, 4)).unwrap();
+    stack.clear_damage();
+    let before = stack.windows()[0];
+
+    set.move_focused_family(&mut stack, id, only).unwrap();
+    assert_eq!(set.active(), only);
+    assert_eq!(stack.focused(), Some(id));
+    assert_eq!(stack.windows(), &[before]);
+    assert!(stack.damage().is_empty());
+    stack.release_pointer(client, id).unwrap();
+}
