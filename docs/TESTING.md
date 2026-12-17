@@ -216,3 +216,9 @@ python3 tools/qa/desktop-preview.py target/bnix/desktop-preview target/bnix/desk
 ```
 
 The five Silver Birch profiles cover 1280×720 and 1920×1080, 100% and 150% scale, English and Ukrainian, and light, dark, and high-contrast colors. The validator checks the image inventory, exact replay, encoding, dimensions, and reference colors. The command records the median of five redraws per profile and excludes PNG encoding from the sample. Timings depend on the host. These images show the software-painted Toolkit and actual font assets in a host process. Native graphical tests and QEMU screenshots require the display, input, compositor and app-service integration in the [desktop specification](M5_DESKTOP_SPEC.md).
+
+Pass one to six existing manifest files formatted according to [the package format](PACKAGE_FORMAT.md) to render the offline Store. This command creates a fresh file and displays metadata supplied by the caller. It accepts `light`, `dark` and `contrast`, `en` or `uk`, and an optional search expressed as a quoted argument. Use an empty argument for all supplied packages.
+
+```sh
+cargo run --locked --release -p xtask -- store-preview /tmp/store-preview.png dark en 'editor' /tmp/editor.manifest
+```

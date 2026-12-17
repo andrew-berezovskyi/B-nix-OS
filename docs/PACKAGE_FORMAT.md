@@ -70,6 +70,10 @@ The Store reads bounded caller-supplied catalog offers and installed manifests. 
 
 The package service must select offers with the update policy before presenting them to the Store. It owns catalog authentication, installation state, screenshot metadata, release notes, and permitted actions. There is no live Store service behind these models yet.
 
+The [offline check scheduler](coordination/agents/04-m7-check-schedule.md) accepts explicit monotonic time, an automatic check interval or manual policy, and caller-reported outcomes. Each check has a session-scoped ticket. Stale and duplicate results cannot advance the scheduler. The native transport and authorization adapters remain separate.
+
+The [separate presentation format](coordination/agents/04-m7-presentation.md) binds release notes and screenshot metadata to the authenticated package ID, version and channel. Screenshot dimensions, content hash and size are declarations to be checked by the asset loader before rendering. The host Store command reads manifest metadata from explicit local inputs and labels the resulting preview as offline.
+
 ## Verification
 
 Using the pinned toolchain, run `cargo test --locked -p bnix-package`, `cargo clippy --locked -p bnix-package --all-targets -- -D warnings` and `cargo build --locked -p bnix-package --target x86_64-unknown-none`. These checks exercise metadata only. Native package installation and the M7 acceptance matrix remain open.

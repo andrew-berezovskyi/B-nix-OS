@@ -132,3 +132,7 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | A-517 / A-519 | 05 | VERIFIED COMPONENT | Declarative layout and focused tab activation at `3c3c6c1` and `903b2f2`. |
 | A-520 / P-701 / P-702 | 05 / 04 | VERIFIED COMPONENT | Offline Store, manifest/resolver and channel selection. Localized browsing at `83c8518`. |
 | Q-654 / Q-655 | 06 | VERIFIED HOST PREVIEW | Five exact PNG replay profiles, dimensions, encoding, reference colors and independent visual checks. Verifier at `3e6e2ea`. |
+| A-521 / A-522 / A-523 | 05 | VERIFIED COMPONENT | Progress, slider, bounded viewport and modal keyboard policy at `4ef8ec3`, `2292990` and `a35017e`. |
+| D-526 | 03 | VERIFIED COMPONENT | Supplied launcher catalog, Unicode search and stable keyboard selection at `3e703da`. |
+| P-703 / P-704 | 04 | VERIFIED COMPONENT | Manual/periodic update check state and localized release/screenshot metadata at `811ffba` and `40eb372`. |
+| I-507 | 01 / 06 | VERIFIED HOST PREVIEW | Local Store metadata rendering and filtering at `03e5d7d`; exact reversed-input replay, malformed/duplicate rejection and independent visual check. |
