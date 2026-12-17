@@ -5,6 +5,7 @@
 
 pub mod catalog_index;
 pub mod catalog_snapshot;
+pub mod catalog_trust;
 pub mod check_schedule;
 pub mod installed_graph;
 pub mod payload;

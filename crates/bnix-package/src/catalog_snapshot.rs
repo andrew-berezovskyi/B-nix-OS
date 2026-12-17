@@ -57,6 +57,10 @@ impl<'a> Snapshot<'a> {
         Ok(snapshot)
     }
 
+    pub(crate) const fn index_channel(&self) -> Option<Channel> {
+        self.coverage_channel
+    }
+
     /// Use a complete authenticated installed snapshot for one installation scope.
     pub fn session<'s>(
         &'s self,
