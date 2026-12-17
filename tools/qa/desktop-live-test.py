@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay the local Rust Desktop session and optionally retain its 26 frames."""
+"""Replay the local Rust Desktop session and optionally retain its frame captures."""
 
 import argparse
 from contextlib import contextmanager
@@ -16,7 +16,7 @@ import zlib
 
 WIDTH, HEIGHT = 1280, 720
 PITCH = WIDTH * 3 + 1
-MAX_RESPONSE = 3 * 1024 * 1024
+MAX_RESPONSE = 7 * 1024 * 1024
 
 
 def require(condition, message):
@@ -25,8 +25,8 @@ def require(condition, message):
 
 
 @contextmanager
-def launch(binary):
-    with subprocess.Popen([binary, "desktop-live"], stdout=subprocess.PIPE) as child:
+def launch(binary, *options):
+    with subprocess.Popen([binary, "desktop-live", *options], stdout=subprocess.PIPE) as child:
         startup = Queue(maxsize=1)
 
         def read_startup():
@@ -93,7 +93,7 @@ class Session:
         return rgb
 
 
-def decode(png):
+def decode(png, width=WIDTH, height=HEIGHT):
     require(png.startswith(b"\x89PNG\r\n\x1a\n"), "Invalid frame PNG signature")
     offset = 8
     chunks = []
@@ -105,13 +105,14 @@ def decode(png):
         require(zlib.crc32(png[offset + 4:end]) == struct.unpack_from(">I", png, end)[0], "PNG CRC mismatch")
         chunks.append(png[offset + 8:end])
         offset = end + 4
-    expected = struct.pack(">IIBBBBB", WIDTH, HEIGHT, 8, 2, 0, 0, 0)
+    expected = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     require(chunks[0] == expected and not chunks[2] and offset == len(png), "Unexpected PNG profile")
     decoder = zlib.decompressobj()
-    rows = decoder.decompress(chunks[1], PITCH * HEIGHT + 1)
-    require(len(rows) == PITCH * HEIGHT and decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail,
+    pitch = width * 3 + 1
+    rows = decoder.decompress(chunks[1], pitch * height + 1)
+    require(len(rows) == pitch * height and decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail,
             "Unexpected PNG decoded size")
-    require(not any(rows[::PITCH]), "Unexpected PNG row filter")
+    require(not any(rows[::pitch]), "Unexpected PNG row filter")
     return rows
 
 
@@ -192,22 +193,83 @@ def replay(binary, evidence):
         require(session.hashes["11-locked"] == session.hashes["12-locked-after-input"],
                 "Application input changed the locked frame")
         session.click(600, 510)
-        session.frame("13-resumed")
+        resumed = session.frame("13-resumed")
         require(session.hashes["10-before-lock"] == session.hashes["13-resumed"],
                 "Resume did not restore the same session")
+        verify_arrangement(session, resumed)
         return session.hashes
+
+
+def app_body(rows):
+    # Avoid the top bar, launcher title, workspace tabs and desktop Dock.
+    first, size = 1 + 450 * 3, 430 * 3
+    return b"".join(rows[y * PITCH + first:y * PITCH + first + size] for y in range(160, 450))
+
+
+def verify_arrangement(session, resumed):
+    # Restore the Files window after snapping against both desktop edges.
+    baseline = session.hashes["13-resumed"]
+    session.event("snap-left")
+    left = session.frame("14-snap-left")
+    session.event("snap-right")
+    right = session.frame("15-snap-right")
+    require(len({baseline, session.hashes["14-snap-left"], session.hashes["15-snap-right"]}) == 3,
+            "Snap left and right must render different placements")
+    require(pixel(left, 48, 536) > pixel(right, 48, 536) + 30 and
+            pixel(right, 1232, 536) > pixel(left, 1232, 536) + 30,
+            "Snapped windows did not occupy the expected sides")
+    session.event("restore-window")
+    session.frame("16-restore-window")
+    require(session.hashes["16-restore-window"] == baseline, "Restore did not recover the floating window")
+
+    session.click(490, 18)
+    blank = session.frame("17-second-workspace")
+    previous = session.hashes["17-second-workspace"]
+    previous_body = app_body(blank)
+    require(previous != baseline, "Workspace selection did not hide the first workspace")
+    for title, name in (("Calculator", "18-calculator"), ("Text Editor", "19-text-editor"),
+                        ("Task Monitor", "20-task-monitor")):
+        session.event("launcher")
+        session.event(f"text {title}")
+        session.event("enter")
+        opened = session.frame(name)
+        opened_body = app_body(opened)
+        require(session.hashes[name] != previous and opened_body != previous_body,
+                f"Launcher did not show a new {title} app frame")
+        previous = session.hashes[name]
+        previous_body = opened_body
+    session.click(375, 18)
+    first_workspace = session.frame("21-first-workspace")
+    # The shared Dock legitimately shows new running apps from workspace 2.
+    dock_top = PITCH * 660
+    require(normalized_hash(first_workspace[:dock_top]) == normalized_hash(resumed[:dock_top]),
+            "First workspace did not regain its exact foreground and placement")
+    session.click(490, 18)
+    session.frame("22-second-workspace-restored")
+    require(session.hashes["22-second-workspace-restored"] == previous,
+            "Second workspace did not regain its Task Monitor focus")
+
+
+def verify_1080p(binary, evidence):
+    with launch(binary, "0", "1080p", "uk") as port:
+        data, media = Session(port, None).request("GET", "/frame.png", 200)
+        require(media == "image/png", "1080p session did not serve PNG")
+        decode(data, 1920, 1080)
+        if evidence is not None:
+            (evidence / "1080p-uk.png").write_bytes(data)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("xtask", type=Path)
-    parser.add_argument("--evidence", type=Path, help="retain thirteen captures from each session")
+    parser.add_argument("--evidence", type=Path, help="retain 22 captures per replay and one 1080p capture")
     args = parser.parse_args()
     binary = args.xtask.resolve(strict=True)
     first = replay(binary, args.evidence / "first" if args.evidence else None)
     second = replay(binary, args.evidence / "replay" if args.evidence else None)
     require(first == second, "Desktop session frames differ on replay")
-    print("Desktop live verified (13 captures per session, identical replay outside the UTC clock regions, 3 input rejections, drag and lock verified).")
+    verify_1080p(binary, args.evidence)
+    print("Desktop live verified (22 captures per replay plus 1080p Ukrainian, identical replay outside the UTC clock regions, 3 input rejections, drag, lock, Snap, workspaces and apps verified).")
 
 
 if __name__ == "__main__":
