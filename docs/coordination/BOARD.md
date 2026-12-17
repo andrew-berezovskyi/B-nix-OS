@@ -193,3 +193,9 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | A-537 | 05/06 | P0 | Existing glyph fitting and alignment | Toolkit text geometry | `a19ccd3` adds optional scalar caret positions and hit testing without adding work to ordinary text layout. |
 | I-515 | 01/06 | P0 | Settings and Control Center | Applied preference synchronization | `045a717` retains edited draft fields and observes unrelated applied changes. |
 | P-712 | 04/06 | P1 | Trusted catalogue and update ranking | Store offers | `9885531` selects an exact compatible release and distinguishes unavailable from incompatible choices. |
+| D-537 | 03 | P0 | Resize offer and work area | Window placement | `2c11795` checks negotiated minimum and maximum dimensions before moving or restoring a window. |
+| D-538 | 03 | P0 | Local shell history | Notification inbox | `060c189` stores bounded source-tagged notices and applies locked redaction and DND policy. |
+| A-538 | 05 | P0 | Caret layout | Text selection geometry | `3e95308` yields visible per-line selection rectangles and source ranges. |
+| P-713 | 04 | P1 | P-712 | Store fixture view | `0e358f3` consumes shared admission rules, keeping compatible fixtures offline and incompatible offers explicit. |
+| I-804 | 01 | P1 | Approved plan and revalidated fixture | Installer dispatch | `1c7742c` refuses capacity mismatches before any execution request is emitted. |
+| S-1007 | 01 | P2 | Single executable template | SDK verification | `7c9f7ea` checks the complete staged directory against the manifest. |

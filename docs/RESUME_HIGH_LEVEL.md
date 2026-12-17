@@ -30,6 +30,13 @@ Exact archive `8941623` passed `bash tools/qa/host-checks.sh` (549 Rust and 10 P
 - M5 `045a717` keeps independently changed Control Center values when a Settings draft is open. Only fields edited in the draft override the latest applied state. The regression changes the control side between drafting and applying an unrelated scale setting.
 - M7 `9885531` selects a compatible Store offer using the same channel and OS checks as update and dependency admission. It distinguishes absent and incompatible releases and requires a compatible newer release for an update. Store service and update activation remain gated.
 
+Exact archive `d6b312a` passed `bash tools/qa/host-checks.sh` (560 Rust and 10 Python checks, exit 0). The [candidate workflow](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/50058245414) covers the native baseline.
+
+- M5 selections `3e95308` supply visible row rectangles and represented byte ranges from the existing caret layout. Output geometry `2c11795` shares negotiated client resize limits across Snap, maximize and floating restore. Notification inbox `060c189` bounds history and exposes only lock-safe redacted views.
+- M7 `0e358f3` consumes shared offer selection in the Rust Store view using explicitly local fixtures. It verifies Stable selection against a newer Beta and preserves incompatible labels.
+- M8 `1c7742c` checks caller-backed storage estimates before sending an execution ticket. When capacity is insufficient, the approved plan stays ready and no dispatch is issued.
+- M10 `7c9f7ea` checks that the SDK staging tree contains only its declared single executable and manifest. Two clean local SDK runs passed the new unlisted-file check and produced identical artifact hashes.
+
 | Track | Verified result | Remaining native work |
 | --- | --- | --- |
 | M5 rendering | `3dd392a` bypasses covered lower layers only after checking the exact alpha region in the immutable source frame. The fallback retains normal source-over order. Independent QA passed 76 tests. | Normal-image framebuffer handoff and Ring 3 compositor, shared surfaces and authorized input. |
