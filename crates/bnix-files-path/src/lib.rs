@@ -7,6 +7,7 @@
 //! lookup and confinement belong to the eventual VFS and its callers.
 
 pub mod actions;
+pub mod listing;
 pub mod navigation;
 
 pub const MAX_PATH_BYTES: usize = 4096;
