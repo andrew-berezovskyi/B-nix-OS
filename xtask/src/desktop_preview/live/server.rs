@@ -13,7 +13,7 @@ use bnix_render::{
 use bnix_ui_theme::Mode;
 
 use super::{
-    App, EditorKeys, EditorMotion, Event, HEIGHT, Session, WIDTH, failure, paint::Renderer,
+    App, EditorMotion, Event, HEIGHT, KeyboardOwner, Session, WIDTH, failure, paint::Renderer,
 };
 use crate::desktop_preview::png;
 
@@ -122,13 +122,13 @@ fn handle(
             let result = renderer
                 .frame(session)
                 .and_then(|pixels| desktop_image(scale, pixels));
-            image(stream, result, session.editor_keys())
+            image(stream, result, session.keyboard_owner())
         }
         ("GET", "/cursor-light.png") => {
-            image(stream, cursor(CursorStyle::Light), EditorKeys::Unclaimed)
+            image(stream, cursor(CursorStyle::Light), KeyboardOwner::Unclaimed)
         }
         ("GET", "/cursor-dark.png") => {
-            image(stream, cursor(CursorStyle::Dark), EditorKeys::Unclaimed)
+            image(stream, cursor(CursorStyle::Dark), KeyboardOwner::Unclaimed)
         }
         ("POST", "/event")
             if request
@@ -145,12 +145,12 @@ fn handle(
                 );
             };
             match session.event(event) {
-                Ok(()) => reply_with_editor_keys(
+                Ok(()) => reply_with_keyboard_owner(
                     stream,
                     "204 No Content",
                     "text/plain",
                     b"",
-                    session.editor_keys(),
+                    session.keyboard_owner(),
                 ),
                 Err(error) => {
                     eprintln!("desktop-live input: {error}");
@@ -204,10 +204,12 @@ fn desktop_image(scale: u32, pixels: &[u8]) -> crate::Result<Vec<u8>> {
 fn image(
     stream: &mut TcpStream,
     result: crate::Result<Vec<u8>>,
-    editor_keys: EditorKeys,
+    keyboard_owner: KeyboardOwner,
 ) -> io::Result<()> {
     match result {
-        Ok(bytes) => reply_with_editor_keys(stream, "200 OK", "image/png", &bytes, editor_keys),
+        Ok(bytes) => {
+            reply_with_keyboard_owner(stream, "200 OK", "image/png", &bytes, keyboard_owner)
+        }
         Err(error) => {
             eprintln!("desktop-live paint: {error}");
             reply(
@@ -411,6 +413,8 @@ fn parse_event(body: &str) -> Option<Event<'_>> {
         ("snap-left", "") => Some(Event::SnapLeft),
         ("snap-right", "") => Some(Event::SnapRight),
         ("restore-window", "") => Some(Event::RestoreWindow),
+        ("terminal-page-up", "") => Some(Event::TerminalPage { earlier: true }),
+        ("terminal-page-down", "") => Some(Event::TerminalPage { earlier: false }),
         ("workspace-previous", "") => Some(Event::WorkspacePrevious),
         ("workspace-next", "") => Some(Event::WorkspaceNext),
         ("workspace-move-next", "") => Some(Event::WorkspaceMoveNext),
@@ -419,20 +423,21 @@ fn parse_event(body: &str) -> Option<Event<'_>> {
 }
 
 fn reply(stream: &mut TcpStream, status: &str, media: &str, body: &[u8]) -> io::Result<()> {
-    reply_with_editor_keys(stream, status, media, body, EditorKeys::Unclaimed)
+    reply_with_keyboard_owner(stream, status, media, body, KeyboardOwner::Unclaimed)
 }
 
-fn reply_with_editor_keys(
+fn reply_with_keyboard_owner(
     stream: &mut TcpStream,
     status: &str,
     media: &str,
     body: &[u8],
-    editor_keys: EditorKeys,
+    keyboard_owner: KeyboardOwner,
 ) -> io::Result<()> {
-    let keyboard_header = match editor_keys {
-        EditorKeys::Unclaimed => "",
-        EditorKeys::FindTab => "X-Bnix-Find-Tab: 1\r\n",
-        EditorKeys::DocumentMotion => "X-Bnix-Editor-Navigation: 1\r\n",
+    let keyboard_header = match keyboard_owner {
+        KeyboardOwner::Unclaimed => "",
+        KeyboardOwner::FindTab => "X-Bnix-Find-Tab: 1\r\n",
+        KeyboardOwner::DocumentMotion => "X-Bnix-Editor-Navigation: 1\r\n",
+        KeyboardOwner::TerminalPaging => "X-Bnix-Terminal-Paging: 1\r\n",
     };
     write!(
         stream,
