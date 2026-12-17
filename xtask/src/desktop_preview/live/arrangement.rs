@@ -1,6 +1,9 @@
 //! Session-only workspace membership, window placement and compact app hit mapping.
 
-use bnix_render::window_chrome::{Mode, Placement};
+use bnix_render::{
+    window_chrome::{Error as PlacementError, Mode, Placement},
+    window_stack::ResizeLimits,
+};
 
 use super::*;
 
@@ -128,7 +131,6 @@ impl Session {
         let Some(app) = self.active() else {
             return Ok(());
         };
-        let area = Self::shell_layout()?.workspace();
         let record = self.windows[app.offset()]
             .as_mut()
             .expect("focused application");
@@ -148,9 +150,26 @@ impl Session {
             Mode::SnapLeft | Mode::SnapRight => 600,
             Mode::Floating | Mode::Maximized => APP_WIDTH,
         };
-        let proposal = match placement.propose(mode, area, (minimum_width, APP_HEIGHT)) {
+        let extent = stack.output_extent();
+        let Ok(limits) = ResizeLimits::new((minimum_width, APP_HEIGHT), extent) else {
+            self.notify("The window layout does not fit the workspace.");
+            return Ok(());
+        };
+        let area = ShellLayout::new(
+            Extent {
+                width: extent.0,
+                height: extent.1,
+            },
+            Items {
+                apps: APP_COUNT as u8,
+                ..Items::default()
+            },
+        )
+        .map_err(failure)?
+        .workspace();
+        let proposal = match placement.propose_with_limits(mode, area, limits) {
             Ok(proposal) => proposal,
-            Err(bnix_render::window_chrome::Error::MinimumSize) => {
+            Err(PlacementError::MinimumSize | PlacementError::MaximumSize) => {
                 self.notify("The window layout does not fit the workspace.");
                 return Ok(());
             }
@@ -215,6 +234,44 @@ mod tests {
         assert_eq!(app_input(640, 0, 100), None);
         assert_eq!(app_input(640, 639, 100), None);
         assert_eq!(app_input(640, 1, compact_body_end(640)), None);
+        Ok(())
+    }
+
+    #[test]
+    fn current_output_limits_reject_a_narrow_snap_without_losing_floating_restore() -> crate::Result
+    {
+        let mut session = Session::new(ThemeMode::Dark, false)?;
+        session.launch(App::Files)?;
+        let floating = bounds(&mut session, App::Files);
+        session.event(Event::SnapRight)?;
+        let snapped = bounds(&mut session, App::Files);
+        let output = Layout::new(1_000, HEIGHT, 4_000, PixelFormat::Rgba8888).map_err(failure)?;
+        session
+            .scene
+            .reconfigure_output(output, None, None)
+            .map_err(failure)?;
+        session.scene.windows().clear_damage();
+        session.event(Event::SnapLeft)?;
+        assert!(session.scene.windows().damage().is_empty());
+        assert_eq!(bounds(&mut session, App::Files), snapped);
+        assert_eq!(
+            session.windows[App::Files.offset()]
+                .unwrap()
+                .placement
+                .mode(),
+            Mode::SnapRight
+        );
+
+        session.event(Event::RestoreWindow)?;
+        assert_eq!(bounds(&mut session, App::Files), floating);
+        session
+            .scene
+            .reconfigure_output(session.layout, None, None)
+            .map_err(failure)?;
+        session.event(Event::SnapLeft)?;
+        assert_eq!(bounds(&mut session, App::Files).width, WIDTH / 2);
+        session.event(Event::RestoreWindow)?;
+        assert_eq!(bounds(&mut session, App::Files), floating);
         Ok(())
     }
 
