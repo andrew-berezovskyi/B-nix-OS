@@ -90,6 +90,45 @@ The service must authenticate the original index bytes before trusting any relea
 
 `bnix_package::catalog_index::bind` checks the complete manifest sequence, byte lengths and SHA-256 digests using the caller's trusted digest provider. It parses the original bytes and checks that their parsed fields match the manifest objects exposed to downstream selection. Package payload verification and authorization for installation are separate steps.
 
+## Signed catalog trust statement version 1
+
+The catalog service can wrap a v1 index in the trust policy of `bnix_package::catalog_trust`. The signing input is the following fixed 98-byte statement. Offsets are zero-based. All integer fields are unsigned. Sign and authenticate all 98 original bytes in the expected catalog trust domain. The signature and any key identifiers are carried separately. The service chooses the signature algorithm and enforces repository key scope, key rotation, and revocation.
+
+| Offset | Bytes | Signed field |
+| --- | --- | --- |
+| 0 | 8 | Literal ASCII `BNIXTRST` |
+| 8 | 1 | Version byte `0x01` |
+| 9 | 32 | Repository identity pinned by the service, as raw bytes |
+| 41 | 1 | Catalog coverage channel, `0x00` Stable, `0x01` Beta, `0x02` Development |
+| 42 | 8 | Nonzero catalog sequence, little-endian |
+| 50 | 8 | Issuance time in UTC seconds since the Unix epoch, little-endian |
+| 58 | 8 | Expiry time in UTC seconds since the Unix epoch, little-endian |
+| 66 | 32 | Raw SHA-256 of the complete encoded index, including its final LF |
+
+The statement has no delimiter, padding, or trailing bytes. The encoder is `Checkpoint::encode_statement`. It emits unsigned statement bytes for an external signer. The verifier requires the repository identity and channel requested by the service. The embedded index's coverage channel must equal the statement channel.
+
+Issuance is inclusive and expiry is exclusive. Expiry must follow issuance and respect the service's maximum validity interval. At preparation and activation, the supplied trusted clock must show an age within the service's maximum inclusive age. Activation rejects a clock reading earlier than preparation.
+
+### Durable checkpoint
+
+The trust policy compares the complete checkpoint in the same repository and coverage channel. Sequence and issuance time cannot decrease. An equal sequence is accepted only when all signed fields match the previously accepted checkpoint. A higher sequence may skip values. The service selects bootstrap explicitly on first enrollment, with an expected absent checkpoint. Loss of a checkpoint for an existing repository requires recovery of the trust state.
+
+The service must compare the exact prior checkpoint, or expected absence, against current durable state and make the replacement durable as one atomic operation. It acknowledges success only when both the comparison and durable replacement succeeded. An identical replacement still requires the comparison. A concurrent write, unreadable state, or persistence failure withholds the prepared snapshot. Authenticate and prepare again using the current durable checkpoint after a conflict. A package activation service must also recheck the selected snapshot and live transaction state before changing installed packages.
+
+### Byte vector
+
+The index bytes are `BNIX-CATALOG\t1\tbeta\tpartial\n`, with the escapes denoting a tab or LF byte. Their SHA-256 is `983c0f014c3ccf1280be3fddd6bd0de9196601f6b701b4cab02c946a2ccc169a`. The repository identity is bytes `00` through `1f` in increasing order, the channel is Beta, the sequence is 42, issuance is 1700000000, and expiry is 1700003600. The resulting 98 signing bytes are shown in hex.
+
+```text
+42 4e 49 58 54 52 53 54 01 00 01 02 03 04 05 06
+07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16
+17 18 19 1a 1b 1c 1d 1e 1f 01 2a 00 00 00 00 00
+00 00 00 f1 53 65 00 00 00 00 10 ff 53 65 00 00
+00 00 98 3c 0f 01 4c 3c cf 12 80 be 3f dd d6 bd
+0d e9 19 66 01 f6 b7 01 b4 ca b0 2c 94 6a 2c cc
+16 9a
+```
+
 ## Offline update selection
 
 The update selector uses a caller-authenticated catalog snapshot of sorted manifests, channel metadata bound to the corresponding entries, and a completeness statement for the selected channel. The catalog is limited to 128 entries. An unavailable catalog has partial coverage. Authentication of the snapshot, its completeness, and its age remains a separate responsibility.
