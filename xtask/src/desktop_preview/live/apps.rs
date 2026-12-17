@@ -22,6 +22,12 @@ use bnix_ui_theme::{Mode, tokens};
 
 use super::{App, Ui};
 
+mod calculator;
+mod editor;
+mod monitor;
+
+use self::{calculator::Calculator, editor::Editor, monitor::Monitor};
+
 const FILE_BACK: u8 = 1;
 const FILE_CLEAR: u8 = 2;
 const FILE_OPEN: u8 = 16;
@@ -792,6 +798,9 @@ pub(super) struct Apps {
     terminal: Terminal,
     settings: Settings,
     store: Store,
+    calculator: Calculator,
+    editor: Editor,
+    monitor: Monitor,
 }
 
 impl Apps {
@@ -801,6 +810,9 @@ impl Apps {
             terminal: Terminal::new()?,
             settings: Settings::new(),
             store: Store::new()?,
+            calculator: Calculator::default(),
+            editor: Editor::default(),
+            monitor: Monitor::new()?,
         })
     }
 
@@ -822,6 +834,9 @@ impl Apps {
             App::Terminal => self.terminal.draw(ui),
             App::Settings => self.settings.draw(ui),
             App::Store => self.store.draw(ui),
+            App::Calculator => self.calculator.draw(ui),
+            App::Editor => self.editor.draw(ui),
+            App::Monitor => self.monitor.draw(ui),
         }
     }
 
@@ -831,6 +846,9 @@ impl Apps {
             App::Terminal => self.terminal.activate(action),
             App::Settings => self.settings.activate(action),
             App::Store => self.store.activate(action),
+            App::Calculator => self.calculator.activate(action),
+            App::Editor => self.editor.activate(action),
+            App::Monitor => self.monitor.activate(action),
         }
     }
 
@@ -841,7 +859,9 @@ impl Apps {
                 .chars()
                 .for_each(|scalar| edit(&mut self.files.query, scalar, FILE_QUERY_BYTES)),
             App::Store => self.store.text(input),
-            App::Settings => {}
+            App::Calculator => self.calculator.text(input),
+            App::Editor => self.editor.text(input),
+            App::Settings | App::Monitor => {}
         }
     }
 }
