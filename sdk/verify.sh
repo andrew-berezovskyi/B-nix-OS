@@ -22,6 +22,13 @@ stage=$(bash "$sdk/rust-cli/stage.sh" "$target/cli-cargo" 2>"$run/cli-build.log"
 }
 mv -- "$stage" "$run/cli"
 
+# Adapt the entry path in a private stage with the same payload bytes.
+cp -R -- "$run/cli" "$run/renamed-cli"
+mv -- "$run/renamed-cli/bin/hello-bnix" "$run/renamed-cli/bin/renamed-bnix"
+sed -i 's|bin/hello-bnix|bin/renamed-bnix|g' "$run/renamed-cli/manifest.tsv"
+cargo run --locked --offline --manifest-path "$cli_manifest" --target-dir "$target/cli-cargo" \
+    --example verify-stage -- "$run/renamed-cli" >"$run/renamed-stage.log" 2>&1
+
 # Alter one byte of a private copy. The size and original manifest stay intact.
 cp -R -- "$run/cli" "$run/tampered-cli"
 printf '\000' | dd of="$run/tampered-cli/bin/hello-bnix" bs=1 count=1 conv=notrunc status=none
@@ -60,6 +67,7 @@ ui_target="$target/ui-cargo"
         printf 'B-nix OS SDK verification\n\n'
         rustc --version
         grep -F 'Validated org.bnix.sdk.hello at ELF entry ' cli-build.log
+        printf 'The stage verifier also accepted the validated executable at a renamed manifest entry.\n'
         printf 'Tamper check passed. The existing verifier rejected a same-size payload with an altered byte.\n'
         printf 'Shared-renderer PPM files passed the header and size checks at 392 x 128 for all three themes.\n'
         printf 'Toolkit reference-pixel regression passed.\n'

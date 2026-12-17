@@ -12,7 +12,6 @@ use bnix_package::{FileKind, Manifest};
 // Match STACK_GUARD in the current kernel ELF loader. The stack has four
 // readable/writable pages and one inaccessible lower guard page.
 const STACK_GUARD: u64 = 0x0000_7fff_ffff_f000 - 5 * PAGE;
-const ENTRY: &str = "bin/hello-bnix";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
@@ -26,17 +25,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         bnix_package::MAX_BYTES as u64,
     )?;
     let manifest = Manifest::parse(&metadata).map_err(|error| format!("manifest: {error:?}"))?;
+    let entry = manifest.entry.ok_or("manifest lacks a launch entry")?;
     let mut files = manifest.files();
     let file = files.next().ok_or("manifest lacks a payload file")?;
-    if manifest.entry != Some(ENTRY)
-        || file.path != ENTRY
-        || file.kind != FileKind::Executable
-        || files.next().is_some()
-    {
-        return Err("expected the sample's single executable payload".into());
+    if file.path != entry || file.kind != FileKind::Executable || files.next().is_some() {
+        return Err("expected a single executable payload matching the launch entry".into());
     }
 
-    let payload = read_bounded(&directory.join(ENTRY), file.bytes)?;
+    let payload = read_bounded(&directory.join(entry), file.bytes)?;
     if file.bytes != payload.len() as u64 {
         return Err("manifest and payload lengths differ".into());
     }
