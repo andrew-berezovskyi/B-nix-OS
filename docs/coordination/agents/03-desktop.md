@@ -263,3 +263,10 @@ A visible window can initialize a dirty rectangle when the window covers it comp
 On WSL2 with Rust 1.88.0, the locked offline renderer suite passed 76 tests. Reference tests cover clipped offscreen sources, partial overlap, one translucent pixel, odd pitches, channel conversion, and exact dirty output. Formatting, strict host and freestanding Clippy, and the locked `x86_64-unknown-none` build exited 0. See `target/desktop-d531/validation.log`.
 
 A local scalar `rustc -O` microbenchmark compared the pre-change `178a5bd` against the new renderer at 1280 by 720, after five warmup frames with three 40-frame runs per case. Median times were 5.152 to 1.859 ms per frame for opaque backdrop only, 17.660 to 1.890 ms for three fully overlapping opaque windows, and 18.179 to 14.691 ms with one translucent pixel in the final window and an opaque backdrop. These numbers describe full invalidation on this host. A late opacity rejection performs a read pass before blending. See `target/desktop-d531/bench.rs` and `target/desktop-d531/benchmark.log`. Native display and QEMU were outside this checkpoint.
+
+
+## D-532 workspace-local keyboard window navigation
+
+`Workspaces::next_window` chooses the next or previous visible live member of the active workspace using stable membership slots. Raising the selected window through `WindowStack::focus` does not change subsequent navigation order. Navigation wraps and starts from the requested end when the current focus is ineligible. Pruned slots may be reused by newly tracked window identities. The caller owns focus authorization and the keyboard binding.
+
+On WSL2 with Rust 1.88.0, `cargo test --locked --offline -p bnix-render` passed 78 tests. New fixtures raise every selected window through repeated forward and reverse cycles and cover hidden, closed, untracked and other-workspace windows, replacement identities and empty or single-member workspaces. Formatting, strict locked offline host and freestanding Clippy, and the locked `x86_64-unknown-none` build exited 0. See `target/desktop-d532/validation.log`. Host preview bindings and QEMU presentation remained outside this checkpoint.

@@ -135,3 +135,83 @@ fn workspace_generations_and_closed_membership_cannot_be_reused() {
     assert_eq!(set.create(), Err(Error::IdentityExhausted));
     assert_eq!(set.active(), first);
 }
+
+#[test]
+fn keyboard_navigation_wraps_in_both_directions_while_focus_raises_each_target() {
+    let mut workspaces = Workspaces::new();
+    let mut stack = stack();
+    let active = workspaces.active();
+    let ids: [WindowId; 4] = core::array::from_fn(|index| {
+        let id = stack.insert(bounds(index as i32 + 1)).unwrap();
+        workspaces.track(&stack, id, active).unwrap();
+        id
+    });
+
+    stack.focus(ids[1]).unwrap();
+    for next in [ids[2], ids[3], ids[0], ids[1], ids[2]] {
+        assert_eq!(workspaces.next_window(&stack, Direction::Next), Some(next));
+        stack.focus(next).unwrap();
+        assert_eq!(stack.windows().last().unwrap().id, next);
+    }
+    for previous in [ids[1], ids[0], ids[3], ids[2], ids[1]] {
+        assert_eq!(
+            workspaces.next_window(&stack, Direction::Previous),
+            Some(previous)
+        );
+        stack.focus(previous).unwrap();
+    }
+}
+
+#[test]
+fn keyboard_navigation_skips_hidden_closed_untracked_and_other_workspaces() {
+    let mut workspaces = Workspaces::new();
+    let active = workspaces.active();
+    let other = workspaces.create().unwrap();
+    let mut stack = stack();
+    assert_eq!(workspaces.next_window(&stack, Direction::Next), None);
+
+    let [first, hidden, removed, last, moved]: [WindowId; 5] = core::array::from_fn(|index| {
+        let id = stack.insert(bounds(index as i32 + 1)).unwrap();
+        workspaces.track(&stack, id, active).unwrap();
+        id
+    });
+    let untracked = stack.insert(bounds(7)).unwrap();
+    stack.focus(untracked).unwrap();
+    stack.set_visible(hidden, false).unwrap();
+    stack.close(removed).unwrap();
+    workspaces.move_window(&stack, moved, other).unwrap();
+    assert_eq!(workspaces.next_window(&stack, Direction::Next), Some(first));
+    assert_eq!(
+        workspaces.next_window(&stack, Direction::Previous),
+        Some(last)
+    );
+    stack.focus(last).unwrap();
+    assert_eq!(workspaces.next_window(&stack, Direction::Next), Some(first));
+    stack.focus(first).unwrap();
+    assert_eq!(
+        workspaces.next_window(&stack, Direction::Previous),
+        Some(last)
+    );
+
+    workspaces.prune_closed(&stack);
+    let replacement = stack.insert(bounds(9)).unwrap();
+    assert_ne!(replacement, removed);
+    workspaces.track(&stack, replacement, active).unwrap();
+    stack.focus(first).unwrap();
+    assert_eq!(
+        workspaces.next_window(&stack, Direction::Next),
+        Some(replacement)
+    );
+    stack.focus(replacement).unwrap();
+    assert_eq!(workspaces.next_window(&stack, Direction::Next), Some(last));
+
+    workspaces.select(other).unwrap();
+    assert_eq!(workspaces.next_window(&stack, Direction::Next), Some(moved));
+    stack.focus(moved).unwrap();
+    assert_eq!(
+        workspaces.next_window(&stack, Direction::Previous),
+        Some(moved)
+    );
+    stack.set_visible(moved, false).unwrap();
+    assert_eq!(workspaces.next_window(&stack, Direction::Next), None);
+}

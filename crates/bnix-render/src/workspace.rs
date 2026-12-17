@@ -249,6 +249,32 @@ impl Workspaces {
         Ok(foremost)
     }
 
+    /// Pick a keyboard focus target from the active workspace. The order
+    /// follows membership slots and survives raising windows in the stack.
+    /// Tracking a new window fills the first free slot. Hidden and closed
+    /// members are skipped, even before the caller prunes closed slots.
+    ///
+    /// Wrap at either end. With no eligible current focus, start at the
+    /// first member in the requested direction. The caller applies focus.
+    pub fn next_window(&self, stack: &WindowStack, direction: Direction) -> Option<WindowId> {
+        let eligible = self
+            .members
+            .iter()
+            .flatten()
+            .filter(|member| member.workspace == self.active())
+            .map(|member| member.window)
+            .filter(|&id| {
+                stack
+                    .windows()
+                    .iter()
+                    .any(|window| window.id == id && window.visible)
+            });
+        match direction {
+            Direction::Next => step(eligible, stack.focused()),
+            Direction::Previous => step(eligible.rev(), stack.focused()),
+        }
+    }
+
     fn index(&self, workspace: WorkspaceId) -> Result<usize, Error> {
         self.ids()
             .position(|id| id == workspace)
@@ -262,6 +288,17 @@ impl Workspaces {
             }
         }
     }
+}
+
+fn step(
+    mut eligible: impl Iterator<Item = WindowId>,
+    focused: Option<WindowId>,
+) -> Option<WindowId> {
+    let first = eligible.next()?;
+    if Some(first) != focused {
+        let _ = eligible.find(|id| Some(*id) == focused);
+    }
+    eligible.next().or(Some(first))
 }
 
 #[cfg(test)]
