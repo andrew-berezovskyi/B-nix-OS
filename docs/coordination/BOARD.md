@@ -139,3 +139,5 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | A-524 / A-525 | 05 / 06 | VERIFIED COMPONENT | Checked Terminal viewport selection and Files list/tile ordering at `527b317` and `f831a83`. Native clipboard and directory binding remain open. |
 | D-527 | 03 / 06 | VERIFIED HOST EXPORT | Original light/dark Liquid Silver, 4K replay and independent preview verification at `7668a04`. |
 | P-705 | 04 / 06 | VERIFIED COMPONENT | Final installed graph, reverse dependencies and same-scope path collisions at `f9205ca`. Native transactional snapshot binding remains open. |
+| D-528 | 03 | VERIFIED COMPONENT | Normalized Hybrid contour stages and explicit readiness at `8f3d6eb`. Approved artwork binding remains open. |
+| A-526 | 05 | VERIFIED COMPONENT | Localized search links four implemented control routes to the existing Settings panel at `b5160f7`. System service gating remains explicit. |
