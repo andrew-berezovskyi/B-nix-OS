@@ -205,3 +205,142 @@ fn rejects_unsupported_sizes_before_writing_and_trims_extreme_origins() {
     paint_icon(&mut out, Icon::Store, (i32::MAX, i32::MIN), 32).unwrap();
     assert_eq!(pixels, [7, 8, 9, 255]);
 }
+
+const CURSOR_SHAPES: [CursorShape; 9] = [
+    CursorShape::Arrow,
+    CursorShape::Text,
+    CursorShape::Link,
+    CursorShape::Move,
+    CursorShape::ResizeHorizontal,
+    CursorShape::ResizeVertical,
+    CursorShape::ResizeDiagonalNwSe,
+    CursorShape::ResizeDiagonalNeSw,
+    CursorShape::NotAllowed,
+];
+
+#[test]
+fn every_cursor_keeps_a_distinct_two_tone_silhouette_at_small_sizes() {
+    let light = [246, 247, 249, 255];
+    let dark = [14, 16, 19, 255];
+    for size in [16, 24, 32] {
+        let layout = Layout::new(size, size, size as usize * 4, PixelFormat::Rgba8888).unwrap();
+        let bytes = layout.required_bytes();
+        let mut silhouettes = [[0; 32 * 32]; CURSOR_SHAPES.len()];
+        for (index, shape) in CURSOR_SHAPES.into_iter().enumerate() {
+            let mut rgba = [0; 32 * 32 * 4];
+            let art = paint_cursor_shape(
+                &mut SurfaceMut::new(layout, &mut rgba[..bytes]).unwrap(),
+                shape,
+                CursorStyle::Light,
+                (0, 0),
+                size,
+            )
+            .unwrap();
+            let point = match shape {
+                CursorShape::Arrow => (3, 3),
+                CursorShape::Link => (13, 3),
+                _ => (16, 16),
+            };
+            assert_eq!(art.hotspot, (point.0 * size / 32, point.1 * size / 32));
+            assert!(rgba[layout.offset(art.hotspot.0 as usize, art.hotspot.1 as usize) + 3] > 0);
+            for (pixel, alpha) in rgba[..bytes].chunks_exact(4).zip(&mut silhouettes[index]) {
+                *alpha = pixel[3];
+                assert!(pixel[..3].iter().all(|channel| *channel <= pixel[3]));
+            }
+            assert_eq!(&rgba[..4], &[0; 4]);
+            let pixel_count = (size * size) as usize;
+            assert!(
+                silhouettes[index][..pixel_count]
+                    .iter()
+                    .any(|alpha| (1..255).contains(alpha)),
+                "missing edge coverage for {shape:?} at {size}"
+            );
+            for previous in &silhouettes[..index] {
+                assert_ne!(&silhouettes[index][..pixel_count], &previous[..pixel_count]);
+            }
+
+            for (style, background, face) in [
+                (CursorStyle::Light, dark, light),
+                (CursorStyle::Dark, light, dark),
+            ] {
+                for pixel in rgba[..bytes].chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&background);
+                }
+                assert_eq!(
+                    paint_cursor_shape(
+                        &mut SurfaceMut::new(layout, &mut rgba[..bytes]).unwrap(),
+                        shape,
+                        style,
+                        (0, 0),
+                        size,
+                    ),
+                    Ok(art)
+                );
+                let visible = rgba[..bytes]
+                    .chunks_exact(4)
+                    .filter(|pixel| *pixel == face)
+                    .count();
+                assert!(
+                    visible >= 3,
+                    "too few contrasting face pixels for {shape:?} at {size}"
+                );
+                assert_eq!(&rgba[..4], &background);
+            }
+        }
+    }
+}
+
+#[test]
+fn clipped_cursor_pixels_match_the_same_unclipped_geometry_and_hotspot() {
+    let full_layout = Layout::new(24, 24, 96, PixelFormat::Rgba8888).unwrap();
+    let clipped_layout = Layout::new(14, 16, 57, PixelFormat::Bgra8888).unwrap();
+    for shape in CURSOR_SHAPES {
+        let mut full = [0; 24 * 24 * 4];
+        let expected = paint_cursor_shape(
+            &mut SurfaceMut::new(full_layout, &mut full).unwrap(),
+            shape,
+            CursorStyle::Dark,
+            (0, 0),
+            24,
+        )
+        .unwrap();
+        if shape == CursorShape::Arrow {
+            let mut old_api = [0; 24 * 24 * 4];
+            assert_eq!(
+                paint_cursor(
+                    &mut SurfaceMut::new(full_layout, &mut old_api).unwrap(),
+                    CursorStyle::Dark,
+                    (0, 0),
+                    24,
+                ),
+                Ok(expected)
+            );
+            assert_eq!(old_api, full);
+        }
+
+        let mut clipped = [0x5a; 16 * 57 + 2];
+        for row in 0..16 {
+            clipped[1 + row * 57..1 + row * 57 + 56].fill(0);
+        }
+        assert_eq!(
+            paint_cursor_shape(
+                &mut SurfaceMut::new(clipped_layout, &mut clipped[1..]).unwrap(),
+                shape,
+                CursorStyle::Dark,
+                (-4, -3),
+                24,
+            ),
+            Ok(expected)
+        );
+        for row in 0..16 {
+            for column in 0..14 {
+                let reference = (row + 3) * 96 + (column + 4) * 4;
+                let pixel = 1 + row * 57 + column * 4;
+                let [r, g, b, a]: [u8; 4] = full[reference..reference + 4].try_into().unwrap();
+                assert_eq!(clipped[pixel..pixel + 4], [b, g, r, a]);
+            }
+            assert_eq!(clipped[1 + row * 57 + 56], 0x5a);
+        }
+        assert_eq!((clipped[0], clipped[16 * 57 + 1]), (0x5a, 0x5a));
+    }
+}

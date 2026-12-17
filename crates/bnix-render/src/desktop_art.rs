@@ -3,6 +3,10 @@
 //! Shapes are defined on a common 32-unit square. A fixed 4×4 sample grid
 //! gives small-size edge coverage without external asset decoders.
 
+mod cursor;
+
+pub use cursor::{CursorShape, paint_cursor_shape};
+
 use crate::{PIXEL_BYTES, SurfaceMut, blend_sample};
 
 pub const MIN_ART_EDGE: u32 = 16;
@@ -58,12 +62,7 @@ pub fn paint_cursor(
     origin: (i32, i32),
     size: u32,
 ) -> Result<CursorArtwork, ArtError> {
-    paint(target, origin, size, |point| cursor_sample(style, point))?;
-    let tip = 3 * size / UNITS as u32;
-    Ok(CursorArtwork {
-        size,
-        hotspot: (tip, tip),
-    })
+    paint_cursor_shape(target, CursorShape::Arrow, style, origin, size)
 }
 
 type Point = (i32, i32);
@@ -285,44 +284,6 @@ fn monitor(p: Point) -> Color {
         material(p, 21, 25, [95, 112, 117], [156, 172, 178])
     } else {
         shadow(p, (8, 24, 26, 31))
-    }
-}
-
-fn cursor_sample(style: CursorStyle, p: Point) -> Color {
-    const BODY: &[Point] = &[
-        (6, 6),
-        (21, 19),
-        (13, 19),
-        (17, 27),
-        (16, 28),
-        (11, 20),
-        (7, 24),
-    ];
-    const OUTLINE: &[Point] = &[
-        (3, 3),
-        (5, 2),
-        (24, 18),
-        (25, 21),
-        (16, 22),
-        (20, 28),
-        (18, 30),
-        (15, 30),
-        (11, 23),
-        (6, 27),
-        (4, 26),
-    ];
-    let light = [246, 247, 249];
-    let dark = [14, 16, 19];
-    let (face, edge) = match style {
-        CursorStyle::Light => (light, dark),
-        CursorStyle::Dark => (dark, light),
-    };
-    if polygon(p, BODY) {
-        opaque(face)
-    } else if polygon(p, OUTLINE) {
-        opaque(edge)
-    } else {
-        [0; 4]
     }
 }
 
