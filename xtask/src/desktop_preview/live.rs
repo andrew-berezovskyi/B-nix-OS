@@ -101,6 +101,7 @@ enum Overlay {
     Controls,
     Overview,
     WorkspaceName,
+    WorkspaceManager,
     Notifications,
     Welcome,
     Lock,
@@ -125,6 +126,9 @@ enum Command {
     EditWorkspaceName,
     SaveWorkspaceName(WorkspaceId),
     ResetWorkspaceName(WorkspaceId),
+    CreateWorkspace,
+    SelectManagedWorkspace(WorkspaceId),
+    RemoveWorkspace(WorkspaceId),
 }
 
 #[derive(Clone, Copy)]
@@ -373,6 +377,8 @@ impl Session {
             Command::Open(app) => self.launch(app)?,
             Command::Overlay(Overlay::Overview) if previous_overlay != Some(Overlay::Controls) => {}
             Command::Overlay(Overlay::WorkspaceName) => {}
+            Command::Overlay(Overlay::WorkspaceManager)
+                if previous_overlay != Some(Overlay::Overview) => {}
             Command::Overlay(overlay) => {
                 self.overlay = (self.overlay != Some(overlay)).then_some(overlay);
                 self.overlay_opened = self.clock.map(|_| Instant::now());
@@ -431,6 +437,11 @@ impl Session {
             Command::ResetWorkspaceName(workspace) => {
                 self.commit_workspace_name(workspace, true)?
             }
+            Command::CreateWorkspace => self.create_managed_workspace()?,
+            Command::SelectManagedWorkspace(workspace) => {
+                self.select_managed_workspace(workspace)?
+            }
+            Command::RemoveWorkspace(workspace) => self.remove_managed_workspace(workspace)?,
             Command::ActivateOverview(workspace, window) => {
                 if previous_overlay == Some(Overlay::Overview)
                     && self.workspaces.active() == workspace
@@ -520,9 +531,7 @@ impl Session {
             return self.command(Command::Overlay(Overlay::Notifications));
         }
         if y < TITLEBAR_HEIGHT {
-            let workspace = self
-                .workspaces
-                .ids()
+            let workspace = workspace_panel::tabs(&self.workspaces)
                 .enumerate()
                 .find_map(|(index, workspace)| {
                     contains(arrangement::workspace_tab(index), x, y).then_some(workspace)
@@ -817,7 +826,12 @@ impl Session {
             }
         } else if matches!(
             self.overlay,
-            Some(Overlay::Controls | Overlay::Notifications | Overlay::Overview)
+            Some(
+                Overlay::Controls
+                    | Overlay::Notifications
+                    | Overlay::Overview
+                    | Overlay::WorkspaceManager
+            )
         ) {
             return self.panel_key(event);
         } else if self.overlay.is_none() {

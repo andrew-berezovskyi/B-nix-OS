@@ -221,9 +221,7 @@ impl Renderer {
             tokens::BUTTON,
             theme.text,
         )?;
-        for (index, workspace) in session
-            .workspaces
-            .ids()
+        for (index, workspace) in workspace_panel::tabs(&session.workspaces)
             .enumerate()
             .filter(|_| !hides_desktop)
         {
@@ -717,6 +715,7 @@ pub(super) fn overlay_rect(overlay: Overlay) -> Rect {
         Overlay::Controls => rect(862, 49, 402, 500),
         Overlay::Overview => rect(170, 58, 940, 584),
         Overlay::WorkspaceName => rect(415, 190, 450, 227),
+        Overlay::WorkspaceManager => rect(360, 89, 560, 500),
         Overlay::Notifications => rect(862, 49, 402, 376),
         Overlay::Welcome | Overlay::Lock => rect(396, 101, 488, 476),
     }
@@ -808,7 +807,7 @@ fn draw_overview(
         )?;
     }
     let name = workspace_panel::label(&session.workspaces, workspace, session.uk);
-    ui.text(&name, 320, 7, 360, tokens::BODY, theme.secondary_text)?;
+    ui.text(&name, 320, 7, 176, tokens::BODY, theme.secondary_text)?;
     let action = Command::OpenWorkspaceName(workspace);
     let control = ui.control(
         if session.uk {
@@ -822,6 +821,112 @@ fn draw_overview(
         bounds: control,
         action,
     });
+    let action = Command::Overlay(Overlay::WorkspaceManager);
+    let control = ui.control(
+        workspace_manager_title(session.uk),
+        510,
+        0,
+        174,
+        false,
+        session.overlay_focus == Some(action),
+    )?;
+    session.overlay_map.push(Target {
+        bounds: control,
+        action,
+    });
+    Ok(())
+}
+
+fn workspace_manager_title(uk: bool) -> &'static str {
+    if uk {
+        "\u{420}\u{43e}\u{431}\u{43e}\u{447}\u{456} \u{441}\u{442}\u{43e}\u{43b}\u{438}"
+    } else {
+        "Manage Desktops"
+    }
+}
+
+fn draw_workspace_manager(ui: &mut Ui<'_, '_>, session: &mut Session) -> crate::Result {
+    use bnix_render::workspace::MAX_WORKSPACES;
+
+    let theme = ui.theme();
+    let uk = session.uk;
+    let local = |english, translation| if uk { translation } else { english };
+    let active = session.workspaces.active();
+    let stack = session.scene.windows();
+    let push = |ui: &mut Ui<'_, '_>,
+                targets: &mut Vec<Target<Command>>,
+                caption: &str,
+                at: (u32, u32, u32),
+                action: Command,
+                primary: bool|
+     -> crate::Result {
+        let (x, y, width) = at;
+        let bounds = ui.control(
+            caption,
+            x,
+            y,
+            width,
+            primary,
+            session.overlay_focus == Some(action),
+        )?;
+        targets.push(Target { bounds, action });
+        Ok(())
+    };
+
+    for (index, id) in session.workspaces.ids().enumerate() {
+        let y = 49 + index as u32 * 43;
+        let name = workspace_panel::label(&session.workspaces, id, uk);
+        push(
+            ui,
+            &mut session.overlay_map,
+            &name,
+            (0, y, 352),
+            Command::SelectManagedWorkspace(id),
+            id == active,
+        )?;
+        if id != active
+            && session
+                .workspaces
+                .overview(stack, id)
+                .map_err(failure)?
+                .next()
+                .is_none()
+        {
+            let remove = local(
+                "Remove empty",
+                "\u{412}\u{438}\u{434}\u{430}\u{43b}\u{438}\u{442}\u{438}",
+            );
+            push(
+                ui,
+                &mut session.overlay_map,
+                remove,
+                (364, y, 155),
+                Command::RemoveWorkspace(id),
+                false,
+            )?;
+        }
+    }
+
+    if session.workspaces.ids().count() < MAX_WORKSPACES {
+        push(
+            ui,
+            &mut session.overlay_map,
+            local(
+                "New Desktop",
+                "\u{41d}\u{43e}\u{432}\u{438}\u{439} \u{441}\u{442}\u{456}\u{43b}",
+            ),
+            (0, 395, 174),
+            Command::CreateWorkspace,
+            false,
+        )?;
+    }
+    ui.text(
+        local(
+            "Only inactive, empty desktops can be removed.",
+            "\u{412}\u{438}\u{434}\u{430}\u{43b}\u{44f}\u{44e}\u{442}\u{44c}\u{441}\u{44f} \u{442}\u{456}\u{43b}\u{44c}\u{43a}\u{438} \u{43d}\u{435}\u{430}\u{43a}\u{442}\u{438}\u{432}\u{43d}\u{456} \u{43f}\u{43e}\u{440}\u{43e}\u{436}\u{43d}\u{456} \u{441}\u{442}\u{43e}\u{43b}\u{438}.",
+        ),
+        0, 442, 519, tokens::BODY, theme.secondary_text,
+    )?;
     Ok(())
 }
 
@@ -941,6 +1046,7 @@ fn draw_overlay(
             "\u{426}\u{435}\u{43d}\u{442}\u{440} \u{43a}\u{435}\u{440}\u{443}\u{432}\u{430}\u{43d}\u{43d}\u{44f}",
         ),
         Overlay::Overview => overview_title(uk),
+        Overlay::WorkspaceManager => workspace_manager_title(uk),
         Overlay::WorkspaceName => local(
             "Rename Desktop",
             "\u{41f}\u{435}\u{440}\u{435}\u{439}\u{43c}\u{435}\u{43d}\u{443}\u{432}\u{430}\u{442}\u{438} \u{441}\u{442}\u{456}\u{43b}",
@@ -1166,6 +1272,7 @@ fn draw_overlay(
         }
         Overlay::Overview => draw_overview(ui, session, bounds, layers)?,
         Overlay::WorkspaceName => draw_workspace_name(ui, session, bounds)?,
+        Overlay::WorkspaceManager => draw_workspace_manager(ui, session)?,
         Overlay::Notifications => {
             button(
                 ui,
@@ -1491,7 +1598,7 @@ mod tests {
         session.event(Event::Controls)?;
         session.command(Command::Overlay(Overlay::Overview))?;
         renderer.frame(&mut session)?;
-        assert_eq!(session.overlay_map.len(), 3);
+        assert_eq!(session.overlay_map.len(), 4);
         let stale = session.overlay_map[0];
         assert_eq!(stale.action, activate_editor);
 
@@ -1507,7 +1614,7 @@ mod tests {
         assert!(session.windows[App::Editor.offset()].unwrap().minimized);
 
         renderer.frame(&mut session)?;
-        assert_eq!(session.overlay_map.len(), 2);
+        assert_eq!(session.overlay_map.len(), 3);
         assert_eq!(
             session.overlay_map[0].action,
             Command::ActivateOverview(first, files)
