@@ -327,7 +327,11 @@ fn files_sort_controls_keep_per_tab_sort_and_preserve_filtered_selection() -> cr
     let ordered_rows = |session: &Session| {
         session.action_maps[App::Files.offset()]
             .iter()
-            .filter_map(|target| (target.action >= FILE_OPEN).then_some(target.action))
+            .filter_map(|target| {
+                (FILE_OPEN..=31)
+                    .contains(&target.action)
+                    .then_some(target.action)
+            })
             .collect::<Vec<_>>()
     };
     renderer.frame(&mut session)?;
@@ -340,24 +344,24 @@ fn files_sort_controls_keep_per_tab_sort_and_preserve_filtered_selection() -> cr
     session.event(Event::Down(old_row_x, old_row_y))?;
     assert_eq!(session.apps.files.view().opened, Some(selected));
     assert_eq!(session.apps.files.view().selected, Some(selected));
-    assert_eq!(session.apps.files.active_tab().sort, FileSort::Size);
+    assert_eq!(session.apps.files.active_pane().sort, FileSort::Size);
     renderer.frame(&mut session)?;
     assert_eq!(ordered_rows(&session), [FILE_OPEN + 3, FILE_OPEN + 6]);
 
     let (x, y) = files_button_point(&mut session, FILE_TAB_NEW);
     session.event(Event::Down(x, y))?;
-    assert_eq!(session.apps.files.active_tab().sort, FileSort::Name);
+    assert_eq!(session.apps.files.active_pane().sort, FileSort::Name);
     renderer.frame(&mut session)?;
     let (x, y) = files_button_point(&mut session, FILE_TAB_SELECT);
     session.event(Event::Down(x, y))?;
-    assert_eq!(session.apps.files.active_tab().sort, FileSort::Size);
+    assert_eq!(session.apps.files.active_pane().sort, FileSort::Size);
     assert_eq!(session.apps.files.view().opened, Some(selected));
     assert_eq!(session.apps.files.view().query, ".txt");
 
     session.apps.files.change_directory(2);
-    assert_eq!(session.apps.files.active_tab().sort, FileSort::Size);
+    assert_eq!(session.apps.files.active_pane().sort, FileSort::Size);
     session.apps.files.activate(FILE_BACK);
-    assert_eq!(session.apps.files.active_tab().sort, FileSort::Size);
+    assert_eq!(session.apps.files.active_pane().sort, FileSort::Size);
     assert_eq!(session.apps.files.view().selected, Some(selected));
     Ok(())
 }
@@ -403,6 +407,8 @@ fn files_chrome_labels_fit_both_locales_at_supported_preview_scales() {
     for (chrome, uk) in [(&FILE_CHROME_EN, false), (&FILE_CHROME_UK, true)] {
         let location = format!("{}  /  /Documents", chrome.location);
         let file = format!("Welcome.txt   68 {}", chrome.bytes);
+        let left = format!("{}  /  /Documents", chrome.left);
+        let right = format!("{}  /  /Documents", chrome.right);
         let view_labels = FILE_VIEW_CONTROLS.map(|(_, _, en, uk_label)| {
             (
                 if uk { uk_label } else { en },
@@ -420,6 +426,10 @@ fn files_chrome_labels_fit_both_locales_at_supported_preview_scales() {
             (chrome.empty, 340, tokens::BODY),
             (chrome.keyboard, 346, tokens::CAPTION),
             (file.as_str(), 326, tokens::BUTTON),
+            (chrome.split, 112, tokens::BUTTON),
+            (chrome.single, 112, tokens::BUTTON),
+            (left.as_str(), 326, tokens::BUTTON),
+            (right.as_str(), 326, tokens::BUTTON),
         ]
         .into_iter()
         .chain(view_labels)
@@ -466,7 +476,7 @@ fn files_tiles_share_order_selection_and_activation_with_list_at_both_sizes() ->
         let (x, y) = files_button_point(&mut session, FILE_VIEW_TILES);
         session.event(Event::Down(x, y))?;
         session.event(Event::Down(old_x, old_y))?;
-        assert_eq!(session.apps.files.active_tab().view, FileView::Tiles);
+        assert_eq!(session.apps.files.active_pane().view, FileView::Tiles);
         assert_eq!(session.apps.files.view().selected, Some(first));
 
         renderer.frame(&mut session)?;
@@ -483,7 +493,7 @@ fn files_tiles_share_order_selection_and_activation_with_list_at_both_sizes() ->
         let (x, y) = files_button_point(&mut session, FILE_VIEW_LIST);
         session.event(Event::Down(x, y))?;
         assert_eq!(session.apps.files.view().opened, Some(second));
-        assert_eq!(session.apps.files.active_tab().view, FileView::List);
+        assert_eq!(session.apps.files.active_pane().view, FileView::List);
 
         renderer.frame(&mut session)?;
         let (x, y) = files_button_point(&mut session, FILE_VIEW_TILES);
@@ -491,16 +501,136 @@ fn files_tiles_share_order_selection_and_activation_with_list_at_both_sizes() ->
         renderer.frame(&mut session)?;
         let (x, y) = files_button_point(&mut session, FILE_TAB_NEW);
         session.event(Event::Down(x, y))?;
-        assert_eq!(session.apps.files.active_tab().view, FileView::List);
+        assert_eq!(session.apps.files.active_pane().view, FileView::List);
         renderer.frame(&mut session)?;
         let (x, y) = files_button_point(&mut session, FILE_TAB_SELECT);
         session.event(Event::Down(x, y))?;
-        assert_eq!(session.apps.files.active_tab().view, FileView::Tiles);
+        assert_eq!(session.apps.files.active_pane().view, FileView::Tiles);
         assert_eq!(session.apps.files.view().opened, Some(second));
         renderer.frame(&mut session)?;
         let (x, y) = files_button_point(&mut session, FILE_OPEN + 6);
         session.event(Event::Down(x, y))?;
         assert_eq!(session.apps.files.view().opened, Some(first));
+    }
+    Ok(())
+}
+
+#[test]
+fn files_split_panes_hold_independent_paths_and_retire_stale_targets() -> crate::Result {
+    for compact in [false, true] {
+        let mut session = Session::new(Mode::Light, false)?;
+        let mut renderer = Renderer::new()?;
+        session.launch(App::Files)?;
+        if compact {
+            session.uk = true;
+            session.event(Event::SnapRight)?;
+        }
+        let click = |session: &mut Session, action| {
+            let (x, y) = files_button_point(session, action);
+            session.event(Event::Down(x, y))
+        };
+
+        session.event(Event::Text("Doc"))?;
+        session.event(Event::DownKey)?;
+        session.event(Event::Enter)?;
+        session.event(Event::Text("Note"))?;
+        session.event(Event::DownKey)?;
+        session.event(Event::Enter)?;
+        renderer.frame(&mut session)?;
+        click(&mut session, FILE_VIEW_TILES)?;
+        renderer.frame(&mut session)?;
+        click(&mut session, FILE_SPLIT)?;
+        assert!(session.apps.files.active_tab().split);
+        assert_eq!(session.apps.files.active_pane().view, FileView::Tiles);
+        assert!(!session.apps.files.active_tab().right_has_focus);
+        assert!(session.action_maps[App::Files.offset()].is_empty());
+
+        renderer.frame(&mut session)?;
+        let (old_left_x, old_left_y) = files_button_point(&mut session, FILE_OPEN + 4);
+        click(&mut session, FILE_FOCUS_RIGHT)?;
+        session.event(Event::Down(old_left_x, old_left_y))?;
+        assert!(session.apps.files.active_tab().right_has_focus);
+        assert_eq!(session.apps.files.active_pane().view, FileView::List);
+        assert_eq!(
+            session.apps.files.history().current().as_str(),
+            "/Documents"
+        );
+        assert!(session.apps.files.view().query.is_empty());
+        assert_eq!(session.apps.files.view().selected, None);
+        assert!(
+            session
+                .apps
+                .files
+                .history()
+                .target(FileDirection::Back)
+                .is_none()
+        );
+
+        renderer.frame(&mut session)?;
+        click(&mut session, FILE_PARENT)?;
+        session.event(Event::Text("Wel"))?;
+        session.event(Event::DownKey)?;
+        session.event(Event::Enter)?;
+        assert_eq!(session.apps.files.view().opened.unwrap().entry.get(), 3);
+        renderer.frame(&mut session)?;
+        click(&mut session, FILE_SORT_SIZE)?;
+        renderer.frame(&mut session)?;
+        let (old_right_x, old_right_y) = files_button_point(&mut session, FILE_OPEN + 3);
+        assert!(
+            session.action_maps[App::Files.offset()]
+                .iter()
+                .all(|target| target.action != FILE_OPEN + 4)
+        );
+        click(&mut session, FILE_FOCUS_LEFT)?;
+        session.event(Event::Down(old_right_x, old_right_y))?;
+        assert_eq!(session.apps.files.view().query, "Note");
+        assert_eq!(session.apps.files.active_pane().view, FileView::Tiles);
+        assert_eq!(session.apps.files.active_pane().sort, FileSort::Name);
+        assert_eq!(session.apps.files.view().opened.unwrap().entry.get(), 4);
+        assert!(
+            session
+                .apps
+                .files
+                .history()
+                .target(FileDirection::Back)
+                .is_some()
+        );
+
+        renderer.frame(&mut session)?;
+        click(&mut session, FILE_FOCUS_RIGHT)?;
+        renderer.frame(&mut session)?;
+        let (focus_x, focus_y) = files_button_point(&mut session, FILE_FOCUS_RIGHT);
+        click(&mut session, FILE_SPLIT)?;
+        session.event(Event::Down(focus_x, focus_y))?;
+        assert!(!session.apps.files.active_tab().split);
+        assert_eq!(session.apps.files.view().query, "Note");
+        renderer.frame(&mut session)?;
+        click(&mut session, FILE_SPLIT)?;
+        renderer.frame(&mut session)?;
+        click(&mut session, FILE_FOCUS_RIGHT)?;
+        assert_eq!(session.apps.files.view().query, "Wel");
+        assert_eq!(session.apps.files.active_pane().view, FileView::List);
+        assert_eq!(session.apps.files.active_pane().sort, FileSort::Size);
+        assert_eq!(session.apps.files.view().opened.unwrap().entry.get(), 3);
+        assert!(
+            session
+                .apps
+                .files
+                .history()
+                .target(FileDirection::Back)
+                .is_some()
+        );
+
+        renderer.frame(&mut session)?;
+        let (focus_x, focus_y) = files_button_point(&mut session, FILE_FOCUS_LEFT);
+        click(&mut session, FILE_TAB_NEW)?;
+        session.event(Event::Down(focus_x, focus_y))?;
+        assert!(!session.apps.files.active_tab().split);
+        assert!(session.apps.files.view().query.is_empty());
+        renderer.frame(&mut session)?;
+        click(&mut session, FILE_TAB_SELECT)?;
+        assert!(session.apps.files.active_tab().right_has_focus);
+        assert_eq!(session.apps.files.view().query, "Wel");
     }
     Ok(())
 }

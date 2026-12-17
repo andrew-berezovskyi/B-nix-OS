@@ -87,6 +87,9 @@ const FILE_VIEW_CONTROLS: [(u8, FileView, &str, &str); 2] = [
     ),
 ];
 pub(super) const FILE_OPEN: u8 = 16;
+const FILE_SPLIT: u8 = 32;
+const FILE_FOCUS_LEFT: u8 = 33;
+const FILE_FOCUS_RIGHT: u8 = 34;
 const TERM_RUN: u8 = 1;
 const TERM_PREVIOUS: u8 = 2;
 const TERM_NEXT: u8 = 3;
@@ -165,6 +168,10 @@ struct FileChrome {
     empty: &'static str,
     keyboard: &'static str,
     bytes: &'static str,
+    split: &'static str,
+    single: &'static str,
+    left: &'static str,
+    right: &'static str,
 }
 
 const FILE_CHROME_EN: FileChrome = FileChrome {
@@ -177,6 +184,10 @@ const FILE_CHROME_EN: FileChrome = FileChrome {
     empty: "No matching entries",
     keyboard: "Arrow keys to select / Enter to open",
     bytes: "B",
+    split: "Split",
+    single: "Single pane",
+    left: "Left",
+    right: "Right",
 };
 
 const FILE_CHROME_UK: FileChrome = FileChrome {
@@ -189,6 +200,10 @@ const FILE_CHROME_UK: FileChrome = FileChrome {
     empty: "\u{41d}\u{435}\u{43c}\u{430}\u{454} \u{437}\u{431}\u{456}\u{433}\u{456}\u{432}",
     keyboard: "\u{421}\u{442}\u{440}\u{456}\u{43b}\u{43a}\u{438} \u{2014} \u{432}\u{438}\u{431}\u{440}\u{430}\u{442}\u{438}, Enter \u{2014} \u{432}\u{456}\u{434}\u{43a}\u{440}\u{438}\u{442}\u{438}",
     bytes: "\u{411}",
+    split: "\u{414}\u{432}\u{456} \u{43f}\u{430}\u{43d}\u{435}\u{43b}\u{456}",
+    single: "\u{41e}\u{434}\u{43d}\u{430} \u{43f}\u{430}\u{43d}\u{435}\u{43b}\u{44c}",
+    left: "\u{41b}\u{456}\u{432}\u{430}",
+    right: "\u{41f}\u{440}\u{430}\u{432}\u{430}",
 };
 
 struct DirectoryView {
@@ -217,10 +232,96 @@ enum FileView {
     Tiles,
 }
 
-struct FileTab {
+struct FilePane {
     history: Box<FileHistory>,
     sort: FileSort,
     view: FileView,
+}
+
+struct FileTab {
+    left: FilePane,
+    right: Option<FilePane>,
+    split: bool,
+    right_has_focus: bool,
+}
+
+impl FileTab {
+    fn new(path: &str, id: u64) -> Self {
+        Self {
+            left: FilePane::new(path, id),
+            right: None,
+            split: false,
+            right_has_focus: false,
+        }
+    }
+
+    fn visible_right(&self) -> Option<&FilePane> {
+        self.right.as_ref().filter(|_| self.split)
+    }
+
+    fn toggle_split(&mut self) {
+        if self.split {
+            self.right_has_focus = false;
+        } else {
+            self.right.get_or_insert_with(|| {
+                FilePane::new(self.left.history.current().as_str(), self.left.state().id)
+            });
+        }
+        self.split = !self.split;
+    }
+}
+
+impl FilePane {
+    fn new(path: &str, id: u64) -> Self {
+        Self {
+            history: Box::new(
+                Navigation::with_state(Files::path(path), DirectoryView::new(id))
+                    .expect("Files fixture history has capacity"),
+            ),
+            sort: FileSort::Name,
+            view: FileView::List,
+        }
+    }
+
+    fn state(&self) -> &DirectoryView {
+        self.history.current_state()
+    }
+
+    fn listing<'a>(&self, entries: &'a [ListedEntry]) -> crate::Result<Listing<'a, 5>> {
+        let snapshot = DirectorySnapshot::new(nonzero(self.state().id), entries)
+            .map_err(|error| format!("Files preview snapshot: {error:?}"))?;
+        snapshot
+            .browse(FileFilter {
+                query: &self.state().query,
+                sort: self.sort,
+                ..FileFilter::default()
+            })
+            .map_err(|error| format!("Files preview listing: {error:?}").into())
+    }
+
+    fn items(&self) -> crate::Result<Vec<ListedEntry>> {
+        FILES
+            .iter()
+            .filter(|file| file.directory == self.state().id)
+            .map(|file| {
+                let name = EntryName::parse(file.name.as_bytes())
+                    .map_err(|error| format!("invalid Files preview fixture: {error:?}"))?;
+                Ok(ListedEntry {
+                    entry: Entry {
+                        name,
+                        identity: file.identity(),
+                    },
+                    kind: if file.text.is_some() {
+                        Kind::File
+                    } else {
+                        Kind::Directory
+                    },
+                    hidden: false,
+                    size_bytes: file.text.map(|text| text.len() as u64),
+                })
+            })
+            .collect()
+    }
 }
 
 struct Files {
@@ -232,21 +333,10 @@ impl Files {
     fn new() -> Self {
         let (id, path) = FIXTURE_DIRECTORIES[0];
         let mut tabs = std::array::from_fn(|_| None);
-        tabs[0] = Some(Self::tab(path, id));
+        tabs[0] = Some(FileTab::new(path, id));
         Self {
             tabs,
             active_tab: 0,
-        }
-    }
-
-    fn tab(path: &str, id: u64) -> FileTab {
-        FileTab {
-            history: Box::new(
-                Navigation::with_state(Self::path(path), DirectoryView::new(id))
-                    .expect("Files fixture history has capacity"),
-            ),
-            sort: FileSort::Name,
-            view: FileView::List,
         }
     }
 
@@ -262,17 +352,38 @@ impl Files {
             .expect("active Files tab")
     }
 
+    fn active_pane(&self) -> &FilePane {
+        let tab = self.active_tab();
+        if tab.right_has_focus {
+            tab.visible_right().expect("focused right Files pane")
+        } else {
+            &tab.left
+        }
+    }
+
+    fn active_pane_mut(&mut self) -> &mut FilePane {
+        let tab = self.active_tab_mut();
+        if tab.right_has_focus {
+            tab.right.as_mut().expect("focused right Files pane")
+        } else {
+            &mut tab.left
+        }
+    }
+
     fn history(&self) -> &FileHistory {
-        &self.active_tab().history
+        &self.active_pane().history
     }
 
     fn history_mut(&mut self) -> &mut FileHistory {
-        &mut self.active_tab_mut().history
+        &mut self.active_pane_mut().history
     }
 
     fn new_tab(&mut self) {
         if let Some(index) = self.tabs.iter().position(Option::is_none) {
-            self.tabs[index] = Some(Self::tab(self.history().current().as_str(), self.view().id));
+            self.tabs[index] = Some(FileTab::new(
+                self.history().current().as_str(),
+                self.view().id,
+            ));
             self.active_tab = index;
         }
     }
@@ -419,39 +530,11 @@ impl Files {
     }
 
     fn listing<'a>(&self, entries: &'a [ListedEntry]) -> crate::Result<Listing<'a, 5>> {
-        let snapshot = DirectorySnapshot::new(nonzero(self.view().id), entries)
-            .map_err(|error| format!("Files preview snapshot: {error:?}"))?;
-        snapshot
-            .browse(FileFilter {
-                query: &self.view().query,
-                sort: self.active_tab().sort,
-                ..FileFilter::default()
-            })
-            .map_err(|error| format!("Files preview listing: {error:?}").into())
+        self.active_pane().listing(entries)
     }
 
     fn items(&self) -> crate::Result<Vec<ListedEntry>> {
-        FILES
-            .iter()
-            .filter(|file| file.directory == self.view().id)
-            .map(|file| {
-                let name = EntryName::parse(file.name.as_bytes())
-                    .map_err(|error| format!("invalid Files preview fixture: {error:?}"))?;
-                Ok(ListedEntry {
-                    entry: Entry {
-                        name,
-                        identity: file.identity(),
-                    },
-                    kind: if file.text.is_some() {
-                        Kind::File
-                    } else {
-                        Kind::Directory
-                    },
-                    hidden: false,
-                    size_bytes: file.text.map(|text| text.len() as u64),
-                })
-            })
-            .collect()
+        self.active_pane().items()
     }
 
     fn draw(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
@@ -512,41 +595,138 @@ impl Files {
                 46,
                 width,
                 action,
-                self.active_tab().sort == sort,
+                self.active_pane().sort == sort,
             )?;
         }
-        let entries = self.items()?;
-        let listing = self.listing(&entries)?;
-        let view_mode = self.active_tab().view;
+        let tab = self.active_tab();
+        let active = self.active_pane();
+        let mut controls_y = 228;
+        let mut tabs_y = 268;
+        if let Some(right) = tab.visible_right() {
+            for (left, action, label, pane, focused) in [
+                (
+                    20,
+                    FILE_FOCUS_LEFT,
+                    chrome.left,
+                    &tab.left,
+                    !tab.right_has_focus,
+                ),
+                (
+                    388,
+                    FILE_FOCUS_RIGHT,
+                    chrome.right,
+                    right,
+                    tab.right_has_focus,
+                ),
+            ] {
+                ui.button(
+                    &format!("{label}  /  {}", pane.history.current().as_str()),
+                    left,
+                    84,
+                    346,
+                    action,
+                    focused,
+                )?;
+                Self::draw_entries(ui, chrome, pane, left, 124, focused)?;
+            }
+            controls_y = 268;
+            tabs_y = 308;
+            Self::draw_details(ui, active, 20, 351, 712)?;
+        } else {
+            Self::draw_entries(ui, chrome, active, 20, 94, true)?;
+            Self::draw_details(ui, active, 388, 96, 344)?;
+        }
+        ui.text(
+            chrome.keyboard,
+            20,
+            controls_y,
+            346,
+            tokens::CAPTION,
+            theme.secondary_text,
+        )?;
+        for (index, (action, mode, english, ukrainian)) in
+            FILE_VIEW_CONTROLS.into_iter().enumerate()
+        {
+            ui.button(
+                if uk { ukrainian } else { english },
+                388 + index as u32 * 104,
+                controls_y,
+                FILE_VIEW_WIDTH,
+                action,
+                active.view == mode,
+            )?;
+        }
+        ui.button(
+            if tab.split {
+                chrome.single
+            } else {
+                chrome.split
+            },
+            596,
+            controls_y,
+            132,
+            FILE_SPLIT,
+            tab.split,
+        )?;
+        self.draw_tabs(ui, tabs_y)
+    }
+
+    fn draw_entries(
+        ui: &mut Ui<'_, '_>,
+        chrome: &FileChrome,
+        pane: &FilePane,
+        left: u32,
+        top: u32,
+        interactive: bool,
+    ) -> crate::Result {
+        let theme = ui.theme();
+        let entries = pane.items()?;
+        let listing = pane.listing(&entries)?;
         for (index, listed) in listing.entries().enumerate() {
             let identity = listed.entry.identity;
             let name = listed.entry.name.as_str();
             let caption = match listed.kind {
                 Kind::Directory => format!("{name}/"),
-                Kind::File | Kind::Other if view_mode == FileView::List => format!(
+                Kind::File | Kind::Other if pane.view == FileView::List => format!(
                     "{name}   {} {}",
                     listed.size_bytes.unwrap_or_default(),
                     chrome.bytes
                 ),
                 Kind::File | Kind::Other => name.to_owned(),
             };
-            let (x, y, width) = match view_mode {
-                FileView::List => (20, 94 + 42 * index as u32, 346),
+            let (x, y, width) = match pane.view {
+                FileView::List => (left, top + 42 * index as u32, 346),
                 FileView::Tiles => (
-                    20 + 178 * (index % 2) as u32,
-                    94 + 62 * (index / 2) as u32,
+                    left + 178 * (index % 2) as u32,
+                    top + 62 * (index / 2) as u32,
                     168,
                 ),
             };
-            ui.button(
-                &caption,
-                x,
-                y,
-                width,
-                FILE_OPEN + identity.entry.get() as u8,
-                view.selected == Some(identity),
-            )?;
-            if view_mode == FileView::Tiles
+            let selected = pane.state().selected == Some(identity);
+            if interactive {
+                ui.button(
+                    &caption,
+                    x,
+                    y,
+                    width,
+                    FILE_OPEN + identity.entry.get() as u8,
+                    selected,
+                )?;
+            } else {
+                ui.text(
+                    &caption,
+                    x + 10,
+                    y + 7,
+                    width - 20,
+                    tokens::BUTTON,
+                    if selected {
+                        theme.text
+                    } else {
+                        theme.secondary_text
+                    },
+                )?;
+            }
+            if pane.view == FileView::Tiles
                 && let Some(bytes) = listed.size_bytes
             {
                 ui.text(
@@ -562,55 +742,44 @@ impl Files {
         if listing.entries().len() == 0 {
             ui.text(
                 chrome.empty,
-                20,
-                94,
+                left,
+                top,
                 340,
                 tokens::BODY,
                 theme.secondary_text,
             )?;
         }
-        if let Some(selected) = view
-            .opened
-            .filter(|&identity| listing.index_of(identity).is_some())
+        Ok(())
+    }
+
+    fn draw_details(
+        ui: &mut Ui<'_, '_>,
+        pane: &FilePane,
+        x: u32,
+        y: u32,
+        width: u32,
+    ) -> crate::Result {
+        let theme = ui.theme();
+        if let Some(selected) = pane.state().opened
             && let Some(file) = FILES.iter().find(|file| file.identity() == selected)
             && let Some(text) = file.text
         {
-            ui.text(file.name, 388, 96, 344, tokens::BUTTON, theme.text)?;
+            ui.text(file.name, x, y, width, tokens::BUTTON, theme.text)?;
             for (index, line) in text.lines().enumerate() {
                 ui.text(
                     line,
-                    388,
-                    128 + index as u32 * 25,
-                    344,
+                    x,
+                    y + 32 + index as u32 * 25,
+                    width,
                     tokens::BODY,
                     theme.secondary_text,
                 )?;
             }
         }
-        ui.text(
-            chrome.keyboard,
-            20,
-            228,
-            346,
-            tokens::CAPTION,
-            theme.secondary_text,
-        )?;
-        for (index, (action, mode, english, ukrainian)) in
-            FILE_VIEW_CONTROLS.into_iter().enumerate()
-        {
-            ui.button(
-                if uk { ukrainian } else { english },
-                388 + index as u32 * 104,
-                228,
-                FILE_VIEW_WIDTH,
-                action,
-                view_mode == mode,
-            )?;
-        }
-        self.draw_tabs(ui)
+        Ok(())
     }
 
-    fn draw_tabs(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
+    fn draw_tabs(&self, ui: &mut Ui<'_, '_>, y: u32) -> crate::Result {
         let (name, new, close) = if ui.locale_uk() {
             (
                 "\u{412}\u{43a}\u{43b}\u{430}\u{434}\u{43a}\u{430}",
@@ -625,7 +794,7 @@ impl Files {
                 ui.button(
                     &format!("{name} {}", index + 1),
                     20 + index as u32 * 104,
-                    268,
+                    y,
                     98,
                     FILE_TAB_SELECT + index as u8,
                     index == self.active_tab,
@@ -640,9 +809,9 @@ impl Files {
             (582, 120, close, FILE_TAB_CLOSE, count > 1),
         ] {
             if available {
-                ui.button(caption, x, 268, width, action, false)?;
+                ui.button(caption, x, y, width, action, false)?;
             } else {
-                ui.text(caption, x + 10, 277, width - 20, tokens::BUTTON, disabled)?;
+                ui.text(caption, x + 10, y + 9, width - 20, tokens::BUTTON, disabled)?;
             }
         }
         Ok(())
@@ -667,10 +836,15 @@ impl Files {
             }
             FILE_TAB_NEW => self.new_tab(),
             FILE_TAB_CLOSE => self.close_tab(),
-            FILE_SORT_NAME => self.active_tab_mut().sort = FileSort::Name,
-            FILE_SORT_SIZE => self.active_tab_mut().sort = FileSort::Size,
-            FILE_VIEW_LIST => self.active_tab_mut().view = FileView::List,
-            FILE_VIEW_TILES => self.active_tab_mut().view = FileView::Tiles,
+            FILE_SORT_NAME => self.active_pane_mut().sort = FileSort::Name,
+            FILE_SORT_SIZE => self.active_pane_mut().sort = FileSort::Size,
+            FILE_VIEW_LIST => self.active_pane_mut().view = FileView::List,
+            FILE_VIEW_TILES => self.active_pane_mut().view = FileView::Tiles,
+            FILE_SPLIT => self.active_tab_mut().toggle_split(),
+            FILE_FOCUS_LEFT => self.active_tab_mut().right_has_focus = false,
+            FILE_FOCUS_RIGHT if self.active_tab().split => {
+                self.active_tab_mut().right_has_focus = true;
+            }
             FILE_OPEN..=31 => {
                 let id = u64::from(action - FILE_OPEN);
                 if let Some(file) = FILES
