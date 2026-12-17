@@ -43,11 +43,14 @@ Exact archive `d6b312a` passed `bash tools/qa/host-checks.sh` (560 Rust and 10 P
 
 Windows volume space temporarily reached zero and interrupted disposable QA archive generation. Lead and workers reclaimed regenerable Cargo output and obsolete QA tar files under their own checkouts, preserving commits, logs and selected captures. Check remaining space before parallel capture or full clean builds. Keep incremental builds disabled for short checks and retain log paths in the handoff.
 
-Exact archive `d65bbbb` passed 569 Rust and 10 Python host checks and was fast-forwarded to main after [full CI](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/50059513366). The local native repeat was run with newly created regular-file fixtures and isolated QEMU guests. Evidence is under `target/bnix/high-level-d65bbbb-verification`.
+Exact archive `d65bbbb` passed 569 Rust and 10 Python host checks and was fast-forwarded to main after [full CI](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/50059513366). The local native repeat passed 168 QEMU scenarios plus the 6 GiB memory-high guest. Both commands exited zero. The runner used newly created regular-file fixtures and isolated QEMU guests. Evidence is under `target/bnix/high-level-d65bbbb-verification`.
 
 - M5 click-to-caret `63c75fd` maps the Rust-rendered editor back to the original UTF-8 selection and restores document focus. Independent tests cover floating and snapped windows. Drag selection and query-field click placement remain separate.
 - M5 Notification Center `97c6647` binds the bounded local shell inbox, dismissal and DND to the Rust view. Overlay changes also discard stale controls before the next frame. Toast expiry is applied on redraw; native event scheduling and authenticated app sources remain open.
 - M7 encoding `42670b8` verifies exact manifest and payload before writing an archive frame. M10 `39e736b` exports a sample `hello-bnix.bnpkg` and checks the decoded bytes. Two clean SDK runs matched all six artifact digests. Archive signing, guest installation and native launch have separate gates.
+- M5 Editor clipboard edit `5a1e06a` preserves selection and contents on clipboard rejection. Word navigation `359dca7` moves or extends by logical UTF-8 scalar boundaries without modifying content.
+- M5 `3910804` verifies Tab, Shift+Tab and direct query focus in the Rust FindPanel. The browser only handles those editor Tab events while the active Rust panel owns them. M5 `bc290cf` uses the actual output extent in Snap and restore validation; a too-small output leaves window placement and damage intact.
+- M8 guided layout `63da0a4` computes aligned EFI and root partition ranges for 512-byte disposable fixtures, respecting explicit sizes and primary and backup metadata reservations. The planner opens no device and grants no write authority.
 
 | Track | Verified result | Remaining native work |
 | --- | --- | --- |

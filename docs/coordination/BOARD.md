@@ -206,3 +206,7 @@ Native work follows the [kernel handoff](../RESUME_KERNEL.md). Platform and Kern
 | A-540 | 05/06 | P0 | A-539 editor geometry | Editor pointer input | `63c75fd` maps rendered hits to checked document scalar offsets in floating or snapped windows. |
 | D-540 | 03 | P0 | D-538 and D-539 | Notification Center | `97c6647` binds trusted local notices and rejects stale overlay actions before repaint. |
 | P-715 / S-1008 | 04/01 | P1 | P-714 package archive | Packing and SDK | `42670b8` validates then writes the exact frame; `39e736b` exports and round-trips the SDK example. |
+| A-541 | 05 | P0 | Editor find model | Keyboard focus | `3910804` binds scoped Tab and Shift+Tab and direct query focus without intercepting other browser focus paths. |
+| D-541 | 03 | P0 | D-536 output and D-537 limits | Snap and restore | `bc290cf` validates placement against the current software output and rejects too-small slots atomically. |
+| I-517 | 01 | P0 | Text buffer and clipboard contract | Editor model | `5a1e06a` checks clipboard acknowledgement before cut; `359dca7` adds logical word navigation. |
+| P-807 | 04 | P1 | Disposable fixture geometry | Guided layout planning | `63da0a4` computes bounded aligned EFI/root ranges and metadata reservations. Native validation and writes remain open. |
