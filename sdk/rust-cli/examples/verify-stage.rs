@@ -8,18 +8,21 @@ use std::{
 };
 
 use bnix_elf::{Image, PAGE};
-use bnix_package::{FileKind, Manifest};
+use bnix_package::{FileKind, Manifest, archive, payload::StagedFile};
 
 // Match STACK_GUARD in the current kernel ELF loader. The stack has four
 // readable/writable pages and one inaccessible lower guard page.
 const STACK_GUARD: u64 = 0x0000_7fff_ffff_f000 - 5 * PAGE;
+const USAGE: &str = "usage: verify-stage STAGING_DIRECTORY [--archive]";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
-    let directory = args.next().ok_or("usage: verify-stage STAGING_DIRECTORY")?;
-    if args.next().is_some() {
-        return Err("usage: verify-stage STAGING_DIRECTORY".into());
-    }
+    let directory = args.next().ok_or(USAGE)?;
+    let pack = match args.next().as_deref() {
+        None => false,
+        Some(flag) if flag == "--archive" && args.next().is_none() => true,
+        Some(_) => return Err(USAGE.into()),
+    };
     let directory = PathBuf::from(directory);
     require_directory(&directory)?;
     let metadata = read_bounded(
@@ -62,6 +65,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         image.entry(),
         image.segments().count()
     );
+    if pack {
+        let expected = std::str::from_utf8(&hash.stdout[..64])?;
+        let mut digest = [0; 32];
+        for (index, byte) in digest.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&expected[index * 2..index * 2 + 2], 16)?;
+        }
+        let staged = [StagedFile {
+            path: entry,
+            bytes: &payload,
+        }];
+        let mut frame = vec![0; archive::HEADER_BYTES + metadata.len() + payload.len()];
+        // The single staged file borrows the exact buffer already hashed above.
+        let length = archive::encode(&metadata, &staged, &mut frame, |_| digest)
+            .map_err(|error| format!("package: {error:?}"))?;
+        let packed = archive::Archive::parse(&frame[..length])
+            .map_err(|error| format!("encoded package: {error:?}"))?;
+        if packed.original_manifest() != metadata
+            || packed.files().next().map(|file| file.bytes) != Some(payload.as_slice())
+        {
+            return Err("encoded package differs from verified staging bytes".into());
+        }
+        std::io::stdout().lock().write_all(&frame[..length])?;
+    }
     Ok(())
 }
 

@@ -7,7 +7,7 @@ use crate::{
 
 const MAGIC: &[u8; 8] = b"BNIXPKGA";
 const VERSION: u8 = 1;
-const HEADER_BYTES: usize = 13;
+pub const HEADER_BYTES: usize = 13;
 const MAX_ARCHIVE_BYTES: usize = HEADER_BYTES + MAX_BYTES + MAX_PACKAGE_BYTES as usize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -21,6 +21,8 @@ stage=$(bash "$sdk/rust-cli/stage.sh" "$target/cli-cargo" 2>"$run/cli-build.log"
     exit 1
 }
 mv -- "$stage" "$run/cli"
+cargo run --locked --offline --manifest-path "$cli_manifest" --target-dir "$target/cli-cargo" \
+    --example verify-stage -- "$run/cli" --archive >"$run/hello-bnix.bnpkg" 2>"$run/archive.log"
 
 # Adapt the entry path in a private stage with the same payload bytes.
 cp -R -- "$run/cli" "$run/renamed-cli"
@@ -89,7 +91,7 @@ ui_target="$target/ui-cargo"
 
 (
     cd -- "$run"
-    sha256sum cli/bin/hello-bnix cli/manifest.tsv light.ppm dark.ppm high-contrast.ppm > SHA256SUMS
+    sha256sum cli/bin/hello-bnix cli/manifest.tsv hello-bnix.bnpkg light.ppm dark.ppm high-contrast.ppm > SHA256SUMS
     {
         printf 'B-nix OS SDK verification\n\n'
         rustc --version
@@ -98,6 +100,7 @@ ui_target="$target/ui-cargo"
         printf 'Tamper check passed. The existing verifier rejected a same-size payload with an altered byte.\n'
         printf 'ELF header check rejected the malformed executable after package digest verification.\n'
         printf 'Stage inventory rejected an unlisted payload file.\n'
+        printf 'The provisional package archive round-tripped the original manifest and validated ELF.\n'
         printf 'Shared-renderer PPM files passed the header and size checks at 392 x 128 for all three themes.\n'
         printf 'Toolkit reference-pixel regression passed.\n'
         printf 'Scope: local package and ELF validation and host rendering. Guest installation and launch are pending.\n'
