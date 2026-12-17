@@ -273,31 +273,41 @@ the aligned EFI and root extents. The root entry uses the Linux filesystem-data
 type as a test placeholder. The image contains no filesystem.
 See [UEFI 2.11 GPT disk layout](https://uefi.org/specs/UEFI/2.11/05_GUID_Partition_Table_Format.html).
 
-The `boot` profile of the fixture has a 64 MiB EFI partition at LBA 2048 and
-an empty 60 MiB root extent. To exercise firmware boot, use the CI helper on
-Linux or WSL2 with QEMU, OVMF and `mtools` installed.
+The `boot` profile creates a 128 MiB image with a 64 MiB EFI partition at
+LBA 2048 (512-byte sectors) and an empty 60 MiB root extent. Prepare standalone
+disposable boot media on Linux or WSL2 with `mtools` installed.
 
 ```bash
 cargo xtask fetch
 cargo xtask image
 cargo build --locked --release -p xtask
+media=$(mktemp -d)
+bash tools/installer/prepare-boot-fixture.sh target/release/xtask target/bnix/normal/iso "$media/boot.raw"
+```
+
+The preparation tool stages the image in the destination directory. It reads
+back the Limine fallback loader, boot configuration, kernel and initramfs from
+the embedded FAT32 partition and compares them with the normal boot tree.
+It publishes the verified image at the requested path in one operation and
+refuses any existing destination.
+
+Run the CI helper with QEMU and OVMF installed to verify firmware boot.
+
+```bash
 evidence=$(mktemp -d)
 bash tools/qa/uefi-disk-boot.sh target/release/xtask target/bnix/normal/iso "$evidence/results"
 ```
 
-The helper fills a separate regular-file FAT32 image with the normal build's
-Limine fallback loader, boot configuration, kernel and initramfs. It copies the
-FAT32 image into the fresh GPT file, reads back and compares each payload from
-the embedded EFI partition, then attaches the raw file read-only to a VirtIO
-disk in QEMU. The `qemu64` and `max` guests boot under OVMF with separate firmware
-variable files, one vCPU and 256 MiB, with no ISO or network attached. They use
-the same ordered native shell, IPC, lifecycle and frame-restoration checks as
-`cargo xtask test --suite production`. The helper compares the whole disk
-digest after both guests stop and removes the disposable disk and FAT32 image.
-The evidence directory keeps the preparation log and the guest serial, QEMU
-and verdict logs. This profile exercises UEFI fallback boot from a prepared
-disk. Native installer execution, Secure Boot, RootFS formatting and
-post-install persistence need their own verification.
+The CI helper uses the same preparation tool and attaches its raw image as a
+read-only VirtIO disk in QEMU. The `qemu64` and `max` guests boot under OVMF with
+separate firmware variable files, one vCPU and 256 MiB, with no ISO or network
+attached. They use the same ordered native shell, IPC, lifecycle and
+frame-restoration checks as `cargo xtask test --suite production`. The helper
+compares the whole disk digest after both guests stop and removes its disposable
+raw image. The evidence directory keeps the preparation log and the guest
+serial, QEMU and verdict logs. This profile exercises UEFI fallback boot from
+prepared media. Native installer execution, Secure Boot, RootFS formatting
+and post-install persistence need their own verification.
 
 `cargo run --locked --release -p xtask -- installer-preview target/bnix/installer-preview` follows explicit fixture events through the shared renderer. It exports review, confirmation, unavailable executor, plan-ready, error, cancellation and Live Mode states in both themes. The model consumes typed fixture metadata in memory.
 
