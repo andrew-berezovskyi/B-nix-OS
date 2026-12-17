@@ -21,6 +21,10 @@ impl ResizeLimits {
         Ok(Self { min, max })
     }
 
+    pub(crate) const fn dimension_bounds(self) -> ((u32, u32), (u32, u32)) {
+        (self.min, self.max)
+    }
+
     fn allows(self, (width, height): (u32, u32)) -> bool {
         (self.min.0..=self.max.0).contains(&width) && (self.min.1..=self.max.1).contains(&height)
     }

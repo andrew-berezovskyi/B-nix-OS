@@ -169,3 +169,104 @@ fn invalid_work_areas_and_minimum_sizes_leave_the_original_placement() {
     );
     assert_eq!(placement.bounds(), original);
 }
+
+#[test]
+fn reflow_accepts_exact_client_dimensions_and_leaves_failed_snap_unchanged() {
+    use crate::{Layout, PixelFormat, window_stack::WindowStack};
+
+    let initial = Coverage {
+        x: 10,
+        y: 36,
+        width: 320,
+        height: 200,
+    };
+    let changed = Coverage {
+        x: 23,
+        y: 42,
+        width: 401,
+        height: 250,
+    };
+    let original = rect(70, 60, 240, 180);
+    let placement = Placement::new(original).unwrap();
+    let limits = ResizeLimits::new((150, 100), (201, 250)).unwrap();
+    let current = placement
+        .propose_with_limits(Mode::SnapRight, initial, limits)
+        .unwrap();
+    let rebuilt = current
+        .propose_with_limits(current.mode(), changed, limits)
+        .unwrap();
+    assert_eq!(rebuilt.bounds(), rect(223, 42, 201, 250));
+
+    assert_eq!(
+        rebuilt.propose_with_limits(
+            rebuilt.mode(),
+            Coverage {
+                width: 403,
+                ..changed
+            },
+            limits
+        ),
+        Err(Error::MaximumSize)
+    );
+    assert_eq!(
+        rebuilt.propose_with_limits(
+            rebuilt.mode(),
+            Coverage {
+                width: 297,
+                ..changed
+            },
+            limits
+        ),
+        Err(Error::MinimumSize)
+    );
+    assert_eq!(
+        rebuilt.propose_with_limits(Mode::Maximized, changed, limits),
+        Err(Error::MaximumSize)
+    );
+    assert_eq!(rebuilt.bounds(), rect(223, 42, 201, 250));
+    assert_eq!(current.bounds(), rect(170, 36, 160, 200));
+
+    let mut stack = WindowStack::new(Layout::new(640, 480, 2560, PixelFormat::Rgba8888).unwrap());
+    let client = stack.connect_client().unwrap();
+    let id = stack.insert_owned(client, current.bounds()).unwrap();
+    let bounds = rebuilt.bounds();
+    let ticket = stack
+        .request_resize(client, id, (bounds.width, bounds.height), limits)
+        .unwrap();
+    assert_eq!(ticket.dimensions(), (201, 250));
+    assert_eq!(stack.windows()[0].bounds, current.bounds());
+}
+
+#[test]
+fn constrained_floating_restore_keeps_the_saved_bounds_for_relaxed_limits() {
+    let original = rect(230, 92, 420, 290);
+    let initial_area = Coverage {
+        x: 0,
+        y: 36,
+        width: 900,
+        height: 550,
+    };
+    let changed = Coverage {
+        x: 150,
+        y: 36,
+        width: 320,
+        height: 180,
+    };
+    let broad = ResizeLimits::new((96, 64), (1000, 800)).unwrap();
+    let narrow = ResizeLimits::new((96, 64), (260, 145)).unwrap();
+    let expanded = Placement::new(original)
+        .unwrap()
+        .propose_with_limits(Mode::Maximized, initial_area, broad)
+        .unwrap();
+    let clipped = expanded
+        .propose_with_limits(Mode::Floating, changed, narrow)
+        .unwrap();
+    assert_eq!(clipped.bounds(), rect(210, 71, 260, 145));
+    assert_eq!(
+        clipped
+            .propose_with_limits(clipped.mode(), initial_area, broad)
+            .unwrap()
+            .bounds(),
+        original
+    );
+}
