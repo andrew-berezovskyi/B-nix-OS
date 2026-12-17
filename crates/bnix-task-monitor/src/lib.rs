@@ -15,6 +15,7 @@
 
 use core::num::{NonZeroU32, NonZeroU64};
 
+pub mod termination;
 pub mod view;
 
 const MAGIC: [u8; 4] = *b"BNXM";
