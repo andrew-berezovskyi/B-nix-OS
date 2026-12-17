@@ -1,6 +1,9 @@
 //! Temporary placement for a fresh device under a dedicated bridge.
 
-use super::{Assignment, BAR_COUNT, BAR_START, MemoryBarSize, SizingIo, Width, decode};
+use super::{
+    Assignment, BAR_COUNT, BAR_START, MemoryBarSize, MemoryExtent, SizingError, SizingIo, Width,
+    decode, size_inactive_assigned,
+};
 use crate::bridge::MemoryWindows;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,14 +40,37 @@ const DISABLE_INTX: u16 = 1 << 10;
 pub struct Temporary<'a, I> {
     io: &'a mut I,
     command: u16,
+    command_lost: bool,
 }
 
 impl<I: SizingIo> Temporary<'_, I> {
     pub fn check_decode_off(&mut self) -> Result<(), Error> {
-        if self.io.command() != self.command {
+        if self.command_lost || self.io.command() != self.command {
+            self.command_lost = true;
             return Err(Error::CommandChanged);
         }
         Ok(())
+    }
+
+    /// Remeasure already assigned BARs inside this disabled lease. The
+    /// header must be the exact expected temporary assignment. Unexpected
+    /// Command activity invalidates the lease and prevents further BAR writes.
+    pub fn measure_assigned(
+        &mut self,
+        header: &[u8],
+    ) -> Result<[Option<MemoryExtent>; BAR_COUNT], SizingError> {
+        self.check_decode_off()
+            .map_err(|_| SizingError::CommandChanged)?;
+        let result = size_inactive_assigned(self.io, header);
+        if matches!(
+            result,
+            Err(SizingError::CommandChanged
+                | SizingError::BusMasterEnabled
+                | SizingError::DecodeEnabled)
+        ) {
+            self.command_lost = true;
+        }
+        result
     }
 
     /// Enable only PCI memory decoding during the operation and restore
@@ -121,15 +147,16 @@ pub fn with_temporary<I: SizingIo, T>(
     }
     let plan = plan(snapshot, original, sizes, windows)?;
     let mut touched = [false; BAR_COUNT];
+    let mut command_lost = false;
     let result = (|| {
         for (slot, placement) in plan.iter().enumerate() {
             let Some(placement) = placement else { continue };
             let low = (placement.base as u32) | (original[slot] & 15);
-            io.write_bar_word(slot as u8, low);
+            write_disabled(io, command, slot as u8, low)?;
             touched[slot] = true;
             if placement.width == Width::Bits64 {
                 let high = (placement.base >> 32) as u32;
-                io.write_bar_word(slot as u8 + 1, high);
+                write_disabled(io, command, slot as u8 + 1, high)?;
                 touched[slot + 1] = true;
                 if io.bar_word(slot as u8 + 1) != high {
                     return Err(Error::Readback {
@@ -141,16 +168,23 @@ pub fn with_temporary<I: SizingIo, T>(
                 return Err(Error::Readback { slot: slot as u8 });
             }
         }
-        Ok(operation(&mut Temporary { io, command }, &plan))
+        let mut temporary = Temporary {
+            io,
+            command,
+            command_lost: false,
+        };
+        let outcome = operation(&mut temporary, &plan);
+        command_lost = temporary.command_lost;
+        Ok(outcome)
     })();
     // An ownership violation or anomalous hardware that changes Command
     // invalidates any safe write. Never touch a BAR while decode is active.
-    if io.command() != command {
+    if command_lost || io.command() != command {
         return Err(Error::CommandChanged);
     }
     for (slot, word) in original.iter().enumerate().rev() {
         if touched[slot] {
-            io.write_bar_word(slot as u8, *word);
+            write_disabled(io, command, slot as u8, *word)?;
         }
     }
     for (slot, word) in original.into_iter().enumerate() {
@@ -162,6 +196,14 @@ pub fn with_temporary<I: SizingIo, T>(
         return Err(Error::CommandChanged);
     }
     result
+}
+
+fn write_disabled(io: &mut impl SizingIo, command: u16, slot: u8, value: u32) -> Result<(), Error> {
+    if io.command() != command {
+        return Err(Error::CommandChanged);
+    }
+    io.write_bar_word(slot, value);
+    Ok(())
 }
 
 fn snapshot_words(snapshot: &[u8]) -> Result<[u32; BAR_COUNT], Error> {

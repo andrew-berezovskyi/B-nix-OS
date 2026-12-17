@@ -156,6 +156,8 @@ pub enum SizingError {
     NoAssignedMemory,
     AlreadyAssigned,
     DecodeEnabled,
+    AssignedIo,
+    CommandChanged,
     BusMasterEnabled,
     StaleSnapshot,
     DisableFailed,
@@ -181,6 +183,43 @@ pub fn size_memory(
     config: &[u8],
 ) -> Result<[Option<MemoryExtent>; BAR_COUNT], SizingError> {
     size_candidates(io, config, false)
+}
+
+/// Measure already assigned memory BARs on an independently quiesced
+/// exclusive endpoint. The caller establishes that decode and mastering
+/// cannot race this transaction. Command is checked against the saved header
+/// before and during the operation and is never written here.
+///
+/// A measurement failure does not authorize access. CommandChanged and
+/// BarRestore mean restoration could not be verified. Further BAR writes
+/// require independent device recovery by the exclusive owner.
+pub fn size_inactive_assigned(
+    io: &mut impl SizingIo,
+    config: &[u8],
+) -> Result<[Option<MemoryExtent>; BAR_COUNT], SizingError> {
+    let assignments = decode(config).map_err(SizingError::Layout)?;
+    let saved = u16::from_le_bytes(config[4..6].try_into().unwrap());
+    let observed = io.command();
+    if observed & BUS_MASTER != 0 {
+        return Err(SizingError::BusMasterEnabled);
+    }
+    if observed & DECODE_AND_MASTER != 0 {
+        return Err(SizingError::DecodeEnabled);
+    }
+    if observed != saved {
+        return Err(SizingError::CommandChanged);
+    }
+    if assignments
+        .iter()
+        .any(|item| matches!(item, Assignment::Io { .. }))
+    {
+        return Err(SizingError::AssignedIo);
+    }
+    if !has_assigned_memory(&assignments) {
+        return Err(SizingError::NoAssignedMemory);
+    }
+    let originals = checked_words(io, config)?;
+    measure_while_inactive(io, assignments, originals, false, saved)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -220,27 +259,20 @@ fn size_candidates(
         {
             return Err(SizingError::AlreadyAssigned);
         }
-    } else if !assignments
-        .iter()
-        .any(|entry| matches!(entry, Assignment::Memory(_)))
-    {
+    } else if !has_assigned_memory(&assignments) {
         return Err(SizingError::NoAssignedMemory);
     }
-    let mut original_words = [0; BAR_COUNT];
-    for (slot, value) in original_words.iter_mut().enumerate() {
-        let offset = BAR_START + slot * 4;
-        *value = u32::from_le_bytes(config[offset..offset + 4].try_into().unwrap());
-        if io.bar_word(slot as u8) != *value {
-            return Err(SizingError::StaleSnapshot);
-        }
-    }
+    let original_words = checked_words(io, config)?;
 
     let command = io.command();
     if command & BUS_MASTER != 0 {
         return Err(SizingError::BusMasterEnabled);
     }
-    if fresh && command & DECODE_AND_MASTER != 0 {
-        return Err(SizingError::DecodeEnabled);
+    if fresh {
+        if command & DECODE_AND_MASTER != 0 {
+            return Err(SizingError::DecodeEnabled);
+        }
+        return measure_while_inactive(io, assignments, original_words, true, command);
     }
     let disabled = command & !DECODE_AND_MASTER;
     io.write_command(disabled);
@@ -249,64 +281,132 @@ fn size_candidates(
         return Err(SizingError::DisableFailed);
     }
 
-    let mut extents = [None; BAR_COUNT];
-    let result = (|| {
-        for (slot, assignment) in assignments.into_iter().enumerate() {
-            let low = original_words[slot];
-            let assignment = match assignment {
-                Assignment::Memory(assignment) => assignment,
-                Assignment::Unassigned if fresh && low & 1 == 0 => MemoryAssignment {
-                    base: 0,
-                    width: if low & 4 == 0 {
-                        Width::Bits32
-                    } else {
-                        Width::Bits64
-                    },
-                    prefetchable: low & 8 != 0,
-                },
-                _ => continue,
-            };
-            let slot = slot as u8;
-            let (mask_lo, mask_hi) = probe_words(io, slot, assignment.width, &original_words)?;
-            // A zero unimplemented memory BAR reads zero through the sizing
-            // mask. This cannot authorize a resource or imply a 4 GiB BAR.
-            if fresh && assignment.width == Width::Bits32 && low == 0 && mask_lo == 0 {
-                continue;
-            }
-            let bytes = mask_bytes(
-                mask_lo,
-                mask_hi,
-                assignment.width,
-                original_words[usize::from(slot)],
-            )
-            .ok_or(SizingError::InvalidMask { slot })?;
-            assignment
-                .checked_aperture(bytes, 0..u64::MAX)
-                .map_err(|error| SizingError::InvalidExtent { slot, error })?;
-            extents[usize::from(slot)] = Some(MemoryExtent { assignment, bytes });
-        }
-        Ok(extents)
-    })();
+    let result = measure_candidates(io, assignments, &original_words, fresh, |_| Ok(()));
     if matches!(result, Err(SizingError::BarRestore { .. })) {
         return result;
     }
-    for (slot, original) in original_words.into_iter().enumerate() {
-        if io.bar_word(slot as u8) != original {
-            return Err(SizingError::BarRestore { slot: slot as u8 });
-        }
-    }
+    verify_words(io, original_words)?;
     restore_command(io, command, disabled)?;
     result
 }
 
-fn probe_words(
+fn measure_while_inactive(
     io: &mut impl SizingIo,
+    assignments: [Assignment; BAR_COUNT],
+    originals: [u32; BAR_COUNT],
+    fresh: bool,
+    saved: u16,
+) -> Result<[Option<MemoryExtent>; BAR_COUNT], SizingError> {
+    let check = |io: &mut _| verify_command(io, saved);
+    let result = measure_candidates(io, assignments, &originals, fresh, check);
+    if matches!(
+        result,
+        Err(SizingError::CommandChanged | SizingError::BarRestore { .. })
+    ) {
+        return result;
+    }
+    verify_command(io, saved)?;
+    verify_words(io, originals)?;
+    verify_command(io, saved)?;
+    result
+}
+
+fn has_assigned_memory(assignments: &[Assignment; BAR_COUNT]) -> bool {
+    assignments
+        .iter()
+        .any(|entry| matches!(entry, Assignment::Memory(_)))
+}
+
+fn checked_words(io: &mut impl SizingIo, config: &[u8]) -> Result<[u32; BAR_COUNT], SizingError> {
+    let mut originals = [0; BAR_COUNT];
+    for (slot, value) in originals.iter_mut().enumerate() {
+        let offset = BAR_START + slot * 4;
+        *value = u32::from_le_bytes(config[offset..offset + 4].try_into().unwrap());
+        if io.bar_word(slot as u8) != *value {
+            return Err(SizingError::StaleSnapshot);
+        }
+    }
+    Ok(originals)
+}
+
+fn verify_command(io: &mut impl SizingIo, saved: u16) -> Result<(), SizingError> {
+    if io.command() != saved {
+        return Err(SizingError::CommandChanged);
+    }
+    Ok(())
+}
+
+fn verify_words(io: &mut impl SizingIo, originals: [u32; BAR_COUNT]) -> Result<(), SizingError> {
+    for (slot, original) in originals.into_iter().enumerate() {
+        if io.bar_word(slot as u8) != original {
+            return Err(SizingError::BarRestore { slot: slot as u8 });
+        }
+    }
+    Ok(())
+}
+
+fn measure_candidates<I: SizingIo>(
+    io: &mut I,
+    assignments: [Assignment; BAR_COUNT],
+    original_words: &[u32; BAR_COUNT],
+    fresh: bool,
+    mut before_write: impl FnMut(&mut I) -> Result<(), SizingError>,
+) -> Result<[Option<MemoryExtent>; BAR_COUNT], SizingError> {
+    let mut extents = [None; BAR_COUNT];
+    for (slot, assignment) in assignments.into_iter().enumerate() {
+        let low = original_words[slot];
+        let assignment = match assignment {
+            Assignment::Memory(assignment) => assignment,
+            Assignment::Unassigned if fresh && low & 1 == 0 => MemoryAssignment {
+                base: 0,
+                width: if low & 4 == 0 {
+                    Width::Bits32
+                } else {
+                    Width::Bits64
+                },
+                prefetchable: low & 8 != 0,
+            },
+            _ => continue,
+        };
+        let slot = slot as u8;
+        let (mask_lo, mask_hi) = probe_words(
+            io,
+            slot,
+            assignment.width,
+            original_words,
+            &mut before_write,
+        )?;
+        // A zero unimplemented memory BAR reads zero through the sizing
+        // mask. This cannot authorize a resource or imply a 4 GiB BAR.
+        if fresh && assignment.width == Width::Bits32 && low == 0 && mask_lo == 0 {
+            continue;
+        }
+        let bytes = mask_bytes(
+            mask_lo,
+            mask_hi,
+            assignment.width,
+            original_words[usize::from(slot)],
+        )
+        .ok_or(SizingError::InvalidMask { slot })?;
+        assignment
+            .checked_aperture(bytes, 0..u64::MAX)
+            .map_err(|error| SizingError::InvalidExtent { slot, error })?;
+        extents[usize::from(slot)] = Some(MemoryExtent { assignment, bytes });
+    }
+    Ok(extents)
+}
+
+fn probe_words<I: SizingIo>(
+    io: &mut I,
     slot: u8,
     width: Width,
     original_words: &[u32; BAR_COUNT],
+    mut before_write: impl FnMut(&mut I) -> Result<(), SizingError>,
 ) -> Result<(u32, u32), SizingError> {
+    before_write(io)?;
     io.write_bar_word(slot, u32::MAX);
     if width == Width::Bits64 {
+        before_write(io)?;
         io.write_bar_word(slot + 1, u32::MAX);
     }
     let low = io.bar_word(slot);
@@ -317,8 +417,10 @@ fn probe_words(
     };
     // Restore both halves before any readback or re-enabling decode.
     if width == Width::Bits64 {
+        before_write(io)?;
         io.write_bar_word(slot + 1, original_words[usize::from(slot + 1)]);
     }
+    before_write(io)?;
     io.write_bar_word(slot, original_words[usize::from(slot)]);
     if io.bar_word(slot) != original_words[usize::from(slot)] {
         return Err(SizingError::BarRestore { slot });
@@ -354,3 +456,7 @@ fn restore_command(
     io.write_command(disabled);
     Err(SizingError::CommandRestore)
 }
+
+#[cfg(test)]
+#[path = "bar/inactive_tests.rs"]
+mod inactive_tests;
