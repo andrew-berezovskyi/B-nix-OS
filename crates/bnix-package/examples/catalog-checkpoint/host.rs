@@ -13,6 +13,7 @@ mod archive_check;
 mod crypto;
 mod local_input;
 mod plan;
+mod plan_archives;
 #[path = "../../../../tools/support/private_store.rs"]
 mod private_store;
 mod provider;
@@ -31,6 +32,7 @@ pub(super) fn run() -> Result<()> {
         let command = match mode.to_str() {
             Some("activate") => Some(activation::Command::Activate),
             Some("updates") => Some(activation::Command::Updates),
+            Some("verify-plan") => Some(activation::Command::VerifyPlan),
             Some("plan") => Some(activation::Command::Plan),
             Some("offer") => Some(activation::Command::Offer),
             Some("verify-archive") => Some(activation::Command::VerifyArchive),

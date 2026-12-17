@@ -128,7 +128,38 @@ observed catalogue sequence. These rows describe a proposed metadata plan.
 A package service separately verifies payloads, checks authorization and
 applies any transaction.
 
-After building the examples, an opt-in local end-to-end check makes an ephemeral external signing key, verifies the signed fixture, and exercises scope, time, tampering, bootstrap/resume, rollback, authenticated offers, local archive verification, and installed-version update reports, and dependency plans. Its only generated files are in a fresh temporary directory.
+## Verify all local archives required by a dependency plan
+
+Use `verify-plan` with the same explicit root release and installed snapshot
+as `plan`. Supply an archive tuple count after the installed manifest count.
+After the installed manifest paths, supply the archive tuples in strictly
+increasing package ID order. Each tuple has a package ID, numeric release
+version and local archive path. Every install or upgrade step requires one
+exact archive. Keep steps require zero archives.
+
+```sh
+cargo run --locked --offline -p bnix-package --example catalog-checkpoint -- \
+  verify-plan /usr/bin/flock "$CHECKPOINT_DIRECTORY" /usr/bin/openssl \
+  "$REPOSITORY_HEX" stable "$KEY_ID_HEX" public.der \
+  "$UTC_SECONDS" "$MAX_AGE_SECONDS" "$MAX_VALIDITY_SECONDS" \
+  statement.bin repo.index envelope.bin reader 1.0.0 user 1.0.0 0 2 \
+  reader 1.0.0 reader.bnpkg runtime 1.0.0 runtime.bnpkg \
+  stable reader.manifest stable runtime.manifest
+```
+
+The x86-64 Linux or WSL host command admits up to 16 pinned regular archives,
+16 MiB of combined archive bytes and 128 payload files. The caller supplies
+a trusted OpenSSL executable. After signature and catalogue validation,
+archive bytes are read into bounded buffers. The command then holds the exact
+durable checkpoint guard while resolving and validating the graph, matching
+the full declared archive set, and checking the authenticated manifest and
+every payload digest for each required release. The payload phase uses at
+most one OpenSSL SHA-256 process per file. The report is emitted only after
+every required archive passes. The report describes the bytes verified in
+that invocation. Installation or later use needs a separate transaction
+binding and authorization.
+
+After building the examples, an opt-in local end-to-end check makes an ephemeral external signing key, verifies the signed fixture, and exercises scope, time, tampering, bootstrap/resume, rollback, authenticated offers, local archive verification, and installed-version update reports, dependency plans, and exact plan archive sets. Its only generated files are in a fresh temporary directory.
 
 ```sh
 cargo build --locked --offline -p bnix-package --example catalog-checkpoint --example catalog-envelope

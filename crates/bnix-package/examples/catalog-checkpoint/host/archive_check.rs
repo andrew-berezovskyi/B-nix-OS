@@ -1,8 +1,12 @@
 use std::path::Path;
 
 use bnix_package::{
-    Dependency, Version, archive::Archive, catalog_snapshot::Snapshot, installed_graph::Target,
-    payload::StagedFile, update::Channel,
+    Dependency, Version,
+    archive::Archive,
+    catalog_snapshot::{Session, Snapshot},
+    installed_graph::Target,
+    payload::StagedFile,
+    update::Channel,
 };
 
 use super::{Result, crypto};
@@ -23,6 +27,21 @@ pub(super) fn verify(
     let session = snapshot
         .session(&[], target, channel)
         .map_err(|error| format!("invalid catalogue target: {error:?}"))?;
+    let files = verify_payload(&session, release, archive, openssl)?;
+    let Version(major, minor, patch) = archive.manifest().version;
+    Ok(format!(
+        "verified archive {} {major}.{minor}.{patch} ({} payload files)",
+        archive.manifest().id,
+        files
+    ))
+}
+
+pub(super) fn verify_payload(
+    session: &Session<'_>,
+    release: Dependency<'_>,
+    archive: &Archive<'_>,
+    openssl: &Path,
+) -> Result<usize> {
     let mut scratch = vec![
         StagedFile {
             path: "",
@@ -48,10 +67,5 @@ pub(super) fn verify(
         return Err(error);
     }
     let payload = verified.map_err(|error| format!("package archive rejected: {error:?}"))?;
-    let Version(major, minor, patch) = payload.manifest().version;
-    Ok(format!(
-        "verified archive {} {major}.{minor}.{patch} ({} payload files)",
-        payload.manifest().id,
-        payload.files().count()
-    ))
+    Ok(payload.files().count())
 }
