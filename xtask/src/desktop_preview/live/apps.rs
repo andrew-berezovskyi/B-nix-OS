@@ -8,7 +8,10 @@ use bnix_files_path::{
 };
 use bnix_package::{
     Manifest, Version,
-    store::{Availability, Catalog, Filter as StoreFilter, Language, Offer, Section, Sort},
+    store::{
+        Availability, Catalog, Filter as StoreFilter, Language, Offer, Results as StoreResults,
+        Row as StoreRow, Section, Sort,
+    },
 };
 use bnix_preferences::{
     Locale, Preferences, Theme as PreferenceTheme,
@@ -26,6 +29,9 @@ const TERM_RUN: u8 = 1;
 const TERM_PREVIOUS: u8 = 2;
 const TERM_NEXT: u8 = 3;
 const STORE_CLEAR: u8 = 4;
+const STORE_BACK: u8 = 5;
+const STORE_CALCULATOR: u8 = 16;
+const STORE_EDITOR: u8 = 17;
 const TERMINAL_ROWS: usize = 11;
 const TERMINAL_COLUMNS: usize = 84;
 const MAX_COMMAND: usize = 192;
@@ -363,6 +369,31 @@ impl Settings {
         }
     }
 
+    fn sync_appearance(&mut self, mode: Mode, uk: bool, reduced: bool) {
+        // External appearance events do not clear staged input choices.
+        if self.panel.is_modified() {
+            return;
+        }
+        let mut applied = self.panel.applied();
+        applied.theme = match mode {
+            Mode::Light => PreferenceTheme::Light,
+            Mode::Dark => PreferenceTheme::Dark,
+            Mode::HighContrast => PreferenceTheme::HighContrast,
+        };
+        applied.locale = if uk {
+            Locale::Ukrainian
+        } else {
+            Locale::English
+        };
+        applied.reduced_motion = reduced;
+        if applied != self.panel.applied() {
+            let focus = self.panel.focused();
+            self.panel = Panel::new(applied);
+            self.panel.focus(focus);
+            self.mode = self.mode.map(|_| mode);
+        }
+    }
+
     fn activate(&mut self, action: u8) {
         let Some(&row) = ROWS.get(usize::from(action)) else {
             return;
@@ -460,11 +491,36 @@ const SAMPLE_CALCULATOR: &str = concat!(
     "file\tbin/calculator\texec\t1\t0000000000000000000000000000000000000000000000000000000000000000\n",
 );
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StoreItem {
+    Calculator,
+    Editor,
+}
+
+impl StoreItem {
+    const fn action(self) -> u8 {
+        match self {
+            Self::Calculator => STORE_CALCULATOR,
+            Self::Editor => STORE_EDITOR,
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "org.bnix.calculator" => Some(Self::Calculator),
+            "org.bnix.editor" => Some(Self::Editor),
+            _ => None,
+        }
+    }
+}
+
 struct Store {
     offers: [Manifest<'static>; 2],
     installed: Manifest<'static>,
     query: String,
     section: Section,
+    language: Language,
+    detail: Option<StoreItem>,
 }
 
 impl Store {
@@ -478,20 +534,146 @@ impl Store {
             installed: parse(SAMPLE_EDITOR_INSTALLED)?,
             query: String::new(),
             section: Section::Catalog,
+            language: Language::English,
+            detail: None,
         })
     }
 
     fn activate(&mut self, action: u8) {
+        let section = match action {
+            1 => Some(Section::Catalog),
+            2 => Some(Section::Installed),
+            3 => Some(Section::Updates),
+            _ => None,
+        };
+        if let Some(section) = section {
+            self.section = section;
+            self.detail = None;
+            return;
+        }
         match action {
-            1 => self.section = Section::Catalog,
-            2 => self.section = Section::Installed,
-            3 => self.section = Section::Updates,
-            STORE_CLEAR => self.query.clear(),
+            STORE_CLEAR => {
+                self.query.clear();
+                self.detail = None;
+            }
+            STORE_BACK => self.detail = None,
+            STORE_CALCULATOR | STORE_EDITOR => {
+                let item = if action == STORE_CALCULATOR {
+                    StoreItem::Calculator
+                } else {
+                    StoreItem::Editor
+                };
+                if self
+                    .browse(|rows| find_store_item(&rows, item).is_some())
+                    .unwrap_or(false)
+                {
+                    self.detail = Some(item);
+                }
+            }
             _ => {}
         }
     }
 
-    fn draw(&self, ui: &mut Ui<'_, '_>) -> crate::Result {
+    fn text(&mut self, input: &str) {
+        if self.detail.is_none() {
+            input.chars().for_each(|scalar| {
+                edit(
+                    &mut self.query,
+                    scalar,
+                    bnix_package::store::MAX_QUERY_BYTES,
+                );
+            });
+        }
+    }
+
+    fn browse<T>(&self, show: impl FnOnce(StoreResults<'_, 2>) -> T) -> crate::Result<T> {
+        let offers = [
+            Offer {
+                manifest: &self.offers[0],
+                availability: Availability::Offline,
+            },
+            Offer {
+                manifest: &self.offers[1],
+                availability: Availability::Offline,
+            },
+        ];
+        let installed = [&self.installed];
+        let rows = Catalog::new(&offers, &installed)
+            .and_then(|catalog| {
+                catalog.browse_localized::<2>(
+                    StoreFilter {
+                        section: self.section,
+                        query: &self.query,
+                        category: None,
+                        sort: Sort::Name,
+                    },
+                    self.language,
+                )
+            })
+            .map_err(|error| format!("Store preview browse: {error:?}"))?;
+        Ok(show(rows))
+    }
+
+    fn draw(&mut self, ui: &mut Ui<'_, '_>) -> crate::Result {
+        self.language = if ui.locale_uk() {
+            Language::Ukrainian
+        } else {
+            Language::English
+        };
+        self.browse(|rows| {
+            if let Some(item) = self.detail
+                && let Some(row) = find_store_item(&rows, item)
+            {
+                self.draw_detail(ui, row)
+            } else {
+                self.draw_list(ui, rows)
+            }
+        })?
+    }
+
+    fn draw_detail(&self, ui: &mut Ui<'_, '_>, row: StoreRow<'_>) -> crate::Result {
+        let theme = ui.theme();
+        let (title, description) = row.display_text(self.language);
+        let Version(major, minor, patch) = row.manifest.version;
+        ui.button("Back", 20, 16, 106, STORE_BACK, false)?;
+        ui.text(title, 20, 64, 700, tokens::HEADING, theme.text)?;
+        ui.text(
+            description,
+            20,
+            102,
+            700,
+            tokens::BODY,
+            theme.secondary_text,
+        )?;
+        for (index, line) in [
+            format!("Package ID: {}", row.manifest.id),
+            format!("Version: {major}.{minor}.{patch}"),
+            format!("Category: {}", row.manifest.category),
+            format!("License: {}", row.manifest.license),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ui.text(
+                &line,
+                20,
+                138 + index as u32 * 28,
+                700,
+                tokens::BODY,
+                theme.text,
+            )?;
+        }
+        ui.text(
+            install_status(row),
+            20,
+            266,
+            700,
+            tokens::BODY,
+            theme.secondary_text,
+        )
+    }
+
+    fn draw_list(&self, ui: &mut Ui<'_, '_>, rows: StoreResults<'_, 2>) -> crate::Result {
         let theme = ui.theme();
         ui.text(
             "Local package fixtures  /  Installation unavailable",
@@ -529,35 +711,6 @@ impl Store {
             592,
         )?;
         ui.button("Clear", 624, 91, 100, STORE_CLEAR, false)?;
-        let offers = [
-            Offer {
-                manifest: &self.offers[0],
-                availability: Availability::Offline,
-            },
-            Offer {
-                manifest: &self.offers[1],
-                availability: Availability::Offline,
-            },
-        ];
-        let installed = [&self.installed];
-        let language = if ui.locale_uk() {
-            Language::Ukrainian
-        } else {
-            Language::English
-        };
-        let rows = Catalog::new(&offers, &installed)
-            .and_then(|catalog| {
-                catalog.browse_localized::<2>(
-                    StoreFilter {
-                        section: self.section,
-                        query: &self.query,
-                        category: None,
-                        sort: Sort::Name,
-                    },
-                    language,
-                )
-            })
-            .map_err(|error| format!("Store preview browse: {error:?}"))?;
         if rows.rows().len() == 0 {
             ui.text(
                 "No matching packages",
@@ -570,34 +723,55 @@ impl Store {
         }
         for (index, row) in rows.rows().enumerate() {
             let y = 144 + index as u32 * 78;
-            let (title, description) = row.display_text(language);
+            let (title, description) = row.display_text(self.language);
             let Version(major, minor, patch) = row.manifest.version;
-            let status = if row.installed_version.is_some() && self.section == Section::Updates {
-                "Update metadata / Offline"
-            } else if row.installed_version.is_some() && self.section == Section::Installed {
-                "Installed in fixture"
-            } else {
-                "Offline"
-            };
-            ui.text(title, 20, y, 700, tokens::BUTTON, theme.text)?;
+            ui.text(title, 20, y, 548, tokens::BUTTON, theme.text)?;
             ui.text(
                 description,
                 20,
                 y + 24,
-                700,
+                548,
                 tokens::BODY,
                 theme.secondary_text,
             )?;
             ui.text(
-                &format!("{major}.{minor}.{patch}   {status}"),
+                &format!(
+                    "{major}.{minor}.{patch}   {}",
+                    row_status(row, self.section)
+                ),
                 20,
                 y + 46,
-                700,
+                548,
                 tokens::CAPTION,
                 theme.secondary_text,
             )?;
+            if let Some(item) = StoreItem::from_id(row.manifest.id) {
+                ui.button("Details", 624, y + 4, 100, item.action(), false)?;
+            }
         }
         Ok(())
+    }
+}
+
+fn find_store_item<'a>(rows: &StoreResults<'a, 2>, item: StoreItem) -> Option<StoreRow<'a>> {
+    rows.rows()
+        .find(|row| StoreItem::from_id(row.manifest.id) == Some(item))
+}
+
+fn row_status(row: StoreRow<'_>, section: Section) -> &'static str {
+    if section == Section::Installed && row.installed_version.is_some() {
+        return "Installed in fixture";
+    }
+    install_status(row)
+}
+
+fn install_status(row: StoreRow<'_>) -> &'static str {
+    match row.candidate.map(|candidate| candidate.availability) {
+        Some(Availability::Available) => "Installation unavailable in the host preview",
+        Some(Availability::Offline) => "Installation unavailable: offline fixture",
+        Some(Availability::Incompatible) => "Installation unavailable: incompatible package",
+        Some(Availability::PolicyBlocked) => "Installation unavailable: policy blocked",
+        None => "Installation unavailable: no package offer",
     }
 }
 
@@ -634,6 +808,14 @@ impl Apps {
         self.settings.mode
     }
 
+    pub(super) fn sync_appearance(&mut self, mode: Mode, uk: bool, reduced: bool) {
+        self.settings.sync_appearance(mode, uk, reduced);
+    }
+
+    pub(super) fn applied_preferences(&self) -> Preferences {
+        self.settings.panel.applied()
+    }
+
     pub(super) fn draw(&mut self, app: App, ui: &mut Ui<'_, '_>) -> crate::Result {
         match app {
             App::Files => self.files.draw(ui),
@@ -658,13 +840,7 @@ impl Apps {
             App::Files => input
                 .chars()
                 .for_each(|scalar| edit(&mut self.files.query, scalar, FILE_QUERY_BYTES)),
-            App::Store => input.chars().for_each(|scalar| {
-                edit(
-                    &mut self.store.query,
-                    scalar,
-                    bnix_package::store::MAX_QUERY_BYTES,
-                );
-            }),
+            App::Store => self.store.text(input),
             App::Settings => {}
         }
     }
