@@ -8,6 +8,8 @@ The [December 20 checkpoint](checkpoints/2026-12-20.md) records the exact M4 int
 
 The resumed storage classification distinguishes recovery-required media from unretired file owners, propagates read-only callback failures after verified device teardown, and extends the independent portable retirement regression. See the continued storage entry in the December 20 checkpoint for exact passing native and host evidence. The original ordinary FLUSH cause and actual native failure-path acceptance remain open.
 
+The resumed scheduler slice adds native ABI 16 for bounded actual BSP scheduler ticks with exact generation-owned deadline waits. Independent ordinary private qemu64/max guests verify peer progress, true idle, invalid and legacy call refusal and complete retirement with three matching wakes. The existing VM-only call 2 remains unsupported in ordinary images. Production multicore acceptance remains open.
+
 | Milestone | State | Evidence or next check |
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
