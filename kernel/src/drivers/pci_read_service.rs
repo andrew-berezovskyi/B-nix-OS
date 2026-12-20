@@ -146,6 +146,7 @@ pub(super) fn mount_and_read<T>(
         ReadProfile::RenameReopen => (0, 13, 15, 12, 8),
         ReadProfile::UnlinkReopen => (0, 13, 16, 12, 8),
         ReadProfile::CreateReopen | ReadProfile::MkdirReopen => (0, 13, 17, 12, 8),
+        ReadProfile::RmdirReopen => (1, 14, 4, 13, 17),
     };
     let previous = state.other.map_err(|_| "checkpoint-identity")?;
     if state.slot != slot
@@ -164,9 +165,9 @@ pub(super) fn mount_and_read<T>(
             previous,
             Some(state.checkpoint),
             inventory::Scratch {
-                nodes: &mut [inventory::Node::default(); 1],
-                jobs: &mut [],
-                claims: &mut [EMPTY_EXTENT; 8],
+                nodes: &mut [inventory::Node::default(); 2],
+                jobs: &mut [inventory::DirectoryJob::default(); 1],
+                claims: &mut [EMPTY_EXTENT; 12],
                 root: &mut [0; BYTES],
                 leaf: &mut [0; BYTES],
                 inode: &mut [0; BYTES],
@@ -174,10 +175,15 @@ pub(super) fn mount_and_read<T>(
             4,
         )
         .map_err(|_| "previous-volume-inventory")?;
-        if summary.directories != 1
+        let (directories, owned_blocks) = if profile == ReadProfile::RmdirReopen {
+            (2, 10)
+        } else {
+            (1, 9)
+        };
+        if summary.directories != directories
             || summary.files != 1
             || summary.file_bytes != 600
-            || summary.owned_blocks != 9
+            || summary.owned_blocks != owned_blocks
         {
             return Err("previous-volume-summary");
         }
@@ -195,6 +201,10 @@ pub(super) fn mount_and_read<T>(
         storage_fixture::verify_predecessors(&mut partition)
             .map_err(|_| "creation-predecessor-bytes")?;
         storage_fixture::verify_creation_publication(&mut partition, fixture)?;
+    }
+    if profile == ReadProfile::RmdirReopen {
+        storage_fixture::verify_rmdir_retained(&mut partition)?;
+        storage_fixture::verify_rmdir_publication(&mut partition)?;
     }
     let name = if profile == ReadProfile::RenameReopen {
         "renamed"
@@ -354,6 +364,9 @@ pub(super) fn mount_and_read<T>(
     if let Some(fixture) = profile.creation() {
         verify_created_mounted(mounted, owner, fixture)?;
     }
+    if profile == ReadProfile::RmdirReopen {
+        verify_removed_mounted(mounted, owner)?;
+    }
     mounted.remove(owner).map_err(|_| "caller-removal")?;
     if !matches!(
         mounted.seek(owner, descriptor, Seek::Current(0)),
@@ -420,5 +433,31 @@ fn verify_created_mounted<D: BlockDevice>(
     mounted
         .close(owner, descriptor)
         .map_err(|_| "created-file-close")?;
+    Ok(())
+}
+
+#[inline(never)]
+fn verify_removed_mounted<D: BlockDevice>(
+    mounted: &mut MountedVolume<'_, '_, D, 8, 8>,
+    owner: NonZeroU64,
+) -> Result<(), &'static str> {
+    for path in ["folder", "folder/missing"] {
+        if !matches!(
+            mounted.open(
+                owner,
+                path,
+                open_scratch(
+                    &mut [EMPTY_EXTENT; 2],
+                    &mut [None; 2],
+                    &mut [0; BYTES],
+                    &mut [0; BYTES]
+                ),
+                limits()
+            ),
+            Err(Error::Lookup(volume_read::Error::Missing))
+        ) {
+            return Err("rmdir-directory-visibility");
+        }
+    }
     Ok(())
 }

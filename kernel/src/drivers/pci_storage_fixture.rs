@@ -31,6 +31,7 @@ pub(crate) enum ReadProfile {
     UnlinkReopen,
     CreateReopen,
     MkdirReopen,
+    RmdirReopen,
 }
 
 #[cfg(feature = "storage-write-service")]
@@ -41,6 +42,7 @@ pub(crate) enum WriteProfile {
     Unlink,
     Create,
     Mkdir,
+    Rmdir,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -272,6 +274,42 @@ pub(super) fn creation_sector(
     }
 }
 
+/// Exact rmdir publication on the prior durable mkdir image. The formerly
+/// published gen7 sectors 2..4 are now free, so no artificial pins are used.
+pub(super) fn rmdir_sector(
+    geometry: Geometry,
+    lba: u64,
+    output: &mut [u8; BYTES],
+) -> Result<(), &'static str> {
+    match lba {
+        2 => leaf("report", output),
+        3 => inode_index::encode(
+            geometry,
+            3,
+            &[inode_index::Entry {
+                inode: FILE,
+                metadata_lba: 11,
+            }],
+            output,
+        )
+        .map_err(|_| "rmdir fixture index encoding"),
+        4 => root(geometry, 4, 2, 3, output),
+        1 => {
+            let mut descriptor = [0; BYTES];
+            root(geometry, 4, 2, 3, &mut descriptor)?;
+            Checkpoint {
+                volume: VOLUME,
+                generation: NonZeroU64::new(14).unwrap(),
+                root_lba: 4,
+                root_checksum: root_checksum(&descriptor),
+            }
+            .encode(geometry, output)
+            .map_err(|_| "rmdir fixture checkpoint encoding")
+        }
+        _ => Err("unapproved rmdir sector"),
+    }
+}
+
 fn require_sector(
     device: &mut impl BlockDevice,
     lba: u64,
@@ -288,57 +326,102 @@ fn require_sector(
 /// Verify both old physical trees, including the generation-seven tree that
 /// ceases to be published after slot zero changes. No old byte may change.
 pub(super) fn verify_predecessors(device: &mut impl BlockDevice) -> Result<(), &'static str> {
+    verify_tree(device, 2, 11, 0x65)?;
+    verify_tree(device, 8, 17, 0x42)
+}
+
+fn verify_tree(
+    device: &mut impl BlockDevice,
+    start: u64,
+    step: u8,
+    offset: u8,
+) -> Result<(), &'static str> {
     let geometry = device.geometry();
-    for (start, step, offset) in [(2, 11_u8, 0x65_u8), (8, 17_u8, 0x42_u8)] {
-        let mut expected = [0; BYTES];
-        root(geometry, start, start + 1, start + 2, &mut expected)?;
-        require_sector(device, start, &expected)?;
-        leaf("report", &mut expected)?;
-        require_sector(device, start + 1, &expected)?;
-        inode_index::encode(
-            geometry,
-            start + 2,
-            &[inode_index::Entry {
-                inode: FILE,
-                metadata_lba: start + 3,
-            }],
-            &mut expected,
-        )
-        .map_err(|_| "rename predecessor index encoding")?;
-        require_sector(device, start + 2, &expected)?;
-        inode::encode(
-            geometry,
-            start + 3,
-            inode::Metadata {
-                inode: FILE,
-                len_bytes: 600,
-                uid: OWNER.uid,
-                gid: OWNER.gid,
-                mode: 0o640,
-            },
-            &[Extent {
-                start: start + 4,
-                end: start + 6,
-            }],
-            &mut expected,
-        )
-        .map_err(|_| "rename predecessor inode encoding")?;
-        require_sector(device, start + 3, &expected)?;
-        for block in 0..2 {
-            for (i, byte) in expected.iter_mut().enumerate() {
-                let logical = block * BYTES + i;
-                *byte = if logical < 600 {
-                    (logical as u8).wrapping_mul(step).wrapping_add(offset)
-                } else {
-                    0
-                };
-            }
-            require_sector(device, start + 4 + block as u64, &expected)?;
+    let mut expected = [0; BYTES];
+    root(geometry, start, start + 1, start + 2, &mut expected)?;
+    require_sector(device, start, &expected)?;
+    leaf("report", &mut expected)?;
+    require_sector(device, start + 1, &expected)?;
+    inode_index::encode(
+        geometry,
+        start + 2,
+        &[inode_index::Entry {
+            inode: FILE,
+            metadata_lba: start + 3,
+        }],
+        &mut expected,
+    )
+    .map_err(|_| "rename predecessor index encoding")?;
+    require_sector(device, start + 2, &expected)?;
+    verify_tree_tail(device, start, step, offset)
+}
+
+fn verify_tree_tail(
+    device: &mut impl BlockDevice,
+    start: u64,
+    step: u8,
+    offset: u8,
+) -> Result<(), &'static str> {
+    let geometry = device.geometry();
+    let mut expected = [0; BYTES];
+    inode::encode(
+        geometry,
+        start + 3,
+        inode::Metadata {
+            inode: FILE,
+            len_bytes: 600,
+            uid: OWNER.uid,
+            gid: OWNER.gid,
+            mode: 0o640,
+        },
+        &[Extent {
+            start: start + 4,
+            end: start + 6,
+        }],
+        &mut expected,
+    )
+    .map_err(|_| "rename predecessor inode encoding")?;
+    require_sector(device, start + 3, &expected)?;
+    for block in 0..2 {
+        for (i, byte) in expected.iter_mut().enumerate() {
+            let logical = block * BYTES + i;
+            *byte = if logical < 600 {
+                (logical as u8).wrapping_mul(step).wrapping_add(offset)
+            } else {
+                0
+            };
         }
+        require_sector(device, start + 4 + block as u64, &expected)?;
     }
     Ok(())
 }
 
+/// Both previously retained trees (gen12 and gen13) are still physically
+/// intact after rmdir. The unrelated old gen7 inode and data remain intact
+/// too. Its root/leaf/index locations are no longer retained and are reused.
+pub(super) fn verify_rmdir_retained(device: &mut impl BlockDevice) -> Result<(), &'static str> {
+    verify_tree(device, 8, 17, 0x42).map_err(|_| "rmdir gen12 tree differs")?;
+    verify_creation_publication(device, CreationFixture::Directory)
+        .map_err(|_| "rmdir gen13 tree differs")?;
+    verify_tree_tail(device, 2, 11, 0x65).map_err(|_| "rmdir unrelated old bytes differ")
+}
+
+#[cfg(feature = "storage-write-service")]
+pub(super) fn verify_rmdir_initial(device: &mut impl BlockDevice) -> Result<(), &'static str> {
+    verify_predecessors(device).map_err(|_| "rmdir initial old trees differ")?;
+    verify_creation_publication(device, CreationFixture::Directory)
+        .map_err(|_| "rmdir initial mkdir publication differs")
+}
+
+pub(super) fn verify_rmdir_publication(device: &mut impl BlockDevice) -> Result<(), &'static str> {
+    let geometry = device.geometry();
+    for lba in [2, 3, 4, 1] {
+        let mut expected = [0; BYTES];
+        rmdir_sector(geometry, lba, &mut expected)?;
+        require_sector(device, lba, &expected).map_err(|_| "rmdir fixture sector differs")?;
+    }
+    Ok(())
+}
 #[cfg(feature = "storage-write-service")]
 pub(super) fn verify_unpublished(device: &mut impl BlockDevice) -> Result<(), &'static str> {
     require_sector(device, 14, &[0; BYTES])?;
