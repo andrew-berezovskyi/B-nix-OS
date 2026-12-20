@@ -10,6 +10,8 @@ use super::{
     qemu_firmware,
 };
 
+mod native_full_volume;
+pub(crate) use native_full_volume::storage_full_volume;
 mod native_sleep;
 pub(crate) use native_sleep::native_sleep;
 mod native_sleep_cancel;
@@ -704,7 +706,7 @@ fn stock_shell_refusal() -> Result {
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();
     const UNKNOWN: &str = "shell: unknown command";
-    const INPUT: [(&str, &[u8]); 33] = [
+    const INPUT: [(&str, &[u8]); 35] = [
         COMMANDS[0],
         COMMANDS[1],
         COMMANDS[2],
@@ -733,6 +735,8 @@ fn stock_shell_refusal() -> Result {
         (UNKNOWN, b"rw-nested-general\r"),
         (UNKNOWN, b"rw-nested-general-refused\r"),
         (UNKNOWN, b"inventory-ro\r"),
+        (UNKNOWN, b"rw-full-volume\r"),
+        (UNKNOWN, b"ro-full-volume\r"),
         (UNKNOWN, b"rw-nested-dir\r"),
         (UNKNOWN, b"rw-nested-dir-refused\r"),
         (UNKNOWN, b"rw-nested-general-rename\r"),
@@ -781,6 +785,8 @@ fn stock_shell_refusal() -> Result {
                     || log.contains("storage-rw-nested-general-ok")
                     || log.contains("storage-rw-nested-general-refused-ok")
                     || log.contains("storage-inventory-ro-ok")
+                    || log.contains("storage-rw-full-volume-ok")
+                    || log.contains("storage-ro-full-volume-ok")
                     || log.contains("storage-rw-nested-dir-ok")
                     || log.contains("storage-rw-nested-dir-refused-ok")
                     || log.contains("storage-rw-nested-general-rename-ok")
