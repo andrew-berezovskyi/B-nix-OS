@@ -13,7 +13,8 @@ cargo clippy --locked -p bnix-abi -p bnix-runtime --all-targets -- -D warnings
 cargo clippy --locked -p bnix-calculator -p bnix-ui-focus -p bnix-ui-theme -p bnix-virtio-block --all-targets -- -D warnings
 cargo clippy --locked -p bnix-task-monitor -p bnix-terminal-model -p bnix-virtio-pci --all-targets -- -D warnings
 cargo clippy --locked -p bnix-vfs --features initramfs --all-targets -- -D warnings
-cargo clippy --locked -p bnix-rootfs --all-targets -- -D warnings
+cargo clippy --locked -p bnix-rootfs --no-default-features --all-targets -- -D warnings
+cargo clippy --locked -p bnix-rootfs --no-default-features --features alloc --all-targets -- -D warnings
 cargo clippy --locked -p bnix-files-path -p bnix-lifecycle -p bnix-preferences -p bnix-text-buffer --all-targets -- -D warnings
 cargo clippy --locked -p bnix-text-layout -p bnix-package -p bnix-installer-model --all-targets -- -D warnings
 cargo clippy --locked -p bnix-shell --lib -- -D warnings
@@ -21,7 +22,8 @@ cargo clippy --locked -p bnix-acpi -p bnix-fat32 -p bnix-render -p bnix-gpt -p b
 cargo clippy --locked -p bnix-calculator -p bnix-ui-focus -p bnix-ui-theme -p bnix-virtio-block --target x86_64-unknown-none -- -D warnings
 cargo clippy --locked -p bnix-task-monitor -p bnix-terminal-model -p bnix-virtio-pci --target x86_64-unknown-none -- -D warnings
 cargo clippy --locked -p bnix-vfs --features initramfs --target x86_64-unknown-none -- -D warnings
-cargo clippy --locked -p bnix-rootfs --target x86_64-unknown-none -- -D warnings
+cargo clippy --locked -p bnix-rootfs --no-default-features --target x86_64-unknown-none -- -D warnings
+cargo clippy --locked -p bnix-rootfs --no-default-features --features alloc --target x86_64-unknown-none -- -D warnings
 cargo clippy --locked -p bnix-files-path -p bnix-lifecycle -p bnix-preferences -p bnix-text-buffer --target x86_64-unknown-none -- -D warnings
 cargo clippy --locked -p bnix-text-layout -p bnix-package -p bnix-installer-model --target x86_64-unknown-none -- -D warnings
 cargo clippy --locked -p xtask --all-targets -- -D warnings
@@ -38,7 +40,8 @@ cargo test --locked -p bnix-acpi -p bnix-fat32 -p bnix-memory -p bnix-elf -p bni
 cargo test --locked -p bnix-calculator -p bnix-ui-focus -p bnix-ui-theme -p bnix-virtio-block
 cargo test --locked -p bnix-task-monitor -p bnix-terminal-model -p bnix-virtio-pci
 cargo test --locked -p bnix-vfs --features initramfs
-cargo test --locked -p bnix-rootfs
+cargo test --locked -p bnix-rootfs --no-default-features
+cargo test --locked -p bnix-rootfs --no-default-features --features alloc publication_guard
 cargo test --locked -p bnix-files-path -p bnix-lifecycle -p bnix-preferences -p bnix-text-buffer
 cargo test --locked -p bnix-text-layout -p bnix-package -p bnix-installer-model
 python3 assets/fonts/verify.py
