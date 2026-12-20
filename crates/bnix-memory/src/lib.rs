@@ -41,6 +41,12 @@ pub enum FreeError {
     AlreadyFree,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchFreeError {
+    NotStrictlyIncreasing { index: usize },
+    Frame { index: usize, error: FreeError },
+}
+
 #[derive(Clone, Copy)]
 pub struct Metadata {
     pub base: u64,
@@ -210,6 +216,18 @@ impl FrameAllocator<'_> {
         Some(frame)
     }
 
+    /// Reserves exactly N frames in ascending physical address order.
+    /// A failed reservation leaves the bitmap, availability and search hint
+    /// unchanged. The frames need not be physically contiguous.
+    pub fn allocate_batch<const N: usize>(&mut self) -> Option<[u64; N]> {
+        if N > self.available {
+            return None;
+        }
+        Some(core::array::from_fn(|_| {
+            self.allocate().expect("preflighted free frame capacity")
+        }))
+    }
+
     /// Finds an aligned free frame whose base is at least the given byte address.
     pub fn allocate_at_or_above(&mut self, minimum: u64) -> Option<u64> {
         let minimum = minimum.div_ceil(FRAME_BYTES).checked_mul(FRAME_BYTES)?;
@@ -229,6 +247,33 @@ impl FrameAllocator<'_> {
         self.bitmap[word] &= !bit;
         self.first_word = self.first_word.min(word);
         self.available += 1;
+        Ok(())
+    }
+
+    /// Returns a strictly ascending, distinct set of allocated frames.
+    /// Every address and allocation bit is checked before any frame is freed.
+    /// The owner must retire all mappings and references to the complete set
+    /// and use the original allocator, just as for `free`.
+    pub fn free_batch(&mut self, frames: &[u64]) -> Result<(), BatchFreeError> {
+        let mut previous = None;
+        for (index, &frame) in frames.iter().enumerate() {
+            if previous.is_some_and(|last| frame <= last) {
+                return Err(BatchFreeError::NotStrictlyIncreasing { index });
+            }
+            let (word, bit) = self
+                .slot(frame)
+                .map_err(|error| BatchFreeError::Frame { index, error })?;
+            if self.bitmap[word] & bit == 0 {
+                return Err(BatchFreeError::Frame {
+                    index,
+                    error: FreeError::AlreadyFree,
+                });
+            }
+            previous = Some(frame);
+        }
+        for &frame in frames {
+            self.free(frame).expect("preflighted distinct live frame");
+        }
         Ok(())
     }
 
