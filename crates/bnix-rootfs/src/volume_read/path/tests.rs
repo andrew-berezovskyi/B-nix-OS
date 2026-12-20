@@ -680,3 +680,47 @@ fn mounted_owner_fails_closed_on_orphan_and_degraded_peer() {
     ));
     assert!(!disk.reads.contains(&14) && !disk.reads.contains(&15));
 }
+
+#[test]
+fn nested_create_parent_grant_denies_before_final_leaf_and_obeys_budget() {
+    let owner = Credentials {
+        uid: 1001,
+        gid: 2002,
+    };
+    let mut disk = disk();
+    let mut root = [0; LBS];
+    let mut reader = Reader::open(&mut disk, VOLUME, &mut root).unwrap();
+    let mut extents = [Extent { start: 0, end: 0 }; 3];
+    let mut records = [None; 4];
+    let mut sector = [0; LBS];
+    let mut inode = [0; LBS];
+    let mut query = |credentials, directory_blocks| {
+        reader.device.reads.clear();
+        let result = reader.open_parent_for_create(
+            "docs/notes",
+            credentials,
+            PathScratch {
+                extents: &mut extents,
+                index: &mut records,
+                sector: &mut sector,
+                inode: &mut inode,
+            },
+            Limits {
+                directory_blocks: NonZeroU32::new(directory_blocks).unwrap(),
+                index_blocks: NonZeroU32::new(2).unwrap(),
+                data_transfer: NonZeroU32::MIN,
+            },
+        );
+        assert_eq!(reader.device.reads, [4, 5, 6, 7, 8, 9]);
+        result
+    };
+    // Group can search the parent, but lacks write permission. None of these
+    // grant checks permit reading the final parent's leaf or file payload.
+    assert!(matches!(query(ALLOWED, 3), Err(Error::Denied)));
+    assert!(matches!(query(owner, 2), Err(Error::Budget)));
+    let grant = query(owner, 3).unwrap();
+    assert_eq!(grant.metadata().directory.inode, id(3));
+    assert_eq!(grant.metadata().parent, id(2));
+    assert_eq!(grant.lba(), 9);
+    assert_eq!(grant.leaf(), Some(10));
+}

@@ -70,6 +70,64 @@ impl OpenFile {
     }
 }
 
+/// A writable child parent bound to the exact completed path resolution.
+/// Only the resolver can mint this proof; it exports no mutable device view.
+pub(crate) struct ParentGrant {
+    checkpoint: Checkpoint,
+    geometry: Geometry,
+    credentials: Credentials,
+    lba: u64,
+    metadata: volume::child::Metadata,
+    leaf: Option<u64>,
+}
+
+impl ParentGrant {
+    pub(crate) fn lba(&self) -> u64 {
+        self.lba
+    }
+
+    pub(crate) fn metadata(&self) -> volume::child::Metadata {
+        self.metadata
+    }
+
+    pub(crate) fn leaf(&self) -> Option<u64> {
+        self.leaf
+    }
+
+    pub(crate) fn matches_snapshot(
+        &self,
+        checkpoint: Checkpoint,
+        geometry: Geometry,
+        credentials: Credentials,
+    ) -> bool {
+        self.checkpoint == checkpoint
+            && self.geometry == geometry
+            && self.credentials == credentials
+            && self.metadata.directory.modifiable(credentials)
+    }
+
+    pub(crate) fn matches_child(&self, child: &volume::child::Child<'_>) -> bool {
+        self.metadata == child.metadata && single_leaf(child.leaf_extents()) == Some(self.leaf)
+    }
+}
+
+/// Empty children need no old leaf. A mutable child with entries must have
+/// precisely one leaf block for this bounded namespace operation.
+fn single_leaf(mut extents: impl Iterator<Item = Extent>) -> Option<Option<u64>> {
+    match extents.next() {
+        None => Some(None),
+        Some(extent) if extent.end - extent.start == 1 && extents.next().is_none() => {
+            Some(Some(extent.start))
+        }
+        Some(_) => None,
+    }
+}
+
+enum ResolvedNode<'a> {
+    File(Resolved<'a>),
+    Parent(ParentGrant),
+}
+
 struct Resolved<'a> {
     lba: u64,
     inode: inode::Inode<'a>,
@@ -197,6 +255,33 @@ impl<D: BlockDevice> Reader<'_, '_, D> {
         scratch: PathScratch<'a>,
         limits: &Limits,
     ) -> Result<Resolved<'a>, Error<D::Error>> {
+        match self.resolve_node(path, credentials, scratch, limits, Kind::File)? {
+            ResolvedNode::File(file) => Ok(file),
+            ResolvedNode::Parent(_) => Err(Error::NotFile),
+        }
+    }
+
+    pub(crate) fn open_parent_for_create(
+        &mut self,
+        parent: &str,
+        credentials: Credentials,
+        scratch: PathScratch<'_>,
+        limits: Limits,
+    ) -> Result<ParentGrant, Error<D::Error>> {
+        match self.resolve_node(parent, credentials, scratch, &limits, Kind::Directory)? {
+            ResolvedNode::Parent(grant) => Ok(grant),
+            ResolvedNode::File(_) => Err(Error::NotDirectory),
+        }
+    }
+
+    fn resolve_node<'a>(
+        &mut self,
+        path: &str,
+        credentials: Credentials,
+        scratch: PathScratch<'a>,
+        limits: &Limits,
+        terminal_kind: Kind,
+    ) -> Result<ResolvedNode<'a>, Error<D::Error>> {
         let component_count = validate_path(path).ok_or(Error::InvalidPath)?;
         let mut directory = self.root.directory;
         if !directory.searchable(credentials) {
@@ -233,10 +318,16 @@ impl<D: BlockDevice> Reader<'_, '_, D> {
                 sector,
             )?;
             let final_component = depth + 1 == component_count;
-            match (final_component, entry.kind) {
-                (true, Kind::Directory) => return Err(Error::NotFile),
-                (false, Kind::File) => return Err(Error::NotDirectory),
-                _ => {}
+            let required_kind = if final_component {
+                terminal_kind
+            } else {
+                Kind::Directory
+            };
+            if entry.kind != required_kind {
+                return Err(match required_kind {
+                    Kind::File => Error::NotFile,
+                    Kind::Directory => Error::NotDirectory,
+                });
             }
             if ancestors[..=depth].contains(&entry.inode) {
                 return Err(Error::DirectoryCycle);
@@ -251,7 +342,7 @@ impl<D: BlockDevice> Reader<'_, '_, D> {
             let location = index[position].unwrap().metadata_lba;
             read_sector(self.device, self.geometry, location, inode_sector)?;
 
-            if final_component {
+            if final_component && entry.kind == Kind::File {
                 let inode = inode::Inode::parse(self.geometry, location, inode_sector)
                     .map_err(Error::Inode)?;
                 if inode.metadata().inode != entry.inode
@@ -261,11 +352,11 @@ impl<D: BlockDevice> Reader<'_, '_, D> {
                 {
                     return Err(Error::BadReference);
                 }
-                return Ok(Resolved {
+                return Ok(ResolvedNode::File(Resolved {
                     lba: location,
                     inode,
                     transfer_sector: sector,
-                });
+                }));
             }
 
             let child = volume::child::Child::parse(self.geometry, location, inode_sector)
@@ -276,6 +367,35 @@ impl<D: BlockDevice> Reader<'_, '_, D> {
                 return Err(Error::BadReference);
             }
             directory = child.metadata.directory;
+            if final_component {
+                if !directory.modifiable(credentials) {
+                    return Err(Error::Denied);
+                }
+                let leaf = single_leaf(child.leaf_extents()).ok_or(Error::Budget)?;
+                if let Some(lba) = leaf {
+                    if directory_budget == 0 {
+                        return Err(Error::Budget);
+                    }
+                    if self.path_range_overlaps(
+                        Extent {
+                            start: lba,
+                            end: lba + 1,
+                        },
+                        &extents[..claimed_count],
+                        index,
+                    ) {
+                        return Err(Error::BadReference);
+                    }
+                }
+                return Ok(ResolvedNode::Parent(ParentGrant {
+                    checkpoint: self.checkpoint,
+                    geometry: self.geometry,
+                    credentials,
+                    lba: location,
+                    metadata: child.metadata,
+                    leaf,
+                }));
+            }
             if !directory.searchable(credentials) {
                 return Err(Error::Denied);
             }

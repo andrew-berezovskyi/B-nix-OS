@@ -102,6 +102,14 @@ pub struct NamespaceRequest<'a> {
     pub change: Change<'a>,
 }
 
+/// Create an empty regular file under an existing canonical child parent.
+/// The new file ID and its ownership come solely from the mounted owner.
+pub struct NestedCreation<'a> {
+    pub parent: &'a str,
+    pub name: &'a str,
+    pub mode: u16,
+}
+
 pub struct WriteOptions<'a> {
     pub pinned: &'a [Extent],
     pub inventory_budget: u32,
@@ -568,6 +576,95 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         )
     }
 
+    /// Create an empty regular file in an existing child directory. Search
+    /// and write permission come from the canonical parent path and the
+    /// registered process. The parent must be empty or have one leaf block.
+    /// Ancestor directory leaves remain unchanged; the parent descriptor is
+    /// relocated under the stable inode ID in the one-page global index.
+    pub fn create_file_in(
+        &mut self,
+        id: NonZeroU64,
+        request: NestedCreation<'_>,
+        pinned: &[Extent],
+        lookup: LookupScratch<'_>,
+        scratch: namespace_edit::Scratch<'_>,
+        inventory_budget: u32,
+    ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+        self.check_healthy()?;
+        let depth = volume_read::validate_path(request.parent).ok_or(Error::InvalidPath)?;
+        if depth >= volume_read::MAX_PATH_DEPTH
+            || directory::validate_name(request.name).is_err()
+            || request
+                .parent
+                .len()
+                .checked_add(1)
+                .and_then(|len| len.checked_add(request.name.len()))
+                .is_none_or(|len| len > MAX_NAME)
+        {
+            return Err(Error::InvalidPath);
+        }
+        crate::inode::validate_mode(request.mode)
+            .map_err(|error| Error::Namespace(namespace_edit::Error::Inode(error)))?;
+        let process = self.process_index(id)?;
+        let credentials = self.processes[process].as_ref().unwrap().credentials;
+        let parent = {
+            let mut reader = self.reader(lookup.root)?;
+            reader
+                .open_parent_for_create(request.parent, credentials, lookup.path, lookup.limits)
+                .map_err(Error::Lookup)?
+        };
+        let processes = &self.processes;
+        let guard = |inode| {
+            for handle in processes
+                .iter()
+                .flatten()
+                .flat_map(|process| process.handles.iter().flatten())
+            {
+                if handle.inode == inode {
+                    return Err(namespace_edit::Error::InodeInUse(inode));
+                }
+                if handle
+                    .name()
+                    .strip_prefix(request.parent)
+                    .and_then(|suffix| suffix.strip_prefix('/'))
+                    == Some(request.name)
+                {
+                    return Err(namespace_edit::Error::Stale);
+                }
+            }
+            Ok(())
+        };
+        let result = namespace_edit::nested::create_file(
+            self.device,
+            namespace_edit::nested::NestedCreate {
+                checkpoint: self.checkpoint,
+                credentials,
+                parent: &parent,
+                name: request.name,
+                mode: request.mode,
+            },
+            pinned,
+            scratch,
+            inventory_budget,
+            guard,
+        );
+        match result {
+            Ok(namespace_edit::Outcome::Committed(commit))
+                if commit.checkpoint.volume == self.checkpoint.volume
+                    && self.checkpoint.generation.get().checked_add(1)
+                        == Some(commit.checkpoint.generation.get()) =>
+            {
+                self.checkpoint = commit.checkpoint;
+                Ok(namespace_edit::Outcome::Committed(commit))
+            }
+            Ok(_) => {
+                self.healthy = false;
+                Err(Error::RecoveryRequired)
+            }
+            Err(error) => self.namespace_failure(error),
+        }
+    }
+
     /// Remove a shallow regular file or an empty directory by name. The
     /// authorized current namespace resolves the target inode internally.
     /// Opening or reading the file is not necessary. A live dependent handle
@@ -714,30 +811,34 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                 self.healthy = false;
                 Err(Error::RecoveryRequired)
             }
-            Err(error) => {
-                // Routine refusal is retryable. A stale or inconclusive
-                // snapshot, transport failure or uncertain mutation requires
-                // closing the mount and recovering before any further I/O.
-                if matches!(
-                    error,
-                    namespace_edit::Error::Stale
-                        | namespace_edit::Error::Layout
-                        | namespace_edit::Error::Geometry
-                        | namespace_edit::Error::Recovery(_)
-                        | namespace_edit::Error::AlternateUnverified
-                        | namespace_edit::Error::RootChecksum
-                        | namespace_edit::Error::Inventory(_)
-                        | namespace_edit::Error::Read { .. }
-                        | namespace_edit::Error::ShortRead { .. }
-                        | namespace_edit::Error::UncertainWrite { .. }
-                        | namespace_edit::Error::UncertainShortWrite { .. }
-                        | namespace_edit::Error::Publish(_)
-                ) {
-                    self.healthy = false;
-                }
-                Err(Error::Namespace(error))
-            }
+            Err(error) => self.namespace_failure(error),
         }
+    }
+
+    fn namespace_failure(
+        &mut self,
+        error: namespace_edit::Error<D::Error>,
+    ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+        // Routine refusal is retryable. A stale or inconclusive snapshot,
+        // transport failure or uncertain mutation requires reopening.
+        if matches!(
+            error,
+            namespace_edit::Error::Stale
+                | namespace_edit::Error::Layout
+                | namespace_edit::Error::Geometry
+                | namespace_edit::Error::Recovery(_)
+                | namespace_edit::Error::AlternateUnverified
+                | namespace_edit::Error::RootChecksum
+                | namespace_edit::Error::Inventory(_)
+                | namespace_edit::Error::Read { .. }
+                | namespace_edit::Error::ShortRead { .. }
+                | namespace_edit::Error::UncertainWrite { .. }
+                | namespace_edit::Error::UncertainShortWrite { .. }
+                | namespace_edit::Error::Publish(_)
+        ) {
+            self.healthy = false;
+        }
+        Err(Error::Namespace(error))
     }
 
     pub fn seek(
