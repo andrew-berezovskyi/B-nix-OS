@@ -696,7 +696,7 @@ fn nested_create_parent_grant_denies_before_final_leaf_and_obeys_budget() {
     let mut inode = [0; LBS];
     let mut query = |credentials, directory_blocks| {
         reader.device.reads.clear();
-        let result = reader.open_parent_for_create(
+        let result = reader.open_parent_for_edit(
             "docs/notes",
             credentials,
             PathScratch {

@@ -1,28 +1,37 @@
 use super::*;
 use crate::volume_read::ParentGrant;
 
-pub(crate) struct NestedCreate<'a> {
+#[derive(Clone, Copy)]
+pub(crate) enum NestedChange {
+    Create { mode: u16 },
+    Unlink,
+}
+
+pub(crate) struct NestedEdit<'a> {
     pub checkpoint: Checkpoint,
     pub credentials: Credentials,
     pub parent: &'a ParentGrant,
     pub name: &'a str,
-    pub mode: u16,
+    pub change: NestedChange,
 }
 
-/// Create an empty file in the already-authorized existing child directory.
+/// Create or unlink a regular file in the already-authorized existing child.
 /// A one-page index permits relocating that child's descriptor without
 /// changing any ancestor directory leaf: references use stable inode IDs.
-/// All five new metadata blocks are reserved outside both complete trees.
-pub(crate) fn create_file<D: WritableBlockDevice>(
+/// Each replacement block is reserved outside both complete trees.
+pub(crate) fn edit_file<D: WritableBlockDevice>(
     device: &mut D,
-    request: NestedCreate<'_>,
+    request: NestedEdit<'_>,
     pinned: &[Extent],
     scratch: Scratch<'_>,
     inventory_budget: u32,
     guard: impl FnOnce(NonZeroU64) -> Result<(), Error<D::Error>>,
 ) -> Result<Outcome, Error<D::Error>> {
     directory::validate_name(request.name).map_err(|_| Error::BadName)?;
-    inode::validate_mode(request.mode).map_err(Error::Inode)?;
+    let creating = matches!(request.change, NestedChange::Create { .. });
+    if let NestedChange::Create { mode } = request.change {
+        inode::validate_mode(mode).map_err(Error::Inode)?;
+    }
 
     let geometry = device.geometry();
     let bytes = geometry.block_bytes() as usize;
@@ -68,32 +77,59 @@ pub(crate) fn create_file<D: WritableBlockDevice>(
         if leaf.owner() != parent.directory.inode {
             return Err(Error::Layout);
         }
-        if leaf.lookup(request.name).is_some() {
-            return Err(Error::Exists);
-        }
         Some(leaf)
     } else {
         None
     };
-    let inode = creation_inode(checkpoint.generation).ok_or(Error::IdentityExhausted)?;
-    guard(inode)?;
-    let entry = Entry {
-        inode,
-        kind: Kind::File,
-        name: request.name,
+    let (inode, keep_leaf) = match request.change {
+        NestedChange::Create { .. } => {
+            if old_leaf
+                .as_ref()
+                .is_some_and(|leaf| leaf.lookup(request.name).is_some())
+            {
+                return Err(Error::Exists);
+            }
+            let inode = creation_inode(checkpoint.generation).ok_or(Error::IdentityExhausted)?;
+            guard(inode)?;
+            let entry = Entry {
+                inode,
+                kind: Kind::File,
+                name: request.name,
+            };
+            if let Some(leaf) = old_leaf {
+                let earlier = leaf.entries().take_while(|old| old.name < entry.name);
+                let later = leaf.entries().skip_while(|old| old.name < entry.name);
+                directory::encode_entries(
+                    parent.directory.inode,
+                    earlier.chain(core::iter::once(entry)).chain(later),
+                    new_leaf,
+                )
+                .map_err(Error::Directory)?;
+            } else {
+                directory::encode(parent.directory.inode, &[entry], new_leaf)
+                    .map_err(Error::Directory)?;
+            }
+            (inode, true)
+        }
+        NestedChange::Unlink => {
+            let leaf = old_leaf.ok_or(Error::Missing)?;
+            let target = leaf.lookup(request.name).ok_or(Error::Missing)?;
+            if target.kind != Kind::File {
+                return Err(Error::NotFile);
+            }
+            guard(target.inode)?;
+            if checkpoint.generation.get() == u64::MAX {
+                return Err(Error::Publish(commit::Error::GenerationExhausted));
+            }
+            let remaining = leaf.entries().filter(|entry| entry.name != request.name);
+            let keep_leaf = remaining.clone().next().is_some();
+            if keep_leaf {
+                directory::encode_entries(parent.directory.inode, remaining, new_leaf)
+                    .map_err(Error::Directory)?;
+            }
+            (target.inode, keep_leaf)
+        }
     };
-    if let Some(leaf) = old_leaf {
-        let earlier = leaf.entries().take_while(|old| old.name < entry.name);
-        let later = leaf.entries().skip_while(|old| old.name < entry.name);
-        directory::encode_entries(
-            parent.directory.inode,
-            earlier.chain(core::iter::once(entry)).chain(later),
-            new_leaf,
-        )
-        .map_err(Error::Directory)?;
-    } else {
-        directory::encode(parent.directory.inode, &[entry], new_leaf).map_err(Error::Directory)?;
-    }
 
     let mut scan = |root, peer, claims| {
         inventory::scan_requiring_unused(
@@ -109,7 +145,7 @@ pub(crate) fn create_file<D: WritableBlockDevice>(
                 inode: index_sector,
             },
             inventory_budget,
-            Some(inode),
+            creating.then_some(inode),
         )
         .map(|summary| summary.extent_count)
         .map_err(|error| match error {
@@ -121,7 +157,7 @@ pub(crate) fn create_file<D: WritableBlockDevice>(
     let previous_count = scan(previous, checkpoint, scratch.previous_claims)?;
     let allocated = space::find_free(
         geometry,
-        NonZeroU64::new(5).unwrap(),
+        NonZeroU64::new(3 + u64::from(keep_leaf) + u64::from(creating)).unwrap(),
         &scratch.current_claims[..current_count],
         &scratch.previous_claims[..previous_count],
         pinned,
@@ -130,16 +166,16 @@ pub(crate) fn create_file<D: WritableBlockDevice>(
         space::Error::NoSpace => Error::Full,
         _ => Error::Space(error),
     })?;
-    let leaf_lba = allocated.start;
-    let parent_lba = allocated.start + 1;
-    let inode_lba = allocated.start + 2;
-    let new_index_lba = allocated.start + 3;
+    let leaf_lba = keep_leaf.then_some(allocated.start);
+    let parent_lba = allocated.start + u64::from(keep_leaf);
+    let inode_lba = parent_lba + 1;
+    let new_index_lba = allocated.end - 2;
     let root_lba = allocated.end - 1;
 
     read(device, index_lba, index_sector)?;
     let index = Index::parse(geometry, index_lba, index_sector).map_err(Error::Index)?;
     if index.lookup(parent.directory.inode) != Some(request.parent.lba())
-        || index.lookup(inode).is_some()
+        || index.lookup(inode).is_none() != creating
     {
         return Err(Error::Stale);
     }
@@ -153,43 +189,51 @@ pub(crate) fn create_file<D: WritableBlockDevice>(
             record
         }
     });
-    let earlier = relocated.clone().take_while(|record| record.inode < inode);
-    let later = relocated.skip_while(|record| record.inode < inode);
-    inode_index::encode_entries(
-        geometry,
-        new_index_lba,
-        earlier
-            .chain(core::iter::once(inode_index::Entry {
-                inode,
-                metadata_lba: inode_lba,
-            }))
-            .chain(later),
-        new_index,
-    )
-    .map_err(Error::Index)?;
+    match request.change {
+        NestedChange::Create { mode } => {
+            let earlier = relocated.clone().take_while(|record| record.inode < inode);
+            let later = relocated.skip_while(|record| record.inode < inode);
+            inode_index::encode_entries(
+                geometry,
+                new_index_lba,
+                earlier
+                    .chain(core::iter::once(inode_index::Entry {
+                        inode,
+                        metadata_lba: inode_lba,
+                    }))
+                    .chain(later),
+                new_index,
+            )
+            .map_err(Error::Index)?;
+            inode::encode(
+                geometry,
+                inode_lba,
+                inode::Metadata {
+                    inode,
+                    len_bytes: 0,
+                    uid: request.credentials.uid,
+                    gid: request.credentials.gid,
+                    mode,
+                },
+                &[],
+                index_sector,
+            )
+            .map_err(Error::Inode)?;
+        }
+        NestedChange::Unlink => {
+            inode_index::encode_entries(
+                geometry,
+                new_index_lba,
+                relocated.filter(|record| record.inode != inode),
+                new_index,
+            )
+            .map_err(Error::Index)?;
+        }
+    }
     verify_parent(device, geometry, request.parent, transfer)?;
-    inode::encode(
-        geometry,
-        inode_lba,
-        inode::Metadata {
-            inode,
-            len_bytes: 0,
-            uid: request.credentials.uid,
-            gid: request.credentials.gid,
-            mode: request.mode,
-        },
-        &[],
-        index_sector,
-    )
-    .map_err(Error::Inode)?;
-    child::encode(
-        geometry,
-        parent_lba,
-        parent,
-        &[one_block(leaf_lba)],
-        leaf_sector,
-    )
-    .map_err(Error::Child)?;
+    let leaves = leaf_lba.map(one_block);
+    child::encode(geometry, parent_lba, parent, leaves.as_slice(), leaf_sector)
+        .map_err(Error::Child)?;
     volume::encode(
         geometry,
         root_lba,
@@ -213,8 +257,12 @@ pub(crate) fn create_file<D: WritableBlockDevice>(
         return Err(Error::Stale);
     }
 
-    stage(device, geometry, inode_lba, index_sector)?;
-    stage(device, geometry, leaf_lba, new_leaf)?;
+    if creating {
+        stage(device, geometry, inode_lba, index_sector)?;
+    }
+    if let Some(lba) = leaf_lba {
+        stage(device, geometry, lba, new_leaf)?;
+    }
     stage(device, geometry, parent_lba, leaf_sector)?;
     stage(device, geometry, new_index_lba, new_index)?;
     commit::publish(device, root_lba, root_sector, transfer)

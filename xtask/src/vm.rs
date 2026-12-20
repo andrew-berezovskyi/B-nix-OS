@@ -54,6 +54,8 @@ pub enum Profile {
     StorageNestedReopenService,
     StorageNestedCreateService,
     StorageNestedCreateReopenService,
+    StorageNativeNestedService,
+    StorageNativeNestedReopenService,
     Boot,
     Fault(&'static str, u8),
     Memory,
@@ -240,6 +242,8 @@ impl Profile {
             Self::StorageNestedReopenService => "storage-nested-reopen-service",
             Self::StorageNestedCreateService => "storage-nested-create-service",
             Self::StorageNestedCreateReopenService => "storage-nested-create-reopen-service",
+            Self::StorageNativeNestedService => "storage-native-nested-service",
+            Self::StorageNativeNestedReopenService => "storage-native-nested-reopen-service",
             Self::Boot => "boot",
             Self::Fault(name, _) => name,
             Self::Memory => "memory",
@@ -416,6 +420,8 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             | Profile::StorageNestedReopenService
             | Profile::StorageNestedCreateService
             | Profile::StorageNestedCreateReopenService
+            | Profile::StorageNativeNestedService
+            | Profile::StorageNativeNestedReopenService
     ) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
     } else {
@@ -522,6 +528,16 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             "bnix-kernel/storage-service",
             "BNIX_STORAGE_SERVICE_PROFILE",
             "q35-rootfs-nested-create-reopen-v1",
+        )),
+        Profile::StorageNativeNestedService => Some((
+            "bnix-kernel/storage-write-service",
+            "BNIX_STORAGE_WRITE_SERVICE_PROFILE",
+            "q35-rootfs-native-nested-v1",
+        )),
+        Profile::StorageNativeNestedReopenService => Some((
+            "bnix-kernel/storage-service",
+            "BNIX_STORAGE_SERVICE_PROFILE",
+            "q35-rootfs-native-nested-reopen-v1",
         )),
         _ => None,
     } {

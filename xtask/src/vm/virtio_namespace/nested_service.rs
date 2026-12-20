@@ -17,6 +17,12 @@ use crate::vm::virtio_write::Disk;
 const LAST: u64 = 2047;
 const TAG: u8 = 0x3b;
 const CREATE_TAG: u8 = 0x3c;
+const GENERAL_TAG: u8 = 0x3d;
+pub(crate) const GENERAL_INITIAL_SHA256: &str =
+    "d2d4eacc1b48e50c995896a1b93289e70f156585402233968726c5d4cc5331e3";
+pub(crate) const GENERAL_PUBLISHED_SHA256: &str =
+    "6ff145a4f33015e669430881d9f26e35e26c8f2bb6570772e1fc9fe2d645f085";
+const CREATED: u64 = (1_u64 << 63) | 13;
 
 fn extent(start: u64, length: u64) -> Extent {
     Extent {
@@ -178,29 +184,25 @@ fn images() -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((original, committed))
 }
 
-fn creation_images() -> Result<(Vec<u8>, Vec<u8>)> {
-    let g = geometry(LAST);
-    let original = initial_image(g, CREATE_TAG)?;
-    let mut committed = original.clone();
-    let created = (1_u64 << 63) | 13;
+fn apply_creation(committed: &mut [u8], g: Geometry, tag: u8) -> Result {
     inode::encode(
         g,
         17,
-        file_metadata(created, 0o640, 0),
+        file_metadata(CREATED, 0o640, 0),
         &[],
-        sector(&mut committed, 17),
+        sector(committed, 17),
     )
     .map_err(|error| format!("nested creation inode: {error:?}"))?;
     leaf(
-        &mut committed,
+        committed,
         15,
         3,
         &[
-            record("created", created, Kind::File),
+            record("created", CREATED, Kind::File),
             record("report", 4, Kind::File),
         ],
     )?;
-    child_descriptor(&mut committed, g, 16, directory_identity(3, 0o700), 2, 15)?;
+    child_descriptor(committed, g, 16, directory_identity(3, 0o700), 2, 15)?;
     inode_index::encode(
         g,
         18,
@@ -209,13 +211,78 @@ fn creation_images() -> Result<(Vec<u8>, Vec<u8>)> {
             reference(3, 16),
             reference(4, 10),
             reference(5, 13),
-            reference(created, 17),
+            reference(CREATED, 17),
         ],
-        sector(&mut committed, 18),
+        sector(committed, 18),
     )
     .map_err(|error| format!("nested creation index: {error:?}"))?;
-    root(&mut committed, g, 19, 18)?;
-    checkpoint(&mut committed, g, guid(CREATE_TAG, 3), 0, 13, 19)?;
+    root(committed, g, 19, 18)?;
+    checkpoint(committed, g, guid(tag, 3), 0, 13, 19)?;
+    Ok(())
+}
+
+fn creation_images() -> Result<(Vec<u8>, Vec<u8>)> {
+    let g = geometry(LAST);
+    let original = initial_image(g, CREATE_TAG)?;
+    let mut committed = original.clone();
+    apply_creation(&mut committed, g, CREATE_TAG)?;
+    Ok((original, committed))
+}
+
+// Independently encode the known three publication trace. No production
+// allocation or namespace planner participates in this whole-image oracle.
+fn general_images() -> Result<(Vec<u8>, Vec<u8>)> {
+    let g = geometry(LAST);
+    let mut original = initial_image(g, GENERAL_TAG)?;
+    let mut committed = original.clone();
+    apply_creation(&mut committed, g, GENERAL_TAG)?;
+
+    for (source, target) in [(11, 20), (12, 21)] {
+        let mut data = [0; super::SECTOR];
+        data.copy_from_slice(sector(&mut original, source));
+        sector(&mut committed, target).copy_from_slice(&data);
+    }
+    sector(&mut committed, 20)[510..].copy_from_slice(b"ne");
+    sector(&mut committed, 21)[..4].copy_from_slice(b"sted");
+    file(
+        &mut committed,
+        g,
+        22,
+        file_metadata(4, 0o660, 600),
+        extent(20, 2),
+    )?;
+    inode_index::encode(
+        g,
+        23,
+        &[
+            reference(2, 6),
+            reference(3, 16),
+            reference(4, 22),
+            reference(5, 13),
+            reference(CREATED, 17),
+        ],
+        sector(&mut committed, 23),
+    )
+    .map_err(|error| format!("nested general write index: {error:?}"))?;
+    root(&mut committed, g, 24, 23)?;
+    checkpoint(&mut committed, g, guid(GENERAL_TAG, 3), 1, 14, 24)?;
+
+    leaf(&mut committed, 25, 3, &[record("report", 4, Kind::File)])?;
+    child_descriptor(&mut committed, g, 26, directory_identity(3, 0o700), 2, 25)?;
+    inode_index::encode(
+        g,
+        27,
+        &[
+            reference(2, 6),
+            reference(3, 26),
+            reference(4, 22),
+            reference(5, 13),
+        ],
+        sector(&mut committed, 27),
+    )
+    .map_err(|error| format!("nested general unlink index: {error:?}"))?;
+    root(&mut committed, g, 28, 27)?;
+    checkpoint(&mut committed, g, guid(GENERAL_TAG, 3), 0, 15, 28)?;
     Ok((original, committed))
 }
 
@@ -229,4 +296,36 @@ pub(crate) fn create_nested_file_disk(output: &Path, refusal: bool) -> Result<Di
     let (original, committed) = creation_images()?;
     let expected = if refusal { original.clone() } else { committed };
     Disk::create_with_images(output, &original, expected)
+}
+
+pub(crate) fn create_general_disk(output: &Path, refusal: bool) -> Result<Disk> {
+    let (original, committed) = general_images()?;
+    let expected = if refusal { original.clone() } else { committed };
+    Disk::create_with_images(output, &original, expected)
+}
+
+#[cfg(test)]
+#[test]
+fn general_oracle_matches_independent_exact_image_hashes() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    let (initial, committed) = general_images().unwrap();
+    for (image, expected) in [
+        (&initial, GENERAL_INITIAL_SHA256),
+        (&committed, GENERAL_PUBLISHED_SHA256),
+    ] {
+        let mut child = Command::new("sha256sum")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(image).unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success());
+        let digest = String::from_utf8(result.stdout).unwrap();
+        assert_eq!(digest.split_whitespace().next(), Some(expected));
+    }
 }

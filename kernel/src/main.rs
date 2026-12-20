@@ -140,7 +140,9 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
                         |device, tables, frames| {
                             let identity = device.volume_id();
                             use process::native_mount::WriteMode;
-                            let mode = if device.nested_create_profile() {
+                            let mode = if device.nested_general_profile() {
+                                WriteMode::NestedGeneral
+                            } else if device.nested_create_profile() {
                                 WriteMode::NestedCreate
                             } else if device.nested_profile() {
                                 WriteMode::Nested

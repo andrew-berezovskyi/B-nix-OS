@@ -324,7 +324,7 @@ fn published_sector(
             .map_err(|_| "nested-create-index-encoding"),
             _ => Err("nested-create-publication-lba"),
         },
-        Scope::General => Err("nested-scope"),
+        Scope::General | Scope::NestedGeneral => Err("nested-scope"),
     }
 }
 
@@ -341,6 +341,67 @@ fn verify_sector(
         || &actual != expected
     {
         return Err("nested-fixture-sector");
+    }
+    Ok(())
+}
+
+/// In the dynamic nested fixture, only files beneath the existing notes
+/// directory may change. The initial ancestor and sibling bytes and their
+/// indexed identities stay precise through prospective and recovered scans.
+pub(super) fn verify_general_tree(
+    device: &mut impl BlockDevice,
+    root_leaf: u64,
+    index_lba: u64,
+) -> Result<(), &'static str> {
+    if root_leaf != 4 {
+        return Err("native-nested-root-leaf");
+    }
+    let geometry = device.geometry();
+    let mut index_sector = [0; BYTES];
+    if device
+        .read_blocks(index_lba..index_lba + 1, &mut index_sector)
+        .map_err(|_| "native-nested-index-read")?
+        != BYTES
+    {
+        return Err("native-nested-index-short");
+    }
+    let selected = inode_index::Index::parse(geometry, index_lba, &index_sector)
+        .map_err(|_| "native-nested-index")?;
+    if selected.lookup(DOCS) != Some(6) || selected.lookup(SIBLING) != Some(13) {
+        return Err("native-nested-fixed-index");
+    }
+    let notes_lba = selected
+        .lookup(NOTES)
+        .ok_or("native-nested-notes-missing")?;
+    let mut expected = [0; BYTES];
+    for lba in [4, 6, 7, 13, 14] {
+        initial_sector(geometry, Scope::NestedGeneral, lba, &mut expected)?;
+        verify_sector(device, lba, &expected)?;
+    }
+    if device
+        .read_blocks(notes_lba..notes_lba + 1, &mut expected)
+        .map_err(|_| "native-nested-notes-read")?
+        != BYTES
+    {
+        return Err("native-nested-notes-short");
+    }
+    let notes = volume::child::Child::parse(geometry, notes_lba, &expected)
+        .map_err(|_| "native-nested-notes-descriptor")?;
+    if notes.metadata.directory
+        != (volume::RootDirectory {
+            inode: NOTES,
+            mode: 0o700,
+            ..OWNER
+        })
+        || notes.metadata.parent != DOCS
+    {
+        return Err("native-nested-notes-identity");
+    }
+    let mut leaves = notes.leaf_extents();
+    if let Some(leaf) = leaves.next() {
+        if leaf.end - leaf.start != 1 || leaves.next().is_some() {
+            return Err("native-nested-notes-leaf-shape");
+        }
     }
     Ok(())
 }
@@ -393,7 +454,7 @@ pub(super) fn authorize_write(
         (writes @ 0..=4, 0, 0) => match scope {
             Scope::Nested => 15 + writes,
             Scope::NestedCreate => [17, 15, 16, 18, 19][writes as usize],
-            Scope::General => return Err("nested-scope"),
+            Scope::General | Scope::NestedGeneral => return Err("nested-scope"),
         },
         (5, 1, 0) => 0,
         _ => return Err("nested-write-order"),

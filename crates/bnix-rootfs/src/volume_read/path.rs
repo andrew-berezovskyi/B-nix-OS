@@ -261,7 +261,7 @@ impl<D: BlockDevice> Reader<'_, '_, D> {
         }
     }
 
-    pub(crate) fn open_parent_for_create(
+    pub(crate) fn open_parent_for_edit(
         &mut self,
         parent: &str,
         credentials: Credentials,
