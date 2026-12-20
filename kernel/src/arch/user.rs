@@ -5,7 +5,13 @@ use core::arch::{asm, global_asm};
 use core::mem::size_of;
 use core::ptr::addr_of;
 
-global_asm!(include_str!("user.S"), vm_gate = const cfg!(feature = "vm-test") as u8);
+global_asm!(
+    include_str!("user.S"),
+    vm_gate = const cfg!(feature = "vm-test") as u8,
+    host_sp = const super::syscall_entry::SUPERVISOR_SP,
+    scheduled_frame = const super::syscall_entry::SCHEDULED_FRAME,
+    scheduled_extended = const super::syscall_entry::SCHEDULED_EXTENDED,
+);
 
 pub(crate) const USER_CS: u64 = 0x23;
 pub(crate) const USER_SS: u64 = 0x1b;

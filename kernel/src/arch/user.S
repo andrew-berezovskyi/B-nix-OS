@@ -1,12 +1,5 @@
-/* Single-BSP IRETQ entry and return to the suspended kernel caller. */
-.section .bss
-.balign 8
-.Luser_host_rsp:
-    .quad 0
-.Lscheduled_frame:
-    .quad 0
-.Lscheduled_extended:
-    .quad 0
+/* IRETQ entry and return through the authorized CPU's protected scratch.
+   Ordinary CPL3 admission remains BSP-only. */
 
 .if {vm_gate}
 /* The fresh FXSAVE64 image starts with masked exceptions and empty x87 tags.
@@ -45,7 +38,19 @@
     /* Save the aligned FXSAVE64 area and both visible selectors/hidden bases
        on the kernel stack. Only the transition itself uses FP or TLS state. */
     sub rsp, 536
-    mov [rip + .Luser_host_rsp], rsp
+    /* A user continuation must not replace any live owner. Select the same
+       protected CPU scratch used by the native SYSCALL entry, with IF off. */
+    swapgs
+    lfence
+    cmp qword ptr gs:[{host_sp}], 0
+    jne .Linvalid_alternate_gs
+    cmp qword ptr gs:[{scheduled_frame}], 0
+    jne .Linvalid_alternate_gs
+    cmp qword ptr gs:[{scheduled_extended}], 0
+    jne .Linvalid_alternate_gs
+    mov gs:[{host_sp}], rsp
+    swapgs
+    lfence
     mov r12, rdi
     mov r13, rsi
     mov r14, rdx
@@ -115,11 +120,18 @@ bnix_user_gate:
 
 .global bnix_resume_user_host
 bnix_resume_user_host:
-    /* An exit or terminal fault abandons the trap stack and resumes the BSP. */
-    mov rsp, [rip + .Luser_host_rsp]
-    mov qword ptr [rip + .Luser_host_rsp], 0
-    mov qword ptr [rip + .Lscheduled_frame], 0
-    mov qword ptr [rip + .Lscheduled_extended], 0
+    /* The terminal path restores the authorized CPU's suspended caller.
+       The CPU-local scratch is reachable only through its alternate GS. */
+    swapgs
+    lfence
+    cmp qword ptr gs:[{host_sp}], 0
+    je .Linvalid_alternate_gs
+    mov rsp, gs:[{host_sp}]
+    mov qword ptr gs:[{host_sp}], 0
+    mov qword ptr gs:[{scheduled_frame}], 0
+    mov qword ptr gs:[{scheduled_extended}], 0
+    swapgs
+    lfence
     mov ax, 0x10
     mov ss, ax
     mov ds, ax
@@ -143,8 +155,12 @@ bnix_resume_user_host:
 bnix_enter_scheduled:
     /* The owner retains these aligned supervisor objects until this slice returns. */
     save_host_context
-    mov [rip + .Lscheduled_frame], r12
-    mov [rip + .Lscheduled_extended], r13
+    swapgs
+    lfence
+    mov gs:[{scheduled_frame}], r12
+    mov gs:[{scheduled_extended}], r13
+    swapgs
+    lfence
     fninit
     fxrstor64 [r13]
     mov fs, word ptr [r13 + 528]
@@ -186,21 +202,33 @@ bnix_suspend_syscall:
     jmp bnix_resume_user_host
 
 .Lsave_scheduled_context:
-    /* IRQ and syscall suspension both require an active owner. */
-    cmp qword ptr [rip + .Lscheduled_frame], 0
-    je .Lpreemption_without_owner
-    cmp qword ptr [rip + .Lscheduled_extended], 0
-    je .Lpreemption_without_owner
-    mov r13, [rip + .Lscheduled_extended]
+    /* IRQ and syscall suspension both require an active local owner.
+       The saved pointer fields are supervisor-owned. Restore the visible
+       task GS before observing its selector/base or saving user state. */
+    swapgs
+    lfence
+    cmp qword ptr gs:[{host_sp}], 0
+    je .Linvalid_alternate_gs
+    mov rdi, gs:[{scheduled_frame}]
+    mov r13, gs:[{scheduled_extended}]
+    swapgs
+    lfence
+    test rdi, rdi
+    jz .Lpreemption_without_owner
+    test r13, r13
+    jz .Lpreemption_without_owner
     fxsave64 [r13]
     mov word ptr [r13 + 528], fs
     mov word ptr [r13 + 530], gs
     save_base 0xc0000100, 512, r13
     save_base 0xc0000101, 520, r13
-    mov rdi, [rip + .Lscheduled_frame]
     lea rsi, [rsp + 8]
     mov ecx, 20
     rep movsq
     ret
+.Linvalid_alternate_gs:
+    /* Leave the supervisor fault path in its established live-GS state. */
+    swapgs
+    lfence
 .Lpreemption_without_owner:
     ud2
