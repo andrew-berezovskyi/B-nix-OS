@@ -37,6 +37,10 @@ pub(super) enum Request {
         bytes: [u8; MAX_FILE_WRITE_BYTES],
         length: usize,
     },
+    Rename {
+        slot: usize,
+        destination: spawn_input::SpawnInput,
+    },
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -84,6 +88,10 @@ pub(super) fn capture(space: &AddressSpace<'_>, frame: &Frame) -> Result<Request
             Ok(Request::Seek { slot, position })
         }
         syscall::FILE_CLOSE => Ok(Request::Close(slot)),
+        syscall::FILE_RENAME => {
+            let destination = spawn_input::capture(space, frame.rsi, frame.rdx, 0, 0)?;
+            Ok(Request::Rename { slot, destination })
+        }
         syscall::FILE_WRITE if frame.rdx <= MAX_FILE_WRITE_BYTES as u64 => {
             let length = frame.rdx as usize;
             let mut bytes = [0; MAX_FILE_WRITE_BYTES];
@@ -129,6 +137,12 @@ pub(super) trait FileOperations {
     /// On uncertainty, the owner must refuse further mutations until recovery.
     fn write(&mut self, _slot: usize, _input: &[u8]) -> Result<usize, i64> {
         Err(BAD_HANDLE)
+    }
+    /// Rename requires a live descriptor and permission on its parent
+    /// directory, independently of the descriptor's read/write access.
+    fn rename(&mut self, slot: usize, _destination: &str) -> Result<(), i64> {
+        self.seek(slot, Seek::Current(0))?;
+        Err(READ_ONLY_FS)
     }
 }
 
@@ -219,6 +233,7 @@ fn execute(
             })
         }
         Request::Close(slot) => files.close(slot).map(|()| 0),
+        Request::Rename { slot, destination } => files.rename(slot, destination.path()).map(|()| 0),
         Request::Write {
             slot,
             bytes,

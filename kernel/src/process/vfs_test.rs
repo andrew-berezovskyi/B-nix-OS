@@ -1,5 +1,6 @@
 //! Two native workers exercise independently owned archive descriptors.
 use super::{
+    native_files::{ArchiveFiles, FileOperations, Files, READ_ONLY_FS},
     native_scheduler::{
         Task,
         processes::{Event, Processes},
@@ -61,6 +62,26 @@ pub(crate) fn run<'kernel>(
     archive: &Archive<'kernel>,
 ) {
     assert_eq!(archive.file("/etc/motd"), Some(MOTD));
+    // An immutable archive still validates the same live descriptor and must
+    // preserve its cursor when rename is refused. This is independent of the
+    // existing two-process Ring 3 VFS event counts below.
+    let mut descriptors = Files::new();
+    let mut files = ArchiveFiles {
+        table: &mut descriptors,
+        archive,
+    };
+    let descriptor = files.open("/etc/motd").unwrap();
+    assert_eq!(files.seek(descriptor, bnix_vfs::Seek::Absolute(2)), Ok(2));
+    assert_eq!(
+        files.rename(descriptor, "/mnt/rootfs/motd"),
+        Err(READ_ONLY_FS)
+    );
+    assert_eq!(files.seek(descriptor, bnix_vfs::Seek::Current(0)), Ok(2));
+    files.close(descriptor).unwrap();
+    assert_eq!(
+        files.rename(descriptor, "/mnt/rootfs/motd"),
+        Err(BAD_HANDLE)
+    );
     let baseline = frames.available();
     let mut processes = Processes::<CAPACITY>::new(task(tables, frames));
     let first = processes.spawn(INIT, task(tables, frames), frames).unwrap();

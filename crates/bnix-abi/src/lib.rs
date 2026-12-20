@@ -32,4 +32,5 @@ pub mod syscall {
     pub const FILE_SEEK: u64 = 10;
     pub const FILE_CLOSE: u64 = 11;
     pub const FILE_WRITE: u64 = 12;
+    pub const FILE_RENAME: u64 = 13;
 }

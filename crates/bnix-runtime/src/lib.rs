@@ -103,6 +103,35 @@ impl ReadOnlyFile {
     pub fn seek(&mut self, position: SeekFrom) -> Result<u64, ProcessError> {
         seek_file(self.0, position)
     }
+
+    /// Rename this descriptor's persistent file using the caller's parent
+    /// directory permissions. The descriptor's contents, rights and cursor
+    /// are unaffected. An immutable provider returns its normal error.
+    pub fn rename(&self, destination: &str) -> Result<(), ProcessError> {
+        rename_file(self.0, destination)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn rename_file(descriptor: u64, destination: &str) -> Result<(), ProcessError> {
+    let result: i64;
+    // SAFETY: The destination remains immutably borrowed for this native
+    // syscall. The kernel captures it before parking the issuing owner.
+    unsafe {
+        asm!("syscall", inlateout("rax") bnix_abi::syscall::FILE_RENAME => result,
+            in("rdi") descriptor, in("rsi") destination.as_ptr(), in("rdx") destination.len(),
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    decode_rename(result)
+}
+
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+fn decode_rename(result: i64) -> Result<(), ProcessError> {
+    match result {
+        0 => Ok(()),
+        ..0 => Err(ProcessError::Kernel(result)),
+        _ => Err(ProcessError::InvalidResult),
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -166,6 +195,13 @@ impl WritableFile {
 
     pub fn seek(&mut self, position: SeekFrom) -> Result<u64, ProcessError> {
         seek_file(self.0, position)
+    }
+
+    /// Rename this descriptor's persistent file using the caller's parent
+    /// directory permissions. The descriptor's contents, rights and cursor
+    /// are unaffected. An immutable provider returns its normal error.
+    pub fn rename(&self, destination: &str) -> Result<(), ProcessError> {
+        rename_file(self.0, destination)
     }
 }
 
@@ -347,6 +383,17 @@ mod tests {
     use self::std::vec::Vec;
 
     use super::*;
+
+    #[test]
+    fn rename_accepts_only_zero_success_and_preserves_kernel_errors() {
+        assert_eq!(decode_rename(0), Ok(()));
+        for error in [-9, -13, -14, -17, -18, -22, -30, -116] {
+            assert_eq!(decode_rename(error), Err(ProcessError::Kernel(error)));
+        }
+        for invalid in [1, i64::MAX] {
+            assert_eq!(decode_rename(invalid), Err(ProcessError::InvalidResult));
+        }
+    }
 
     #[test]
     fn decodes_only_defined_wait_results() {
