@@ -192,6 +192,10 @@ pub(super) fn run_bsp(
         third_state,
         |third_job| {
             apic::with_bsp_lapic(boot, |device| {
+                // The earlier AP exhausted its twice-authorized scope, and the
+                // selected AP must reject a replay before its third real wake.
+                assert!(ap_wake::send_generation(device, second_lapic, 3).is_err());
+                assert!(ap_wake::send_generation(device, first_lapic, 2).is_err());
                 ap_wake::send_generation(device, first_lapic, 3)
                     .expect("reused AP first wake failed");
                 let third_token = first.parked_token(third_job);
@@ -229,7 +233,7 @@ pub(super) fn run_bsp(
     assert!(paging::interrupts_disabled());
     let cpus = boot.cpus().len();
     serial::line(format_args!(
-        "BNIX_AP_DEFERRED_MULTI_OK cpus={cpus} aps=2 jobs=3 parked=3 overlap=2 scopes=2 serviced=2 cancelled=1 resumed=2 cross=2 stale=1 reaped=3 generations=6 frames=recovered irq=masked"
+        "BNIX_AP_DEFERRED_MULTI_OK cpus={cpus} aps=2 jobs=3 parked=3 overlap=2 scopes=2 serviced=2 cancelled=1 resumed=2 cross=2 stale=1 wake_denied=2 reaped=3 generations=6 frames=recovered irq=masked"
     ));
     Ok(())
 }

@@ -12,6 +12,7 @@ pub(crate) const ENABLED: bool = match option_env!("BNIX_AP_WAKE_TEST") {
     None => false,
 };
 pub(super) const ROUNDS: u8 = 2;
+const MAX_ROUNDS: u8 = 4;
 const FAILED: u8 = u8::MAX;
 const WAIT_SPINS: usize = 20_000_000;
 const REQUEST_SPINS: usize = 250_000_000;
@@ -20,6 +21,7 @@ struct Mailbox {
     payload: AtomicU64,
     top: AtomicU64,
     bytes: AtomicU64,
+    rounds: AtomicU8,
     published: AtomicU8,
     armed: AtomicU8,
     sent: AtomicU8,
@@ -33,6 +35,7 @@ impl Mailbox {
             payload: AtomicU64::new(0),
             top: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
+            rounds: AtomicU8::new(0),
             published: AtomicU8::new(0),
             armed: AtomicU8::new(0),
             sent: AtomicU8::new(0),
@@ -117,6 +120,13 @@ pub(super) fn send_generation_armed(
     during: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let mailbox = &MAIL[id as usize];
+    if !(1..=MAX_ROUNDS).contains(&generation)
+        || mailbox.published.load(Ordering::Acquire) != generation - 1
+        || mailbox.ack.load(Ordering::Acquire) != generation - 1
+        || (generation > 1 && mailbox.rounds.load(Ordering::Acquire) < generation)
+    {
+        return Err("AP wake generation is stale or unauthorized");
+    }
     mailbox
         .payload
         .store(payload(id, generation), Ordering::Relaxed);
@@ -152,7 +162,9 @@ pub(super) fn run_jobs_armed(
     job: impl FnMut(u8) -> Result<(), &'static str>,
 ) {
     let mailbox = &MAIL[id as usize];
-    if run_generations(id, mailbox, stack_top, stack_bytes, rounds, arm, job).is_err() {
+    let result = run_generations(id, mailbox, stack_top, stack_bytes, rounds, arm, job);
+    mailbox.rounds.store(0, Ordering::Release);
+    if result.is_err() {
         mailbox.armed.store(FAILED, Ordering::Release);
         mailbox.ack.store(FAILED, Ordering::Release);
     }
@@ -168,11 +180,17 @@ fn run_generations(
     mut job: impl FnMut(u8) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let lapic = apic::local_ap(id)?;
-    if !apic::prepare_ap(&lapic) || !paging::interrupts_disabled() {
+    if !(1..=MAX_ROUNDS).contains(&rounds)
+        || !apic::prepare_ap(&lapic)
+        || !paging::interrupts_disabled()
+    {
         return Err("AP wake cannot establish isolated interrupt ownership");
     }
     mailbox.top.store(top, Ordering::Relaxed);
     mailbox.bytes.store(bytes, Ordering::Relaxed);
+    // The checked AP authorizes only this finite dispatch scope. Every
+    // armed generation release publishes this immutable bound to its gate.
+    mailbox.rounds.store(rounds, Ordering::Release);
     for generation in 1..=rounds {
         wait(&mailbox.published, generation, REQUEST_SPINS)?;
         arm(generation)?;
@@ -238,7 +256,7 @@ extern "C" fn bnix_ap_wake_interrupt(frame: *const HardwareFrame) {
     let generation = mailbox.armed.load(Ordering::Acquire);
     if completed
         && on_stack
-        && (1..=ROUNDS).contains(&generation)
+        && (1..=mailbox.rounds.load(Ordering::Relaxed)).contains(&generation)
         && mailbox.interrupt.load(Ordering::Relaxed) == generation - 1
         && paging::interrupts_disabled()
     {
