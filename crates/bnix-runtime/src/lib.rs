@@ -376,6 +376,23 @@ pub fn spawn(path: &[u8], arguments: &[&[u8]]) -> Result<u64, ProcessError> {
     }
 }
 
+/// Suspend the calling process for 1 to MAX_SLEEP_TICKS serviced BSP
+/// scheduler PIT ticks. This interval is not a wall-clock duration.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn sleep_ticks(ticks: u64) -> Result<(), ProcessError> {
+    let result: i64;
+    // SAFETY: The call takes a scalar delay and preserves the user stack.
+    unsafe {
+        asm!("syscall", inlateout("rax") bnix_abi::syscall::SLEEP_TICKS => result,
+            in("rdi") ticks, lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    match result {
+        0 => Ok(()),
+        ..0 => Err(ProcessError::Kernel(result)),
+        _ => Err(ProcessError::InvalidResult),
+    }
+}
+
 /// Wait for and reap one child of the calling process.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn wait(pid: u64) -> Result<ChildStatus, ProcessError> {

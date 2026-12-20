@@ -370,6 +370,22 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                     None => BAD_ARGUMENT,
                 }
             }
+            #[cfg(not(feature = "vm-test"))]
+            bnix_abi::syscall::SLEEP_TICKS if context.preemptible => {
+                match (1..=bnix_abi::MAX_SLEEP_TICKS)
+                    .contains(&frame.rdi)
+                    .then(|| arch::timer::scheduled_ticks().checked_add(frame.rdi))
+                    .flatten()
+                {
+                    Some(deadline) => {
+                        context.blocking.set(Some(Blocking::Sleep(deadline)));
+                        frame.rax = 0;
+                        frame.enable_preemptible_return();
+                        return Disposition::Park;
+                    }
+                    None => BAD_ARGUMENT,
+                }
+            }
             WAIT if context.preemptible
                 && (cfg!(not(feature = "vm-test"))
                     || option_env!("BNIX_WAIT_TEST") == Some("1")
@@ -676,22 +692,13 @@ fn boot_init_inner<'kernel>(
 }
 
 enum Blocking {
-    #[cfg(feature = "vm-test")]
     Sleep(u64),
-    Wait {
-        child: u64,
-    },
+    Wait { child: u64 },
     Read(ConsoleRead),
     File(native_files::Request),
     Spawn(spawn_input::SpawnInput),
-    Send {
-        peer: u64,
-        message: IpcMessage,
-    },
-    Receive {
-        peer: u64,
-        target: IpcReceive,
-    },
+    Send { peer: u64, message: IpcMessage },
+    Receive { peer: u64, target: IpcReceive },
 }
 
 enum Slice {
