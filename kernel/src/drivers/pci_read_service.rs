@@ -20,7 +20,7 @@ use core::{
 use super::{
     BYTES, ReadBus,
     blocks::{GptScratch, NativeBlocks},
-    storage_fixture::{self, ReadProfile},
+    storage_fixture::{self, CreationFixture, ReadProfile},
 };
 
 use crate::memory::paging::Tables;
@@ -86,9 +86,9 @@ fn prepare_mount<'device, 'root, D: BlockDevice>(
         guid(3),
         root,
         inventory::Scratch {
-            nodes: &mut [inventory::Node::default(); 1],
-            jobs: &mut [],
-            claims: &mut [EMPTY_EXTENT; 8],
+            nodes: &mut [inventory::Node::default(); 2],
+            jobs: &mut [inventory::DirectoryJob::default(); 1],
+            claims: &mut [EMPTY_EXTENT; 12],
             root: &mut [0; BYTES],
             leaf: &mut [0; BYTES],
             inode: &mut [0; BYTES],
@@ -145,6 +145,7 @@ pub(super) fn mount_and_read<T>(
         ReadProfile::RangeReopen => (0, 13, 18, 12, 8),
         ReadProfile::RenameReopen => (0, 13, 15, 12, 8),
         ReadProfile::UnlinkReopen => (0, 13, 16, 12, 8),
+        ReadProfile::CreateReopen | ReadProfile::MkdirReopen => (0, 13, 17, 12, 8),
     };
     let previous = state.other.map_err(|_| "checkpoint-identity")?;
     if state.slot != slot
@@ -190,6 +191,11 @@ pub(super) fn mount_and_read<T>(
             .map_err(|_| "unlink-predecessor-bytes")?;
         storage_fixture::verify_unlink_publication(&mut partition)?;
     }
+    if let Some(fixture) = profile.creation() {
+        storage_fixture::verify_predecessors(&mut partition)
+            .map_err(|_| "creation-predecessor-bytes")?;
+        storage_fixture::verify_creation_publication(&mut partition, fixture)?;
+    }
     let name = if profile == ReadProfile::RenameReopen {
         "renamed"
     } else {
@@ -199,13 +205,16 @@ pub(super) fn mount_and_read<T>(
     let mut mount_owner = prepare_mount(&mut partition, &mut root)?;
     let mounted = &mut mount_owner[0];
     let summary = mounted.summary();
-    let (files, bytes, owned_blocks) = if profile == ReadProfile::UnlinkReopen {
-        (0, 0, 6)
+    let (directories, files, bytes, owned_blocks) = if profile == ReadProfile::UnlinkReopen {
+        (1, 0, 0, 6)
+    } else if let Some(fixture) = profile.creation() {
+        let (directories, files) = fixture.counts();
+        (directories, files, 600, 10)
     } else {
-        (1, 600, 9)
+        (1, 1, 600, 9)
     };
     if mounted.checkpoint() != state.checkpoint
-        || summary.directories != 1
+        || summary.directories != directories
         || summary.files != files
         || summary.file_bytes != bytes
         || summary.owned_blocks != owned_blocks
@@ -233,7 +242,7 @@ pub(super) fn mount_and_read<T>(
             name,
             open_scratch(
                 &mut [EMPTY_EXTENT; 1],
-                &mut [None; 1],
+                &mut [None; 2],
                 &mut [0; BYTES],
                 &mut [0; BYTES]
             ),
@@ -252,7 +261,7 @@ pub(super) fn mount_and_read<T>(
                 "report",
                 open_scratch(
                     &mut [EMPTY_EXTENT; 1],
-                    &mut [None; 1],
+                    &mut [None; 2],
                     &mut [0; BYTES],
                     &mut [0; BYTES]
                 ),
@@ -272,7 +281,7 @@ pub(super) fn mount_and_read<T>(
                 "report",
                 open_scratch(
                     &mut [EMPTY_EXTENT; 1],
-                    &mut [None; 1],
+                    &mut [None; 2],
                     &mut [0; BYTES],
                     &mut [0; BYTES]
                 ),
@@ -289,7 +298,7 @@ pub(super) fn mount_and_read<T>(
             name,
             open_scratch(
                 &mut [EMPTY_EXTENT; 1],
-                &mut [None; 1],
+                &mut [None; 2],
                 &mut [0; BYTES],
                 &mut [0; BYTES],
             ),
@@ -342,6 +351,9 @@ pub(super) fn mount_and_read<T>(
     {
         return Err("file-eof");
     }
+    if let Some(fixture) = profile.creation() {
+        verify_created_mounted(mounted, owner, fixture)?;
+    }
     mounted.remove(owner).map_err(|_| "caller-removal")?;
     if !matches!(
         mounted.seek(owner, descriptor, Seek::Current(0)),
@@ -350,4 +362,63 @@ pub(super) fn mount_and_read<T>(
         return Err("caller-retirement");
     }
     operation(mounted, tables, frames)
+}
+
+// Keep the small new-entry lookup/EOF scratch outside the active native
+// callback's stack frame, just like the heap-owned mounted inventory.
+#[inline(never)]
+fn verify_created_mounted<D: BlockDevice>(
+    mounted: &mut MountedVolume<'_, '_, D, 8, 8>,
+    owner: NonZeroU64,
+    fixture: CreationFixture,
+) -> Result<(), &'static str> {
+    let mut open = |name| {
+        mounted.open(
+            owner,
+            name,
+            open_scratch(
+                &mut [EMPTY_EXTENT; 2],
+                &mut [None; 2],
+                &mut [0; BYTES],
+                &mut [0; BYTES],
+            ),
+            limits(),
+        )
+    };
+    if fixture == CreationFixture::Directory {
+        if !matches!(
+            open(fixture.name()),
+            Err(Error::Lookup(volume_read::Error::NotFile))
+        ) || !matches!(
+            open("folder/missing"),
+            Err(Error::Lookup(volume_read::Error::Missing))
+        ) {
+            return Err("creation-entry-visibility");
+        }
+        return Ok(());
+    }
+    let descriptor = open(fixture.name()).map_err(|_| "created-file-open")?;
+    let mut eof = [0x23];
+    if mounted
+        .read(
+            owner,
+            descriptor,
+            &mut eof,
+            ReadScratch {
+                inode: &mut [0; BYTES],
+                sector: &mut [0; BYTES],
+                limit: NonZeroU32::MIN,
+            },
+        )
+        .ok()
+        != Some(0)
+        || eof != [0x23]
+        || mounted.seek(owner, descriptor, Seek::Current(0)).ok() != Some(0)
+    {
+        return Err("created-file-eof");
+    }
+    mounted
+        .close(owner, descriptor)
+        .map_err(|_| "created-file-close")?;
+    Ok(())
 }
