@@ -1,7 +1,7 @@
 //! Plan and stage bounded copy-on-write file data and a replacement inode.
 
 use bnix_gpt::Geometry;
-use core::num::NonZeroU64;
+use core::{convert::Infallible, num::NonZeroU64};
 
 use crate::{
     Checkpoint, CopyError, RecoveryError,
@@ -12,6 +12,7 @@ use crate::{
 };
 
 const MAX_DATA_BLOCKS: u64 = 128;
+const MAX_STREAM_BYTES: u64 = 32 * 1024 * 1024;
 const METADATA_BLOCKS: u64 = 3;
 
 pub struct OccupiedGeneration<'a> {
@@ -84,6 +85,19 @@ pub enum StageError<E> {
     },
 }
 
+/// Streaming-stage failure with the exact number of completed data blocks.
+pub(crate) enum StreamStageError<E, S> {
+    Stage {
+        error: StageError<E>,
+        completed_data_blocks: u64,
+    },
+    Source {
+        logical_offset: u64,
+        completed_data_blocks: u64,
+        error: S,
+    },
+}
+
 /// All staged writes reported the expected count. These writes are still
 /// unpublished and may be volatile.
 #[derive(Debug, Eq, PartialEq)]
@@ -110,6 +124,28 @@ impl Plan {
         snapshot: Snapshot<'_>,
         metadata: Metadata,
     ) -> Result<Self, PlanError> {
+        Self::with_limit(geometry, snapshot, metadata, MAX_DATA_BLOCKS)
+    }
+
+    /// The separate streaming path bounds bytes rather than allocating them.
+    pub(crate) fn new_streaming(
+        geometry: Geometry,
+        snapshot: Snapshot<'_>,
+        metadata: Metadata,
+    ) -> Result<Self, PlanError> {
+        if metadata.len_bytes > MAX_STREAM_BYTES {
+            return Err(PlanError::FileTooLarge);
+        }
+        let limit = MAX_STREAM_BYTES.div_ceil(u64::from(geometry.block_bytes()));
+        Self::with_limit(geometry, snapshot, metadata, limit)
+    }
+
+    fn with_limit(
+        geometry: Geometry,
+        snapshot: Snapshot<'_>,
+        metadata: Metadata,
+        max_data_blocks: u64,
+    ) -> Result<Self, PlanError> {
         let current = snapshot.current.checkpoint;
         let previous = snapshot.previous.checkpoint;
         if snapshot.current_slot > 1
@@ -134,7 +170,7 @@ impl Plan {
         let data_blocks = metadata
             .len_bytes
             .div_ceil(u64::from(geometry.block_bytes()));
-        if data_blocks > MAX_DATA_BLOCKS {
+        if data_blocks > max_data_blocks {
             return Err(PlanError::FileTooLarge);
         }
         let blocks = NonZeroU64::new(data_blocks + METADATA_BLOCKS).unwrap();
@@ -189,10 +225,35 @@ impl Plan {
         if u64::try_from(payload.len()).ok() != Some(self.metadata.len_bytes) {
             return Err(StageError::PayloadLength);
         }
+        self.stage_from(device, scratch, |_, offset, output| {
+            let offset = usize::try_from(offset).expect("bounded payload offset");
+            output.copy_from_slice(&payload[offset..offset + output.len()]);
+            Ok::<(), Infallible>(())
+        })
+        .map_err(|error| match error {
+            StreamStageError::Stage { error, .. } => error,
+            StreamStageError::Source { error, .. } => match error {},
+        })
+    }
+
+    /// Internal source receives only a private logical-block slice and the
+    /// exclusive device borrow for preserving old bytes. The caller owns
+    /// recovery and keeps all reservations after any uncertain write.
+    pub(crate) fn stage_from<D: WritableBlockDevice, S>(
+        self,
+        device: &mut D,
+        scratch: &mut [u8],
+        mut fill: impl FnMut(&mut D, u64, &mut [u8]) -> Result<(), S>,
+    ) -> Result<Staged, StreamStageError<D::Error, S>> {
+        let mut completed = 0;
+        let stage_error = |error, completed_data_blocks| StreamStageError::Stage {
+            error,
+            completed_data_blocks,
+        };
         let width = self.geometry.block_bytes() as usize;
         let scratch = scratch
             .get_mut(..2 * width)
-            .ok_or(StageError::ScratchSize)?;
+            .ok_or_else(|| stage_error(StageError::ScratchSize, completed))?;
         let (transfer_sector, inode_sector) = scratch.split_at_mut(width);
         inode::encode(
             self.geometry,
@@ -201,26 +262,40 @@ impl Plan {
             self.placement.data.as_slice(),
             inode_sector,
         )
-        .map_err(StageError::Inode)?;
+        .map_err(|error| stage_error(StageError::Inode(error), completed))?;
 
-        check_geometry(device, self.geometry)?;
-        let recovered = recover(device, transfer_sector).map_err(StageError::Recovery)?;
-        let other = recovered.other.map_err(StageError::Alternate)?;
+        check_geometry(device, self.geometry).map_err(|error| stage_error(error, completed))?;
+        let recovered = recover(device, transfer_sector)
+            .map_err(|error| stage_error(StageError::Recovery(error), completed))?;
+        let other = recovered
+            .other
+            .map_err(|error| stage_error(StageError::Alternate(error), completed))?;
         if recovered.slot != self.active_slot
             || recovered.checkpoint != self.current
             || other != self.previous
         {
-            return Err(StageError::SnapshotChanged);
+            return Err(stage_error(StageError::SnapshotChanged, completed));
         }
         let lbas = self
             .placement
             .data
             .into_iter()
             .flat_map(|part| part.start..part.end);
-        for (lba, bytes) in lbas.zip(payload.chunks(width)) {
-            transfer_sector[..bytes.len()].copy_from_slice(bytes);
-            transfer_sector[bytes.len()..].fill(0);
-            write_exact(device, self.geometry, WriteKind::Data, lba, transfer_sector)?;
+        let mut offset = 0;
+        for lba in lbas {
+            let count = (self.metadata.len_bytes - offset).min(width as u64) as usize;
+            transfer_sector.fill(0);
+            fill(device, offset, &mut transfer_sector[..count]).map_err(|error| {
+                StreamStageError::Source {
+                    logical_offset: offset,
+                    completed_data_blocks: completed,
+                    error,
+                }
+            })?;
+            write_exact(device, self.geometry, WriteKind::Data, lba, transfer_sector)
+                .map_err(|error| stage_error(error, completed))?;
+            completed += 1;
+            offset += count as u64;
         }
         write_exact(
             device,
@@ -228,8 +303,9 @@ impl Plan {
             WriteKind::Inode,
             self.placement.inode_lba,
             inode_sector,
-        )?;
-        check_geometry(device, self.geometry)?;
+        )
+        .map_err(|error| stage_error(error, completed))?;
+        check_geometry(device, self.geometry).map_err(|error| stage_error(error, completed))?;
 
         Ok(Staged {
             placement: self.placement,
