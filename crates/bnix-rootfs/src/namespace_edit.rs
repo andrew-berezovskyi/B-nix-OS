@@ -8,6 +8,7 @@ use crate::{
     commit::{self, Committed, WritableBlockDevice},
     directory::{self, Directory, Entry, Kind},
     file::Credentials,
+    inode,
     inode_index::{self, Index},
     inventory::{self, DirectoryJob, Node},
     recover, root_checksum,
@@ -18,6 +19,7 @@ use crate::{
 pub enum Change<'a> {
     Rename(&'a str),
     Unlink,
+    Create { mode: u16 },
 }
 
 pub struct Request<'a> {
@@ -25,6 +27,8 @@ pub struct Request<'a> {
     pub generation: NonZeroU64,
     pub credentials: Credentials,
     pub name: &'a str,
+    /// Existing identity for rename/unlink, globally fresh caller-owned identity for create.
+    /// Creation independently rejects identities reachable in either checkpoint.
     pub inode: NonZeroU64,
     pub change: Change<'a>,
 }
@@ -50,6 +54,7 @@ pub enum Error<E> {
     AlternateUnverified,
     Denied,
     Exists,
+    InodeInUse(NonZeroU64),
     NotFile,
     Layout,
     Geometry,
@@ -60,6 +65,7 @@ pub enum Error<E> {
     Root(volume::Error),
     Directory(directory::Error),
     Index(inode_index::Error),
+    Inode(inode::Error),
     Inventory(inventory::Error<E>),
     Space(space::Error),
     Read { lba: u64, error: E },
@@ -78,7 +84,8 @@ pub enum Outcome {
 /// Modify the root's single directory and index leaves. The caller owns
 /// exclusive device access and supplies sorted ranges pinned by open snapshots.
 /// Both existing trees must pass the bounded inventory before any write. The
-/// same call reserves, stages and publishes a new root. Reopen and recover
+/// same call reserves, stages and publishes a new root. Creation inserts an
+/// empty regular file with the supplied caller identity and ordinary rwx bits. Reopen and recover
 /// before retrying any uncertain write or publication error.
 pub fn apply<D: WritableBlockDevice>(
     device: &mut D,
@@ -88,8 +95,10 @@ pub fn apply<D: WritableBlockDevice>(
     inventory_budget: u32,
 ) -> Result<Outcome, Error<D::Error>> {
     directory::validate_name(request.name).map_err(|_| Error::BadName)?;
-    if let Change::Rename(name) = request.change {
-        directory::validate_name(name).map_err(|_| Error::BadName)?;
+    match request.change {
+        Change::Rename(name) => directory::validate_name(name).map_err(|_| Error::BadName)?,
+        Change::Create { mode } => inode::validate_mode(mode).map_err(Error::Inode)?,
+        Change::Unlink => {}
     }
     let geometry = device.geometry();
     let bytes = geometry.block_bytes() as usize;
@@ -123,41 +132,60 @@ pub fn apply<D: WritableBlockDevice>(
     if entries.owner() != directory.inode {
         return Err(Error::Layout);
     }
-    let target = entries.lookup(request.name).ok_or(Error::Missing)?;
-    let target_inode = target.inode;
-    if target.inode != request.inode {
-        return Err(Error::Stale);
-    }
-    if target.kind != Kind::File {
-        return Err(Error::NotFile);
-    }
-    match request.change {
-        Change::Rename(name) if name == target.name => return Ok(Outcome::Unchanged),
-        Change::Rename(name) if entries.lookup(name).is_some() => return Err(Error::Exists),
-        _ => {}
+    let creating = matches!(request.change, Change::Create { .. });
+    let target = entries.lookup(request.name);
+    if creating {
+        if target.is_some() {
+            return Err(Error::Exists);
+        }
+        if request.inode == directory.inode
+            || entries.entries().any(|entry| entry.inode == request.inode)
+        {
+            return Err(Error::InodeInUse(request.inode));
+        }
+    } else {
+        let target = target.ok_or(Error::Missing)?;
+        if target.inode != request.inode {
+            return Err(Error::Stale);
+        }
+        if target.kind != Kind::File {
+            return Err(Error::NotFile);
+        }
+        match request.change {
+            Change::Rename(name) if name == target.name => return Ok(Outcome::Unchanged),
+            Change::Rename(name) if entries.lookup(name).is_some() => return Err(Error::Exists),
+            _ => {}
+        }
     }
     if checkpoint.generation.get() == u64::MAX {
         return Err(Error::Publish(commit::Error::GenerationExhausted));
     }
 
-    let remaining = entries.entries().filter(|entry| entry.name != target.name);
-    match request.change {
-        Change::Rename(name) => {
-            let earlier = remaining.clone().take_while(|entry| entry.name < name);
-            let later = remaining.skip_while(|entry| entry.name < name);
-            let renamed = Entry { name, ..target };
-            directory::encode_entries(
-                directory.inode,
-                earlier.chain(core::iter::once(renamed)).chain(later),
-                new_leaf,
-            )
-        }
-        Change::Unlink => directory::encode_entries(directory.inode, remaining, new_leaf),
+    let inserted_name = match request.change {
+        Change::Rename(name) => Some(name),
+        Change::Create { .. } => Some(request.name),
+        Change::Unlink => None,
+    };
+    let remaining = entries.entries().filter(|entry| entry.name != request.name);
+    if let Some(name) = inserted_name {
+        let earlier = remaining.clone().take_while(|entry| entry.name < name);
+        let later = remaining.skip_while(|entry| entry.name < name);
+        let entry = Entry {
+            name,
+            inode: request.inode,
+            kind: Kind::File,
+        };
+        directory::encode_entries(
+            directory.inode,
+            earlier.chain(core::iter::once(entry)).chain(later),
+            new_leaf,
+        )
+    } else {
+        directory::encode_entries(directory.inode, remaining, new_leaf)
     }
     .map_err(Error::Directory)?;
-
     let mut scan = |root, peer, claims| {
-        inventory::scan(
+        inventory::scan_requiring_unused(
             device,
             root,
             Some(peer),
@@ -170,14 +198,22 @@ pub fn apply<D: WritableBlockDevice>(
                 inode: index_sector,
             },
             inventory_budget,
+            creating.then_some(request.inode),
         )
         .map(|summary| summary.extent_count)
-        .map_err(Error::Inventory)
+        .map_err(|error| match error {
+            inventory::Error::InodeInUse(id) => Error::InodeInUse(id),
+            _ => Error::Inventory(error),
+        })
     };
     let active_claims = scan(checkpoint, previous, scratch.current_claims)?;
     let previous_claims = scan(previous, checkpoint, scratch.previous_claims)?;
-    let unlink = matches!(request.change, Change::Unlink);
-    let blocks = NonZeroU64::new(if unlink { 3 } else { 2 }).unwrap();
+    let block_count = match request.change {
+        Change::Rename(_) => 2,
+        Change::Unlink => 3,
+        Change::Create { .. } => 4,
+    };
+    let blocks = NonZeroU64::new(block_count).unwrap();
     let allocated = space::find_free(
         geometry,
         blocks,
@@ -189,18 +225,58 @@ pub fn apply<D: WritableBlockDevice>(
         space::Error::NoSpace => Error::Full,
         _ => Error::Space(error),
     })?;
-    let new_index_lba = if unlink { allocated.start + 1 } else { index };
+    let rewrites_index = !matches!(request.change, Change::Rename(_));
+    let new_index_lba = if rewrites_index {
+        allocated.start + 1
+    } else {
+        index
+    };
     let new_root_lba = allocated.end - 1;
-    if unlink {
+    if rewrites_index {
         read(device, index, index_sector)?;
         let old = Index::parse(geometry, index, index_sector).map_err(Error::Index)?;
-        inode_index::encode_entries(
-            geometry,
-            new_index_lba,
-            old.entries().filter(|entry| entry.inode != target_inode),
-            new_index,
-        )
-        .map_err(Error::Index)?;
+        if let Change::Create { mode } = request.change {
+            let new_inode_lba = allocated.start + 2;
+            let earlier = old
+                .entries()
+                .take_while(|entry| entry.inode < request.inode);
+            let later = old
+                .entries()
+                .skip_while(|entry| entry.inode < request.inode);
+            let entry = inode_index::Entry {
+                inode: request.inode,
+                metadata_lba: new_inode_lba,
+            };
+            inode_index::encode_entries(
+                geometry,
+                new_index_lba,
+                earlier.chain(core::iter::once(entry)).chain(later),
+                new_index,
+            )
+            .map_err(Error::Index)?;
+            inode::encode(
+                geometry,
+                new_inode_lba,
+                inode::Metadata {
+                    inode: request.inode,
+                    len_bytes: 0,
+                    uid: request.credentials.uid,
+                    gid: request.credentials.gid,
+                    mode,
+                },
+                &[],
+                index_sector,
+            )
+            .map_err(Error::Inode)?;
+        } else {
+            inode_index::encode_entries(
+                geometry,
+                new_index_lba,
+                old.entries().filter(|entry| entry.inode != request.inode),
+                new_index,
+            )
+            .map_err(Error::Index)?;
+        }
     }
     volume::encode(
         geometry,
@@ -212,8 +288,11 @@ pub fn apply<D: WritableBlockDevice>(
     )
     .map_err(Error::Root)?;
 
+    if creating {
+        stage(device, geometry, allocated.start + 2, index_sector)?;
+    }
     stage(device, geometry, allocated.start, new_leaf)?;
-    if unlink {
+    if rewrites_index {
         stage(device, geometry, new_index_lba, new_index)?;
     }
     commit::publish(device, new_root_lba, root_sector, transfer)

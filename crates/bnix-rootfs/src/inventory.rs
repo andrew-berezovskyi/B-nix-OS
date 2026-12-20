@@ -25,6 +25,7 @@ pub enum Error<E> {
     Directory { lba: u64, error: directory::Error },
     File { lba: u64, error: inode::Error },
     IndexOrder,
+    InodeInUse(NonZeroU64),
     NameOrder,
     DirectoryOwner,
     Reference(NonZeroU64),
@@ -81,6 +82,20 @@ pub fn scan<D: BlockDevice>(
     scratch: Scratch<'_>,
     block_budget: u32,
 ) -> Result<Summary, Error<D::Error>> {
+    scan_requiring_unused(device, checkpoint, peer, scratch, block_budget, None)
+}
+
+/// Scan the same complete ownership inventory while reserving an unused inode
+/// identity. A root identity and every indexed node are checked, including
+/// those reachable only in the older checkpoint during namespace creation.
+pub(crate) fn scan_requiring_unused<D: BlockDevice>(
+    device: &mut D,
+    checkpoint: Checkpoint,
+    peer: Option<Checkpoint>,
+    scratch: Scratch<'_>,
+    block_budget: u32,
+    unused: Option<NonZeroU64>,
+) -> Result<Summary, Error<D::Error>> {
     let geometry = device.geometry();
     let bytes = geometry.block_bytes() as usize;
     let root_sector = scratch.root.get_mut(..bytes).ok_or(Error::Budget)?;
@@ -96,6 +111,9 @@ pub fn scan<D: BlockDevice>(
             error,
         }
     })?;
+    if unused == Some(root.directory.inode) {
+        return Err(Error::InodeInUse(root.directory.inode));
+    }
     let mut scan = Scan {
         device,
         geometry,
@@ -124,7 +142,7 @@ pub fn scan<D: BlockDevice>(
             scan.claim_sector(peer.root_lba)?;
         }
     }
-    scan.load_index(&root)?;
+    scan.load_index(&root, unused)?;
     scan.directory(root.directory.inode, 0, root.directory_extents())?;
     let mut next = 0;
     while next < scan.jobs_used {
@@ -155,7 +173,11 @@ struct Scan<'a, D> {
 }
 
 impl<D: BlockDevice> Scan<'_, D> {
-    fn load_index(&mut self, root: &Root<'_>) -> Result<(), Error<D::Error>> {
+    fn load_index(
+        &mut self,
+        root: &Root<'_>,
+        unused: Option<NonZeroU64>,
+    ) -> Result<(), Error<D::Error>> {
         let mut previous = None;
         for extent in root.index_extents() {
             self.leaf_extent(extent)?;
@@ -166,6 +188,9 @@ impl<D: BlockDevice> Scan<'_, D> {
                 for entry in index.entries() {
                     if Some(entry.inode) <= previous || entry.inode == root.directory.inode {
                         return Err(Error::IndexOrder);
+                    }
+                    if unused == Some(entry.inode) {
+                        return Err(Error::InodeInUse(entry.inode));
                     }
                     let slot = self.nodes.get_mut(self.nodes_used).ok_or(Error::Budget)?;
                     *slot = Node {
