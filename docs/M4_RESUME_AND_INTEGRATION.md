@@ -39,6 +39,8 @@ The December 20 independent diagnosis added optional monotonic host and raw gues
 
 The fixture clock candidate `4ab8a58` passed both strict 40 ms delayed cases: after-2 observed 96,618 polls and request I/O status; before-3 observed 107,650 polls and successful FLUSH before the expected checkpoint write cut. Both restarted with the original generation 12, only LBA 91 changed. Both intentional 300 ms controls recorded real timeout, unchanged used index, no checkpoint write and no successful reopen verdict; they remain two failed strict cases by design. All eight unmodified interruption pairs subsequently passed without injection. The normal device service still needs its own clock and I/O scheduling policy. See [ADR 015](DECISIONS.md#adr-015--elapsed-time-flush-observations-in-qemu-fixtures).
 
+The later exact `8978bfd` range-storage CI [50648061336](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/50648061336/job/156283076067) failed gap before-8 after 23 successful pairs. Its calibrated elapsed-time clock was accepted, NBD recorded ordinal7 FLUSH applied durably and replied, and guest `RootFlush Timeout` prevented ordinal8 from occurring (QEMU35/NBD1). This reopens the timeout blocker despite the earlier passing matrices. The exact artifact is retained and indexed in the [December 20 checkpoint](checkpoints/2026-12-20.md). Host reply/receive chronology and terminal device used-ring observation were absent. Collect them without weakening the timeout limit, cut verdict or complete recovered-byte expectations.
+
 ## Preserved implementation and branch order
 
 | Area | Preserved checkpoints | First dependent work |

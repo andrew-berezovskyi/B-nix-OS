@@ -11,6 +11,7 @@ const FOLDER: &str = "/mnt/rootfs/folder";
 const WORK: &str = "/mnt/rootfs/work";
 const TRASH: &str = "/mnt/rootfs/trash";
 const NESTED: &str = "/mnt/rootfs/docs/notes/report";
+const NESTED_CREATED: &str = "/mnt/rootfs/docs/notes/created";
 const SIBLING: &str = "/mnt/rootfs/sibling";
 const MOTD: &str = "/etc/motd";
 const SLOTS: u64 = 8;
@@ -536,6 +537,39 @@ fn exercise_nested_refusal() -> bool {
         && remove(NESTED, file_remove::UNLINK) == -30
 }
 
+fn nested_created_empty() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let mut byte = [0x5a];
+    open(NESTED_CREATED) == first as i64
+        && seek(first, 0, 2) == 0
+        && read(first, &mut byte) == 0
+        && byte == [0x5a]
+        && close(first) == 0
+}
+
+fn exercise_nested_creation() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let mut bytes = [0; 8];
+    open(NESTED_CREATED) == -2
+        && create(NESTED_CREATED, file_create::DIRECTORY | 0o750) == -95
+        && create(NESTED_CREATED, 0o640) == 0
+        && create(NESTED_CREATED, 0o640) == -17
+        && nested_created_empty()
+        && open(NESTED) == first as i64
+        && read(first, &mut bytes) == 8
+        && payload_matches(&bytes, 0)
+        && close(first) == 0
+        && sibling_preserved()
+}
+
+fn exercise_nested_creation_refusal() -> bool {
+    nested_created_empty()
+        && sibling_preserved()
+        && open_access(NESTED_CREATED, file_access::READ_WRITE) == -30
+        && create(NESTED_CREATED, 0o640) == -30
+        && remove(NESTED_CREATED, file_remove::UNLINK) == -30
+}
+
 pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
     if let Some((writable, step)) = line
         .strip_prefix(b"rw-step ")
@@ -565,6 +599,23 @@ pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
         return Ok(Some(0));
     }
     match line {
+        b"rw-nested-create" | b"rw-nested-create-refused" => {
+            let writable = line == b"rw-nested-create";
+            if !(if writable {
+                exercise_nested_creation()
+            } else {
+                exercise_nested_creation_refusal()
+            }) {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(if writable {
+                b"storage-rw-nested-create-ok\n"
+            } else {
+                b"storage-rw-nested-create-refused-ok\n"
+            })?;
+            Ok(Some(0))
+        }
         b"rw-nested" | b"rw-nested-refused" => {
             let writable = line == b"rw-nested";
             if !(if writable {

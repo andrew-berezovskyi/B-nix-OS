@@ -146,3 +146,65 @@ fn adoption_and_pid_recycling_cannot_reassign_credentials() {
     assert_eq!(table.credentials(orphan), Err(Error::AlreadyExited));
     assert_eq!(table.credentials(descendant), Ok(CHILD));
 }
+
+#[test]
+fn initial_supervisor_retirement_closes_credentials_admission_and_reaping() {
+    let mut table = ProcessTable::<2>::new(BOOT).unwrap();
+    let child = table.spawn_with_credentials(INIT, CHILD).unwrap();
+    table.exit(child, ExitStatus::Exited(7)).unwrap();
+    assert!(!table.shutdown_complete());
+    assert_eq!(table.reap(INIT, child), Ok(Some(ExitStatus::Exited(7))));
+    assert!(!table.shutdown_complete());
+    assert_eq!(table.credentials(INIT), Ok(BOOT));
+    assert_eq!(table.retire_init(ExitStatus::Exited(23)), Ok(()));
+    assert!(table.shutdown_complete());
+    assert_eq!(table.credentials(INIT), Err(Error::AlreadyExited));
+    assert_eq!(table.spawn(INIT), Err(Error::ParentExited));
+    assert_eq!(
+        table.spawn_with_credentials(INIT, CHILD),
+        Err(Error::ParentExited)
+    );
+    assert_eq!(table.reap(INIT, child), Err(Error::ParentExited));
+    assert_eq!(
+        table.exit(INIT, ExitStatus::InvalidReturn),
+        Err(Error::InitialProcess)
+    );
+    assert_eq!(
+        table.retire_init(ExitStatus::InvalidReturn),
+        Err(Error::AlreadyExited)
+    );
+    assert_eq!(
+        table.slots[0].unwrap().outcome,
+        Some(ExitStatus::Exited(23))
+    );
+    assert_eq!(table.last, child);
+    assert!(table.shutdown_complete());
+}
+
+#[test]
+fn early_initial_supervisor_exit_is_terminal_without_fabricating_child_cleanup() {
+    let mut table = ProcessTable::<4>::new(BOOT).unwrap();
+    let live = table.spawn_with_credentials(INIT, CHILD).unwrap();
+    let zombie = table.spawn(INIT).unwrap();
+    table.exit(zombie, ExitStatus::Exited(3)).unwrap();
+    let fault = ExitStatus::Fault {
+        vector: 6,
+        error: 0,
+    };
+    assert_eq!(table.retire_init(fault), Ok(()));
+    assert_eq!(table.credentials(INIT), Err(Error::AlreadyExited));
+    assert_eq!(table.spawn(INIT), Err(Error::ParentExited));
+    assert_eq!(table.reap(INIT, zombie), Err(Error::ParentExited));
+    assert_eq!(table.reap(INIT, live), Err(Error::ParentExited));
+    assert_eq!(table.credentials(live), Ok(CHILD));
+    assert_eq!(table.credentials(zombie), Err(Error::AlreadyExited));
+    let records = [INIT, live, zombie].map(|id| table.slots[table.index(id).unwrap()].unwrap());
+    assert_eq!(records[0].outcome, Some(fault));
+    assert_eq!((records[1].parent, records[1].outcome), (INIT, None));
+    assert_eq!(
+        (records[2].parent, records[2].outcome),
+        (INIT, Some(ExitStatus::Exited(3)))
+    );
+    assert_eq!(table.last, zombie);
+    assert!(!table.shutdown_complete());
+}

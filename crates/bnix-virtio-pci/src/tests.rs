@@ -1818,7 +1818,7 @@ fn pci_flush_requires_reset_after_device_or_transport_failure() {
 
 #[test]
 fn pci_flush_trace_keeps_completion_timeout_and_device_error_distinct() {
-    use crate::read::{FlushWaitResult, FlushWaitTrace};
+    use crate::read::{FlushTimeoutCause, FlushWaitResult, FlushWaitTrace};
     use bnix_virtio_block::Error as BlockError;
     let attempts = 2.try_into().unwrap();
     for (behavior, verdict, outcome, used_last, status) in [
@@ -1860,11 +1860,14 @@ fn pci_flush_trace_keeps_completion_timeout_and_device_error_distinct() {
             [FlushWaitTrace {
                 begin: 100,
                 end: Some(125),
+                deadline: None,
                 polls: 2,
                 used_start: 0,
                 used_last,
                 status,
                 result: outcome,
+                timeout: (outcome == FlushWaitResult::Timeout)
+                    .then_some(FlushTimeoutCause::PollLimit),
             }]
         );
     }
@@ -1898,6 +1901,47 @@ fn clock_backed_flush_observes_deadline_and_preserves_terminal_results() {
         if !success {
             assert_eq!(flusher.flush(), Err(ReadError::ResetRequired));
         }
+        assert!(!adapter.bus_mut().trace.contains(&Access::CopyPayload));
+    }
+}
+
+#[test]
+fn completion_published_at_deadline_observation_is_checked_once() {
+    use crate::read::{FlushTimeoutCause, FlushWaitResult};
+    use bnix_virtio_block::Error as BlockError;
+    let attempts = 2.try_into().unwrap();
+    for (behavior, verdict, cause) in [
+        (RequestBehavior::Good, Ok(()), None),
+        (
+            RequestBehavior::Io,
+            Err(ReadError::Request(BlockError::Io)),
+            None,
+        ),
+        (
+            RequestBehavior::Timeout,
+            Err(ReadError::Timeout),
+            Some(FlushTimeoutCause::Deadline),
+        ),
+    ] {
+        let mut bus = Bus::new(0);
+        bus.offered_low = 0x246;
+        bus.behavior = behavior;
+        bus.completion_delay = 1;
+        bus.deadline_remaining = Some(1);
+        bus.flush_tick = Some(100);
+        let mut adapter =
+            BlockConfiguration::discover(&block_fixture(24), BARS, bus, attempts).unwrap();
+        let mut flusher = Flusher::start(&mut adapter, flush_layout(), attempts, attempts).unwrap();
+        let failed = verdict.is_err();
+        assert_eq!(flusher.flush(), verdict);
+        if failed {
+            assert_eq!(flusher.flush(), Err(ReadError::ResetRequired));
+        }
+        let report = adapter.bus_mut().flush_reports[0];
+        assert_eq!(report.polls, 1);
+        assert_eq!(report.deadline, Some(1));
+        assert_eq!(report.timeout, cause);
+        assert_eq!(report.result == FlushWaitResult::Timeout, cause.is_some());
         assert!(!adapter.bus_mut().trace.contains(&Access::CopyPayload));
     }
 }
