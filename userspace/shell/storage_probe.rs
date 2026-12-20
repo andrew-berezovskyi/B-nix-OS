@@ -570,6 +570,30 @@ fn exercise_nested_creation_refusal() -> bool {
         && remove(NESTED_CREATED, file_remove::UNLINK) == -30
 }
 
+fn exercise_nested_general() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    open(NESTED_CREATED) == -2
+        && create(NESTED_CREATED, file_create::DIRECTORY | 0o750) == -95
+        && create(NESTED_CREATED, 0o640) == 0
+        && create(NESTED_CREATED, 0o640) == -17
+        && nested_created_empty()
+        && exercise_nested()
+        && open(NESTED_CREATED) == first as i64
+        && remove(NESTED_CREATED, file_remove::UNLINK) == -16
+        && remove(NESTED_CREATED, file_remove::RMDIR) == -95
+        && close(first) == 0
+        && remove(NESTED_CREATED, file_remove::UNLINK) == 0
+        && open(NESTED_CREATED) == -2
+        && remove(NESTED_CREATED, file_remove::UNLINK) == -2
+}
+
+fn exercise_nested_general_refusal() -> bool {
+    exercise_nested_refusal()
+        && open(NESTED_CREATED) == -2
+        && create(NESTED_CREATED, 0o640) == -30
+        && remove(NESTED_CREATED, file_remove::UNLINK) == -30
+}
+
 pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
     if let Some((writable, step)) = line
         .strip_prefix(b"rw-step ")
@@ -599,6 +623,23 @@ pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
         return Ok(Some(0));
     }
     match line {
+        b"rw-nested-general" | b"rw-nested-general-refused" => {
+            let writable = line == b"rw-nested-general";
+            if !(if writable {
+                exercise_nested_general()
+            } else {
+                exercise_nested_general_refusal()
+            }) {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(if writable {
+                b"storage-rw-nested-general-ok\n"
+            } else {
+                b"storage-rw-nested-general-refused-ok\n"
+            })?;
+            Ok(Some(0))
+        }
         b"rw-nested-create" | b"rw-nested-create-refused" => {
             let writable = line == b"rw-nested-create";
             if !(if writable {
