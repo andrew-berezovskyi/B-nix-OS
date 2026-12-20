@@ -620,6 +620,38 @@ fn exercise_nested_directory_refusal() -> bool {
         && nested_report_preserved()
 }
 
+fn exercise_inventory_ro() -> bool {
+    const FIRST: &str = "/mnt/rootfs/dir-00/dir-00";
+    const SECOND: &str = "/mnt/rootfs/dir-00/dir-01";
+    const EMPTY: &str = "/mnt/rootfs/dir-39/dir-23";
+    const DENIED: &str = "/mnt/rootfs/dir-39/dir-24";
+    let descriptor = FIRST_FILE_DESCRIPTOR;
+    let peer = descriptor + 1;
+    let mut bytes = [0x23; 2];
+    open("/mnt/rootfs/dir-39/missing") == -2
+        && open(DENIED) == -13
+        && open_access(FIRST, file_access::READ_WRITE) == -30
+        && create(EMPTY, 0o600) == -30
+        && remove(EMPTY, file_remove::UNLINK) == -30
+        && open(FIRST) == descriptor as i64
+        && open(SECOND) == peer as i64
+        && read(descriptor, &mut bytes) == 1
+        && bytes == [0xa5, 0x23]
+        && seek(peer, 0, 1) == 0
+        && read(descriptor, &mut bytes) == 0
+        && rename(descriptor, SECOND) == -30
+        && close(descriptor) == 0
+        && read(peer, &mut bytes) == 1
+        && bytes == [0x5a, 0x23]
+        && seek(peer, 0, 1) == 1
+        && close(peer) == 0
+        && open(EMPTY) == descriptor as i64
+        && seek(descriptor, 0, 2) == 0
+        && read(descriptor, &mut bytes) == 0
+        && bytes == [0x5a, 0x23]
+    // Leave this empty file open to prove automatic ordinary owner retirement.
+}
+
 fn exercise_nested_general() -> bool {
     let first = FIRST_FILE_DESCRIPTOR;
     open_access(SIBLING, file_access::READ_WRITE) == -95
@@ -738,6 +770,14 @@ pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
         return Ok(Some(0));
     }
     match line {
+        b"inventory-ro" => {
+            if !exercise_inventory_ro() {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(b"storage-inventory-ro-ok\n")?;
+            Ok(Some(0))
+        }
         b"rw-nested-dir" | b"rw-nested-dir-refused" => {
             let writable = line == b"rw-nested-dir";
             if !(if writable {

@@ -26,6 +26,7 @@ const VOLUME: [u8; 16] = [
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum ReadProfile {
     Initial,
+    Inventory,
     RangeReopen,
     RenameReopen,
     UnlinkReopen,

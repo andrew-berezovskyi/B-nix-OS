@@ -236,6 +236,93 @@ pub(crate) fn storage_service() -> Result {
     Ok(())
 }
 
+/// Exercise a complete immutable inventory through the ordinary native shell.
+/// The separately enrolled profile uses the same exclusive late device
+/// contract, and both the cross-directory alias and writable backend refuse.
+pub(crate) fn storage_inventory_service() -> Result {
+    use super::virtio_namespace::inventory::{
+        ORDINARY_ALIAS_SHA256, ORDINARY_MATCHED_SHA256, create_ordinary_disk,
+    };
+    const MOUNTED: &str = "BNIX_STORAGE_SERVICE outcome=inventory-mounted bdf=01:00.0 generation=2 slot=1 previous_generation=1 root_lba=3 directories=41 files=1000 file_bytes=2 owned_blocks=1166 denied_reads=0 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+    const ALIAS: &str = "BNIX_STORAGE_SERVICE outcome=refused reason=inventory-overlap status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+    const WRITABLE: &str = "BNIX_STORAGE_SERVICE outcome=refused reason=not-readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+    const OWNER: &str = "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=3 persistent_read_bytes=2 retired_open=1 descriptors=0";
+    const SUCCESS: &str = "storage-inventory-ro-ok";
+    let output = Profile::StorageInventoryService.output();
+    let iso = private_shell_image(
+        Profile::StorageInventoryService,
+        &output.join("private"),
+        "storage-probe",
+        true,
+    )?;
+    let mounted_commands = [
+        COMMANDS[0],
+        COMMANDS[1],
+        COMMANDS[2],
+        COMMANDS[3],
+        (MISSING, b"inventory-ro\r".as_slice()),
+        (SUCCESS, b"exit 23\r".as_slice()),
+    ];
+    for cpu in ["qemu64", "max"] {
+        for (name, alias, readonly, marker, digest) in [
+            ("matched", false, true, MOUNTED, ORDINARY_MATCHED_SHA256),
+            ("alias", true, true, ALIAS, ORDINARY_ALIAS_SHA256),
+            (
+                "writable-refused",
+                false,
+                false,
+                WRITABLE,
+                ORDINARY_MATCHED_SHA256,
+            ),
+        ] {
+            let mounted = name == "matched";
+            let disk = create_ordinary_disk(&output, alias)?;
+            if !crate::matches_hash(disk.path(), digest)? {
+                return Err("ordinary inventory initial independent image differs".into());
+            }
+            let id = format!("storage-inventory-{cpu}-{name}");
+            let vars = copy_vars(&output, &id)?;
+            let (command, endpoint) =
+                late_storage_command(&iso, &vars, disk.path(), readonly, cpu)?;
+            let input = if mounted {
+                &mounted_commands[..]
+            } else {
+                &COMMANDS[..]
+            };
+            let boot = boot_case_with_fault(
+                command,
+                &output,
+                &id,
+                input,
+                false,
+                Some(&endpoint),
+                |log| {
+                    super::native_topology_verdict(log, 1)?;
+                    ap_timer_verdict(log, 1, true)?;
+                    storage_result_verdict(log, "BNIX_STORAGE_SERVICE ", marker, true)?;
+                    mounted_owner_verdict(log, mounted.then_some(OWNER), marker)?;
+                    if log.lines().filter(|&line| line == SUCCESS).count() != usize::from(mounted)
+                        || log.contains("storage-probe-failed")
+                    {
+                        return Err("ordinary inventory native shell evidence differs".into());
+                    }
+                    ready_verdict_with_count(
+                        log,
+                        cpu == "max",
+                        input.iter().map(|(_, bytes)| bytes.len()).sum(),
+                    )
+                },
+            );
+            verify_guest_media(boot, disk.verify_committed())?;
+            if !crate::matches_hash(disk.path(), digest)? {
+                return Err("ordinary inventory final independent image differs".into());
+            }
+            println!("PASS {id} whole readonly inventory fixture unchanged sha256={digest}");
+        }
+    }
+    Ok(())
+}
+
 fn storage_native_verdict(log: &str, case: StorageCase) -> Result {
     let expected = (case == StorageCase::ReadOnly).then_some("BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=600 retired_open=0 descriptors=0");
     mounted_owner_verdict(log, expected, case.marker())
@@ -613,7 +700,7 @@ fn stock_shell_refusal() -> Result {
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();
     const UNKNOWN: &str = "shell: unknown command";
-    const INPUT: [(&str, &[u8]); 32] = [
+    const INPUT: [(&str, &[u8]); 33] = [
         COMMANDS[0],
         COMMANDS[1],
         COMMANDS[2],
@@ -641,6 +728,7 @@ fn stock_shell_refusal() -> Result {
         (UNKNOWN, b"rw-nested-create-refused\r"),
         (UNKNOWN, b"rw-nested-general\r"),
         (UNKNOWN, b"rw-nested-general-refused\r"),
+        (UNKNOWN, b"inventory-ro\r"),
         (UNKNOWN, b"rw-nested-dir\r"),
         (UNKNOWN, b"rw-nested-dir-refused\r"),
         (UNKNOWN, b"rw-nested-general-rename\r"),
@@ -688,6 +776,7 @@ fn stock_shell_refusal() -> Result {
                     || log.contains("storage-rw-nested-create-refused-ok")
                     || log.contains("storage-rw-nested-general-ok")
                     || log.contains("storage-rw-nested-general-refused-ok")
+                    || log.contains("storage-inventory-ro-ok")
                     || log.contains("storage-rw-nested-dir-ok")
                     || log.contains("storage-rw-nested-dir-refused-ok")
                     || log.contains("storage-rw-nested-general-rename-ok")
