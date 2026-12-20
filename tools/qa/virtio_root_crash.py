@@ -80,6 +80,9 @@ def launch(args, working, source, iso, cut=None):
     shutil.copyfile(args.ovmf / "OVMF_VARS_4M.fd", variables)
     server_call = [sys.executable, str(TOOLS / "durability_nbd.py"),
                    "--initial", str(source), "--run-dir", str(export)]
+    timing = getattr(args, "timing", False)
+    if timing:
+        server_call.append("--timing")
     if cut is None:
         server_call.append("--readonly")
     else:
@@ -106,7 +109,17 @@ def launch(args, working, source, iso, cut=None):
                 "-drive", drive, "-qmp", f"unix:{qmp},server=on,wait=off",
                 "-serial", f"file:{serial}", "-device", "isa-debug-exit,iobase=0xf4,iosize=4",
             ]
+            if timing:
+                events_path = working / "qemu-trace-events.txt"
+                events_path.write_text(
+                    "virtio_queue_notify\nvirtio_blk_req_complete\n"
+                    "nbd_send_request\nnbd_receive_simple_reply\nnbd_co_request_fail\n",
+                    encoding="utf-8",
+                )
+                commands.extend(["-trace", f"events={events_path},file={working / 'qemu.trace'}"])
+            launch_ns = time.monotonic_ns() if timing else None
             qemu = subprocess.Popen(commands, stdout=qemu_log, stderr=qemu_log)
+            wait_return_ns = None
             try:
                 helper = subprocess.run(
                     [sys.executable, str(TOOLS / "pci-hotplug.py"), "--socket", str(qmp),
@@ -115,8 +128,24 @@ def launch(args, working, source, iso, cut=None):
                 )
                 require(helper.returncode in (0, 3), f"hotplug exit={helper.returncode}: {working}")
                 qemu_exit = qemu.wait(timeout=25)
+                if timing:
+                    wait_return_ns = time.monotonic_ns()
             finally:
+                if timing:
+                    alive_before_cleanup = qemu.poll() is None
+                    cleanup_ns = time.monotonic_ns()
                 stop(qemu)
+                if timing:
+                    reaped_ns = time.monotonic_ns()
+                    with (working / "launcher-timing.jsonl").open("x", encoding="utf-8") as log:
+                        print(json.dumps({"event": "qemu_launch", "mono_ns": launch_ns}), file=log)
+                        if wait_return_ns is not None:
+                            print(json.dumps({"event": "qemu_wait_return", "mono_ns": wait_return_ns,
+                                              "exit": qemu_exit}), file=log)
+                        print(json.dumps({"event": "qemu_cleanup_start", "mono_ns": cleanup_ns,
+                                          "alive": alive_before_cleanup}), file=log)
+                        print(json.dumps({"event": "qemu_reaped", "mono_ns": reaped_ns,
+                                          "exit": qemu.returncode}), file=log)
             nbd_exit = server.wait(timeout=5)
         finally:
             stop(server)
@@ -207,9 +236,11 @@ def main():
     parser.add_argument("--initial", type=Path)
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--ovmf", type=Path, default=Path("/usr/share/OVMF"))
+    parser.add_argument("--timing", action="store_true",
+                        help="retain optional NBD monotonic timing and QEMU trace evidence")
     args = parser.parse_args()
     if args.prepare_dir is not None:
-        if any((args.commit_iso, args.reopen_iso, args.initial, args.run_dir)):
+        if any((args.commit_iso, args.reopen_iso, args.initial, args.run_dir, args.timing)):
             parser.error("--prepare-dir cannot be combined with replay paths")
         try:
             prepare(args.prepare_dir.absolute())

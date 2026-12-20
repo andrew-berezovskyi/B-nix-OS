@@ -122,6 +122,44 @@ class DurabilityTest(unittest.TestCase):
                         self.assertEqual((reopened / "durable.raw").read_bytes(), expected)
             self.assertEqual(original.read_bytes(), ORIGINAL)
 
+    def test_timing_sidecar_preserves_trace_and_flush_boundaries(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            original = root / "fresh.raw"
+            original.write_bytes(ORIGINAL)
+            for boundary in ("before", "after"):
+                without_timing = None
+                for timing in (False, True):
+                    options = ("--timing",) if timing else ()
+                    with self.fixture(root, f"{boundary}-{timing}", original,
+                                      f"--cut-{boundary}", "2", *options) as (folder, path):
+                        with connect(path) as channel:
+                            self.assertEqual(exchange(channel, 1, 2 * SECTOR, SECTOR, ROOT), 0)
+                            with self.assertRaises(EOFError):
+                                exchange(channel, 3)
+                    trace = (folder / "trace.jsonl").read_bytes()
+                    sidecar = folder / "timing.jsonl"
+                    if not timing:
+                        without_timing = trace
+                        self.assertFalse(sidecar.exists())
+                        continue
+                    self.assertEqual(trace, without_timing)
+                    events = [json.loads(line) for line in sidecar.read_text().splitlines()]
+                    self.assertEqual([event["mono_ns"] for event in events],
+                                     sorted(event["mono_ns"] for event in events))
+                    self.assertEqual(
+                        [event["event"] for event in events if event.get("ordinal") == 2],
+                        ["request", "cut"] if boundary == "before" else
+                        ["request", "fsync_start", "fsync_end", "cut"],
+                    )
+                    self.assertEqual([event["event"] for event in events[-2:]],
+                                     ["channel_close_start", "channel_close_end"])
+                    self.assertTrue(all(event["handle"] == "0000000000000007"
+                                        for event in events if "ordinal" in event))
+                    expected = ORIGINAL if boundary == "before" else bytes(1024) + ROOT + bytes(512)
+                    self.assertEqual((folder / "durable.raw").read_bytes(), expected)
+            self.assertEqual(original.read_bytes(), ORIGINAL)
+
     @unittest.skipUnless(shutil.which("qemu-io"), "QEMU qemu-io is not installed")
     def test_qemu_client_write_flush_and_read(self):
         with tempfile.TemporaryDirectory() as name:

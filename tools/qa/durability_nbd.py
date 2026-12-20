@@ -9,6 +9,8 @@ import socket
 import stat
 import struct
 import sys
+from contextlib import nullcontext
+from time import monotonic_ns
 from pathlib import Path
 
 NBD_MAGIC = 0x4E42444D41474943
@@ -82,7 +84,7 @@ def negotiate(channel, size, readonly):
 
 
 class Export:
-    def __init__(self, data, durable, trace, readonly, cut_before, cut_after):
+    def __init__(self, data, durable, trace, readonly, cut_before, cut_after, timing=None):
         self.staged = data
         self.durable = durable
         self.trace = trace
@@ -90,9 +92,15 @@ class Export:
         self.cut_before = cut_before
         self.cut_after = cut_after
         self.mutations = 0
+        self.timing = timing
 
     def record(self, event, **fields):
         print(json.dumps({"event": event, **fields}), file=self.trace, flush=True)
+
+    def record_timing(self, event, **fields):
+        if self.timing is not None:
+            print(json.dumps({"mono_ns": monotonic_ns(), "event": event, **fields}),
+                  file=self.timing)
 
     def reply(self, channel, handle, error=0, data=b""):
         channel.sendall(struct.pack(">IIQ", REPLY_MAGIC, error, handle))
@@ -130,8 +138,15 @@ class Export:
             ordinal = self.mutations
             operation = "write" if command == WRITE else "flush"
             self.record("request", ordinal=ordinal, operation=operation, offset=offset, length=length)
+            if self.timing is not None:
+                timing_key = {"ordinal": ordinal, "operation": operation, "handle": f"{handle:016x}"}
+                self.record_timing("request", **timing_key)
+            else:
+                timing_key = {}
             if ordinal == self.cut_before:
                 self.record("cut", ordinal=ordinal, operation=operation, boundary="before")
+                if timing_key:
+                    self.record_timing("cut", boundary="before", **timing_key)
                 return "cut"
             if command == WRITE:
                 self.staged[offset:offset + length] = payload
@@ -139,12 +154,22 @@ class Export:
                 self.durable.seek(0)
                 self.durable.write(self.staged)
                 self.durable.flush()
+                if timing_key:
+                    self.record_timing("fsync_start", **timing_key)
                 os.fsync(self.durable.fileno())
+                if timing_key:
+                    self.record_timing("fsync_end", **timing_key)
             self.record("applied", ordinal=ordinal, operation=operation, durable=command == FLUSH)
             if ordinal == self.cut_after:
                 self.record("cut", ordinal=ordinal, operation=operation, boundary="after")
+                if timing_key:
+                    self.record_timing("cut", boundary="after", **timing_key)
                 return "cut"
+            if timing_key:
+                self.record_timing("reply_start", **timing_key)
             self.reply(channel, handle)
+            if timing_key:
+                self.record_timing("reply_end", **timing_key)
             self.record("reply", ordinal=ordinal, operation=operation)
         raise ValueError("NBD request budget exhausted")
 
@@ -174,11 +199,13 @@ def run(args):
         (args.run_dir / "durable.raw").open("x+b") as durable,
         (args.run_dir / "trace.jsonl").open("x", encoding="utf-8") as trace,
         socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
+        ((args.run_dir / "timing.jsonl").open("x", encoding="utf-8")
+         if args.timing else nullcontext()) as timing,
     ):
         durable.write(staged)
         durable.flush()
         os.fsync(durable.fileno())
-        export = Export(staged, durable, trace, args.readonly, args.cut_before, args.cut_after)
+        export = Export(staged, durable, trace, args.readonly, args.cut_before, args.cut_after, timing)
         listener.bind(os.fspath(socket_path))
         listener.listen(1)
         try:
@@ -191,6 +218,11 @@ def run(args):
                     result = export.serve(channel)
                 except (EOFError, ConnectionResetError, BrokenPipeError):
                     result = "peer_closed"
+                finally:
+                    if timing is not None:
+                        export.record_timing("channel_close_start")
+            if timing is not None:
+                export.record_timing("channel_close_end")
             export.record("end", result=result, mutations=export.mutations)
             if (args.cut_before or args.cut_after) and result != "cut":
                 raise ValueError("session ended before requested cut")
@@ -210,6 +242,8 @@ def main():
     parser.add_argument("--initial", required=True, type=Path)
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--readonly", action="store_true")
+    parser.add_argument("--timing", action="store_true",
+                        help="record optional monotonic mutation timing in a separate file")
     parser.add_argument("--timeout", type=positive, default=30)
     cut = parser.add_mutually_exclusive_group()
     cut.add_argument("--cut-before", type=positive)
