@@ -1,0 +1,331 @@
+//! Explicit opt-in ownership of one fresh late-inserted synthetic Q35 endpoint.
+
+use bnix_memory::FrameAllocator;
+use bnix_virtio_pci::{
+    bar::{self, Assignment},
+    bridge::{self, MemoryWindows, Width},
+};
+
+use crate::{
+    arch::{serial, timer::PreemptionTimer},
+    boot::mp::Boot,
+    memory::paging::Tables,
+};
+
+use super::{Bdf, HotplugFixture, Mechanism1, NO_VENDOR, StorageVolume, TARGET, inventory, read};
+
+const PROFILE: &str = "q35-rootfs-ro-v1";
+const ROOT_PORT: u32 = 0x000c_1b36;
+const MODERN_BLOCK: u32 = 0x1042_1af4;
+const WINDOW_BYTES: u64 = 1 << 20;
+const WAIT_TICKS: u64 = 1_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Route {
+    bus: u8,
+    windows: MemoryWindows,
+    command: u16,
+}
+
+#[derive(Clone, Copy)]
+struct Refusal {
+    reason: &'static str,
+    selector_restored: bool,
+}
+
+/// Mount the configured disposable RootFS before the normal init/shell starts.
+/// The caller owns the sole BSP while the scoped service runs. No authorization
+/// is inferred from PCI IDs: the explicit build profile and external Q35
+/// runner reserve the root port and forbid physical devices, IOMMU remapping,
+/// sibling insertion, removal and reconfiguration for this complete lifetime.
+///
+/// # Safety
+/// The caller must use only the explicitly authorized synthetic runner and
+/// keep all devices, PCI configuration consumers and address-space borrowers
+/// serialized throughout the returned scope.
+pub(crate) unsafe fn run_service<T>(
+    tables: &mut Tables,
+    frames: &mut FrameAllocator<'_>,
+    boot: &Boot,
+    operation: impl FnOnce(
+        &mut StorageVolume<'_, '_, '_, '_, '_, '_>,
+        &Tables,
+        &mut FrameAllocator<'_>,
+    ) -> Result<T, &'static str>,
+) -> Option<T> {
+    if option_env!("BNIX_STORAGE_SERVICE_PROFILE") != Some(PROFILE) {
+        serial::line(format_args!(
+            "BNIX_STORAGE_SERVICE outcome=skipped reason=profile config_writes=0"
+        ));
+        return None;
+    }
+    if boot.cpus().len() != 1 {
+        serial::line(format_args!(
+            "BNIX_STORAGE_SERVICE outcome=skipped reason=multiple-cpus config_writes=0"
+        ));
+        return None;
+    }
+    if !inventory::current_tcg_bsp(boot) {
+        serial::line(format_args!(
+            "BNIX_STORAGE_SERVICE outcome=skipped reason=unsupported-platform config_writes=0"
+        ));
+        return None;
+    }
+    // SAFETY: This checked sole BSP owns the PCI selector and no alternate
+    // consumer exists. IRQs are masked for each port-guard lifetime.
+    let fixture = unsafe { acquire_late_endpoint() };
+    let mut fixture = match fixture {
+        Ok(fixture) => fixture,
+        Err(failure) => {
+            serial::line(format_args!(
+                "BNIX_STORAGE_SERVICE outcome=refused reason={} config_writes=0 selector_restored={}",
+                failure.reason,
+                u8::from(failure.selector_restored)
+            ));
+            return None;
+        }
+    };
+    let bus = fixture.address.bus;
+    let outcome = read::run_storage(tables, frames, &mut fixture, operation);
+    assert!(
+        fixture.io.restore_verified(),
+        "storage PCI selector restore failed"
+    );
+    // The generic lease returned only after reset, exact PCI Command/BAR
+    // restoration, scoped MMIO revocation and DMA frame reclamation.
+    match outcome {
+        Ok(value) => {
+            serial::line(format_args!(
+                "BNIX_STORAGE_SERVICE outcome=ready bdf={bus:02x}:00.0 generation=12 directories=1 files=1 bytes=600 denied_reads=0 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+            ));
+            Some(value)
+        }
+        Err("not-readonly") => {
+            serial::line(format_args!(
+                "BNIX_STORAGE_SERVICE outcome=refused reason=not-readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+            ));
+            None
+        }
+        Err(reason) => {
+            serial::line(format_args!(
+                "BNIX_STORAGE_SERVICE outcome=refused reason={reason} status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+            ));
+            None
+        }
+    }
+}
+fn read_route(read: &mut impl FnMut(Bdf, u8) -> u32) -> Result<Route, &'static str> {
+    if read(inventory::ROOT_HOST, 0) != inventory::Q35_ID
+        || read(inventory::ROOT_HOST, 8) >> 16 != 0x0600
+    {
+        return Err("unsupported-host");
+    }
+    let identity = read(TARGET, 0);
+    if identity as u16 == NO_VENDOR {
+        return Err("bridge-absent");
+    }
+    if identity != ROOT_PORT
+        || read(TARGET, 8) >> 16 != 0x0604
+        || (read(TARGET, 0x0c) >> 16) & 0xff != 1
+    {
+        return Err("bridge-identity");
+    }
+    let mut snapshot = [0; 0x30];
+    for (index, word) in snapshot.chunks_exact_mut(4).enumerate() {
+        word.copy_from_slice(&read(TARGET, (index * 4) as u8).to_le_bytes());
+    }
+    let [primary, bus, subordinate, _] = snapshot[0x18..0x1c].try_into().unwrap();
+    if primary != 0 || bus == 0 || subordinate != bus {
+        return Err("bridge-route");
+    }
+    let windows = bridge::decode(&snapshot).map_err(|_| "bridge-windows")?;
+    let (Some(memory), Some(prefetch)) = (windows.non_prefetchable, windows.prefetchable) else {
+        return Err("bridge-windows");
+    };
+    let memory_range = memory.range();
+    let prefetch_range = prefetch.range();
+    if !windows.memory_decode_enabled
+        || memory.width() != Width::Bits32
+        || prefetch.width() != Width::Bits64
+        || memory_range.end - memory_range.start != WINDOW_BYTES
+        || prefetch_range.end - prefetch_range.start != WINDOW_BYTES
+        || (memory_range.start < prefetch_range.end && prefetch_range.start < memory_range.end)
+    {
+        return Err("bridge-windows");
+    }
+    // The explicitly authorized model has only this root-bus forwarding
+    // bridge. A second route would need independent aperture ownership.
+    for device in 0..32 {
+        for function in 0..8 {
+            let address = Bdf {
+                bus: 0,
+                device,
+                function,
+            };
+            if address == TARGET || read(address, 0) as u16 == NO_VENDOR {
+                continue;
+            }
+            let class = read(address, 8) >> 16;
+            if address.device == TARGET.device || class == 0x0604 {
+                return Err("unexpected-bridge");
+            }
+        }
+    }
+    Ok(Route {
+        bus,
+        windows,
+        command: u16::from_le_bytes(snapshot[4..6].try_into().unwrap()),
+    })
+}
+
+fn check_bus(
+    read: &mut impl FnMut(Bdf, u8) -> u32,
+    bus: u8,
+    attached: bool,
+) -> Result<(), &'static str> {
+    for device in 0..32 {
+        for function in 0..8 {
+            let address = Bdf {
+                bus,
+                device,
+                function,
+            };
+            let identity = read(address, 0);
+            if attached && device == 0 && function == 0 {
+                if identity != MODERN_BLOCK {
+                    return Err("endpoint-identity");
+                }
+            } else if identity as u16 != NO_VENDOR {
+                return Err(if attached {
+                    "unexpected-sibling"
+                } else {
+                    "cold-present"
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn endpoint_snapshot(
+    read: &mut impl FnMut(Bdf, u8) -> u32,
+    address: Bdf,
+) -> Result<[u8; 256], &'static str> {
+    let mut snapshot = [0; 256];
+    for (index, word) in snapshot.chunks_exact_mut(4).enumerate() {
+        word.copy_from_slice(&read(address, (index * 4) as u8).to_le_bytes());
+    }
+    if u32::from_le_bytes(snapshot[..4].try_into().unwrap()) != MODERN_BLOCK
+        || snapshot[14] != 0
+        || snapshot[10..12] != [0, 1]
+        || read(address, 0) != MODERN_BLOCK
+        || snapshot[6] & 0x10 == 0
+    {
+        return Err("endpoint-identity");
+    }
+    if u16::from_le_bytes(snapshot[4..6].try_into().unwrap()) & 7 != 0 {
+        return Err("endpoint-active");
+    }
+    if u32::from_le_bytes(snapshot[0x30..0x34].try_into().unwrap()) != 0 {
+        return Err("endpoint-rom");
+    }
+    let assignments = bar::decode(&snapshot).map_err(|_| "endpoint-bars")?;
+    if assignments
+        .iter()
+        .enumerate()
+        .any(|(slot, assignment)| match assignment {
+            Assignment::Continuation { .. } => false,
+            Assignment::Unassigned => snapshot[0x10 + slot * 4] & 1 != 0,
+            _ => true,
+        })
+    {
+        return Err("endpoint-bars");
+    }
+    read::check_interrupts_disabled(&snapshot)?;
+    Ok(snapshot)
+}
+
+fn restore<T>(io: Mechanism1, result: Result<T, &'static str>) -> Result<T, Refusal> {
+    let restored = io.restore_verified();
+    if !restored {
+        return Err(Refusal {
+            reason: "selector-restore",
+            selector_restored: false,
+        });
+    }
+    result.map_err(|reason| Refusal {
+        reason,
+        selector_restored: true,
+    })
+}
+
+/// # Safety
+/// The caller has verified the sole live BSP, masked IRQs, TCG platform and
+/// exclusive externally reserved fixture lifetime. Each wait releases the
+/// configuration guard before enabling the timer interrupt.
+unsafe fn acquire_late_endpoint() -> Result<HotplugFixture, Refusal> {
+    // SAFETY: The caller established exclusive configuration-port ownership.
+    let mut io = unsafe { Mechanism1::claim() };
+    let mut read = |address, offset| io.read(address, offset);
+    let route = read_route(&mut read).and_then(|route| {
+        check_bus(&mut read, route.bus, false)?;
+        Ok(route)
+    });
+    let route = restore(io, route)?;
+    let bus = route.bus;
+    let address = Bdf {
+        bus,
+        device: 0,
+        function: 0,
+    };
+    for (kind, window) in [
+        ("memory", route.windows.non_prefetchable),
+        ("prefetch", route.windows.prefetchable),
+    ] {
+        let range = window.expect("validated bridge window").range();
+        serial::line(format_args!(
+            "BNIX_PCI_HOTPLUG_WINDOW kind={kind} base={:016x} end={:016x}",
+            range.start, range.end
+        ));
+    }
+    let timer = PreemptionTimer::unmask();
+    let start = timer.ticks();
+    serial::line(format_args!(
+        "BNIX_PCI_HOTPLUG_READY bridge=00:06.0 bus={bus:02x} target={bus:02x}:00.0"
+    ));
+    loop {
+        // SAFETY: Each iteration owns the masked selector and releases it
+        // before sleeping. No AP or other PCI consumer can race this path.
+        let mut io = unsafe { Mechanism1::claim() };
+        if io.read(address, 0) as u16 != NO_VENDOR {
+            let mut read = |address, offset| io.read(address, offset);
+            let result = read_route(&mut read).and_then(|current| {
+                if current != route {
+                    return Err("bridge-changed");
+                }
+                check_bus(&mut read, bus, true)?;
+                let snapshot = endpoint_snapshot(&mut read, address)?;
+                check_bus(&mut read, bus, true)?;
+                Ok(snapshot)
+            });
+            drop(timer);
+            return match result {
+                Ok(snapshot) => Ok(HotplugFixture {
+                    io,
+                    address,
+                    snapshot,
+                    windows: Some(route.windows),
+                }),
+                Err(reason) => restore(io, Err(reason)),
+            };
+        }
+        let timed_out = timer.ticks().wrapping_sub(start) >= WAIT_TICKS;
+        if timed_out {
+            let result = check_bus(&mut |address, offset| io.read(address, offset), bus, false)
+                .and(Err("target-absent"));
+            return restore(io, result);
+        }
+        restore(io, Ok(()))?;
+        timer.idle_until_tick();
+    }
+}

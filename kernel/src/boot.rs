@@ -214,16 +214,16 @@ impl BootMmioPage {
     }
 }
 
-#[cfg(feature = "vm-test")]
+#[cfg(any(feature = "vm-test", feature = "storage-service"))]
 const MAX_MMIO_DENIALS: usize = 128;
 
-#[cfg(feature = "vm-test")]
+#[cfg(any(feature = "vm-test", feature = "storage-service"))]
 pub(crate) struct MmioPolicy {
     denied: [(u64, u64); MAX_MMIO_DENIALS],
     count: usize,
 }
 
-#[cfg(feature = "vm-test")]
+#[cfg(any(feature = "vm-test", feature = "storage-service"))]
 impl MmioPolicy {
     pub(crate) fn admit(&self, physical: u64, physical_limit: u64) -> Option<BootMmioPage> {
         let end = physical.checked_add(FRAME_BYTES)?;
@@ -248,7 +248,7 @@ impl Info {
     /// # Safety
     /// The BSP calls this once before any AP release and while Limine map
     /// pointers are still accessible.
-    #[cfg(feature = "vm-test")]
+    #[cfg(any(feature = "vm-test", feature = "storage-service"))]
     pub(crate) unsafe fn snapshot_mmio_policy(&self) -> Option<&'static MmioPolicy> {
         struct Snapshot(UnsafeCell<core::mem::MaybeUninit<MmioPolicy>>);
         // SAFETY: The single BSP initializes the snapshot once before publication.

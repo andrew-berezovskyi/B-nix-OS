@@ -6,6 +6,7 @@ publish = false
 
 [features]
 vm-test = ["dep:bnix-fat32", "dep:bnix-gpt", "dep:bnix-rootfs", "dep:bnix-virtio-pci"]
+storage-service = ["dep:bnix-gpt", "dep:bnix-rootfs", "dep:bnix-virtio-pci"]
 
 [dependencies]
 bnix-acpi = { path = "../crates/bnix-acpi" }

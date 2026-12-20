@@ -1,7 +1,9 @@
-//! Exclusive, scoped supervisor MMIO for isolated one-BSP VM probes.
+//! Exclusive, scoped supervisor MMIO for an authorized one-BSP hardware owner.
 
 use super::{ADDRESS, Error, NX, PRESENT, RW, Tables, USER, WRITABLE};
-use crate::{arch, boot};
+use crate::arch;
+#[cfg(feature = "vm-test")]
+use crate::boot;
 use bnix_memory::FrameAllocator;
 
 const PAGE: u64 = 0xffff_fc80_0000_0000;
@@ -47,10 +49,12 @@ pub(crate) struct PlatformMmioMapping<'a, 'map, A> {
 }
 
 impl<'map, A: HardwareMmioAuthority> PlatformMmioMapping<'_, 'map, A> {
+    #[cfg(feature = "vm-test")]
     pub(crate) fn virtual_page(&self) -> u64 {
         PAGE
     }
 
+    #[cfg(feature = "vm-test")]
     pub(crate) fn authority_mut(&mut self) -> &mut A {
         self.authority
     }
@@ -92,6 +96,7 @@ impl<'map, A: HardwareMmioAuthority> PlatformMmioMapping<'_, 'map, A> {
 }
 
 impl Tables {
+    #[cfg(feature = "vm-test")]
     pub(crate) fn map_platform_mmio<'a, 'map, A: HardwareMmioAuthority>(
         &'a mut self,
         authority: &'a mut A,
@@ -198,6 +203,7 @@ fn virtual_page(index: usize) -> u64 {
 }
 
 /// Build-profile gate for the standalone lifecycle proof.
+#[cfg(feature = "vm-test")]
 pub(crate) const PROBE: bool = match option_env!("BNIX_SCOPED_MMIO_TEST") {
     Some(value) => matches!(value.as_bytes(), [b'1']),
     None => false,
@@ -205,11 +211,13 @@ pub(crate) const PROBE: bool = match option_env!("BNIX_SCOPED_MMIO_TEST") {
 
 /// Non-PCI authority for the CPU-local xAPIC test. It is created only from
 /// the verified IA32_APIC_BASE of the only online CPU in this profile.
+#[cfg(feature = "vm-test")]
 struct LocalApic(u64);
 
 // SAFETY: This authority is only minted from the verified hardware MSR inside
 // run_probe. It exposes its address only there, has no BME or external endpoint,
 // and only the test's masked BSP can issue a synchronous register read.
+#[cfg(feature = "vm-test")]
 unsafe impl HardwareMmioAuthority for LocalApic {
     fn physical_page(&self) -> u64 {
         self.0
@@ -222,6 +230,7 @@ unsafe impl HardwareMmioAuthority for LocalApic {
     }
 }
 
+#[cfg(feature = "vm-test")]
 pub(crate) fn run_probe(
     tables: &mut Tables,
     frames: &mut FrameAllocator<'_>,

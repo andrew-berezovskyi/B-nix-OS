@@ -1,4 +1,4 @@
-//! VM-only, polling VirtIO block requests through an exclusive q35 endpoint.
+//! Polling VirtIO block requests through an exclusive authorized q35 endpoint.
 
 use bnix_memory::{FRAME_BYTES, FrameAllocator};
 use bnix_virtio_pci::{
@@ -21,62 +21,96 @@ use crate::{
     },
 };
 
-use super::{SizingConfig, wait_hotplug};
+#[cfg(feature = "vm-test")]
+use super::wait_hotplug;
+use super::{HotplugFixture, SizingConfig};
 
 #[path = "pci_read_blocks.rs"]
 mod blocks;
 
+#[cfg(feature = "vm-test")]
 #[path = "pci_read_file.rs"]
 mod file;
+#[cfg(feature = "vm-test")]
 pub(crate) use file::probe_hotplug_virtio_file_read;
 
+#[cfg(feature = "vm-test")]
 #[path = "pci_read_fat32.rs"]
 mod fat32;
+#[cfg(feature = "vm-test")]
 pub(crate) use fat32::probe_hotplug_virtio_fat32;
 
+#[cfg(feature = "vm-test")]
 #[path = "pci_read_flush.rs"]
 mod flush;
+#[cfg(feature = "vm-test")]
 pub(crate) use flush::probe_hotplug_virtio_flush;
 
+#[cfg(feature = "vm-test")]
 #[path = "pci_read_gpt.rs"]
 mod gpt;
+#[cfg(feature = "vm-test")]
 pub(crate) use gpt::probe_hotplug_virtio_gpt;
 
+#[cfg(feature = "vm-test")]
 #[path = "pci_read_inventory.rs"]
 mod inventory;
+#[cfg(feature = "vm-test")]
 pub(crate) use inventory::probe_hotplug_virtio_inventory;
 
+#[cfg(feature = "vm-test")]
 #[path = "pci_read_namespace_edit.rs"]
 mod namespace_edit;
+#[cfg(feature = "vm-test")]
 pub(crate) use namespace_edit::probe_hotplug_virtio_namespace_edit;
 
 #[path = "pci_read_queue.rs"]
 mod queue;
-use queue::{BYTES, QUEUE_SIZE, RequestQueue};
+#[cfg(feature = "vm-test")]
+use queue::QUEUE_SIZE;
+use queue::{BYTES, RequestQueue};
 
+#[cfg(feature = "vm-test")]
 #[path = "pci_read_root.rs"]
 mod root;
+#[cfg(feature = "vm-test")]
 pub(crate) use root::probe_hotplug_virtio_root_recovery;
 
+#[cfg(feature = "vm-test")]
 #[path = "pci_read_root_commit.rs"]
 mod root_commit;
+#[cfg(feature = "vm-test")]
 pub(crate) use root_commit::probe_hotplug_virtio_root_commit;
 
+#[cfg(feature = "vm-test")]
 #[path = "pci_read_replacement.rs"]
 mod replacement;
+#[cfg(feature = "vm-test")]
 pub(crate) use replacement::probe_hotplug_virtio_replacement;
 
+#[cfg(feature = "vm-test")]
 #[path = "pci_read_volume.rs"]
 mod volume;
+#[cfg(feature = "vm-test")]
 pub(crate) use volume::probe_hotplug_virtio_volume;
 
+#[cfg(feature = "vm-test")]
 #[path = "pci_read_write.rs"]
 mod write;
+#[cfg(feature = "vm-test")]
 pub(crate) use write::probe_hotplug_virtio_write;
 
+#[cfg(feature = "vm-test")]
 const LBA: u64 = 7;
+#[cfg(feature = "vm-test")]
 const SECTOR_FIXTURE_BLOCKS: u64 = 4096;
+#[cfg(feature = "storage-service")]
+#[path = "pci_read_service.rs"]
+mod service;
+#[cfg(feature = "storage-service")]
+pub(crate) use service::StorageVolume;
 const RESET_ATTEMPTS: NonZeroU16 = NonZeroU16::new(64).unwrap();
+#[cfg(feature = "vm-test")]
 type Payload = [u8; BYTES];
 
 struct Aperture<'a, 'lease, 'config> {
@@ -111,6 +145,7 @@ unsafe impl HardwareMmioGroupAuthority for Aperture<'_, '_, '_> {
 /// Run on the sole BSP with the dedicated q35/OVMF root port and no IOMMU
 /// remapping. The host inserts only the exclusive reset-state fixture after
 /// READY and must not remove or reconfigure it before this probe returns.
+#[cfg(feature = "vm-test")]
 pub(crate) unsafe fn probe_hotplug_virtio_read(
     tables: &mut Tables,
     frames: &mut FrameAllocator<'_>,
@@ -138,6 +173,7 @@ pub(crate) unsafe fn probe_hotplug_virtio_read(
 ///
 /// # Safety
 /// The same exclusive QEMU fixture contract as the public probes applies.
+#[cfg(feature = "vm-test")]
 unsafe fn probe<T>(
     tables: &mut Tables,
     frames: &mut FrameAllocator<'_>,
@@ -156,6 +192,7 @@ unsafe fn probe<T>(
 ///
 /// # Safety
 /// The exclusive fixture contract applies. Retire each task before returning.
+#[cfg(feature = "vm-test")]
 unsafe fn probe_with_context<T>(
     tables: &mut Tables,
     frames: &mut FrameAllocator<'_>,
@@ -179,8 +216,12 @@ unsafe fn probe_with_context<T>(
 }
 
 enum Access {
+    #[cfg(feature = "vm-test")]
     MmioOnly,
+    #[cfg(feature = "vm-test")]
     BusMaster,
+    #[cfg(feature = "storage-service")]
+    ReadOnlyStorage,
 }
 
 /// Run a workload with a checked endpoint Command state and shared teardown.
@@ -188,6 +229,7 @@ enum Access {
 /// # Safety
 /// The caller must guarantee the same exclusive, disposable QEMU fixture
 /// and DMA contract as the official probe. MMIO-only workloads cannot DMA.
+#[cfg(feature = "vm-test")]
 unsafe fn probe_device<T>(
     tables: &mut Tables,
     frames: &mut FrameAllocator<'_>,
@@ -198,6 +240,7 @@ unsafe fn probe_device<T>(
     unsafe { probe_device_with_context(tables, frames, access, |adapter, _, _| operation(adapter)) }
 }
 
+#[cfg(feature = "vm-test")]
 unsafe fn probe_device_with_context<T>(
     tables: &mut Tables,
     frames: &mut FrameAllocator<'_>,
@@ -213,6 +256,26 @@ unsafe fn probe_device_with_context<T>(
     let Some(mut fixture) = fixture else {
         return (bus, None);
     };
+    let result = run_admitted_device(tables, frames, &mut fixture, access, operation);
+    drop(fixture);
+    let payload = result.unwrap_or_else(|error| panic!("VirtIO fixture failed: {error}"));
+    (bus, Some(payload))
+}
+
+/// A checked endpoint already has unique late-insertion ownership. An ordinary
+/// workload may refuse its media after verified teardown, while uncertain
+/// reset/Command/BAR restoration still halts and quarantines DMA resources.
+fn run_admitted_device<T>(
+    tables: &mut Tables,
+    frames: &mut FrameAllocator<'_>,
+    fixture: &mut HotplugFixture,
+    access: Access,
+    operation: impl FnOnce(
+        &mut BlockConfiguration<ReadBus<'_>>,
+        &Tables,
+        &mut FrameAllocator<'_>,
+    ) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
     let windows = fixture.windows.expect("validated PCI bridge windows");
     let initial_frames = frames.available();
     let mut config = SizingConfig {
@@ -244,13 +307,33 @@ unsafe fn probe_device_with_context<T>(
     // SAFETY: inspect confirmed device reset and exact MEM/BME-off readback
     // before unmapping. The outer lease also restored the BARs.
     unsafe { dma.release(frames) }.expect("VirtIO DMA frame release");
-    drop(fixture);
     assert_eq!(frames.available(), initial_frames, "VirtIO leaked frames");
-
-    let payload = result.unwrap_or_else(|error| panic!("VirtIO fixture failed: {error}"));
-    (bus, Some(payload))
+    result
 }
 
+#[cfg(feature = "storage-service")]
+pub(super) fn run_storage<T>(
+    tables: &mut Tables,
+    frames: &mut FrameAllocator<'_>,
+    fixture: &mut HotplugFixture,
+    operation: impl FnOnce(
+        &mut StorageVolume<'_, '_, '_, '_, '_, '_>,
+        &Tables,
+        &mut FrameAllocator<'_>,
+    ) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    run_admitted_device(
+        tables,
+        frames,
+        fixture,
+        Access::ReadOnlyStorage,
+        |adapter, tables, frames| {
+            run_workload(adapter, |reader| {
+                service::mount_and_read(reader, tables, frames, operation)
+            })
+        },
+    )
+}
 fn inspect<T>(
     tables: &mut Tables,
     frames: &mut FrameAllocator<'_>,
@@ -296,6 +379,7 @@ fn inspect<T>(
             device: device.mapped(device_va),
             notify: notify.mapped(notify_va),
             queue,
+            #[cfg(feature = "vm-test")]
             flush_clock: None,
         },
         RESET_ATTEMPTS,
@@ -309,19 +393,38 @@ fn inspect<T>(
             match lease.with_decode(|| adapter.bus_mut().read_u8(status.bar(), status.offset())) {
                 Ok(Ok(0)) => {
                     let (access, operation) = workload;
-                    let run = || {
-                        let result = operation(&mut adapter, tables, frames);
-                        adapter
-                            .reset(RESET_ATTEMPTS)
-                            .map_err(|_| "device reset unacknowledged")?;
-                        Ok(result)
+                    let admission = match access {
+                        #[cfg(feature = "storage-service")]
+                        Access::ReadOnlyStorage => lease
+                            .with_decode(|| check_storage_features(&mut adapter))
+                            .map_err(|_| "storage readonly feature access failed")
+                            .and_then(|result| result),
+                        #[cfg(feature = "vm-test")]
+                        _ => Ok(true),
                     };
-                    match access {
-                        Access::MmioOnly => lease.with_decode(run),
-                        Access::BusMaster => lease.with_bus_master(run),
+                    match admission {
+                        Ok(false) => Ok(Err("not-readonly")),
+                        Err(error) => Err(error),
+                        Ok(true) => {
+                            let run = || {
+                                let result = operation(&mut adapter, tables, frames);
+                                adapter
+                                    .reset(RESET_ATTEMPTS)
+                                    .map_err(|_| "device reset unacknowledged")?;
+                                Ok(result)
+                            };
+                            match access {
+                                #[cfg(feature = "vm-test")]
+                                Access::MmioOnly => lease.with_decode(run),
+                                #[cfg(feature = "vm-test")]
+                                Access::BusMaster => lease.with_bus_master(run),
+                                #[cfg(feature = "storage-service")]
+                                Access::ReadOnlyStorage => lease.with_bus_master(run),
+                            }
+                            .map_err(|_| "active PCI command transaction failed")
+                            .and_then(|value| value)
+                        }
                     }
-                    .map_err(|_| "active PCI command transaction failed")
-                    .and_then(|value| value)
                 }
                 _ => Err("device failed inactive status preflight"),
             }
@@ -331,6 +434,33 @@ fn inspect<T>(
     result
 }
 
+#[cfg(feature = "storage-service")]
+fn check_storage_features(
+    adapter: &mut BlockConfiguration<ReadBus<'_>>,
+) -> Result<bool, &'static str> {
+    // VirtIO 1.2: VIRTIO_BLK_F_RO is bit 5 in bank 0 and VERSION_1 is
+    // bit 32 (bit 0 of bank 1). The reset-state feature selector is saved
+    // and restored with readback while MEM decoding alone is enabled.
+    const BLOCK_READ_ONLY: u32 = 1 << 5;
+    const VERSION_ONE: u32 = 1;
+    let registers = adapter.registers().common;
+    let selector = registers.device_feature_select;
+    let feature = registers.device_feature;
+    let bus = adapter.bus_mut();
+    let saved = bus.read_le32(selector.bar(), selector.offset())?;
+    let features = (|| {
+        bus.write_le32(selector.bar(), selector.offset(), 0)?;
+        let low = bus.read_le32(feature.bar(), feature.offset())?;
+        bus.write_le32(selector.bar(), selector.offset(), 1)?;
+        let high = bus.read_le32(feature.bar(), feature.offset())?;
+        Ok(low & BLOCK_READ_ONLY != 0 && high & VERSION_ONE != 0)
+    })();
+    bus.write_le32(selector.bar(), selector.offset(), saved)?;
+    if bus.read_le32(selector.bar(), selector.offset())? != saved {
+        return Err("storage feature selector restore failed");
+    }
+    features
+}
 fn run_workload<T>(
     adapter: &mut BlockConfiguration<ReadBus<'_>>,
     operation: impl FnOnce(&mut Reader<'_, ReadBus<'_>>) -> Result<T, &'static str>,
@@ -346,6 +476,7 @@ fn run_workload<T>(
     operation(&mut reader)
 }
 
+#[cfg(feature = "vm-test")]
 fn read_sector(reader: &mut Reader<'_, ReadBus<'_>>) -> Result<Payload, &'static str> {
     if reader.block_config().block_count() != SECTOR_FIXTURE_BLOCKS {
         return Err("unexpected sector fixture geometry");
@@ -361,10 +492,18 @@ fn read_sector(reader: &mut Reader<'_, ReadBus<'_>>) -> Result<Payload, &'static
     Ok(data)
 }
 
-// Transport::discover validates the entire linked capability list first.
-fn check_interrupts_disabled(snapshot: &[u8; 256]) -> Result<(), &'static str> {
+// Check the entire conventional linked capability list even before BAR sizing.
+pub(super) fn check_interrupts_disabled(snapshot: &[u8; 256]) -> Result<(), &'static str> {
     let mut capability = usize::from(snapshot[0x34]);
+    let mut visited = [false; 64];
     while capability != 0 {
+        if !(0x40..=0xfc).contains(&capability)
+            || !capability.is_multiple_of(4)
+            || visited[capability / 4]
+        {
+            return Err("invalid interrupt capability chain");
+        }
+        visited[capability / 4] = true;
         let [kind, next, lower, upper] = <[u8; 4]>::try_from(
             snapshot
                 .get(capability..capability + 4)
@@ -446,6 +585,7 @@ struct ReadBus<'a> {
     device: MappedRegion,
     notify: MappedRegion,
     queue: RequestQueue<'a>,
+    #[cfg(feature = "vm-test")]
     flush_clock: Option<crate::arch::flush_clock::Clock>,
 }
 
