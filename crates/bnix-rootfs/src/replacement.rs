@@ -6,7 +6,7 @@ use core::{convert::Infallible, num::NonZeroU64};
 use crate::{
     Checkpoint, CopyError, RecoveryError,
     commit::WritableBlockDevice,
-    inode::{self, Metadata},
+    inode::{self, Inode, Metadata},
     recover,
     space::{self, Extent},
 };
@@ -36,6 +36,7 @@ pub enum PlanError {
     GenerationExhausted,
     MissingRootReservation,
     FileTooLarge,
+    RangeOutsideFile,
     Allocation(space::Error),
     Full,
 }
@@ -48,6 +49,12 @@ pub struct Placement {
     pub root_lba: u64,
 }
 
+#[derive(Clone, Copy)]
+struct FixedRange {
+    first_block: u64,
+    end_block: u64,
+}
+
 pub struct Plan {
     geometry: Geometry,
     active_slot: u8,
@@ -55,6 +62,7 @@ pub struct Plan {
     previous: Checkpoint,
     metadata: Metadata,
     placement: Placement,
+    fixed_range: Option<FixedRange>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,11 +148,62 @@ impl Plan {
         Self::with_limit(geometry, snapshot, metadata, limit)
     }
 
+    /// Reserve only the sectors intersecting a nonempty fixed-length update.
+    /// The old inode's unmodified physical extents remain immutable.
+    pub(crate) fn new_range(
+        geometry: Geometry,
+        snapshot: Snapshot<'_>,
+        metadata: Metadata,
+        offset: u64,
+        end: u64,
+    ) -> Result<Self, PlanError> {
+        if offset >= end || end > metadata.len_bytes {
+            return Err(PlanError::RangeOutsideFile);
+        }
+        if metadata.len_bytes > MAX_STREAM_BYTES {
+            return Err(PlanError::FileTooLarge);
+        }
+        let width = u64::from(geometry.block_bytes());
+        let range = FixedRange {
+            first_block: offset / width,
+            end_block: end.div_ceil(width),
+        };
+        Self::reserve(
+            geometry,
+            snapshot,
+            metadata,
+            range.end_block - range.first_block,
+            MAX_DATA_BLOCKS,
+            Some(range),
+        )
+    }
+
     fn with_limit(
         geometry: Geometry,
         snapshot: Snapshot<'_>,
         metadata: Metadata,
         max_data_blocks: u64,
+    ) -> Result<Self, PlanError> {
+        let data_blocks = metadata
+            .len_bytes
+            .div_ceil(u64::from(geometry.block_bytes()));
+        Self::reserve(
+            geometry,
+            snapshot,
+            metadata,
+            data_blocks,
+            max_data_blocks,
+            None,
+        )
+    }
+
+    fn reserve(
+        geometry: Geometry,
+        snapshot: Snapshot<'_>,
+        metadata: Metadata,
+        data_blocks: u64,
+        max_data_blocks: u64,
+        fixed_range: Option<FixedRange>,
     ) -> Result<Self, PlanError> {
         let current = snapshot.current.checkpoint;
         let previous = snapshot.previous.checkpoint;
@@ -167,9 +226,6 @@ impl Plan {
         }) {
             return Err(PlanError::MissingRootReservation);
         }
-        let data_blocks = metadata
-            .len_bytes
-            .div_ceil(u64::from(geometry.block_bytes()));
         if data_blocks > max_data_blocks {
             return Err(PlanError::FileTooLarge);
         }
@@ -202,11 +258,46 @@ impl Plan {
             previous,
             metadata,
             placement,
+            fixed_range,
         })
     }
 
     pub fn placement(&self) -> Placement {
         self.placement
+    }
+
+    /// Preflight the exact resulting inode record, including the finite v1
+    /// extent capacity. The same encoder runs again before stage writes.
+    pub(crate) fn encode_inode(
+        &self,
+        old_inode: Option<&Inode<'_>>,
+        sector: &mut [u8],
+    ) -> Result<(), inode::Error> {
+        if let Some(range) = self.fixed_range {
+            let old = old_inode.ok_or(inode::Error::Inode)?;
+            if old.geometry() != self.geometry {
+                return Err(inode::Error::Geometry);
+            }
+            if old.metadata() != self.metadata {
+                return Err(inode::Error::Inode);
+            }
+            let replaced = self.placement.data.ok_or(inode::Error::Coverage)?;
+            inode::encode_extents(
+                self.geometry,
+                self.placement.inode_lba,
+                self.metadata,
+                replacement_extents(old, range, replaced),
+                sector,
+            )
+        } else {
+            inode::encode(
+                self.geometry,
+                self.placement.inode_lba,
+                self.metadata,
+                self.placement.data.as_slice(),
+                sector,
+            )
+        }
     }
 
     /// Revalidate both checkpoint identities and slots before staging data and
@@ -225,7 +316,7 @@ impl Plan {
         if u64::try_from(payload.len()).ok() != Some(self.metadata.len_bytes) {
             return Err(StageError::PayloadLength);
         }
-        self.stage_from(device, scratch, |_, offset, output| {
+        self.stage_from(device, scratch, None, |_, offset, output| {
             let offset = usize::try_from(offset).expect("bounded payload offset");
             output.copy_from_slice(&payload[offset..offset + output.len()]);
             Ok::<(), Infallible>(())
@@ -243,6 +334,7 @@ impl Plan {
         self,
         device: &mut D,
         scratch: &mut [u8],
+        old_inode: Option<&Inode<'_>>,
         mut fill: impl FnMut(&mut D, u64, &mut [u8]) -> Result<(), S>,
     ) -> Result<Staged, StreamStageError<D::Error, S>> {
         let mut completed = 0;
@@ -255,14 +347,8 @@ impl Plan {
             .get_mut(..2 * width)
             .ok_or_else(|| stage_error(StageError::ScratchSize, completed))?;
         let (transfer_sector, inode_sector) = scratch.split_at_mut(width);
-        inode::encode(
-            self.geometry,
-            self.placement.inode_lba,
-            self.metadata,
-            self.placement.data.as_slice(),
-            inode_sector,
-        )
-        .map_err(|error| stage_error(StageError::Inode(error), completed))?;
+        self.encode_inode(old_inode, inode_sector)
+            .map_err(|error| stage_error(StageError::Inode(error), completed))?;
 
         check_geometry(device, self.geometry).map_err(|error| stage_error(error, completed))?;
         let recovered = recover(device, transfer_sector)
@@ -281,7 +367,9 @@ impl Plan {
             .data
             .into_iter()
             .flat_map(|part| part.start..part.end);
-        let mut offset = 0;
+        let mut offset = self
+            .fixed_range
+            .map_or(0, |range| range.first_block * width as u64);
         for lba in lbas {
             let count = (self.metadata.len_bytes - offset).min(width as u64) as usize;
             transfer_sector.fill(0);
@@ -312,6 +400,51 @@ impl Plan {
             inactive_slot: self.active_slot ^ 1,
         })
     }
+}
+
+/// The original inode is valid and its extents are in logical order. Slice
+/// the immutable prefix and suffix in block units, insert the reserved run,
+/// then coalesce only physically adjacent pieces in that same logical order.
+fn replacement_extents<'a>(
+    old: &Inode<'a>,
+    range: FixedRange,
+    replaced: Extent,
+) -> impl Iterator<Item = Extent> + Clone + 'a {
+    let prefix = old
+        .extents()
+        .scan(0_u64, move |logical, extent| {
+            let start = *logical;
+            *logical += extent.end - extent.start;
+            let end = (*logical).min(range.first_block);
+            Some((start < end).then_some(Extent {
+                start: extent.start,
+                end: extent.start + end.saturating_sub(start),
+            }))
+        })
+        .flatten();
+    let suffix = old
+        .extents()
+        .scan(0_u64, move |logical, extent| {
+            let start = *logical;
+            *logical += extent.end - extent.start;
+            let keep = start.max(range.end_block);
+            Some((keep < *logical).then_some(Extent {
+                start: extent.end - logical.saturating_sub(keep),
+                end: extent.end,
+            }))
+        })
+        .flatten();
+    let mut pieces = prefix
+        .chain(core::iter::once(replaced))
+        .chain(suffix)
+        .peekable();
+    core::iter::from_fn(move || {
+        let mut extent = pieces.next()?;
+        while let Some(next) = pieces.next_if(|next| extent.end == next.start) {
+            extent.end = next.end;
+        }
+        Some(extent)
+    })
 }
 
 fn check_geometry<D: WritableBlockDevice>(

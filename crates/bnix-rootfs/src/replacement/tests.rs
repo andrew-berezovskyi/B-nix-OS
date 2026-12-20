@@ -420,3 +420,58 @@ fn staged_inode_can_be_linked_by_index_before_existing_root_publisher_flushes() 
     assert_eq!(result, Ok(4));
     assert_eq!(&output, b"data");
 }
+
+#[test]
+fn fixed_range_extent_slices_merge_only_adjacent_file_order_runs() {
+    let geometry = Geometry::new(512, 100).unwrap();
+    let mut sector = [0; 512];
+    inode::encode(
+        geometry,
+        6,
+        Metadata {
+            inode: NonZeroU64::MIN,
+            len_bytes: 6 * 512,
+            uid: 1001,
+            gid: 2002,
+            mode: 0o640,
+        },
+        &[
+            Extent { start: 20, end: 22 },
+            Extent { start: 22, end: 24 },
+            Extent { start: 30, end: 32 },
+        ],
+        &mut sector,
+    )
+    .unwrap();
+    let old = Inode::parse(geometry, 6, &sector).unwrap();
+    assert!(
+        replacement_extents(
+            &old,
+            FixedRange {
+                first_block: 5,
+                end_block: 6
+            },
+            Extent { start: 60, end: 61 }
+        )
+        .eq([
+            Extent { start: 20, end: 24 },
+            Extent { start: 30, end: 31 },
+            Extent { start: 60, end: 61 },
+        ])
+    );
+    assert!(
+        replacement_extents(
+            &old,
+            FixedRange {
+                first_block: 1,
+                end_block: 5
+            },
+            Extent { start: 60, end: 64 }
+        )
+        .eq([
+            Extent { start: 20, end: 21 },
+            Extent { start: 60, end: 64 },
+            Extent { start: 31, end: 32 },
+        ])
+    );
+}

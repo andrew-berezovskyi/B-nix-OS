@@ -137,6 +137,7 @@ pub enum Error<E> {
     Layout,
     Geometry,
     OffsetOverflow,
+    RangeOutsideFile,
     Scratch,
     Full,
     TooLarge,
@@ -239,7 +240,7 @@ pub fn write_at<D: WritableBlockDevice>(
             stage,
         },
         inventory_budget,
-        Some(payload.len()),
+        WriteMode::Buffered(payload.len()),
     )?;
     let Prepared {
         plan,
@@ -313,6 +314,37 @@ pub fn write_at_streaming<D: WritableBlockDevice, S: Source>(
     )
 }
 
+/// Fixed-length bounded COW replacement of only touched logical sectors.
+/// Unmodified extent slices remain immutable under both retained trees.
+/// Nonempty writes must fit the old file length, at most 32 MiB, and span
+/// at most 128 sectors. If v1 extent capacity cannot represent the result,
+/// the inode encoder refuses before the first write. Empty authorized
+/// writes retain the existing no-op policy. The caller exclusively owns
+/// the device and both complete retained snapshots throughout.
+pub fn write_at_streaming_range<D: WritableBlockDevice, S: Source>(
+    device: &mut D,
+    request: StreamRequest<'_>,
+    source: &mut S,
+    pinned: &[Extent],
+    scratch: StreamScratch<'_>,
+    inventory_budget: u32,
+    max_blocks_per_transfer: NonZeroU32,
+) -> Result<Outcome, StreamError<D::Error, S::Error>> {
+    write_stream(
+        device,
+        WriteTarget {
+            request,
+            authorized: None,
+        },
+        source,
+        pinned,
+        scratch,
+        inventory_budget,
+        max_blocks_per_transfer,
+        WriteMode::FixedRange,
+    )
+}
+
 pub(crate) fn write_at_streaming_target<D: WritableBlockDevice, S: Source>(
     device: &mut D,
     target: WriteTarget<'_>,
@@ -322,8 +354,41 @@ pub(crate) fn write_at_streaming_target<D: WritableBlockDevice, S: Source>(
     inventory_budget: u32,
     max_blocks_per_transfer: NonZeroU32,
 ) -> Result<Outcome, StreamError<D::Error, S::Error>> {
+    write_stream(
+        device,
+        target,
+        source,
+        pinned,
+        scratch,
+        inventory_budget,
+        max_blocks_per_transfer,
+        WriteMode::Streaming,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum WriteMode {
+    Buffered(usize),
+    Streaming,
+    FixedRange,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Shared bounded stream entry preserves caller scratch, budget and transfer policy."
+)]
+fn write_stream<D: WritableBlockDevice, S: Source>(
+    device: &mut D,
+    target: WriteTarget<'_>,
+    source: &mut S,
+    pinned: &[Extent],
+    scratch: StreamScratch<'_>,
+    inventory_budget: u32,
+    max_blocks_per_transfer: NonZeroU32,
+    mode: WriteMode,
+) -> Result<Outcome, StreamError<D::Error, S::Error>> {
     let request = target.request;
-    let preparation = prepare(device, target, pinned, scratch, inventory_budget, None)
+    let preparation = prepare(device, target, pinned, scratch, inventory_budget, mode)
         .map_err(StreamError::File)?;
     let Prepared {
         plan,
@@ -338,58 +403,64 @@ pub(crate) fn write_at_streaming_target<D: WritableBlockDevice, S: Source>(
     let old_end = old_inode.metadata().len_bytes;
     let result = (|| {
         let staged = plan
-            .stage_from(device, stage, |device, logical_offset, output| {
-                let block_end = logical_offset + output.len() as u64;
-                let overlap_start = request.offset.max(logical_offset);
-                let overlap_end = source_end.min(block_end);
-                // Preserve the old logical prefix and suffix in trusted scratch.
-                // The independently zeroed sector handles bytes beyond old EOF.
-                let old_count = old_end
-                    .saturating_sub(logical_offset)
-                    .min(output.len() as u64) as usize;
-                let old_fully_replaced = overlap_start == logical_offset
-                    && overlap_end >= logical_offset + old_count as u64;
-                if old_count != 0 && !old_fully_replaced {
-                    let count = file::read_at_authorized(
-                        device,
-                        &old_inode,
-                        logical_offset,
-                        &mut output[..old_count],
-                        publication.transfer,
-                        max_blocks_per_transfer,
-                    )
-                    .map_err(StreamFillError::Old)?;
-                    if count != old_count {
-                        return Err(StreamFillError::ShortOld {
-                            expected: old_count,
-                            actual: count,
-                        });
+            .stage_from(
+                device,
+                stage,
+                Some(&old_inode),
+                |device, logical_offset, output| {
+                    let block_end = logical_offset + output.len() as u64;
+                    let overlap_start = request.offset.max(logical_offset);
+                    let overlap_end = source_end.min(block_end);
+                    // Preserve the old logical prefix and suffix in trusted scratch.
+                    // The independently zeroed sector handles bytes beyond old EOF.
+                    let old_count = old_end
+                        .saturating_sub(logical_offset)
+                        .min(output.len() as u64) as usize;
+                    let old_fully_replaced = overlap_start == logical_offset
+                        && overlap_end >= logical_offset + old_count as u64;
+                    if old_count != 0 && !old_fully_replaced {
+                        let count = file::read_at_authorized(
+                            device,
+                            &old_inode,
+                            logical_offset,
+                            &mut output[..old_count],
+                            publication.transfer,
+                            max_blocks_per_transfer,
+                        )
+                        .map_err(StreamFillError::Old)?;
+                        if count != old_count {
+                            return Err(StreamFillError::ShortOld {
+                                expected: old_count,
+                                actual: count,
+                            });
+                        }
                     }
-                }
-                if overlap_start < overlap_end {
-                    let offset = overlap_start - request.offset;
-                    let start = (overlap_start - logical_offset) as usize;
-                    let count = (overlap_end - overlap_start) as usize;
-                    // Source may see only its own range, never preserved old bytes.
-                    let input = &mut output[start..start + count];
-                    input.fill(0);
-                    let actual = source
-                        .read_at(offset, input)
-                        .map_err(|error| StreamFillError::Source { offset, error })?;
-                    if actual != count {
-                        return Err(StreamFillError::ShortSource {
-                            offset,
-                            expected: count,
-                            actual,
-                        });
+                    if overlap_start < overlap_end {
+                        let offset = overlap_start - request.offset;
+                        let start = (overlap_start - logical_offset) as usize;
+                        let count = (overlap_end - overlap_start) as usize;
+                        // Source may see only its own range, never preserved old bytes.
+                        let input = &mut output[start..start + count];
+                        input.fill(0);
+                        let actual = source
+                            .read_at(offset, input)
+                            .map_err(|error| StreamFillError::Source { offset, error })?;
+                        if actual != count {
+                            return Err(StreamFillError::ShortSource {
+                                offset,
+                                expected: count,
+                                actual,
+                            });
+                        }
                     }
-                }
-                Ok(())
-            })
+                    Ok(())
+                },
+            )
             .map_err(stream_stage_error)?;
         let completed_data_blocks = publication
-            .length
-            .div_ceil(u64::from(publication.geometry.block_bytes()));
+            .placement
+            .data
+            .map_or(0, |extent| extent.end - extent.start);
         publication
             .publish(device, staged)
             .map_err(|error| StreamError::AfterStage {
@@ -533,7 +604,7 @@ fn prepare<'a, D: WritableBlockDevice>(
     pinned: &[Extent],
     scratch: StreamScratch<'a>,
     inventory_budget: u32,
-    payload_capacity: Option<usize>,
+    mode: WriteMode,
 ) -> Result<Preparation<'a>, Error<D::Error>> {
     let request = target.request;
     if target.authorized.is_none() {
@@ -630,7 +701,14 @@ fn prepare<'a, D: WritableBlockDevice>(
     if count == 0 {
         return Ok(Preparation::Unchanged(metadata.len_bytes));
     }
-    let length = metadata.len_bytes.max(end);
+    let length = if matches!(mode, WriteMode::FixedRange) {
+        if end > metadata.len_bytes {
+            return Err(Error::RangeOutsideFile);
+        }
+        metadata.len_bytes
+    } else {
+        metadata.len_bytes.max(end)
+    };
     let new_index = sector(scratch.new_index, width)?;
     let transfer = sector(scratch.transfer, width)?;
     let stage = scratch.stage.get_mut(..2 * width).ok_or(Error::Scratch)?;
@@ -655,33 +733,33 @@ fn prepare<'a, D: WritableBlockDevice>(
     };
     let current_count = scan(checkpoint, previous, scratch.current_claims)?;
     let previous_count = scan(previous, checkpoint, scratch.previous_claims)?;
-    let plan_fn = if payload_capacity.is_some() {
-        Plan::new
-    } else {
-        Plan::new_streaming
+    let snapshot = Snapshot {
+        current_slot: state.slot,
+        current: OccupiedGeneration {
+            checkpoint,
+            reachable: &scratch.current_claims[..current_count],
+        },
+        previous: OccupiedGeneration {
+            checkpoint: previous,
+            reachable: &scratch.previous_claims[..previous_count],
+        },
+        pinned,
     };
-    let plan = plan_fn(
-        geometry,
-        Snapshot {
-            current_slot: state.slot,
-            current: OccupiedGeneration {
-                checkpoint,
-                reachable: &scratch.current_claims[..current_count],
-            },
-            previous: OccupiedGeneration {
-                checkpoint: previous,
-                reachable: &scratch.previous_claims[..previous_count],
-            },
-            pinned,
-        },
-        inode::Metadata {
-            len_bytes: length,
-            ..metadata
-        },
-    )
+    let new_metadata = inode::Metadata {
+        len_bytes: length,
+        ..metadata
+    };
+    let plan = match mode {
+        WriteMode::Buffered(_) => Plan::new(geometry, snapshot, new_metadata),
+        WriteMode::Streaming => Plan::new_streaming(geometry, snapshot, new_metadata),
+        WriteMode::FixedRange => {
+            Plan::new_range(geometry, snapshot, new_metadata, request.offset, end)
+        }
+    }
     .map_err(|error| match error {
         replacement::PlanError::Full => Error::Full,
         replacement::PlanError::FileTooLarge => Error::TooLarge,
+        replacement::PlanError::RangeOutsideFile => Error::RangeOutsideFile,
         _ => Error::Plan(error),
     })?;
     let placement = plan.placement();
@@ -689,7 +767,7 @@ fn prepare<'a, D: WritableBlockDevice>(
     let _ = usize::try_from(metadata.len_bytes).map_err(|_| Error::TooLarge)?;
     let _ = usize::try_from(request.offset).map_err(|_| Error::TooLarge)?;
     let count = usize::try_from(count).map_err(|_| Error::TooLarge)?;
-    if payload_capacity.is_some_and(|capacity| capacity < length_usize) {
+    if matches!(mode, WriteMode::Buffered(capacity) if capacity < length_usize) {
         return Err(Error::Scratch);
     }
 
@@ -749,6 +827,12 @@ fn prepare<'a, D: WritableBlockDevice>(
     let old_inode = Inode::parse(geometry, location, inode_sector).map_err(Error::Inode)?;
     if old_inode.metadata() != metadata || old_inode.checksum() != old_checksum {
         return Err(Error::Stale);
+    }
+    if matches!(mode, WriteMode::FixedRange) {
+        // Refuse an unrepresentable extent split before either the source
+        // is called or a data sector is submitted.
+        plan.encode_inode(Some(&old_inode), &mut stage[width..])
+            .map_err(Error::Inode)?;
     }
 
     Ok(Preparation::Ready(Prepared {

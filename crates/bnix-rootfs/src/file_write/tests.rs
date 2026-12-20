@@ -708,6 +708,37 @@ fn stream<D: WritableBlockDevice, S: Source>(
     )
 }
 
+fn stream_range<D: WritableBlockDevice, S: Source>(
+    disk: &mut D,
+    request: StreamRequest<'_>,
+    source: &mut S,
+    pins: &[Extent],
+    transfer: &mut [u8],
+    stage: &mut [u8],
+) -> Result<Outcome, StreamError<D::Error, S::Error>> {
+    write_at_streaming_range(
+        disk,
+        request,
+        source,
+        pins,
+        StreamScratch {
+            nodes: &mut [Node::default(); 2],
+            jobs: &mut [],
+            current_claims: &mut [EMPTY; 64],
+            previous_claims: &mut [EMPTY; 64],
+            root: &mut [0; BYTES],
+            leaf: &mut [0; BYTES],
+            index: &mut [0; BYTES],
+            inode: &mut [0; BYTES],
+            new_index: &mut [0; BYTES],
+            transfer,
+            stage,
+        },
+        4,
+        NonZeroU32::MIN,
+    )
+}
+
 #[derive(Default)]
 struct PatternSource {
     calls: Vec<(u64, usize)>,
@@ -980,38 +1011,14 @@ impl WritableBlockDevice for LargeDisk {
     }
 }
 
-#[test]
-fn streaming_full_32_mib_file_from_bounded_source_preserves_old_fragmented_snapshot() {
-    const DATA_BLOCKS: u64 = 65536;
-    const LENGTH: u64 = DATA_BLOCKS * BYTES as u64;
-    const OLD: [Extent; 2] = [
-        Extent {
-            start: 34000,
-            end: 66768,
-        },
-        Extent {
-            start: 64,
-            end: 32832,
-        },
-    ];
-    const NEW: u64 = 66769;
-    const GUARDS: [Extent; 4] = [
-        Extent { start: 63, end: 64 },
-        Extent {
-            start: 32832,
-            end: 32833,
-        },
-        Extent {
-            start: 33999,
-            end: 34000,
-        },
-        Extent {
-            start: 66768,
-            end: 66769,
-        },
-    ];
+fn large_fragmented_fixture(
+    blocks: usize,
+    extents: &[Extent],
+    length: u64,
+    guards: &[Extent],
+) -> LargeDisk {
     let mut large = LargeDisk {
-        sectors: std::vec![[0; BYTES]; 140000],
+        sectors: std::vec![[0; BYTES]; blocks],
         actions: Vec::new(),
     };
     let geometry = large.geometry();
@@ -1046,23 +1053,23 @@ fn streaming_full_32_mib_file_from_bounded_source_preserves_old_fragmented_snaps
         6,
         inode::Metadata {
             inode: id(9),
-            len_bytes: LENGTH,
+            len_bytes: length,
             uid: OWNER.uid,
             gid: OWNER.gid,
             mode: 0o640,
         },
-        &OLD,
+        extents,
         &mut large.sectors[6],
     )
     .unwrap();
     let mut offset = 0;
-    for extent in OLD {
+    for extent in extents {
         for lba in extent.start..extent.end {
             large.sectors[lba as usize] = core::array::from_fn(|i| byte(offset + i));
             offset += BYTES;
         }
     }
-    for guard in GUARDS {
+    for guard in guards {
         large.sectors[guard.start as usize].fill(0x5a);
     }
     for (slot, root_lba) in [(0, 2), (1, 3)] {
@@ -1084,6 +1091,41 @@ fn streaming_full_32_mib_file_from_bounded_source_preserves_old_fragmented_snaps
         .encode(geometry, &mut large.sectors[slot])
         .unwrap();
     }
+    large
+}
+
+#[test]
+fn streaming_full_32_mib_file_from_bounded_source_preserves_old_fragmented_snapshot() {
+    const DATA_BLOCKS: u64 = 65536;
+    const LENGTH: u64 = DATA_BLOCKS * BYTES as u64;
+    const OLD: [Extent; 2] = [
+        Extent {
+            start: 34000,
+            end: 66768,
+        },
+        Extent {
+            start: 64,
+            end: 32832,
+        },
+    ];
+    const NEW: u64 = 66769;
+    const GUARDS: [Extent; 4] = [
+        Extent { start: 63, end: 64 },
+        Extent {
+            start: 32832,
+            end: 32833,
+        },
+        Extent {
+            start: 33999,
+            end: 34000,
+        },
+        Extent {
+            start: 66768,
+            end: 66769,
+        },
+    ];
+    let mut large = large_fragmented_fixture(140000, &OLD, LENGTH, &GUARDS);
+    let geometry = large.geometry();
     let old_meta = [
         large.sectors[2],
         large.sectors[3],
@@ -1126,7 +1168,7 @@ fn streaming_full_32_mib_file_from_bounded_source_preserves_old_fragmented_snaps
         &[Action::Flush, Action::Write(0), Action::Flush]
     );
     assert_eq!(&large.sectors[2..7], &old_meta);
-    offset = 0;
+    let mut offset = 0;
     for extent in OLD {
         for lba in extent.start..extent.end {
             assert!(
@@ -1380,5 +1422,443 @@ fn buffered_write_replaces_one_page_of_shallow_multipage_index() {
     assert_eq!(&payload[..], &expected);
     for lba in [1, 2, 3, 4, 6, 8, 11, 13, 14, 15] {
         assert_eq!(disk.sectors[lba], original[lba]);
+    }
+}
+
+#[test]
+fn fixed_range_32_mib_cow_keeps_old_fragments_and_publishes_only_touched_sectors() {
+    const LENGTH: u64 = 32 * 1024 * 1024;
+    const OFFSET: u64 = LENGTH / 2 - 2;
+    const OLD: [Extent; 2] = [
+        Extent {
+            start: 34000,
+            end: 66768,
+        },
+        Extent {
+            start: 64,
+            end: 32832,
+        },
+    ];
+    const GUARDS: [Extent; 4] = [
+        Extent { start: 63, end: 64 },
+        Extent {
+            start: 32832,
+            end: 32833,
+        },
+        Extent {
+            start: 33999,
+            end: 34000,
+        },
+        Extent {
+            start: 66768,
+            end: 66769,
+        },
+    ];
+    let mut disk = large_fragmented_fixture(140000, &OLD, LENGTH, &GUARDS);
+    let geometry = disk.geometry();
+    let original_metadata = disk.sectors[2..7].to_vec();
+    let mut transfer = [0x7b; BYTES];
+    let mut stage = [0x7b; 2 * BYTES];
+    let mut source = PatternSource::default();
+    assert_eq!(
+        stream_range(
+            &mut disk,
+            stream_request(0, (MAX_TEST_RANGE_BLOCKS as u64 + 1) * BYTES as u64),
+            &mut source,
+            &GUARDS,
+            &mut transfer,
+            &mut stage
+        ),
+        Err(StreamError::File(Error::TooLarge))
+    );
+    assert!(source.calls.is_empty() && disk.actions.is_empty());
+    assert!(matches!(
+        stream_range(
+            &mut disk,
+            stream_request(OFFSET, 6),
+            &mut source,
+            &GUARDS,
+            &mut transfer,
+            &mut stage
+        ),
+        Ok(Outcome::Committed {
+            bytes: 6,
+            length: LENGTH,
+            ..
+        })
+    ));
+    assert_eq!(source.calls, [(0, 2), (2, 4)]);
+    assert_eq!(
+        disk.actions,
+        [
+            Action::Write(7),
+            Action::Write(8),
+            Action::Write(9),
+            Action::Write(10),
+            Action::Write(11),
+            Action::Flush,
+            Action::Write(0),
+            Action::Flush,
+        ]
+    );
+    assert_eq!(&disk.sectors[2..7], &original_metadata);
+    let state = recover(&mut disk, &mut [0; BYTES]).unwrap();
+    assert_eq!(
+        (
+            state.slot,
+            state.checkpoint.generation,
+            state.checkpoint.root_lba
+        ),
+        (0, id(9), 11)
+    );
+    assert_eq!(state.other.as_ref().unwrap().generation, id(8));
+    let first_inode_sector = disk.sectors[9];
+    let first_inode = Inode::parse(geometry, 9, &first_inode_sector).unwrap();
+    assert_eq!(
+        first_inode.extents().collect::<Vec<_>>(),
+        [
+            Extent {
+                start: 34000,
+                end: 66767
+            },
+            Extent { start: 7, end: 9 },
+            Extent {
+                start: 65,
+                end: 32832
+            },
+        ]
+    );
+    let first_publication = disk.sectors[7..12].to_vec();
+    let first_checkpoint = disk.sectors[0];
+
+    // A second partial operation still protects every extent reachable from
+    // the current and prior snapshots, including the first replacement run.
+    source.calls.clear();
+    disk.actions.clear();
+    let second = StreamRequest {
+        generation: id(9),
+        ..stream_request(OFFSET + 1, 4)
+    };
+    assert!(matches!(
+        stream_range(
+            &mut disk,
+            second,
+            &mut source,
+            &GUARDS,
+            &mut transfer,
+            &mut stage
+        ),
+        Ok(Outcome::Committed {
+            bytes: 4,
+            length: LENGTH,
+            ..
+        })
+    ));
+    assert_eq!(source.calls, [(0, 1), (1, 3)]);
+    assert_eq!(
+        disk.actions,
+        [
+            Action::Write(12),
+            Action::Write(13),
+            Action::Write(14),
+            Action::Write(15),
+            Action::Write(16),
+            Action::Flush,
+            Action::Write(1),
+            Action::Flush,
+        ]
+    );
+    assert_eq!(disk.sectors[0], first_checkpoint);
+    assert_eq!(&disk.sectors[2..7], &original_metadata);
+    assert_eq!(&disk.sectors[7..12], &first_publication);
+    let state = recover(&mut disk, &mut [0; BYTES]).unwrap();
+    assert_eq!(
+        (
+            state.slot,
+            state.checkpoint.generation,
+            state.checkpoint.root_lba
+        ),
+        (1, id(10), 16)
+    );
+    let peer = state.other.unwrap();
+    assert_eq!((peer.generation, peer.root_lba), (id(9), 11));
+    for (current, alternate) in [(state.checkpoint, peer), (peer, state.checkpoint)] {
+        let summary = inventory::scan(
+            &mut disk,
+            current,
+            Some(alternate),
+            inventory::Scratch {
+                nodes: &mut [Node::default(); 2],
+                jobs: &mut [],
+                claims: &mut [EMPTY; 64],
+                root: &mut [0; BYTES],
+                leaf: &mut [0; BYTES],
+                inode: &mut [0; BYTES],
+            },
+            4,
+        )
+        .unwrap();
+        assert_eq!(summary.file_bytes, LENGTH);
+    }
+    let inode_sector = disk.sectors[14];
+    let current = Inode::parse(geometry, 14, &inode_sector).unwrap();
+    assert_eq!(
+        current.extents().collect::<Vec<_>>(),
+        [
+            Extent {
+                start: 34000,
+                end: 66767
+            },
+            Extent { start: 12, end: 14 },
+            Extent {
+                start: 65,
+                end: 32832
+            },
+        ]
+    );
+    let mut logical = 0;
+    for extent in OLD {
+        for lba in extent.start..extent.end {
+            assert!(
+                disk.sectors[lba as usize]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &value)| value == byte(logical + i))
+            );
+            logical += BYTES;
+        }
+    }
+    for guard in GUARDS {
+        assert_eq!(disk.sectors[guard.start as usize], [0x5a; BYTES]);
+    }
+    // Reopened selected file and first published predecessor each retain
+    // all 32 MiB of expected logical bytes, including the unmodified slices.
+    let mut output = [0; BYTES];
+    for block in (0..LENGTH).step_by(BYTES) {
+        for (inode, latest) in [(&current, true), (&first_inode, false)] {
+            assert_eq!(
+                file::read_at(
+                    &mut disk,
+                    inode,
+                    OWNER,
+                    block,
+                    &mut output,
+                    &mut transfer,
+                    NonZeroU32::MIN
+                ),
+                Ok(BYTES)
+            );
+            assert!(output.iter().enumerate().all(|(i, &actual)| {
+                let position = block + i as u64;
+                let expected = if latest && (OFFSET + 1..OFFSET + 5).contains(&position) {
+                    source_byte(position - OFFSET - 1)
+                } else if (OFFSET..OFFSET + 6).contains(&position) {
+                    source_byte(position - OFFSET)
+                } else {
+                    byte(position as usize)
+                };
+                actual == expected
+            }));
+        }
+    }
+    assert_eq!(stage, [0; 2 * BYTES]);
+}
+
+const MAX_TEST_RANGE_BLOCKS: usize = 128;
+
+#[test]
+fn fixed_range_rejects_bounds_full_and_extent_capacity_before_source_or_write() {
+    let mut disk = disk(0o640);
+    let original = disk.sectors;
+    let mut source = PatternSource::default();
+    let mut transfer = [0; BYTES];
+    let mut stage = [0; 2 * BYTES];
+    assert_eq!(
+        stream_range(
+            &mut disk,
+            stream_request(599, 2),
+            &mut source,
+            PINS,
+            &mut transfer,
+            &mut stage
+        ),
+        Err(StreamError::File(Error::RangeOutsideFile))
+    );
+    assert_eq!(
+        stream_range(
+            &mut disk,
+            stream_request(u64::MAX, 0),
+            &mut source,
+            PINS,
+            &mut transfer,
+            &mut stage
+        ),
+        Ok(Outcome::Unchanged { length: 600 })
+    );
+    assert_eq!(
+        stream_range(
+            &mut disk,
+            stream_request(510, 5),
+            &mut source,
+            &[Extent { start: 12, end: 40 }],
+            &mut transfer,
+            &mut stage
+        ),
+        Err(StreamError::File(Error::Full))
+    );
+    assert!(source.calls.is_empty() && disk.actions.is_empty());
+    assert_eq!(disk.sectors, original);
+
+    let mut extents = core::array::from_fn::<_, 28, _>(|i| Extent {
+        start: 50 + i as u64 * 4,
+        end: 51 + i as u64 * 4,
+    });
+    extents[0].end = 53;
+    let mut fragmented = large_fragmented_fixture(200, &extents, 30 * BYTES as u64, &[]);
+    let original = fragmented.sectors.clone();
+    assert_eq!(
+        stream_range(
+            &mut fragmented,
+            stream_request(BYTES as u64 + 1, 1),
+            &mut source,
+            &[],
+            &mut transfer,
+            &mut stage
+        ),
+        Err(StreamError::File(Error::Inode(
+            inode::Error::TooManyExtents
+        )))
+    );
+    assert!(source.calls.is_empty() && fragmented.actions.is_empty());
+    assert_eq!(fragmented.sectors, original);
+}
+
+#[test]
+fn fixed_range_final_partial_sector_is_zero_padded_and_old_tail_remains_unchanged() {
+    let mut disk = disk(0o640);
+    let original = disk.sectors;
+    let mut source = PatternSource::default();
+    let mut transfer = [0x7b; BYTES];
+    let mut stage = [0x7b; 2 * BYTES];
+    assert!(matches!(
+        stream_range(
+            &mut disk,
+            stream_request(599, 1),
+            &mut source,
+            PINS,
+            &mut transfer,
+            &mut stage
+        ),
+        Ok(Outcome::Committed {
+            bytes: 1,
+            length: 600,
+            ..
+        })
+    ));
+    assert_eq!(
+        disk.actions,
+        [
+            Action::Write(13),
+            Action::Write(14),
+            Action::Write(15),
+            Action::Write(16),
+            Action::Flush,
+            Action::Write(0),
+            Action::Flush,
+        ]
+    );
+    assert_eq!(&disk.sectors[13][..87], &original[8][..87]);
+    assert_eq!(disk.sectors[13][87], source_byte(0));
+    assert!(disk.sectors[13][88..].iter().all(|&byte| byte == 0));
+    assert_eq!(&disk.sectors[1..13], &original[1..13]);
+    let mut output = [0; 600];
+    assert_eq!(reopened(&mut disk, OWNER, &mut output), Ok(600));
+    let mut expected = old_bytes();
+    expected[599] = source_byte(0);
+    assert_eq!(&output[..], &expected);
+    assert_eq!(transfer, [0; BYTES]);
+    assert_eq!(stage, [0; 2 * BYTES]);
+}
+
+#[test]
+fn fixed_range_failure_reports_only_touched_sector_progress() {
+    for (short_source, short_write, fail_flush) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let mut disk = disk(0o640);
+        let original = disk.sectors;
+        disk.short_write = short_write.then_some(14);
+        disk.fail_flush = fail_flush;
+        let mut source = PatternSource {
+            short: short_source.then_some(2),
+            ..PatternSource::default()
+        };
+        let mut transfer = [0x7b; BYTES];
+        let mut stage = [0x7b; 2 * BYTES];
+        let result = stream_range(
+            &mut disk,
+            stream_request(510, 5),
+            &mut source,
+            PINS,
+            &mut transfer,
+            &mut stage,
+        );
+        if short_source {
+            assert_eq!(
+                result,
+                Err(StreamError::ShortSource {
+                    offset: 2,
+                    completed_data_blocks: 1,
+                    expected: 3,
+                    actual: 2,
+                })
+            );
+            assert_eq!(disk.actions, [Action::Write(13)]);
+        } else if short_write {
+            assert_eq!(
+                result,
+                Err(StreamError::Stage {
+                    error: replacement::StageError::TransferLength {
+                        part: replacement::WriteKind::Data,
+                        lba: 14,
+                        expected: BYTES,
+                        actual: BYTES / 2
+                    },
+                    completed_data_blocks: 1,
+                })
+            );
+            assert_eq!(disk.actions, [Action::Write(13), Action::Write(14)]);
+        } else {
+            assert_eq!(
+                result,
+                Err(StreamError::AfterStage {
+                    completed_data_blocks: 2,
+                    error: Error::Publish(commit::Error::Device {
+                        phase: commit::Phase::RootFlush,
+                        error: "flush failed"
+                    })
+                })
+            );
+            assert_eq!(
+                disk.actions,
+                [
+                    Action::Write(13),
+                    Action::Write(14),
+                    Action::Write(15),
+                    Action::Write(16),
+                    Action::Write(17),
+                    Action::Flush
+                ]
+            );
+        }
+        assert_eq!(&disk.sectors[..13], &original[..13]);
+        assert_eq!(selected(&mut disk).generation, id(8));
+        assert_eq!(transfer, [0; BYTES]);
+        assert_eq!(stage, [0; 2 * BYTES]);
+        let mut output = [0; 600];
+        assert_eq!(reopened(&mut disk, OWNER, &mut output), Ok(600));
+        assert_eq!(&output[..], &old_bytes());
     }
 }
