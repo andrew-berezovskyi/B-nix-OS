@@ -114,6 +114,17 @@ fn execute(
     if space.root() != user_root || !space.valid_return(entry, stack) {
         return Err("AP native context loan does not match the published root");
     }
+    // A plausible aligned address inside the same stack and a shortened
+    // extent must both fail before installing any alternate-GS or LSTAR owner.
+    for (bad_top, bad_bytes) in [(rsp0 - 16, bytes), (rsp0, bytes - 16)] {
+        assert!(
+            syscall::with_ap_entry(slot, lapic, bad_top, bad_bytes, || {
+                panic!("invalid AP entry stack reached its continuation")
+            })
+            .is_err()
+        );
+        assert!(syscall::ap_native_slot().is_none());
+    }
     let outcome = syscall::with_ap_entry(slot, lapic, rsp0, bytes, || {
         process::run_ap_terminal(space, entry, stack)
     })?

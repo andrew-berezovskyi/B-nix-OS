@@ -72,6 +72,47 @@ pub(super) fn native_ap_slot(slot: usize, lapic_id: u32) -> Option<NativeCpuSlot
     registered_ap(slot, lapic_id).then_some(NativeCpuSlot(slot))
 }
 
+/// Recover the already registered hardware TSS RSP0 and guard bounds; callers
+/// cannot install an ordinary native entry stack from a supplied address alone.
+#[cfg(feature = "vm-test")]
+pub(super) fn registered_ap_rsp0(slot: usize, lapic_id: u32) -> Option<(u64, u64)> {
+    native_ap_slot(slot, lapic_id)?;
+    let bsp = NATIVE_BSP.load(Ordering::Acquire);
+    let ap_index = slot - usize::from(slot > bsp);
+    if ap_index >= AP_COUNT {
+        return None;
+    }
+    let (guard, top) = guarded_stacks()[ap_index * STACKS_PER_AP + STACKS_PER_AP - 1];
+    let cpu = CPUS.0.get().cast::<Cpu>().wrapping_add(ap_index);
+    // SAFETY: Registration acquired this AP's immutable provisioned descriptor
+    // identity. These fields belong to the uniquely matched dense AP record;
+    // the BSP never mutates them after AP publication.
+    let (record_slot, record_id, rsp0, tss_rsp0, gdt) = unsafe {
+        (
+            (*cpu).topology_slot,
+            (*cpu).lapic_id,
+            (*cpu).rsp0,
+            addr_of!((*cpu).tss)
+                .cast::<u8>()
+                .add(TSS_RSP0_OFFSET)
+                .cast::<u64>()
+                .read_unaligned(),
+            addr_of!((*cpu).gdt).addr() as u64,
+        )
+    };
+    let tr: u16;
+    // SAFETY: STR reads the local task register without changing CPU state.
+    unsafe { asm!("str {0:x}", out(reg) tr, options(nomem, nostack, preserves_flags)) };
+    (record_slot == slot
+        && record_id == lapic_id
+        && tr == TSS_SELECTOR
+        && current_gdtr().base == gdt
+        && rsp0 == top
+        && tss_rsp0 == top
+        && top.checked_sub(guard) == Some((PAGE_BYTES + STACK_BYTES) as u64))
+    .then_some((top, STACK_BYTES as u64))
+}
+
 fn current_gdtr() -> DescriptorPointer {
     let mut descriptor = DescriptorPointer::EMPTY;
     // SAFETY: SGDT runs at CPL0 and writes only this initialized descriptor.

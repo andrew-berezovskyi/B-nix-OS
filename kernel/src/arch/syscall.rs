@@ -164,9 +164,8 @@ pub(super) fn with_ap_entry<T>(
 ) -> Result<T, &'static str> {
     if !super::ap_native_test::ENABLED
         || !super::paging::interrupts_disabled()
-        || super::mp::native_ap_slot(slot, lapic).is_none()
+        || super::mp::registered_ap_rsp0(slot, lapic) != Some((rsp0, bytes))
         || !rsp0.is_multiple_of(16)
-        || bytes == 0
         || AP_SLOT
             .compare_exchange(
                 usize::MAX,
