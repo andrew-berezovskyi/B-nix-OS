@@ -38,10 +38,32 @@ pub fn read_at<D: BlockDevice>(
     scratch: &mut [u8],
     max_blocks_per_transfer: NonZeroU32,
 ) -> Result<usize, Error<D::Error>> {
-    let metadata = inode.metadata();
-    if !may_read(metadata, credentials) {
+    if !may_read(inode.metadata(), credentials) {
         return Err(Error::Denied);
     }
+    read_at_authorized(
+        device,
+        inode,
+        offset,
+        output,
+        scratch,
+        max_blocks_per_transfer,
+    )
+}
+
+/// Transfer after the trusted filesystem owner has established permission.
+/// A write-only COW transaction may preserve old bytes in private staging
+/// buffers without granting its caller read access. This never exposes data
+/// directly to a process and must not be used as a public read entry point.
+pub(crate) fn read_at_authorized<D: BlockDevice>(
+    device: &mut D,
+    inode: &Inode<'_>,
+    offset: u64,
+    output: &mut [u8],
+    scratch: &mut [u8],
+    max_blocks_per_transfer: NonZeroU32,
+) -> Result<usize, Error<D::Error>> {
+    let metadata = inode.metadata();
     let count = metadata
         .len_bytes
         .saturating_sub(offset)
@@ -101,16 +123,23 @@ pub fn read_at<D: BlockDevice>(
 }
 
 pub(crate) fn may_read(metadata: Metadata, credentials: Credentials) -> bool {
+    permission(metadata, credentials, 0o400)
+}
+
+pub(crate) fn may_write(metadata: Metadata, credentials: Credentials) -> bool {
+    permission(metadata, credentials, 0o200)
+}
+
+fn permission(metadata: Metadata, credentials: Credentials, owner_bit: u16) -> bool {
     let bit = if credentials.uid == metadata.uid {
-        0o400
+        owner_bit
     } else if credentials.gid == metadata.gid {
-        0o040
+        owner_bit >> 3
     } else {
-        0o004
+        owner_bit >> 6
     };
     metadata.mode & bit != 0
 }
-
 fn read_exact<D: BlockDevice>(
     device: &mut D,
     geometry: Geometry,
