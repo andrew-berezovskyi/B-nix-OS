@@ -2,6 +2,8 @@
 
 pub(super) mod edit;
 pub(super) mod inventory;
+pub(super) mod native_service;
+pub(super) mod nested_service;
 pub(super) mod replacement;
 pub(super) mod streaming;
 pub(super) mod write_at;

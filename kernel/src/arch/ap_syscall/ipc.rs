@@ -13,7 +13,7 @@ use crate::{
         ipc_slot::{IPC_ACCESS, IpcMessage, IpcSlot},
     },
 };
-use bnix_lifecycle::{INIT, ProcessTable};
+use bnix_lifecycle::{Credentials, INIT, ProcessTable};
 use bnix_memory::{FRAME_BYTES, FrameAllocator};
 use core::cell::UnsafeCell;
 use core::mem::size_of;
@@ -87,7 +87,11 @@ pub(crate) fn run_bsp(
         .find(|&(slot, _)| slot != boot.bsp())
         .ok_or(Error::Control("AP native IPC requires an AP"))?;
     let kernel_root = paging::root();
-    let mut ids = ProcessTable::<2>::new().map_err(|_| Error::Control("AP IPC sender identity"))?;
+    let mut ids = ProcessTable::<2>::new(Credentials {
+        uid: 1000,
+        gid: 1000,
+    })
+    .map_err(|_| Error::Control("AP IPC sender identity"))?;
     let peer = ids
         .spawn(INIT)
         .map_err(|_| Error::Control("AP IPC receiver identity"))?;

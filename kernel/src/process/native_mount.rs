@@ -6,7 +6,7 @@
 
 use bnix_gpt::block::BlockDevice;
 use bnix_initramfs::Archive;
-use bnix_lifecycle::{INIT, Pid};
+use bnix_lifecycle::{Credentials as ProcessCredentials, Pid};
 use bnix_rootfs::{
     file::Credentials,
     inode_index,
@@ -38,6 +38,7 @@ enum Handle {
 
 struct Owner<'archive> {
     id: Pid,
+    credentials: ProcessCredentials,
     archive: Files<'archive>,
     handles: [Option<Handle>; CAPACITY],
 }
@@ -287,32 +288,18 @@ fn mount_error<E>(error: MountError<E>) -> i64 {
 }
 
 impl<M: MountBackend> Service<'_, '_, M> {
-    fn ensure_owner(&mut self, id: Pid) -> Result<usize, i64> {
-        if let Some(index) = self
-            .owners
-            .iter()
-            .position(|entry| entry.as_ref().is_some_and(|owner| owner.id == id))
-        {
-            return Ok(index);
-        }
+    fn register_owner(&mut self, id: Pid, credentials: ProcessCredentials) -> Result<usize, i64> {
         let index = self.owners.iter().position(Option::is_none).ok_or(-24)?;
-        // This explicit Q35 storage profile only admits the fixed boot init
-        // and its allowlisted shell children. It has no login or set-ID API.
-        let credentials = if id == INIT {
+        self.volume.register(
+            NonZeroU64::new(id.get()).unwrap(),
             Credentials {
-                uid: 1000,
-                gid: 1000,
-            }
-        } else {
-            Credentials {
-                uid: 1001,
-                gid: 2002,
-            }
-        };
-        self.volume
-            .register(NonZeroU64::new(id.get()).unwrap(), credentials)?;
+                uid: credentials.uid,
+                gid: credentials.gid,
+            },
+        )?;
         self.owners[index] = Some(Owner {
             id,
+            credentials,
             archive: Files::new(),
             handles: [None; CAPACITY],
         });
@@ -322,16 +309,28 @@ impl<M: MountBackend> Service<'_, '_, M> {
 }
 
 impl<M: MountBackend> ExternalService for Service<'_, '_, M> {
-    fn serve(&mut self, id: Pid, space: &mut AddressSpace<'_>, request: Request) -> i64 {
-        let index = if matches!(&request, Request::Rename { .. }) {
+    fn serve(
+        &mut self,
+        id: Pid,
+        credentials: ProcessCredentials,
+        space: &mut AddressSpace<'_>,
+        request: Request,
+    ) -> i64 {
+        let existing = self
+            .owners
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(|owner| owner.id == id));
+        let index = match existing {
+            Some(index) if self.owners[index].as_ref().unwrap().credentials == credentials => {
+                Ok(index)
+            }
+            // An existing mount identity may never change credential
+            // binding. Refuse a mismatch before descriptor or backend work.
+            Some(_) => Err(-13),
             // A rename refers to a live descriptor; an unknown issuing owner
             // must not register new filesystem credentials or handles.
-            self.owners
-                .iter()
-                .position(|entry| entry.as_ref().is_some_and(|owner| owner.id == id))
-                .ok_or(BAD_HANDLE)
-        } else {
-            self.ensure_owner(id)
+            None if matches!(&request, Request::Rename { .. }) => Err(BAD_HANDLE),
+            None => self.register_owner(id, credentials),
         };
         let index = match index {
             Ok(index) => index,
@@ -446,4 +445,4 @@ fn boot_backend<'kernel, M: MountBackend>(
 }
 
 #[cfg(feature = "storage-write-service")]
-pub(crate) use writable::boot as boot_writable;
+pub(crate) use writable::{WriteMode, boot as boot_writable};

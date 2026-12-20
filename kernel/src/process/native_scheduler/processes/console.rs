@@ -55,10 +55,14 @@ impl Console {
 
     pub(super) fn retire(&mut self, pid: Pid) {
         if self.owned_by(pid) {
-            self.owner = None;
-            self.ipc_delivered = false;
-            self.pending = None;
+            self.revoke();
         }
+    }
+
+    pub(super) fn revoke(&mut self) {
+        self.owner = None;
+        self.ipc_delivered = false;
+        self.pending = None;
     }
 
     pub(super) fn record_idle(&mut self, ticks: u64) {

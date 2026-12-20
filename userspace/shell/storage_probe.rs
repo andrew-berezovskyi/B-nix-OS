@@ -8,6 +8,10 @@ const REPORT: &str = "/mnt/rootfs/report";
 const RENAMED: &str = "/mnt/rootfs/renamed";
 const CREATED: &str = "/mnt/rootfs/created";
 const FOLDER: &str = "/mnt/rootfs/folder";
+const WORK: &str = "/mnt/rootfs/work";
+const TRASH: &str = "/mnt/rootfs/trash";
+const NESTED: &str = "/mnt/rootfs/docs/notes/report";
+const SIBLING: &str = "/mnt/rootfs/sibling";
 const MOTD: &str = "/etc/motd";
 const SLOTS: u64 = 8;
 
@@ -340,8 +344,261 @@ fn exercise_rmdir_refusal() -> bool {
     open(FOLDER) == -2 && remove(FOLDER, file_remove::RMDIR) == -30
 }
 
+fn verify_work(descriptor: u64) -> bool {
+    let mut bytes = [0; 256];
+    let mut tail = [0x5a; 4];
+    seek(descriptor, 0, 0) == 0
+        && read(descriptor, &mut bytes) == 256
+        && &bytes[..5] == b"HELLO"
+        && bytes[5..].iter().all(|&byte| byte == 0)
+        && read(descriptor, &mut bytes) == 256
+        && bytes[..253].iter().all(|&byte| byte == 0)
+        && &bytes[253..] == b"RAN"
+        && read(descriptor, &mut tail) == 2
+        && &tail[..2] == b"GE"
+        && tail[2..] == [0x5a; 2]
+        && read(descriptor, &mut tail) == 0
+        && seek(descriptor, 0, 1) == 514
+}
+
+fn exercise_native() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let peer = first + 1;
+    let mut initial = [0; 5];
+    create(WORK, 0o640) == 0
+        && open_access(WORK, file_access::READ_WRITE) == first as i64
+        && write(first, b"HELLO") == 5
+        && seek(first, 0, 0) == 0
+        && read(first, &mut initial) == 5
+        && &initial == b"HELLO"
+        && create(FOLDER, file_create::DIRECTORY | 0o750) == 0
+        && open(FOLDER) == -21
+        && seek(first, 509, 0) == 509
+        && write(first, b"RANGE") == 5
+        && seek(first, 0, 1) == 514
+        && rename(first, RENAMED) == 0
+        && open(WORK) == -2
+        && open(RENAMED) == peer as i64
+        && seek(first, 0, 1) == 514
+        && seek(peer, 0, 1) == 0
+        && verify_work(first)
+        && seek(peer, 0, 1) == 0
+        && close(peer) == 0
+        && close(first) == 0
+        && create(TRASH, 0o640) == 0
+        && open(TRASH) == first as i64
+        && remove(TRASH, file_remove::UNLINK) == -16
+        && close(first) == 0
+        && remove(TRASH, file_remove::UNLINK) == 0
+        && remove(FOLDER, file_remove::RMDIR) == 0
+        && open(TRASH) == -2
+        && open(FOLDER) == -2
+        && report_preserved()
+}
+
+fn exercise_native_refusal() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    open(RENAMED) == first as i64
+        && verify_work(first)
+        && close(first) == 0
+        && open(WORK) == -2
+        && open(TRASH) == -2
+        && open(FOLDER) == -2
+        && open_access(RENAMED, file_access::READ_WRITE) == -30
+        && create(WORK, 0o640) == -30
+        && remove(RENAMED, file_remove::UNLINK) == -30
+}
+
+fn native_restart_write(step: u8) -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    match step {
+        1 => create(WORK, 0o640) == 0,
+        2 => {
+            open_access(WORK, file_access::READ_WRITE) == first as i64
+                && write(first, b"HELLO") == 5
+                && close(first) == 0
+        }
+        3 => create(FOLDER, file_create::DIRECTORY | 0o750) == 0,
+        4 => {
+            open_access(WORK, file_access::READ_WRITE) == first as i64
+                && seek(first, 509, 0) == 509
+                && write(first, b"RANGE") == 5
+                && close(first) == 0
+        }
+        5 => open(WORK) == first as i64 && rename(first, RENAMED) == 0 && close(first) == 0,
+        6 => create(TRASH, 0o640) == 0,
+        7 => remove(TRASH, file_remove::UNLINK) == 0,
+        8 => remove(FOLDER, file_remove::RMDIR) == 0,
+        _ => false,
+    }
+}
+
+fn native_restart_read(step: u8) -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let mut bytes = [0x5a; 5];
+    let (present, absent) = if step < 5 {
+        (WORK, RENAMED)
+    } else {
+        (RENAMED, WORK)
+    };
+    if open(present) != first as i64 || open(absent) != -2 {
+        return false;
+    }
+    let payload = match step {
+        1 => read(first, &mut bytes) == 0 && bytes == [0x5a; 5],
+        2 | 3 => read(first, &mut bytes) == 5 && &bytes == b"HELLO" && read(first, &mut bytes) == 0,
+        4..=8 => verify_work(first),
+        _ => false,
+    };
+    if !payload
+        || close(first) != 0
+        || open(FOLDER) != if (3..=7).contains(&step) { -21 } else { -2 }
+    {
+        return false;
+    }
+    let trash = if step == 6 {
+        open(TRASH) == first as i64 && read(first, &mut bytes) == 0 && close(first) == 0
+    } else {
+        open(TRASH) == -2
+    };
+    trash
+        && open_access(present, file_access::READ_WRITE) == -30
+        && create(present, 0o640) == -30
+        && remove(present, file_remove::UNLINK) == -30
+}
+
+fn sibling_preserved() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let mut bytes = [0; 5];
+    open(SIBLING) == first as i64
+        && read(first, &mut bytes) == 5
+        && &bytes == b"guard"
+        && close(first) == 0
+}
+
+fn exercise_nested() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let peer = first + 1;
+    let mut before = [0; 6];
+    let mut after = [0; 6];
+    let mut observed = [0; 6];
+    open("/mnt/rootfs/docs") == -21
+        && open("/mnt/rootfs/docs/notes/missing") == -2
+        && open_access(NESTED, file_access::READ_WRITE) == first as i64
+        && open(NESTED) == peer as i64
+        && seek(first, 510, 0) == 510
+        && read(first, &mut before) == 6
+        && payload_matches(&before, 510)
+        && seek(first, 510, 0) == 510
+        && seek(peer, 510, 0) == 510
+        && write(peer, b"nested") == -9
+        && rename(first, RENAMED) == -95
+        && seek(first, 0, 1) == 510
+        && write(first, b"nested") == 6
+        && seek(first, 0, 1) == 516
+        && seek(first, 510, 0) == 510
+        && read(first, &mut after) == 6
+        && &after == b"nested"
+        && read(peer, &mut observed) == 6
+        && &observed == b"nested"
+        && close(first) == 0
+        && close(peer) == 0
+        && sibling_preserved()
+}
+
+fn exercise_nested_refusal() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let mut bytes = [0; 256];
+    if open(NESTED) != first as i64 {
+        return false;
+    }
+    for offset in [0, 256, 512] {
+        let count = core::cmp::min(256, 600 - offset);
+        if read(first, &mut bytes[..count]) != count as i64 {
+            return false;
+        }
+        if bytes[..count].iter().enumerate().any(|(index, &byte)| {
+            let position = offset + index;
+            let expected = if (510..516).contains(&position) {
+                b"nested"[position - 510]
+            } else {
+                (position as u8).wrapping_mul(17).wrapping_add(0x42)
+            };
+            byte != expected
+        }) {
+            return false;
+        }
+    }
+    read(first, &mut bytes) == 0
+        && close(first) == 0
+        && sibling_preserved()
+        && open_access(NESTED, file_access::READ_WRITE) == -30
+        && remove(NESTED, file_remove::UNLINK) == -30
+}
+
 pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
+    if let Some((writable, step)) = line
+        .strip_prefix(b"rw-step ")
+        .map(|step| (true, step))
+        .or_else(|| line.strip_prefix(b"ro-step ").map(|step| (false, step)))
+    {
+        let success = match step {
+            [digit @ b'1'..=b'8'] => {
+                let step = *digit - b'0';
+                if writable {
+                    native_restart_write(step)
+                } else {
+                    native_restart_read(step)
+                }
+            }
+            _ => false,
+        };
+        if !success {
+            write_console(b"storage-probe-failed\n")?;
+            exit(1);
+        }
+        write_console(if writable {
+            b"storage-rw-step-ok\n"
+        } else {
+            b"storage-ro-step-ok\n"
+        })?;
+        return Ok(Some(0));
+    }
     match line {
+        b"rw-nested" | b"rw-nested-refused" => {
+            let writable = line == b"rw-nested";
+            if !(if writable {
+                exercise_nested()
+            } else {
+                exercise_nested_refusal()
+            }) {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(if writable {
+                b"storage-rw-nested-ok\n"
+            } else {
+                b"storage-rw-nested-refused-ok\n"
+            })?;
+            Ok(Some(0))
+        }
+        b"rw-native" | b"rw-native-refused" => {
+            let writable = line == b"rw-native";
+            if !(if writable {
+                exercise_native()
+            } else {
+                exercise_native_refusal()
+            }) {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(if writable {
+                b"storage-rw-native-ok\n"
+            } else {
+                b"storage-rw-native-refused-ok\n"
+            })?;
+            Ok(Some(0))
+        }
         b"fd-fault" => {
             if !exercise() {
                 write_console(b"storage-probe-failed\n")?;

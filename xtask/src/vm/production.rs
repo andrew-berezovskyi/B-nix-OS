@@ -395,8 +395,16 @@ fn storage_result_verdict(log: &str, prefix: &str, marker: &str, expect_ready: b
     if route.next() != expected_route || route.next().is_some() {
         return Err("missing exact reserved PCI route evidence".into());
     }
+    let mut registry = log
+        .lines()
+        .filter(|line| line.starts_with("BNIX_STORAGE_BOOT_REGISTRY "));
+    let expected_registry = expected
+        .map(|_| "BNIX_STORAGE_BOOT_REGISTRY first=01 last=02 observed_storage=0 verified=1");
+    if registry.next() != expected_registry || registry.next().is_some() {
+        return Err("missing exact boot device registry evidence".into());
+    }
     if let (Some(route), Some(ready)) = (expected_route, expected) {
-        if !matches!((log.find(route), log.find(ready), log.find(marker)), (Some(a), Some(b), Some(c)) if a < b && b < c)
+        if !matches!((expected_registry.and_then(|value| log.find(value)), log.find(route), log.find(ready), log.find(marker)), (Some(registry), Some(a), Some(b), Some(c)) if registry < a && a < b && b < c)
         {
             return Err(
                 "reserved route, hotplug readiness, and storage result out of order".into(),
@@ -412,7 +420,8 @@ fn service_verdict_requires_authorized_outcome_and_exact_readiness() {
     let ready = "BNIX_PCI_HOTPLUG_READY bridge=00:06.0 bus=01 target=01:00.0";
     let route = "BNIX_STORAGE_SERVICE_ROUTE primary=0 secondary=01 subordinate=02 empty=1";
     let success = StorageCase::ReadOnly.marker();
-    let valid = format!("{route}\n{ready}\n{success}");
+    let registry = "BNIX_STORAGE_BOOT_REGISTRY first=01 last=02 observed_storage=0 verified=1";
+    let valid = format!("{registry}\n{route}\n{ready}\n{success}");
     assert!(storage_service_verdict(&valid, StorageCase::ReadOnly).is_ok());
     assert!(
         storage_service_verdict(
@@ -423,6 +432,13 @@ fn service_verdict_requires_authorized_outcome_and_exact_readiness() {
     );
     assert!(storage_service_verdict(&valid, StorageCase::Writable).is_err());
     assert!(storage_service_verdict(success, StorageCase::ReadOnly).is_err());
+    assert!(
+        storage_service_verdict(
+            &valid.replace("verified=1", "verified=0"),
+            StorageCase::ReadOnly
+        )
+        .is_err()
+    );
     assert!(
         storage_service_verdict(&format!("{valid}\n{success}"), StorageCase::ReadOnly).is_err()
     );
@@ -594,7 +610,7 @@ fn stock_shell_refusal() -> Result {
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();
     const UNKNOWN: &str = "shell: unknown command";
-    const INPUT: [(&str, &[u8]); 18] = [
+    const INPUT: [(&str, &[u8]); 24] = [
         COMMANDS[0],
         COMMANDS[1],
         COMMANDS[2],
@@ -612,6 +628,12 @@ fn stock_shell_refusal() -> Result {
         (UNKNOWN, b"rw-mkdir-refused\r"),
         (UNKNOWN, b"rw-rmdir\r"),
         (UNKNOWN, b"rw-rmdir-refused\r"),
+        (UNKNOWN, b"rw-native\r"),
+        (UNKNOWN, b"rw-native-refused\r"),
+        (UNKNOWN, b"rw-step 1\r"),
+        (UNKNOWN, b"ro-step 1\r"),
+        (UNKNOWN, b"rw-nested\r"),
+        (UNKNOWN, b"rw-nested-refused\r"),
         (UNKNOWN, b"exit 23\r"),
     ];
     let byte_count = INPUT.iter().map(|(_, bytes)| bytes.len()).sum();
@@ -627,7 +649,7 @@ fn stock_shell_refusal() -> Result {
                 super::native_topology_verdict(log, 1)?;
                 ap_timer_verdict(log, 1, true)?;
                 frozen_tables_verdict(log, INIT_STARTED)?;
-                if log.lines().filter(|&line| line == UNKNOWN).count() != 13
+                if log.lines().filter(|&line| line == UNKNOWN).count() != 19
                     || log.contains("storage-fd-fault-ready")
                     || log.contains("storage-fd-fresh-ok")
                     || log.contains("storage-rw-write-ok")
@@ -641,6 +663,12 @@ fn stock_shell_refusal() -> Result {
                     || log.contains("storage-rw-mkdir-refused-ok")
                     || log.contains("storage-rw-rmdir-ok")
                     || log.contains("storage-rw-rmdir-refused-ok")
+                    || log.contains("storage-rw-native-ok")
+                    || log.contains("storage-rw-native-refused-ok")
+                    || log.contains("storage-rw-step-ok")
+                    || log.contains("storage-ro-step-ok")
+                    || log.contains("storage-rw-nested-ok")
+                    || log.contains("storage-rw-nested-refused-ok")
                     || log.contains("storage-probe-failed")
                 {
                     return Err(
@@ -728,6 +756,12 @@ const MKDIR_REFUSED: &str = "BNIX_STORAGE_MKDIR_SERVICE outcome=refused reason=r
 const RMDIR_PUBLISHED: &str = "BNIX_STORAGE_RMDIR_SERVICE outcome=ready bdf=01:00.0 generation=14 slot=1 root_lba=4 previous_generation=13 previous_root=17 directories=1 files=1 file_bytes=600 directory_absent=1 report_preserved=1 reused_free=1 writes=4 flushes=2 readonly=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
 const RMDIR_REOPENED: &str = "BNIX_STORAGE_SERVICE outcome=rmdir-reopened bdf=01:00.0 generation=14 slot=1 root_lba=4 previous_generation=13 previous_root=17 directories=1 files=1 file_bytes=600 directory_absent=1 report_preserved=1 reused_free=1 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
 const RMDIR_REFUSED: &str = "BNIX_STORAGE_RMDIR_SERVICE outcome=refused reason=readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+const NATIVE_PUBLISHED: &str = "BNIX_STORAGE_NATIVE_SERVICE outcome=ready bdf=01:00.0 initial_generation=12 generation=20 slot=1 previous_generation=19 root_lba=4 directories=1 files=2 file_bytes=1114 commits=8 writes=37 flushes=16 readonly=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+const NATIVE_REOPENED: &str = "BNIX_STORAGE_SERVICE outcome=native-reopened bdf=01:00.0 generation=20 slot=1 previous_generation=19 root_lba=4 directories=1 files=2 file_bytes=1114 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+const NATIVE_REFUSED: &str = "BNIX_STORAGE_NATIVE_SERVICE outcome=refused reason=readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+const NESTED_PUBLISHED: &str = "BNIX_STORAGE_NESTED_SERVICE outcome=ready bdf=01:00.0 initial_generation=12 generation=13 slot=0 previous_generation=12 root_lba=19 directories=3 files=2 file_bytes=605 commits=1 writes=6 flushes=2 readonly=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+const NESTED_REOPENED: &str = "BNIX_STORAGE_SERVICE outcome=nested-reopened bdf=01:00.0 generation=13 slot=0 previous_generation=12 root_lba=19 directories=3 files=2 file_bytes=605 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+const NESTED_REFUSED: &str = "BNIX_STORAGE_NESTED_SERVICE outcome=refused reason=readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
 
 struct NamespaceMutation {
     name: &'static str,
@@ -784,12 +818,32 @@ const RMDIR_MUTATION: NamespaceMutation = NamespaceMutation {
     refused: RMDIR_REFUSED,
     owner: "BNIX_STORAGE_NATIVE_WRITE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=8 persistent_written_bytes=0 retired_open=0 descriptors=0",
 };
+const NATIVE_MUTATION: NamespaceMutation = NamespaceMutation {
+    name: "multi",
+    command: b"rw-native\r",
+    success: "storage-rw-native-ok",
+    prefix: "BNIX_STORAGE_NATIVE_SERVICE ",
+    published: NATIVE_PUBLISHED,
+    refused: NATIVE_REFUSED,
+    owner: "BNIX_STORAGE_NATIVE_WRITE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=4 persistent_read_bytes=527 persistent_written_bytes=10 retired_open=0 descriptors=0",
+};
+const NESTED_MUTATION: NamespaceMutation = NamespaceMutation {
+    name: "nested",
+    command: b"rw-nested\r",
+    success: "storage-rw-nested-ok",
+    prefix: "BNIX_STORAGE_NESTED_SERVICE ",
+    published: NESTED_PUBLISHED,
+    refused: NESTED_REFUSED,
+    owner: "BNIX_STORAGE_NATIVE_WRITE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=3 persistent_read_bytes=23 persistent_written_bytes=6 retired_open=0 descriptors=0",
+};
 
 #[derive(Clone, Copy)]
 enum ReportReopen {
     FileCreated,
     DirectoryCreated,
     DirectoryRemoved,
+    Native,
+    Nested,
 }
 
 /// A native Ring 3 rename with two retained handles, followed by a separate
@@ -904,6 +958,302 @@ pub(crate) fn storage_rmdir_service() -> Result {
         let readonly = super::virtio_namespace::rmdir_service_disk(&output, true)?;
         native_namespace_refusal_on_disk(&commit_iso, &output, &readonly, cpu, &RMDIR_MUTATION)?;
     }
+    Ok(())
+}
+
+/// Exercise repeated copy-on-write through the same ordinary native owner,
+/// then reopen the exact image and independently refuse a read-only device.
+pub(crate) fn storage_native_service() -> Result {
+    let output = std::path::PathBuf::from("target/bnix/storage-native-multi");
+    let commit_iso = private_shell_image(
+        Profile::StorageNativeService,
+        &output.join("commit"),
+        "storage-probe",
+        true,
+    )?;
+    let reopen_iso = private_shell_image(
+        Profile::StorageNativeReopenService,
+        &output.join("reopen"),
+        "storage-probe",
+        true,
+    )?;
+    for cpu in ["qemu64", "max"] {
+        let disk = super::virtio_namespace::native_service::create_disk(&output)?;
+        native_namespace_write(&commit_iso, &output, &disk, cpu, &NATIVE_MUTATION)?;
+        native_report_reopen(&reopen_iso, &output, &disk, cpu, ReportReopen::Native)?;
+        let readonly = super::virtio_namespace::native_service::refusal_disk(&output)?;
+        native_namespace_refusal_on_disk(&commit_iso, &output, &readonly, cpu, &NATIVE_MUTATION)?;
+    }
+    Ok(())
+}
+
+/// Update an existing nested regular file and reopen that exact volume.
+pub(crate) fn storage_nested_service() -> Result {
+    let output = std::path::PathBuf::from("target/bnix/storage-native-nested");
+    let commit = private_shell_image(
+        Profile::StorageNestedService,
+        &output.join("commit"),
+        "storage-probe",
+        true,
+    )?;
+    let reopen = private_shell_image(
+        Profile::StorageNestedReopenService,
+        &output.join("reopen"),
+        "storage-probe",
+        true,
+    )?;
+    for cpu in ["qemu64", "max"] {
+        let disk = super::virtio_namespace::nested_service::create_disk(&output, false)?;
+        native_namespace_write(&commit, &output, &disk, cpu, &NESTED_MUTATION)?;
+        native_report_reopen(&reopen, &output, &disk, cpu, ReportReopen::Nested)?;
+        let readonly = super::virtio_namespace::nested_service::create_disk(&output, true)?;
+        native_namespace_refusal_on_disk(&commit, &output, &readonly, cpu, &NESTED_MUTATION)?;
+    }
+    Ok(())
+}
+
+struct RestartStep {
+    root: u64,
+    directories: usize,
+    files: usize,
+    bytes: usize,
+    writes: usize,
+    opens: usize,
+    written: usize,
+}
+
+const RESTART_STEPS: [RestartStep; 8] = [
+    RestartStep {
+        root: 17,
+        directories: 1,
+        files: 2,
+        bytes: 600,
+        writes: 5,
+        opens: 0,
+        written: 0,
+    },
+    RestartStep {
+        root: 5,
+        directories: 1,
+        files: 2,
+        bytes: 605,
+        writes: 5,
+        opens: 1,
+        written: 5,
+    },
+    RestartStep {
+        root: 9,
+        directories: 2,
+        files: 2,
+        bytes: 605,
+        writes: 5,
+        opens: 0,
+        written: 0,
+    },
+    RestartStep {
+        root: 19,
+        directories: 2,
+        files: 2,
+        bytes: 1114,
+        writes: 6,
+        opens: 1,
+        written: 5,
+    },
+    RestartStep {
+        root: 5,
+        directories: 2,
+        files: 2,
+        bytes: 1114,
+        writes: 3,
+        opens: 1,
+        written: 0,
+    },
+    RestartStep {
+        root: 23,
+        directories: 2,
+        files: 3,
+        bytes: 1114,
+        writes: 5,
+        opens: 0,
+        written: 0,
+    },
+    RestartStep {
+        root: 26,
+        directories: 2,
+        files: 2,
+        bytes: 1114,
+        writes: 4,
+        opens: 0,
+        written: 0,
+    },
+    RestartStep {
+        root: 4,
+        directories: 1,
+        files: 2,
+        bytes: 1114,
+        writes: 4,
+        opens: 0,
+        written: 0,
+    },
+];
+
+// Generated independently from the versioned on-disk byte specification.
+// These digests supplement the full Rust fixture comparison after every boot.
+const RESTART_DIGESTS: [&str; 8] = [
+    "78438914cb49bf34f752b66494669d2d01ad012a0b4678b78adf6f0910afdb0a",
+    "4f8efec6d77b9e34867d5fdbfe936d774a7381660630c0ab09ed188d80d1d4d5",
+    "aed47bd4c308d4e829967e78b66a42e0af41c8b59edf61a9cb99182af4a23871",
+    "91b8a682ea0571c0c9a0016a3f6f3e970d793b76ef66506d3992d3109259633a",
+    "9b169321680aa49a5732ae1477104b8681cb55175a831358f876e04c6eb34157",
+    "41668c471de228fb50b96e6124f62cf5f2852a59a258aca332184806adf22d5f",
+    "b47e8b0079399b5320bae5c5c6bdeaf8099426199e5fe87bb1e1d1adf4da044e",
+    "4b6f498b823752e06fbdcf805d05679cfb73d17a218f672051ad613723739e4f",
+];
+
+/// Start a fresh ordinary native owner after every acknowledged publication.
+pub(crate) fn storage_native_restarts() -> Result {
+    let output = std::path::PathBuf::from("target/bnix/storage-native-restarts");
+    let commit = private_shell_image(
+        Profile::StorageNativeService,
+        &output.join("commit"),
+        "storage-probe",
+        true,
+    )?;
+    let reopen = private_shell_image(
+        Profile::StorageNativeReopenService,
+        &output.join("reopen"),
+        "storage-probe",
+        true,
+    )?;
+    for cpu in ["qemu64", "max"] {
+        let (disk, history) = super::virtio_namespace::native_service::restart_disk(&output)?;
+        if history.len() != RESTART_STEPS.len()
+            || !crate::matches_hash(
+                disk.path(),
+                "716f42d060f3ded8518602e7ba530fe74eddd256aa65d5395b0da0b6d60994df",
+            )?
+        {
+            return Err("native restart initial image or phase count differs".into());
+        }
+        for (index, expected) in history.iter().enumerate() {
+            let step = index + 1;
+            native_restart_stage(&commit, &output, &disk, expected, cpu, step, false)?;
+            native_restart_stage(&reopen, &output, &disk, expected, cpu, step, true)?;
+        }
+        disk.verify_committed()?;
+    }
+    Ok(())
+}
+
+fn native_restart_stage(
+    iso: &Path,
+    output: &Path,
+    disk: &super::virtio_write::Disk,
+    expected: &[u8],
+    cpu: &str,
+    step: usize,
+    readonly: bool,
+) -> Result {
+    let phase = if readonly { "reopen" } else { "commit" };
+    let id = format!("native-restart-{step}-{phase}-{cpu}");
+    let spec = &RESTART_STEPS[step - 1];
+    let generation = 12 + step;
+    let previous = generation - 1;
+    let slot = 1 - generation % 2;
+    let (root, dirs, files, bytes) = (spec.root, spec.directories, spec.files, spec.bytes);
+    let cleanup =
+        "status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+    let (prefix, marker, owner_prefix, owner, command, success) = if readonly {
+        let opens = if step == 6 { 3 } else { 2 };
+        (
+            "BNIX_STORAGE_SERVICE ",
+            format!(
+                "BNIX_STORAGE_SERVICE outcome=native-reopened bdf=01:00.0 generation={generation} slot={slot} previous_generation={previous} root_lba={root} directories={dirs} files={files} file_bytes={bytes} readonly=1 {cleanup}"
+            ),
+            "BNIX_STORAGE_NATIVE_FILES ",
+            format!(
+                "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens={opens} persistent_read_bytes={bytes} retired_open=0 descriptors=0"
+            ),
+            format!("ro-step {step}\r"),
+            "storage-ro-step-ok",
+        )
+    } else {
+        (
+            "BNIX_STORAGE_NATIVE_SERVICE ",
+            format!(
+                "BNIX_STORAGE_NATIVE_SERVICE outcome=ready bdf=01:00.0 initial_generation={previous} generation={generation} slot={slot} previous_generation={previous} root_lba={root} directories={dirs} files={files} file_bytes={bytes} commits=1 writes={} flushes=2 readonly=0 {cleanup}",
+                spec.writes
+            ),
+            "BNIX_STORAGE_NATIVE_WRITE_FILES ",
+            format!(
+                "BNIX_STORAGE_NATIVE_WRITE_FILES owners=1 retired=1 archive_opens=1 persistent_opens={} persistent_read_bytes=0 persistent_written_bytes={} retired_open=0 descriptors=0",
+                spec.opens, spec.written
+            ),
+            format!("rw-step {step}\r"),
+            "storage-rw-step-ok",
+        )
+    };
+    let report: Vec<u8> = (0..600)
+        .map(|index| (index as u8).wrapping_mul(17).wrapping_add(0x42))
+        .collect();
+    let tail = report
+        .rsplit(|&byte| byte == b'\n')
+        .next()
+        .ok_or("missing report bytes")?;
+    let prompt = format!("{}bnix> ", String::from_utf8_lossy(tail));
+    let mut input = COMMANDS[..4].to_vec();
+    input.push((MISSING, command.as_bytes()));
+    if readonly {
+        input.push((success, b"cat /mnt/rootfs/report\r"));
+        input.push((&prompt, b"exit 23\r"));
+    } else {
+        input.push((success, b"exit 23\r"));
+    }
+    let vars = copy_vars(output, &id)?;
+    let (command, endpoint) = late_storage_command(iso, &vars, disk.path(), readonly, cpu)?;
+    let boot = boot_case_with_fault(
+        command,
+        output,
+        &id,
+        &input,
+        false,
+        Some(&endpoint),
+        |log| {
+            super::native_topology_verdict(log, 1)?;
+            ap_timer_verdict(log, 1, true)?;
+            storage_result_verdict(log, prefix, &marker, true)?;
+            native_owner_verdict(log, owner_prefix, Some(&owner), &marker)?;
+            if log.lines().filter(|&line| line == success).count() != 1
+                || log.contains("storage-probe-failed")
+            {
+                return Err("missing exact native restart operation evidence".into());
+            }
+            if readonly {
+                let raw = fs::read(output.join(format!("{id}.serial.log")))?;
+                if raw
+                    .windows(report.len())
+                    .filter(|window| *window == report)
+                    .count()
+                    != 1
+                {
+                    return Err("native restart report differs".into());
+                }
+            }
+            ready_verdict_with_count(
+                log,
+                cpu == "max",
+                input.iter().map(|(_, bytes)| bytes.len()).sum(),
+            )
+        },
+    );
+    verify_guest_media(boot, disk.verify_image(expected))?;
+    let digest = RESTART_DIGESTS[step - 1];
+    if !crate::matches_hash(disk.path(), digest)? {
+        return Err(
+            format!("native generation {generation} independent image hash differs").into(),
+        );
+    }
+    println!("PASS {id} exact native generation {generation} media sha256={digest}");
     Ok(())
 }
 
@@ -1133,10 +1483,30 @@ fn native_report_reopen(
             RMDIR_REOPENED,
             "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=600 retired_open=0 descriptors=0",
         ),
+        ReportReopen::Native => (
+            "multi",
+            b"rw-native-refused\r".as_slice(),
+            "storage-rw-native-refused-ok",
+            NATIVE_REOPENED,
+            "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=2 persistent_read_bytes=1114 retired_open=0 descriptors=0",
+        ),
+        ReportReopen::Nested => (
+            "nested",
+            b"rw-nested-refused\r".as_slice(),
+            "storage-rw-nested-refused-ok",
+            NESTED_REOPENED,
+            "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=3 persistent_read_bytes=1205 retired_open=0 descriptors=0",
+        ),
     };
-    let expected: Vec<u8> = (0..600)
+    let mut expected: Vec<u8> = (0..600)
         .map(|index| (index as u8).wrapping_mul(17).wrapping_add(0x42))
         .collect();
+    let cat = if matches!(kind, ReportReopen::Nested) {
+        expected[510..516].copy_from_slice(b"nested");
+        b"cat /mnt/rootfs/docs/notes/report\r".as_slice()
+    } else {
+        b"cat /mnt/rootfs/report\r".as_slice()
+    };
     let last_line = expected
         .rsplit(|&byte| byte == b'\n')
         .next()
@@ -1148,7 +1518,7 @@ fn native_report_reopen(
         COMMANDS[2],
         COMMANDS[3],
         (MISSING, command),
-        (success, b"cat /mnt/rootfs/report\r"),
+        (success, cat),
         (&prompt, b"exit 23\r"),
     ];
     let id = format!("native-{name}-reopen-{cpu}");
@@ -1766,7 +2136,68 @@ fn ready_verdict(log: &str, expect_smap: bool) -> Result {
     )
 }
 
+fn heap_owner_verdict(log: &str) -> Result {
+    const PREFIX: &str = "BNIX_BOOT_HEAP_OWNER ";
+    const NAMES: [&str; 9] = [
+        "requested",
+        "reserved",
+        "live_before",
+        "live_held",
+        "live_after",
+        "free_before",
+        "free_after",
+        "allocations_before",
+        "allocations_after",
+    ];
+    let mut markers = log.lines().filter_map(|line| line.strip_prefix(PREFIX));
+    let marker = markers
+        .next()
+        .ok_or("missing scheduler heap ownership evidence")?;
+    if markers.next().is_some() {
+        return Err("duplicate scheduler heap ownership evidence".into());
+    }
+    let mut fields = marker.split_ascii_whitespace();
+    let mut values = [0_u64; NAMES.len()];
+    for (name, value) in NAMES.into_iter().zip(&mut values) {
+        *value = fields
+            .next()
+            .and_then(|field| field.split_once('='))
+            .filter(|(key, _)| *key == name)
+            .and_then(|(_, number)| number.parse().ok())
+            .ok_or("invalid scheduler heap ownership field")?;
+    }
+    let [
+        requested,
+        reserved,
+        before,
+        held,
+        after,
+        free_before,
+        free_after,
+        allocations_before,
+        allocations_after,
+    ] = values;
+    if fields.next() != Some("stable=1")
+        || fields.next().is_some()
+        || requested == 0
+        || reserved < requested
+        || before.checked_add(reserved) != Some(held)
+        || before != after
+        || free_before != free_after
+        || before.checked_add(free_before) != Some(262_144)
+        || allocations_before != allocations_after
+        || !matches!(
+            (log.find(PREFIX), log.find("BNIX_BOOT_LIFECYCLE ")),
+            (Some(owner), Some(lifecycle)) if owner < lifecycle
+        )
+    {
+        return Err("scheduler heap reservation or reclamation was not verified".into());
+    }
+    Ok(())
+}
+
 fn ready_verdict_with_count(log: &str, expect_smap: bool, byte_count: usize) -> Result {
+    heap_owner_verdict(log)?;
     let lines: Vec<_> = log.lines().collect();
     let scheduler = lines.iter().position(|line| {
         line.strip_prefix("BNIX_BOOT_SCHEDULER tasks=2 preemptions=")
@@ -1893,7 +2324,7 @@ mod tests {
 
     #[test]
     fn production_ready_requires_native_output_and_scheduler_marker() {
-        let boot = "BNIX_USER_PROTECTIONS smep=1 smap=1\ninit: native userspace started\nBNIX_BOOT_IPC delivered=1 bytes=13\nshell: init channel ready\nbnix> \nBNIX_BOOT_SESSION_READY console=blocked\ntty-ok\ncommands: help, echo TEXT, cat PATH, exit [STATUS]\nB-nix OS archive file ready\ncat: open failed\ninit: native child reaped status=23\nBNIX_BOOT_CONSOLE reads=54 bytes=54 idle_ticks=10\nBNIX_BOOT_LIFECYCLE spawned=1 reaped=1\nBNIX_BOOT_WAIT parked=1\nBNIX_BOOT_SCHEDULER tasks=2 preemptions=1 frames=restored\nBNIX_INIT_READY abi=1 exit=0 frames=restored\nBNIX_BOOT_OK\n";
+        let boot = "BNIX_USER_PROTECTIONS smep=1 smap=1\ninit: native userspace started\nBNIX_BOOT_IPC delivered=1 bytes=13\nshell: init channel ready\nbnix> \nBNIX_BOOT_SESSION_READY console=blocked\ntty-ok\ncommands: help, echo TEXT, cat PATH, exit [STATUS]\nB-nix OS archive file ready\ncat: open failed\ninit: native child reaped status=23\nBNIX_BOOT_CONSOLE reads=54 bytes=54 idle_ticks=10\nBNIX_BOOT_HEAP_OWNER requested=8704 reserved=16384 live_before=0 live_held=16384 live_after=0 free_before=262144 free_after=262144 allocations_before=0 allocations_after=0 stable=1\nBNIX_BOOT_LIFECYCLE spawned=1 reaped=1\nBNIX_BOOT_WAIT parked=1\nBNIX_BOOT_SCHEDULER tasks=2 preemptions=1 frames=restored\nBNIX_INIT_READY abi=1 exit=0 frames=restored\nBNIX_BOOT_OK\n";
         assert!(ready_verdict(boot, true).is_ok());
         assert!(ready_verdict(&boot.replace("smep=1", "smep=0"), true).is_err());
         assert!(ready_verdict(&boot.replace("BNIX_BOOT_SCHEDULER", "other"), true).is_err());
@@ -1907,6 +2338,15 @@ mod tests {
         assert!(ready_verdict(&boot.replace("status=23", "status=0"), true).is_err());
         assert!(ready_verdict(&boot.replace("bytes=54", "bytes=53"), true).is_err());
         assert!(ready_verdict(&boot.replace("idle_ticks=10", "idle_ticks=0"), true).is_err());
+        assert!(ready_verdict(&boot.replace("stable=1", "stable=0"), true).is_err());
+        assert!(ready_verdict(&boot.replace("live_held=16384", "live_held=16383"), true).is_err());
+        assert!(
+            ready_verdict(
+                &boot.replace("allocations_after=0", "allocations_after=1"),
+                true
+            )
+            .is_err()
+        );
         assert!(ready_verdict(&boot.replace("parked=1", "parked=0"), true).is_err());
         assert!(ready_verdict(&boot.replace(IPC_DELIVERED, "missing"), true).is_err());
         assert!(ready_verdict(&boot.replace(IPC_READY, "missing"), true).is_err());

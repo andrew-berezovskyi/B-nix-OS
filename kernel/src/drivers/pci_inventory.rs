@@ -54,10 +54,22 @@ enum Error {
 }
 
 #[derive(Debug)]
-struct Inventory {
+pub(crate) struct Inventory {
     buses: usize,
     storage: [Option<Identity>; MAX_STORAGE],
     count: usize,
+}
+
+impl Inventory {
+    /// A boot-observed storage function never becomes a fresh late device
+    /// merely because a later read of its route finds it absent.
+    #[cfg(any(test, feature = "storage-service"))]
+    pub(super) fn observed_storage_on_route(&self, first: u8, last: u8) -> bool {
+        self.storage[..self.count]
+            .iter()
+            .flatten()
+            .any(|identity| (first..=last).contains(&identity.address.bus))
+    }
 }
 
 struct Scan {
@@ -201,13 +213,14 @@ mod native {
     use super::{Error, Inventory, Scan};
     use crate::drivers::pci::Mechanism1;
 
-    /// Report an immutable PCI identity inventory on the verified q35 model.
+    /// Capture, report and retain an immutable PCI identity inventory on the
+    /// verified q35 model.
     ///
     /// # Safety
     /// Call only on the kernel bootstrap path before releasing APs or
     /// enabling/configuring another PCI consumer. The caller retains
     /// configuration-port ownership until selector readback completes.
-    pub(crate) unsafe fn report_storage(boot: &Boot) {
+    pub(crate) unsafe fn report_storage(boot: &Boot) -> Option<Inventory> {
         // SAFETY: The caller supplies exclusive early PCI ownership.
         match unsafe { capture(boot) } {
             Ok(inventory) => {
@@ -230,8 +243,12 @@ mod native {
                     "BNIX_PCI_INVENTORY outcome=ready buses={} storage={} config_writes=0 selector_restored=1",
                     inventory.buses, inventory.count,
                 ));
+                Some(inventory)
             }
-            Err(failure) => failure.report(),
+            Err(failure) => {
+                failure.report();
+                None
+            }
         }
     }
 

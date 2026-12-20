@@ -1,7 +1,7 @@
 //! Scheduler-owned live roots and parent-owned terminal records.
 
 use bnix_lifecycle::{
-    Error as LifecycleError, ExitNotification, ExitStatus, INIT, Pid, ProcessTable,
+    Credentials, Error as LifecycleError, ExitNotification, ExitStatus, INIT, Pid, ProcessTable,
 };
 
 use super::*;
@@ -18,6 +18,18 @@ const WAIT_INVALID_RETURN_TAG: i64 = 2_i64 << 60;
 // BSP is checked on every dispatch; AP task placement remains disabled.
 const BSP_QUEUE: usize = 0;
 const BSP_AFFINITY: u64 = 1;
+// The boot supervisor and its explicitly allowlisted shell role retain the
+// existing fixed identities. A pathname or caller-provided uid cannot select
+// a credential: only trusted admission here may assign one.
+const BOOT_INIT_CREDENTIALS: Credentials = Credentials {
+    uid: 1000,
+    gid: 1000,
+};
+#[cfg(not(feature = "vm-test"))]
+const BOOT_SHELL_CREDENTIALS: Credentials = Credentials {
+    uid: 1001,
+    gid: 2002,
+};
 
 #[cfg(not(feature = "vm-test"))]
 mod console;
@@ -66,7 +78,8 @@ pub(in crate::process) enum Event {
 impl<'kernel, const N: usize> Processes<'kernel, N> {
     pub(in crate::process) fn new(init: Task<'kernel>) -> Self {
         let mut live = [const { None }; N];
-        let identities = ProcessTable::new().expect("scheduler capacity includes init");
+        let identities =
+            ProcessTable::new(BOOT_INIT_CREDENTIALS).expect("scheduler capacity includes init");
         live[0] = Some(Live {
             id: INIT,
             task: init,
@@ -91,6 +104,26 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         }
     }
 
+    /// Reserve the complete ordinary owner before admitting its initial
+    /// task. Keep construction temporaries in this short-lived frame; the
+    /// returned one-element allocation will not grow or move during boot.
+    #[cfg(not(feature = "vm-test"))]
+    #[inline(never)]
+    pub(in crate::process) fn try_heap(
+        init: Task<'kernel>,
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<alloc::vec::Vec<Self>, Error> {
+        let mut owner = alloc::vec::Vec::new();
+        if owner.try_reserve_exact(1).is_err() {
+            init.space.destroy(frames);
+            return Err(Error::Control(
+                "native scheduler owner heap allocation failed",
+            ));
+        }
+        owner.push(Self::new(init));
+        Ok(owner)
+    }
+
     #[cfg(feature = "vm-test")]
     pub(in crate::process) fn spawn(
         &mut self,
@@ -98,7 +131,20 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         task: Task<'kernel>,
         frames: &mut FrameAllocator<'_>,
     ) -> Result<Pid, LifecycleError> {
-        let id = self.register(parent, task, frames)?;
+        let id = self.register(parent, task, frames, None)?;
+        self.register_ready(id);
+        Ok(id)
+    }
+
+    #[cfg(feature = "vm-test")]
+    pub(in crate::process) fn spawn_with_credentials(
+        &mut self,
+        parent: Pid,
+        task: Task<'kernel>,
+        frames: &mut FrameAllocator<'_>,
+        credentials: Credentials,
+    ) -> Result<Pid, LifecycleError> {
+        let id = self.register(parent, task, frames, Some(credentials))?;
         self.register_ready(id);
         Ok(id)
     }
@@ -108,8 +154,13 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         parent: Pid,
         task: Task<'kernel>,
         frames: &mut FrameAllocator<'_>,
+        credentials: Option<Credentials>,
     ) -> Result<Pid, LifecycleError> {
-        let id = match self.identities.spawn(parent) {
+        let admitted = match credentials {
+            Some(assigned) => self.identities.spawn_with_credentials(parent, assigned),
+            None => self.identities.spawn(parent),
+        };
+        let id = match admitted {
             Ok(id) => id,
             Err(error) => {
                 task.space.destroy(frames);
@@ -175,6 +226,10 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let preflight = self.owners.validate_wake(BSP_QUEUE, grant);
         let attempt = self.owners.wake(BSP_QUEUE, grant);
         (preflight, attempt)
+    }
+
+    pub(in crate::process) fn credentials(&self, id: Pid) -> Result<Credentials, LifecycleError> {
+        self.identities.credentials(id)
     }
 
     pub(in crate::process) fn space(&self, id: Pid) -> Option<&AddressSpace<'kernel>> {
@@ -305,8 +360,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             }
             Ok(Slice::Blocked(Blocking::File(request))) => {
                 let result = if let Some(service) = external {
+                    let credentials = self.credentials(id).expect("dispatched process is live");
                     let live = self.live[index].as_mut().unwrap();
-                    service.serve(id, &mut live.task.space, request)
+                    service.serve(id, credentials, &mut live.task.space, request)
                 } else if let Some((_, archive)) = images {
                     let live = self.live[index].as_mut().unwrap();
                     native_files::serve(&mut live.files, &mut live.task.space, archive, request)
@@ -403,7 +459,11 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         };
         // Allocation publishes no PID. A full table rejects registration and
         // spawn destroys every provisional mapping before returning EAGAIN.
-        match self.register(parent, task, frames) {
+        #[cfg(not(feature = "vm-test"))]
+        let credentials = Some(BOOT_SHELL_CREDENTIALS);
+        #[cfg(feature = "vm-test")]
+        let credentials = None;
+        match self.register(parent, task, frames, credentials) {
             Ok(pid) => {
                 #[cfg(not(feature = "vm-test"))]
                 if interactive {
@@ -478,12 +538,49 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             .set_syscall_result(result);
     }
 
+    /// Revoke the inactive owner and every pending condition before freeing
+    /// any root. Only the exclusive, IRQ-masked BSP may abandon an owner.
+    /// External descriptor ownership must also be removed before returning
+    /// frames. On rejection the caller must fail closed and keep the roots.
+    fn drain_live(
+        &mut self,
+        frames: &mut FrameAllocator<'_>,
+        external: Option<&mut dyn native_files::ExternalService>,
+    ) -> Result<(), Error> {
+        if crate::arch::mp::native_bsp_slot().is_none() || !paging::interrupts_disabled() {
+            return Err(Error::Control(
+                "native shutdown requires the verified masked BSP",
+            ));
+        }
+        self.owners
+            .revoke_inactive(BSP_QUEUE)
+            .map_err(|_| Error::Control("native shutdown has outstanding execution authority"))?;
+        self.waiting = WaitQueue::new();
+        self.mailbox = None;
+        #[cfg(not(feature = "vm-test"))]
+        self.console.revoke();
+        if let Some(service) = external {
+            for live in self.live.iter().flatten() {
+                // An externally unknown identity is an idempotent no-op.
+                service.retire(live.id)?;
+            }
+        }
+        // Do not move the large table onto the supervisor stack or publish
+        // fabricated terminal records for abandoned, inactive tasks.
+        for slot in &mut self.live {
+            if let Some(task) = slot.take() {
+                task.task.space.destroy(frames);
+            }
+        }
+        Ok(())
+    }
+
     /// Shutdown the disposable fixture after its last reap. This does not
     /// publish a terminal status for init.
-    pub(in crate::process) fn shutdown(self, frames: &mut FrameAllocator<'_>) {
-        for task in self.live.into_iter().flatten() {
-            task.task.space.destroy(frames);
-        }
+    #[cfg(feature = "vm-test")]
+    pub(in crate::process) fn shutdown(mut self, frames: &mut FrameAllocator<'_>) {
+        self.drain_live(frames, None)
+            .expect("inactive fixture shutdown");
     }
 
     fn index(&self, id: Pid) -> Option<usize> {
@@ -519,12 +616,13 @@ pub(in crate::process) struct BootReport {
 #[cfg(not(feature = "vm-test"))]
 impl<'kernel, const N: usize> Processes<'kernel, N> {
     pub(in crate::process) fn run_boot(
-        mut self,
+        &mut self,
         tables: &'kernel crate::memory::paging::Tables,
         frames: &mut FrameAllocator<'_>,
         archive: &bnix_initramfs::Archive<'kernel>,
         mut external: Option<&mut dyn native_files::ExternalService>,
     ) -> Result<BootReport, Error> {
+        assert!(self.index(INIT).is_some());
         let timer = PreemptionTimer::unmask();
         let mut preemptions = 0;
         let mut parked_waits = 0;
@@ -592,7 +690,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         drop(timer);
         let (spawned, reaped) = (self.spawned, self.reaped);
         let (console_reads, console_bytes, console_idle_ticks) = self.console.totals();
-        self.shutdown(frames);
+        if let Err(cleanup) = self.drain_live(frames, external) {
+            // A failed authority release must not make retained roots or
+            // external handles available to a new owner. Preserve both the
+            // original scheduler outcome and cleanup failure for diagnosis.
+            panic!("native scheduler shutdown after {outcome:?}: {cleanup:?}");
+        }
         Ok(BootReport {
             outcome: outcome?,
             preemptions,

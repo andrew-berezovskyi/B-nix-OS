@@ -26,7 +26,9 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     let multiprocessor = boot::mp::Boot::inspect().unwrap_or_else(|error| panic!("{error}"));
     // SAFETY: APs have not been released. The BSP retains PCI selector
     // access with IF clear until the read-only scan restores it.
-    unsafe { drivers::pci::report_storage(&multiprocessor) };
+    let boot_inventory = unsafe { drivers::pci::report_storage(&multiprocessor) };
+    #[cfg(any(not(feature = "storage-service"), feature = "vm-test"))]
+    let _ = boot_inventory;
     arch::serial::line(format_args!(
         "BNIX_METADATA uefi64 revision={} hhdm={:#x} regions={} usable={} phys_bits={} virt_bits={} sse2={} xsave={}",
         boot::BASE_REVISION,
@@ -115,6 +117,7 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
                     tables,
                     frames,
                     &multiprocessor,
+                    boot_inventory.as_ref(),
                     |volume, tables, frames| {
                         Ok(process::native_mount::boot(
                             tables, frames, init, &archive, volume,
@@ -133,10 +136,19 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
                         &mut tables,
                         &mut frames,
                         &multiprocessor,
+                        boot_inventory.as_ref(),
                         |device, tables, frames| {
                             let identity = device.volume_id();
+                            use process::native_mount::WriteMode;
+                            let mode = if device.nested_profile() {
+                                WriteMode::Nested
+                            } else if device.native_profile() {
+                                WriteMode::Native
+                            } else {
+                                WriteMode::Scoped
+                            };
                             let result = process::native_mount::boot_writable(
-                                tables, frames, init, &archive, device, identity,
+                                tables, frames, init, &archive, device, identity, mode,
                             );
                             if let Err(error) = &result {
                                 arch::serial::line(format_args!(

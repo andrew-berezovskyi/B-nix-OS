@@ -1,12 +1,20 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Bounded process identity and parent-owned reaping.
+//! Bounded process identity, immutable credentials, and parent-owned reaping.
 
 use core::num::NonZeroU64;
 
 pub type Pid = NonZeroU64;
 pub const INIT: Pid = NonZeroU64::MIN;
+
+/// Effective UID and primary GID assigned by a trusted process admission
+/// owner. No user-supplied identity or credential mutation is supported.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Credentials {
+    pub uid: u32,
+    pub gid: u32,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExitStatus {
@@ -30,6 +38,7 @@ pub enum Error {
 struct Process {
     id: Pid,
     parent: Pid,
+    credentials: Credentials,
     outcome: Option<ExitStatus>,
 }
 
@@ -49,21 +58,39 @@ pub struct ProcessTable<const N: usize> {
 }
 
 impl<const N: usize> ProcessTable<N> {
-    pub fn new() -> Result<Self, Error> {
+    pub fn new(credentials: Credentials) -> Result<Self, Error> {
         let mut slots = [None; N];
         *slots.first_mut().ok_or(Error::Full)? = Some(Process {
             id: INIT,
             parent: INIT,
+            credentials,
             outcome: None,
         });
         Ok(Self { slots, last: INIT })
     }
 
+    /// Default admission inherits the current live parent's credentials.
     pub fn spawn(&mut self, parent: Pid) -> Result<Pid, Error> {
+        self.admit(parent, None)
+    }
+
+    /// Explicit admission under a kernel-authenticated policy. The caller
+    /// must independently authorize this identity before creating the task.
+    pub fn spawn_with_credentials(
+        &mut self,
+        parent: Pid,
+        credentials: Credentials,
+    ) -> Result<Pid, Error> {
+        self.admit(parent, Some(credentials))
+    }
+
+    fn admit(&mut self, parent: Pid, credentials: Option<Credentials>) -> Result<Pid, Error> {
         let parent_slot = self.index(parent)?;
-        if self.slots[parent_slot].unwrap().outcome.is_some() {
+        let parent_record = self.slots[parent_slot].unwrap();
+        if parent_record.outcome.is_some() {
             return Err(Error::ParentExited);
         }
+        let credentials = credentials.unwrap_or(parent_record.credentials);
         let slot = self
             .slots
             .iter_mut()
@@ -79,10 +106,21 @@ impl<const N: usize> ProcessTable<N> {
         *slot = Some(Process {
             id,
             parent,
+            credentials,
             outcome: None,
         });
         self.last = id;
         Ok(id)
+    }
+
+    /// Only a live process record can authorize an operation. Reaping and
+    /// orphan adoption do not change credentials of other live identities.
+    pub fn credentials(&self, id: Pid) -> Result<Credentials, Error> {
+        let record = self.slots[self.index(id)?].unwrap();
+        if record.outcome.is_some() {
+            return Err(Error::AlreadyExited);
+        }
+        Ok(record.credentials)
     }
 
     /// Record one terminal outcome and return the parent to notify.
