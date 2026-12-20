@@ -397,10 +397,17 @@ impl Drop for TemporaryImage {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ImageAction {
+    Write(u64),
+    Flush,
+}
+
 struct RawImage {
     file: File,
     geometry: Geometry,
     requests: Vec<Range<u64>>,
+    actions: Vec<ImageAction>,
 }
 
 impl BlockDevice for RawImage {
@@ -417,6 +424,25 @@ impl BlockDevice for RawImage {
         self.file.read_exact(output)?;
         self.requests.push(lbas);
         Ok(output.len())
+    }
+}
+
+// This backend belongs exclusively to the private regular-file fixtures in
+// these tests. A successful flush is an actual synchronization of that file.
+impl crate::commit::WritableBlockDevice for RawImage {
+    fn write_block(&mut self, lba: u64, input: &[u8]) -> io::Result<usize> {
+        assert!(lba < self.geometry.block_count());
+        assert_eq!(input.len(), WIDTH);
+        self.file.seek(SeekFrom::Start(lba * WIDTH as u64))?;
+        self.file.write_all(input)?;
+        self.actions.push(ImageAction::Write(lba));
+        Ok(input.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.sync_all()?;
+        self.actions.push(ImageAction::Flush);
+        Ok(())
     }
 }
 
@@ -482,6 +508,7 @@ fn real_reopened_image_reads_all_thirty_two_mib_and_keeps_both_fragments_guarded
         file: File::open(&image.path).unwrap(),
         geometry,
         requests: Vec::new(),
+        actions: Vec::new(),
     };
     assert_eq!(
         disk.read_blocks(INODE_LBA..INODE_LBA + 1, &mut sector)
@@ -521,3 +548,5 @@ fn real_reopened_image_reads_all_thirty_two_mib_and_keeps_both_fragments_guarded
         assert_eq!(sector, [byte; WIDTH]);
     }
 }
+
+mod mounted_scale;
