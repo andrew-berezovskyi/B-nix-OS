@@ -122,16 +122,22 @@ impl Mechanism1 {
     const ADDRESS: u16 = 0xcf8;
     const DATA: u16 = 0xcfc;
 
-    /// Claim the selector/data port pair on the only running CPU. The caller
-    /// owns configuration mechanism 1 and keeps maskable interrupts disabled
-    /// for the entire guard lifetime. Critical exception paths do not use PCI.
+    /// Claim the selector/data port pair on the only running CPU.
+    ///
+    /// # Safety
+    /// The sole BSP retains exclusive configuration ownership for the entire
+    /// guard lifetime. Every port transaction and the final restore require
+    /// IF clear. Timer IRQs may run between transactions only because no
+    /// interrupt, exception or other live code accesses PCI configuration.
     unsafe fn claim() -> Self {
-        // SAFETY: The caller ensures exclusive ownership at CPL0.
+        Self::require_masked();
+        // SAFETY: The caller ensures exclusive ownership at CPL0 with IF clear.
         let prior_selector = unsafe { Self::in32(Self::ADDRESS) };
         Self { prior_selector }
     }
 
     fn read(&mut self, address: Bdf, offset: u8) -> u32 {
+        Self::require_masked();
         let selector = address
             .selector(offset)
             .expect("valid PCI BDF and dword offset");
@@ -156,12 +162,20 @@ impl Mechanism1 {
     /// Restore and then verify the entire saved selector while the caller
     /// still holds exclusion from other users of the port pair.
     fn restore_verified(self) -> bool {
+        Self::require_masked();
         let expected = self.prior_selector;
         drop(self);
         // SAFETY: This transaction still runs under the claim's BSP/IRQ
         // exclusion. No other code may use CONFIG_ADDRESS before readback.
         let observed = unsafe { Self::in32(Self::ADDRESS) };
         observed == expected
+    }
+
+    fn require_masked() {
+        assert!(
+            crate::arch::paging::interrupts_disabled(),
+            "PCI configuration transaction requires masked interrupts"
+        );
     }
 
     unsafe fn in32(port: u16) -> u32 {
@@ -177,6 +191,7 @@ impl Mechanism1 {
 #[cfg(not(test))]
 impl Drop for Mechanism1 {
     fn drop(&mut self) {
+        Self::require_masked();
         // SAFETY: The guard still owns CONFIG_ADDRESS and runs on the sole BSP
         // at CPL0. Restore the previous selector without writing CONFIG_DATA.
         unsafe {
@@ -311,6 +326,7 @@ impl bnix_virtio_pci::bar::SizingIo for SizingConfig<'_> {
     }
 
     fn write_command(&mut self, value: u16) {
+        Mechanism1::require_masked();
         let selector = self.address.selector(4).expect("fixture command selector");
         // SAFETY: The fixture guard exclusively owns the fixed PCI ports at
         // CPL0. This is a 16-bit write to Command, leaving W1C Status intact.
@@ -335,6 +351,7 @@ impl bnix_virtio_pci::bar::SizingIo for SizingConfig<'_> {
     }
 
     fn write_bar_word(&mut self, slot: u8, value: u32) {
+        Mechanism1::require_masked();
         assert!(slot < 6);
         let selector = self
             .address

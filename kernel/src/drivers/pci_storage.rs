@@ -72,7 +72,9 @@ pub(crate) unsafe fn run_service<T>(
         return None;
     }
     // SAFETY: This checked sole BSP owns the PCI selector and no alternate
-    // consumer exists. IRQs are masked for each port-guard lifetime.
+    // consumer exists. IRQs are masked for each selector/data access and
+    // restore. Timer and user slices may run only between transactions; no
+    // interrupt path may access the PCI configuration or queue.
     let fixture = unsafe { acquire_late_endpoint() };
     let mut fixture = match fixture {
         Ok(fixture) => fixture,
