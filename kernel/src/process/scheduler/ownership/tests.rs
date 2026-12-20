@@ -18,13 +18,13 @@ fn one_cpu_dispatch_preserves_fifo_and_wake_rules() {
         }
     }
     let claimant = table.dispatch(0).unwrap().unwrap();
-    table.finish(0, &claimant, Disposition::Blocked).unwrap();
+    let wake = table.park(0, &claimant).unwrap();
     assert_eq!(
         table.finish(0, &claimant, Disposition::Ready),
         Err(Error::StaleGrant)
     );
-    table.wake(id(1), 0).unwrap();
-    assert_eq!(table.wake(id(1), 0), Err(Error::WrongState));
+    table.wake(0, &wake).unwrap();
+    assert_eq!(table.wake(0, &wake), Err(Error::StaleGrant));
     for expected in [2, 3, 4, 1] {
         let running = table.dispatch(0).unwrap().unwrap();
         assert_eq!(running.thread(), id(expected));
@@ -75,16 +75,13 @@ fn invalid_cpu_and_affinity_preserve_queues_and_live_owner() {
     assert_eq!(table.begin_migration(id(2), 0, 2), Err(Error::InvalidCpu));
     let running = table.dispatch(0).unwrap().unwrap();
     assert_eq!(running.thread(), id(1));
-    assert_eq!(
-        table.finish(1, &running, Disposition::Blocked),
-        Err(Error::NotOwner)
-    );
+    assert_eq!(table.park(1, &running), Err(Error::NotOwner));
     assert_eq!(table.begin_migration(id(1), 0, 1), Err(Error::ForbiddenCpu));
-    table.finish(0, &running, Disposition::Blocked).unwrap();
-    assert_eq!(table.wake(id(1), 1), Err(Error::ForbiddenCpu));
+    let wake = table.park(0, &running).unwrap();
+    assert_eq!(table.wake(1, &wake), Err(Error::ForbiddenCpu));
     assert!(matches!(
         table.entry(table.find(id(1)).unwrap()).state,
-        State::Blocked
+        State::Blocked { .. }
     ));
     assert_eq!(table.dispatch(0).unwrap().unwrap().thread(), id(2));
     assert_eq!(table.dispatch(1).unwrap().unwrap().thread(), id(3));
@@ -182,32 +179,64 @@ fn blocked_wake_preflight_and_stale_dispatch_completion_preserve_sole_queue() {
     let mut table = Owners::<2, 1, 1>::new().unwrap();
     table.register(id(1), 1, 0).unwrap();
     let old = table.dispatch(0).unwrap().unwrap();
-    table.finish(0, &old, Disposition::Blocked).unwrap();
+    let wake = table.park(0, &old).unwrap();
     assert!(table.is_empty(0).unwrap() && !table.is_drained());
     table.register(id(2), 1, 0).unwrap();
-    assert_eq!(table.validate_wake(id(1), 0), Err(Error::QueueFull));
-    assert_eq!(table.wake(id(1), 0), Err(Error::QueueFull));
+    assert_eq!(table.validate_wake(0, &wake), Err(Error::QueueFull));
+    assert_eq!(table.wake(0, &wake), Err(Error::QueueFull));
     let sibling = table.dispatch(0).unwrap().unwrap();
     assert_eq!(sibling.thread(), id(2));
     table.finish(0, &sibling, Disposition::Retired).unwrap();
-    table.validate_wake(id(1), 0).unwrap();
-    table.wake(id(1), 0).unwrap();
+    table.validate_wake(0, &wake).unwrap();
+    table.wake(0, &wake).unwrap();
     let renewed = table.dispatch(0).unwrap().unwrap();
     assert_eq!(renewed.thread(), id(1));
     assert_eq!(
         table.finish(0, &old, Disposition::Ready),
         Err(Error::StaleGrant)
     );
-    table.finish(0, &renewed, Disposition::Blocked).unwrap();
+    let newest = table.park(0, &renewed).unwrap();
+    assert_eq!(table.validate_wake(0, &wake), Err(Error::StaleGrant));
+    assert_eq!(table.wake(0, &wake), Err(Error::StaleGrant));
     table.generation = u64::MAX;
     assert_eq!(
-        table.validate_wake(id(1), 0),
+        table.validate_wake(0, &newest),
         Err(Error::GenerationExhausted)
     );
-    assert_eq!(table.wake(id(1), 0), Err(Error::GenerationExhausted));
+    assert_eq!(table.wake(0, &newest), Err(Error::GenerationExhausted));
     assert!(matches!(
         table.entry(table.find(id(1)).unwrap()).state,
-        State::Blocked
+        State::Blocked { .. }
     ));
     assert!(table.is_empty(0).unwrap() && !table.is_drained());
+}
+
+#[test]
+fn blocked_token_rejects_wrong_cpu_and_old_lifetime_after_repark_and_reuse() {
+    let mut table = Owners::<1, 2, 1>::new().unwrap();
+    table.register(id(4), 3, 0).unwrap();
+    let first = table.dispatch(0).unwrap().unwrap();
+    let old = table.park(0, &first).unwrap();
+    assert_eq!(old.thread(), id(4));
+    assert_eq!(table.validate_wake(1, &old), Err(Error::NotOwner));
+    assert_eq!(table.wake(1, &old), Err(Error::NotOwner));
+    table.wake(0, &old).unwrap();
+    let second = table.dispatch(0).unwrap().unwrap();
+    let current = table.park(0, &second).unwrap();
+    assert_eq!(table.wake(0, &old), Err(Error::StaleGrant));
+    assert_eq!(table.validate_wake(0, &old), Err(Error::StaleGrant));
+    table.wake(0, &current).unwrap();
+    let terminal = table.dispatch(0).unwrap().unwrap();
+    table.finish(0, &terminal, Disposition::Retired).unwrap();
+    assert_eq!(table.wake(0, &current), Err(Error::UnknownThread));
+    table.register(id(4), 3, 0).unwrap();
+    let reused = table.dispatch(0).unwrap().unwrap();
+    let reused_wake = table.park(0, &reused).unwrap();
+    assert_eq!(table.wake(0, &old), Err(Error::StaleGrant));
+    assert_eq!(table.wake(0, &current), Err(Error::StaleGrant));
+    assert!(table.is_empty(0).unwrap());
+    table.wake(0, &reused_wake).unwrap();
+    let final_run = table.dispatch(0).unwrap().unwrap();
+    table.finish(0, &final_run, Disposition::Retired).unwrap();
+    assert!(table.is_drained());
 }

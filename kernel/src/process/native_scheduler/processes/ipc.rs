@@ -1,6 +1,6 @@
 //! One bounded sender-to-receiver mailbox, owned by the masked BSP scheduler.
 
-use super::{Disposition, Event, Pid, Processes, Run};
+use super::{Disposition, Event, Pid, Processes, Run, Wake};
 use crate::{
     memory::paging::Error,
     process::{
@@ -11,7 +11,7 @@ use crate::{
 
 pub(super) struct Mailbox {
     slot: IpcSlot,
-    waiting: Option<IpcReceive>,
+    waiting: Option<(Wake, IpcReceive)>,
 }
 
 impl<const N: usize> Processes<'_, N> {
@@ -30,18 +30,31 @@ impl<const N: usize> Processes<'_, N> {
         let Some(mailbox) = self.mailbox.as_mut() else {
             return self.reply_running(run, IPC_ACCESS);
         };
-        let len = match mailbox.slot.send(sender, peer, message) {
+        let waiting = mailbox.waiting.as_ref().map(|(grant, _)| *grant);
+        if let Some(grant) = waiting
+            && mailbox.slot.sender == sender
+            && mailbox.slot.receiver.get() == peer
+        {
+            assert_eq!(grant.thread(), mailbox.slot.receiver);
+            // Preflight the exact blocked generation before publishing even
+            // the mailbox payload. On rejection the condition and all data
+            // remain untouched; an unauthorized sender still gets IPC_ACCESS.
+            self.validate_wake(&grant);
+        }
+        let len = match self
+            .mailbox
+            .as_mut()
+            .unwrap()
+            .slot
+            .send(sender, peer, message)
+        {
             Ok(len) => len as i64,
             Err(error) => return self.reply_running(run, error),
         };
-        let waiting = mailbox.waiting.as_ref().map(|_| mailbox.slot.receiver);
-        if let Some(receiver) = waiting {
-            // Preflight the blocked receiver before consuming its condition
-            // or its destination memory. BSP owns both until wake completion.
-            self.validate_wake(receiver);
-            let target = self.mailbox.as_mut().unwrap().waiting.take().unwrap();
-            let result = self.deliver_ipc(receiver, target);
-            self.reply_wake(receiver, result);
+        if waiting.is_some() {
+            let (grant, target) = self.mailbox.as_mut().unwrap().waiting.take().unwrap();
+            let result = self.deliver_ipc(grant.thread(), target);
+            self.reply_wake(&grant, result);
         }
         self.reply_running(run, len)
     }
@@ -58,8 +71,8 @@ impl<const N: usize> Processes<'_, N> {
             }
             Ok(None) => {
                 assert!(mailbox.waiting.is_none());
-                self.finish(run, Disposition::Blocked);
-                self.mailbox.as_mut().unwrap().waiting = Some(target);
+                let grant = self.park(run);
+                self.mailbox.as_mut().unwrap().waiting = Some((grant, target));
                 Event::IpcParked(receiver)
             }
             Err(error) => self.reply_running(run, error),
@@ -103,24 +116,25 @@ impl<const N: usize> Processes<'_, N> {
         Event::IpcResolved(id, result)
     }
 
-    fn reply_wake(&mut self, id: Pid, result: i64) {
-        self.set_parked_result(id, result);
-        self.wake(id);
+    fn reply_wake(&mut self, grant: &Wake, result: i64) {
+        self.set_parked_result(grant.thread(), result);
+        self.wake(grant);
     }
 
     pub(super) fn retire_ipc(&mut self, id: Pid) {
         if let Some(mailbox) = self.mailbox.as_ref()
             && id == mailbox.slot.sender
-            && mailbox.waiting.is_some()
+            && let Some((grant, _)) = mailbox.waiting.as_ref()
         {
-            self.validate_wake(mailbox.slot.receiver);
+            assert_eq!(grant.thread(), mailbox.slot.receiver);
+            self.validate_wake(grant);
         }
         let Some(mailbox) = self.mailbox.take() else {
             return;
         };
         if id == mailbox.slot.sender {
-            if mailbox.waiting.is_some() {
-                self.reply_wake(mailbox.slot.receiver, IPC_BROKEN);
+            if let Some((grant, _)) = mailbox.waiting {
+                self.reply_wake(&grant, IPC_BROKEN);
             }
         } else if id != mailbox.slot.receiver {
             self.mailbox = Some(mailbox);
