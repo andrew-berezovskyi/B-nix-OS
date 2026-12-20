@@ -1,8 +1,10 @@
 //! One fixed, disjoint DMA32 layout for disposable VirtIO block requests.
 
 use bnix_memory::FRAME_BYTES;
+#[cfg(any(feature = "vm-test", feature = "storage-write-service"))]
+use bnix_virtio_pci::read::{FlushBus, WriteBus};
 #[cfg(feature = "vm-test")]
-use bnix_virtio_pci::read::{FlushBus, FlushLayout, FlushWaitTrace, WriteBus};
+use bnix_virtio_pci::read::{FlushLayout, FlushWaitTrace};
 use bnix_virtio_pci::read::{Layout, RequestBus, Submission};
 use core::sync::atomic::{Ordering, fence};
 
@@ -108,7 +110,7 @@ impl<'a> RequestQueue<'a> {
 }
 
 impl RequestBus for ReadBus<'_> {
-    #[cfg(feature = "vm-test")]
+    #[cfg(any(feature = "vm-test", feature = "storage-write-service"))]
     fn flush_deadline(&mut self) -> Result<Option<u64>, Self::Error> {
         if self.flush_clock.is_none() {
             self.flush_clock = Some(crate::arch::flush_clock::Clock::calibrate()?);
@@ -116,7 +118,7 @@ impl RequestBus for ReadBus<'_> {
         self.flush_clock.as_mut().unwrap().deadline().map(Some)
     }
 
-    #[cfg(feature = "vm-test")]
+    #[cfg(any(feature = "vm-test", feature = "storage-write-service"))]
     fn flush_deadline_expired(&mut self, deadline: u64) -> Result<bool, Self::Error> {
         self.flush_clock
             .as_mut()
@@ -209,7 +211,7 @@ impl RequestBus for ReadBus<'_> {
     }
 }
 
-#[cfg(feature = "vm-test")]
+#[cfg(any(feature = "vm-test", feature = "storage-write-service"))]
 impl FlushBus for ReadBus<'_> {
     fn publish_flush(
         &mut self,
@@ -229,7 +231,7 @@ impl FlushBus for ReadBus<'_> {
     }
 }
 
-#[cfg(feature = "vm-test")]
+#[cfg(any(feature = "vm-test", feature = "storage-write-service"))]
 impl WriteBus for ReadBus<'_> {
     fn publish_write(
         &mut self,

@@ -82,6 +82,10 @@ mod root_commit;
 #[cfg(feature = "vm-test")]
 pub(crate) use root_commit::probe_hotplug_virtio_root_commit;
 
+#[cfg(any(feature = "vm-test", feature = "storage-write-service"))]
+#[path = "pci_write_blocks.rs"]
+mod write_blocks;
+
 #[cfg(feature = "vm-test")]
 #[path = "pci_read_replacement.rs"]
 mod replacement;
@@ -115,6 +119,11 @@ const SECTOR_FIXTURE_BLOCKS: u64 = 4096;
 mod service;
 #[cfg(feature = "storage-service")]
 pub(crate) use service::StorageVolume;
+#[cfg(feature = "storage-write-service")]
+#[path = "pci_read_write_service.rs"]
+mod write_service;
+#[cfg(feature = "storage-write-service")]
+pub(crate) use write_service::StorageWritable;
 const RESET_ATTEMPTS: NonZeroU16 = NonZeroU16::new(64).unwrap();
 #[cfg(feature = "vm-test")]
 type Payload = [u8; BYTES];
@@ -228,6 +237,8 @@ enum Access {
     BusMaster,
     #[cfg(feature = "storage-service")]
     ReadOnlyStorage,
+    #[cfg(feature = "storage-write-service")]
+    ReadWriteStorage,
 }
 
 /// Run a workload with a checked endpoint Command state and shared teardown.
@@ -322,6 +333,7 @@ pub(super) fn run_storage<T>(
     tables: &mut Tables,
     frames: &mut FrameAllocator<'_>,
     fixture: &mut HotplugFixture,
+    reopen: bool,
     operation: impl FnOnce(
         &mut StorageVolume<'_, '_, '_, '_, '_, '_>,
         &Tables,
@@ -335,11 +347,33 @@ pub(super) fn run_storage<T>(
         Access::ReadOnlyStorage,
         |adapter, tables, frames| {
             run_workload(adapter, |reader| {
-                service::mount_and_read(reader, tables, frames, operation)
+                service::mount_and_read(reader, tables, frames, reopen, operation)
             })
         },
     )
 }
+#[cfg(feature = "storage-write-service")]
+pub(super) fn run_write_storage<T>(
+    tables: &mut Tables,
+    frames: &mut FrameAllocator<'_>,
+    fixture: &mut HotplugFixture,
+    operation: impl FnOnce(
+        &mut StorageWritable<'_, '_>,
+        &Tables,
+        &mut FrameAllocator<'_>,
+    ) -> Result<T, &'static str>,
+) -> Result<(T, write_service::Evidence), &'static str> {
+    run_admitted_device(
+        tables,
+        frames,
+        fixture,
+        Access::ReadWriteStorage,
+        |adapter, tables, frames| {
+            write_service::mount_and_write(adapter, tables, frames, operation)
+        },
+    )
+}
+
 fn inspect<T>(
     tables: &mut Tables,
     frames: &mut FrameAllocator<'_>,
@@ -385,7 +419,7 @@ fn inspect<T>(
             device: device.mapped(device_va),
             notify: notify.mapped(notify_va),
             queue,
-            #[cfg(feature = "vm-test")]
+            #[cfg(any(feature = "vm-test", feature = "storage-write-service"))]
             flush_clock: None,
         },
         RESET_ATTEMPTS,
@@ -402,16 +436,42 @@ fn inspect<T>(
                     let admission = match access {
                         #[cfg(feature = "storage-service")]
                         Access::ReadOnlyStorage => lease
-                            .with_decode(|| check_storage_features(&mut adapter))
+                            .with_decode(|| storage_features(&mut adapter))
                             .map_err(|_| "storage readonly feature access failed")
-                            .and_then(|result| result),
+                            .and_then(|result| result)
+                            .map(|(low, high)| {
+                                if low & BLOCK_READ_ONLY != 0 && high & VERSION_ONE != 0 {
+                                    Ok(())
+                                } else {
+                                    Err("not-readonly")
+                                }
+                            }),
+                        #[cfg(feature = "storage-write-service")]
+                        Access::ReadWriteStorage => lease
+                            .with_decode(|| storage_features(&mut adapter))
+                            .map_err(|_| "storage writable feature access failed")
+                            .and_then(|result| result)
+                            .map(|(low, high)| {
+                                if high & VERSION_ONE == 0 {
+                                    Err("version-unsupported")
+                                } else if low & BLOCK_READ_ONLY != 0 {
+                                    Err("readonly")
+                                } else if low & BLOCK_FLUSH == 0 {
+                                    Err("flush-unsupported")
+                                } else {
+                                    let clock = crate::arch::flush_clock::Clock::calibrate()
+                                        .map_err(|_| "flush-clock")?;
+                                    adapter.bus_mut().flush_clock = Some(clock);
+                                    Ok(())
+                                }
+                            }),
                         #[cfg(feature = "vm-test")]
-                        _ => Ok(true),
+                        _ => Ok(Ok(())),
                     };
                     match admission {
-                        Ok(false) => Ok(Err("not-readonly")),
+                        Ok(Err(reason)) => Ok(Err(reason)),
                         Err(error) => Err(error),
-                        Ok(true) => {
+                        Ok(Ok(())) => {
                             let run = || {
                                 let result = operation(&mut adapter, tables, frames);
                                 adapter
@@ -426,6 +486,8 @@ fn inspect<T>(
                                 Access::BusMaster => lease.with_bus_master(run),
                                 #[cfg(feature = "storage-service")]
                                 Access::ReadOnlyStorage => lease.with_bus_master(run),
+                                #[cfg(feature = "storage-write-service")]
+                                Access::ReadWriteStorage => lease.with_bus_master(run),
                             }
                             .map_err(|_| "active PCI command transaction failed")
                             .and_then(|value| value)
@@ -440,15 +502,20 @@ fn inspect<T>(
     result
 }
 
+// VirtIO 1.2: VIRTIO_BLK_F_RO is bit 5, VIRTIO_BLK_F_FLUSH is bit 9
+// in bank zero, and VIRTIO_F_VERSION_1 is bit zero in bank one.
 #[cfg(feature = "storage-service")]
-fn check_storage_features(
+const BLOCK_READ_ONLY: u32 = 1 << 5;
+#[cfg(feature = "storage-service")]
+const VERSION_ONE: u32 = 1;
+#[cfg(feature = "storage-write-service")]
+const BLOCK_FLUSH: u32 = 1 << 9;
+
+#[cfg(feature = "storage-service")]
+fn storage_features(
     adapter: &mut BlockConfiguration<ReadBus<'_>>,
-) -> Result<bool, &'static str> {
-    // VirtIO 1.2: VIRTIO_BLK_F_RO is bit 5 in bank 0 and VERSION_1 is
-    // bit 32 (bit 0 of bank 1). The reset-state feature selector is saved
-    // and restored with readback while MEM decoding alone is enabled.
-    const BLOCK_READ_ONLY: u32 = 1 << 5;
-    const VERSION_ONE: u32 = 1;
+) -> Result<(u32, u32), &'static str> {
+    // Save and restore the reset-state selector under MEM-only decode.
     let registers = adapter.registers().common;
     let selector = registers.device_feature_select;
     let feature = registers.device_feature;
@@ -459,7 +526,7 @@ fn check_storage_features(
         let low = bus.read_le32(feature.bar(), feature.offset())?;
         bus.write_le32(selector.bar(), selector.offset(), 1)?;
         let high = bus.read_le32(feature.bar(), feature.offset())?;
-        Ok(low & BLOCK_READ_ONLY != 0 && high & VERSION_ONE != 0)
+        Ok((low, high))
     })();
     bus.write_le32(selector.bar(), selector.offset(), saved)?;
     if bus.read_le32(selector.bar(), selector.offset())? != saved {
@@ -600,7 +667,7 @@ struct ReadBus<'a> {
     device: MappedRegion,
     notify: MappedRegion,
     queue: RequestQueue<'a>,
-    #[cfg(feature = "vm-test")]
+    #[cfg(any(feature = "vm-test", feature = "storage-write-service"))]
     flush_clock: Option<crate::arch::flush_clock::Clock>,
 }
 

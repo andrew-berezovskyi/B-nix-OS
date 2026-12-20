@@ -16,7 +16,7 @@ pub(crate) mod ap_wake;
 pub(crate) mod apic;
 pub mod cpu;
 pub mod exceptions;
-#[cfg(feature = "vm-test")]
+#[cfg(any(feature = "vm-test", feature = "storage-write-service"))]
 pub(crate) mod flush_clock;
 #[cfg(feature = "vm-test")]
 mod irq_lock;
