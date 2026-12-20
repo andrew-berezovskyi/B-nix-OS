@@ -407,7 +407,92 @@ fn exercise_native_refusal() -> bool {
         && remove(RENAMED, file_remove::UNLINK) == -30
 }
 
+fn native_restart_write(step: u8) -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    match step {
+        1 => create(WORK, 0o640) == 0,
+        2 => {
+            open_access(WORK, file_access::READ_WRITE) == first as i64
+                && write(first, b"HELLO") == 5
+                && close(first) == 0
+        }
+        3 => create(FOLDER, file_create::DIRECTORY | 0o750) == 0,
+        4 => {
+            open_access(WORK, file_access::READ_WRITE) == first as i64
+                && seek(first, 509, 0) == 509
+                && write(first, b"RANGE") == 5
+                && close(first) == 0
+        }
+        5 => open(WORK) == first as i64 && rename(first, RENAMED) == 0 && close(first) == 0,
+        6 => create(TRASH, 0o640) == 0,
+        7 => remove(TRASH, file_remove::UNLINK) == 0,
+        8 => remove(FOLDER, file_remove::RMDIR) == 0,
+        _ => false,
+    }
+}
+
+fn native_restart_read(step: u8) -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let mut bytes = [0x5a; 5];
+    let (present, absent) = if step < 5 {
+        (WORK, RENAMED)
+    } else {
+        (RENAMED, WORK)
+    };
+    if open(present) != first as i64 || open(absent) != -2 {
+        return false;
+    }
+    let payload = match step {
+        1 => read(first, &mut bytes) == 0 && bytes == [0x5a; 5],
+        2 | 3 => read(first, &mut bytes) == 5 && &bytes == b"HELLO" && read(first, &mut bytes) == 0,
+        4..=8 => verify_work(first),
+        _ => false,
+    };
+    if !payload
+        || close(first) != 0
+        || open(FOLDER) != if (3..=7).contains(&step) { -21 } else { -2 }
+    {
+        return false;
+    }
+    let trash = if step == 6 {
+        open(TRASH) == first as i64 && read(first, &mut bytes) == 0 && close(first) == 0
+    } else {
+        open(TRASH) == -2
+    };
+    trash
+        && open_access(present, file_access::READ_WRITE) == -30
+        && create(present, 0o640) == -30
+        && remove(present, file_remove::UNLINK) == -30
+}
+
 pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
+    if let Some((writable, step)) = line
+        .strip_prefix(b"rw-step ")
+        .map(|step| (true, step))
+        .or_else(|| line.strip_prefix(b"ro-step ").map(|step| (false, step)))
+    {
+        let success = match step {
+            [digit @ b'1'..=b'8'] => {
+                let step = *digit - b'0';
+                if writable {
+                    native_restart_write(step)
+                } else {
+                    native_restart_read(step)
+                }
+            }
+            _ => false,
+        };
+        if !success {
+            write_console(b"storage-probe-failed\n")?;
+            exit(1);
+        }
+        write_console(if writable {
+            b"storage-rw-step-ok\n"
+        } else {
+            b"storage-ro-step-ok\n"
+        })?;
+        return Ok(Some(0));
+    }
     match line {
         b"rw-native" | b"rw-native-refused" => {
             let writable = line == b"rw-native";

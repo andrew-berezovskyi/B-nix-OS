@@ -69,7 +69,11 @@ impl Disk {
     }
 
     pub(super) fn verify_committed(&self) -> Result {
-        if fs::read(&self.path)? == self.committed {
+        self.verify_image(&self.committed)
+    }
+
+    pub(super) fn verify_image(&self, expected: &[u8]) -> Result {
+        if fs::read(&self.path)? == expected {
             return Ok(());
         }
         Err(format!(

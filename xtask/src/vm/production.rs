@@ -594,7 +594,7 @@ fn stock_shell_refusal() -> Result {
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();
     const UNKNOWN: &str = "shell: unknown command";
-    const INPUT: [(&str, &[u8]); 20] = [
+    const INPUT: [(&str, &[u8]); 22] = [
         COMMANDS[0],
         COMMANDS[1],
         COMMANDS[2],
@@ -614,6 +614,8 @@ fn stock_shell_refusal() -> Result {
         (UNKNOWN, b"rw-rmdir-refused\r"),
         (UNKNOWN, b"rw-native\r"),
         (UNKNOWN, b"rw-native-refused\r"),
+        (UNKNOWN, b"rw-step 1\r"),
+        (UNKNOWN, b"ro-step 1\r"),
         (UNKNOWN, b"exit 23\r"),
     ];
     let byte_count = INPUT.iter().map(|(_, bytes)| bytes.len()).sum();
@@ -629,7 +631,7 @@ fn stock_shell_refusal() -> Result {
                 super::native_topology_verdict(log, 1)?;
                 ap_timer_verdict(log, 1, true)?;
                 frozen_tables_verdict(log, INIT_STARTED)?;
-                if log.lines().filter(|&line| line == UNKNOWN).count() != 15
+                if log.lines().filter(|&line| line == UNKNOWN).count() != 17
                     || log.contains("storage-fd-fault-ready")
                     || log.contains("storage-fd-fresh-ok")
                     || log.contains("storage-rw-write-ok")
@@ -645,6 +647,8 @@ fn stock_shell_refusal() -> Result {
                     || log.contains("storage-rw-rmdir-refused-ok")
                     || log.contains("storage-rw-native-ok")
                     || log.contains("storage-rw-native-refused-ok")
+                    || log.contains("storage-rw-step-ok")
+                    || log.contains("storage-ro-step-ok")
                     || log.contains("storage-probe-failed")
                 {
                     return Err(
@@ -947,6 +951,224 @@ pub(crate) fn storage_native_service() -> Result {
         let readonly = super::virtio_namespace::native_service::refusal_disk(&output)?;
         native_namespace_refusal_on_disk(&commit_iso, &output, &readonly, cpu, &NATIVE_MUTATION)?;
     }
+    Ok(())
+}
+
+struct RestartStep {
+    root: u64,
+    directories: usize,
+    files: usize,
+    bytes: usize,
+    writes: usize,
+    opens: usize,
+    written: usize,
+}
+
+const RESTART_STEPS: [RestartStep; 8] = [
+    RestartStep {
+        root: 17,
+        directories: 1,
+        files: 2,
+        bytes: 600,
+        writes: 5,
+        opens: 0,
+        written: 0,
+    },
+    RestartStep {
+        root: 5,
+        directories: 1,
+        files: 2,
+        bytes: 605,
+        writes: 5,
+        opens: 1,
+        written: 5,
+    },
+    RestartStep {
+        root: 9,
+        directories: 2,
+        files: 2,
+        bytes: 605,
+        writes: 5,
+        opens: 0,
+        written: 0,
+    },
+    RestartStep {
+        root: 19,
+        directories: 2,
+        files: 2,
+        bytes: 1114,
+        writes: 6,
+        opens: 1,
+        written: 5,
+    },
+    RestartStep {
+        root: 5,
+        directories: 2,
+        files: 2,
+        bytes: 1114,
+        writes: 3,
+        opens: 1,
+        written: 0,
+    },
+    RestartStep {
+        root: 23,
+        directories: 2,
+        files: 3,
+        bytes: 1114,
+        writes: 5,
+        opens: 0,
+        written: 0,
+    },
+    RestartStep {
+        root: 26,
+        directories: 2,
+        files: 2,
+        bytes: 1114,
+        writes: 4,
+        opens: 0,
+        written: 0,
+    },
+    RestartStep {
+        root: 4,
+        directories: 1,
+        files: 2,
+        bytes: 1114,
+        writes: 4,
+        opens: 0,
+        written: 0,
+    },
+];
+
+/// Start a fresh ordinary native owner after every acknowledged publication.
+pub(crate) fn storage_native_restarts() -> Result {
+    let output = std::path::PathBuf::from("target/bnix/storage-native-restarts");
+    let commit = private_shell_image(
+        Profile::StorageNativeService,
+        &output.join("commit"),
+        "storage-probe",
+        true,
+    )?;
+    let reopen = private_shell_image(
+        Profile::StorageNativeReopenService,
+        &output.join("reopen"),
+        "storage-probe",
+        true,
+    )?;
+    for cpu in ["qemu64", "max"] {
+        let (disk, history) = super::virtio_namespace::native_service::restart_disk(&output)?;
+        for (index, expected) in history.iter().enumerate() {
+            let step = index + 1;
+            native_restart_stage(&commit, &output, &disk, expected, cpu, step, false)?;
+            native_restart_stage(&reopen, &output, &disk, expected, cpu, step, true)?;
+        }
+        disk.verify_committed()?;
+    }
+    Ok(())
+}
+
+fn native_restart_stage(
+    iso: &Path,
+    output: &Path,
+    disk: &super::virtio_write::Disk,
+    expected: &[u8],
+    cpu: &str,
+    step: usize,
+    readonly: bool,
+) -> Result {
+    let phase = if readonly { "reopen" } else { "commit" };
+    let id = format!("native-restart-{step}-{phase}-{cpu}");
+    let spec = &RESTART_STEPS[step - 1];
+    let generation = 12 + step;
+    let previous = generation - 1;
+    let slot = 1 - generation % 2;
+    let (root, dirs, files, bytes) = (spec.root, spec.directories, spec.files, spec.bytes);
+    let cleanup =
+        "status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+    let (prefix, marker, owner_prefix, owner, command, success) = if readonly {
+        let opens = if step == 6 { 3 } else { 2 };
+        (
+            "BNIX_STORAGE_SERVICE ",
+            format!(
+                "BNIX_STORAGE_SERVICE outcome=native-reopened bdf=01:00.0 generation={generation} slot={slot} previous_generation={previous} root_lba={root} directories={dirs} files={files} file_bytes={bytes} readonly=1 {cleanup}"
+            ),
+            "BNIX_STORAGE_NATIVE_FILES ",
+            format!(
+                "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens={opens} persistent_read_bytes={bytes} retired_open=0 descriptors=0"
+            ),
+            format!("ro-step {step}\r"),
+            "storage-ro-step-ok",
+        )
+    } else {
+        (
+            "BNIX_STORAGE_NATIVE_SERVICE ",
+            format!(
+                "BNIX_STORAGE_NATIVE_SERVICE outcome=ready bdf=01:00.0 initial_generation={previous} generation={generation} slot={slot} previous_generation={previous} root_lba={root} directories={dirs} files={files} file_bytes={bytes} commits=1 writes={} flushes=2 readonly=0 {cleanup}",
+                spec.writes
+            ),
+            "BNIX_STORAGE_NATIVE_WRITE_FILES ",
+            format!(
+                "BNIX_STORAGE_NATIVE_WRITE_FILES owners=1 retired=1 archive_opens=1 persistent_opens={} persistent_read_bytes=0 persistent_written_bytes={} retired_open=0 descriptors=0",
+                spec.opens, spec.written
+            ),
+            format!("rw-step {step}\r"),
+            "storage-rw-step-ok",
+        )
+    };
+    let report: Vec<u8> = (0..600)
+        .map(|index| (index as u8).wrapping_mul(17).wrapping_add(0x42))
+        .collect();
+    let tail = report
+        .rsplit(|&byte| byte == b'\n')
+        .next()
+        .ok_or("missing report bytes")?;
+    let prompt = format!("{}bnix> ", String::from_utf8_lossy(tail));
+    let mut input = COMMANDS[..4].to_vec();
+    input.push((MISSING, command.as_bytes()));
+    if readonly {
+        input.push((success, b"cat /mnt/rootfs/report\r"));
+        input.push((&prompt, b"exit 23\r"));
+    } else {
+        input.push((success, b"exit 23\r"));
+    }
+    let vars = copy_vars(output, &id)?;
+    let (command, endpoint) = late_storage_command(iso, &vars, disk.path(), readonly, cpu)?;
+    let boot = boot_case_with_fault(
+        command,
+        output,
+        &id,
+        &input,
+        false,
+        Some(&endpoint),
+        |log| {
+            super::native_topology_verdict(log, 1)?;
+            ap_timer_verdict(log, 1, true)?;
+            storage_result_verdict(log, prefix, &marker, true)?;
+            native_owner_verdict(log, owner_prefix, Some(&owner), &marker)?;
+            if log.lines().filter(|&line| line == success).count() != 1
+                || log.contains("storage-probe-failed")
+            {
+                return Err("missing exact native restart operation evidence".into());
+            }
+            if readonly {
+                let raw = fs::read(output.join(format!("{id}.serial.log")))?;
+                if raw
+                    .windows(report.len())
+                    .filter(|window| *window == report)
+                    .count()
+                    != 1
+                {
+                    return Err("native restart report differs".into());
+                }
+            }
+            ready_verdict_with_count(
+                log,
+                cpu == "max",
+                input.iter().map(|(_, bytes)| bytes.len()).sum(),
+            )
+        },
+    );
+    verify_guest_media(boot, disk.verify_image(expected))?;
+    println!("PASS {id} exact native generation {generation} media");
     Ok(())
 }
 

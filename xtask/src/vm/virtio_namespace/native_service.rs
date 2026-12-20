@@ -104,10 +104,11 @@ fn publish(
     checkpoint(image, g, guid(TAG, 3), 1 - generation % 2, generation, root)
 }
 
-fn images() -> Result<(Vec<u8>, Vec<u8>)> {
+fn images() -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
     let g = geometry(LAST);
     let initial = replacement::original_image_for(g, TAG, LAST)?;
     let mut image = initial.clone();
+    let mut history = Vec::with_capacity(8);
     let report = entry("report", 9, Kind::File);
     let work = entry("work", WORK, Kind::File);
     let folder = entry("folder", FOLDER, Kind::Directory);
@@ -119,6 +120,7 @@ fn images() -> Result<(Vec<u8>, Vec<u8>)> {
     leaf(&mut image, 14, &[report, work])?;
     index(&mut image, g, 15, &[report_ref, reference(WORK, 16)])?;
     publish(&mut image, g, 13, 17, 14, 15)?;
+    history.push(image.clone());
 
     sector(&mut image, 2).fill(0);
     sector(&mut image, 2)[..5].copy_from_slice(b"HELLO");
@@ -126,6 +128,7 @@ fn images() -> Result<(Vec<u8>, Vec<u8>)> {
     let work_ref = reference(WORK, 3);
     index(&mut image, g, 4, &[report_ref, work_ref])?;
     publish(&mut image, g, 14, 5, 14, 4)?;
+    history.push(image.clone());
 
     child::encode(
         g,
@@ -142,6 +145,7 @@ fn images() -> Result<(Vec<u8>, Vec<u8>)> {
     let folder_ref = reference(FOLDER, 8);
     index(&mut image, g, 7, &[report_ref, work_ref, folder_ref])?;
     publish(&mut image, g, 15, 9, 6, 7)?;
+    history.push(image.clone());
 
     sector(&mut image, 15).fill(0);
     sector(&mut image, 16).fill(0);
@@ -159,9 +163,11 @@ fn images() -> Result<(Vec<u8>, Vec<u8>)> {
     let work_ref = reference(WORK, 17);
     index(&mut image, g, 18, &[report_ref, work_ref, folder_ref])?;
     publish(&mut image, g, 16, 19, 6, 18)?;
+    history.push(image.clone());
 
     leaf(&mut image, 4, &[folder, renamed, report])?;
     publish(&mut image, g, 17, 5, 4, 18)?;
+    history.push(image.clone());
 
     file(&mut image, g, 22, TRASH, 0, &[])?;
     leaf(&mut image, 20, &[folder, renamed, report, trash])?;
@@ -172,20 +178,36 @@ fn images() -> Result<(Vec<u8>, Vec<u8>)> {
         &[report_ref, work_ref, folder_ref, reference(TRASH, 22)],
     )?;
     publish(&mut image, g, 18, 23, 20, 21)?;
+    history.push(image.clone());
 
     leaf(&mut image, 24, &[folder, renamed, report])?;
     index(&mut image, g, 25, &[report_ref, work_ref, folder_ref])?;
     publish(&mut image, g, 19, 26, 24, 25)?;
+    history.push(image.clone());
 
     leaf(&mut image, 2, &[renamed, report])?;
     index(&mut image, g, 3, &[report_ref, work_ref])?;
     publish(&mut image, g, 20, 4, 2, 3)?;
-    Ok((initial, image))
+    history.push(image);
+    Ok((initial, history))
 }
 
 pub(crate) fn create_disk(output: &Path) -> Result<Disk> {
-    let (initial, expected) = images()?;
+    let (initial, mut history) = images()?;
+    let expected = history.pop().ok_or("missing final native service oracle")?;
     Disk::create_with_images(output, &initial, expected)
+}
+
+pub(crate) fn restart_disk(output: &Path) -> Result<(Disk, Vec<Vec<u8>>)> {
+    let (initial, history) = images()?;
+    let expected = history
+        .last()
+        .ok_or("missing native service history")?
+        .clone();
+    Ok((
+        Disk::create_with_images(output, &initial, expected)?,
+        history,
+    ))
 }
 
 pub(crate) fn refusal_disk(output: &Path) -> Result<Disk> {
