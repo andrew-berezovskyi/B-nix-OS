@@ -108,9 +108,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             files: native_files::Files::new(),
         });
         let mut owners = Owners::new().expect("single logical BSP owner");
-        owners
-            .register(INIT, BSP_AFFINITY, BSP_QUEUE)
-            .expect("initial ready owner");
+        assert_eq!(
+            owners
+                .register_balanced(INIT, BSP_AFFINITY)
+                .expect("initial ready owner"),
+            BSP_QUEUE
+        );
         Self {
             live,
             identities,
@@ -204,9 +207,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     }
 
     fn register_ready(&mut self, id: Pid) {
-        self.owners
-            .register(id, BSP_AFFINITY, BSP_QUEUE)
-            .expect("registered live process has a ready owner");
+        assert_eq!(
+            self.owners
+                .register_balanced(id, BSP_AFFINITY)
+                .expect("registered live process has a ready owner"),
+            BSP_QUEUE
+        );
     }
 
     fn finish(&mut self, run: &Run, disposition: Disposition) {

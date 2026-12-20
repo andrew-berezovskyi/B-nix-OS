@@ -123,19 +123,9 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
 
     pub(crate) fn register(&mut self, id: ThreadId, affinity: u64, cpu: Cpu) -> Result<(), Error> {
         self.require_cpu(cpu)?;
-        let online = u64::MAX >> (64 - C);
-        if affinity == 0 || affinity & !online != 0 {
-            return Err(Error::InvalidAffinity);
-        }
+        Self::require_affinity_mask(affinity)?;
         Self::require_affinity(affinity, cpu)?;
-        if self.find(id).is_ok() {
-            return Err(Error::Duplicate);
-        }
-        let index = self
-            .entries
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::TableFull)?;
+        let index = self.vacant_admission_slot(id)?;
         self.require_room(cpu)?;
         let order = self.stamp()?;
         self.entries[index] = Some(Thread {
@@ -147,6 +137,32 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
             .enqueue(id)
             .expect("registered task owns one ready slot");
         Ok(())
+    }
+
+    /// Choose initial ready placement within a trusted, already eligible CPU
+    /// mask. Charge ready work, the active Run and source rollback reservations.
+    /// A blocked task retains its exact owner and does not contribute runnable
+    /// load. Ties select the lowest logical CPU. Admission preserves the
+    /// canonical register operation and never transfers an existing context.
+    pub(crate) fn register_balanced(&mut self, id: ThreadId, affinity: u64) -> Result<Cpu, Error> {
+        Self::require_affinity_mask(affinity)?;
+        self.vacant_admission_slot(id)?;
+        let cpu = (0..C)
+            .filter(|&cpu| {
+                Self::require_affinity(affinity, cpu).is_ok() && self.require_room(cpu).is_ok()
+            })
+            .min_by_key(|&cpu| (self.runnable_load(cpu), cpu))
+            .ok_or(Error::QueueFull)?;
+        self.register(id, affinity, cpu)?;
+        Ok(cpu)
+    }
+
+    fn runnable_load(&self, cpu: Cpu) -> usize {
+        let active =
+            self.entries.iter().flatten().any(
+                |entry| matches!(entry.state, State::Running { cpu: owner, .. } if owner == cpu),
+            );
+        self.ready[cpu].len + self.reservations[cpu] + usize::from(active)
     }
 
     /// A CPU may hold only one current execution grant. Inspect the same
@@ -434,6 +450,24 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         } else {
             Err(Error::InvalidCpu)
         }
+    }
+
+    fn require_affinity_mask(affinity: u64) -> Result<(), Error> {
+        let configured = u64::MAX >> (64 - C);
+        if affinity == 0 || affinity & !configured != 0 {
+            return Err(Error::InvalidAffinity);
+        }
+        Ok(())
+    }
+
+    fn vacant_admission_slot(&self, id: ThreadId) -> Result<usize, Error> {
+        if self.find(id).is_ok() {
+            return Err(Error::Duplicate);
+        }
+        self.entries
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Error::TableFull)
     }
 
     fn require_affinity(affinity: u64, cpu: Cpu) -> Result<(), Error> {
