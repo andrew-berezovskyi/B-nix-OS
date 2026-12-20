@@ -32,6 +32,8 @@ The deterministic ordinary first-FLUSH EIO candidate `a3e51c7` / QA handoff `90b
 
 Exact `93b147f` passed 994 Rust and 20 Python checks and the exact lock before publication. Independent `e50b866` per-address-space accounting and `a68dbcc` ordinary local activation lease passed 18 and 22 actual focused QEMU cases. Integrated `e2d8cbc` passed 24 actual ordinary production/yield/sleep/cancel/fixed-range/lifecycle guests. The portable root multipage unlink at `7c8add1` passed 183 RootFS tests and independent review. The exact `c6362b2` full CI and the diagnostic repeat of the earlier failed `70946d9` range job both passed; the original measured delay remains a real failed attempt. The next independent work is ordinary exact root lifetime/continuation identity, scoped PCI claim and teardown evidence, and multipage create. Shared AP mapping/root ownership and ordinary large persistent read/write acceptance still require integration.
 
+Portable root multipage file creation `2c3d147` extends the same exact retained-tree publication path and passes 191 RootFS tests with bounded page-capacity refusal, trusted generation-derived ID and independent review. The ordinary-storage CI of `93b147f` passed 146 ordinary host-stopped guest verdicts and both separate explicit EIO/reopen pairs. The 1,000-entry ordinary read-only and 32 MiB portable range evidence still require generalized writable device and namespace integration. Page splitting or growth remains a separate bounded capability under development.
+
 | Milestone | State | Evidence or next check |
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
