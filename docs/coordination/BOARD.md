@@ -6,6 +6,19 @@ The starting baseline is `0d2d8b7`. M0–M3 are verified. Native M4 work and lat
 
 The owner resumed M4 from `fda17bd`; unrelated higher-level features are deferred. The lead owns `codex/m4-dec20-integration`. Preserve the owner review gate before main merge. See the [current checkpoint](../checkpoints/2026-12-20.md).
 
+### Current rotation and critical path
+
+The current integration baseline is the independently reproduced, green `23db4d5` checkpoint. Three specialist slots are available concurrently. Each lane retains its own branch, focused logs, and acceptance handoff. The lead serializes general ABI, runner registration, and integration changes. Use a single active storage timing-sensitive VM workload when local contention could invalidate a verdict.
+
+| Dependency | Current work and acceptance boundary | Next independent result |
+| --- | --- | --- |
+| Native scheduling | Kernel: ordinary cooperative yield with real ready-queue continuation; existing sleep and cancellation are required regressions. | Shared CPU ownership and synchronization design before production task placement, then ordinary multicore migration, IPC, allocator, TLS/FPU and IRQ stress. Retain the unresolved AP observation and do not repeat the interrupted diagnostic. |
+| Existing-file COW | Platform: `a78d13a` independently passed 158 RootFS tests and both strict lint targets; the selected page relocation preserves all unrelated root extents. | Same-parent nested rename on a multi-page index, followed by larger mutable namespace and bounded native write transactions. Current native device admission remains unchanged. |
+| Full-volume behavior | QA: `eb808fd` independently constructs and validates a completely occupied regular-file volume; new Python checks run in the host suite. | Existing-profile ordinary ENOSPC and unchanged-media verification, then native read/write and independent retirement evidence. |
+| Device and recovery | Lead: exact CI and clean build evidence for `23db4d5`; preserve the archived direct-file FLUSH failure and original deadlines. | General device/volume ownership and native recovery design, then exact controlled interruption and restart behavior on disposable media. |
+
+The critical path runs through production shared-resource ownership and scalable ordinary persistent VFS. A green focused test or portable layer does not close either dependency. Integrate disjoint verified slices as they finish and assign the next feasible dependency without waiting for unrelated work. Reserve exact combined CI and owner review for each integration candidate and the final acceptance gate.
+
 | Work | Role | Current focused state |
 | --- | --- | --- |
 | Baseline / integration | Lead | Required baseline checks passed; combined regression and owner review pending. |
