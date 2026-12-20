@@ -428,10 +428,10 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 Ok(self.wait_for_child(&run, child))
             }
             Ok(Slice::Blocked(Blocking::Send { peer, message })) => {
-                Ok(self.send_ipc(&run, peer, message))
+                self.send_ipc(&run, peer, message)
             }
             Ok(Slice::Blocked(Blocking::Receive { peer, target })) => {
-                Ok(self.receive_ipc(&run, peer, target))
+                self.receive_ipc(&run, peer, target)
             }
             #[cfg(not(feature = "vm-test"))]
             Ok(Slice::Blocked(Blocking::Read(request))) => {

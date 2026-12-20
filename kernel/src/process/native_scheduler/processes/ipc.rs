@@ -27,26 +27,33 @@ impl<const N: usize> Processes<'_, N> {
         });
     }
 
-    pub(super) fn send_ipc(&mut self, run: &Run, peer: u64, message: IpcMessage) -> Event {
+    pub(super) fn send_ipc(
+        &mut self,
+        run: &Run,
+        peer: u64,
+        message: IpcMessage,
+    ) -> Result<Event, Error> {
         let sender = run.thread();
-        let Some(mailbox) = self.mailbox.as_mut() else {
-            return self.reply_running(run, IPC_ACCESS);
+        let Some(mailbox) = self.mailbox.as_ref() else {
+            #[cfg(not(feature = "vm-test"))]
+            self.preflight_ipc_return(run, None)?;
+            return Ok(self.reply_running(run, IPC_ACCESS));
         };
         let waiting = mailbox.waiting.as_ref().map(|(grant, _)| *grant);
-        if let Some(grant) = waiting
-            && mailbox.slot.sender == sender
-            && mailbox.slot.receiver.get() == peer
-        {
+        let authorized_wait = waiting
+            .filter(|_| mailbox.slot.sender == sender && mailbox.slot.receiver.get() == peer);
+        if let Some(grant) = authorized_wait {
             assert_eq!(grant.thread(), mailbox.slot.receiver);
             // Preflight the exact blocked generation before publishing even
             // the mailbox payload. On rejection the condition and all data
             // remain untouched; an unauthorized sender still gets IPC_ACCESS.
-            #[cfg(not(feature = "vm-test"))]
-            let root = mailbox.waiting.as_ref().unwrap().1.root;
+            #[cfg(feature = "vm-test")]
             self.validate_wake(&grant);
             #[cfg(not(feature = "vm-test"))]
-            self.verify_ipc_destination(grant.thread(), root);
+            self.verify_ipc_destination(grant.thread(), mailbox.waiting.as_ref().unwrap().1.root);
         }
+        #[cfg(not(feature = "vm-test"))]
+        self.preflight_ipc_return(run, authorized_wait.as_ref())?;
         let len = match self
             .mailbox
             .as_mut()
@@ -55,36 +62,66 @@ impl<const N: usize> Processes<'_, N> {
             .send(sender, peer, message)
         {
             Ok(len) => len as i64,
-            Err(error) => return self.reply_running(run, error),
+            Err(error) => return Ok(self.reply_running(run, error)),
         };
         if waiting.is_some() {
             let (grant, target) = self.mailbox.as_mut().unwrap().waiting.take().unwrap();
             let result = self.deliver_ipc(grant.thread(), target);
             self.reply_wake(&grant, result);
         }
-        self.reply_running(run, len)
+        Ok(self.reply_running(run, len))
     }
 
-    pub(super) fn receive_ipc(&mut self, run: &Run, peer: u64, target: IpcReceive) -> Event {
+    pub(super) fn receive_ipc(
+        &mut self,
+        run: &Run,
+        peer: u64,
+        target: IpcReceive,
+    ) -> Result<Event, Error> {
         let receiver = run.thread();
         #[cfg(not(feature = "vm-test"))]
         self.verify_ipc_destination(receiver, target.root);
-        let Some(mailbox) = self.mailbox.as_mut() else {
-            return self.reply_running(run, IPC_ACCESS);
+        let Some(mailbox) = self.mailbox.as_ref() else {
+            #[cfg(not(feature = "vm-test"))]
+            self.preflight_ipc_return(run, None)?;
+            return Ok(self.reply_running(run, IPC_ACCESS));
         };
         match mailbox.slot.payload_for(receiver, peer) {
             Ok(Some(_)) => {
+                #[cfg(not(feature = "vm-test"))]
+                self.preflight_ipc_return(run, None)?;
                 let result = self.deliver_ipc(receiver, target);
-                self.reply_running(run, result)
+                Ok(self.reply_running(run, result))
             }
             Ok(None) => {
                 assert!(mailbox.waiting.is_none());
                 let grant = self.park(run);
                 self.mailbox.as_mut().unwrap().waiting = Some((grant, target));
-                Event::IpcParked(receiver)
+                Ok(Event::IpcParked(receiver))
             }
-            Err(error) => self.reply_running(run, error),
+            Err(error) => {
+                #[cfg(not(feature = "vm-test"))]
+                self.preflight_ipc_return(run, None)?;
+                Ok(self.reply_running(run, error))
+            }
         }
+    }
+
+    /// Keep the original pending condition and payload intact if the current
+    /// owner cannot complete all ready publications. End the active Run so
+    /// the ordinary scheduler's existing error path can drain without
+    /// resuming either continuation.
+    #[cfg(not(feature = "vm-test"))]
+    fn preflight_ipc_return(&mut self, run: &Run, peer: Option<&Wake>) -> Result<(), Error> {
+        if self
+            .owners
+            .validate_return_with_wake(super::BSP_QUEUE, run, peer)
+            .is_err()
+        {
+            self.finish(run, Disposition::Retired);
+            return Err(Error::Control("native IPC ready publication failed"));
+        }
+        Ok(())
     }
 
     /// The scheduler holds the live task and mailbox exclusively through

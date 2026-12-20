@@ -292,6 +292,27 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         Ok(index)
     }
 
+    /// Validate a running return and its optional same-owner peer wake as
+    /// one publication budget, before payload or continuation changes. The
+    /// active Run already owns a slot, so only its blocked peer needs room.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn validate_return_with_wake(
+        &self,
+        cpu: Cpu,
+        run: &Run,
+        peer: Option<&Wake>,
+    ) -> Result<(), Error> {
+        self.running_index(cpu, run)?;
+        if let Some(grant) = peer {
+            self.blocked_index(cpu, grant)?;
+            self.require_room(cpu)?;
+        }
+        self.generation
+            .checked_add(1 + u64::from(peer.is_some()))
+            .ok_or(Error::GenerationExhausted)?;
+        Ok(())
+    }
+
     /// Validate the exact pending block before the exclusive scheduler
     /// consumes input or changes a condition. Failure cannot mutate state.
     pub(crate) fn validate_wake(&self, cpu: Cpu, grant: &Wake) -> Result<(), Error> {
