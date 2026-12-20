@@ -1,7 +1,10 @@
 //! Bounded root file creation and unlink with selected metadata relocation.
 
 use super::*;
-use crate::{publication_guard::Snapshot, volume::PageReplacement};
+use crate::{
+    publication_guard::Snapshot,
+    volume::{NamespaceGrowth, PageReplacement},
+};
 
 #[derive(Clone, Copy)]
 enum Operation {
@@ -15,9 +18,11 @@ impl Operation {
     }
 }
 
+#[derive(Clone, Copy)]
 struct LeafSelection {
     page: u64,
     existing: Option<(NonZeroU64, Kind)>,
+    grow: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -95,12 +100,20 @@ pub(super) fn apply<D: WritableBlockDevice>(
         &mut remaining,
     )?;
 
-    let split = creating && index_selection.full;
-    let index_pages = 1 + u64::from(split);
+    let growth = match (selection.grow, creating && index_selection.full) {
+        (false, false) => NamespaceGrowth::None,
+        (true, false) => NamespaceGrowth::Directory,
+        (false, true) => NamespaceGrowth::Index,
+        // There is only one additional encoded-sector buffer. A second
+        // independent page expansion requires a separate bounded design.
+        (true, true) => return Err(Error::Directory(directory::Error::Full)),
+    };
+    let directory_pages = growth.directory_pages();
+    let index_pages = growth.index_pages();
     // Growth adds exactly one metadata page to the selected tree. Reserve
     // that page in the caller's traversal budget before any writes.
     let selected_budget = inventory_budget
-        .checked_sub(u32::from(split))
+        .checked_sub(u32::from(growth != NamespaceGrowth::None))
         .ok_or(Error::Inventory(inventory::Error::Budget))?;
     let mut scan = |selected, peer, claims, budget| {
         inventory::scan_requiring_unused(
@@ -138,7 +151,7 @@ pub(super) fn apply<D: WritableBlockDevice>(
     )?;
     let allocated = space::find_free(
         geometry,
-        NonZeroU64::new(2 + index_pages + u64::from(creating)).unwrap(),
+        NonZeroU64::new(1 + directory_pages + index_pages + u64::from(creating)).unwrap(),
         &scratch.current_claims[..current_count],
         &scratch.previous_claims[..previous_count],
         pinned,
@@ -153,10 +166,10 @@ pub(super) fn apply<D: WritableBlockDevice>(
     };
     let index = PageReplacement {
         old_page: index_selection.page,
-        new_page: allocated.start + 1,
+        new_page: allocated.start + directory_pages,
     };
     let root_lba = allocated.end - 1;
-    let inode_lba = allocated.start + 1 + index_pages;
+    let inode_lba = allocated.start + directory_pages + index_pages;
 
     read(device, leaf.old_page, scratch.leaf)?;
     let directory = Directory::parse(scratch.leaf).map_err(Error::Directory)?;
@@ -164,7 +177,10 @@ pub(super) fn apply<D: WritableBlockDevice>(
         return Err(Error::Stale);
     }
     if creating {
-        if directory.lookup(request.name).is_some() {
+        if directory.lookup(request.name).is_some()
+            || directory.needs_page_for(request.name, scratch.leaf.len())
+                != (growth == NamespaceGrowth::Directory)
+        {
             return Err(Error::Stale);
         }
         let entry = Entry {
@@ -178,11 +194,17 @@ pub(super) fn apply<D: WritableBlockDevice>(
         let later = directory
             .entries()
             .skip_while(|value| value.name < request.name);
-        directory::encode_entries(
-            owner,
-            earlier.chain(core::iter::once(entry)).chain(later),
-            scratch.new_leaf,
-        )
+        let entries = earlier.chain(core::iter::once(entry)).chain(later);
+        if growth == NamespaceGrowth::Directory {
+            let boundary = directory::split_entries(owner, entries.clone(), scratch.new_leaf.len())
+                .map_err(Error::Directory)?;
+            directory::encode_entries(owner, entries.clone().take(boundary), scratch.new_leaf)
+                .and_then(|()| {
+                    directory::encode_entries(owner, entries.skip(boundary), scratch.transfer)
+                })
+        } else {
+            directory::encode_entries(owner, entries, scratch.new_leaf)
+        }
     } else {
         if directory
             .lookup(request.name)
@@ -204,7 +226,9 @@ pub(super) fn apply<D: WritableBlockDevice>(
     read(device, index.old_page, scratch.index)?;
     let old_index = Index::parse(geometry, index.old_page, scratch.index).map_err(Error::Index)?;
     if creating {
-        if old_index.lookup(inode).is_some() || old_index.is_full(geometry) != split {
+        if old_index.lookup(inode).is_some()
+            || old_index.is_full(geometry) != (growth == NamespaceGrowth::Index)
+        {
             return Err(Error::Stale);
         }
         let entry = inode_index::Entry {
@@ -214,7 +238,7 @@ pub(super) fn apply<D: WritableBlockDevice>(
         let earlier = old_index.entries().take_while(|value| value.inode < inode);
         let later = old_index.entries().skip_while(|value| value.inode < inode);
         let entries = earlier.chain(core::iter::once(entry)).chain(later);
-        if split {
+        if growth == NamespaceGrowth::Index {
             // Fixed-width records allow a deterministic balanced split. At
             // 512 bytes the original 29 records plus one become 15+15.
             let midpoint = old_index.entries().len().div_ceil(2);
@@ -271,7 +295,7 @@ pub(super) fn apply<D: WritableBlockDevice>(
     let old_root =
         Root::parse(geometry, snapshot.current.root_lba, scratch.leaf).map_err(Error::Root)?;
     old_root
-        .encode_replaced_namespace_pages(geometry, root_lba, leaf, index, index_pages, scratch.root)
+        .encode_replaced_namespace_pages(geometry, root_lba, leaf, index, growth, scratch.root)
         .map_err(Error::Root)?;
 
     let observed = recover(device, scratch.leaf).map_err(Error::Recovery)?;
@@ -288,8 +312,11 @@ pub(super) fn apply<D: WritableBlockDevice>(
         stage(device, geometry, inode_lba, scratch.index)?;
     }
     stage(device, geometry, leaf.new_page, scratch.new_leaf)?;
+    if growth == NamespaceGrowth::Directory {
+        stage(device, geometry, leaf.new_page + 1, scratch.transfer)?;
+    }
     stage(device, geometry, index.new_page, scratch.new_index)?;
-    if split {
+    if growth == NamespaceGrowth::Index {
         stage(device, geometry, index.new_page + 1, scratch.transfer)?;
     }
     commit::publish(device, root_lba, scratch.root, scratch.leaf)
@@ -325,7 +352,12 @@ fn select_leaf<D: BlockDevice>(
         if leaf.owner() != root.directory.inode {
             return Err(Error::Layout);
         }
-        last_page = Some(page);
+        let selection = LeafSelection {
+            page,
+            existing: None,
+            grow: creating && leaf.needs_page_for(target, scratch.len()),
+        };
+        last_page = Some(selection);
         for entry in leaf.entries() {
             let name = entry.name.as_bytes();
             if name <= &previous_name[..previous_len] {
@@ -337,7 +369,7 @@ fn select_leaf<D: BlockDevice>(
                 found = Some((page, entry.inode, entry.kind));
             }
             if entry.name > target && insertion.is_none() {
-                insertion = Some(page);
+                insertion = Some(selection);
             }
         }
     }
@@ -345,15 +377,13 @@ fn select_leaf<D: BlockDevice>(
         if found.is_some() {
             return Err(Error::Exists);
         }
-        return Ok(LeafSelection {
-            page: insertion.or(last_page).ok_or(Error::Layout)?,
-            existing: None,
-        });
+        return insertion.or(last_page).ok_or(Error::Layout);
     }
     let (page, inode, kind) = found.ok_or(Error::Missing)?;
     Ok(LeafSelection {
         page,
         existing: Some((inode, kind)),
+        grow: false,
     })
 }
 
