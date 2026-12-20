@@ -129,6 +129,7 @@ impl<const N: usize> Processes<'_, N> {
     #[cfg(not(feature = "vm-test"))]
     fn verify_ipc_destination(&self, receiver: Pid, root: RootIdentity) {
         let index = self.index(receiver).expect("live receiver");
+        self.verify_live_root(index);
         self.live[index]
             .as_ref()
             .unwrap()
