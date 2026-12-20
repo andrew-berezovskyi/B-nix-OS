@@ -157,12 +157,7 @@ pub(super) fn claim(id: u32, index: usize) -> Result<Run, &'static str> {
         .dispatch(*right_slot)
         .map_err(|_| "AP dispatch failed")?
         .ok_or("grant has no dispatch")?;
-    if run.thread() != task(index)
-        || owners
-            .dispatch(*right_slot)
-            .map_err(|_| "duplicate dispatch check failed")?
-            .is_some()
-    {
+    if run.thread() != task(index) || owners.dispatch(*right_slot) != Err(Error::ActiveGrant) {
         return Err("wrong or duplicate native work dispatched");
     }
     Ok(run)

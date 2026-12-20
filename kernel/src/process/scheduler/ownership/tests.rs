@@ -52,7 +52,9 @@ fn full_destination_rolls_back_into_original_fifo_order() {
     assert_eq!(table.accept(1, &grant), Err(Error::StaleGrant));
     for (cpu, remaining) in [(0, [2, 3, 7]), (1, [4, 5, 6])] {
         for expected in remaining {
-            assert_eq!(table.dispatch(cpu).unwrap().unwrap().thread(), id(expected));
+            let running = table.dispatch(cpu).unwrap().unwrap();
+            assert_eq!(running.thread(), id(expected));
+            table.finish(cpu, &running, Disposition::Retired).unwrap();
         }
         assert!(table.dispatch(cpu).unwrap().is_none());
     }
@@ -314,5 +316,86 @@ fn inactive_shutdown_does_not_require_a_new_generation() {
     assert!(table.is_drained());
     assert_eq!(table.wake(0, &old), Err(Error::UnknownThread));
     assert_eq!(table.register(id(1), 1, 0), Err(Error::GenerationExhausted));
+    assert!(table.is_drained());
+}
+
+#[test]
+fn active_run_rejects_same_cpu_dispatch_without_consuming_fifo_or_generation() {
+    let mut table = Owners::<4, 2, 4>::new().unwrap();
+    for (thread, cpu) in [(1, 0), (2, 0), (3, 1), (4, 1)] {
+        table.register(id(thread), 3, cpu).unwrap();
+    }
+    let first = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(first.thread(), id(1));
+    let stamp = table.generation;
+    assert_eq!(table.dispatch(0), Err(Error::ActiveGrant));
+    assert_eq!(table.generation, stamp);
+
+    let remote = table.dispatch(1).unwrap().unwrap();
+    assert_eq!(remote.thread(), id(3));
+    let stamp = table.generation;
+    assert_eq!(table.dispatch(1), Err(Error::ActiveGrant));
+    assert_eq!(table.generation, stamp);
+
+    let wake = table.park(0, &first).unwrap();
+    let next = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(next.thread(), id(2));
+    table.wake(0, &wake).unwrap();
+    let stamp = table.generation;
+    assert_eq!(
+        table.finish(0, &first, Disposition::Retired),
+        Err(Error::StaleGrant)
+    );
+    assert_eq!(table.dispatch(0), Err(Error::ActiveGrant));
+    assert_eq!(table.generation, stamp);
+    table.finish(0, &next, Disposition::Retired).unwrap();
+    let resumed = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(resumed.thread(), id(1));
+    // A CPU with a running grant and no ready work is still busy.
+    assert_eq!(table.dispatch(0), Err(Error::ActiveGrant));
+    table.finish(0, &resumed, Disposition::Retired).unwrap();
+    assert!(table.dispatch(0).unwrap().is_none());
+
+    table.finish(1, &remote, Disposition::Retired).unwrap();
+    let next = table.dispatch(1).unwrap().unwrap();
+    assert_eq!(next.thread(), id(4));
+    let wake = table.park(1, &next).unwrap();
+    assert!(table.dispatch(1).unwrap().is_none());
+    table.wake(1, &wake).unwrap();
+    let resumed = table.dispatch(1).unwrap().unwrap();
+    table.finish(1, &resumed, Disposition::Retired).unwrap();
+    assert!(table.is_drained());
+}
+
+#[test]
+fn competing_dispatch_requests_can_mint_only_one_run_on_one_cpu() {
+    use std::sync::{Barrier, Mutex};
+    let mut table = Owners::<2, 1, 2>::new().unwrap();
+    table.register(id(1), 1, 0).unwrap();
+    table.register(id(2), 1, 0).unwrap();
+    let table = Mutex::new(table);
+    let start = Barrier::new(2);
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| {
+            start.wait();
+            table.lock().unwrap().dispatch(0)
+        });
+        let right = scope.spawn(|| {
+            start.wait();
+            table.lock().unwrap().dispatch(0)
+        });
+        (left.join().unwrap(), right.join().unwrap())
+    });
+    let first = match (left, right) {
+        (Ok(Some(run)), Err(Error::ActiveGrant)) | (Err(Error::ActiveGrant), Ok(Some(run))) => run,
+        outcome => panic!("unexpected same-CPU authority: {outcome:?}"),
+    };
+    assert_eq!(first.thread(), id(1));
+    let mut table = table.into_inner().unwrap();
+    assert_eq!(table.generation, first.generation);
+    table.finish(0, &first, Disposition::Retired).unwrap();
+    let second = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(second.thread(), id(2));
+    table.finish(0, &second, Disposition::Retired).unwrap();
     assert!(table.is_drained());
 }
