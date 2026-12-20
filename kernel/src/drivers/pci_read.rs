@@ -552,6 +552,7 @@ impl RegionPage {
             registers: self.region.offsets(),
             offset: self.offset,
             virtual_page,
+            kernel_root: crate::arch::paging::root(),
         }
     }
 }
@@ -561,10 +562,18 @@ struct MappedRegion {
     registers: Range<u64>,
     offset: u64,
     virtual_page: u64,
+    kernel_root: u64,
 }
 
 impl MappedRegion {
     fn address<T>(&self, bar: u8, offset: u64) -> Result<*mut T, &'static str> {
+        // Scoped user slices may temporarily run with IF set in user roots.
+        // Each actual register access must return to the owning masked BSP.
+        if crate::arch::paging::root() != self.kernel_root
+            || !crate::arch::paging::interrupts_disabled()
+        {
+            return Err("VirtIO MMIO requires the owning masked kernel root");
+        }
         let width = size_of::<T>() as u64;
         let end = offset.checked_add(width).ok_or("register wraps")?;
         if bar != self.bar

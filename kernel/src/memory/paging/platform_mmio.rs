@@ -60,8 +60,10 @@ impl<'map, A: HardwareMmioAuthority> PlatformMmioMapping<'_, 'map, A> {
     }
 
     /// Borrow the scoped device authority and the kernel root together for
-    /// a bounded BSP workload. Any address spaces borrowing this root must
-    /// be destroyed before the borrow ends and the mapping is revoked.
+    /// a bounded BSP workload. User roots may temporarily share these
+    /// supervisor-only leaves, but each MMIO or DMA access runs under the
+    /// original kernel root with IF clear. The scheduler must destroy every
+    /// borrowed address space before this scope ends and revocation begins.
     pub(crate) fn workload_parts(&mut self) -> (&mut A, &Tables, &mut FrameAllocator<'map>) {
         (self.authority, self.tables, self.frames)
     }
