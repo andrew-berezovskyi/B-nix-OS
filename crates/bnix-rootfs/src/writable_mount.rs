@@ -117,10 +117,25 @@ pub struct NestedRemoval<'a> {
     pub name: &'a str,
 }
 
+/// Rename the regular-file identity already held by this descriptor. The
+/// destination is a basename within the same canonical parent directory.
+pub struct NestedRename<'a> {
+    pub descriptor: usize,
+    pub name: &'a str,
+}
+
+/// Rename within a particular authorized canonical parent. The owner checks
+/// the stored source descriptor's parent against this scope before I/O.
+pub struct NestedRenameWithin<'a> {
+    pub descriptor: usize,
+    pub parent: &'a str,
+    pub name: &'a str,
+}
+
 struct NestedMountEdit<'a> {
     parent: &'a str,
     name: &'a str,
-    change: namespace_edit::nested::NestedChange,
+    change: namespace_edit::nested::NestedChange<'a>,
 }
 
 pub struct WriteOptions<'a> {
@@ -643,6 +658,70 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         )
     }
 
+    /// Rename an existing nested regular file within its current parent.
+    /// The source is the stored descriptor identity, not a caller pathname.
+    /// The registered parent search/write authority decides the operation;
+    /// a read-only file descriptor is sufficient and retains its access.
+    pub fn rename_file_in(
+        &mut self,
+        id: NonZeroU64,
+        request: NestedRename<'_>,
+        pinned: &[Extent],
+        lookup: LookupScratch<'_>,
+        scratch: namespace_edit::Scratch<'_>,
+        inventory_budget: u32,
+    ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+        self.check_healthy()?;
+        let (_, _, handle) = self.handle(id, request.descriptor)?;
+        let (parent, name) = handle.name().rsplit_once('/').ok_or(Error::InvalidPath)?;
+        self.edit_file_in(
+            id,
+            NestedMountEdit {
+                parent,
+                name,
+                change: namespace_edit::nested::NestedChange::Rename {
+                    inode: handle.inode,
+                    destination: request.name,
+                },
+            },
+            pinned,
+            lookup,
+            scratch,
+            inventory_budget,
+        )
+    }
+
+    /// Bind a descriptor-based same-parent rename to an explicit path scope.
+    /// Checking the stored parent cannot access the device or change a handle.
+    /// The same exclusive owner then executes the existing exact rename.
+    pub fn rename_file_within(
+        &mut self,
+        id: NonZeroU64,
+        request: NestedRenameWithin<'_>,
+        pinned: &[Extent],
+        lookup: LookupScratch<'_>,
+        scratch: namespace_edit::Scratch<'_>,
+        inventory_budget: u32,
+    ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+        self.check_healthy()?;
+        let (_, _, handle) = self.handle(id, request.descriptor)?;
+        let (parent, _) = handle.name().rsplit_once('/').ok_or(Error::InvalidPath)?;
+        if parent != request.parent {
+            return Err(Error::InvalidPath);
+        }
+        self.rename_file_in(
+            id,
+            NestedRename {
+                descriptor: request.descriptor,
+                name: request.name,
+            },
+            pinned,
+            lookup,
+            scratch,
+            inventory_budget,
+        )
+    }
+
     fn edit_file_in(
         &mut self,
         id: NonZeroU64,
@@ -654,14 +733,22 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
     ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
         self.check_healthy()?;
         let depth = volume_read::validate_path(request.parent).ok_or(Error::InvalidPath)?;
+        let destination = match request.change {
+            namespace_edit::nested::NestedChange::Rename { destination, .. } => Some(destination),
+            _ => None,
+        };
+        let valid_name = |name: &str| {
+            directory::validate_name(name).is_ok()
+                && request
+                    .parent
+                    .len()
+                    .checked_add(1)
+                    .and_then(|length| length.checked_add(name.len()))
+                    .is_some_and(|length| length <= MAX_NAME)
+        };
         if depth >= volume_read::MAX_PATH_DEPTH
-            || directory::validate_name(request.name).is_err()
-            || request
-                .parent
-                .len()
-                .checked_add(1)
-                .and_then(|len| len.checked_add(request.name.len()))
-                .is_none_or(|len| len > MAX_NAME)
+            || !valid_name(request.name)
+            || destination.is_some_and(|name| !valid_name(name))
         {
             return Err(Error::InvalidPath);
         }
@@ -677,10 +764,6 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                 .open_parent_for_edit(request.parent, credentials, lookup.path, lookup.limits)
                 .map_err(Error::Lookup)?
         };
-        let creating = matches!(
-            request.change,
-            namespace_edit::nested::NestedChange::Create { .. }
-        );
         let processes = &self.processes;
         let guard = |inode| {
             for handle in processes
@@ -689,12 +772,15 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                 .flat_map(|process| process.handles.iter().flatten())
             {
                 let same_inode = handle.inode == inode;
-                let same_path = handle
+                let tail = handle
                     .name()
                     .strip_prefix(request.parent)
-                    .and_then(|suffix| suffix.strip_prefix('/'))
-                    == Some(request.name);
-                if creating {
+                    .and_then(|suffix| suffix.strip_prefix('/'));
+                let same_path = tail == Some(request.name);
+                if matches!(
+                    request.change,
+                    namespace_edit::nested::NestedChange::Create { .. }
+                ) {
                     if same_inode {
                         return Err(namespace_edit::Error::InodeInUse(inode));
                     }
@@ -702,10 +788,15 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                         return Err(namespace_edit::Error::Stale);
                     }
                 } else {
-                    if same_inode != same_path {
+                    if same_inode != same_path
+                        || destination
+                            .is_some_and(|name| name != request.name && tail == Some(name))
+                    {
                         return Err(namespace_edit::Error::Stale);
                     }
-                    if same_inode {
+                    if same_inode
+                        && matches!(request.change, namespace_edit::nested::NestedChange::Unlink)
+                    {
                         return Err(namespace_edit::Error::Busy);
                     }
                 }
@@ -727,11 +818,35 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
             guard,
         );
         match result {
+            Ok(namespace_edit::Outcome::Unchanged) if destination == Some(request.name) => {
+                Ok(namespace_edit::Outcome::Unchanged)
+            }
             Ok(namespace_edit::Outcome::Committed(commit))
                 if commit.checkpoint.volume == self.checkpoint.volume
                     && self.checkpoint.generation.get().checked_add(1)
                         == Some(commit.checkpoint.generation.get()) =>
             {
+                if let namespace_edit::nested::NestedChange::Rename { inode, destination } =
+                    request.change
+                {
+                    // The guard verified every matching source path and the
+                    // destination fits the fixed handle. No update can fail.
+                    for handle in self
+                        .processes
+                        .iter_mut()
+                        .flatten()
+                        .flat_map(|process| process.handles.iter_mut().flatten())
+                        .filter(|handle| handle.inode == inode)
+                    {
+                        let parent_len = request.parent.len();
+                        let length = parent_len + 1 + destination.len();
+                        handle.name.fill(0);
+                        handle.name[..parent_len].copy_from_slice(request.parent.as_bytes());
+                        handle.name[parent_len] = b'/';
+                        handle.name[parent_len + 1..length].copy_from_slice(destination.as_bytes());
+                        handle.name_len = length as u8;
+                    }
+                }
                 self.checkpoint = commit.checkpoint;
                 Ok(namespace_edit::Outcome::Committed(commit))
             }

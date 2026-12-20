@@ -12,6 +12,7 @@ const WORK: &str = "/mnt/rootfs/work";
 const TRASH: &str = "/mnt/rootfs/trash";
 const NESTED: &str = "/mnt/rootfs/docs/notes/report";
 const NESTED_CREATED: &str = "/mnt/rootfs/docs/notes/created";
+const NESTED_RENAMED: &str = "/mnt/rootfs/docs/notes/renamed";
 const SIBLING: &str = "/mnt/rootfs/sibling";
 const MOTD: &str = "/etc/motd";
 const SLOTS: u64 = 8;
@@ -600,6 +601,65 @@ fn exercise_nested_general_refusal() -> bool {
         && remove(NESTED_CREATED, file_remove::UNLINK) == -30
 }
 
+fn exercise_nested_general_rename() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let peer = first + 1;
+    let sibling = first + 2;
+    let mut original = [0; 6];
+    let mut unrelated = [0; 5];
+    let mut reopened = [0; 8];
+    open(NESTED_RENAMED) == -2
+        && open(NESTED) == first as i64
+        && open_access(NESTED, file_access::WRITE_ONLY) == peer as i64
+        && open(SIBLING) == sibling as i64
+        && rename(sibling, NESTED_RENAMED) == -95
+        && read(sibling, &mut unrelated) == 5
+        && &unrelated == b"guard"
+        && close(sibling) == 0
+        && seek(first, 75, 0) == 75
+        && seek(peer, 510, 0) == 510
+        && rename(first, RENAMED) == -95
+        && rename(first, NESTED) == 0
+        && rename(first, NESTED_RENAMED) == 0
+        && seek(first, 0, 1) == 75
+        && seek(peer, 0, 1) == 510
+        && read(first, &mut original) == 6
+        && payload_matches(&original, 75)
+        && read(peer, &mut original) == -9
+        && seek(peer, 0, 1) == 510
+        && write(first, b"denied") == -9
+        && close(first) == 0
+        && close(peer) == 0
+        && open(NESTED) == -2
+        && open(NESTED_RENAMED) == first as i64
+        && read(first, &mut reopened) == 8
+        && payload_matches(&reopened, 0)
+        && close(first) == 0
+}
+
+fn exercise_nested_general_rename_refusal() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let mut buffer = [0; 256];
+    if open(NESTED) != -2 || open(NESTED_RENAMED) != first as i64 {
+        return false;
+    }
+    for offset in [0, 256, 512] {
+        let count = core::cmp::min(256, 600 - offset);
+        if read(first, &mut buffer[..count]) != count as i64
+            || !payload_matches(&buffer[..count], offset)
+        {
+            return false;
+        }
+    }
+    read(first, &mut buffer) == 0
+        && rename(first, NESTED) == -30
+        && close(first) == 0
+        && sibling_preserved()
+        && open_access(NESTED_RENAMED, file_access::READ_WRITE) == -30
+        && create(NESTED, 0o640) == -30
+        && remove(NESTED_RENAMED, file_remove::UNLINK) == -30
+}
+
 pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
     if let Some((writable, step)) = line
         .strip_prefix(b"rw-step ")
@@ -629,6 +689,23 @@ pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
         return Ok(Some(0));
     }
     match line {
+        b"rw-nested-general-rename" | b"rw-nested-general-rename-refused" => {
+            let writable = line == b"rw-nested-general-rename";
+            if !(if writable {
+                exercise_nested_general_rename()
+            } else {
+                exercise_nested_general_rename_refusal()
+            }) {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(if writable {
+                b"storage-rw-nested-general-rename-ok\n"
+            } else {
+                b"storage-rw-nested-general-rename-refused-ok\n"
+            })?;
+            Ok(Some(0))
+        }
         b"rw-nested-general" | b"rw-nested-general-refused" => {
             let writable = line == b"rw-nested-general";
             if !(if writable {

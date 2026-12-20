@@ -22,6 +22,8 @@ pub(crate) const GENERAL_INITIAL_SHA256: &str =
     "d2d4eacc1b48e50c995896a1b93289e70f156585402233968726c5d4cc5331e3";
 pub(crate) const GENERAL_PUBLISHED_SHA256: &str =
     "6ff145a4f33015e669430881d9f26e35e26c8f2bb6570772e1fc9fe2d645f085";
+pub(crate) const GENERAL_RENAME_SHA256: &str =
+    "75d7cac50ca01779f0c7ccb08a0c352008ff02c145ee09c16dbf3b3cbbe2c654";
 const CREATED: u64 = (1_u64 << 63) | 13;
 
 fn extent(start: u64, length: u64) -> Extent {
@@ -298,6 +300,35 @@ pub(crate) fn create_nested_file_disk(output: &Path, refusal: bool) -> Result<Di
     Disk::create_with_images(output, &original, expected)
 }
 
+fn general_rename_images() -> Result<(Vec<u8>, Vec<u8>)> {
+    let g = geometry(LAST);
+    let original = initial_image(g, GENERAL_TAG)?;
+    let mut committed = original.clone();
+    leaf(&mut committed, 15, 3, &[record("renamed", 4, Kind::File)])?;
+    child_descriptor(&mut committed, g, 16, directory_identity(3, 0o700), 2, 15)?;
+    inode_index::encode(
+        g,
+        17,
+        &[
+            reference(2, 6),
+            reference(3, 16),
+            reference(4, 10),
+            reference(5, 13),
+        ],
+        sector(&mut committed, 17),
+    )
+    .map_err(|error| format!("nested general rename index: {error:?}"))?;
+    root(&mut committed, g, 18, 17)?;
+    checkpoint(&mut committed, g, guid(GENERAL_TAG, 3), 0, 13, 18)?;
+    Ok((original, committed))
+}
+
+pub(crate) fn create_general_rename_disk(output: &Path, refusal: bool) -> Result<Disk> {
+    let (original, committed) = general_rename_images()?;
+    let expected = if refusal { original.clone() } else { committed };
+    Disk::create_with_images(output, &original, expected)
+}
+
 pub(crate) fn create_general_disk(output: &Path, refusal: bool) -> Result<Disk> {
     let (original, committed) = general_images()?;
     let expected = if refusal { original.clone() } else { committed };
@@ -305,18 +336,14 @@ pub(crate) fn create_general_disk(output: &Path, refusal: bool) -> Result<Disk> 
 }
 
 #[cfg(test)]
-#[test]
-fn general_oracle_matches_independent_exact_image_hashes() {
+fn assert_general_hashes(images: (Vec<u8>, Vec<u8>), published: &str) {
     use std::{
         io::Write,
         process::{Command, Stdio},
     };
 
-    let (initial, committed) = general_images().unwrap();
-    for (image, expected) in [
-        (&initial, GENERAL_INITIAL_SHA256),
-        (&committed, GENERAL_PUBLISHED_SHA256),
-    ] {
+    let (initial, committed) = images;
+    for (image, expected) in [(&initial, GENERAL_INITIAL_SHA256), (&committed, published)] {
         let mut child = Command::new("sha256sum")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -328,4 +355,16 @@ fn general_oracle_matches_independent_exact_image_hashes() {
         let digest = String::from_utf8(result.stdout).unwrap();
         assert_eq!(digest.split_whitespace().next(), Some(expected));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn general_oracle_matches_independent_exact_image_hashes() {
+    assert_general_hashes(general_images().unwrap(), GENERAL_PUBLISHED_SHA256);
+}
+
+#[cfg(test)]
+#[test]
+fn general_rename_oracle_matches_independent_exact_image_hashes() {
+    assert_general_hashes(general_rename_images().unwrap(), GENERAL_RENAME_SHA256);
 }

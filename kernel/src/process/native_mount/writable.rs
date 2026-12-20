@@ -11,8 +11,8 @@ use bnix_rootfs::{
     space::Extent,
     volume_read::{self, PathScratch},
     writable_mount::{
-        Error as MountError, LookupScratch, NestedCreation, NestedRemoval, WritableMount,
-        WriteOptions,
+        Error as MountError, LookupScratch, NestedCreation, NestedRemoval, NestedRenameWithin,
+        WritableMount, WriteOptions,
     },
 };
 use bnix_vfs::Seek;
@@ -262,6 +262,29 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
         result.map_err(mount_error)
     }
     fn rename(&mut self, id: NonZeroU64, descriptor: usize, destination: &str) -> Result<(), i64> {
+        if self.mode == WriteMode::NestedGeneral {
+            let path = destination.strip_prefix(MOUNT_PREFIX).ok_or(CROSS_DEVICE)?;
+            let (parent, name) = nested_general_child(path)?;
+            return self
+                .volume
+                .rename_file_within(
+                    id,
+                    NestedRenameWithin {
+                        descriptor,
+                        parent,
+                        name,
+                    },
+                    &[],
+                    self.lookup.scratch(),
+                    self.buffers.namespace(),
+                    8,
+                )
+                .map(|_| ())
+                .map_err(|error| match error {
+                    MountError::InvalidPath => UNSUPPORTED,
+                    other => mount_error(other),
+                });
+        }
         if matches!(
             self.mode,
             WriteMode::Nested | WriteMode::NestedCreate | WriteMode::NestedGeneral

@@ -1,0 +1,23 @@
+# M4 controlled native same-parent nested rename integration
+
+Portable base: acc5f82. Exact lead base d919a88 merged without rewriting history (c60a87a). Branch: `codex/m4-dec20-native-nested-rename`. Tested adapter/runner source: c774cf65d8aebb8fd8880102a69717e772942c44.
+
+The portable owner adds a bound API `WritableMount::rename_file_within(id, NestedRenameWithin { descriptor, parent, name }, pinned, LookupScratch, namespace_edit::Scratch, inventory_budget)`. It requires the canonical stored source parent to equal the supplied explicit parent, before backend I/O. The same exclusive owner then invokes its existing same-parent descriptor rename. In the ordinary tag-0x3d adapter only, the checked destination must be a direct child of docs/notes. The adapter invokes this bound method with the required parent docs/notes; a read-only sibling/root descriptor cannot rename into notes, and out-of-parent destinations are refused with EOPNOTSUPP. Existing read-only opens for sibling and other visible files remain supported. Strict prior tag-0x3b and tag-0x3c profiles keep their existing rename refusal. No device authority or general hardware admission changed.
+
+The existing three-operation tag-0x3d workload retains its command, profile and raw image. The separate suite `cargo xtask test --suite storage-native-nested-rename-service` uses the existing ordinary tag-0x3d writable and readonly kernels with fresh disposable regular-file images for two CPU models. Private probes are `rw-nested-general-rename` and `rw-nested-general-rename-refused`. A read-only report descriptor and separate write-only peer have independent cursors. A sibling source and cross-parent destination are rejected, and a same-name rename is checked as a no-op. A successful rename to docs/notes/renamed keeps both open identities, access modes and cursor values. It checks sibling bytes, explicit wrong-rights read/write refusal, old name absence and a new open. Writable owner evidence: four successful persistent opens, 19 read bytes, zero written file bytes. Readonly reopen tests full original renamed payload, sibling and mutation refusal, then stock cat on the renamed path. Readonly owner evidence: three successful persistent opens and 1205 read bytes. Both new commands are included in stock-shell refusal regression.
+
+Expected physical publication on the original fixture: relative sector 15 replacement notes leaf, 16 relocated parent descriptor, 17 stable-ID index with the parent location updated, 18 new root, first FLUSH, checkpoint 0, second FLUSH. Generation 13 slot 0 root18, peer generation12 root3, three directories/two files/605 logical bytes, one commit/five writes/two FLUSHes. Expected absolute changed LBAs are precisely 64, 79, 80, 81, 82. The published SHA-256 independently calculated in memory by direct wire-field/IEEE CRC and root CRC32C updates of the retained exact initial raw image is:
+
+- Initial: d2d4eacc1b48e50c995896a1b93289e70f156585402233968726c5d4cc5331e3
+- Published rename: 75d7cac50ca01779f0c7ccb08a0c352008ff02c145ee09c16dbf3b3cbbe2c654
+
+The target root CRC32C is efe95309. The separate typed host oracle matches both complete independent raw hashes; the existing three-publication oracle still matches its separate known final hash. The suite requires the correct dynamic marker `BNIX_STORAGE_NATIVE_NESTED_SERVICE outcome=ready` with initial_generation=12 generation=13 slot=0 previous_generation=12 root_lba=18 directories=3 files=2 file_bytes=605 commits=1 writes=5 flushes=2, fresh read-only `BNIX_STORAGE_SERVICE outcome=native-nested-reopened` with the corresponding state, exact teardown and full-image byte equality, and same tag3d feature refusal on a separately generated unchanged readonly image.
+
+Actual pinned host/target checks on c774cf6:
+
+- Full `cargo test --locked --offline -p bnix-rootfs` exit 0, all 147 tests passed. The added read-instrumented portable test proves a sibling source or wrong required parent is refused without a single further backend read or write and leaves the owner healthy; a matching parent then performs the real rename.
+- `cargo test --locked --offline -p xtask oracle_matches_independent_exact_image_hashes -- --nocapture` exit 0, two hash tests passed.
+- Strict Clippy for RootFS host and x86_64-unknown-none, xtask all targets, both exact tag3d kernel profiles, and private storage-probe shell target exit 0.
+- Rustfmt and Git diff --check passed. Logs: ignored `target/bnix/native-root-service/native-nested-rename-rootfs.log` and `native-nested-rename-oracle.log`.
+
+No QEMU or CI edit was performed by the specialist. Native rename commit, fresh readonly reopen/refusal and the prior three-operation/stock-shell regressions remain lead-owned.
