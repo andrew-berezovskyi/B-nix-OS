@@ -42,6 +42,26 @@ static NATIVE_BSP: AtomicUsize = AtomicUsize::new(usize::MAX);
 static CONTROL: [control::Queue; MAX_CPUS] = [const { control::Queue::new() }; MAX_CPUS];
 const REGISTER_ENTRY: u64 = 1;
 const RETIRE_BOOT: u64 = 2;
+#[cfg(not(feature = "vm-test"))]
+pub(super) const TIMER_CONTROL: u64 = 3;
+#[cfg(not(feature = "vm-test"))]
+const TIMER_WAIT: usize = 250_000_000;
+#[cfg(not(feature = "vm-test"))]
+const RESOLVE_AVAILABLE: u32 = 1;
+#[cfg(not(feature = "vm-test"))]
+const RESOLVE_UNAVAILABLE: u32 = 2;
+#[cfg(not(feature = "vm-test"))]
+const TIMER_DELIVERED: u32 = 1;
+#[cfg(not(feature = "vm-test"))]
+const TIMER_SKIPPED: u32 = 2;
+#[cfg(not(feature = "vm-test"))]
+const TIMER_UNAVAILABLE: u32 = 3;
+#[cfg(not(feature = "vm-test"))]
+const TIMER_TIMEOUT: u32 = 4;
+#[cfg(not(feature = "vm-test"))]
+static TIMER_RESOLUTION: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(feature = "vm-test"))]
+static TIMER_OUTCOME: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NativeCpuSlot(usize);
@@ -201,6 +221,8 @@ static CPUS: Storage<[Cpu; AP_COUNT]> =
 static IDT: Storage<[Gate; 32]> = Storage(UnsafeCell::new([Gate::MISSING; 32]));
 #[cfg(feature = "vm-test")]
 static PROBE_IDT: Storage<[Gate; 256]> = Storage(UnsafeCell::new([Gate::MISSING; 256]));
+#[cfg(not(feature = "vm-test"))]
+static TIMER_IDT: Storage<[Gate; 256]> = Storage(UnsafeCell::new([Gate::MISSING; 256]));
 
 unsafe extern "C" {
     static bnix_gdt: u8;
@@ -251,6 +273,25 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
     let idtr = DescriptorPointer {
         limit: (size_of::<[Gate; 32]>() - 1) as u16,
         base: idt.addr() as u64,
+    };
+    #[cfg(not(feature = "vm-test"))]
+    let idtr = if super::local_apic::mapped_physical() != 0 {
+        let timer = TIMER_IDT.0.get();
+        // SAFETY: This BSP completes the immutable private supervisor IDT
+        // before the first AP release. The timer is not yet programmed.
+        unsafe {
+            *timer = core::array::from_fn(parked_gate);
+            (*timer)[super::local_apic_timer::VECTOR as usize] =
+                Gate::interrupt(super::local_apic_timer::bnix_ap_boot_timer_gate, 0, 0);
+            (*timer)[super::local_apic_timer::SPURIOUS as usize] =
+                Gate::interrupt(super::local_apic_timer::bnix_ap_boot_timer_spurious, 0, 0);
+        }
+        DescriptorPointer {
+            limit: (size_of::<[Gate; 256]>() - 1) as u16,
+            base: timer.addr() as u64,
+        }
+    } else {
+        idtr
     };
     #[cfg(feature = "vm-test")]
     let idtr = if super::apic::ENABLED || AP_RING3 {
@@ -398,6 +439,7 @@ fn run_boot_control(slot: usize, lapic: u32, root: u64, rsp0: u64) -> bool {
         || queue.claim(foreign, REGISTER_ENTRY)
         || !queue.claim(slot, REGISTER_ENTRY)
         || queue.claim(slot, REGISTER_ENTRY)
+        || !queue.running(slot, REGISTER_ENTRY)
     {
         return false;
     }
@@ -423,6 +465,7 @@ fn run_boot_control(slot: usize, lapic: u32, root: u64, rsp0: u64) -> bool {
         || paging::root() != root
         || !paging::interrupts_disabled()
         || !super::syscall::parked_ap_entry_valid(slot, lapic, rsp0, STACK_BYTES as u64)
+        || !queue.running(slot, RETIRE_BOOT)
     {
         return false;
     }
@@ -430,6 +473,174 @@ fn run_boot_control(slot: usize, lapic: u32, root: u64, rsp0: u64) -> bool {
     // Unsupported APIC modes or PAT leave observational authority unavailable.
     super::local_apic::observe_cpu(slot, lapic, false);
     queue.retire(slot, RETIRE_BOOT)
+}
+
+/// Validate the registered same-CPL AP main stack and the immutable local
+/// timer IDT. The separate TSS RSP0 remains validated by the entry owner.
+#[cfg(not(feature = "vm-test"))]
+pub(super) fn normal_timer_stack_valid(slot: usize, lapic: u32, top: u64, bytes: u64) -> bool {
+    if !registered_ap(slot, lapic) || bytes != STACK_BYTES as u64 || !paging::interrupts_disabled()
+    {
+        return false;
+    }
+    let bsp = NATIVE_BSP.load(Ordering::Acquire);
+    let ap_index = slot - usize::from(slot > bsp);
+    if ap_index >= AP_COUNT {
+        return false;
+    }
+    let (guard, expected_top) = guarded_stacks()[ap_index * STACKS_PER_AP];
+    let mut idtr = DescriptorPointer::EMPTY;
+    // SAFETY: SIDT reads the actual local descriptor in CPL0.
+    unsafe { asm!("sidt [{}]", in(reg) &mut idtr, options(nostack, preserves_flags)) };
+    expected_top == top
+        && top.checked_sub(guard) == Some((PAGE_BYTES + STACK_BYTES) as u64)
+        && (guard + PAGE_BYTES as u64..top).contains(&paging::stack_pointer())
+        && idtr.base == TIMER_IDT.0.get().addr() as u64
+        && idtr.limit == (size_of::<[Gate; 256]>() - 1) as u16
+}
+
+#[cfg(not(feature = "vm-test"))]
+pub(super) fn timer_control_owned(slot: usize, lapic: u32) -> bool {
+    registered_ap(slot, lapic) && CONTROL[slot].running(slot, TIMER_CONTROL)
+}
+
+#[cfg(not(feature = "vm-test"))]
+fn wait_timer_outcome(slot: usize) -> Result<u32, &'static str> {
+    for _ in 0..TIMER_WAIT {
+        let status = TIMER_OUTCOME[slot].load(Ordering::Acquire);
+        if status != 0 {
+            return Ok(status);
+        }
+        core::hint::spin_loop();
+    }
+    Err("AP timer control acknowledgement timed out")
+}
+
+/// Resolve all dormant AP bootstrap waits after live firmware topology has
+/// either qualified the xAPIC mapping or explicitly failed closed.
+#[cfg(not(feature = "vm-test"))]
+pub(crate) fn complete_timer_boot(boot: &Boot) -> Result<(), &'static str> {
+    if native_bsp_slot().map(NativeCpuSlot::index) != Some(boot.bsp())
+        || !paging::interrupts_disabled()
+        || TIMER_RESOLUTION.load(Ordering::Acquire) != 0
+    {
+        return Err("AP timer control requires the unique masked BSP");
+    }
+    let cpus = boot.cpus().len();
+    let aps = cpus - 1;
+    if aps == 0 {
+        TIMER_RESOLUTION.store(RESOLVE_UNAVAILABLE, Ordering::Release);
+        super::serial::line(format_args!(
+            "BNIX_AP_TIMER_OWNER_SKIP cpus={cpus} aps=0 reason=no-ap"
+        ));
+        return Ok(());
+    }
+    let owners = || (0..cpus).filter(|&slot| slot != boot.bsp());
+    if super::local_apic::observation().is_none() {
+        TIMER_RESOLUTION.store(RESOLVE_UNAVAILABLE, Ordering::Release);
+        let mut skipped = 0;
+        for slot in owners() {
+            match wait_timer_outcome(slot)? {
+                TIMER_SKIPPED => skipped += 1,
+                TIMER_TIMEOUT => {} // This AP already parked before resolution.
+                _ => return Err("AP did not acknowledge authority-unavailable parking"),
+            }
+        }
+        if skipped == aps {
+            super::serial::line(format_args!(
+                "BNIX_AP_TIMER_OWNER_SKIP cpus={cpus} aps={aps} reason=authority-unavailable"
+            ));
+        } else {
+            super::serial::line(format_args!(
+                "BNIX_AP_TIMER_OWNER_UNAVAILABLE cpus={cpus} aps={aps} deliveries=0 reason=early-park"
+            ));
+        }
+        return Ok(());
+    }
+    for slot in owners() {
+        if !CONTROL[slot].publish(slot, TIMER_CONTROL) {
+            // No AP can claim before the global release. Cancel every grant
+            // already queued by this failed publication before parking APs.
+            for prior in owners().take_while(|&prior| prior != slot) {
+                assert!(CONTROL[prior].cancel_unclaimed(prior, TIMER_CONTROL));
+            }
+            TIMER_RESOLUTION.store(RESOLVE_UNAVAILABLE, Ordering::Release);
+            return Err("AP timer control publication failed");
+        }
+    }
+    TIMER_RESOLUTION.store(RESOLVE_AVAILABLE, Ordering::Release);
+    let mut delivered = 0;
+    for slot in owners() {
+        match wait_timer_outcome(slot)? {
+            TIMER_DELIVERED if CONTROL[slot].retired(slot, TIMER_CONTROL) => delivered += 1,
+            TIMER_UNAVAILABLE if CONTROL[slot].retired(slot, TIMER_CONTROL) => {}
+            TIMER_TIMEOUT if CONTROL[slot].cancel_unclaimed(slot, TIMER_CONTROL) => {}
+            _ => return Err("AP timer control retired with inconsistent ownership"),
+        }
+    }
+    if delivered == aps {
+        super::serial::line(format_args!(
+            "BNIX_AP_TIMER_OWNER_OK cpus={cpus} aps={aps} generation=3 deliveries={delivered} eois={delivered} frames=guarded lvt=masked if=masked routes=unchanged"
+        ));
+    } else {
+        super::serial::line(format_args!(
+            "BNIX_AP_TIMER_OWNER_UNAVAILABLE cpus={cpus} aps={aps} deliveries={delivered} reason=local-check-failed"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "vm-test"))]
+fn run_timer_control(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64) {
+    let resolution = (0..TIMER_WAIT).find_map(|_| {
+        let resolution = TIMER_RESOLUTION.load(Ordering::Acquire);
+        if resolution != 0 {
+            Some(resolution)
+        } else {
+            core::hint::spin_loop();
+            None
+        }
+    });
+    let Some(resolution) = resolution else {
+        TIMER_OUTCOME[slot].store(TIMER_TIMEOUT, Ordering::Release);
+        return;
+    };
+    if resolution == RESOLVE_UNAVAILABLE {
+        assert!(paging::interrupts_disabled());
+        TIMER_OUTCOME[slot].store(TIMER_SKIPPED, Ordering::Release);
+        return;
+    }
+    let queue = &CONTROL[slot];
+    let foreign = (slot + 1) % MAX_CPUS;
+    if resolution != RESOLVE_AVAILABLE
+        || queue.claim(foreign, TIMER_CONTROL)
+        || !queue.claim(slot, TIMER_CONTROL)
+        || queue.claim(slot, TIMER_CONTROL)
+        || queue.claim(slot, RETIRE_BOOT)
+        || queue.cancel_unclaimed(slot, TIMER_CONTROL)
+        || !timer_control_owned(slot, lapic)
+    {
+        super::halt();
+    }
+    let bytes = STACK_BYTES as u64;
+    let delivered = paging::root() == root
+        && normal_timer_stack_valid(slot, lapic, top, bytes)
+        && super::syscall::parked_ap_entry_valid(slot, lapic, rsp0, bytes)
+        && super::local_apic_timer::run(slot, lapic, root, top, bytes);
+    if paging::root() != root
+        || !paging::interrupts_disabled()
+        || !queue.retire(slot, TIMER_CONTROL)
+    {
+        super::halt();
+    }
+    TIMER_OUTCOME[slot].store(
+        if delivered {
+            TIMER_DELIVERED
+        } else {
+            TIMER_UNAVAILABLE
+        },
+        Ordering::Release,
+    );
 }
 
 fn parked_gate(vector: usize) -> Gate {
@@ -562,6 +773,8 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
             work.fetch_add(1, Ordering::Relaxed);
         }
         phase.store(READY, Ordering::Release);
+        #[cfg(not(feature = "vm-test"))]
+        run_timer_control(topology_slot, lapic_id, root, rsp0, stack_top);
         #[cfg(feature = "vm-test")]
         if super::ap_native_test::ENABLED {
             super::ap_native_test::run_ap(

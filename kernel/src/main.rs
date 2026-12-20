@@ -79,6 +79,9 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     if let Err(error) = tables.firmware_topology(&info, &multiprocessor) {
         arch::serial::line(format_args!("BNIX_ACPI_UNAVAILABLE {error}"));
     }
+    #[cfg(not(feature = "vm-test"))]
+    arch::mp::complete_timer_boot(&multiprocessor)
+        .unwrap_or_else(|error| panic!("AP timer control: {error}"));
     let (smep, smap) = arch::paging::enable_user_protections();
     arch::serial::line(format_args!(
         "BNIX_USER_PROTECTIONS smep={} smap={}",
