@@ -24,6 +24,7 @@ SECTOR = 512
 ORIGINAL_SHA = "084f456c1b64e466ca2fea39c20dbb8789f928e71477b91fcc6c6d2c1cb7faa8"
 ORIGINAL = bytes((i * 17 + 0x42) % 256 for i in range(600))
 INITIAL_READY = b"BNIX_BOOT_SESSION_READY console=blocked"
+INIT_STARTED = b"init: native userspace started"
 INIT_RETIRED = b"BNIX_INIT_READY abi=1 exit=0 frames=restored"
 RELEASE = b"BNIX_STORAGE_VOLUME_RELEASE generation=12 root_lba=8 root_crc=98ad1176 recovery_required="
 TEARDOWN = b"status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
@@ -32,6 +33,11 @@ REOPENED = (b"BNIX_STORAGE_SERVICE outcome=ready bdf=01:00.0 generation=12 direc
             b"files=1 bytes=600 denied_reads=0 readonly=1 " + TEARDOWN)
 PRIMARY = b'BNIX_STORAGE_NATIVE_BOOT_FAILURE Memory(Control("native mounted volume requires recovery after normal init exit"))'
 PANIC_MESSAGE = b"writable storage after admission: native-writable-boot"
+BOOT_REGISTRY = b"BNIX_STORAGE_BOOT_REGISTRY first=01 last=02 observed_storage=0 verified=1"
+ROUTE = b"BNIX_STORAGE_SERVICE_ROUTE primary=0 secondary=01 subordinate=02 empty=1"
+HOTPLUG_READY = b"BNIX_PCI_HOTPLUG_READY bridge=00:06.0 bus=01 target=01:00.0"
+DEVICE_CLAIM = b"BNIX_STORAGE_DEVICE_CLAIM "
+DEVICE_RELEASE = b"BNIX_STORAGE_DEVICE_RELEASE generation=1 bdf=01:00.0 selector_restored=1 active=0"
 TIMEOUT = 25  # The existing ordinary per-guest host deadline.
 LIMIT = 256 * 1024
 
@@ -99,8 +105,30 @@ def ordered(records, markers):
         previous = position
 
 
+def device_claim(records):
+    windows = [line for line in records if line.startswith(b"BNIX_PCI_HOTPLUG_WINDOW ")]
+    require(len(windows) == 2, "expected exactly two ordinary bridge aperture records")
+    bounds = []
+    for kind, line in zip((b"memory", b"prefetch"), windows):
+        match = re.fullmatch(rb"BNIX_PCI_HOTPLUG_WINDOW kind=" + kind
+                             + rb" base=([0-9a-f]{16}) end=([0-9a-f]{16})", line)
+        require(match and 0 < int(match[1], 16) < int(match[2], 16),
+                "invalid exact ordinary bridge window")
+        bounds.extend((match[1], match[2]))
+    require(not (int(bounds[0], 16) < int(bounds[3], 16) and int(bounds[2], 16) < int(bounds[1], 16)),
+            "overlapping exclusive ordinary bridge windows")
+    claim = (DEVICE_CLAIM + b"generation=1 bdf=01:00.0 vendor=1af4 device=1042 first=01 last=02 "
+             b"memory_start=%s memory_end=%s prefetch_start=%s prefetch_end=%s active=1" % tuple(bounds))
+    require(sum(line.startswith(DEVICE_CLAIM.rstrip()) for line in records) == 1
+            and sum(line.startswith(b"BNIX_STORAGE_DEVICE_RELEASE") for line in records) == 1,
+            "expected one actual PCI claim and one retirement")
+    ordered(records, [BOOT_REGISTRY, ROUTE, *windows, HOTPLUG_READY, claim, DEVICE_RELEASE])
+    return claim
+
+
 def check_failure(raw):
     records = lines(raw)
+    claim = device_claim(records)
     marker = b"BNIX_STORAGE_SCOPED_FLUSH_FAILURE phase=root completed_writes=5 completed_flushes=0 attempted_flushes=1 poisoned=1 error=Request(Io)"
     flush = [line for line in records if line.startswith(b"BNIX_VIRTIO_FLUSH_TIMING ")]
     require(len(flush) == 1, "expected exactly one actual terminal FLUSH observation")
@@ -117,10 +145,10 @@ def check_failure(raw):
     require(sum(line.startswith(b"BNIX_STORAGE_VOLUME_RELEASE") for line in records) == 1,
             "expected one logical volume retirement")
     ordered(records, [
-        flush[0], marker, b"storage-rw-flush-failure-ok",
+        claim, INIT_STARTED, flush[0], marker, b"storage-rw-flush-failure-ok",
         b"init: native child reaped status=23", INIT_RETIRED,
         b"BNIX_STORAGE_NATIVE_EXIT_FAILURE recovery_required=1 owners=1 retired=1 live_owners=0 live_descriptors=0 retired_open=1",
-        RELEASE + b"1 owners=0 descriptors=0", PRIMARY, FAILED, panics[0], PANIC_MESSAGE,
+        RELEASE + b"1 owners=0 descriptors=0", PRIMARY, DEVICE_RELEASE, FAILED, panics[0], PANIC_MESSAGE,
     ])
     require(not any(line.startswith((b"BNIX_STORAGE_NATIVE_FILES ", b"BNIX_STORAGE_NATIVE_WRITE_FILES ",
                                     b"BNIX_STORAGE_VOLUME_RELEASE_FAILURE ",
@@ -133,13 +161,14 @@ def check_failure(raw):
 
 def check_reopen(raw):
     records = lines(raw)
+    claim = device_claim(records)
     require(sum(line.startswith(b"BNIX_STORAGE_VOLUME_RELEASE") for line in records) == 1,
             "expected one fresh logical volume retirement")
     ordered(records, [
-        b"init: native child reaped status=23", INIT_RETIRED,
+        claim, INIT_STARTED, b"init: native child reaped status=23", INIT_RETIRED,
         RELEASE + b"0 owners=0 descriptors=0",
         b"BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=0 persistent_opens=1 persistent_read_bytes=600 retired_open=0 descriptors=0",
-        REOPENED, b"BNIX_BOOT_OK",
+        DEVICE_RELEASE, REOPENED, b"BNIX_BOOT_OK",
     ])
     require(raw.count(ORIGINAL) == 1, "read-only reboot did not emit the complete original report once")
     require(not any(line.startswith((b"BNIX_PANIC ", b"BNIX_EXCEPTION ",

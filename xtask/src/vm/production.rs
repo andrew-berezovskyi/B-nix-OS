@@ -75,6 +75,7 @@ pub(crate) fn apic_refusal() -> Result {
                 super::madt_verdict(log, cpus)?;
                 super::ap_entry_registry_verdict(log, cpus)?;
                 apic_refusal_verdict(log)?;
+                no_device_registry_claim(log)?;
                 ap_timer_verdict(log, cpus, false)?;
                 frozen_tables_verdict(log, INIT_STARTED)?;
                 ready_verdict(log, false)
@@ -350,6 +351,10 @@ fn mounted_owner_verdict(
 }
 
 const LOGICAL_RELEASE: &str = "BNIX_STORAGE_VOLUME_RELEASE";
+const DEVICE_CLAIM_PREFIX: &str = "BNIX_STORAGE_DEVICE_CLAIM ";
+const DEVICE_RELEASE_PREFIX: &str = "BNIX_STORAGE_DEVICE_RELEASE ";
+const DEVICE_RELEASE: &str =
+    "BNIX_STORAGE_DEVICE_RELEASE generation=1 bdf=01:00.0 selector_restored=1 active=0";
 const RO_OWNER_PREFIX: &str = "BNIX_STORAGE_NATIVE_FILES ";
 const RW_OWNER_PREFIX: &str = "BNIX_STORAGE_NATIVE_WRITE_FILES ";
 
@@ -457,14 +462,17 @@ fn native_owner_checkpoint_verdict(
         if releases.next() != Some(logical.as_str()) || releases.next().is_some() {
             return Err("missing exact healthy logical volume release evidence".into());
         }
+        let claimed = log.find(DEVICE_CLAIM_PREFIX);
+        let started = log.find(INIT_STARTED);
         let init = log.find("BNIX_INIT_READY abi=1 exit=0 frames=restored");
         let retired = log.find(&logical);
         let native = log.find(marker);
+        let registry = log.find(DEVICE_RELEASE);
         let release = log.find(release_marker);
-        if !matches!((init, retired, native, release), (Some(a), Some(b), Some(c), Some(d)) if a < b && b < c && c < d)
+        if !matches!((claimed, started, init, retired, native, registry, release), (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f), Some(g)) if a < b && b < c && c < d && d < e && e < f && f < g)
         {
             return Err(
-                "logical release must follow init and precede owner and device release".into(),
+                "PCI claim must precede native init, logical release must precede owner, registry and device release".into(),
             );
         }
     } else if checkpoint.is_some() || releases.next().is_some() {
@@ -584,6 +592,100 @@ fn storage_service_verdict(log: &str, case: StorageCase) -> Result {
     )
 }
 
+/// Recover the exact half-open bridge aperture emitted before readiness.
+fn storage_bridge_window(log: &str, kind: &str) -> Result<(u64, u64, usize)> {
+    let prefix = format!("BNIX_PCI_HOTPLUG_WINDOW kind={kind} base=");
+    let mut lines = log.lines().filter_map(|line| line.strip_prefix(&prefix));
+    let (start, end) = lines
+        .next()
+        .and_then(|line| line.split_once(" end="))
+        .ok_or("missing reserved bridge window")?;
+    if lines.next().is_some() || start.len() != 16 || end.len() != 16 {
+        return Err("invalid or duplicate bridge window".into());
+    }
+    let start = u64::from_str_radix(start, 16)?;
+    let end = u64::from_str_radix(end, 16)?;
+    let exact = format!("{prefix}{start:016x} end={end:016x}");
+    if start == 0 || start >= end || !log.lines().any(|line| line == exact) {
+        return Err("invalid reserved bridge aperture".into());
+    }
+    Ok((
+        start,
+        end,
+        log.find(&exact).ok_or("missing bridge aperture")?,
+    ))
+}
+
+fn no_device_registry_claim(log: &str) -> Result {
+    if log.lines().any(|line| {
+        line.starts_with(DEVICE_CLAIM_PREFIX.trim_end())
+            || line.starts_with(DEVICE_RELEASE_PREFIX.trim_end())
+    }) {
+        return Err("unexpected ordinary PCI registry claim or retirement".into());
+    }
+    Ok(())
+}
+
+fn device_registry_verdict(
+    log: &str,
+    ready: Option<&str>,
+    route: Option<&str>,
+    marker: &str,
+    expect_claim: bool,
+) -> Result {
+    let windows = log
+        .lines()
+        .filter(|line| line.starts_with("BNIX_PCI_HOTPLUG_WINDOW "))
+        .count();
+    let (Some(ready), Some(route)) = (ready, route) else {
+        if windows != 0 || expect_claim {
+            return Err("unexpected bridge windows without ordinary PCI readiness".into());
+        }
+        return no_device_registry_claim(log);
+    };
+    if windows != 2 {
+        return Err("expected the two exclusive bridge windows".into());
+    }
+    let (memory_start, memory_end, memory) = storage_bridge_window(log, "memory")?;
+    let (prefetch_start, prefetch_end, prefetch) = storage_bridge_window(log, "prefetch")?;
+    if memory_start < prefetch_end && prefetch_start < memory_end {
+        return Err("exclusive bridge memory windows overlap".into());
+    }
+    let before = log.find(route).ok_or("missing ordinary PCI route")?;
+    let ready = log.find(ready).ok_or("missing ordinary PCI readiness")?;
+    if !(before < memory && memory < prefetch && prefetch < ready) {
+        return Err("ordinary bridge aperture and readiness records out of order".into());
+    }
+    if !expect_claim {
+        return no_device_registry_claim(log);
+    }
+    let expected = format!(
+        "{DEVICE_CLAIM_PREFIX}generation=1 bdf=01:00.0 vendor=1af4 device=1042 first=01 last=02 memory_start={memory_start:016x} memory_end={memory_end:016x} prefetch_start={prefetch_start:016x} prefetch_end={prefetch_end:016x} active=1"
+    );
+    let mut claims = log
+        .lines()
+        .filter(|line| line.starts_with(DEVICE_CLAIM_PREFIX.trim_end()));
+    let mut retirements = log
+        .lines()
+        .filter(|line| line.starts_with(DEVICE_RELEASE_PREFIX.trim_end()));
+    if claims.next() != Some(expected.as_str())
+        || claims.next().is_some()
+        || retirements.next() != Some(DEVICE_RELEASE)
+        || retirements.next().is_some()
+    {
+        return Err("missing exact ordinary PCI claim/resource retirement evidence".into());
+    }
+    let claimed = log.find(&expected).ok_or("missing PCI claim")?;
+    let retired = log.find(DEVICE_RELEASE).ok_or("missing PCI retirement")?;
+    let result = log.find(marker).ok_or("missing physical storage result")?;
+    if !(ready < claimed && claimed < retired && retired < result) {
+        return Err(
+            "ordinary PCI claim must follow readiness and retire before physical outcome".into(),
+        );
+    }
+    Ok(())
+}
+
 fn storage_result_verdict(log: &str, prefix: &str, marker: &str, expect_ready: bool) -> Result {
     let mut evidence = log.lines().filter(|line| line.starts_with(prefix));
     if evidence.next() != Some(marker) || evidence.next().is_some() {
@@ -621,7 +723,10 @@ fn storage_result_verdict(log: &str, prefix: &str, marker: &str, expect_ready: b
             );
         }
     }
-    Ok(())
+    // The target-absent case observed a reserved route and waited for M4's
+    // synthetic insertion without acquiring any endpoint or resource claim.
+    let expect_claim = expect_ready && marker != StorageCase::TargetAbsent.marker();
+    device_registry_verdict(log, expected, expected_route, marker, expect_claim)
 }
 
 #[cfg(test)]
@@ -631,8 +736,57 @@ fn service_verdict_requires_authorized_outcome_and_exact_readiness() {
     let route = "BNIX_STORAGE_SERVICE_ROUTE primary=0 secondary=01 subordinate=02 empty=1";
     let success = StorageCase::ReadOnly.marker();
     let registry = "BNIX_STORAGE_BOOT_REGISTRY first=01 last=02 observed_storage=0 verified=1";
-    let valid = format!("{registry}\n{route}\n{ready}\n{success}");
+    let memory = "BNIX_PCI_HOTPLUG_WINDOW kind=memory base=0000000081000000 end=0000000081100000";
+    let prefetch =
+        "BNIX_PCI_HOTPLUG_WINDOW kind=prefetch base=000000c000000000 end=000000c000100000";
+    let claim = "BNIX_STORAGE_DEVICE_CLAIM generation=1 bdf=01:00.0 vendor=1af4 device=1042 first=01 last=02 memory_start=0000000081000000 memory_end=0000000081100000 prefetch_start=000000c000000000 prefetch_end=000000c000100000 active=1";
+    let waiting = format!("{registry}\n{route}\n{memory}\n{prefetch}\n{ready}");
+    let acquired = format!("{waiting}\n{claim}\n{DEVICE_RELEASE}");
+    let valid = format!("{acquired}\n{success}");
     assert!(storage_service_verdict(&valid, StorageCase::ReadOnly).is_ok());
+    let refused = StorageCase::Writable.marker();
+    let missing = StorageCase::TargetAbsent.marker();
+    assert!(
+        storage_service_verdict(&format!("{acquired}\n{refused}"), StorageCase::Writable).is_ok()
+    );
+    assert!(
+        storage_service_verdict(&format!("{waiting}\n{missing}"), StorageCase::TargetAbsent)
+            .is_ok()
+    );
+    assert!(
+        storage_service_verdict(&format!("{acquired}\n{missing}"), StorageCase::TargetAbsent)
+            .is_err()
+    );
+    assert!(
+        storage_service_verdict(&format!("{waiting}\n{refused}"), StorageCase::Writable).is_err()
+    );
+    for (correct, wrong) in [
+        (
+            "memory_start=0000000081000000",
+            "memory_start=0000000081000001",
+        ),
+        ("generation=1", "generation=2"),
+        (
+            "selector_restored=1 active=0",
+            "selector_restored=0 active=0",
+        ),
+        ("vendor=1af4", "vendor=8086"),
+    ] {
+        assert!(
+            storage_service_verdict(&valid.replace(correct, wrong), StorageCase::ReadOnly).is_err()
+        );
+    }
+    assert!(
+        storage_service_verdict(&format!("{valid}\n{DEVICE_RELEASE}"), StorageCase::ReadOnly)
+            .is_err()
+    );
+    assert!(
+        storage_service_verdict(
+            &format!("{waiting}\n{DEVICE_RELEASE}\n{claim}\n{success}"),
+            StorageCase::ReadOnly
+        )
+        .is_err()
+    );
     assert!(
         storage_service_verdict(
             &format!("{ready}\n{route}\n{success}"),
@@ -675,7 +829,8 @@ fn service_verdict_requires_authorized_outcome_and_exact_readiness() {
 #[cfg(test)]
 #[test]
 fn mounted_native_owners_retire_before_device_release() {
-    let init = "BNIX_INIT_READY abi=1 exit=0 frames=restored";
+    let claim = "BNIX_STORAGE_DEVICE_CLAIM generation=1 bdf=01:00.0 vendor=1af4 device=1042 first=01 last=02 memory_start=0000000081000000 memory_end=0000000081100000 prefetch_start=000000c000000000 prefetch_end=000000c000100000 active=1";
+    let init = format!("{claim}\n{INIT_STARTED}\nBNIX_INIT_READY abi=1 exit=0 frames=restored");
     let native = "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=600 retired_open=0 descriptors=0";
     let logical = "BNIX_STORAGE_VOLUME_RELEASE generation=12 root_lba=8 root_crc=abc12345 recovery_required=0 owners=0 descriptors=0";
     let release = StorageCase::ReadOnly.marker();
@@ -694,13 +849,26 @@ fn mounted_native_owners_retire_before_device_release() {
             Some(checkpoint),
         )
     };
-    let complete = format!("{init}\n{logical}\n{native}\n{release}");
+    let complete = format!("{init}\n{logical}\n{native}\n{DEVICE_RELEASE}\n{release}");
     assert!(verdict(&complete).is_ok());
-    assert!(verdict(&format!("{init}\n{native}\n{logical}\n{release}")).is_err());
-    assert!(verdict(&format!("{init}\n{native}\n{release}")).is_err());
+    assert!(verdict(&complete.replacen(claim, "", 1)).is_err());
+    assert!(verdict(&format!("{INIT_STARTED}\n{claim}\nBNIX_INIT_READY abi=1 exit=0 frames=restored\n{logical}\n{native}\n{DEVICE_RELEASE}\n{release}")).is_err());
     assert!(
         verdict(&format!(
-            "{init}\n{logical}\n{logical}\n{native}\n{release}"
+            "{init}\n{logical}\n{DEVICE_RELEASE}\n{native}\n{release}"
+        ))
+        .is_err()
+    );
+    assert!(
+        verdict(&format!(
+            "{init}\n{native}\n{logical}\n{DEVICE_RELEASE}\n{release}"
+        ))
+        .is_err()
+    );
+    assert!(verdict(&format!("{init}\n{native}\n{DEVICE_RELEASE}\n{release}")).is_err());
+    assert!(
+        verdict(&format!(
+            "{init}\n{logical}\n{logical}\n{native}\n{DEVICE_RELEASE}\n{release}"
         ))
         .is_err()
     );
@@ -957,6 +1125,7 @@ fn stock_shell_refusal() -> Result {
                     );
                 }
                 native_owner_checkpoint_verdict(log, RO_OWNER_PREFIX, None, "", None)?;
+                no_device_registry_claim(log)?;
                 ready_verdict_with_count(log, cpu == "max", byte_count)
             },
         )?;
@@ -2478,6 +2647,7 @@ fn shell_case(
         super::native_topology_verdict(log, cpus)?;
         ap_timer_verdict(log, cpus, true)?;
         frozen_tables_verdict(log, INIT_STARTED)?;
+        no_device_registry_claim(log)?;
         ready_verdict(log, cpu == "max")
     })
 }

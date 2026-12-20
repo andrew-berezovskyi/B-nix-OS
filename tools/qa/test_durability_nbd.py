@@ -257,19 +257,25 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
 
     def test_explicit_error_guest_requires_request_error_and_exact_teardown(self):
         from native_volume_release_failure import (
-            check_failure, FAILED, INIT_RETIRED, PANIC_MESSAGE, PRIMARY, RELEASE,
+            check_failure, BOOT_REGISTRY, DEVICE_RELEASE, FAILED, HOTPLUG_READY, INIT_RETIRED, INIT_STARTED,
+            PANIC_MESSAGE, PRIMARY, RELEASE, ROUTE,
         )
         flush = (b"BNIX_VIRTIO_FLUSH_TIMING begin_tsc=1 end_tsc=Some(2) polls=1 "
                  b"used_start=65535 used_last=Some(0) status=Some(1) result=RequestError "
                  b"deadline_tsc=Some(3) timeout=None deadline_resampled=0")
+        memory = b"BNIX_PCI_HOTPLUG_WINDOW kind=memory base=0000000081000000 end=0000000081100000"
+        prefetch = b"BNIX_PCI_HOTPLUG_WINDOW kind=prefetch base=000000c000000000 end=000000c000100000"
+        claim = (b"BNIX_STORAGE_DEVICE_CLAIM generation=1 bdf=01:00.0 vendor=1af4 device=1042 first=01 last=02 "
+                 b"memory_start=0000000081000000 memory_end=0000000081100000 prefetch_start=000000c000000000 prefetch_end=000000c000100000 active=1")
         records = [
+            BOOT_REGISTRY, ROUTE, memory, prefetch, HOTPLUG_READY, claim, INIT_STARTED,
             flush,
             b"BNIX_STORAGE_SCOPED_FLUSH_FAILURE phase=root completed_writes=5 completed_flushes=0 attempted_flushes=1 poisoned=1 error=Request(Io)",
             b"storage-rw-flush-failure-ok",
             b"init: native child reaped status=23",
             INIT_RETIRED,
             b"BNIX_STORAGE_NATIVE_EXIT_FAILURE recovery_required=1 owners=1 retired=1 live_owners=0 live_descriptors=0 retired_open=1",
-            RELEASE + b"1 owners=0 descriptors=0", PRIMARY, FAILED,
+            RELEASE + b"1 owners=0 descriptors=0", PRIMARY, DEVICE_RELEASE, FAILED,
             b"BNIX_PANIC panicked at kernel/src/main.rs:175:40:",
             PANIC_MESSAGE,
         ]
@@ -282,6 +288,8 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
             (RELEASE + b"1", RELEASE + b"0"),
             (b"retired_open=1", b"retired_open=0"),
             (b"frames_restored=1", b"frames_restored=0"),
+            (b"memory_start=0000000081000000", b"memory_start=0000000081000001"),
+            (b"selector_restored=1 active=0", b"selector_restored=0 active=0"),
         ]:
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 check_failure(raw.replace(old, changed))
@@ -289,7 +297,9 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
             check_failure(raw + b"BNIX_BOOT_OK\n")
         with self.assertRaises(ValueError):
             check_failure(raw + RELEASE + b"1 owners=0 descriptors=0\n")
-        records[6], records[7] = records[7], records[6]
+        retired = records.index(DEVICE_RELEASE)
+        primary = records.index(PRIMARY)
+        records[retired], records[primary] = records[primary], records[retired]
         with self.assertRaises(ValueError):
             check_failure(b"\n".join(records) + b"\n")
 
