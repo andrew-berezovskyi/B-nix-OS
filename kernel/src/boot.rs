@@ -8,7 +8,6 @@ use bnix_memory::FRAME_BYTES;
 
 pub(crate) mod firmware;
 pub(crate) mod framebuffer;
-#[cfg(feature = "vm-test")]
 mod memory_map_policy;
 pub(crate) mod mp;
 
@@ -207,10 +206,8 @@ impl Initramfs {
     }
 }
 
-#[cfg(feature = "vm-test")]
 pub(crate) struct BootMmioPage(u64);
 
-#[cfg(feature = "vm-test")]
 impl BootMmioPage {
     pub(crate) fn physical(&self) -> u64 {
         self.0
@@ -230,7 +227,11 @@ pub(crate) struct MmioPolicy {
 impl MmioPolicy {
     pub(crate) fn admit(&self, physical: u64, physical_limit: u64) -> Option<BootMmioPage> {
         let end = physical.checked_add(FRAME_BYTES)?;
-        if physical == 0 || !page_aligned(physical) || end > physical_limit {
+        if physical == 0
+            || !page_aligned(physical)
+            || end > physical_limit
+            || physical == crate::arch::local_apic::mapped_physical()
+        {
             return None;
         }
         self.denied[..self.count]
@@ -274,7 +275,6 @@ impl Info {
 
     /// Admit a hardware-identified page outside allocator and firmware RAM.
     /// An omitted region or firmware's explicit Reserved type is eligible.
-    #[cfg(feature = "vm-test")]
     pub(crate) fn mmio_page(&self, physical: u64, physical_limit: u64) -> Option<BootMmioPage> {
         let end = physical.checked_add(FRAME_BYTES)?;
         if physical == 0 || !page_aligned(physical) || end > physical_limit {

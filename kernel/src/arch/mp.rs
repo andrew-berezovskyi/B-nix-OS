@@ -426,6 +426,9 @@ fn run_boot_control(slot: usize, lapic: u32, root: u64, rsp0: u64) -> bool {
     {
         return false;
     }
+    // This read-only local hardware observation grants no interrupt owner.
+    // Unsupported APIC modes or PAT leave observational authority unavailable.
+    super::local_apic::observe_cpu(slot, lapic, false);
     queue.retire(slot, RETIRE_BOOT)
 }
 

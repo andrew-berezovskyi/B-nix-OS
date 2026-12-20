@@ -181,6 +181,31 @@ impl Tables {
             mp.cpus().len(),
             u8::from(madt.has_legacy_pic())
         ));
+        if let Err(error) = self.observe_local_apic(madt, mp) {
+            arch::serial::line(format_args!("BNIX_LAPIC_AUTHORITY_UNAVAILABLE {error}"));
+        }
+        Ok(())
+    }
+
+    fn observe_local_apic(&self, madt: Madt<'_>, mp: &boot::mp::Boot) -> Result<(), &'static str> {
+        let physical = arch::local_apic::mapped_physical();
+        if physical == 0 || physical != madt.local_apic_address() {
+            return Err("MADT and hardware xAPIC mapping disagree");
+        }
+        if arch::paging::root() != self.root || !arch::paging::interrupts_disabled() {
+            return Err("xAPIC observation requires the final masked BSP root");
+        }
+        self.verify_uc_mmio_page(arch::local_apic::VIRTUAL_PAGE, physical)
+            .map_err(|_| "xAPIC mapping protection or alias changed")?;
+        // SAFETY: The live snapshot established the exact Limine CPU set,
+        // and the permanently mapped hardware page just passed leaf and
+        // no-alias readback under the final root. Publication independently
+        // revalidates strict MADT routing syntax and local CPU agreement.
+        let observed = unsafe { arch::local_apic::publish_observation(madt, mp) }?;
+        arch::serial::line(format_args!(
+            "BNIX_LAPIC_AUTHORITY cpus={} base={:#x} mapped=1 uc=1 nx=1 supervisor=1 alias=0 madt=1 cpu_agreement={} routes=unchanged",
+            observed.cpus, observed.physical, observed.cpus
+        ));
         Ok(())
     }
 }
