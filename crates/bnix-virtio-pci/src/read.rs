@@ -37,6 +37,33 @@ pub trait RequestBus: BarIo {
 
     /// Copy the synchronized payload. An error must leave output unchanged.
     fn copy_payload(&mut self, address: u64, output: &mut [u8]) -> Result<(), Self::Error>;
+
+    /// Optional diagnostic clock for FLUSH only. Values stay in the
+    /// transport's own clock domain and must not influence request admission.
+    fn flush_trace_time(&mut self) -> Option<u64> {
+        None
+    }
+
+    fn report_flush_wait(&mut self, _trace: FlushWaitTrace) {}
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlushWaitResult {
+    Complete,
+    Timeout,
+    RequestError,
+    TransportError,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FlushWaitTrace {
+    pub begin: u64,
+    pub end: Option<u64>,
+    pub polls: u16,
+    pub used_start: u16,
+    pub used_last: Option<u16>,
+    pub status: Option<u8>,
+    pub result: FlushWaitResult,
 }
 
 /// A transport that can stage a two-descriptor FLUSH. It must synchronize
@@ -222,7 +249,7 @@ impl<'a, B: RequestBus> Reader<'a, B> {
             )
             .map_err(Error::Bus)?;
         self.session
-            .notify_and_wait(submission.descriptors[0], status_address)?;
+            .notify_and_wait(submission.descriptors[0], status_address, None)?;
         self.session
             .configuration
             .bus_mut()
@@ -349,7 +376,7 @@ impl<'a, B: WriteBus> Writer<'a, B> {
                 STATUS_PENDING,
             )
             .map_err(Error::Bus)
-            .and_then(|()| session.notify_and_wait(submission.descriptors[0], status));
+            .and_then(|()| session.notify_and_wait(submission.descriptors[0], status, None));
         if result.is_err() {
             session.reset_required = true;
         }
@@ -414,7 +441,13 @@ impl<B: FlushBus> QueueSession<'_, B> {
                 STATUS_PENDING,
             )
             .map_err(Error::Bus)
-            .and_then(|()| self.notify_and_wait(submission.descriptors[0], status));
+            .and_then(|()| {
+                self.trace_flush(
+                    submission.descriptors[0],
+                    status,
+                    submission.next_available_index.wrapping_sub(1),
+                )
+            });
         if result.is_err() {
             self.reset_required = true;
         }
@@ -433,7 +466,42 @@ impl<B: RequestBus> QueueSession<'_, B> {
         result
     }
 
-    fn notify_and_wait(&mut self, head: u16, status_address: u64) -> Result<(), Error<B::Error>> {
+    fn trace_flush(
+        &mut self,
+        head: u16,
+        status_address: u64,
+        used_start: u16,
+    ) -> Result<(), Error<B::Error>> {
+        let Some(begin) = self.configuration.bus_mut().flush_trace_time() else {
+            return self.notify_and_wait(head, status_address, None);
+        };
+        let mut trace = FlushWaitTrace {
+            begin,
+            end: None,
+            polls: 0,
+            used_start,
+            used_last: None,
+            status: None,
+            result: FlushWaitResult::TransportError,
+        };
+        let result = self.notify_and_wait(head, status_address, Some(&mut trace));
+        trace.end = self.configuration.bus_mut().flush_trace_time();
+        trace.result = match &result {
+            Ok(()) => FlushWaitResult::Complete,
+            Err(Error::Timeout) => FlushWaitResult::Timeout,
+            Err(Error::Request(_)) => FlushWaitResult::RequestError,
+            _ => FlushWaitResult::TransportError,
+        };
+        self.configuration.bus_mut().report_flush_wait(trace);
+        result
+    }
+
+    fn notify_and_wait(
+        &mut self,
+        head: u16,
+        status_address: u64,
+        mut trace: Option<&mut FlushWaitTrace>,
+    ) -> Result<(), Error<B::Error>> {
         let notify = self.queue.notification;
         self.configuration
             .bus_mut()
@@ -444,10 +512,16 @@ impl<B: RequestBus> QueueSession<'_, B> {
             )
             .map_err(Error::Bus)?;
 
-        for _ in 0..self.poll_attempts.get() {
+        for poll in 1..=self.poll_attempts.get() {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.polls = poll;
+            }
             self.check_status()?;
             let bus = self.configuration.bus_mut();
             let index = bus.used_index().map_err(Error::Bus)?;
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.used_last = Some(index);
+            }
             let slot = match self.queue.state.next_used_slot(index) {
                 Ok(slot) => slot,
                 Err(QueueError::Empty) => continue,
@@ -458,6 +532,9 @@ impl<B: RequestBus> QueueSession<'_, B> {
                 return Err(Error::Queue(QueueError::UsedHead));
             }
             let status = bus.request_status(status_address).map_err(Error::Bus)?;
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.status = Some(status);
+            }
             self.queue
                 .state
                 .complete(index, used, |_| status)

@@ -1,7 +1,9 @@
 //! One fixed, disjoint DMA32 layout for disposable VirtIO block requests.
 
 use bnix_memory::FRAME_BYTES;
-use bnix_virtio_pci::read::{FlushBus, FlushLayout, Layout, RequestBus, Submission, WriteBus};
+use bnix_virtio_pci::read::{
+    FlushBus, FlushLayout, FlushWaitTrace, Layout, RequestBus, Submission, WriteBus,
+};
 use core::sync::atomic::{Ordering, fence};
 
 use super::{DmaFrame, ReadBus};
@@ -105,6 +107,46 @@ impl<'a> RequestQueue<'a> {
 }
 
 impl RequestBus for ReadBus<'_> {
+    fn flush_trace_time(&mut self) -> Option<u64> {
+        if option_env!("BNIX_VIRTIO_TRACE_FLUSH") != Some("1") {
+            return None;
+        }
+        // SAFETY: CPUID leaf one is validated at kernel boot. RDTSC is
+        // conditional on its advertised feature, and this BSP fixture has
+        // SSE2. LFENCE orders the local observation. These are raw guest
+        // cycles and do not establish an elapsed-time or timeout budget.
+        unsafe {
+            if core::arch::x86_64::__cpuid(1).edx & (1 << 4) == 0 {
+                return None;
+            }
+            let (low, high): (u32, u32);
+            core::arch::asm!(
+                "lfence",
+                "rdtsc",
+                "lfence",
+                out("eax") low,
+                out("edx") high,
+                options(nostack, preserves_flags)
+            );
+            Some(u64::from(high) << 32 | u64::from(low))
+        }
+    }
+
+    fn report_flush_wait(&mut self, trace: FlushWaitTrace) {
+        // Emit only after the request has reached a terminal observation.
+        // No serial output takes place between notification and the wait.
+        crate::arch::serial::line(format_args!(
+            "BNIX_VIRTIO_FLUSH_TIMING begin_tsc={} end_tsc={:?} polls={} used_start={} used_last={:?} status={:?} result={:?}",
+            trace.begin,
+            trace.end,
+            trace.polls,
+            trace.used_start,
+            trace.used_last,
+            trace.status,
+            trace.result
+        ));
+    }
+
     fn publish(
         &mut self,
         submission: &Submission,

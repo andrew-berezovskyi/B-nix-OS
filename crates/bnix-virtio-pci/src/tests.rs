@@ -255,6 +255,8 @@ struct Bus {
     used: u16,
     completion_delay: u8,
     trace: std::vec::Vec<Access>,
+    flush_tick: Option<u64>,
+    flush_reports: std::vec::Vec<crate::read::FlushWaitTrace>,
 }
 
 impl Bus {
@@ -278,6 +280,8 @@ impl Bus {
             used: 0,
             completion_delay: 1,
             trace: std::vec::Vec::new(),
+            flush_tick: None,
+            flush_reports: std::vec::Vec::new(),
         }
     }
 }
@@ -651,6 +655,17 @@ enum RequestBehavior {
 const READ_BUFFERS: [u64; 3] = [0x1_0000_3100, 0x1_0000_3500, 0x1_0000_4500];
 
 impl RequestBus for Bus {
+    fn flush_trace_time(&mut self) -> Option<u64> {
+        let tick = self.flush_tick.as_mut()?;
+        let stamp = *tick;
+        *tick += 25;
+        Some(stamp)
+    }
+
+    fn report_flush_wait(&mut self, trace: crate::read::FlushWaitTrace) {
+        self.flush_reports.push(trace);
+    }
+
     fn publish(
         &mut self,
         submission: &Submission,
@@ -1786,6 +1801,60 @@ fn pci_flush_requires_reset_after_device_or_transport_failure() {
         if behavior == RequestBehavior::WrongHead {
             assert!(!trace.contains(&Access::RequestStatus));
         }
+    }
+}
+
+#[test]
+fn pci_flush_trace_keeps_completion_timeout_and_device_error_distinct() {
+    use crate::read::{FlushWaitResult, FlushWaitTrace};
+    use bnix_virtio_block::Error as BlockError;
+    let attempts = 2.try_into().unwrap();
+    for (behavior, verdict, outcome, used_last, status) in [
+        (
+            RequestBehavior::Good,
+            Ok(()),
+            FlushWaitResult::Complete,
+            Some(1),
+            Some(0),
+        ),
+        (
+            RequestBehavior::Io,
+            Err(ReadError::Request(BlockError::Io)),
+            FlushWaitResult::RequestError,
+            Some(1),
+            Some(1),
+        ),
+        (
+            RequestBehavior::Timeout,
+            Err(ReadError::Timeout),
+            FlushWaitResult::Timeout,
+            Some(0),
+            None,
+        ),
+    ] {
+        let mut bus = Bus::new(0);
+        bus.offered_low = 0x246;
+        bus.behavior = behavior;
+        bus.flush_tick = Some(100);
+        let mut adapter =
+            BlockConfiguration::discover(&block_fixture(24), BARS, bus, attempts).unwrap();
+        let mut flusher = Flusher::start(&mut adapter, flush_layout(), attempts, attempts).unwrap();
+        assert_eq!(flusher.flush(), verdict);
+        if behavior != RequestBehavior::Good {
+            assert_eq!(flusher.flush(), Err(ReadError::ResetRequired));
+        }
+        assert_eq!(
+            adapter.bus_mut().flush_reports,
+            [FlushWaitTrace {
+                begin: 100,
+                end: Some(125),
+                polls: 2,
+                used_start: 0,
+                used_last,
+                status,
+                result: outcome,
+            }]
+        );
     }
 }
 
