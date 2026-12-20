@@ -36,6 +36,63 @@ pub struct Request<'a> {
     pub change: Change<'a>,
 }
 
+/// A path-owned removal selects its target identity from the authorized
+/// namespace. No caller-supplied inode or file-data access is required.
+#[derive(Clone, Copy)]
+pub enum Removal {
+    Unlink,
+    Rmdir,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum GuardedTarget<'a> {
+    Exact {
+        inode: NonZeroU64,
+        change: Change<'a>,
+    },
+    Remove(Removal),
+}
+
+impl<'a> GuardedTarget<'a> {
+    pub(crate) fn change(self) -> Change<'a> {
+        match self {
+            Self::Exact { change, .. } => change,
+            Self::Remove(Removal::Unlink) => Change::Unlink,
+            Self::Remove(Removal::Rmdir) => Change::Rmdir,
+        }
+    }
+
+    fn expected_inode(self) -> Option<NonZeroU64> {
+        match self {
+            Self::Exact { inode, .. } => Some(inode),
+            Self::Remove(_) => None,
+        }
+    }
+}
+
+pub(crate) struct GuardedRequest<'a> {
+    pub volume: [u8; 16],
+    pub generation: NonZeroU64,
+    pub credentials: Credentials,
+    pub name: &'a str,
+    pub target: GuardedTarget<'a>,
+}
+
+impl<'a> From<Request<'a>> for GuardedRequest<'a> {
+    fn from(request: Request<'a>) -> Self {
+        Self {
+            volume: request.volume,
+            generation: request.generation,
+            credentials: request.credentials,
+            name: request.name,
+            target: GuardedTarget::Exact {
+                inode: request.inode,
+                change: request.change,
+            },
+        }
+    }
+}
+
 pub struct Scratch<'a> {
     pub nodes: &'a mut [Node],
     pub jobs: &'a mut [DirectoryJob],
@@ -117,12 +174,12 @@ pub fn apply<D: WritableBlockDevice>(
 ) -> Result<Outcome, Error<D::Error>> {
     apply_guarded(
         device,
-        request,
+        request.into(),
         pinned,
         scratch,
         inventory_budget,
         None,
-        || Ok(()),
+        |_| Ok(()),
     )
 }
 
@@ -131,15 +188,17 @@ pub fn apply<D: WritableBlockDevice>(
 /// exact target validation, before staging or generation advancement.
 pub(crate) fn apply_guarded<D: WritableBlockDevice>(
     device: &mut D,
-    request: Request<'_>,
+    request: GuardedRequest<'_>,
     pinned: &[Extent],
     scratch: Scratch<'_>,
     inventory_budget: u32,
     expected_checkpoint: Option<Checkpoint>,
-    guard: impl FnOnce() -> Result<(), Error<D::Error>>,
+    guard: impl FnOnce(NonZeroU64) -> Result<(), Error<D::Error>>,
 ) -> Result<Outcome, Error<D::Error>> {
+    let change = request.target.change();
+    let expected_inode = request.target.expected_inode();
     directory::validate_name(request.name).map_err(|_| Error::BadName)?;
-    match request.change {
+    match change {
         Change::Rename(name) => directory::validate_name(name).map_err(|_| Error::BadName)?,
         Change::Create { mode } => inode::validate_mode(mode).map_err(Error::Inode)?,
         Change::Mkdir { mode } => volume::validate_mode(mode).map_err(Error::Child)?,
@@ -180,21 +239,21 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
     if entries.owner() != directory.inode {
         return Err(Error::Layout);
     }
-    let creating = matches!(request.change, Change::Create { .. } | Change::Mkdir { .. });
-    let directory_operation = matches!(request.change, Change::Mkdir { .. } | Change::Rmdir);
+    let creating = matches!(change, Change::Create { .. } | Change::Mkdir { .. });
+    let directory_operation = matches!(change, Change::Mkdir { .. } | Change::Rmdir);
     let target = entries.lookup(request.name);
-    if creating {
+    let inode = if creating {
+        let inode = expected_inode.ok_or(Error::Layout)?;
         if target.is_some() {
             return Err(Error::Exists);
         }
-        if request.inode == directory.inode
-            || entries.entries().any(|entry| entry.inode == request.inode)
-        {
-            return Err(Error::InodeInUse(request.inode));
+        if inode == directory.inode || entries.entries().any(|entry| entry.inode == inode) {
+            return Err(Error::InodeInUse(inode));
         }
+        inode
     } else {
         let target = target.ok_or(Error::Missing)?;
-        if target.inode != request.inode {
+        if expected_inode.is_some_and(|inode| target.inode != inode) {
             return Err(Error::Stale);
         }
         let expected = if directory_operation {
@@ -209,18 +268,19 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
                 Error::NotFile
             });
         }
-        match request.change {
+        match change {
             Change::Rename(name) if name == target.name => return Ok(Outcome::Unchanged),
             Change::Rename(name) if entries.lookup(name).is_some() => return Err(Error::Exists),
             _ => {}
         }
-    }
-    guard()?;
+        target.inode
+    };
+    guard(inode)?;
     if checkpoint.generation.get() == u64::MAX {
         return Err(Error::Publish(commit::Error::GenerationExhausted));
     }
 
-    let inserted_name = match request.change {
+    let inserted_name = match change {
         Change::Rename(name) => Some(name),
         Change::Create { .. } | Change::Mkdir { .. } => Some(request.name),
         Change::Unlink | Change::Rmdir => None,
@@ -231,7 +291,7 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
         let later = remaining.skip_while(|entry| entry.name < name);
         let entry = Entry {
             name,
-            inode: request.inode,
+            inode,
             kind: if directory_operation {
                 Kind::Directory
             } else {
@@ -261,7 +321,7 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
                 inode: index_sector,
             },
             inventory_budget,
-            creating.then_some(request.inode),
+            creating.then_some(inode),
         )
         .map(|summary| summary.extent_count)
         .map_err(|error| match error {
@@ -271,18 +331,18 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
     };
     let active_claims = scan(checkpoint, previous, scratch.current_claims)?;
     let previous_claims = scan(previous, checkpoint, scratch.previous_claims)?;
-    if matches!(request.change, Change::Rmdir) {
+    if matches!(change, Change::Rmdir) {
         require_empty_child(
             device,
             geometry,
             directory.inode,
-            request.inode,
+            inode,
             index,
             [index_sector, transfer, leaf_sector],
             inventory_budget,
         )?;
     }
-    let block_count = match request.change {
+    let block_count = match change {
         Change::Rename(_) => 2,
         Change::Unlink | Change::Rmdir => 3,
         Change::Create { .. } | Change::Mkdir { .. } => 4,
@@ -299,7 +359,7 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
         space::Error::NoSpace => Error::Full,
         _ => Error::Space(error),
     })?;
-    let rewrites_index = !matches!(request.change, Change::Rename(_));
+    let rewrites_index = !matches!(change, Change::Rename(_));
     let new_index_lba = if rewrites_index {
         allocated.start + 1
     } else {
@@ -309,16 +369,12 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
     if rewrites_index {
         read(device, index, index_sector)?;
         let old = Index::parse(geometry, index, index_sector).map_err(Error::Index)?;
-        if let Change::Create { mode } | Change::Mkdir { mode } = request.change {
+        if let Change::Create { mode } | Change::Mkdir { mode } = change {
             let new_inode_lba = allocated.start + 2;
-            let earlier = old
-                .entries()
-                .take_while(|entry| entry.inode < request.inode);
-            let later = old
-                .entries()
-                .skip_while(|entry| entry.inode < request.inode);
+            let earlier = old.entries().take_while(|entry| entry.inode < inode);
+            let later = old.entries().skip_while(|entry| entry.inode < inode);
             let entry = inode_index::Entry {
-                inode: request.inode,
+                inode,
                 metadata_lba: new_inode_lba,
             };
             inode_index::encode_entries(
@@ -334,7 +390,7 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
                     new_inode_lba,
                     child::Metadata {
                         directory: RootDirectory {
-                            inode: request.inode,
+                            inode,
                             uid: request.credentials.uid,
                             gid: request.credentials.gid,
                             mode,
@@ -350,7 +406,7 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
                     geometry,
                     new_inode_lba,
                     inode::Metadata {
-                        inode: request.inode,
+                        inode,
                         len_bytes: 0,
                         uid: request.credentials.uid,
                         gid: request.credentials.gid,
@@ -365,7 +421,7 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
             inode_index::encode_entries(
                 geometry,
                 new_index_lba,
-                old.entries().filter(|entry| entry.inode != request.inode),
+                old.entries().filter(|entry| entry.inode != inode),
                 new_index,
             )
             .map_err(Error::Index)?;

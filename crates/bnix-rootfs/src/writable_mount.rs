@@ -17,7 +17,7 @@ use crate::{
     file_write::{self, Outcome},
     inventory,
     mounted::{MountError, MountedVolume, ReadScratch},
-    namespace_edit::{self, Change},
+    namespace_edit::{self, Change, GuardedRequest, GuardedTarget, Removal},
     space::Extent,
     volume_read::{self, Limits, PathScratch, Reader},
 };
@@ -355,6 +355,29 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         )
     }
 
+    /// Remove a shallow regular file or an empty directory by name. The
+    /// authorized current namespace resolves the target inode internally.
+    /// Opening or reading the file is not necessary. A live dependent handle
+    /// prevents removal until it is closed or its owner is retired.
+    pub fn remove_name(
+        &mut self,
+        id: NonZeroU64,
+        name: &str,
+        removal: Removal,
+        pinned: &[Extent],
+        scratch: namespace_edit::Scratch<'_>,
+        inventory_budget: u32,
+    ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+        self.mutate_namespace(
+            id,
+            name,
+            GuardedTarget::Remove(removal),
+            pinned,
+            scratch,
+            inventory_budget,
+        )
+    }
+
     /// Apply one authorized shallow namespace change through the existing
     /// two-barrier publisher. Root directory permission and target identity
     /// must succeed before the mount inspects other processes' live handles.
@@ -367,15 +390,38 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         scratch: namespace_edit::Scratch<'_>,
         inventory_budget: u32,
     ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+        self.mutate_namespace(
+            id,
+            request.name,
+            GuardedTarget::Exact {
+                inode: request.inode,
+                change: request.change,
+            },
+            pinned,
+            scratch,
+            inventory_budget,
+        )
+    }
+
+    fn mutate_namespace(
+        &mut self,
+        id: NonZeroU64,
+        name: &str,
+        target: GuardedTarget<'_>,
+        pinned: &[Extent],
+        scratch: namespace_edit::Scratch<'_>,
+        inventory_budget: u32,
+    ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
         self.check_healthy()?;
+        let change = target.change();
         let process = self.process_index(id)?;
         let credentials = self.processes[process].as_ref().unwrap().credentials;
-        let destination = match request.change {
+        let destination = match change {
             Change::Rename(name) => Some(name),
             _ => None,
         };
-        if directory::validate_name(request.name).is_err()
-            || request.name.len() > MAX_NAME
+        if directory::validate_name(name).is_err()
+            || name.len() > MAX_NAME
             || destination.is_some_and(|name| {
                 directory::validate_name(name).is_err() || name.len() > MAX_NAME
             })
@@ -383,21 +429,23 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
             return Err(Error::InvalidPath);
         }
         let processes = &self.processes;
-        let guard = || {
-            let creating = matches!(request.change, Change::Create { .. } | Change::Mkdir { .. });
-            let removing = matches!(request.change, Change::Unlink | Change::Rmdir);
+        let guard = |inode| {
+            let creating = matches!(change, Change::Create { .. } | Change::Mkdir { .. });
+            let removing = matches!(change, Change::Unlink | Change::Rmdir);
             for handle in processes
                 .iter()
                 .flatten()
                 .flat_map(|process| process.handles.iter().flatten())
             {
-                if creating && handle.inode == request.inode {
-                    return Err(namespace_edit::Error::InodeInUse(request.inode));
+                if creating && handle.inode == inode {
+                    return Err(namespace_edit::Error::InodeInUse(inode));
                 }
-                let same_inode = handle.inode == request.inode;
-                let same_name = handle.name() == request.name;
+                let same_inode = handle.inode == inode;
+                let same_name = handle.name() == name;
                 if same_inode != same_name
-                    || destination.is_some_and(|name| name != request.name && handle.name() == name)
+                    || destination.is_some_and(|destination| {
+                        destination != name && handle.name() == destination
+                    })
                 {
                     return Err(namespace_edit::Error::Stale);
                 }
@@ -409,13 +457,12 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         };
         let result = namespace_edit::apply_guarded(
             self.device,
-            namespace_edit::Request {
+            GuardedRequest {
                 volume: self.checkpoint.volume,
                 generation: self.checkpoint.generation,
                 credentials,
-                name: request.name,
-                inode: request.inode,
-                change: request.change,
+                name,
+                target,
             },
             pinned,
             scratch,
@@ -424,7 +471,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
             guard,
         );
         match result {
-            Ok(namespace_edit::Outcome::Unchanged) if destination == Some(request.name) => {
+            Ok(namespace_edit::Outcome::Unchanged) if destination == Some(name) => {
                 Ok(namespace_edit::Outcome::Unchanged)
             }
             Ok(namespace_edit::Outcome::Committed(commit))
@@ -434,13 +481,13 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
             {
                 // All dependent handles and the destination length were
                 // validated before staging. The in-memory rebind is infallible.
-                if let Some(name) = destination {
+                if let (Some(name), GuardedTarget::Exact { inode, .. }) = (destination, target) {
                     for handle in self
                         .processes
                         .iter_mut()
                         .flatten()
                         .flat_map(|process| process.handles.iter_mut().flatten())
-                        .filter(|handle| handle.inode == request.inode)
+                        .filter(|handle| handle.inode == inode)
                     {
                         handle.name.fill(0);
                         handle.name[..name.len()].copy_from_slice(name.as_bytes());
