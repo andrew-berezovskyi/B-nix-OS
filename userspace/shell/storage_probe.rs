@@ -4,6 +4,8 @@ use bnix_abi::{FIRST_FILE_DESCRIPTOR, file_access, file_create, file_remove, sys
 use bnix_runtime::{WriteError, exit, write_console};
 use core::arch::asm;
 
+mod full_volume;
+
 const REPORT: &str = "/mnt/rootfs/report";
 const RENAMED: &str = "/mnt/rootfs/renamed";
 const CREATED: &str = "/mnt/rootfs/created";
@@ -770,6 +772,23 @@ pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
         return Ok(Some(0));
     }
     match line {
+        b"rw-full-volume" | b"ro-full-volume" => {
+            let writable = line == b"rw-full-volume";
+            if !(if writable {
+                full_volume::writable()
+            } else {
+                full_volume::readonly()
+            }) {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(if writable {
+                b"storage-rw-full-volume-ok\n"
+            } else {
+                b"storage-ro-full-volume-ok\n"
+            })?;
+            Ok(Some(0))
+        }
         b"inventory-ro" => {
             if !exercise_inventory_ro() {
                 write_console(b"storage-probe-failed\n")?;
