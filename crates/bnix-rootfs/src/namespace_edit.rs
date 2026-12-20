@@ -16,6 +16,8 @@ use crate::{
     volume::{self, Root, RootDirectory, child},
 };
 
+pub(crate) mod nested;
+
 #[derive(Clone, Copy)]
 pub enum Change<'a> {
     Rename(&'a str),

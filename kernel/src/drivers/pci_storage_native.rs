@@ -26,6 +26,7 @@ const OWNER: volume::RootDirectory = volume::RootDirectory {
 pub(super) enum Scope {
     General,
     Nested,
+    NestedCreate,
 }
 
 impl Scope {
@@ -33,16 +34,21 @@ impl Scope {
         let tag = match self {
             Self::General => 0x3a,
             Self::Nested => 0x3b,
+            Self::NestedCreate => 0x3c,
         };
         [
             kind, 0, tag, 0xb4, 0x69, 0x6e, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1,
         ]
     }
 
+    pub(super) const fn is_nested(self) -> bool {
+        !matches!(self, Self::General)
+    }
+
     pub(super) const fn budget(self) -> u32 {
         match self {
             Self::General => 2,
-            Self::Nested => 4,
+            Self::Nested | Self::NestedCreate => 4,
         }
     }
 }
@@ -157,8 +163,8 @@ pub(super) fn snapshot(
     if current.volume != scope.guid(3) || previous.volume != scope.guid(3) {
         return Err("native-checkpoint-identity");
     }
-    if scope == Scope::Nested {
-        storage_nested::verify(device, snapshot)?;
+    if scope.is_nested() {
+        storage_nested::verify(device, scope, snapshot)?;
         return Ok(snapshot);
     }
     let generation = current.generation.get();

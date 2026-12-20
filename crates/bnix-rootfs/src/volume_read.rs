@@ -14,8 +14,8 @@ use crate::{
 };
 
 mod path;
-pub(crate) use path::validate_path;
 pub use path::{MAX_PATH_DEPTH, OpenFile, PathRequest, PathScratch};
+pub(crate) use path::{ParentGrant, validate_path};
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error<E> {
