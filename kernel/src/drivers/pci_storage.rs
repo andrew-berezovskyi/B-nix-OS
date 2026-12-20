@@ -417,6 +417,7 @@ pub(crate) unsafe fn run_write_service<T>(
                     | read::WriteProfile::NestedCreate
                     | read::WriteProfile::NestedGeneral
                     | read::WriteProfile::NestedDirectory
+                    | read::WriteProfile::NestedFixedRange
             ) =>
         {
             let native = evidence.native.expect("native publication evidence");

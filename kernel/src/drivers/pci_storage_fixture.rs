@@ -55,6 +55,7 @@ pub(crate) enum WriteProfile {
     NestedCreate,
     NestedGeneral,
     NestedDirectory,
+    NestedFixedRange,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

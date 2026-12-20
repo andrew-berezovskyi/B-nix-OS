@@ -343,18 +343,13 @@ pub(crate) fn create_general_disk(output: &Path, refusal: bool) -> Result<Disk> 
     Disk::create_with_images(output, &original, expected)
 }
 
-// This host-only fixture is independent of the range writer and allocator.
-// Expose it to the ordinary runner only with the distinct enrolled profile.
-#[cfg(test)]
+// The fixture oracle is independent of the range writer and allocator.
 const FIXED_RANGE_TAG: u8 = 0x40;
-#[cfg(test)]
-const FIXED_RANGE_INITIAL_SHA256: &str =
+pub(crate) const FIXED_RANGE_INITIAL_SHA256: &str =
     "b264ab35f770510066550c6885221cb4d5a691667e5f869f4093ec2bd36410f5";
-#[cfg(test)]
-const FIXED_RANGE_PUBLISHED_SHA256: &str =
+pub(crate) const FIXED_RANGE_PUBLISHED_SHA256: &str =
     "c697091c0679cd54513845d27c52c0ad10f870c68f328966f3388b383d9a55cd";
 
-#[cfg(test)]
 fn fixed_range_images() -> Result<(Vec<u8>, Vec<u8>)> {
     let g = geometry(LAST);
     let mut original = initial_image(g, FIXED_RANGE_TAG)?;
@@ -375,6 +370,12 @@ fn fixed_range_images() -> Result<(Vec<u8>, Vec<u8>)> {
     root(&mut committed, g, 18, 17)?;
     checkpoint(&mut committed, g, guid(FIXED_RANGE_TAG, 3), 0, 13, 18)?;
     Ok((original, committed))
+}
+
+pub(crate) fn create_fixed_range_disk(output: &Path, refusal: bool) -> Result<Disk> {
+    let (original, committed) = fixed_range_images()?;
+    let expected = if refusal { original.clone() } else { committed };
+    Disk::create_with_images(output, &original, expected)
 }
 
 #[cfg(test)]
