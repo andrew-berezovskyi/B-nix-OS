@@ -1039,6 +1039,19 @@ const RESTART_STEPS: [RestartStep; 8] = [
     },
 ];
 
+// Generated independently from the versioned on-disk byte specification.
+// These digests supplement the full Rust fixture comparison after every boot.
+const RESTART_DIGESTS: [&str; 8] = [
+    "78438914cb49bf34f752b66494669d2d01ad012a0b4678b78adf6f0910afdb0a",
+    "4f8efec6d77b9e34867d5fdbfe936d774a7381660630c0ab09ed188d80d1d4d5",
+    "aed47bd4c308d4e829967e78b66a42e0af41c8b59edf61a9cb99182af4a23871",
+    "91b8a682ea0571c0c9a0016a3f6f3e970d793b76ef66506d3992d3109259633a",
+    "9b169321680aa49a5732ae1477104b8681cb55175a831358f876e04c6eb34157",
+    "41668c471de228fb50b96e6124f62cf5f2852a59a258aca332184806adf22d5f",
+    "b47e8b0079399b5320bae5c5c6bdeaf8099426199e5fe87bb1e1d1adf4da044e",
+    "4b6f498b823752e06fbdcf805d05679cfb73d17a218f672051ad613723739e4f",
+];
+
 /// Start a fresh ordinary native owner after every acknowledged publication.
 pub(crate) fn storage_native_restarts() -> Result {
     let output = std::path::PathBuf::from("target/bnix/storage-native-restarts");
@@ -1056,6 +1069,14 @@ pub(crate) fn storage_native_restarts() -> Result {
     )?;
     for cpu in ["qemu64", "max"] {
         let (disk, history) = super::virtio_namespace::native_service::restart_disk(&output)?;
+        if history.len() != RESTART_STEPS.len()
+            || !crate::matches_hash(
+                disk.path(),
+                "716f42d060f3ded8518602e7ba530fe74eddd256aa65d5395b0da0b6d60994df",
+            )?
+        {
+            return Err("native restart initial image or phase count differs".into());
+        }
         for (index, expected) in history.iter().enumerate() {
             let step = index + 1;
             native_restart_stage(&commit, &output, &disk, expected, cpu, step, false)?;
@@ -1168,7 +1189,13 @@ fn native_restart_stage(
         },
     );
     verify_guest_media(boot, disk.verify_image(expected))?;
-    println!("PASS {id} exact native generation {generation} media");
+    let digest = RESTART_DIGESTS[step - 1];
+    if !crate::matches_hash(disk.path(), digest)? {
+        return Err(
+            format!("native generation {generation} independent image hash differs").into(),
+        );
+    }
+    println!("PASS {id} exact native generation {generation} media sha256={digest}");
     Ok(())
 }
 
