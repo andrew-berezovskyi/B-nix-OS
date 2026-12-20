@@ -89,6 +89,11 @@ pub(crate) struct StorageWritable<'configuration, 'dma> {
 }
 
 impl StorageWritable<'_, '_> {
+    /// Exact volume identity already verified by the admission path.
+    pub(crate) fn volume_id(&self) -> [u8; 16] {
+        guid(3)
+    }
+
     fn begin(&mut self, event: Mutation) -> Result<(), DeviceError> {
         if self.poisoned
             || self.initial != Snapshot::Initial
@@ -247,7 +252,7 @@ fn validate(device: &mut impl BlockDevice) -> Result<Snapshot, &'static str> {
             return Err("volume-summary");
         }
     }
-    // Verify the selected file identity and complete expected content before
+    // Verify the selected file name and complete expected content before
     // admitting an operation or acknowledging its durable publication.
     let mut root = [0; BYTES];
     let mut reader = Reader::open(device, guid(3), &mut root).map_err(|_| "file-volume")?;
