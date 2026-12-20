@@ -10,6 +10,8 @@ const CREATED: &str = "/mnt/rootfs/created";
 const FOLDER: &str = "/mnt/rootfs/folder";
 const WORK: &str = "/mnt/rootfs/work";
 const TRASH: &str = "/mnt/rootfs/trash";
+const NESTED: &str = "/mnt/rootfs/docs/notes/report";
+const SIBLING: &str = "/mnt/rootfs/sibling";
 const MOTD: &str = "/etc/motd";
 const SLOTS: u64 = 8;
 
@@ -465,6 +467,75 @@ fn native_restart_read(step: u8) -> bool {
         && remove(present, file_remove::UNLINK) == -30
 }
 
+fn sibling_preserved() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let mut bytes = [0; 5];
+    open(SIBLING) == first as i64
+        && read(first, &mut bytes) == 5
+        && &bytes == b"guard"
+        && close(first) == 0
+}
+
+fn exercise_nested() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let peer = first + 1;
+    let mut before = [0; 6];
+    let mut after = [0; 6];
+    let mut observed = [0; 6];
+    open("/mnt/rootfs/docs") == -21
+        && open("/mnt/rootfs/docs/notes/missing") == -2
+        && open_access(NESTED, file_access::READ_WRITE) == first as i64
+        && open(NESTED) == peer as i64
+        && seek(first, 510, 0) == 510
+        && read(first, &mut before) == 6
+        && payload_matches(&before, 510)
+        && seek(first, 510, 0) == 510
+        && seek(peer, 510, 0) == 510
+        && write(peer, b"nested") == -9
+        && rename(first, RENAMED) == -95
+        && seek(first, 0, 1) == 510
+        && write(first, b"nested") == 6
+        && seek(first, 0, 1) == 516
+        && seek(first, 510, 0) == 510
+        && read(first, &mut after) == 6
+        && &after == b"nested"
+        && read(peer, &mut observed) == 6
+        && &observed == b"nested"
+        && close(first) == 0
+        && close(peer) == 0
+        && sibling_preserved()
+}
+
+fn exercise_nested_refusal() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let mut bytes = [0; 256];
+    if open(NESTED) != first as i64 {
+        return false;
+    }
+    for offset in [0, 256, 512] {
+        let count = core::cmp::min(256, 600 - offset);
+        if read(first, &mut bytes[..count]) != count as i64 {
+            return false;
+        }
+        if bytes[..count].iter().enumerate().any(|(index, &byte)| {
+            let position = offset + index;
+            let expected = if (510..516).contains(&position) {
+                b"nested"[position - 510]
+            } else {
+                (position as u8).wrapping_mul(17).wrapping_add(0x42)
+            };
+            byte != expected
+        }) {
+            return false;
+        }
+    }
+    read(first, &mut bytes) == 0
+        && close(first) == 0
+        && sibling_preserved()
+        && open_access(NESTED, file_access::READ_WRITE) == -30
+        && remove(NESTED, file_remove::UNLINK) == -30
+}
+
 pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
     if let Some((writable, step)) = line
         .strip_prefix(b"rw-step ")
@@ -494,6 +565,23 @@ pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
         return Ok(Some(0));
     }
     match line {
+        b"rw-nested" | b"rw-nested-refused" => {
+            let writable = line == b"rw-nested";
+            if !(if writable {
+                exercise_nested()
+            } else {
+                exercise_nested_refusal()
+            }) {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(if writable {
+                b"storage-rw-nested-ok\n"
+            } else {
+                b"storage-rw-nested-refused-ok\n"
+            })?;
+            Ok(Some(0))
+        }
         b"rw-native" | b"rw-native-refused" => {
             let writable = line == b"rw-native";
             if !(if writable {

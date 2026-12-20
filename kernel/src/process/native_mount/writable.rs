@@ -23,6 +23,14 @@ use super::{
 const EMPTY: Extent = Extent { start: 0, end: 0 };
 const PAYLOAD_LIMIT: usize = 128 * SECTOR;
 const CROSS_DEVICE: i64 = -18;
+const UNSUPPORTED: i64 = -95;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteMode {
+    Scoped,
+    Native,
+    Nested,
+}
 
 struct FilesystemBuffers {
     nodes: Vec<inventory::Node>,
@@ -162,7 +170,7 @@ struct Backend<'device, D: WritableBlockDevice> {
     lookup: LookupBuffers,
     buffers: FilesystemBuffers,
     payload: Vec<u8>,
-    native: bool,
+    mode: WriteMode,
 }
 
 impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
@@ -178,9 +186,13 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
             OpenAccess::WriteOnly => Access::WriteOnly,
             OpenAccess::ReadWrite => Access::ReadWrite,
         };
-        self.volume
-            .open(id, path, access, self.lookup.scratch())
-            .map_err(mount_error)
+        let result = if self.mode == WriteMode::Nested {
+            self.volume
+                .open_path(id, path, access, self.lookup.scratch())
+        } else {
+            self.volume.open(id, path, access, self.lookup.scratch())
+        };
+        result.map_err(mount_error)
     }
     fn read(&mut self, id: NonZeroU64, descriptor: usize, output: &mut [u8]) -> Result<usize, i64> {
         self.volume
@@ -211,21 +223,36 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
             inventory_budget: 8,
             transfer: NonZeroU32::MIN,
         };
-        let result = if self.native {
-            self.volume
-                .write_streaming(id, descriptor, input, self.buffers.streaming(), options)
-        } else {
-            self.volume.write(
+        let result = match self.mode {
+            WriteMode::Nested => self.volume.write_streaming_path(
+                id,
+                descriptor,
+                input,
+                self.lookup.scratch(),
+                self.buffers.streaming(),
+                options,
+            ),
+            WriteMode::Native => self.volume.write_streaming(
+                id,
+                descriptor,
+                input,
+                self.buffers.streaming(),
+                options,
+            ),
+            WriteMode::Scoped => self.volume.write(
                 id,
                 descriptor,
                 input,
                 self.buffers.buffered(&mut self.payload),
                 options,
-            )
+            ),
         };
         result.map_err(mount_error)
     }
     fn rename(&mut self, id: NonZeroU64, descriptor: usize, destination: &str) -> Result<(), i64> {
+        if self.mode == WriteMode::Nested {
+            return Err(UNSUPPORTED);
+        }
         // The scheduler has already captured one canonical absolute path and
         // validated the issuing owner's persistent descriptor. RootFS exposes
         // only its shallow directory, and never renames into the boot archive.
@@ -236,6 +263,9 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
             .map_err(mount_error)
     }
     fn remove_entry(&mut self, id: NonZeroU64, path: &str, kind: RemoveKind) -> Result<(), i64> {
+        if self.mode == WriteMode::Nested {
+            return Err(UNSUPPORTED);
+        }
         let removal = match kind {
             RemoveKind::Unlink => namespace_edit::Removal::Unlink,
             RemoveKind::Rmdir => namespace_edit::Removal::Rmdir,
@@ -253,6 +283,9 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
         kind: CreateKind,
         mode: u16,
     ) -> Result<(), i64> {
+        if self.mode == WriteMode::Nested {
+            return Err(UNSUPPORTED);
+        }
         let creation = match kind {
             CreateKind::File => namespace_edit::Creation::File { mode },
             CreateKind::Directory => namespace_edit::Creation::Directory { mode },
@@ -325,9 +358,9 @@ pub(crate) fn boot<'kernel, D: WritableBlockDevice>(
     archive: &Archive<'kernel>,
     device: &mut D,
     volume_id: [u8; 16],
-    native: bool,
+    mode: WriteMode,
 ) -> Result<(), elf::LoadError> {
-    let mut backend = prepare_backend(device, volume_id, native)?;
+    let mut backend = prepare_backend(device, volume_id, mode)?;
     boot_backend(tables, frames, executable, archive, &mut backend[0], true)
 }
 
@@ -338,8 +371,9 @@ pub(crate) fn boot<'kernel, D: WritableBlockDevice>(
 fn prepare_backend<'device, D: WritableBlockDevice>(
     device: &'device mut D,
     volume_id: [u8; 16],
-    native: bool,
+    mode: WriteMode,
 ) -> Result<Vec<Backend<'device, D>>, elf::LoadError> {
+    let native = mode != WriteMode::Scoped;
     let mut buffers = FilesystemBuffers::new(native)?;
     let volume = WritableMount::mount(device, volume_id, &mut [0; SECTOR], buffers.inventory(), 8)
         .map_err(|_| Error::Control("writable RootFS mount validation failed"))?;
@@ -357,7 +391,7 @@ fn prepare_backend<'device, D: WritableBlockDevice>(
         lookup: LookupBuffers::new(),
         buffers,
         payload,
-        native,
+        mode,
     });
     Ok(backend)
 }

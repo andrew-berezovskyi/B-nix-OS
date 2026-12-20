@@ -135,9 +135,16 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
                         &multiprocessor,
                         |device, tables, frames| {
                             let identity = device.volume_id();
-                            let native = device.native_profile();
+                            use process::native_mount::WriteMode;
+                            let mode = if device.nested_profile() {
+                                WriteMode::Nested
+                            } else if device.native_profile() {
+                                WriteMode::Native
+                            } else {
+                                WriteMode::Scoped
+                            };
                             let result = process::native_mount::boot_writable(
-                                tables, frames, init, &archive, device, identity, native,
+                                tables, frames, init, &archive, device, identity, mode,
                             );
                             if let Err(error) = &result {
                                 arch::serial::line(format_args!(

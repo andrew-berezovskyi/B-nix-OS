@@ -446,4 +446,4 @@ fn boot_backend<'kernel, M: MountBackend>(
 }
 
 #[cfg(feature = "storage-write-service")]
-pub(crate) use writable::boot as boot_writable;
+pub(crate) use writable::{WriteMode, boot as boot_writable};
