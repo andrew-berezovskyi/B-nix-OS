@@ -215,18 +215,19 @@ impl<'a> Root<'a> {
         )
     }
 
-    /// Relocate one directory leaf and one global index page without changing
-    /// the order or ownership of any other metadata extent. Both newly allocated
-    /// pages must remain outside the retained inventories.
+    /// Relocate one directory leaf and replace one index page with one or two
+    /// consecutive pages, preserving other logical metadata extents. All new
+    /// pages must already be reserved outside both retained inventories.
     pub(crate) fn encode_replaced_namespace_pages(
         &self,
         geometry: Geometry,
         root_lba: u64,
         directory: PageReplacement,
         index: PageReplacement,
+        index_pages: u64,
         output: &mut [u8],
     ) -> Result<(), Error> {
-        if directory.new_page == index.new_page
+        if !(1..=2).contains(&index_pages)
             || !self
                 .directory_extents()
                 .any(|extent| (extent.start..extent.end).contains(&directory.old_page))
@@ -236,12 +237,25 @@ impl<'a> Root<'a> {
         {
             return Err(Error::Extent);
         }
-        for replacement in [directory, index] {
-            if replacement.new_page.checked_add(1).is_none()
-                || self
-                    .directory_extents()
-                    .chain(self.index_extents())
-                    .any(|extent| (extent.start..extent.end).contains(&replacement.new_page))
+        let directory_extent = Extent {
+            start: directory.new_page,
+            end: directory.new_page.checked_add(1).ok_or(Error::Extent)?,
+        };
+        let index_extent = Extent {
+            start: index.new_page,
+            end: index
+                .new_page
+                .checked_add(index_pages)
+                .ok_or(Error::Extent)?,
+        };
+        if directory_extent.start < index_extent.end && index_extent.start < directory_extent.end {
+            return Err(Error::Extent);
+        }
+        for replacement in [directory_extent, index_extent] {
+            if self
+                .directory_extents()
+                .chain(self.index_extents())
+                .any(|extent| replacement.start < extent.end && extent.start < replacement.end)
             {
                 return Err(Error::Extent);
             }
@@ -249,9 +263,11 @@ impl<'a> Root<'a> {
         let leaves = self
             .directory_extents()
             .flat_map(|extent| split_page(extent, directory).into_iter().flatten());
-        let indices = self
-            .index_extents()
-            .flat_map(|extent| split_page(extent, index).into_iter().flatten());
+        let indices = self.index_extents().flat_map(|extent| {
+            split_page_extent(extent, index.old_page, index_extent)
+                .into_iter()
+                .flatten()
+        });
         encode_extents(geometry, root_lba, self.directory, leaves, indices, output)
     }
 
@@ -335,7 +351,17 @@ impl<'a> Root<'a> {
 // The caller validates the replacement page's non-overflowing end and the
 // original descriptor extents. Preserve prefix/suffix logical ordering.
 fn split_page(extent: Extent, replacement: PageReplacement) -> [Option<Extent>; 3] {
-    let PageReplacement { old_page, new_page } = replacement;
+    split_page_extent(
+        extent,
+        replacement.old_page,
+        Extent {
+            start: replacement.new_page,
+            end: replacement.new_page + 1,
+        },
+    )
+}
+
+fn split_page_extent(extent: Extent, old_page: u64, replacement: Extent) -> [Option<Extent>; 3] {
     if !(extent.start..extent.end).contains(&old_page) {
         return [Some(extent), None, None];
     }
@@ -344,10 +370,7 @@ fn split_page(extent: Extent, replacement: PageReplacement) -> [Option<Extent>; 
             start: extent.start,
             end: old_page,
         }),
-        Some(Extent {
-            start: new_page,
-            end: new_page + 1,
-        }),
+        Some(replacement),
         (old_page + 1 < extent.end).then_some(Extent {
             start: old_page + 1,
             end: extent.end,

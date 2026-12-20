@@ -46,7 +46,7 @@ pub(crate) fn encode_entries(
     sector: &mut [u8],
 ) -> Result<(), Error> {
     validate_sector(geometry, location, sector.len())?;
-    let capacity = (sector.len() - HEADER - CHECKSUM) / RECORD;
+    let capacity = entry_capacity(sector.len());
     if entries.size_hint().0 > capacity {
         return Err(Error::Full);
     }
@@ -147,6 +147,11 @@ impl<'a> Index<'a> {
         None
     }
 
+    /// Whether a validated page needs an additional page for one insertion.
+    pub(crate) fn is_full(&self, geometry: Geometry) -> bool {
+        self.records.len() / RECORD == entry_capacity(geometry.block_bytes() as usize)
+    }
+
     pub fn entries(&self) -> impl ExactSizeIterator<Item = Entry> + Clone + '_ {
         self.records.chunks_exact(RECORD).map(|record| Entry {
             inode: NonZeroU64::new(read_u64(&record[..8])).expect("validated inode identity"),
@@ -161,6 +166,10 @@ impl<'a> Index<'a> {
             NonZeroU64::new(read_u64(&self.records[last..last + 8]))?,
         ))
     }
+}
+
+fn entry_capacity(sector_bytes: usize) -> usize {
+    (sector_bytes - HEADER - CHECKSUM) / RECORD
 }
 
 fn read_u64(bytes: &[u8]) -> u64 {
