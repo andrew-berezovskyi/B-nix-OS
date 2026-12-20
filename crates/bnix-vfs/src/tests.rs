@@ -116,3 +116,62 @@ fn backend_failures_preserve_offset_and_short_reads_advance_by_actual_bytes() {
     assert_eq!(output, [7, 2]);
     assert_eq!(table.seek(short, Seek::Current(0)), Ok(1));
 }
+
+#[test]
+fn owner_backend_serves_independent_nonborrowing_handles_and_refuses_stale_length() {
+    struct Backend {
+        epoch: u8,
+        data_reads: usize,
+    }
+    impl ReadBackend<u8> for Backend {
+        type Error = &'static str;
+        fn length(&mut self, handle: &mut u8) -> Result<u64, Self::Error> {
+            if *handle != self.epoch {
+                return Err("stale snapshot");
+            }
+            Ok(2)
+        }
+        fn read_at(
+            &mut self,
+            _: &mut u8,
+            offset: u64,
+            output: &mut [u8],
+        ) -> Result<usize, Self::Error> {
+            self.data_reads += 1;
+            output.copy_from_slice(&b"AB"[offset as usize..offset as usize + output.len()]);
+            Ok(output.len())
+        }
+    }
+
+    let mut owner = Backend {
+        epoch: 1,
+        data_reads: 0,
+    };
+    let mut first = Descriptors::<u8, 1>::new();
+    let mut peer = Descriptors::<u8, 1>::new();
+    assert_eq!(first.insert(1), Ok(0));
+    assert_eq!(peer.insert(1), Ok(0));
+    assert_eq!(first.seek_with(0, Seek::Absolute(1), &mut owner), Ok(1));
+    let mut bytes = [0; 2];
+    assert_eq!(first.read_with(0, &mut bytes, &mut owner), Ok(1));
+    assert_eq!(bytes, *b"B\0");
+    assert_eq!(peer.seek_with(0, Seek::Current(0), &mut owner), Ok(0));
+    assert_eq!(first.close(0), Some(1));
+    assert_eq!(
+        first.read_with(0, &mut bytes, &mut owner),
+        Err(Error::InvalidDescriptor)
+    );
+    assert_eq!(peer.read_with(0, &mut bytes, &mut owner), Ok(2));
+    assert_eq!(bytes, *b"AB");
+    owner.epoch = 2;
+    assert_eq!(
+        peer.read_with(0, &mut bytes, &mut owner),
+        Err(Error::Filesystem("stale snapshot"))
+    );
+    assert_eq!(
+        peer.seek_with(0, Seek::End(0), &mut owner),
+        Err(Error::Filesystem("stale snapshot"))
+    );
+    assert_eq!(peer.seek_with(0, Seek::Current(0), &mut owner), Ok(2));
+    assert_eq!(owner.data_reads, 2);
+}

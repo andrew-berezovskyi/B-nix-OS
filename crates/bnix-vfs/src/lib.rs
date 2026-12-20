@@ -17,6 +17,41 @@ pub trait ReadFile {
     fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, Self::Error>;
 }
 
+/// One filesystem owner may serve handles from multiple descriptor tables.
+/// Each operation borrows the owner for its duration. Stored handles carry
+/// no independent mutable reference to the mounted backend.
+pub trait ReadBackend<F> {
+    type Error;
+
+    fn length(&mut self, file: &mut F) -> Result<u64, Self::Error>;
+    /// Discard output on an error, including an error after a partial read.
+    fn read_at(
+        &mut self,
+        file: &mut F,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<usize, Self::Error>;
+}
+
+struct Direct;
+
+impl<F: ReadFile> ReadBackend<F> for Direct {
+    type Error = F::Error;
+
+    fn length(&mut self, file: &mut F) -> Result<u64, Self::Error> {
+        file.length()
+    }
+
+    fn read_at(
+        &mut self,
+        file: &mut F,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<usize, Self::Error> {
+        file.read_at(offset, output)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Seek {
     Absolute(u64),
@@ -72,11 +107,27 @@ impl<F: ReadFile, const CAPACITY: usize> Descriptors<F, CAPACITY> {
     /// Discard `output` on every error. A backend may have written a prefix
     /// before returning an error or an invalid transfer count.
     pub fn read(&mut self, descriptor: usize, output: &mut [u8]) -> Result<usize, Error<F::Error>> {
-        let entry = self.entry(descriptor)?;
+        self.read_with(descriptor, output, &mut Direct)
+    }
+
+    pub fn seek(&mut self, descriptor: usize, seek: Seek) -> Result<u64, Error<F::Error>> {
+        self.seek_with(descriptor, seek, &mut Direct)
+    }
+}
+
+impl<F, const CAPACITY: usize> Descriptors<F, CAPACITY> {
+    /// Discard output on all errors. Only a valid transfer advances the cursor.
+    pub fn read_with<B: ReadBackend<F>>(
+        &mut self,
+        descriptor: usize,
+        output: &mut [u8],
+        backend: &mut B,
+    ) -> Result<usize, Error<B::Error>> {
+        let entry = self.entry(descriptor).ok_or(Error::InvalidDescriptor)?;
         if output.is_empty() {
             return Ok(0);
         }
-        let length = entry.file.length().map_err(Error::Filesystem)?;
+        let length = backend.length(&mut entry.file).map_err(Error::Filesystem)?;
         let remaining = length.saturating_sub(entry.offset);
         let count = output
             .len()
@@ -84,9 +135,8 @@ impl<F: ReadFile, const CAPACITY: usize> Descriptors<F, CAPACITY> {
         if count == 0 {
             return Ok(0);
         }
-        let transferred = entry
-            .file
-            .read_at(entry.offset, &mut output[..count])
+        let transferred = backend
+            .read_at(&mut entry.file, entry.offset, &mut output[..count])
             .map_err(Error::Filesystem)?;
         if transferred > count {
             return Err(Error::InvalidTransfer);
@@ -96,14 +146,18 @@ impl<F: ReadFile, const CAPACITY: usize> Descriptors<F, CAPACITY> {
         Ok(transferred)
     }
 
-    pub fn seek(&mut self, descriptor: usize, seek: Seek) -> Result<u64, Error<F::Error>> {
-        let entry = self.entry(descriptor)?;
+    pub fn seek_with<B: ReadBackend<F>>(
+        &mut self,
+        descriptor: usize,
+        seek: Seek,
+        backend: &mut B,
+    ) -> Result<u64, Error<B::Error>> {
+        let entry = self.entry(descriptor).ok_or(Error::InvalidDescriptor)?;
         let offset = match seek {
             Seek::Absolute(offset) => Some(offset),
             Seek::Current(delta) => entry.offset.checked_add_signed(delta),
-            Seek::End(delta) => entry
-                .file
-                .length()
+            Seek::End(delta) => backend
+                .length(&mut entry.file)
                 .map_err(Error::Filesystem)?
                 .checked_add_signed(delta),
         }
@@ -112,11 +166,8 @@ impl<F: ReadFile, const CAPACITY: usize> Descriptors<F, CAPACITY> {
         Ok(offset)
     }
 
-    fn entry(&mut self, descriptor: usize) -> Result<&mut OpenFile<F>, Error<F::Error>> {
-        self.open
-            .get_mut(descriptor)
-            .and_then(Option::as_mut)
-            .ok_or(Error::InvalidDescriptor)
+    fn entry(&mut self, descriptor: usize) -> Option<&mut OpenFile<F>> {
+        self.open.get_mut(descriptor).and_then(Option::as_mut)
     }
 }
 
