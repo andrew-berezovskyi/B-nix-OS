@@ -645,6 +645,10 @@ fn stock_shell_refusal() -> Result {
         (UNKNOWN, b"exit 23\r"),
     ];
     let byte_count = INPUT.iter().map(|(_, bytes)| bytes.len()).sum();
+    let expected_refusals = INPUT
+        .iter()
+        .filter(|(required, _)| *required == UNKNOWN)
+        .count();
     for cpu in ["qemu64", "max"] {
         let id = format!("stock-storage-probe-refusal-{cpu}");
         let vars = copy_vars(&output, &id)?;
@@ -657,7 +661,7 @@ fn stock_shell_refusal() -> Result {
                 super::native_topology_verdict(log, 1)?;
                 ap_timer_verdict(log, 1, true)?;
                 frozen_tables_verdict(log, INIT_STARTED)?;
-                if log.lines().filter(|&line| line == UNKNOWN).count() != 25
+                if log.lines().filter(|&line| line == UNKNOWN).count() != expected_refusals
                     || log.contains("storage-fd-fault-ready")
                     || log.contains("storage-fd-fresh-ok")
                     || log.contains("storage-rw-write-ok")
