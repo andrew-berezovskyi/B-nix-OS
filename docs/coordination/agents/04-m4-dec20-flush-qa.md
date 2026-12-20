@@ -235,3 +235,23 @@ Durable evidence is under the Windows QA worktree `target/qa/50559e4-evidence/`,
 - Extended state: `b5dc36cc15a0fd5c20e6d49a157af7af50aa028e2aa1dbfb996991ca8d491903`
 - Supervision: `3a24b110c71e4564615d80f9a63d12d68a19f533e4ab5a03cc680fff480a5e8e`
 - Production: `3b74394a7eba0a7eb993ddf7735d6421466be9c4377bfbda60025084159ac893`
+
+## High memory, clean-source reproduction and hardware ownership review
+
+Additional independent checks of exact `50559e4315f1530cde833fd4239f56a54393a7ec` used the same verified Git archive. `cargo xtask test --suite memory-high` exited zero. A real 6144 MiB QEMU guest returned status 33 in 4.10 seconds and emitted `BNIX_PMM_HIGH phys=0x100001000 readback=0xface4badf00dcafe`. This is a physical frame above the 4 GiB boundary with checked readback. The exact memory-profile ISO SHA-256 is `7e7eae733306028cf5c2f9a49ec8ea08bb1c6d2553a9d9bedcf439a7db119172`.
+
+Two fresh independent ext4 source archives, one inside a directory named `second source`, each passed the three-workspace offline lock verifier and `cargo xtask image`. Each used a separate Cargo target and verified pinned boot assets. All three output comparisons with `cmp` passed, with these identical SHA-256 digests:
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Ordinary ISO | `af5330f1abd640472b0e23bd1abf8ae63f521080d3bcf9fa03a914832c88dedf` |
+| Initramfs | `7b21e0d81e2958bbcf7370618e015685b6e035e88a8d8a6c4e8c4f605f42c311` |
+| Kernel ELF | `b7bb6d6b2a48ed6243972a5fad3ce592f1566e2227cd6eb09f434e0386bad708` |
+
+Both complete artifact sets, build logs and manifests are preserved under the Windows QA worktree `target/qa/50559e4-hardware-evidence/{first,second}/`. The memory suite's actual output directory is `target/bnix/memory`, and its exact serial/QEMU logs are preserved under the same evidence root.
+
+Using a read-only copy of the kernel specialist's inspected `no-pat.py` test harness in the independent first build directory, two actual QEMU guests with `qemu64,-pat` and 1 or 2 vCPUs passed the ordered ordinary shell verdict. Both reported `BNIX_LAPIC_MAPPING_UNAVAILABLE xAPIC, MSR or PAT unavailable` and `BNIX_LAPIC_AUTHORITY_UNAVAILABLE MADT and hardware xAPIC mapping disagree`. Neither emitted successful LAPIC authority. The ordinary AP registration, CLI, child exit 23, frame restoration and boot verdict completed. The host intentionally stopped each successful guest. The copied harness and exact transcripts are preserved in the hardware evidence directory.
+
+Independent K-429 review confirmed disjoint owner, generation and phase fields, exact atomic claim and retirement, release/acquire publication and duplicate or wrong-owner rejection. The BSP publishes only static dense CPU slots. An AP must match its current hardware ID, loaded registered GDT, TSS selector and guarded RSP0 before writing its private scratch. Registration verifies unchanged STAR, LSTAR, FMASK and EFER after installing KERNEL_GS_BASE. Ordinary user entry remains BSP-only.
+
+K-430 checks CPUID APIC, MSR and PAT before relevant MSR reads, then exact enabled classic xAPIC mode, physical address and width, strong UC PAT slot 3, whole-page memory-map exclusion and existing direct/virtual mapping absence. The permanent leaf is supervisor RW/NX/UC. Framebuffer pages must be explicitly type 7 and scoped MMIO policy excludes the permanent hardware page, so these mapping paths cannot introduce a second alias. Firmware observation requires the final masked kernel root, strict MADT candidate, exact CPU set and hardware base agreement from every registered CPU. The ordinary path issues no LAPIC MMIO register accesses and grants no interrupt routing. No blocker was found in this scope. Existing boot topology requires classic xAPIC. An unsupported x2APIC boot is outside the verified no-PAT fallback. General AP timers, user scheduling and interrupt routing remain open.
