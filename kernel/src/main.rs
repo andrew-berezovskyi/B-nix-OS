@@ -119,9 +119,15 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
                     &multiprocessor,
                     boot_inventory.as_ref(),
                     |volume, tables, frames| {
-                        Ok(process::native_mount::boot(
-                            tables, frames, init, &archive, volume,
-                        ))
+                        let result =
+                            process::native_mount::boot(tables, frames, init, &archive, volume);
+                        if let Err(error) = &result {
+                            arch::serial::line(format_args!(
+                                "BNIX_STORAGE_NATIVE_BOOT_FAILURE {error:?}"
+                            ));
+                            return Err("native-readonly-boot");
+                        }
+                        Ok(result)
                     },
                 )
             }

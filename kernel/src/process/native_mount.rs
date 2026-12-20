@@ -412,13 +412,36 @@ fn boot_backend<'kernel, M: MountBackend>(
         totals: Totals::default(),
     };
     super::boot_init_inner(tables, frames, executable, archive, Some(&mut service))?;
-    if service.volume.requires_recovery()
-        || service.owners.iter().any(Option::is_some)
-        || service.totals.registered != service.totals.retired
-    {
+    let recovery_required = service.volume.requires_recovery();
+    let live_owners = service.owners.iter().flatten().count();
+    let live_descriptors = service
+        .owners
+        .iter()
+        .flatten()
+        .map(|owner| owner.handles.iter().flatten().count())
+        .sum::<usize>();
+    let totals = &service.totals;
+    let owners_remain = live_owners != 0 || totals.registered != totals.retired;
+    if recovery_required || owners_remain {
+        crate::arch::serial::line(format_args!(
+            "BNIX_STORAGE_NATIVE_EXIT_FAILURE recovery_required={} owners={} retired={} live_owners={} live_descriptors={} retired_open={}",
+            u8::from(recovery_required),
+            totals.registered,
+            totals.retired,
+            live_owners,
+            live_descriptors,
+            totals.retired_open_handles,
+        ));
+    }
+    if owners_remain {
         return Err(Error::Control("native file owners remained after normal init exit").into());
     }
-    let totals = &service.totals;
+    if recovery_required {
+        return Err(Error::Control(
+            "native mounted volume requires recovery after normal init exit",
+        )
+        .into());
+    }
     if writable {
         crate::arch::serial::line(format_args!(
             "BNIX_STORAGE_NATIVE_WRITE_FILES owners={} retired={} archive_opens={} persistent_opens={} persistent_read_bytes={} persistent_written_bytes={} retired_open={} descriptors=0",

@@ -74,6 +74,8 @@ struct Refusal {
 /// is inferred from PCI IDs: the explicit build profile and external Q35
 /// runner reserve the root port and forbid physical devices, IOMMU remapping,
 /// sibling insertion, removal and reconfiguration for this complete lifetime.
+/// Refusal before the callback permits archive boot. Any callback failure is
+/// terminal after the scoped device has been released; init must not run twice.
 ///
 /// # Safety
 /// The caller must use only the explicitly authorized synthetic runner and
@@ -265,24 +267,17 @@ pub(crate) unsafe fn run_service<T>(
             ));
             Some(value)
         }
+        Err(reason) if started => {
+            serial::line(format_args!(
+                "BNIX_STORAGE_SERVICE outcome=failed reason={reason} callback_started=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+            ));
+            panic!("native storage callback failed: {reason}");
+        }
         Err("not-readonly") => {
             serial::line(format_args!(
                 "BNIX_STORAGE_SERVICE outcome=refused reason=not-readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
             ));
             None
-        }
-        Err(reason)
-            if started
-                && matches!(
-                    profile,
-                    read::ReadProfile::NativeReopen
-                        | read::ReadProfile::NestedReopen
-                        | read::ReadProfile::NestedCreateReopen
-                        | read::ReadProfile::NestedGeneralReopen
-                        | read::ReadProfile::NestedDirectoryReopen
-                ) =>
-        {
-            panic!("native storage reopen callback failed: {reason}");
         }
         Err(reason) => {
             serial::line(format_args!(
