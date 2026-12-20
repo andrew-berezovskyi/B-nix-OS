@@ -1,0 +1,318 @@
+//! Exact byte authority for one explicitly provisioned nested-file publication.
+
+use bnix_gpt::{Geometry, block::BlockDevice};
+#[cfg(feature = "storage-write-service")]
+use bnix_rootfs::publication_guard::Counts;
+use bnix_rootfs::{
+    Checkpoint,
+    directory::{self, Entry, Kind},
+    inode, inode_index,
+    publication_guard::Snapshot,
+    root_checksum,
+    space::Extent,
+    volume,
+};
+use core::num::NonZeroU64;
+
+use super::{BYTES, storage_native::Scope};
+
+const OWNER: volume::RootDirectory = volume::RootDirectory {
+    inode: NonZeroU64::MIN,
+    uid: 1001,
+    gid: 2002,
+    mode: 0o750,
+};
+const DOCS: NonZeroU64 = NonZeroU64::new(2).unwrap();
+const NOTES: NonZeroU64 = NonZeroU64::new(3).unwrap();
+const REPORT: NonZeroU64 = NonZeroU64::new(4).unwrap();
+const SIBLING: NonZeroU64 = NonZeroU64::new(5).unwrap();
+const PATCH: &[u8; 6] = b"nested";
+
+fn extent(start: u64, end: u64) -> Extent {
+    Extent { start, end }
+}
+
+fn root(geometry: Geometry, lba: u64, index: u64, output: &mut [u8]) -> Result<(), &'static str> {
+    volume::encode(
+        geometry,
+        lba,
+        OWNER,
+        &[extent(4, 5)],
+        &[extent(index, index + 1)],
+        output,
+    )
+    .map_err(|_| "nested-root-encoding")
+}
+
+fn index(geometry: Geometry, lba: u64, report: u64, output: &mut [u8]) -> Result<(), &'static str> {
+    inode_index::encode(
+        geometry,
+        lba,
+        &[
+            inode_index::Entry {
+                inode: DOCS,
+                metadata_lba: 6,
+            },
+            inode_index::Entry {
+                inode: NOTES,
+                metadata_lba: 8,
+            },
+            inode_index::Entry {
+                inode: REPORT,
+                metadata_lba: report,
+            },
+            inode_index::Entry {
+                inode: SIBLING,
+                metadata_lba: 13,
+            },
+        ],
+        output,
+    )
+    .map_err(|_| "nested-index-encoding")
+}
+
+fn report(geometry: Geometry, lba: u64, data: u64, output: &mut [u8]) -> Result<(), &'static str> {
+    inode::encode(
+        geometry,
+        lba,
+        inode::Metadata {
+            inode: REPORT,
+            len_bytes: 600,
+            uid: OWNER.uid,
+            gid: OWNER.gid,
+            mode: 0o660,
+        },
+        &[extent(data, data + 2)],
+        output,
+    )
+    .map_err(|_| "nested-inode-encoding")
+}
+
+fn payload(block: usize, published: bool, output: &mut [u8]) {
+    for (index, byte) in output.iter_mut().enumerate() {
+        let logical = block * BYTES + index;
+        *byte = if published && (510..516).contains(&logical) {
+            PATCH[logical - 510]
+        } else if logical < 600 {
+            (logical as u8).wrapping_mul(17).wrapping_add(0x42)
+        } else {
+            0
+        };
+    }
+}
+
+fn child(
+    geometry: Geometry,
+    lba: u64,
+    identity: NonZeroU64,
+    parent: NonZeroU64,
+    mode: u16,
+    output: &mut [u8],
+) -> Result<(), &'static str> {
+    volume::child::encode(
+        geometry,
+        lba,
+        volume::child::Metadata {
+            directory: volume::RootDirectory {
+                inode: identity,
+                mode,
+                ..OWNER
+            },
+            parent,
+        },
+        &[extent(lba + 1, lba + 2)],
+        output,
+    )
+    .map_err(|_| "nested-child-encoding")
+}
+
+fn checkpoint(
+    geometry: Geometry,
+    generation: u64,
+    lba: u64,
+    index: u64,
+    output: &mut [u8],
+) -> Result<(), &'static str> {
+    let mut descriptor = [0; BYTES];
+    root(geometry, lba, index, &mut descriptor)?;
+    Checkpoint {
+        volume: Scope::Nested.guid(3),
+        generation: NonZeroU64::new(generation).ok_or("nested-generation")?,
+        root_lba: lba,
+        root_checksum: root_checksum(&descriptor),
+    }
+    .encode(geometry, output)
+    .map_err(|_| "nested-checkpoint-encoding")
+}
+
+fn initial_sector(
+    geometry: Geometry,
+    lba: u64,
+    output: &mut [u8; BYTES],
+) -> Result<(), &'static str> {
+    match lba {
+        0 => checkpoint(geometry, 7, 2, 5, output),
+        1 => checkpoint(geometry, 12, 3, 5, output),
+        2 | 3 => root(geometry, lba, 5, output),
+        4 => directory::encode(
+            OWNER.inode,
+            &[
+                Entry {
+                    inode: DOCS,
+                    kind: Kind::Directory,
+                    name: "docs",
+                },
+                Entry {
+                    inode: SIBLING,
+                    kind: Kind::File,
+                    name: "sibling",
+                },
+            ],
+            output,
+        )
+        .map_err(|_| "nested-root-leaf-encoding"),
+        5 => index(geometry, lba, 10, output),
+        6 => child(geometry, lba, DOCS, OWNER.inode, 0o710, output),
+        7 => directory::encode(
+            DOCS,
+            &[Entry {
+                inode: NOTES,
+                kind: Kind::Directory,
+                name: "notes",
+            }],
+            output,
+        )
+        .map_err(|_| "nested-docs-leaf-encoding"),
+        8 => child(geometry, lba, NOTES, DOCS, 0o700, output),
+        9 => directory::encode(
+            NOTES,
+            &[Entry {
+                inode: REPORT,
+                kind: Kind::File,
+                name: "report",
+            }],
+            output,
+        )
+        .map_err(|_| "nested-notes-leaf-encoding"),
+        10 => report(geometry, lba, 11, output),
+        11 | 12 => {
+            payload((lba - 11) as usize, false, output);
+            Ok(())
+        }
+        13 => inode::encode(
+            geometry,
+            lba,
+            inode::Metadata {
+                inode: SIBLING,
+                len_bytes: 5,
+                uid: OWNER.uid,
+                gid: OWNER.gid,
+                mode: 0o640,
+            },
+            &[extent(14, 15)],
+            output,
+        )
+        .map_err(|_| "nested-sibling-encoding"),
+        14 => {
+            output.fill(0);
+            output[..5].copy_from_slice(b"guard");
+            Ok(())
+        }
+        _ => Err("nested-initial-lba"),
+    }
+}
+
+fn published_sector(
+    geometry: Geometry,
+    lba: u64,
+    output: &mut [u8; BYTES],
+) -> Result<(), &'static str> {
+    match lba {
+        0 => checkpoint(geometry, 13, 19, 18, output),
+        15 | 16 => {
+            payload((lba - 15) as usize, true, output);
+            Ok(())
+        }
+        17 => report(geometry, lba, 15, output),
+        18 => index(geometry, lba, 17, output),
+        19 => root(geometry, lba, 18, output),
+        _ => Err("nested-publication-lba"),
+    }
+}
+
+fn verify_sector(
+    device: &mut impl BlockDevice,
+    lba: u64,
+    expected: &[u8; BYTES],
+) -> Result<(), &'static str> {
+    let mut actual = [0; BYTES];
+    if device
+        .read_blocks(lba..lba + 1, &mut actual)
+        .map_err(|_| "nested-read")?
+        != BYTES
+        || &actual != expected
+    {
+        return Err("nested-fixture-sector");
+    }
+    Ok(())
+}
+
+/// The pre-existing physical trees are exact, independently of whether the
+/// checkpoint slot zero still selects generation seven or has been replaced.
+pub(super) fn verify(device: &mut impl BlockDevice, state: Snapshot) -> Result<(), &'static str> {
+    let published = match (
+        state.slot,
+        state.current.generation.get(),
+        state.current.root_lba,
+        state.previous.generation.get(),
+        state.previous.root_lba,
+    ) {
+        (1, 12, 3, 7, 2) => false,
+        (0, 13, 19, 12, 3) => true,
+        _ => return Err("nested-checkpoint-identity"),
+    };
+    let geometry = device.geometry();
+    let mut expected = [0; BYTES];
+    for lba in if published { 1 } else { 0 }..=14 {
+        initial_sector(geometry, lba, &mut expected)?;
+        verify_sector(device, lba, &expected)?;
+    }
+    if published {
+        for lba in [15, 16, 17, 18, 19, 0] {
+            published_sector(geometry, lba, &mut expected)?;
+            verify_sector(device, lba, &expected)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "storage-write-service")]
+pub(super) fn authorize_write(
+    geometry: Geometry,
+    counts: Counts,
+    lba: u64,
+    sector: &[u8],
+) -> Result<(), &'static str> {
+    let expected = match (counts.writes, counts.flushes, counts.commits) {
+        (writes @ 0..=4, 0, 0) => 15 + writes,
+        (5, 1, 0) => 0,
+        _ => return Err("nested-write-order"),
+    };
+    if lba != expected {
+        return Err("nested-write-lba");
+    }
+    let mut bytes = [0; BYTES];
+    published_sector(geometry, lba, &mut bytes)?;
+    if sector != bytes {
+        return Err("nested-write-bytes");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "storage-write-service")]
+pub(super) fn authorize_flush(counts: Counts) -> Result<(), &'static str> {
+    match (counts.writes, counts.flushes, counts.commits) {
+        (5, 0, 0) | (6, 1, 0) => Ok(()),
+        _ => Err("nested-flush-order"),
+    }
+}

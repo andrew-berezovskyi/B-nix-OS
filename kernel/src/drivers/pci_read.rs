@@ -132,6 +132,9 @@ mod storage_fixture;
 #[path = "pci_storage_native.rs"]
 pub(super) mod storage_native;
 #[cfg(feature = "storage-service")]
+#[path = "pci_storage_nested.rs"]
+mod storage_nested;
+#[cfg(feature = "storage-service")]
 pub(super) use storage_fixture::ReadProfile;
 #[cfg(feature = "storage-write-service")]
 pub(super) use storage_fixture::WriteProfile;

@@ -22,7 +22,8 @@ use super::{
     BYTES, FrameAllocator, ReadBus, Tables,
     blocks::GptScratch,
     storage_fixture::{self, CreationFixture, WriteProfile},
-    storage_native::{self, Inventory},
+    storage_native::{self, Inventory, Scope},
+    storage_nested,
     write_blocks::WritableDisk,
 };
 
@@ -132,7 +133,7 @@ impl WriteProfile {
             Self::Unlink => UNLINK_ORDER,
             Self::Create | Self::Mkdir => CREATION_ORDER,
             Self::Rmdir => RMDIR_ORDER,
-            Self::Native => &[],
+            Self::Native | Self::Nested => &[],
         }
     }
     pub(super) fn root(self) -> u64 {
@@ -142,7 +143,7 @@ impl WriteProfile {
             Self::Unlink => 16,
             Self::Create | Self::Mkdir => 17,
             Self::Rmdir => 4,
-            Self::Native => 0,
+            Self::Native | Self::Nested => 0,
         }
     }
 }
@@ -163,15 +164,19 @@ pub(crate) struct StorageWritable<'configuration, 'dma> {
 impl StorageWritable<'_, '_> {
     /// Exact volume identity already verified by the admission path.
     pub(crate) fn volume_id(&self) -> [u8; 16] {
-        if self.native_profile() {
-            storage_native::guid(3)
-        } else {
-            guid(3)
+        match self.profile {
+            WriteProfile::Native => Scope::General.guid(3),
+            WriteProfile::Nested => Scope::Nested.guid(3),
+            _ => guid(3),
         }
     }
 
     pub(crate) fn native_profile(&self) -> bool {
-        self.profile == WriteProfile::Native
+        self.profile == WriteProfile::Native || self.nested_profile()
+    }
+
+    pub(crate) fn nested_profile(&self) -> bool {
+        self.profile == WriteProfile::Nested
     }
 
     fn begin(&mut self, event: Mutation) -> Result<(), DeviceError> {
@@ -313,9 +318,17 @@ pub(super) fn mount_and_write<T>(
     ) -> Result<T, &'static str>,
 ) -> Result<(T, Evidence), &'static str> {
     let mut disk = WritableDisk::new(adapter, BLOCKS).map_err(|_| "writable-init")?;
-    let native = profile == WriteProfile::Native;
-    let identity: fn(u8) -> [u8; 16] = if native { storage_native::guid } else { guid };
-    let last = if native { storage_native::LAST } else { LAST };
+    let scope = match profile {
+        WriteProfile::Native => Some(Scope::General),
+        WriteProfile::Nested => Some(Scope::Nested),
+        _ => None,
+    };
+    let identity = |kind| scope.map_or_else(|| guid(kind), |scope| scope.guid(kind));
+    let last = if scope.is_some() {
+        storage_native::LAST
+    } else {
+        LAST
+    };
     let mut gpt = GptScratch::new().map_err(|_| "gpt-scratch")?;
     let table = gpt.discover(&mut disk).map_err(|_| "gpt-invalid")?;
     if !matches!(table.copies, Copies::Matched)
@@ -346,8 +359,8 @@ pub(super) fn mount_and_write<T>(
         poisoned: false,
         native: None,
     };
-    if native {
-        volume.native = Some(NativeAuthority::prepare(&mut volume.disk)?);
+    if let Some(scope) = scope {
+        volume.native = Some(NativeAuthority::prepare(&mut volume.disk, scope)?);
         let result = operation(&mut volume, tables, frames)?;
         if volume.poisoned {
             return Err("native-write-uncertain");
@@ -382,7 +395,7 @@ pub(super) fn mount_and_write<T>(
             WriteProfile::Create => return Err("create-not-published"),
             WriteProfile::Mkdir => return Err("mkdir-not-published"),
             WriteProfile::Rmdir => return Err("rmdir-not-published"),
-            WriteProfile::Native => return Err("native-profile-dispatch"),
+            WriteProfile::Native | WriteProfile::Nested => return Err("native-profile-dispatch"),
         }
     }
     let expected = if published {
@@ -689,6 +702,7 @@ fn verify_removed_directory<D: BlockDevice>(
 /// Only the native authorization uses the independent dynamic publication
 /// guard. Its transport is the same exclusive checked writable lease.
 struct NativeAuthority {
+    scope: Scope,
     guard: Guard<31>,
     inventory: Inventory,
     initial_generation: u64,
@@ -722,17 +736,20 @@ impl BlockDevice for NativePartition<'_, '_, '_> {
 
 impl NativeAuthority {
     #[inline(never)]
-    fn prepare(disk: &mut WritableDisk<'_, '_>) -> Result<Vec<Self>, &'static str> {
+    fn prepare(disk: &mut WritableDisk<'_, '_>, scope: Scope) -> Result<Vec<Self>, &'static str> {
         let mut partition = NativePartition(disk);
-        let state = storage_native::snapshot(&mut partition)?;
+        let state = storage_native::snapshot(&mut partition, scope)?;
+        if scope == Scope::Nested && state.current.generation.get() != 12 {
+            return Err("nested-initial-generation");
+        }
         let mut inventory = Inventory::new()?;
-        let current = inventory.scan(&mut partition, state.current, state.previous)?;
+        let current = inventory.scan(&mut partition, scope, state.current, state.previous)?;
         let mut current_claims = Vec::new();
         current_claims
             .try_reserve_exact(current.extent_count)
             .map_err(|_| "native-claims-allocation")?;
         current_claims.extend_from_slice(&inventory.claims[..current.extent_count]);
-        let previous = inventory.scan(&mut partition, state.previous, state.current)?;
+        let previous = inventory.scan(&mut partition, scope, state.previous, state.current)?;
         let guard = Guard::new(
             partition.geometry(),
             state,
@@ -745,6 +762,7 @@ impl NativeAuthority {
             .try_reserve_exact(1)
             .map_err(|_| "native-authority-allocation")?;
         owner.push(Self {
+            scope,
             guard,
             inventory,
             initial_generation: state.current.generation.get(),
@@ -761,6 +779,15 @@ impl NativeAuthority {
         if sector.len() != BYTES {
             return Err(ReadError::BufferLength);
         }
+        if self.scope == Scope::Nested {
+            storage_nested::authorize_write(
+                storage_native::geometry(),
+                self.guard.counts(),
+                lba,
+                sector,
+            )
+            .map_err(ReadError::Bus)?;
+        }
         if lba < 2 {
             let candidate = self
                 .guard
@@ -770,6 +797,7 @@ impl NativeAuthority {
                 .inventory
                 .scan(
                     &mut NativePartition(disk),
+                    self.scope,
                     candidate,
                     self.guard.snapshot().current,
                 )
@@ -793,6 +821,9 @@ impl NativeAuthority {
     }
 
     fn flush(&mut self, disk: &mut WritableDisk<'_, '_>) -> Result<(), DeviceError> {
+        if self.scope == Scope::Nested {
+            storage_nested::authorize_flush(self.guard.counts()).map_err(ReadError::Bus)?;
+        }
         let kind = self
             .guard
             .begin_flush()
@@ -804,8 +835,8 @@ impl NativeAuthority {
                 .ack_root_flush()
                 .map_err(|_| ReadError::Bus("native-root-flush-ack")),
             FlushKind::Checkpoint => {
-                let observed =
-                    storage_native::snapshot(&mut NativePartition(disk)).map_err(ReadError::Bus)?;
+                let observed = storage_native::snapshot(&mut NativePartition(disk), self.scope)
+                    .map_err(ReadError::Bus)?;
                 self.guard
                     .ack_final_flush(observed)
                     .map_err(|_| ReadError::Bus("native-final-flush-ack"))
@@ -818,8 +849,18 @@ impl NativeAuthority {
             .guard
             .finish()
             .map_err(|_| "native-publication-incomplete")?;
+        if self.scope == Scope::Nested
+            && counts
+                != (Counts {
+                    writes: 6,
+                    flushes: 2,
+                    commits: 1,
+                })
+        {
+            return Err("nested-publication-incomplete");
+        }
         let mut partition = NativePartition(disk);
-        let state = storage_native::snapshot(&mut partition)?;
+        let state = storage_native::snapshot(&mut partition, self.scope)?;
         if state != self.guard.snapshot()
             || self.initial_generation.checked_add(counts.commits)
                 != Some(state.current.generation.get())
@@ -828,10 +869,10 @@ impl NativeAuthority {
             return Err("native-final-snapshot");
         }
         self.inventory
-            .scan(&mut partition, state.previous, state.current)?;
-        let summary = self
-            .inventory
-            .scan(&mut partition, state.current, state.previous)?;
+            .scan(&mut partition, self.scope, state.previous, state.current)?;
+        let summary =
+            self.inventory
+                .scan(&mut partition, self.scope, state.current, state.previous)?;
         Ok(NativeEvidence {
             initial_generation: self.initial_generation,
             counts,

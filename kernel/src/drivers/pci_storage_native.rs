@@ -7,7 +7,7 @@ use bnix_rootfs::{
 };
 use core::num::NonZeroU64;
 
-use super::{BYTES, storage_fixture};
+use super::{BYTES, storage_fixture, storage_nested};
 
 pub(super) const FIRST: u64 = 64;
 pub(super) const LAST: u64 = 2047;
@@ -22,10 +22,29 @@ const OWNER: volume::RootDirectory = volume::RootDirectory {
     mode: 0o750,
 };
 
-pub(super) const fn guid(kind: u8) -> [u8; 16] {
-    [
-        kind, 0, 0x3a, 0xb4, 0x69, 0x6e, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1,
-    ]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Scope {
+    General,
+    Nested,
+}
+
+impl Scope {
+    pub(super) const fn guid(self, kind: u8) -> [u8; 16] {
+        let tag = match self {
+            Self::General => 0x3a,
+            Self::Nested => 0x3b,
+        };
+        [
+            kind, 0, tag, 0xb4, 0x69, 0x6e, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1,
+        ]
+    }
+
+    pub(super) const fn budget(self) -> u32 {
+        match self {
+            Self::General => 2,
+            Self::Nested => 4,
+        }
+    }
 }
 
 pub(super) struct Inventory {
@@ -72,12 +91,13 @@ impl Inventory {
     pub(super) fn scan(
         &mut self,
         device: &mut impl BlockDevice,
+        scope: Scope,
         current: Checkpoint,
         peer: Checkpoint,
     ) -> Result<inventory::Summary, &'static str> {
-        // The inventory budget counts the root index and directory leaf blocks,
-        // so child directory leaves cannot be present in this shallow profile.
-        let summary = inventory::scan(device, current, Some(peer), self.scratch(), 2)
+        // The general profile permits no child directory leaves. The explicit
+        // nested fixture adds exactly two bounded directory leaf blocks.
+        let summary = inventory::scan(device, current, Some(peer), self.scratch(), scope.budget())
             .map_err(|_| "native-volume-inventory")?;
         let descriptor = volume::Root::parse(device.geometry(), current.root_lba, &self.root)
             .map_err(|_| "native-root-format")?;
@@ -119,17 +139,30 @@ impl Evidence {
     }
 }
 
-pub(super) fn snapshot(device: &mut impl BlockDevice) -> Result<Snapshot, &'static str> {
+pub(super) fn snapshot(
+    device: &mut impl BlockDevice,
+    scope: Scope,
+) -> Result<Snapshot, &'static str> {
     if device.geometry() != geometry() {
         return Err("native-geometry");
     }
     let state = recover(device, &mut [0; BYTES]).map_err(|_| "native-recovery")?;
     let previous = state.other.map_err(|_| "native-peer")?;
     let current = state.checkpoint;
+    let snapshot = Snapshot {
+        slot: state.slot,
+        current,
+        previous,
+    };
+    if current.volume != scope.guid(3) || previous.volume != scope.guid(3) {
+        return Err("native-checkpoint-identity");
+    }
+    if scope == Scope::Nested {
+        storage_nested::verify(device, snapshot)?;
+        return Ok(snapshot);
+    }
     let generation = current.generation.get();
-    if current.volume != guid(3)
-        || previous.volume != guid(3)
-        || generation < 12
+    if generation < 12
         || state.slot != (1 ^ ((generation - 12) & 1) as u8)
         || current.root_lba == previous.root_lba
         || if generation == 12 {
