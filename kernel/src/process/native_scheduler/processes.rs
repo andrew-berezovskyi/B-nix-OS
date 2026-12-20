@@ -38,6 +38,12 @@ const TRACE_NATIVE_SLEEP: bool = match option_env!("BNIX_NATIVE_SLEEP_TRACE") {
 };
 
 #[cfg(not(feature = "vm-test"))]
+const TRACE_SLEEP_CANCEL: bool = match option_env!("BNIX_NATIVE_SLEEP_CANCEL_TRACE") {
+    Some(value) => matches!(value.as_bytes(), [b'1']),
+    None => false,
+};
+
+#[cfg(not(feature = "vm-test"))]
 mod console;
 mod ipc;
 #[cfg(feature = "vm-test")]
@@ -742,6 +748,17 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 }
                 Ok(Event::FileReturned) => {}
                 Ok(Event::InitTerminal(outcome)) => {
+                    if TRACE_SLEEP_CANCEL && let Outcome::Exited(status) = &outcome {
+                        let root_retired = self.space(INIT).is_none();
+                        let credentials_revoked =
+                            self.credentials(INIT) == Err(LifecycleError::AlreadyExited);
+                        crate::arch::serial::line(format_args!(
+                            "BNIX_BOOT_SLEEP_INIT_TERMINAL status={status} root_retired={} credentials_revoked={} at={}",
+                            u8::from(root_retired),
+                            u8::from(credentials_revoked),
+                            timer.ticks()
+                        ));
+                    }
                     if self.spawned != self.reaped || !self.identities.shutdown_complete() {
                         break Err(Error::Control(
                             "boot init exited before reaping every child",
@@ -772,14 +789,21 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         {
             panic!("native sleep membership cleanup failed after {outcome:?}");
         }
-        let outcome = outcome?;
-        if TRACE_NATIVE_SLEEP && sleep_parked != 0 {
+        if TRACE_SLEEP_CANCEL {
+            crate::arch::serial::line(format_args!(
+                "BNIX_BOOT_SLEEP_CANCEL_OWNER spawned={spawned} reaped={reaped} owners_drained={} roots_live={} deadlines={}",
+                u8::from(self.owners.is_drained()),
+                self.live.iter().flatten().count(),
+                self.waiting.deadline_count()
+            ));
+        }
+        if TRACE_NATIVE_SLEEP && sleep_parked != 0 && (outcome.is_ok() || TRACE_SLEEP_CANCEL) {
             crate::arch::serial::line(format_args!(
                 "BNIX_BOOT_SLEEP parked={sleep_parked} woke={sleep_woke} cancelled={sleep_cancelled} idle_ticks={sleep_idle_ticks}"
             ));
         }
         Ok(BootReport {
-            outcome,
+            outcome: outcome?,
             preemptions,
             parked_waits,
             spawned,

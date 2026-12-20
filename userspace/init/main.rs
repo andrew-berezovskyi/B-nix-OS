@@ -7,6 +7,8 @@ use core::ptr::{read_volatile, with_exposed_provenance};
 
 use bnix_runtime::{exit, write_console};
 
+#[cfg(feature = "sleep-cancel-probe")]
+mod sleep_cancel_probe;
 #[cfg(feature = "sleep-probe")]
 mod sleep_probe;
 
@@ -41,14 +43,22 @@ extern "C" fn init(stack: *const usize) -> ! {
     if write_console(b"init: native userspace started\n").is_err() {
         exit(3);
     }
-    #[cfg(all(feature = "supervisor", not(feature = "sleep-probe")))]
+    #[cfg(all(
+        feature = "supervisor",
+        not(any(feature = "sleep-probe", feature = "sleep-cancel-probe"))
+    ))]
     supervise();
     #[cfg(feature = "sleep-probe")]
     sleep_probe::run();
+    #[cfg(feature = "sleep-cancel-probe")]
+    sleep_cancel_probe::run();
     exit(0);
 }
 
-#[cfg(all(feature = "supervisor", not(feature = "sleep-probe")))]
+#[cfg(all(
+    feature = "supervisor",
+    not(any(feature = "sleep-probe", feature = "sleep-cancel-probe"))
+))]
 fn supervise() {
     use bnix_runtime::{ChildStatus, ProcessError, read_console_byte, send_message, spawn, wait};
 
@@ -93,7 +103,10 @@ fn supervise() {
     unreachable!();
 }
 
-#[cfg(all(feature = "supervisor", not(feature = "sleep-probe")))]
+#[cfg(all(
+    feature = "supervisor",
+    not(any(feature = "sleep-probe", feature = "sleep-cancel-probe"))
+))]
 fn report_exit(status: u32) {
     let mut decimal = [0u8; 10];
     let mut first = decimal.len();
