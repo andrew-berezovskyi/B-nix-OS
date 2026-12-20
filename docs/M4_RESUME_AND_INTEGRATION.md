@@ -1,5 +1,7 @@
 # M4 resumption and native integration
 
+Owner-directed stop: begin the next session at the [December 21 planned stop checkpoint](checkpoints/2026-12-21.md). It supersedes the active rotation notes below and specifies the preserved native HeapGuard, host-only execution pin, closing-retirement WIP, exact CI, remaining acceptance and revised effort estimate. M4 remains in progress and the owner approval gate for main stays active.
+
 M4 remains in progress. On December 20 the owner authorized resuming M4 implementation and testing in the repository and controlled QEMU guests. The integration candidate starts at verified `fda17bdf3d5ef5b5d00db7f872969c0537825eff` on `codex/m4-dec20-integration`. Present the exact verified candidate for owner review before merging main. Preserve current high-level progress and defer unrelated features. Read the [December 20 checkpoint](checkpoints/2026-12-20.md) for new test evidence and current retained refs.
 
 ## Baseline and release boundary

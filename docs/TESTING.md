@@ -14,6 +14,8 @@ cargo xtask doctor
 
 Run `bash tools/qa/host-checks.sh` to reproduce the GitHub Actions locked host and freestanding checks from the repository root. The lock check is offline and uses the registry cache populated by `cargo fetch --locked`.
 
+The default RootFS host and freestanding checks explicitly retain the no-default-feature configuration. The separate `alloc` feature runs strict host and freestanding Clippy and focused `publication_guard` tests for shared-state differential, fallible capped backing and stable bank storage. Reproduce the last exact full host checkpoint and scoped worker verdicts from the [December 21 pause record](checkpoints/2026-12-21.md); its separately published native HeapGuard and host-only kernel candidates still require their listed regressions before integration. Do not count those pending profiles as successful.
+
 ## Offline root metadata inspection
 
 With the image disconnected from QEMU and all writers stopped, run

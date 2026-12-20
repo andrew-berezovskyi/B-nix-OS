@@ -1,5 +1,9 @@
 # Integration record
 
+## December 21 planned stop
+
+The [planned stop checkpoint](../checkpoints/2026-12-21.md) records the final source, exact separate specialist refs, local and remote evidence, branch preservation and estimates. `7802ede` contains the last independently verified ordinary live-slot reservation source. The QA docs-only handoff `1bb8ecf` is integrated; native HeapGuard `2f74e87`, execution-pin `29d88a1` and closing-retirement WIP `9ea658d` remain separately published. No merge to main or further feature work occurred after the owner requested stop.
+
 ## December 20 M4 resumption
 
 Exact `e48f1fd` combines the streaming mounted owner, independently reviewed dual-retention publication guard, explicit native Q35 transport, stable ordinary process heap owner and native repeated-storage runner. Six QEMU guests passed on both CPU models, including eight publications each writable, 37 writes, 16 flushes, zero leaked handles, complete image equality and fresh read-only restart. The branch retains the independent one-publication and large-storage tests. The CI job now includes repeated ordinary mutation and both profile lint gates. See the [dated checkpoint](../checkpoints/2026-12-20.md) for exact source, oracle hashes and remaining gates.
