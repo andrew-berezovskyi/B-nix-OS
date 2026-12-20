@@ -1,5 +1,7 @@
 //! Single-BSP ownership of a resumable native task and its private root.
 
+use crate::memory::frame_access::FrameAccess;
+#[cfg(feature = "vm-test")]
 use bnix_memory::FrameAllocator;
 
 use crate::{
@@ -29,7 +31,7 @@ impl<'kernel> Task<'kernel> {
     #[cfg(feature = "vm-test")]
     pub(super) fn run_boot(
         mut self,
-        frames: &mut FrameAllocator<'_>,
+        frames: &mut impl FrameAccess,
     ) -> Result<(Outcome, u64), Error> {
         let root = paging::root();
         let timer = PreemptionTimer::unmask();

@@ -10,8 +10,10 @@ use core::ptr::{addr_of, with_exposed_provenance};
 use core::slice;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+use crate::memory::frame_access::FrameAccess;
 #[cfg(feature = "vm-test")]
 use bnix_memory::FRAME_BYTES;
+#[cfg(any(feature = "vm-test", feature = "storage-service"))]
 use bnix_memory::FrameAllocator;
 
 use crate::arch::{self, paging, syscall::Frame, user};
@@ -589,7 +591,7 @@ unsafe fn payload(start: *const u8, end: *const u8) -> &'static [u8] {
 
 pub(crate) fn boot_init<'kernel>(
     kernel: &'kernel Tables,
-    frames: &mut FrameAllocator<'_>,
+    frames: &mut impl FrameAccess,
     executable: &[u8],
     archive: &bnix_initramfs::Archive<'kernel>,
 ) -> Result<(), elf::LoadError> {
@@ -598,7 +600,7 @@ pub(crate) fn boot_init<'kernel>(
 
 fn boot_init_inner<'kernel>(
     kernel: &'kernel Tables,
-    frames: &mut FrameAllocator<'_>,
+    frames: &mut impl FrameAccess,
     executable: &[u8],
     archive: &bnix_initramfs::Archive<'kernel>,
     external: Option<&mut dyn native_files::ExternalService>,
