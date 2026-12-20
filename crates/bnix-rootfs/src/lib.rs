@@ -21,9 +21,31 @@ pub mod volume;
 pub mod volume_read;
 
 const MAGIC: &[u8; 8] = b"BNIXROOT";
-const VERSION: u16 = 0;
+const VERSION: u16 = 1;
 const HEADER: u16 = 64;
 const FIRST_ROOT_LBA: u64 = 2;
+
+/// Compute a version-one checkpoint's CRC-32C over its complete root sector.
+///
+/// A typed root's inner checksum uses IEEE CRC-32. The different polynomial
+/// avoids the fixed residue obtained by applying IEEE CRC-32 to the root
+/// including its inner checksum. This remains an integrity check.
+pub fn root_checksum(sector: &[u8]) -> u32 {
+    const REFLECTED_CASTAGNOLI: u32 = 0x82f6_3b78;
+    let mut crc = u32::MAX;
+    for &byte in sector {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let polynomial = if crc & 1 != 0 {
+                REFLECTED_CASTAGNOLI
+            } else {
+                0
+            };
+            crc = (crc >> 1) ^ polynomial;
+        }
+    }
+    !crc
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum CopyError<E> {
@@ -94,7 +116,7 @@ fn read_copy<D: BlockDevice>(
     read_sector(device, slot, sector)?;
     let checkpoint = Checkpoint::decode(geometry, sector).map_err(CopyError::Format)?;
     read_sector(device, checkpoint.root_lba, sector)?;
-    if crc32(sector) != checkpoint.root_checksum {
+    if root_checksum(sector) != checkpoint.root_checksum {
         return Err(CopyError::RootChecksum);
     }
     Ok(checkpoint)
@@ -138,6 +160,7 @@ pub struct Checkpoint {
     pub volume: [u8; 16],
     pub generation: NonZeroU64,
     pub root_lba: u64,
+    /// CRC-32C of the complete root sector in checkpoint version one.
     pub root_checksum: u32,
 }
 

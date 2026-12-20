@@ -1,6 +1,7 @@
 //! Independently encoded read-only namespace fixtures for native GPT tests.
 
 use bnix_initramfs::crc32;
+use bnix_rootfs::root_checksum;
 use std::path::Path;
 
 use super::{
@@ -19,7 +20,12 @@ pub(super) fn create_disk(output: &Path, alias: bool) -> Result<super::virtio_wr
     for (slot, generation, root_lba) in [(0, 7, 2), (1, 12, 3)] {
         let root = block(volume, root_lba);
         encode_root(root, root_lba as u64);
-        let record = checkpoint_record(guid(0x35, 3), generation, root_lba as u64, crc32(root));
+        let record = checkpoint_record(
+            guid(0x35, 3),
+            generation,
+            root_lba as u64,
+            root_checksum(root),
+        );
         block(volume, slot).copy_from_slice(&record);
     }
     encode_directory(block(volume, 4), true);
@@ -36,7 +42,7 @@ fn block(volume: &mut [u8], lba: usize) -> &mut [u8] {
     &mut volume[lba * SECTOR..(lba + 1) * SECTOR]
 }
 
-fn encode_root(root: &mut [u8], lba: u64) {
+pub(super) fn encode_root(root: &mut [u8], lba: u64) {
     root[..8].copy_from_slice(b"BNIXVOL0");
     put_u32(root, 8, SECTOR as u32);
     root[12..14].copy_from_slice(&0o710_u16.to_le_bytes());

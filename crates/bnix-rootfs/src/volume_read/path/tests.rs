@@ -1,6 +1,7 @@
 extern crate std;
 
 use super::*;
+use crate::root_checksum;
 use crate::{
     Checkpoint, directory,
     volume::{RootDirectory, child},
@@ -139,7 +140,7 @@ fn disk() -> Disk {
             volume: VOLUME,
             generation: id(generation),
             root_lba,
-            root_checksum: crc32(&disk.data[root_lba as usize]),
+            root_checksum: root_checksum(&disk.data[root_lba as usize]),
         };
         checkpoint.encode(geometry, &mut disk.data[slot]).unwrap();
     }
