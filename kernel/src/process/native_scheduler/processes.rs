@@ -32,6 +32,12 @@ const BOOT_SHELL_CREDENTIALS: Credentials = Credentials {
 };
 
 #[cfg(not(feature = "vm-test"))]
+const TRACE_NATIVE_SLEEP: bool = match option_env!("BNIX_NATIVE_SLEEP_TRACE") {
+    Some(value) => matches!(value.as_bytes(), [b'1']),
+    None => false,
+};
+
+#[cfg(not(feature = "vm-test"))]
 mod console;
 mod ipc;
 #[cfg(feature = "vm-test")]
@@ -660,10 +666,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 {
                     Ok(Some(grant)) => {
                         sleep_woke += 1;
-                        crate::arch::serial::line(format_args!(
-                            "BNIX_BOOT_SLEEP_WAKE pid={} at={now}",
-                            grant.thread().get()
-                        ));
+                        if TRACE_NATIVE_SLEEP {
+                            crate::arch::serial::line(format_args!(
+                                "BNIX_BOOT_SLEEP_WAKE pid={} at={now}",
+                                grant.thread().get()
+                            ));
+                        }
                     }
                     Ok(None) => break,
                     Err(_) => {
@@ -715,10 +723,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     let now = timer.ticks();
                     assert!(deadline > now && self.space(id).is_some());
                     sleep_parked += 1;
-                    crate::arch::serial::line(format_args!(
-                        "BNIX_BOOT_SLEEP_PARK pid={} at={now} deadline={deadline}",
-                        id.get()
-                    ));
+                    if TRACE_NATIVE_SLEEP {
+                        crate::arch::serial::line(format_args!(
+                            "BNIX_BOOT_SLEEP_PARK pid={} at={now} deadline={deadline}",
+                            id.get()
+                        ));
+                    }
                 }
                 Ok(Event::IpcParked(id)) => assert!(self.console.owned_by(id)),
                 Ok(Event::IpcResolved(id, status)) => {
@@ -763,7 +773,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 "native sleep membership remained at shutdown",
             ));
         }
-        if sleep_parked != 0 {
+        if TRACE_NATIVE_SLEEP && sleep_parked != 0 {
             crate::arch::serial::line(format_args!(
                 "BNIX_BOOT_SLEEP parked={sleep_parked} woke={sleep_woke} idle_ticks={sleep_idle_ticks}"
             ));
