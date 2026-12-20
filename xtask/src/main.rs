@@ -129,11 +129,14 @@ fn dispatch() -> Result {
             vm::test_ap_elf(vm::ApElfMode::Concurrent)?;
             vm::test_ap_elf(vm::ApElfMode::IpcReceive)?;
             vm::test_ap_elf(vm::ApElfMode::NativeContext)?;
+            vm::test_ap_elf(vm::ApElfMode::NativeInvalidOpcode)?;
+            vm::test_ap_elf(vm::ApElfMode::NativePageFault)?;
             vm::test_shell()?;
             vm::test_scheduler()?;
             vm::test_wakeup()?;
             vm::test_sleep()?;
             vm::production::smoke()?;
+            vm::production::apic_refusal()?;
             vm::production::supervision()?;
             vm::test_lifecycle()?;
             vm::test_wait()?;
@@ -177,6 +180,8 @@ fn dispatch() -> Result {
         ["test", "--suite", "ap-elf-concurrent"] => vm::test_ap_elf(vm::ApElfMode::Concurrent),
         ["test", "--suite", "ap-elf-ipc"] => vm::test_ap_elf(vm::ApElfMode::IpcReceive),
         ["test", "--suite", "ap-native-context"] => vm::test_ap_elf(vm::ApElfMode::NativeContext),
+        ["test", "--suite", "ap-native-ud"] => vm::test_ap_elf(vm::ApElfMode::NativeInvalidOpcode),
+        ["test", "--suite", "ap-native-pf"] => vm::test_ap_elf(vm::ApElfMode::NativePageFault),
         ["test", "--suite", "vfs"] => vm::test_vfs(),
         ["test", "--suite", "pci"] => vm::test_pci(),
         ["test", "--suite", "pci-hotplug"] => vm::test_pci_hotplug(),
@@ -202,13 +207,15 @@ fn dispatch() -> Result {
         ["test", "--suite", "sleep"] => vm::test_sleep(),
         ["test", "--suite", "production"] => vm::production::smoke(),
         ["test", "--suite", "supervision"] => vm::production::supervision(),
+        ["test", "--suite", "apic-refusal"] => vm::production::apic_refusal(),
+        ["test", "--suite", "storage-service"] => vm::production::storage_service(),
         ["test", "--suite", "lifecycle"] => vm::test_lifecycle(),
         ["test", "--suite", "wait"] => vm::test_wait(),
         ["test", "--suite", "console-read"] => vm::test_console_read(),
         ["test", "--suite", "ipc"] => vm::test_ipc(),
         ["test", "--suite", "spawn"] => vm::test_spawn(),
         ["test", "--suite", "spawn-args"] => vm::test_spawn_args(),
-        _ => Err("usage: cargo xtask <doctor|fetch|build|image|desktop-preview OUTPUT|desktop-live [PORT [720p|1080p en|uk]]|desktop-capture OUTPUT [en|uk]|installer-preview OUTPUT|installer-gpt-fixture NEW_RAW [boot]|uefi-disk-smoke RAW NEW_EVIDENCE_DIR|sdk-cli-smoke ELF NEW_EVIDENCE_DIR|sdk-ui-smoke ELF NEW_EVIDENCE_DIR|store-preview OUTPUT THEME LANGUAGE QUERY MANIFEST...|root-check RAW SECTOR PARTITION_ID VOLUME_ID|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|smp-alloc|smp-ipc|apic-ipi|apic-tlb|apic-tlb-range|ap-ring3|ap-queue|ap-stress|ap-wake|ap-owner|ap-syscall|ap-elf|ap-elf-wake|ap-elf-fault|ap-elf-timer|ap-elf-detach|ap-elf-interleave|ap-elf-concurrent|ap-elf-ipc|ap-native-context|scoped-mmio|display|pci|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|virtio-fat32|virtio-flush|virtio-write|virtio-root|virtio-root-commit|virtio-file|virtio-volume|virtio-inventory|virtio-replacement|virtio-namespace-edit|shell|scheduler|wakeup|sleep|production|supervision|lifecycle|wait|console-read|ipc|spawn|spawn-args|vfs]>".into()),
+        _ => Err("usage: cargo xtask <doctor|fetch|build|image|desktop-preview OUTPUT|desktop-live [PORT [720p|1080p en|uk]]|desktop-capture OUTPUT [en|uk]|installer-preview OUTPUT|installer-gpt-fixture NEW_RAW [boot]|uefi-disk-smoke RAW NEW_EVIDENCE_DIR|sdk-cli-smoke ELF NEW_EVIDENCE_DIR|sdk-ui-smoke ELF NEW_EVIDENCE_DIR|store-preview OUTPUT THEME LANGUAGE QUERY MANIFEST...|root-check RAW SECTOR PARTITION_ID VOLUME_ID|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|smp-alloc|smp-ipc|apic-ipi|apic-tlb|apic-tlb-range|ap-ring3|ap-queue|ap-stress|ap-wake|ap-owner|ap-syscall|ap-elf|ap-elf-wake|ap-elf-fault|ap-elf-timer|ap-elf-detach|ap-elf-interleave|ap-elf-concurrent|ap-elf-ipc|ap-native-context|ap-native-ud|ap-native-pf|scoped-mmio|display|pci|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|virtio-fat32|virtio-flush|virtio-write|virtio-root|virtio-root-commit|virtio-file|virtio-volume|virtio-inventory|virtio-replacement|virtio-namespace-edit|shell|scheduler|wakeup|sleep|production|apic-refusal|supervision|storage-service|lifecycle|wait|console-read|ipc|spawn|spawn-args|vfs]>".into()),
     }
 }
 

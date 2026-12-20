@@ -17,6 +17,11 @@ use super::{
 
 const FIRST: u64 = 64;
 
+pub(super) fn service_disk(output: &std::path::Path) -> Result<super::virtio_write::Disk> {
+    let image = replacement::original_image(geometry(255))?;
+    super::virtio_write::Disk::create_with_images(output, &image, image.clone())
+}
+
 fn partition_image(id: u8, last: u64) -> Vec<u8> {
     partitioned_image(4096, FIRST, last, guid(id, 0), guid(id, 2))
 }

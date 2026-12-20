@@ -104,14 +104,29 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     ));
     let ticks = arch::timer::probe().unwrap_or_else(|error| panic!("{error}"));
     arch::serial::line(format_args!("BNIX_PIT ticks={ticks}"));
-    #[cfg(feature = "storage-service")]
+    #[cfg(all(feature = "storage-service", not(feature = "vm-test")))]
     // SAFETY: The opt-in image's explicit Q35 fixture contract reserves the
     // sole late endpoint. The service checks that contract before access.
-    let _ = unsafe {
-        drivers::pci::run_service(&mut tables, &mut frames, &multiprocessor, |_, _, _| Ok(()))
+    let mounted_boot = unsafe {
+        drivers::pci::run_service(
+            &mut tables,
+            &mut frames,
+            &multiprocessor,
+            |volume, tables, frames| {
+                // Keep a started native run's result even on failure so fallback
+                // cannot launch another init after an already executed process.
+                Ok(process::native_mount::boot(
+                    tables, frames, init, &archive, volume,
+                ))
+            },
+        )
     };
-    process::boot_init(&tables, &mut frames, init, &archive)
-        .unwrap_or_else(|error| panic!("native init: {error:?}"));
+    #[cfg(all(feature = "storage-service", not(feature = "vm-test")))]
+    let native_result =
+        mounted_boot.unwrap_or_else(|| process::boot_init(&tables, &mut frames, init, &archive));
+    #[cfg(not(all(feature = "storage-service", not(feature = "vm-test"))))]
+    let native_result = process::boot_init(&tables, &mut frames, init, &archive);
+    native_result.unwrap_or_else(|error| panic!("native init: {error:?}"));
     arch::serial::line(format_args!("BNIX_PMM_FREE frames={}", frames.available()));
     arch::serial::line(format_args!("BNIX_BOOT_OK"));
     #[cfg(feature = "vm-test")]

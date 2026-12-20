@@ -286,6 +286,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             }
             #[cfg(not(feature = "vm-test"))]
             Ok(Slice::Terminated(outcome)) => {
+                if let Some(service) = external {
+                    service.retire(INIT)?;
+                }
                 self.live[index].take().unwrap().task.space.destroy(frames);
                 self.retire_ipc(INIT);
                 Ok(Event::InitTerminal(outcome))
@@ -446,6 +449,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         tables: &'kernel crate::memory::paging::Tables,
         frames: &mut FrameAllocator<'_>,
         archive: &bnix_initramfs::Archive<'kernel>,
+        mut external: Option<&mut dyn native_files::ExternalService>,
     ) -> Result<BootReport, Error> {
         let timer = PreemptionTimer::unmask();
         let mut preemptions = 0;
@@ -458,7 +462,13 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 self.console.record_idle(after - before);
                 continue;
             }
-            match self.step_with_archive(frames, tables, archive) {
+            let event = match external.as_mut() {
+                Some(service) => {
+                    self.step_inner(frames, Some((tables, archive)), Some(&mut **service))
+                }
+                None => self.step_with_archive(frames, tables, archive),
+            };
+            match event {
                 Ok(Event::Preempted(id)) => {
                     assert!(self.space(id).is_some());
                     preemptions += 1;

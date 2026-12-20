@@ -99,9 +99,9 @@ pub(super) trait ExternalService {
     fn retire(&mut self, owner: bnix_lifecycle::Pid) -> Result<(), Error>;
 }
 
-struct ArchiveFiles<'a, 'archive> {
-    table: &'a mut Files<'archive>,
-    archive: &'a Archive<'archive>,
+pub(super) struct ArchiveFiles<'a, 'archive> {
+    pub(super) table: &'a mut Files<'archive>,
+    pub(super) archive: &'a Archive<'archive>,
 }
 
 impl FileOperations for ArchiveFiles<'_, '_> {

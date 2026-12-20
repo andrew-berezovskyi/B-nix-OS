@@ -31,6 +31,8 @@ pub(crate) mod ipc_test;
 #[cfg(feature = "vm-test")]
 pub(crate) mod lifecycle_test;
 mod native_files;
+#[cfg(all(feature = "storage-service", not(feature = "vm-test")))]
+pub(crate) mod native_mount;
 mod native_scheduler;
 #[cfg(feature = "vm-test")]
 pub(crate) mod nested_test;
@@ -561,18 +563,28 @@ pub(crate) fn boot_init<'kernel>(
     executable: &[u8],
     archive: &bnix_initramfs::Archive<'kernel>,
 ) -> Result<(), elf::LoadError> {
+    boot_init_inner(kernel, frames, executable, archive, None)
+}
+
+fn boot_init_inner<'kernel>(
+    kernel: &'kernel Tables,
+    frames: &mut FrameAllocator<'_>,
+    executable: &[u8],
+    archive: &bnix_initramfs::Archive<'kernel>,
+    external: Option<&mut dyn native_files::ExternalService>,
+) -> Result<(), elf::LoadError> {
     let before = frames.available();
     let task = elf::load(kernel, frames, executable, &[b"/sbin/init"], &[])?.into_native_task();
     #[cfg(feature = "vm-test")]
     let (outcome, preemptions, tasks) = {
-        let _ = archive;
+        let _ = (archive, external);
         let (outcome, preemptions) = task.run_boot(frames)?;
         (outcome, preemptions, 1)
     };
     #[cfg(not(feature = "vm-test"))]
     let (outcome, preemptions, tasks, spawned, reaped, parked_waits, reads, bytes, idle_ticks) = {
         let report = native_scheduler::processes::Processes::<8>::new(task)
-            .run_boot(kernel, frames, archive)?;
+            .run_boot(kernel, frames, archive, external)?;
         (
             report.outcome,
             report.preemptions,

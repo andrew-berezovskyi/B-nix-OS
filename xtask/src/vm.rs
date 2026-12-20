@@ -35,6 +35,7 @@ const TIMEOUT: Duration = Duration::from_secs(25);
 #[derive(Clone, Copy)]
 pub enum Profile {
     Normal,
+    StorageService,
     Boot,
     Fault(&'static str, u8),
     Memory,
@@ -172,6 +173,8 @@ pub(crate) enum ApElfMode {
     Concurrent,
     IpcReceive,
     NativeContext,
+    NativeInvalidOpcode,
+    NativePageFault,
 }
 
 impl ApElfMode {
@@ -186,6 +189,8 @@ impl ApElfMode {
             Self::Concurrent => "ap-elf-concurrent",
             Self::IpcReceive => "ap-elf-ipc",
             Self::NativeContext => "ap-native-context",
+            Self::NativeInvalidOpcode => "ap-native-ud",
+            Self::NativePageFault => "ap-native-pf",
         }
     }
 }
@@ -194,6 +199,7 @@ impl Profile {
     fn name(self) -> &'static str {
         match self {
             Self::Normal => "normal",
+            Self::StorageService => "storage-service",
             Self::Boot => "boot",
             Self::Fault(name, _) => name,
             Self::Memory => "memory",
@@ -337,14 +343,21 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_AP_ELF_CONCURRENT_TEST")
         .env_remove("BNIX_AP_ELF_IPC_TEST")
         .env_remove("BNIX_AP_NATIVE_CONTEXT_TEST")
+        .env_remove("BNIX_AP_NATIVE_FAULT_TEST")
         .env_remove("BNIX_SMP_ALLOC_TEST")
         .env_remove("BNIX_SMP_IPC_TEST")
         .env_remove("BNIX_SMP_LOCK_TEST")
-        .env_remove("BNIX_HEAP_TEST");
-    if !matches!(profile, Profile::Normal) {
+        .env_remove("BNIX_HEAP_TEST")
+        .env_remove("BNIX_STORAGE_SERVICE_PROFILE");
+    if !matches!(profile, Profile::Normal | Profile::StorageService) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
     } else {
         cargo.args(["--features", "bnix-init/supervisor"]);
+    }
+    if matches!(profile, Profile::StorageService) {
+        cargo
+            .args(["--features", "bnix-kernel/storage-service"])
+            .env("BNIX_STORAGE_SERVICE_PROFILE", "q35-rootfs-ro-v1");
     }
     if let Profile::Fault(name, _) = profile {
         cargo.env("BNIX_FAULT", name);
@@ -495,20 +508,26 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         cargo.env("BNIX_AP_SYSCALL_TEST", "1");
     }
     if let Profile::ApElf { mode, .. } = profile {
-        cargo.env(
-            match mode {
-                ApElfMode::Single => "BNIX_AP_ELF_TEST",
-                ApElfMode::Wake => "BNIX_AP_ELF_WAKE_TEST",
-                ApElfMode::Fault => "BNIX_AP_ELF_FAULT_TEST",
-                ApElfMode::Timer => "BNIX_AP_ELF_TIMER_TEST",
-                ApElfMode::Detach => "BNIX_AP_ELF_DETACH_TEST",
-                ApElfMode::Interleave => "BNIX_AP_ELF_INTERLEAVE_TEST",
-                ApElfMode::Concurrent => "BNIX_AP_ELF_CONCURRENT_TEST",
-                ApElfMode::IpcReceive => "BNIX_AP_ELF_IPC_TEST",
-                ApElfMode::NativeContext => "BNIX_AP_NATIVE_CONTEXT_TEST",
-            },
-            "1",
-        );
+        let key = match mode {
+            ApElfMode::Single => "BNIX_AP_ELF_TEST",
+            ApElfMode::Wake => "BNIX_AP_ELF_WAKE_TEST",
+            ApElfMode::Fault => "BNIX_AP_ELF_FAULT_TEST",
+            ApElfMode::Timer => "BNIX_AP_ELF_TIMER_TEST",
+            ApElfMode::Detach => "BNIX_AP_ELF_DETACH_TEST",
+            ApElfMode::Interleave => "BNIX_AP_ELF_INTERLEAVE_TEST",
+            ApElfMode::Concurrent => "BNIX_AP_ELF_CONCURRENT_TEST",
+            ApElfMode::IpcReceive => "BNIX_AP_ELF_IPC_TEST",
+            ApElfMode::NativeContext => "BNIX_AP_NATIVE_CONTEXT_TEST",
+            ApElfMode::NativeInvalidOpcode | ApElfMode::NativePageFault => {
+                "BNIX_AP_NATIVE_FAULT_TEST"
+            }
+        };
+        let value = match mode {
+            ApElfMode::NativeInvalidOpcode => "ud",
+            ApElfMode::NativePageFault => "pf",
+            _ => "1",
+        };
+        cargo.env(key, value);
     }
     if matches!(profile, Profile::SmpAllocator { .. }) {
         cargo.env("BNIX_SMP_ALLOC_TEST", "1");
@@ -1410,7 +1429,9 @@ fn test_apic_pair(baseline: Profile, hardened: Profile) -> Result {
             | Profile::ApOwner { .. }
             | Profile::ApicTlbRange { .. }
             | Profile::ApElf {
-                mode: ApElfMode::NativeContext,
+                mode: ApElfMode::NativeContext
+                    | ApElfMode::NativeInvalidOpcode
+                    | ApElfMode::NativePageFault,
                 ..
             }
     ) {
@@ -1941,6 +1962,17 @@ fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Resul
                     (
                         "BNIX_AP_NATIVE_CONTEXT_OK ",
                         format!("BNIX_AP_NATIVE_CONTEXT_OK cpus={cpus} aps=1 tasks=2 exits=2 generations=2 denied=1 frames=recovered irq=masked"),
+                        false,
+                    )
+                }
+                ApElfMode::NativeInvalidOpcode | ApElfMode::NativePageFault => {
+                    let (vector, error) = match mode {
+                        ApElfMode::NativeInvalidOpcode => (6, 0),
+                        _ => (14, 4),
+                    };
+                    (
+                        "BNIX_AP_NATIVE_FAULT_OK ",
+                        format!("BNIX_AP_NATIVE_FAULT_OK cpus={cpus} aps=1 tasks=2 vector={vector} error={error:#x} cr2=0x0 faults=1 healthy=29 generations=2 frames=recovered irq=masked"),
                         false,
                     )
                 }
@@ -2732,6 +2764,20 @@ mod tests {
                     mode: ApElfMode::NativeContext,
                 },
                 "BNIX_AP_NATIVE_CONTEXT_OK cpus=4 aps=1 tasks=2 exits=2 generations=2 denied=1 frames=recovered irq=masked",
+            ),
+            (
+                Profile::ApElf {
+                    hardened: true,
+                    mode: ApElfMode::NativeInvalidOpcode,
+                },
+                "BNIX_AP_NATIVE_FAULT_OK cpus=4 aps=1 tasks=2 vector=6 error=0x0 cr2=0x0 faults=1 healthy=29 generations=2 frames=recovered irq=masked",
+            ),
+            (
+                Profile::ApElf {
+                    hardened: true,
+                    mode: ApElfMode::NativePageFault,
+                },
+                "BNIX_AP_NATIVE_FAULT_OK cpus=4 aps=1 tasks=2 vector=14 error=0x4 cr2=0x0 faults=1 healthy=29 generations=2 frames=recovered irq=masked",
             ),
             (
                 Profile::SmpAllocator { hardened: true },

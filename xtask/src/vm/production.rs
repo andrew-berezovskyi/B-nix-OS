@@ -48,6 +48,318 @@ pub(crate) fn smoke() -> Result {
     Ok(())
 }
 
+/// With PAT disabled, the ordinary kernel must leave LAPIC authority unavailable
+/// and still run the existing PIC/BSP-owned shell to completion.
+pub(crate) fn apic_refusal() -> Result {
+    let iso = image(Profile::Normal)?;
+    let output = Profile::Normal.output();
+    for cpus in [1, 2, 4, 8] {
+        let id = format!("production-no-pat-{cpus}vcpu");
+        let vars = copy_vars(&output, &id)?;
+        boot_case(
+            qemu(&iso, &vars, 256, cpus, true, "qemu64,-pat"),
+            &output,
+            &id,
+            &COMMANDS,
+            |log| {
+                super::madt_verdict(log, cpus)?;
+                super::ap_entry_registry_verdict(log, cpus)?;
+                apic_refusal_verdict(log)?;
+                ap_timer_verdict(log, cpus, false)?;
+                ready_verdict(log, false)
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn apic_refusal_verdict(log: &str) -> Result {
+    let mut mapping = log
+        .lines()
+        .filter(|line| line.starts_with("BNIX_LAPIC_MAPPING"));
+    let mut authority = log
+        .lines()
+        .filter(|line| line.starts_with("BNIX_LAPIC_AUTHORITY"));
+    if mapping.next() != Some("BNIX_LAPIC_MAPPING_UNAVAILABLE xAPIC, MSR or PAT unavailable")
+        || mapping.next().is_some()
+        || authority.next()
+            != Some("BNIX_LAPIC_AUTHORITY_UNAVAILABLE MADT and hardware xAPIC mapping disagree")
+        || authority.next().is_some()
+    {
+        return Err("missing exact fail-closed LAPIC mapping and authority diagnostic".into());
+    }
+    Ok(())
+}
+
+fn ap_timer_verdict(log: &str, cpus: u8, authority: bool) -> Result {
+    let aps = cpus.checked_sub(1).ok_or("invalid CPU count")?;
+    let expected = if aps == 0 {
+        format!("BNIX_AP_TIMER_OWNER_SKIP cpus={cpus} aps=0 reason=no-ap")
+    } else if !authority {
+        format!("BNIX_AP_TIMER_OWNER_SKIP cpus={cpus} aps={aps} reason=authority-unavailable")
+    } else {
+        format!(
+            "BNIX_AP_TIMER_OWNER_OK cpus={cpus} aps={aps} generation=3 deliveries={aps} eois={aps} frames=guarded lvt=masked if=masked routes=unchanged"
+        )
+    };
+    let mut markers = log
+        .lines()
+        .filter(|line| line.starts_with("BNIX_AP_TIMER_OWNER_"));
+    if markers.next() != Some(expected.as_str()) || markers.next().is_some() {
+        return Err(format!("missing exact AP timer ownership evidence {expected:?}").into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn ap_timer_requires_a_delivery_and_eoi_for_each_ap() {
+    let success = "BNIX_AP_TIMER_OWNER_OK cpus=4 aps=3 generation=3 deliveries=3 eois=3 frames=guarded lvt=masked if=masked routes=unchanged";
+    let refused = "BNIX_AP_TIMER_OWNER_SKIP cpus=4 aps=3 reason=authority-unavailable";
+    assert!(ap_timer_verdict(success, 4, true).is_ok());
+    assert!(ap_timer_verdict(refused, 4, false).is_ok());
+    assert!(ap_timer_verdict(refused, 4, true).is_err());
+    assert!(ap_timer_verdict(&success.replace("eois=3", "eois=2"), 4, true).is_err());
+    assert!(ap_timer_verdict(&format!("{success}\n{refused}"), 4, true).is_err());
+    assert!(
+        ap_timer_verdict(
+            "BNIX_AP_TIMER_OWNER_SKIP cpus=1 aps=0 reason=no-ap",
+            1,
+            true
+        )
+        .is_ok()
+    );
+}
+
+/// Exercise the opt-in ordinary kernel storage owner and then the real shell.
+/// Every backend is a new regular-file fixture and must remain byte-identical.
+pub(crate) fn storage_service() -> Result {
+    let profile = Profile::StorageService;
+    let iso = image(profile)?;
+    let output = profile.output();
+    let payload: Vec<u8> = (0..600)
+        .map(|index| (index as u8).wrapping_mul(17).wrapping_add(0x42))
+        .collect();
+    let final_line = payload
+        .rsplit(|&byte| byte == b'\n')
+        .next()
+        .expect("fixture payload");
+    let payload_prompt = format!("{}bnix> ", String::from_utf8_lossy(final_line));
+    let mounted_commands: [(&str, &[u8]); 7] = [
+        COMMANDS[0],
+        COMMANDS[1],
+        COMMANDS[2],
+        COMMANDS[3],
+        (MISSING, b"cat /mnt/rootfs/missing\r"),
+        (MISSING, b"cat /mnt/rootfs/report\r"),
+        (&payload_prompt, b"exit 23\r"),
+    ];
+    for cpu in ["qemu64", "max"] {
+        for case in StorageCase::ALL {
+            let cpus = if case == StorageCase::MultipleCpus {
+                2
+            } else {
+                1
+            };
+            let id = format!("storage-service-{cpu}-{}", case.name());
+            let vars = copy_vars(&output, &id)?;
+            let disk = super::virtio_namespace::service_disk(&output)?;
+            let mut command = qemu(&iso, &vars, 256, cpus, true, cpu);
+            if case != StorageCase::BridgeAbsent {
+                command.args(["-device", "pcie-root-port,id=p416rp,bus=pcie.0,addr=0x6,slot=6,chassis=6,bus-reserve=1,mem-reserve=1M,pref64-reserve=1M"]);
+            }
+            let path = disk.path().to_string_lossy().replace(',', ",,");
+            let media = if case == StorageCase::Writable {
+                ""
+            } else {
+                "readonly=on,"
+            };
+            command.args([
+                "-drive",
+                &format!("if=none,id=pci-probe,format=raw,{media}file={path}"),
+            ]);
+            if case == StorageCase::ColdPresent {
+                command.args(["-device", "virtio-blk-pci,bus=p416rp,addr=0,drive=pci-probe,disable-legacy=on,queue-size=8"]);
+            }
+            let hotplug = if matches!(case, StorageCase::ReadOnly | StorageCase::Writable) {
+                let endpoint = super::pci_hotplug::Endpoint::create()?;
+                command.args(["-qmp", &endpoint.qemu_argument()]);
+                Some(endpoint)
+            } else {
+                None
+            };
+            let commands = if case == StorageCase::ReadOnly {
+                &mounted_commands[..]
+            } else {
+                &COMMANDS[..]
+            };
+            let byte_count = commands.iter().map(|(_, bytes)| bytes.len()).sum();
+            let boot = boot_case_with_fault(
+                command,
+                &output,
+                &id,
+                commands,
+                false,
+                hotplug.as_ref(),
+                |log| {
+                    super::native_topology_verdict(log, cpus)?;
+                    ap_timer_verdict(log, cpus, true)?;
+                    storage_service_verdict(log, case)?;
+                    storage_native_verdict(log, case)?;
+                    if case == StorageCase::ReadOnly {
+                        let raw_serial = fs::read(output.join(format!("{id}.serial.log")))?;
+                        if raw_serial
+                            .windows(payload.len())
+                            .filter(|window| *window == payload)
+                            .count()
+                            != 1
+                        {
+                            return Err(
+                                "native shell did not emit the exact mounted file bytes once"
+                                    .into(),
+                            );
+                        }
+                    }
+                    ready_verdict_with_count(log, cpu == "max", byte_count)
+                },
+            );
+            // Evaluate the media oracle even when the boot verdict is negative.
+            disk.verify_committed()?;
+            boot?;
+            println!("PASS {id} whole disposable image unchanged");
+        }
+    }
+    Ok(())
+}
+
+fn storage_native_verdict(log: &str, case: StorageCase) -> Result {
+    let mut lines = log
+        .lines()
+        .filter(|line| line.starts_with("BNIX_STORAGE_NATIVE_FILES "));
+    let expected = (case == StorageCase::ReadOnly).then_some("BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=600 descriptors=0");
+    if lines.next() != expected || lines.next().is_some() {
+        return Err("missing exact native mounted file descriptor ownership evidence".into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StorageCase {
+    ReadOnly,
+    Writable,
+    ColdPresent,
+    BridgeAbsent,
+    TargetAbsent,
+    MultipleCpus,
+}
+
+impl StorageCase {
+    const ALL: [Self; 6] = [
+        Self::ReadOnly,
+        Self::Writable,
+        Self::ColdPresent,
+        Self::BridgeAbsent,
+        Self::TargetAbsent,
+        Self::MultipleCpus,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "readonly",
+            Self::Writable => "writable-refused",
+            Self::ColdPresent => "cold-refused",
+            Self::BridgeAbsent => "bridge-absent",
+            Self::TargetAbsent => "target-absent",
+            Self::MultipleCpus => "multiple-cpus",
+        }
+    }
+
+    fn marker(self) -> &'static str {
+        match self {
+            Self::ReadOnly => {
+                "BNIX_STORAGE_SERVICE outcome=ready bdf=01:00.0 generation=12 directories=1 files=1 bytes=600 denied_reads=0 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+            }
+            Self::Writable => {
+                "BNIX_STORAGE_SERVICE outcome=refused reason=not-readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+            }
+            Self::ColdPresent => {
+                "BNIX_STORAGE_SERVICE outcome=refused reason=cold-present config_writes=0 selector_restored=1"
+            }
+            Self::BridgeAbsent => {
+                "BNIX_STORAGE_SERVICE outcome=refused reason=bridge-absent config_writes=0 selector_restored=1"
+            }
+            Self::TargetAbsent => {
+                "BNIX_STORAGE_SERVICE outcome=refused reason=target-absent config_writes=0 selector_restored=1"
+            }
+            Self::MultipleCpus => {
+                "BNIX_STORAGE_SERVICE outcome=skipped reason=multiple-cpus config_writes=0"
+            }
+        }
+    }
+}
+
+fn storage_service_verdict(log: &str, case: StorageCase) -> Result {
+    let mut evidence = log
+        .lines()
+        .filter(|line| line.starts_with("BNIX_STORAGE_SERVICE "));
+    if evidence.next() != Some(case.marker()) || evidence.next().is_some() {
+        return Err(format!("missing exact storage service evidence {:?}", case.marker()).into());
+    }
+    let mut hotplug_ready = log
+        .lines()
+        .filter(|line| line.starts_with("BNIX_PCI_HOTPLUG_READY "));
+    let expected = matches!(
+        case,
+        StorageCase::ReadOnly | StorageCase::Writable | StorageCase::TargetAbsent
+    )
+    .then_some("BNIX_PCI_HOTPLUG_READY bridge=00:06.0 bus=01 target=01:00.0");
+    if hotplug_ready.next() != expected || hotplug_ready.next().is_some() {
+        return Err("unexpected storage service hotplug readiness".into());
+    }
+    let mut route = log
+        .lines()
+        .filter(|line| line.starts_with("BNIX_STORAGE_SERVICE_ROUTE "));
+    let expected_route = expected
+        .map(|_| "BNIX_STORAGE_SERVICE_ROUTE primary=0 secondary=01 subordinate=02 empty=1");
+    if route.next() != expected_route || route.next().is_some() {
+        return Err("missing exact reserved PCI route evidence".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn service_verdict_requires_authorized_outcome_and_exact_readiness() {
+    let ready = "BNIX_PCI_HOTPLUG_READY bridge=00:06.0 bus=01 target=01:00.0";
+    let route = "BNIX_STORAGE_SERVICE_ROUTE primary=0 secondary=01 subordinate=02 empty=1";
+    let success = StorageCase::ReadOnly.marker();
+    let valid = format!("{route}\n{ready}\n{success}");
+    assert!(storage_service_verdict(&valid, StorageCase::ReadOnly).is_ok());
+    assert!(storage_service_verdict(&valid, StorageCase::Writable).is_err());
+    assert!(storage_service_verdict(success, StorageCase::ReadOnly).is_err());
+    assert!(
+        storage_service_verdict(&format!("{valid}\n{success}"), StorageCase::ReadOnly).is_err()
+    );
+    assert!(
+        storage_service_verdict(
+            &valid.replace("readonly=1", "readonly=0"),
+            StorageCase::ReadOnly
+        )
+        .is_err()
+    );
+    assert!(
+        storage_service_verdict(StorageCase::ColdPresent.marker(), StorageCase::ColdPresent)
+            .is_ok()
+    );
+    assert!(
+        storage_service_verdict(
+            &format!("{ready}\n{}", StorageCase::ColdPresent.marker()),
+            StorageCase::ColdPresent
+        )
+        .is_err()
+    );
+}
+
 /// Run the ordinary kernel and init against a private shell ELF that can
 /// produce an attributable hardware user fault on a controlled request.
 pub(crate) fn supervision() -> Result {
@@ -96,8 +408,10 @@ pub(crate) fn supervision() -> Result {
             &id,
             &INPUT,
             true,
+            None,
             |log| {
                 super::native_topology_verdict(log, 1)?;
+                ap_timer_verdict(log, 1, true)?;
                 supervision_verdict(log, cpu == "max")
             },
         )?;
@@ -195,6 +509,7 @@ fn shell_case(
 ) -> Result {
     boot_case(command, output, id, &COMMANDS, |log| {
         super::native_topology_verdict(log, cpus)?;
+        ap_timer_verdict(log, cpus, true)?;
         ready_verdict(log, cpu == "max")
     })
 }
@@ -206,7 +521,7 @@ fn boot_case(
     commands: &[(&str, &[u8])],
     verdict: impl FnOnce(&str) -> Result,
 ) -> Result {
-    boot_case_with_fault(command, output, id, commands, false, verdict)
+    boot_case_with_fault(command, output, id, commands, false, None, verdict)
 }
 
 fn boot_case_with_fault(
@@ -215,6 +530,7 @@ fn boot_case_with_fault(
     id: &str,
     commands: &[(&str, &[u8])],
     allow_user_fault: bool,
+    hotplug: Option<&super::pci_hotplug::Endpoint>,
     verdict: impl FnOnce(&str) -> Result,
 ) -> Result {
     let serial_path = output.join(format!("{id}.serial.log"));
@@ -227,6 +543,14 @@ fn boot_case_with_fault(
         .spawn()?;
     let started = Instant::now();
     let result = (|| {
+        if let Some(endpoint) = hotplug {
+            match endpoint.attach(&serial_path, true)? {
+                super::pci_hotplug::AttachReply::Confirmed => {}
+                super::pci_hotplug::AttachReply::LostAfterDeviceAdd => {
+                    return Err("production storage hotplug reply was lost".into());
+                }
+            }
+        }
         let mut input = guest
             .stdin
             .take()
@@ -374,6 +698,14 @@ fn sdk_verdict(log: &str, expect_smap: bool, example: SdkExample) -> Result {
 }
 
 fn ready_verdict(log: &str, expect_smap: bool) -> Result {
+    ready_verdict_with_count(
+        log,
+        expect_smap,
+        COMMANDS.iter().map(|(_, bytes)| bytes.len()).sum(),
+    )
+}
+
+fn ready_verdict_with_count(log: &str, expect_smap: bool, byte_count: usize) -> Result {
     let lines: Vec<_> = log.lines().collect();
     let scheduler = lines.iter().position(|line| {
         line.strip_prefix("BNIX_BOOT_SCHEDULER tasks=2 preemptions=")
@@ -400,7 +732,6 @@ fn ready_verdict(log: &str, expect_smap: bool) -> Result {
     let waited = lines
         .iter()
         .position(|&line| line == "BNIX_BOOT_WAIT parked=1");
-    let byte_count: usize = COMMANDS.iter().map(|(_, bytes)| bytes.len()).sum();
     let console_prefix =
         format!("BNIX_BOOT_CONSOLE reads={byte_count} bytes={byte_count} idle_ticks=");
     let console = lines.iter().position(|line| {
