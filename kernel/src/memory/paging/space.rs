@@ -13,6 +13,11 @@ use crate::{
     memory::frame_access::{AccountedFrames, FrameAccess},
 };
 
+#[cfg(not(feature = "vm-test"))]
+mod activity;
+#[cfg(not(feature = "vm-test"))]
+use activity::RootActivity;
+
 pub(super) const USER_END: u64 = 0x0000_8000_0000_0000;
 const USER_SLOTS: usize = ENTRIES / 2;
 
@@ -23,6 +28,8 @@ pub(crate) struct AddressSpace<'kernel> {
     kernel: &'kernel Tables,
     tables: Tables,
     owned_frames: usize,
+    #[cfg(not(feature = "vm-test"))]
+    activity: RootActivity,
     bsp_only: PhantomData<*mut ()>,
 }
 
@@ -57,6 +64,8 @@ impl<'kernel> AddressSpace<'kernel> {
                 mmio_policy: None,
             },
             owned_frames,
+            #[cfg(not(feature = "vm-test"))]
+            activity: RootActivity::new(),
             bsp_only: PhantomData,
         })
     }
@@ -75,6 +84,35 @@ impl<'kernel> AddressSpace<'kernel> {
         Ok(())
     }
 
+    fn require_inactive(&self) -> Result<(), Error> {
+        Self::require_kernel(self.kernel)?;
+        #[cfg(not(feature = "vm-test"))]
+        if !self.activity.inactive() {
+            return Err(Error::Control(
+                "changing process mappings requires an inactive root",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    fn verify_activation(slot: mp::NativeCpuSlot, root: u64) {
+        assert_eq!(
+            mp::native_bsp_slot(),
+            Some(slot),
+            "root activation lost its CPU owner"
+        );
+        assert!(
+            paging::interrupts_disabled(),
+            "root activation returned with IRQs enabled"
+        );
+        assert_eq!(
+            paging::root(),
+            root,
+            "root activation returned under a different CR3"
+        );
+    }
+
     fn user_indices(page: u64) -> Result<[usize; 4], Error> {
         if !(FRAME_BYTES..USER_END).contains(&page) {
             return Err(Error::InvalidAddress);
@@ -88,7 +126,7 @@ impl<'kernel> AddressSpace<'kernel> {
         permissions: Permissions,
         frames: &mut impl FrameAccess,
     ) -> Result<(), Error> {
-        Self::require_kernel(self.kernel)?;
+        self.require_inactive()?;
         let indices = Self::user_indices(page)?;
         let before = self.owned_frames;
         let mut frames = AccountedFrames::new(frames, &mut self.owned_frames);
@@ -111,7 +149,7 @@ impl<'kernel> AddressSpace<'kernel> {
     }
 
     pub(crate) fn protect(&mut self, page: u64, permissions: Permissions) -> Result<(), Error> {
-        Self::require_kernel(self.kernel)?;
+        self.require_inactive()?;
         let indices = Self::user_indices(page)?;
         let (table, entry) = self.user_leaf(indices, false)?;
         self.tables
@@ -121,7 +159,7 @@ impl<'kernel> AddressSpace<'kernel> {
     }
 
     pub(crate) fn unmap(&mut self, page: u64, frames: &mut impl FrameAccess) -> Result<(), Error> {
-        Self::require_kernel(self.kernel)?;
+        self.require_inactive()?;
         let indices = Self::user_indices(page)?;
         let before = self.owned_frames;
         let mut frames = AccountedFrames::new(frames, &mut self.owned_frames);
@@ -249,22 +287,42 @@ impl<'kernel> AddressSpace<'kernel> {
             ));
         }
         let switched = previous != self.tables.root;
+        #[cfg(not(feature = "vm-test"))]
+        let (slot, lease) = {
+            let slot = mp::native_bsp_slot()
+                .ok_or(Error::Control("root activation requires the verified BSP"))?;
+            let lease = self
+                .activity
+                .enter(switched)
+                .ok_or(Error::Control("root activation scope is inconsistent"))?;
+            (slot, lease)
+        };
         if switched {
             // SAFETY: Creation copied the live supervisor entries. The shared
             // kernel borrow keeps those branches in place while this root lives.
             unsafe { paging::switch_root(self.tables.root) };
         }
+        #[cfg(not(feature = "vm-test"))]
+        Self::verify_activation(slot, self.tables.root);
         let result = operation();
+        #[cfg(not(feature = "vm-test"))]
+        Self::verify_activation(slot, self.tables.root);
         if switched {
             // SAFETY: The same kernel mappings and live BSP stack are present
             // in the saved kernel root, whose lifetime is still borrowed.
             unsafe { paging::switch_root(previous) };
         }
+        #[cfg(not(feature = "vm-test"))]
+        {
+            Self::verify_activation(slot, previous);
+            lease.finish();
+        }
         Ok(result)
     }
 
     pub(crate) fn destroy(self, frames: &mut impl FrameAccess) {
-        Self::require_kernel(self.kernel).expect("destroy inactive process root");
+        self.require_inactive()
+            .expect("destroy inactive process root");
         let mut remaining = self.owned_frames;
         let mut frames = AccountedFrames::new(frames, &mut remaining);
         for slot in 0..USER_SLOTS {
