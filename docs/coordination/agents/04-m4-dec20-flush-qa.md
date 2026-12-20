@@ -141,3 +141,23 @@ The persistent Windows worktree evidence directory is `target/qa/4d96389-evidenc
 - `virtio-namespace-edit.log` `4ed101eb7b6a3db011358e6073d00136082a32b78ec2f7fa84012957b226a220`
 
 No failures occurred in these five requested commands. The remaining M4 acceptance work includes ordinary concurrent native task placement, allocator and IPC stress, persistent VFS operations and physical hardware qualification.
+
+## Combined live ACPI and ordinary PCI evidence
+
+Exact integration `23fa97b3c0f20840a9e6f9fae9a96c55cbdf715a` passed the exact three-workspace lock checks in two independent clean WSL Git archives, one under a normal directory path and the other under a path containing spaces. Both `cargo xtask image` commands exited zero with separate build outputs and verified Limine assets. The resulting hashes and byte comparisons matched:
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Ordinary ISO | `0b97a34d534d75cc1defe50db035aee50cf3de4d2f59c1f508d8b6b4f2cb937c` |
+| Kernel ELF | `94ab162c666e44d9bebffd68112b6ee5e37540548e72c109d0f11e4e27677aa5` |
+| Initramfs | `957a29abca417d7499a0372d956f141f68aaa9683ec1233d195ae74a67c68693` |
+
+All three `cmp` comparisons succeeded. Both copies and manifests are retained in the Windows QA worktree `target/qa/23fa97b-evidence/{first,second}/`.
+
+The exact normal profile `cargo xtask test --suite production` passed eight guests (qemu64 and max, each at 1, 2, 4 and 8 vCPUs) with exit zero and host stopping after the complete serial verdict. All eight guests emitted the bounded PCI inventory `outcome=ready buses=1 storage=1 config_writes=0 selector_restored=1`, with the observed storage controller `00:1f.2`, vendor/device `8086:2922`, command `0007`, and `kernel_owned=0`. The MADT reported the exact corresponding CPU count, one I/O APIC, LAPIC `0xfee00000`, `ro=1 nx=1 denied=2 routes=unchanged`, and all emitted `BNIX_BOOT_OK`. This confirms topology discovery on the tested QEMU platform. It does not establish ordinary AP process scheduling, device ownership, native storage mounts, or firmware interrupt routing.
+
+ACPI source review verified that the boot memory map first checks full endpoints for integer overflow and physical bounds. The ACPI copy authority is restricted to disjoint, page-aligned reclaimable type-2 memory, at most 32 ranges and 4 MiB. The active kernel root and exact read-only supervisor NX leaves are checked before every copy. The root table is bounded at 256 entries, and the MADT at 64 KiB. Copied tables are checksummed before parsing, the two invalid-copy probes preserve sentinel bytes, and the enabled CPU list matches the boot CPU set. I/O APIC record addresses are checked for alignment and physical extent. Their unique ownership and interrupt/GSI coverage are still separate prerequisites to installing routes.
+
+PCI source review verified the q35 and TCG identity checks and sole bootstrap BSP/IF exclusion before AP release. The mechanism writes only the selector, reads configuration data, and restores and verifies the exact previous selector. Bounded bus/depth/storage counts, disjoint child routes and stable storage IDs are checked before emitting observations. The firmware command register is reported rather than changed. No configuration write, driver attachment or DMA access is inferred from the inventory.
+
+Durable Windows evidence includes `target/qa/23fa97b-evidence/repro-result.log` (SHA-256 `f67a69f166ad352e0210a68b2cb0bd57871b74ac44becb3f505230f40ab086a5`), `production.log` (SHA-256 `e7cdcfc0308912b66b269292dd412eca95c6afdc13dec0d6c2d01d6950066599`), both lock/build logs and the eight individual serial files. No other native suites were duplicated by independent QA for this revision.
