@@ -5,7 +5,7 @@ use core::cell::UnsafeCell;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "vm-test")]
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
+use core::sync::atomic::{AtomicU8, AtomicU32};
 
 use super::{
     syscall_entry::{self, EntryScratch},
@@ -37,13 +37,25 @@ static AP_ENTRY: [CpuEntry; crate::boot::mp::MAX_CPUS] =
 static AP_PREPARED: [AtomicBool; crate::boot::mp::MAX_CPUS] =
     [const { AtomicBool::new(false) }; crate::boot::mp::MAX_CPUS];
 #[cfg(feature = "vm-test")]
-static AP_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
+const AP_IDLE: u8 = 0;
 #[cfg(feature = "vm-test")]
-static AP_LAPIC: AtomicU32 = AtomicU32::new(u32::MAX);
+const AP_TRANSITION: u8 = 1;
 #[cfg(feature = "vm-test")]
-static AP_TOP: AtomicU64 = AtomicU64::new(0);
+const AP_ACTIVE: u8 = 2;
+
 #[cfg(feature = "vm-test")]
-static AP_BYTES: AtomicU64 = AtomicU64::new(0);
+struct ApAdmission {
+    phase: AtomicU8,
+    lapic: AtomicU32,
+}
+
+#[cfg(feature = "vm-test")]
+static AP_ADMISSION: [ApAdmission; crate::boot::mp::MAX_CPUS] = [const {
+    ApAdmission {
+        phase: AtomicU8::new(AP_IDLE),
+        lapic: AtomicU32::new(u32::MAX),
+    }
+}; crate::boot::mp::MAX_CPUS];
 
 const EFER: u32 = 0xc000_0080;
 const STAR: u32 = 0xc000_0081;
@@ -195,10 +207,19 @@ pub(crate) fn ap_native_slot() -> Option<super::mp::NativeCpuSlot> {
     if !super::ap_native_test::ENABLED || !super::paging::interrupts_disabled() {
         return None;
     }
-    let slot = AP_SLOT.load(Ordering::Acquire);
-    let entry = AP_ENTRY.get(slot)?;
-    let owner = super::mp::native_ap_slot(slot, AP_LAPIC.load(Ordering::Relaxed))?;
-    (read_msr(KERNEL_GS_BASE) == entry.0.get().addr() as u64).then_some(owner)
+    // Resolve the immutable hardware GDT/LAPIC owner before consulting its
+    // alternate GS. Another active AP's scratch is never a candidate pointer.
+    AP_ADMISSION
+        .iter()
+        .enumerate()
+        .find_map(|(slot, admission)| {
+            if admission.phase.load(Ordering::Acquire) != AP_ACTIVE {
+                return None;
+            }
+            let owner = super::mp::native_ap_slot(slot, admission.lapic.load(Ordering::Relaxed))?;
+            let entry = &AP_ENTRY[slot];
+            (read_msr(KERNEL_GS_BASE) == entry.0.get().addr() as u64).then_some(owner)
+        })
 }
 
 /// Install a short-lived ordinary entry owner on the checked private AP.
@@ -211,17 +232,16 @@ pub(super) fn with_ap_entry<T>(
     bytes: u64,
     operation: impl FnOnce() -> T,
 ) -> Result<T, &'static str> {
+    let admission = AP_ADMISSION
+        .get(slot)
+        .ok_or("ordinary AP slot out of range")?;
     if !super::ap_native_test::ENABLED
         || !super::paging::interrupts_disabled()
         || !parked_ap_entry_valid(slot, lapic, rsp0, bytes)
         || !rsp0.is_multiple_of(16)
-        || AP_SLOT
-            .compare_exchange(
-                usize::MAX,
-                usize::MAX - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
+        || admission
+            .phase
+            .compare_exchange(AP_IDLE, AP_TRANSITION, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
     {
         return Err("ordinary AP entry requires its registered private stack");
@@ -231,16 +251,17 @@ pub(super) fn with_ap_entry<T>(
     // The real boot control queue already initialized and verified this
     // CPU-owned scratch. Only this scoped VM owner may now enable user entry.
     install_entry(scratch);
-    AP_LAPIC.store(lapic, Ordering::Relaxed);
-    AP_TOP.store(rsp0, Ordering::Relaxed);
-    AP_BYTES.store(bytes, Ordering::Relaxed);
-    AP_SLOT.store(slot, Ordering::Release);
+    admission.lapic.store(lapic, Ordering::Relaxed);
+    admission.phase.store(AP_ACTIVE, Ordering::Release);
     let result = operation();
     // SAFETY: This same owner just returned from the ordinary continuation
     // with masked IRQs. No user entry or later access can run concurrently.
     let clear = unsafe { (&*scratch).continuation_clear() };
-    assert!(clear && ap_native_slot().is_some());
-    assert_eq!(AP_SLOT.swap(usize::MAX - 1, Ordering::AcqRel), slot);
+    assert!(clear && ap_native_slot().is_some_and(|owner| owner.index() == slot));
+    assert_eq!(
+        admission.phase.swap(AP_TRANSITION, Ordering::AcqRel),
+        AP_ACTIVE
+    );
     for (register, previous) in [KERNEL_GS_BASE, STAR, LSTAR, FMASK, EFER]
         .into_iter()
         .zip(saved)
@@ -248,7 +269,8 @@ pub(super) fn with_ap_entry<T>(
         write_msr(register, previous);
         assert_eq!(read_msr(register), previous);
     }
-    AP_SLOT.store(usize::MAX, Ordering::Release);
+    admission.lapic.store(u32::MAX, Ordering::Relaxed);
+    admission.phase.store(AP_IDLE, Ordering::Release);
     Ok(result)
 }
 
@@ -259,13 +281,17 @@ fn valid_ap_frame(raw: *mut Frame, scratch: *const EntryScratch) -> bool {
     };
     core::ptr::eq(scratch, AP_ENTRY[slot.index()].0.get())
         && raw.is_aligned()
-        && exact_ap_rsp0(raw.addr(), size_of::<Frame>())
+        && exact_ap_rsp0(slot, raw.addr(), size_of::<Frame>())
 }
 
 #[cfg(feature = "vm-test")]
-fn exact_ap_rsp0(address: usize, frame_bytes: usize) -> bool {
-    let top = AP_TOP.load(Ordering::Relaxed);
-    let bytes = AP_BYTES.load(Ordering::Relaxed);
+fn exact_ap_rsp0(slot: super::mp::NativeCpuSlot, address: usize, frame_bytes: usize) -> bool {
+    let admission = &AP_ADMISSION[slot.index()];
+    let Some((top, bytes)) =
+        super::mp::registered_ap_rsp0(slot.index(), admission.lapic.load(Ordering::Relaxed))
+    else {
+        return false;
+    };
     let address = address as u64;
     top.checked_sub(bytes).is_some_and(|low| address >= low)
         && address.checked_add(frame_bytes as u64) == Some(top)
@@ -286,9 +312,9 @@ pub(super) fn ap_entry_idle() -> bool {
 /// the same scoped ordinary AP owner and exact complete normalized frame.
 #[cfg(feature = "vm-test")]
 pub(super) fn ap_exception_frame(address: usize, bytes: usize) -> bool {
-    ap_native_slot().is_some()
-        && address.is_multiple_of(size_of::<u64>())
-        && exact_ap_rsp0(address, bytes)
+    ap_native_slot().is_some_and(|slot| {
+        address.is_multiple_of(size_of::<u64>()) && exact_ap_rsp0(slot, address, bytes)
+    })
 }
 
 #[unsafe(no_mangle)]

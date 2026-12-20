@@ -1,6 +1,7 @@
 //! Two independently owned AP requests and a generation-safe slot reuse.
 
 use bnix_lifecycle::{ExitStatus, INIT, ProcessTable};
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use super::{
     AddressSpace, Boot, Error, FrameAllocator, OWNERS, Tables, Terminal, ap_wake, apic,
@@ -12,6 +13,28 @@ pub(super) const ENABLED: bool = matches!(
     b"multi"
 );
 const PAYLOAD_BYTES: u64 = 21;
+static ENTRY_SCOPES: AtomicU8 = AtomicU8::new(0);
+
+/// Both real APs must publish their private ordinary syscall-entry scopes
+/// before either enters its first ELF. This bounds and witnesses overlapping
+/// entry authority, independently of the later simultaneously parked requests.
+pub(super) fn rendezvous_entry(index: usize) {
+    assert!(index < 2);
+    assert_eq!(
+        ENTRY_SCOPES.fetch_or(1 << index, Ordering::AcqRel) & (1 << index),
+        0
+    );
+    assert!(
+        (0..super::WAIT).any(|_| {
+            let both = ENTRY_SCOPES.load(Ordering::Acquire) == 3;
+            if !both {
+                core::hint::spin_loop();
+            }
+            both
+        }),
+        "multi AP ordinary entry rendezvous did not complete"
+    );
+}
 // The fixture's BSP supplies this terminal status for a cancelled child.
 // The cancelled AP never executes a user EXIT syscall.
 const CANCELLED_STATUS: u32 = 125;
@@ -206,7 +229,7 @@ pub(super) fn run_bsp(
     assert!(paging::interrupts_disabled());
     let cpus = boot.cpus().len();
     serial::line(format_args!(
-        "BNIX_AP_DEFERRED_MULTI_OK cpus={cpus} aps=2 jobs=3 parked=3 overlap=2 serviced=2 cancelled=1 resumed=2 cross=2 stale=1 reaped=3 generations=6 frames=recovered irq=masked"
+        "BNIX_AP_DEFERRED_MULTI_OK cpus={cpus} aps=2 jobs=3 parked=3 overlap=2 scopes=2 serviced=2 cancelled=1 resumed=2 cross=2 stale=1 reaped=3 generations=6 frames=recovered irq=masked"
     ));
     Ok(())
 }

@@ -76,6 +76,10 @@ pub(super) fn run_ap(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64, by
         let current = job.expect("missing retained AP task identity");
         owner.run_ap(current, slice, |space, continuation| {
             let outcome = syscall::with_ap_entry(slot, lapic, rsp0, bytes, || {
+                if multi::ENABLED && generation == 1 {
+                    assert!(syscall::ap_native_slot().is_some_and(|owner| owner.index() == slot));
+                    multi::rendezvous_entry(index);
+                }
                 let result = ap_native_scheduler::run_deferred(space, continuation);
                 assert!(syscall::ap_entry_idle());
                 result
