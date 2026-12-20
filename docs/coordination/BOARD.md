@@ -10,10 +10,11 @@ The owner resumed M4 from `fda17bd`; unrelated higher-level features are deferre
 | --- | --- | --- |
 | Baseline / integration | Lead | Required baseline checks passed; combined regression and owner review pending. |
 | K420–K425 | Kernel | Retained isolated SMP/AP tests replayed at `46443e0`, production scheduler remains incomplete. |
-| K426 | Kernel | BSP alternate GS entry stack candidate, focused regression in progress. |
+| K426 / K427 | Kernel | Verified ordinary BSP alternate GS stack and CPU-selected continuation, integrated focused candidates. Native AP production placement still open. |
 | Q-650/Q-651 | Storage / QA | RootFS v1 portable/native and crash/restart verified at `68dfba8` and `14d5122`. |
-| RootFlush | Lead / QA | Timeout class reproduced with intentional delayed completion; calibrated VM fixture clock candidate `4ab8a58`, independent delayed-response replay pending. |
-| Namespace and descriptors | Storage | Shallow rename/unlink native at `38e348a`; portable snapshot handles at `90cdf3c`; persistent mounting and ordinary descriptors remain open. |
+| RootFlush | Lead / QA | Timeout class reproduced with intentional delayed completion; scoped elapsed deadline at `4ab8a58` verified both 40 ms controls, two strict 300 ms timeout negatives, and all eight original interruption pairs. |
+| Namespace and descriptors | Storage | Shallow rename/unlink native at `38e348a`; snapshot handles at `90cdf3c`; scoped mounted descriptor owner at `442024a`; ordinary persistent mount remains open. |
+| Firmware and PCI | Lead / Storage | Live MADT matched 1/2/4/8 CPU profiles and ordinary PCI observational inventory at `35e23c1`; no device owner or IRQ routing claim. |
 | Display aperture | Lead | Six isolated display guests and two normal-image boots at `5595c65`; compositor and user ownership remain open. |
 
 | Task | Owner | State | Writable paths and acceptance |

@@ -111,6 +111,8 @@ jobs:
             | tee target/bnix/efi-fixture-dispatch.result.txt
       - name: Boot the normal image from a disposable UEFI disk without an ISO
         run: bash tools/qa/uefi-disk-boot.sh target/release/xtask target/bnix/normal/iso target/bnix/uefi-disk-boot
+      - name: Verify ordinary read-only PCI discovery and refusal
+        run: python3 tools/qa/pci-inventory.py target/bnix/normal/bnix.iso target/bnix/pci-ordinary
       - name: Execute the SDK CLI example as an isolated initial process
         run: target/release/xtask sdk-cli-smoke "$RUNNER_TEMP/hello-bnix" target/bnix/sdk-cli-native
       - name: Verify Silver Birch SDK pixels in a native initial process
@@ -145,7 +147,7 @@ jobs:
             --commit-iso "$scratch/media/commit.iso" \
             --reopen-iso "$scratch/media/reopen.iso" \
             --initial "$scratch/media/initial.raw" \
-            --run-dir "$scratch/matrix" | tee target/bnix/root-crash.result.txt
+            --run-dir "$scratch/matrix" --timing | tee target/bnix/root-crash.result.txt
       - name: Upload build and QEMU evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

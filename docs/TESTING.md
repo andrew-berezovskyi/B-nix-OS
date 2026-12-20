@@ -156,6 +156,8 @@ When QEMU closes the QMP socket before acknowledging a fully sent `device_add`, 
 
 `cargo xtask test --suite virtio-root-commit` attaches only a freshly created regular-file image. It verifies the real new-root WRITE, FLUSH, checkpoint WRITE and FLUSH sequence. The host compares the complete file after commit and after a fresh process reopens it read-only. The guest and host check both previous roots, new generation 13 and exactly two changed sectors.
 
+After `cargo xtask image`, run `python3 tools/qa/pci-inventory.py target/bnix/normal/bnix.iso NEW_EVIDENCE_DIR` on the supported Q35/TCG environment. It boots the normal image with a default topology and with a diskless VirtIO SCSI controller behind a bridge, then verifies that CPU/host mismatches are refused and ordinary shell behavior is preserved. It checks exact selector restoration, zero configuration-data writes, and the unchanged ISO digest. PCI command bits are observations of firmware state and grant no ownership. CI runs the same four isolated guests.
+
 The storage interruption job runs the same native guest against a private userspace NBD server. Prepare the ISO pair and a new initial image, then interrupt each ordered WRITE and FLUSH before and after the operation. The results include the exact native I/O failure and a successful read-only reopen. Every output is a new regular-file scratch image. The model scopes durability to completed backend flushes and verifies byte-for-byte expected snapshots.
 
 ```bash
@@ -165,7 +167,7 @@ python3 tools/qa/virtio_root_crash.py \
   --commit-iso "$scratch/media/commit.iso" \
   --reopen-iso "$scratch/media/reopen.iso" \
   --initial "$scratch/media/initial.raw" \
-  --run-dir "$scratch/matrix"
+  --run-dir "$scratch/matrix" --timing
 ```
 
 `cargo xtask test --suite ap-elf` runs an archived shell ELF under a verified AP owner. `--suite ap-elf-wake` uses two distinct roots and fixed-vector xAPIC wake, and rejects the stale completion before reclaim. Both use q35/TCG with 256 MiB and each combination of qemu64/max and 2/4 vCPUs.

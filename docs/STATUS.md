@@ -12,7 +12,7 @@ The [December 20 checkpoint](checkpoints/2026-12-20.md) records the exact M4 int
 | M1 | VERIFIED | Clean ELF64/UEFI build. Ten consecutive boots, headless boot, and three controlled exceptions passed. M2 changes passed the same regression suite. |
 | M2 | VERIFIED | Physical frame allocation, BSP page-table ownership, guarded stacks, and the kernel heap passed the 24-case QEMU regression at 256 MiB, 1 GiB, and 6 GiB. |
 | M3 | VERIFIED | The exact `7163ee1` clean build passed 180 host cases, 64 distinct QEMU cases, independent production/IPC/nesting replays and reproducible boot artifacts. |
-| M4 | IN PROGRESS | Isolated QEMU profiles verify AP dispatch, live read-only VirtIO DMA and GPT recovery. Production SMP scheduling, VFS and persistent writes are open. |
+| M4 | IN PROGRESS | The December 20 candidate verifies CPU-local BSP entry and continuation state, isolated AP and SMP stress, RootFS v1 recovery, scoped native rename/unlink and descriptor ownership, a bounded display aperture, live MADT and ordinary read-only PCI inventory. Production AP scheduling, durable mutable VFS and ordinary device ownership remain open. |
 | M5 | IN PROGRESS | The shared compositor validates receiver-owned damage and supports stable workspace ordering, names and visibility. Host Files has localized tabs and independent panes. Task Monitor uses exact painted process identities. Native display, input, VFS and compositor acceptance remain open. |
 | M6 | PLANNED | Native networking acceptance follows [SPEC.md](SPEC.md). |
 | M7 | IN PROGRESS | The local Linux tool verifies scoped Ed25519 statements and exact catalogue bytes, expiry and sequence under an anchored lock. Verified plans retain original archive bytes and check conservative staging fit. Trusted provisioning, trusted time and native package transactions remain open. |
@@ -137,7 +137,7 @@ Two clean builds produced identical ISO `b5955611e37757886574273e0692943ce83ebcb
 
 Q-650 reproduced a version-zero checkpoint integrity weakness on `b245a15`. Two different, correctly encoded `BNIXVOL0` roots at the same location with the same record layout had different inner IEEE CRC-32 values and the same complete-sector IEEE CRC-32. The stored inner CRC forms a fixed residue with its own message. A checkpoint therefore could accept the other root without detecting that substitution. The existing recovery and interruption evidence applies to the tested sector transitions and payload checks. It does not establish association for arbitrary valid same-layout roots.
 
-Write and mount development now targets an explicitly versioned checkpoint with a different outer checksum polynomial. Reject old records from normal v1 recovery and keep old disposable images separate. Production mounting remains disabled. The independent reproduction is retained under `target/bnix/qa/q650-replay.log` in the QA replacement worktree.
+The December 20 M4 candidate uses checkpoint version 1 with Castagnoli CRC-32C for the outer root binding. The typed data and record-header checks remain IEEE. Native read-only alternate-root fallback and legacy refusal passed, as did eight interrupted commit/read-only restart pairs. Production mounting remains disabled. See [M4 integration](M4_RESUME_AND_INTEGRATION.md) and the [current checkpoint](checkpoints/2026-12-20.md).
 
 ## Workspace lockfile regression
 
