@@ -1,4 +1,4 @@
-//! Serialized native ownership of a writable shallow RootFS namespace.
+//! Serialized native ownership of a RootFS volume with bounded file and shallow namespace writes.
 //!
 //! Open handles retain file identity and credentials, not a borrowed device
 //! or a stale root. Each access resolves the current durable generation.
@@ -110,7 +110,7 @@ pub struct WriteOptions<'a> {
 
 /// The caller provides one exclusive writable partition and owns the complete
 /// reservation list for any externally pinned snapshots. This owner exposes
-/// existing shallow file reads, writes, cursor operations and bounded namespace
+/// bounded file reads, writes, cursor operations and shallow namespace
 /// edits. Rename rebinds live handles only after durable publication. Removal
 /// requires that dependent handles have been closed or their owners retired.
 pub struct WritableMount<'device, D, const PROCESSES: usize, const FILES: usize> {
@@ -201,6 +201,35 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         if name.len() > MAX_NAME {
             return Err(Error::InvalidPath);
         }
+        self.open_validated(id, name, access, scratch)
+    }
+
+    /// Open a canonical relative path, using the same cumulative traversal
+    /// budgets and per-directory search checks as the read-only volume.
+    /// The full path must fit the owner's existing 128-byte handle storage.
+    /// Namespace edits remain shallow. Use write_streaming_path for a nested
+    /// regular file, with fresh path authorization at every publication.
+    pub fn open_path(
+        &mut self,
+        id: NonZeroU64,
+        path: &str,
+        access: Access,
+        scratch: LookupScratch<'_>,
+    ) -> Result<usize, Error<D::Error>> {
+        self.check_healthy()?;
+        if path.len() > MAX_NAME || volume_read::validate_path(path).is_none() {
+            return Err(Error::InvalidPath);
+        }
+        self.open_validated(id, path, access, scratch)
+    }
+
+    fn open_validated(
+        &mut self,
+        id: NonZeroU64,
+        name: &str,
+        access: Access,
+        scratch: LookupScratch<'_>,
+    ) -> Result<usize, Error<D::Error>> {
         let index = self.process_index(id)?;
         let process = self.processes[index].as_ref().unwrap();
         let slot = process
@@ -313,19 +342,70 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         scratch: file_write::StreamScratch<'_>,
         options: WriteOptions<'_>,
     ) -> Result<usize, Error<D::Error>> {
+        self.stream_write(id, descriptor, bytes, scratch, options, None)
+    }
+
+    /// Stream a write to an existing file resolved through its stored
+    /// canonical path. The same exclusive checkpoint owner is retained
+    /// through path authorization, index replacement, and both FLUSHes.
+    /// This slice supports a single root leaf and global index page; existing
+    /// child descriptors and all directory leaves are preserved.
+    pub fn write_streaming_path(
+        &mut self,
+        id: NonZeroU64,
+        descriptor: usize,
+        bytes: &[u8],
+        lookup: LookupScratch<'_>,
+        scratch: file_write::StreamScratch<'_>,
+        options: WriteOptions<'_>,
+    ) -> Result<usize, Error<D::Error>> {
+        self.stream_write(id, descriptor, bytes, scratch, options, Some(lookup))
+    }
+
+    fn stream_write(
+        &mut self,
+        id: NonZeroU64,
+        descriptor: usize,
+        bytes: &[u8],
+        scratch: file_write::StreamScratch<'_>,
+        options: WriteOptions<'_>,
+        lookup: Option<LookupScratch<'_>>,
+    ) -> Result<usize, Error<D::Error>> {
         let (index, credentials, handle, after) =
             self.write_target(id, descriptor, bytes.len(), &mut *scratch.root)?;
+        let authorized = if let Some(lookup) = lookup {
+            let mut reader = self.reader(lookup.root)?;
+            let file = reader
+                .open_path_access(
+                    handle.name(),
+                    credentials,
+                    Access::WriteOnly,
+                    lookup.path,
+                    lookup.limits,
+                )
+                .map_err(Error::Lookup)?;
+            if file.inode_id() != handle.inode {
+                self.healthy = false;
+                return Err(Error::Stale);
+            }
+            Some(file)
+        } else {
+            None
+        };
         let mut source = SliceSource(bytes);
-        let result = file_write::write_at_streaming(
+        let result = file_write::write_at_streaming_target(
             self.device,
-            file_write::StreamRequest {
-                volume: self.checkpoint.volume,
-                generation: self.checkpoint.generation,
-                credentials,
-                name: handle.name(),
-                inode: handle.inode,
-                offset: handle.cursor,
-                length: after - handle.cursor,
+            file_write::WriteTarget {
+                request: file_write::StreamRequest {
+                    volume: self.checkpoint.volume,
+                    generation: self.checkpoint.generation,
+                    credentials,
+                    name: handle.name(),
+                    inode: handle.inode,
+                    offset: handle.cursor,
+                    length: after - handle.cursor,
+                },
+                authorized: authorized.as_ref(),
             },
             &mut source,
             options.pinned,

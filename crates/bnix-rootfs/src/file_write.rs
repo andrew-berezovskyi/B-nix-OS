@@ -1,4 +1,4 @@
-//! Bounded copy-on-write writes to an existing shallow regular file.
+//! Bounded copy-on-write writes to an existing regular file with a single-page global index.
 
 use bnix_gpt::{Geometry, block::BlockDevice};
 use core::num::{NonZeroU32, NonZeroU64};
@@ -16,6 +16,7 @@ use crate::{
     root_checksum,
     space::Extent,
     volume::{self, Root},
+    volume_read::OpenFile,
 };
 
 pub struct Request<'a> {
@@ -58,6 +59,11 @@ pub struct StreamRequest<'a> {
     pub inode: NonZeroU64,
     pub offset: u64,
     pub length: u64,
+}
+
+pub(crate) struct WriteTarget<'a> {
+    pub(crate) request: StreamRequest<'a>,
+    pub(crate) authorized: Option<&'a OpenFile>,
 }
 
 /// A trusted source writes exactly the requested private span. Each span is
@@ -214,7 +220,10 @@ pub fn write_at<D: WritableBlockDevice>(
     };
     let preparation = prepare(
         device,
-        stream,
+        WriteTarget {
+            request: stream,
+            authorized: None,
+        },
         pinned,
         StreamScratch {
             nodes,
@@ -290,7 +299,31 @@ pub fn write_at_streaming<D: WritableBlockDevice, S: Source>(
     inventory_budget: u32,
     max_blocks_per_transfer: NonZeroU32,
 ) -> Result<Outcome, StreamError<D::Error, S::Error>> {
-    let preparation = prepare(device, request, pinned, scratch, inventory_budget, None)
+    write_at_streaming_target(
+        device,
+        WriteTarget {
+            request,
+            authorized: None,
+        },
+        source,
+        pinned,
+        scratch,
+        inventory_budget,
+        max_blocks_per_transfer,
+    )
+}
+
+pub(crate) fn write_at_streaming_target<D: WritableBlockDevice, S: Source>(
+    device: &mut D,
+    target: WriteTarget<'_>,
+    source: &mut S,
+    pinned: &[Extent],
+    scratch: StreamScratch<'_>,
+    inventory_budget: u32,
+    max_blocks_per_transfer: NonZeroU32,
+) -> Result<Outcome, StreamError<D::Error, S::Error>> {
+    let request = target.request;
+    let preparation = prepare(device, target, pinned, scratch, inventory_budget, None)
         .map_err(StreamError::File)?;
     let Prepared {
         plan,
@@ -496,13 +529,16 @@ impl Publication<'_> {
 
 fn prepare<'a, D: WritableBlockDevice>(
     device: &mut D,
-    request: StreamRequest<'_>,
+    target: WriteTarget<'_>,
     pinned: &[Extent],
     scratch: StreamScratch<'a>,
     inventory_budget: u32,
     payload_capacity: Option<usize>,
 ) -> Result<Preparation<'a>, Error<D::Error>> {
-    directory::validate_name(request.name).map_err(|_| Error::BadName)?;
+    let request = target.request;
+    if target.authorized.is_none() {
+        directory::validate_name(request.name).map_err(|_| Error::BadName)?;
+    }
     let count = request.length;
     let end = request
         .offset
@@ -531,17 +567,19 @@ fn prepare<'a, D: WritableBlockDevice>(
     }
     let leaf = single_block(root.directory_extents()).ok_or(Error::Layout)?;
     let index = single_block(root.index_extents()).ok_or(Error::Layout)?;
-    read_sector(device, geometry, leaf, leaf_sector)?;
-    let entries = Directory::parse(leaf_sector).map_err(Error::Directory)?;
-    if entries.owner() != directory.inode {
-        return Err(Error::Layout);
-    }
-    let target = entries.lookup(request.name).ok_or(Error::Missing)?;
-    if target.inode != request.inode {
-        return Err(Error::Stale);
-    }
-    if target.kind != Kind::File {
-        return Err(Error::NotFile);
+    if target.authorized.is_none() {
+        read_sector(device, geometry, leaf, leaf_sector)?;
+        let entries = Directory::parse(leaf_sector).map_err(Error::Directory)?;
+        if entries.owner() != directory.inode {
+            return Err(Error::Layout);
+        }
+        let entry = entries.lookup(request.name).ok_or(Error::Missing)?;
+        if entry.inode != request.inode {
+            return Err(Error::Stale);
+        }
+        if entry.kind != Kind::File {
+            return Err(Error::NotFile);
+        }
     }
     read_sector(device, geometry, index, index_sector)?;
     let old_index = Index::parse(geometry, index, index_sector).map_err(Error::Index)?;
@@ -552,6 +590,17 @@ fn prepare<'a, D: WritableBlockDevice>(
     let old_checksum = old_inode.checksum();
     if metadata.inode != request.inode {
         return Err(Error::Layout);
+    }
+    if target.authorized.is_some_and(|authorized| {
+        !authorized.matches_write_target(
+            checkpoint,
+            geometry,
+            request.credentials,
+            location,
+            &old_inode,
+        )
+    }) {
+        return Err(Error::Stale);
     }
     if !file::may_write(metadata, request.credentials) {
         return Err(Error::Denied);
