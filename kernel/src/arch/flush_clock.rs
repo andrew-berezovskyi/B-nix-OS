@@ -10,7 +10,7 @@ const CALIBRATION_DIVISOR: u16 = 11_932; // About 10 ms at 1.193182 MHz.
 const CALIBRATION_POLLS: u32 = 1 << 20;
 // The 250 ms fixture budget covers about four times the measured worst
 // interrupted FLUSH delivery. Production needs its own clock policy.
-const SERVICE_INTERVALS: u64 = 25;
+mod samples;
 
 pub(crate) struct Clock {
     budget: u64,
@@ -27,13 +27,16 @@ impl Clock {
         }
         let first = sample()?;
         let second = sample()?;
-        let small = first.min(second);
-        let large = first.max(second);
         // The known QEMU CPU models use a continuous TSC on this BSP.
-        if !(1_000_000..=200_000_000).contains(&small) || large > small + small / 4 {
-            return Err("PIT/TSC calibration inconsistent");
-        }
-        let budget = small * SERVICE_INTERVALS;
+        let budget = samples::budget(first, second).map_err(|refusal| {
+            // Print both raw observations only on refusal. No queue has been
+            // notified and the PIT channel is already stopped.
+            serial::line(format_args!(
+                "BNIX_VIRTIO_FLUSH_CLOCK_REFUSED pit_divisor={CALIBRATION_DIVISOR} samples={first},{second} reason={}",
+                refusal.reason()
+            ));
+            "PIT/TSC calibration inconsistent"
+        })?;
         serial::line(format_args!(
             "BNIX_VIRTIO_FLUSH_CLOCK pit_divisor={CALIBRATION_DIVISOR} samples={first},{second} deadline_ticks={budget}"
         ));
