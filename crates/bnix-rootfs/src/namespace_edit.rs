@@ -17,8 +17,8 @@ use crate::{
 };
 
 pub(crate) mod nested;
+mod root_file;
 mod root_rename;
-mod root_unlink;
 
 #[derive(Clone, Copy)]
 pub enum Change<'a> {
@@ -282,18 +282,17 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
             guard,
         );
     }
-    if matches!(change, Change::Unlink) && (leaf.is_none() || index.is_none()) {
-        return root_unlink::unlink(
+    if matches!(change, Change::Unlink | Change::Create { .. })
+        && (leaf.is_none() || index.is_none())
+    {
+        return root_file::apply(
             device,
             crate::publication_guard::Snapshot {
                 slot: recovered.slot,
                 current: checkpoint,
                 previous,
             },
-            root_unlink::Target {
-                name: request.name,
-                expected_inode,
-            },
+            request,
             pinned,
             Scratch {
                 nodes: scratch.nodes,

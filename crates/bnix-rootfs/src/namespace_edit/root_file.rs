@@ -1,0 +1,364 @@
+//! Bounded root file creation and unlink with one leaf and one index relocation.
+
+use super::*;
+use crate::{publication_guard::Snapshot, volume::PageReplacement};
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Unlink,
+    Create { mode: u16, credentials: Credentials },
+}
+
+impl Operation {
+    fn creating(self) -> bool {
+        matches!(self, Self::Create { .. })
+    }
+}
+
+struct LeafSelection {
+    page: u64,
+    existing: Option<(NonZeroU64, Kind)>,
+}
+
+/// The caller already validated the complete current checkpoint and permission
+/// to mutate the root. Retain both existing inventories and all caller pins;
+/// no old metadata or data block is modified or made immediately reusable.
+pub(super) fn apply<D: WritableBlockDevice>(
+    device: &mut D,
+    snapshot: Snapshot,
+    request: GuardedRequest<'_>,
+    pinned: &[Extent],
+    scratch: Scratch<'_>,
+    inventory_budget: u32,
+    guard: impl FnOnce(NonZeroU64) -> Result<(), Error<D::Error>>,
+) -> Result<Outcome, Error<D::Error>> {
+    let operation = match request.target.change() {
+        Change::Unlink => Operation::Unlink,
+        Change::Create { mode } => Operation::Create {
+            mode,
+            credentials: request.credentials,
+        },
+        _ => return Err(Error::Layout),
+    };
+    let creating = operation.creating();
+    let geometry = device.geometry();
+    let root =
+        Root::parse(geometry, snapshot.current.root_lba, scratch.root).map_err(Error::Root)?;
+    let owner = root.directory.inode;
+    let mut remaining = inventory_budget;
+    let selection = select_leaf(
+        device,
+        &root,
+        request.name,
+        creating,
+        scratch.leaf,
+        &mut remaining,
+    )?;
+    let expected = request.target.expected_inode();
+    let inode = if let Some((inode, kind)) = selection.existing {
+        if expected.is_some_and(|value| value != inode) {
+            return Err(Error::Stale);
+        }
+        if kind != Kind::File {
+            return Err(Error::NotFile);
+        }
+        inode
+    } else {
+        // Creation is reached only after the complete root name search has
+        // established absence. The native generation-derived ID policy and
+        // the trusted explicit import policy are unchanged.
+        let inode = match expected {
+            Some(inode) => inode,
+            None => creation_inode(snapshot.current.generation).ok_or(Error::IdentityExhausted)?,
+        };
+        if inode == owner {
+            return Err(Error::InodeInUse(inode));
+        }
+        inode
+    };
+    guard(inode)?;
+    if snapshot.current.generation.get() == u64::MAX {
+        return Err(Error::Publish(commit::Error::GenerationExhausted));
+    }
+    let index_page = select_index(
+        device,
+        &root,
+        inode,
+        creating,
+        scratch.index,
+        &mut remaining,
+    )?;
+
+    let mut scan = |selected, peer, claims| {
+        inventory::scan_requiring_unused(
+            device,
+            selected,
+            Some(peer),
+            inventory::Scratch {
+                nodes: scratch.nodes,
+                jobs: scratch.jobs,
+                claims,
+                root: scratch.root,
+                leaf: scratch.leaf,
+                inode: scratch.index,
+            },
+            inventory_budget,
+            creating.then_some(inode),
+        )
+        .map(|summary| summary.extent_count)
+        .map_err(|error| match error {
+            inventory::Error::InodeInUse(id) => Error::InodeInUse(id),
+            other => Error::Inventory(other),
+        })
+    };
+    let current_count = scan(snapshot.current, snapshot.previous, scratch.current_claims)?;
+    let previous_count = scan(snapshot.previous, snapshot.current, scratch.previous_claims)?;
+    let allocated = space::find_free(
+        geometry,
+        NonZeroU64::new(3 + u64::from(creating)).unwrap(),
+        &scratch.current_claims[..current_count],
+        &scratch.previous_claims[..previous_count],
+        pinned,
+    )
+    .map_err(|error| match error {
+        space::Error::NoSpace => Error::Full,
+        _ => Error::Space(error),
+    })?;
+    let leaf = PageReplacement {
+        old_page: selection.page,
+        new_page: allocated.start,
+    };
+    let index = PageReplacement {
+        old_page: index_page,
+        new_page: allocated.start + 1,
+    };
+    let root_lba = allocated.end - 1;
+    let inode_lba = allocated.start + 2;
+
+    read(device, leaf.old_page, scratch.leaf)?;
+    let directory = Directory::parse(scratch.leaf).map_err(Error::Directory)?;
+    if directory.owner() != owner {
+        return Err(Error::Stale);
+    }
+    if creating {
+        if directory.lookup(request.name).is_some() {
+            return Err(Error::Stale);
+        }
+        let entry = Entry {
+            name: request.name,
+            inode,
+            kind: Kind::File,
+        };
+        let earlier = directory
+            .entries()
+            .take_while(|value| value.name < request.name);
+        let later = directory
+            .entries()
+            .skip_while(|value| value.name < request.name);
+        directory::encode_entries(
+            owner,
+            earlier.chain(core::iter::once(entry)).chain(later),
+            scratch.new_leaf,
+        )
+    } else {
+        if directory
+            .lookup(request.name)
+            .map(|entry| (entry.inode, entry.kind))
+            != Some((inode, Kind::File))
+        {
+            return Err(Error::Stale);
+        }
+        // Empty pages remain at the same logical position after deletion.
+        directory::encode_entries(
+            owner,
+            directory
+                .entries()
+                .filter(|entry| entry.name != request.name),
+            scratch.new_leaf,
+        )
+    }
+    .map_err(Error::Directory)?;
+    read(device, index.old_page, scratch.index)?;
+    let old_index = Index::parse(geometry, index.old_page, scratch.index).map_err(Error::Index)?;
+    if creating {
+        if old_index.lookup(inode).is_some() {
+            return Err(Error::Stale);
+        }
+        let entry = inode_index::Entry {
+            inode,
+            metadata_lba: inode_lba,
+        };
+        let earlier = old_index.entries().take_while(|value| value.inode < inode);
+        let later = old_index.entries().skip_while(|value| value.inode < inode);
+        inode_index::encode_entries(
+            geometry,
+            index.new_page,
+            earlier.chain(core::iter::once(entry)).chain(later),
+            scratch.new_index,
+        )
+    } else {
+        if old_index.lookup(inode).is_none() {
+            return Err(Error::Stale);
+        }
+        inode_index::encode_entries(
+            geometry,
+            index.new_page,
+            old_index.entries().filter(|entry| entry.inode != inode),
+            scratch.new_index,
+        )
+    }
+    .map_err(Error::Index)?;
+    if let Operation::Create { mode, credentials } = operation {
+        inode::encode(
+            geometry,
+            inode_lba,
+            inode::Metadata {
+                inode,
+                len_bytes: 0,
+                uid: credentials.uid,
+                gid: credentials.gid,
+                mode,
+            },
+            &[],
+            scratch.index,
+        )
+        .map_err(Error::Inode)?;
+    }
+
+    read(device, snapshot.current.root_lba, scratch.transfer)?;
+    if root_checksum(scratch.transfer) != snapshot.current.root_checksum {
+        return Err(Error::RootChecksum);
+    }
+    let old_root =
+        Root::parse(geometry, snapshot.current.root_lba, scratch.transfer).map_err(Error::Root)?;
+    old_root
+        .encode_replaced_namespace_pages(geometry, root_lba, leaf, index, scratch.root)
+        .map_err(Error::Root)?;
+
+    let observed = recover(device, scratch.transfer).map_err(Error::Recovery)?;
+    if device.geometry() != geometry {
+        return Err(Error::Geometry);
+    }
+    if observed.slot != snapshot.slot
+        || observed.checkpoint != snapshot.current
+        || observed.other.map_err(|_| Error::AlternateUnverified)? != snapshot.previous
+    {
+        return Err(Error::Stale);
+    }
+    if creating {
+        stage(device, geometry, inode_lba, scratch.index)?;
+    }
+    stage(device, geometry, leaf.new_page, scratch.new_leaf)?;
+    stage(device, geometry, index.new_page, scratch.new_index)?;
+    commit::publish(device, root_lba, scratch.root, scratch.transfer)
+        .map(Outcome::Committed)
+        .map_err(Error::Publish)
+}
+
+/// Select the first logical directory page containing a greater name, or the
+/// final page including a trailing empty page. Validate every page before any
+/// result, so duplicate names and inconsistent global ordering fail closed.
+fn select_leaf<D: BlockDevice>(
+    device: &mut D,
+    root: &Root<'_>,
+    target: &str,
+    creating: bool,
+    scratch: &mut [u8],
+    remaining: &mut u32,
+) -> Result<LeafSelection, Error<D::Error>> {
+    let mut previous_name = [0; 255];
+    let mut previous_len = 0;
+    let mut found = None;
+    let mut insertion = None;
+    let mut last_page = None;
+    for page in root
+        .directory_extents()
+        .flat_map(|extent| extent.start..extent.end)
+    {
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or(Error::Inventory(inventory::Error::Budget))?;
+        read(device, page, scratch)?;
+        let leaf = Directory::parse(scratch).map_err(Error::Directory)?;
+        if leaf.owner() != root.directory.inode {
+            return Err(Error::Layout);
+        }
+        last_page = Some(page);
+        for entry in leaf.entries() {
+            let name = entry.name.as_bytes();
+            if name <= &previous_name[..previous_len] {
+                return Err(Error::Inventory(inventory::Error::NameOrder));
+            }
+            previous_name[..name.len()].copy_from_slice(name);
+            previous_len = name.len();
+            if entry.name == target {
+                found = Some((page, entry.inode, entry.kind));
+            }
+            if entry.name > target && insertion.is_none() {
+                insertion = Some(page);
+            }
+        }
+    }
+    if creating {
+        if found.is_some() {
+            return Err(Error::Exists);
+        }
+        return Ok(LeafSelection {
+            page: insertion.or(last_page).ok_or(Error::Layout)?,
+            existing: None,
+        });
+    }
+    let (page, inode, kind) = found.ok_or(Error::Missing)?;
+    Ok(LeafSelection {
+        page,
+        existing: Some((inode, kind)),
+    })
+}
+
+/// Use the equivalent logical ordering rule for the global inode index. The
+/// complete inventory later verifies every metadata target and both trees.
+fn select_index<D: BlockDevice>(
+    device: &mut D,
+    root: &Root<'_>,
+    inode: NonZeroU64,
+    creating: bool,
+    scratch: &mut [u8],
+    remaining: &mut u32,
+) -> Result<u64, Error<D::Error>> {
+    let geometry = device.geometry();
+    let mut previous = None;
+    let mut found = None;
+    let mut insertion = None;
+    let mut last_page = None;
+    for page in root
+        .index_extents()
+        .flat_map(|extent| extent.start..extent.end)
+    {
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or(Error::Inventory(inventory::Error::Budget))?;
+        read(device, page, scratch)?;
+        let index = Index::parse(geometry, page, scratch).map_err(Error::Index)?;
+        last_page = Some(page);
+        for entry in index.entries() {
+            if Some(entry.inode) <= previous || entry.inode == root.directory.inode {
+                return Err(Error::Inventory(inventory::Error::IndexOrder));
+            }
+            previous = Some(entry.inode);
+            if entry.inode == inode {
+                found = Some(page);
+            }
+            if entry.inode > inode && insertion.is_none() {
+                insertion = Some(page);
+            }
+        }
+    }
+    if creating {
+        if found.is_some() {
+            return Err(Error::InodeInUse(inode));
+        }
+        insertion.or(last_page).ok_or(Error::Layout)
+    } else {
+        found.ok_or(Error::Layout)
+    }
+}
