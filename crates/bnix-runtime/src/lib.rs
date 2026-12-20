@@ -122,16 +122,41 @@ fn rename_file(descriptor: u64, destination: &str) -> Result<(), ProcessError> {
             in("rdi") descriptor, in("rsi") destination.as_ptr(), in("rdx") destination.len(),
             lateout("rcx") _, lateout("r11") _, options(nostack));
     }
-    decode_rename(result)
+    decode_mutation(result)
 }
 
 #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
-fn decode_rename(result: i64) -> Result<(), ProcessError> {
+fn decode_mutation(result: i64) -> Result<(), ProcessError> {
     match result {
         0 => Ok(()),
         ..0 => Err(ProcessError::Kernel(result)),
         _ => Err(ProcessError::InvalidResult),
     }
+}
+
+/// Remove an existing regular file from its parent directory.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn unlink(path: &str) -> Result<(), ProcessError> {
+    remove_path(path, bnix_abi::file_remove::UNLINK)
+}
+
+/// Remove an empty directory. The owner verifies its type and emptiness.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn remove_dir(path: &str) -> Result<(), ProcessError> {
+    remove_path(path, bnix_abi::file_remove::RMDIR)
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn remove_path(path: &str, kind: u64) -> Result<(), ProcessError> {
+    let result: i64;
+    // SAFETY: The path remains immutably borrowed until the native kernel
+    // captures it. The kernel derives the issuing process and target inode.
+    unsafe {
+        asm!("syscall", inlateout("rax") bnix_abi::syscall::FILE_REMOVE => result,
+            in("rdi") path.as_ptr(), in("rsi") path.len(), in("rdx") kind,
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    decode_mutation(result)
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -386,12 +411,12 @@ mod tests {
 
     #[test]
     fn rename_accepts_only_zero_success_and_preserves_kernel_errors() {
-        assert_eq!(decode_rename(0), Ok(()));
+        assert_eq!(decode_mutation(0), Ok(()));
         for error in [-9, -13, -14, -17, -18, -22, -30, -116] {
-            assert_eq!(decode_rename(error), Err(ProcessError::Kernel(error)));
+            assert_eq!(decode_mutation(error), Err(ProcessError::Kernel(error)));
         }
         for invalid in [1, i64::MAX] {
-            assert_eq!(decode_rename(invalid), Err(ProcessError::InvalidResult));
+            assert_eq!(decode_mutation(invalid), Err(ProcessError::InvalidResult));
         }
     }
 

@@ -19,6 +19,11 @@ pub mod file_access {
     pub const READ_WRITE: u64 = 2;
 }
 
+pub mod file_remove {
+    pub const UNLINK: u64 = 0;
+    pub const RMDIR: u64 = 1;
+}
+
 pub mod syscall {
     pub const EXIT: u64 = 0;
     pub const WRITE: u64 = 1;
@@ -33,4 +38,5 @@ pub mod syscall {
     pub const FILE_CLOSE: u64 = 11;
     pub const FILE_WRITE: u64 = 12;
     pub const FILE_RENAME: u64 = 13;
+    pub const FILE_REMOVE: u64 = 14;
 }

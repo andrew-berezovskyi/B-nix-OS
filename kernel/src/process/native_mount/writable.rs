@@ -17,7 +17,7 @@ use core::num::{NonZeroU32, NonZeroU64};
 
 use super::{
     BAD_ARGUMENT, BAD_HANDLE, CAPACITY, Error, FrameAllocator, IO_ERROR, MOUNT_PREFIX,
-    MountBackend, OpenAccess, SECTOR, Tables, boot_backend, elf, limits,
+    MountBackend, OpenAccess, RemoveKind, SECTOR, Tables, boot_backend, elf, limits,
 };
 
 const EMPTY: Extent = Extent { start: 0, end: 0 };
@@ -140,6 +140,34 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
                 id,
                 descriptor,
                 name,
+                &[],
+                namespace_edit::Scratch {
+                    nodes: &mut [inventory::Node::default(); 2],
+                    jobs: &mut [],
+                    current_claims: &mut [EMPTY; 12],
+                    previous_claims: &mut [EMPTY; 12],
+                    root: &mut [0; SECTOR],
+                    leaf: &mut [0; SECTOR],
+                    index: &mut [0; SECTOR],
+                    new_leaf: &mut [0; SECTOR],
+                    new_index: &mut [0; SECTOR],
+                    transfer: &mut [0; SECTOR],
+                },
+                4,
+            )
+            .map(|_| ())
+            .map_err(mount_error)
+    }
+    fn remove_entry(&mut self, id: NonZeroU64, path: &str, kind: RemoveKind) -> Result<(), i64> {
+        let removal = match kind {
+            RemoveKind::Unlink => namespace_edit::Removal::Unlink,
+            RemoveKind::Rmdir => namespace_edit::Removal::Rmdir,
+        };
+        self.volume
+            .remove_name(
+                id,
+                path,
+                removal,
                 &[],
                 namespace_edit::Scratch {
                     nodes: &mut [inventory::Node::default(); 2],

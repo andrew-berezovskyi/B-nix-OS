@@ -1,7 +1,8 @@
 //! Scheduler-owned file requests from native processes.
 
 use bnix_abi::{
-    FIRST_FILE_DESCRIPTOR, MAX_FILE_READ_BYTES, MAX_FILE_WRITE_BYTES, file_access, syscall,
+    FIRST_FILE_DESCRIPTOR, MAX_FILE_READ_BYTES, MAX_FILE_WRITE_BYTES, file_access, file_remove,
+    syscall,
 };
 use bnix_initramfs::Archive;
 use bnix_vfs::{Descriptors, Error as FileError, Seek, initramfs::ArchiveFile};
@@ -41,6 +42,16 @@ pub(super) enum Request {
         slot: usize,
         destination: spawn_input::SpawnInput,
     },
+    Remove {
+        path: spawn_input::SpawnInput,
+        kind: RemoveKind,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RemoveKind {
+    Unlink,
+    Rmdir,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -60,6 +71,15 @@ pub(super) fn capture(space: &AddressSpace<'_>, frame: &Frame) -> Result<Request
         };
         let path = spawn_input::capture(space, frame.rdi, frame.rsi, 0, 0)?;
         return Ok(Request::Open { path, access });
+    }
+    if frame.rax == syscall::FILE_REMOVE {
+        let kind = match frame.rdx {
+            file_remove::UNLINK => RemoveKind::Unlink,
+            file_remove::RMDIR => RemoveKind::Rmdir,
+            _ => return Err(BAD_ARGUMENT),
+        };
+        let path = spawn_input::capture(space, frame.rdi, frame.rsi, 0, 0)?;
+        return Ok(Request::Remove { path, kind });
     }
     let slot = frame
         .rdi
@@ -142,6 +162,9 @@ pub(super) trait FileOperations {
     /// directory, independently of the descriptor's read/write access.
     fn rename(&mut self, slot: usize, _destination: &str) -> Result<(), i64> {
         self.seek(slot, Seek::Current(0))?;
+        Err(READ_ONLY_FS)
+    }
+    fn remove_entry(&mut self, _path: &str, _kind: RemoveKind) -> Result<(), i64> {
         Err(READ_ONLY_FS)
     }
 }
@@ -234,6 +257,7 @@ fn execute(
         }
         Request::Close(slot) => files.close(slot).map(|()| 0),
         Request::Rename { slot, destination } => files.rename(slot, destination.path()).map(|()| 0),
+        Request::Remove { path, kind } => files.remove_entry(path.path(), kind).map(|()| 0),
         Request::Write {
             slot,
             bytes,

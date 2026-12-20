@@ -1,6 +1,6 @@
 //! Opt-in native syscall regressions for the ordinary mounted services.
 
-use bnix_abi::{FIRST_FILE_DESCRIPTOR, file_access, syscall};
+use bnix_abi::{FIRST_FILE_DESCRIPTOR, file_access, file_remove, syscall};
 use bnix_runtime::{WriteError, exit, write_console};
 use core::arch::asm;
 
@@ -218,6 +218,43 @@ fn exercise_rename_refusal() -> bool {
         && close(first) == 0
 }
 
+fn remove(path: &str, kind: u64) -> i64 {
+    call(
+        syscall::FILE_REMOVE,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        kind,
+    )
+}
+
+fn exercise_unlink() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let mut data = [0; 8];
+    remove(MOTD, file_remove::UNLINK) == -30
+        && remove(REPORT, 3) == -22
+        && call(
+            syscall::FILE_REMOVE,
+            0xffff_8000_0000_0000,
+            REPORT.len() as u64,
+            file_remove::UNLINK,
+        ) == -14
+        && remove("/mnt/rootfs/sub/report", file_remove::UNLINK) == -22
+        && remove(REPORT, file_remove::RMDIR) == -20
+        && open(REPORT) == first as i64
+        && remove(REPORT, file_remove::UNLINK) == -16
+        && seek(first, 0, 1) == 0
+        && read(first, &mut data) == 8
+        && payload_matches(&data, 0)
+        && close(first) == 0
+        && remove(REPORT, file_remove::UNLINK) == 0
+        && open(REPORT) == -2
+        && remove(REPORT, file_remove::UNLINK) == -2
+}
+
+fn exercise_unlink_refusal() -> bool {
+    open(REPORT) == -2 && remove(REPORT, file_remove::UNLINK) == -30
+}
+
 pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
     match line {
         b"fd-fault" => {
@@ -260,6 +297,22 @@ pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
                 exit(1);
             }
             write_console(b"storage-rw-rename-refused-ok\n")?;
+            Ok(Some(0))
+        }
+        b"rw-unlink" => {
+            if !exercise_unlink() {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(b"storage-rw-unlink-ok\n")?;
+            Ok(Some(0))
+        }
+        b"rw-unlink-refused" => {
+            if !exercise_unlink_refusal() {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(b"storage-rw-unlink-refused-ok\n")?;
             Ok(Some(0))
         }
         _ => Ok(None),

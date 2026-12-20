@@ -94,6 +94,59 @@ fn rename_service_images() -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((original, committed))
 }
 
+pub(super) fn unlink_service_disk(output: &std::path::Path) -> Result<super::virtio_write::Disk> {
+    let (original, committed) = unlink_service_images()?;
+    super::virtio_write::Disk::create_with_images(output, &original, committed)
+}
+
+fn unlink_service_images() -> Result<(Vec<u8>, Vec<u8>)> {
+    use bnix_rootfs::{
+        directory, inode_index,
+        space::Extent,
+        volume::{self, RootDirectory},
+    };
+    let geometry = geometry(255);
+    let original = replacement::original_image(geometry)?;
+    let mut committed = original.clone();
+    directory::encode(id(1), &[], sector(&mut committed, 14))
+        .map_err(|error| format!("unlink fixture directory: {error:?}"))?;
+    inode_index::encode(geometry, 15, &[], sector(&mut committed, 15))
+        .map_err(|error| format!("unlink fixture index: {error:?}"))?;
+    volume::encode(
+        geometry,
+        16,
+        RootDirectory {
+            inode: id(1),
+            uid: 1001,
+            gid: 2002,
+            mode: 0o750,
+        },
+        &[Extent { start: 14, end: 15 }],
+        &[Extent { start: 15, end: 16 }],
+        sector(&mut committed, 16),
+    )
+    .map_err(|error| format!("unlink fixture root: {error:?}"))?;
+    checkpoint(&mut committed, geometry, guid(0x38, 3), 0, 13, 16)?;
+    Ok((original, committed))
+}
+
+#[cfg(test)]
+#[test]
+fn unlink_service_oracle_preserves_both_old_trees_and_payloads() {
+    let (original, committed) = unlink_service_images().unwrap();
+    assert_eq!(original.len(), 4096 * SECTOR);
+    let changed: Vec<_> = original
+        .chunks_exact(SECTOR)
+        .zip(committed.chunks_exact(SECTOR))
+        .enumerate()
+        .filter_map(|(lba, (old, new))| (old != new).then_some(lba))
+        .collect();
+    assert_eq!(changed, [64, 78, 79, 80]);
+    let leaf =
+        bnix_rootfs::directory::Directory::parse(&committed[78 * SECTOR..79 * SECTOR]).unwrap();
+    assert!(leaf.entries().next().is_none());
+}
+
 #[cfg(test)]
 #[test]
 fn rename_service_oracle_changes_only_new_leaf_root_and_checkpoint() {

@@ -1,6 +1,6 @@
 //! Two native workers exercise independently owned archive descriptors.
 use super::{
-    native_files::{ArchiveFiles, FileOperations, Files, READ_ONLY_FS},
+    native_files::{ArchiveFiles, FileOperations, Files, READ_ONLY_FS, RemoveKind},
     native_scheduler::{
         Task,
         processes::{Event, Processes},
@@ -82,6 +82,15 @@ pub(crate) fn run<'kernel>(
         files.rename(descriptor, "/mnt/rootfs/motd"),
         Err(BAD_HANDLE)
     );
+    assert_eq!(
+        files.remove_entry("/etc/motd", RemoveKind::Unlink),
+        Err(READ_ONLY_FS)
+    );
+    assert_eq!(
+        files.remove_entry("/etc", RemoveKind::Rmdir),
+        Err(READ_ONLY_FS)
+    );
+    assert_eq!(archive.file("/etc/motd"), Some(MOTD));
     let baseline = frames.available();
     let mut processes = Processes::<CAPACITY>::new(task(tables, frames));
     let first = processes.spawn(INIT, task(tables, frames), frames).unwrap();
