@@ -11,6 +11,7 @@ use super::{
 };
 
 const BLOCKED: &str = "BNIX_BOOT_SESSION_READY console=blocked";
+const INIT_STARTED: &str = "init: native userspace started";
 const IPC_DELIVERED: &str = "BNIX_BOOT_IPC delivered=1 bytes=13";
 const IPC_READY: &str = "shell: init channel ready";
 const ECHO: &str = "tty-ok";
@@ -66,6 +67,7 @@ pub(crate) fn apic_refusal() -> Result {
                 super::ap_entry_registry_verdict(log, cpus)?;
                 apic_refusal_verdict(log)?;
                 ap_timer_verdict(log, cpus, false)?;
+                frozen_tables_verdict(log, INIT_STARTED)?;
                 ready_verdict(log, false)
             },
         )?;
@@ -489,6 +491,7 @@ pub(crate) fn supervision() -> Result {
             |log| {
                 super::native_topology_verdict(log, 1)?;
                 ap_timer_verdict(log, 1, true)?;
+                frozen_tables_verdict(log, INIT_STARTED)?;
                 supervision_verdict(log, cpu == "max")
             },
         )?;
@@ -613,6 +616,7 @@ fn stock_shell_refusal() -> Result {
             |log| {
                 super::native_topology_verdict(log, 1)?;
                 ap_timer_verdict(log, 1, true)?;
+                frozen_tables_verdict(log, INIT_STARTED)?;
                 if log.lines().filter(|&line| line == UNKNOWN).count() != 3
                     || log.contains("storage-fd-fault-ready")
                     || log.contains("storage-fd-fresh-ok")
@@ -944,7 +948,10 @@ pub(crate) fn sdk_smoke(executable: &Path, output: &Path, example: SdkExample) -
             output,
             &id,
             &[],
-            |log| sdk_verdict(log, cpu == "max", example),
+            |log| {
+                frozen_tables_verdict(log, example.marker())?;
+                sdk_verdict(log, cpu == "max", example)
+            },
         )?;
     }
     Ok(())
@@ -960,8 +967,59 @@ fn shell_case(
     boot_case(command, output, id, &COMMANDS, |log| {
         super::native_topology_verdict(log, cpus)?;
         ap_timer_verdict(log, cpus, true)?;
+        frozen_tables_verdict(log, INIT_STARTED)?;
         ready_verdict(log, cpu == "max")
     })
+}
+
+fn frozen_tables_verdict(log: &str, execution_marker: &str) -> Result {
+    let mut installed = None;
+    let mut frozen = false;
+    let mut executed = false;
+    for line in log.lines() {
+        if let Some(fields) = line.strip_prefix("BNIX_VMM_READY ") {
+            let root = fields
+                .strip_suffix(" nxe=1 wp=1")
+                .and_then(|roots| roots.split_once(' '))
+                .and_then(|(root, previous)| {
+                    let root = super::root_field(root, "root=")?;
+                    let previous = super::root_field(previous, "previous=")?;
+                    (root != previous).then_some(root)
+                });
+            if installed.is_some() || root.is_none() {
+                return Err("invalid or duplicate installed kernel root".into());
+            }
+            installed = root;
+        }
+        if let Some(fields) = line.strip_prefix("BNIX_KERNEL_TABLES_FROZEN ") {
+            let roots = fields
+                .strip_suffix(" owner=bsp static=1 copy=verified frames=recovered")
+                .and_then(|roots| roots.split_once(' '))
+                .and_then(|(root, user)| {
+                    Some((
+                        super::root_field(root, "root=")?,
+                        super::root_field(user, "user_root=")?,
+                    ))
+                });
+            if frozen || !roots.is_some_and(|(root, user)| Some(root) == installed && root != user)
+            {
+                return Err(
+                    "missing distinct frozen kernel and user roots or reclaimed frames".into(),
+                );
+            }
+            frozen = true;
+        }
+        if line == execution_marker {
+            if !frozen {
+                return Err("native init ran before frozen kernel table ownership".into());
+            }
+            executed = true;
+        }
+    }
+    if !frozen || !executed {
+        return Err("missing frozen kernel table ownership or native execution evidence".into());
+    }
+    Ok(())
 }
 
 fn boot_case(
@@ -1233,6 +1291,30 @@ fn ready_verdict_with_count(log: &str, expect_smap: bool, byte_count: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frozen_tables_require_exact_installed_root_and_ordered_reclamation() {
+        let installed = "BNIX_VMM_READY root=0x3000 previous=0x1000 nxe=1 wp=1";
+        let frozen = "BNIX_KERNEL_TABLES_FROZEN root=0x3000 user_root=0x4000 owner=bsp static=1 copy=verified frames=recovered";
+        let init = INIT_STARTED;
+        let log = format!("{installed}\n{frozen}\n{init}\n");
+        let verify = |log: &str| frozen_tables_verdict(log, init);
+        assert!(verify(&log).is_ok());
+        assert!(verify(&log.replace("previous=0x1000", "previous=0x3000")).is_err());
+        assert!(verify(&log.replace("wp=1", "wp=0")).is_err());
+        assert!(verify(&log.replace("user_root=0x4000", "user_root=0x3000")).is_err());
+        assert!(verify(&log.replace("user_root=0x4000", "user_root=0x4001")).is_err());
+        assert!(verify(&log.replace("FROZEN root=0x3000", "FROZEN root=0x5000")).is_err());
+        assert!(verify(&log.replace("frames=recovered", "frames=lost")).is_err());
+        assert!(verify(&format!("{installed}\n{init}\n{frozen}\n")).is_err());
+        assert!(verify(&format!("{installed}\n{frozen}\n{frozen}\n{init}\n")).is_err());
+        assert!(verify(&format!("{installed}\n{init}\n")).is_err());
+        assert!(verify(&format!("{installed}\n{frozen}\n")).is_err());
+        let sample = SdkExample::Cli.marker();
+        assert!(
+            frozen_tables_verdict(&format!("{installed}\n{frozen}\n{sample}\n"), sample).is_ok()
+        );
+    }
 
     #[test]
     fn supervision_requires_exact_user_fault_and_fresh_session() {
