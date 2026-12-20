@@ -61,7 +61,6 @@ fn verdict(log: &str, expect_smap: bool) -> Result {
     if expect_smap {
         unique_line(log, "BNIX_USER_PROTECTIONS smep=1 smap=1")?;
     }
-    let mut dispatched = None;
     let mut pending = None;
     let mut yields = Vec::new();
     for (position, line) in log.lines().enumerate() {
@@ -70,14 +69,14 @@ fn verdict(log: &str, expect_smap: bool) -> Result {
             if pid == 0 {
                 return Err("invalid dispatched pid".into());
             }
-            if let Some((yield_pos, from)) = pending.take() {
-                yields.push((yield_pos, from, position, pid));
-            }
-            dispatched = Some(pid);
+            let Some((yield_pos, from)) = pending.take() else {
+                return Err("dispatch trace has no preceding yield".into());
+            };
+            yields.push((yield_pos, from, position, pid));
         } else if let Some(pid) = line.strip_prefix(YIELD) {
             let pid = pid.parse::<u64>()?;
-            if dispatched != Some(pid) || pending.is_some() || pid == 0 {
-                return Err("yield does not follow actual current dispatch".into());
+            if pending.is_some() || pid == 0 {
+                return Err("invalid or unmatched yield trace".into());
             }
             pending = Some((position, pid));
         }
@@ -165,21 +164,17 @@ mod tests {
     fn yield_requires_actual_next_dispatch_and_peer_progress() {
         let log = concat!(
             "BNIX_USER_PROTECTIONS smep=1 smap=1\n",
-            "BNIX_BOOT_YIELD_DISPATCH pid=1\n",
             "init: native userspace started\n",
             "BNIX_BOOT_YIELD pid=1\n",
             "BNIX_BOOT_YIELD_DISPATCH pid=1\n",
             "native-yield: init alone returned\n",
-            "BNIX_BOOT_YIELD_DISPATCH pid=1\n",
             "BNIX_BOOT_YIELD pid=1\n",
             "BNIX_BOOT_YIELD_DISPATCH pid=2\n",
             "native-yield: child entered\n",
             "BNIX_BOOT_YIELD pid=2\n",
             "BNIX_BOOT_YIELD_DISPATCH pid=1\n",
             "native-yield: init with peer returned\n",
-            "BNIX_BOOT_YIELD_DISPATCH pid=2\n",
             "native-yield: child returned\n",
-            "BNIX_BOOT_YIELD_DISPATCH pid=1\n",
             "native-yield: child reaped status=23\n",
             "BNIX_BOOT_HEAP_OWNER requested=8832 reserved=16384 live_before=0 live_held=16384 live_after=0 free_before=262144 free_after=262144 allocations_before=0 allocations_after=0 stable=1\n",
             "BNIX_BOOT_LIFECYCLE spawned=1 reaped=1\n",
@@ -188,12 +183,22 @@ mod tests {
             "BNIX_BOOT_OK\n",
         );
         assert!(verdict(log, true).is_ok());
+        let no_handoff = log
+            .replace(
+                "BNIX_BOOT_YIELD pid=1\nBNIX_BOOT_YIELD_DISPATCH pid=2",
+                "BNIX_BOOT_YIELD pid=1\nBNIX_BOOT_YIELD_DISPATCH pid=1",
+            )
+            .replace(
+                "BNIX_BOOT_YIELD pid=2\nBNIX_BOOT_YIELD_DISPATCH pid=1",
+                "BNIX_BOOT_YIELD pid=2\nBNIX_BOOT_YIELD_DISPATCH pid=2",
+            );
+        assert!(verdict(&no_handoff, true).is_err());
         for (old, new) in [
             (
                 "BNIX_BOOT_YIELD_DISPATCH pid=2\nnative-yield: child entered",
-                "BNIX_BOOT_YIELD_DISPATCH pid=1\nnative-yield: child entered",
+                "BNIX_BOOT_YIELD_DISPATCH pid=3\nnative-yield: child entered",
             ),
-            ("BNIX_BOOT_YIELD pid=2", "BNIX_BOOT_YIELD pid=3"),
+            ("BNIX_BOOT_YIELD pid=2", "BNIX_BOOT_YIELD pid=1"),
             (RETURNED, "child did not return"),
             ("reaped=1", "reaped=0"),
             ("frames=restored", "frames=lost"),

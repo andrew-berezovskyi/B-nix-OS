@@ -291,8 +291,15 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         frames: &mut FrameAllocator<'_>,
         tables: &'kernel crate::memory::paging::Tables,
         archive: &bnix_initramfs::Archive<'kernel>,
+        #[cfg(not(feature = "vm-test"))] trace_yield_successor: bool,
     ) -> Result<Event, Error> {
-        self.step_inner(frames, Some((tables, archive)), None)
+        self.step_inner(
+            frames,
+            Some((tables, archive)),
+            None,
+            #[cfg(not(feature = "vm-test"))]
+            trace_yield_successor,
+        )
     }
 
     #[cfg(feature = "vm-test")]
@@ -314,6 +321,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             &bnix_initramfs::Archive<'kernel>,
         )>,
         external: Option<&mut dyn native_files::ExternalService>,
+        #[cfg(not(feature = "vm-test"))] trace_yield_successor: bool,
     ) -> Result<Event, Error> {
         if crate::arch::mp::native_bsp_slot().is_none() || !paging::interrupts_disabled() {
             return Err(Error::Control(
@@ -327,7 +335,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             .ok_or(Error::Control("process table has no runnable task"))?;
         let id = run.thread();
         #[cfg(not(feature = "vm-test"))]
-        if TRACE_NATIVE_YIELD {
+        if TRACE_NATIVE_YIELD && trace_yield_successor {
             crate::arch::serial::line(format_args!("BNIX_BOOT_YIELD_DISPATCH pid={}", id.get()));
         }
         let index = self.index(id).expect("ready process owns a live root");
@@ -682,6 +690,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let mut sleep_parked = 0_u64;
         let mut sleep_woke = 0_u64;
         let mut sleep_idle_ticks = 0;
+        let mut trace_yield_successor = false;
         let outcome = 'schedule: loop {
             let now = timer.ticks();
             loop {
@@ -724,16 +733,18 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 }
                 continue;
             }
+            let trace = core::mem::take(&mut trace_yield_successor);
             let event = match external.as_mut() {
                 Some(service) => {
-                    self.step_inner(frames, Some((tables, archive)), Some(&mut **service))
+                    self.step_inner(frames, Some((tables, archive)), Some(&mut **service), trace)
                 }
-                None => self.step_with_archive(frames, tables, archive),
+                None => self.step_with_archive(frames, tables, archive, trace),
             };
             match event {
                 Ok(Event::Yielded(id)) => {
                     assert!(self.space(id).is_some());
                     if TRACE_NATIVE_YIELD {
+                        trace_yield_successor = true;
                         crate::arch::serial::line(format_args!("BNIX_BOOT_YIELD pid={}", id.get()));
                     }
                 }
