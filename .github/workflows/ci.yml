@@ -237,12 +237,14 @@ jobs:
           bash tools/qa/check-lock.sh --ref HEAD
           cargo xtask fetch
           BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-ro-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
+          BNIX_STORAGE_WRITE_SERVICE_PROFILE=q35-rootfs-rw-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-write-service -- -D warnings
       - name: Verify read-only ordinary storage ownership and native file access
         run: |
           set -o pipefail
           mkdir -p target/bnix
           cargo xtask test --suite storage-service | tee target/bnix/ordinary-storage.result.txt
           cargo xtask test --suite storage-lifecycle | tee target/bnix/storage-lifecycle.result.txt
+          cargo xtask test --suite storage-write-service | tee target/bnix/storage-native-write.result.txt
       - name: Upload ordinary storage evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -260,3 +262,44 @@ jobs:
             target/bnix/storage-lifecycle.result.txt
             target/bnix/normal/stock-storage-probe-refusal-*.log
             target/bnix/normal/stock-storage-probe-refusal-*.result.txt
+            target/bnix/storage-native-write/*.log
+            target/bnix/storage-native-write/*.result.txt
+            target/bnix/storage-native-write/bnix.iso
+            target/bnix/storage-reopen-service/bnix.iso
+            target/bnix/storage-native-write.result.txt
+
+  large-storage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential binutils ca-certificates curl mtools ovmf qemu-system-x86 qemu-utils util-linux xorriso
+          rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy --target x86_64-unknown-none
+      - name: Verify and fetch locked dependencies
+        run: |
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path sdk/rust-cli/Cargo.toml
+          cargo fetch --locked --manifest-path sdk/ui-components/Cargo.toml
+          bash tools/qa/check-lock.sh --ref HEAD
+          cargo xtask fetch
+      - name: Commit and reopen a real 32 MiB RootFS file in QEMU
+        run: |
+          set -o pipefail
+          mkdir -p target/bnix
+          cargo xtask test --suite virtio-streaming-write | tee target/bnix/streaming-write.result.txt
+          find target/bnix/virtio-streaming-write -type f -name write-probe.raw -print0 | sort -z | xargs -0 sha256sum > target/bnix/streaming-write-media.sha256
+      - name: Upload streaming storage evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bnix-large-storage-${{ github.sha }}
+          retention-days: 7
+          path: |
+            target/bnix/virtio-streaming-write/*.log
+            target/bnix/virtio-streaming-write/*.result.txt
+            target/bnix/virtio-streaming-write/bnix.iso
+            target/bnix/streaming-write.result.txt
+            target/bnix/streaming-write-media.sha256
