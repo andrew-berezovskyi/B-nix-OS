@@ -67,3 +67,77 @@ The portable decoder recognizes checkpoint v1, computes independent Castagnoli C
 ## Ordered next action
 
 Use the lead's next exact calibrated-clock or bounded elapsed-time deadline candidate, with fresh verified ISO inputs after the QEMU environment change. Review monotonic source qualification, calibration bounds, arithmetic overflow and wrap, behavior when the clock is unavailable, queue ownership on timeout, and ordinary I/O completion. Re-run before-3 and after-2 with ordinary and controlled 40-ms diagnostic delivery cases, keeping identical failure/byte/reopen rules. Record strict pass/failure outcomes and independent timing evidence. Keep version-one CRC and timing experiments separate until their exact integrated suite passes.
+
+## Calibrated deadline candidate verification
+
+Exact `4ab8a58bc0d3a94ede8c2afa2fabfa78e7c8ad1c` passed an independent clean-source doctor and native positive fixture preparation, exit zero, under the now-consistent QEMU 8.2.2 Debian package `1:8.2.2+ds-0ubuntu1.16`. The fixture has checkpoint v1. The separately built trace media were:
+
+| Input | SHA-256 |
+| --- | --- |
+| commit ISO | `3cf42bf244a299e3f8cedb02e7e8c09d0697f8d94daff603908b7b8574d0f91e` |
+| read-only reopen ISO | `cea614afd21643882444293c645a40dbaa9f484cb6cf8d47862d2addad915540` |
+| initial raw image | `76ee255358bfd56351692fcffdd4058ad18ef624e988537d79f4f41803e2f995` |
+
+The isolated BSP fixture calibrates a raw TSC clock using two PIT channel 2 mode-zero intervals of approximately 10 ms. It requires an idle gate/speaker, interrupts disabled, plausible agreeing samples, TSC support and monotonic observations. It uses the smaller sample multiplied by 25, checked absolute deadline arithmetic, and a finite poll watchdog for a stalled clock. Only the FLUSH transport opts into the elapsed deadline. Read and write waits retain their existing iteration limits. Completion before or at the first nonempty poll takes priority over an elapsed deadline check in this candidate. This permits a valid completion first observed after host descheduling across the deadline. It does not establish a strict completion-observation timestamp bound. PIT channel ownership and port writes are limited to the controlled VM fixture.
+
+The scratch-only delay experiment again inserted delay after fsync of mutation two and before its reply or planned cut, preserving all logical verifier rules. The root environment did not change during these cases.
+
+| Requested delay | Boundary | Observed delay | Real fsync | Guest polls | Strict result |
+| ---: | --- | ---: | ---: | ---: | --- |
+| 0 ms | after-2 | 0.020314 ms | 5.858746 ms | 17,756 | Pass |
+| 0 ms | before-3 | 0.009352 ms | 7.665038 ms | 15,739 | Pass |
+| 40 ms | after-2 | 42.021001 ms | 7.197045 ms | 96,618 | Pass |
+| 40 ms | before-3 | 40.311721 ms | 5.415388 ms | 107,650 | Pass |
+| 300 ms | after-2 | 300.136434 ms | 6.603427 ms | 471,709 | Timeout, strict failure |
+| 300 ms | before-3 | 301.092347 ms | 5.858115 ms | 565,666 | Timeout, strict failure |
+
+The four successful strict pairs produced expected guest/backend exits 35/0 and 33/0, exact recovered generation 12, and only LBA 91 changed. The test observed valid completion with the 40 ms injected delay despite more observations than the original 65,535 limit. The 300 ms after-2 guest expired with a calibrated budget of 602,983,775 raw TSC ticks, a measured notify-to-terminal delta of 601,875,744 ticks, used index 78 unchanged and no status. NBD exited 0, QEMU exited 35, and strict cut checking failed because the guest reported Timeout rather than the required RootFlush Request(Io). At 300 ms before-3, the budget was 602,232,725 ticks, observed delta 600,388,250, used index 78 unchanged and status absent. QEMU exited 35 and NBD exited 1 because no request/cut three occurred. Neither deliberately timed-out run attempted a reopen. Both failed durable images matched the independent pre-checkpoint byte oracle exactly with only LBA 91 changed, SHA-256 `401370bdc67c37c9b8376c0b4dca55e5157a0ef8380fbfa77f59311457f9bccb`. No checkpoint write was requested.
+
+The diagnostic experiment explicitly classifies four strict passes and two strict failures with the two expected timeout signatures. Its own summary exits zero to indicate that the experiment observed this expected classification and verified unchanged inputs. It is not a passing six-case crash matrix or changed acceptance criteria.
+
+The persistent Windows worktree evidence is under `target/qa/dec20-scratch-clock/`, including exact input files and hashes, separate per-case serial/NBD/QMP/QEMU timing traces, the scratch injection and driver scripts, and `controlled-result.log` (SHA-256 `e88234575768654adac9dc3808844cc05d6ef1dd4746a7de657ef3f8364a6a99`). The actual diagnostic logs survived in the Windows worktree.
+
+### Isolated display verification
+
+The same clean integration source independently ran `cargo xtask test --suite display`, exit zero. All six QEMU guests exited 33 on `qemu64` and `max`, 256 MiB, one vCPU:
+
+- 1280 × 720 and 1920 × 1080 each produced `BNIX_DISPLAY_PAGING headless=0` with exact dimensions, `rw=1 nx=1 uc=1 user=0 guards=2 readback=1`.
+- Both headless guests emitted `BNIX_DISPLAY_PAGING headless=1 mapped=0`.
+- All six emitted `BNIX_BOOT_OK`.
+
+The aperture path checks 32-bit RGB format, distinct fields, aligned pitch, checked dimensions/span, a complete bounded page envelope inside one disjoint framebuffer-type region, absence of direct mapping aliases, exact UC/PAT permission bits, supervisor access and both guard pages. It verifies the first and last visible pixel through aligned volatile access and restores the saved values. The headless path proves the aperture is absent. This is a VM-only test of the kernel mapping and readback, not native Ring 3 display, production aperture ownership or authenticated input. Persistent `display.log` SHA-256 is `b0c785881ef98d9e67c40dcd045166a8f98acc5507b276f524e15775fe0e855c`, with all six serial files alongside it.
+
+### Complete v1 interruption regression
+
+The original `4ab8a58` crash harness was replayed with the same exact persisted fixture and `--timing`, without delay injection. All eight strict commit/read-only-restart pairs passed, exit zero. Every commit exited QEMU 35 and every separate reopen exited 33. The harness checked exact NBD operation/apply/reply/cut sequences, failure phase and guest I/O status, durable full-image bytes and the read-only reopen oracle. Seven cases recovered generation 12 (before-1, before-2 and after-1 unchanged, remaining cases LBA 91 only). After-4 recovered generation 13 with only LBAs 64 and 91 changed. All three original hashes verified unchanged.
+
+An initial matrix preparation stopped before QEMU because the former WSL temporary directory had disappeared again. The repeat restored the exact verified inputs from the Windows evidence directory and extracted the unmodified harness files directly from the original `4ab8a58` Git archive. All 16 process result records and per-guest serial, NBD, QMP and QEMU trace evidence are persisted in `target/qa/dec20-scratch-clock/full-matrix-replay/`. The summary `full-result.log` has SHA-256 `0128863fa0925b01b2c64e998101d7e51cb30c5d82797d15f97a34cd4c917433`, and `full-rehash.log` has SHA-256 `ee1550637ad33c912d2f1ebf17f8ab2394b42d9736e94d247ac5509cc3f356c0`. This is measured evidence for the controlled fixture deadline and checkpoint v1 in the exact candidate. The production M4 gate remains subject to its remaining integration requirements.
+
+## Combined AP, ordinary production and native namespace regression
+
+The independent clean-source archive at `4d96389f425c5571432913ff211adf1b5844e917` passed the exact three-workspace lock check with `bash tools/qa/check-lock.sh`, followed by `cargo xtask doctor` (both exit zero). It used pinned Rust 1.88.0, QEMU 8.2.2 package `1:8.2.2+ds-0ubuntu1.16`, q35/TCG, verified Limine, OVMF and fresh regular-file virtual images only.
+
+| Command | Actual result |
+| --- | --- |
+| `cargo xtask test --suite ap-stress` | Exit 0, all six guests exit 33 for qemu64/max and 2/4/8 vCPUs. |
+| `cargo xtask test --suite ap-owner` | Exit 0, all six guests exit 33 for qemu64/max and 2/4/8 vCPUs. |
+| `cargo xtask test --suite ap-wake` | Exit 0, all six guests exit 33 for qemu64/max and 2/4/8 vCPUs. |
+| `cargo xtask test --suite production` | Exit 0, both ordinary 256 MiB, one-vCPU guests reached the required serial verdict. Host then stopped both. |
+| `cargo xtask test --suite virtio-namespace-edit` | Exit 0, four commit/reopen guests exit 33 for rename and unlink. |
+
+Both actual eight-vCPU stress logs give `aps=7 ipis=7 jobs=14 tls=isolated fpu=isolated roots=restored frames=restored`. Both eight-vCPU owner logs give `ap=1 grants=2 claims=2 wrong=2 wrong_ap=1 duplicate=2 runs=2 retained=1 frames=restored`. Both eight-vCPU wake logs give `aps=7 rounds=2 requests=14 wakes=14 acks=14 if=masked`. These are isolated VM profile results, with an ordinary BSP production owner still in use.
+
+Both ordinary shells handled the complete 54-byte interactive console input, a successful archive read and rejected missing path, delivered the 13-byte boot IPC and reaped the native child with status 23. The scheduler and init frame recovery markers and `BNIX_BOOT_OK` were present. The actual normal ISO SHA-256 is `53207988cc5149b53d900b1fe180300406b5d54f8da2fb5d7417c73bf9bc6b9f`. The host ended the ready guests in 6.36 s (qemu64) and 5.06 s (max).
+
+For native namespace rename, both profiles reported current checkpoint generation 13 at root LBA 15, preserved previous generation 12 at root LBA 8, and the 600-byte payload. Commit performed 3 writes and 2 flushes. Reopen performed zero writes and flushes. Unlink obtained generation 13 at root LBA 16, preserved the same preceding checkpoint, performed 4 writes and 2 flushes, then reopened with zero writes and flushes. Both pairs had exact old-tree checks, successful device status, bus-master and memory decode disabled and restored BAR, MMIO and frame ownership markers. The host runner's `verify_committed` compares the entire disposable disk to its byte oracle after each commit and again after the read-only reopen of the same image. These are fixed namespace fixtures rather than authorization for writable production mounting.
+
+The persistent Windows worktree evidence directory is `target/qa/4d96389-evidence/`. All suite logs and corresponding serial files were copied there after each suite. SHA-256 values:
+
+- `suites.log` `d7b42ee37b7d3f47325c56f132b19a654e981b8df3250ab49143260c5b449c06`
+- `ap-stress.log` `a975b85efd8a4f7193f1ca055ba96d4f89c169e8d4c1c036ca93dc8133c7016c`
+- `ap-owner.log` `bed63092244fdd78f49edd877b315e70a5bc8fbc15a9eaac9ef37fb7478e4cc4`
+- `ap-wake.log` `8676f31591d3914e8d67fed12772b4f6a451fbcf116e2309340eba3a90a67ec9`
+- `production.log` `1aedee9a0643dc444999fe20100a7e9f773af3b24abfcb072729941c11e36c50`
+- `virtio-namespace-edit.log` `4ed101eb7b6a3db011358e6073d00136082a32b78ec2f7fa84012957b226a220`
+
+No failures occurred in these five requested commands. The remaining M4 acceptance work includes ordinary concurrent native task placement, allocator and IPC stress, persistent VFS operations and physical hardware qualification.
