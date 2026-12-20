@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     arch::{mp, paging},
-    memory::frame_access::FrameAccess,
+    memory::frame_access::{AccountedFrames, FrameAccess},
 };
 
 pub(super) const USER_END: u64 = 0x0000_8000_0000_0000;
@@ -22,6 +22,7 @@ const USER_SLOTS: usize = ENTRIES / 2;
 pub(crate) struct AddressSpace<'kernel> {
     kernel: &'kernel Tables,
     tables: Tables,
+    owned_frames: usize,
     bsp_only: PhantomData<*mut ()>,
 }
 
@@ -31,17 +32,21 @@ impl<'kernel> AddressSpace<'kernel> {
         frames: &mut impl FrameAccess,
     ) -> Result<Self, Error> {
         Self::require_kernel(kernel)?;
-        let root = kernel.new_table(frames)?;
+        let mut owned_frames = 0;
+        let mut frames = AccountedFrames::new(frames, &mut owned_frames);
+        let root = kernel.new_table(&mut frames)?;
         for slot in USER_SLOTS..ENTRIES {
             let entry = kernel.read(kernel.root, slot);
             if entry & USER != 0 {
                 frames
                     .free(root)
                     .expect("unpublished process root is owned");
+                assert_eq!(owned_frames, 0);
                 return Err(Error::InvalidHierarchy);
             }
             kernel.write(root, slot, entry);
         }
+        assert_eq!(owned_frames, 1);
         Ok(Self {
             kernel,
             tables: Tables {
@@ -51,6 +56,7 @@ impl<'kernel> AddressSpace<'kernel> {
                 #[cfg(any(feature = "vm-test", feature = "storage-service"))]
                 mmio_policy: None,
             },
+            owned_frames,
             bsp_only: PhantomData,
         })
     }
@@ -84,9 +90,24 @@ impl<'kernel> AddressSpace<'kernel> {
     ) -> Result<(), Error> {
         Self::require_kernel(self.kernel)?;
         let indices = Self::user_indices(page)?;
-        self.tables
-            .map_owned(page, indices, permissions, frames, true)?;
-        Ok(())
+        let before = self.owned_frames;
+        let mut frames = AccountedFrames::new(frames, &mut self.owned_frames);
+        let result = self
+            .tables
+            .map_owned(page, indices, permissions, &mut frames, true);
+        if result.is_ok() {
+            let reserved = self
+                .owned_frames
+                .checked_sub(before)
+                .expect("map owns additional frames");
+            assert!((1..=4).contains(&reserved));
+        } else {
+            assert_eq!(
+                self.owned_frames, before,
+                "failed map retains its frame count"
+            );
+        }
+        result.map(|_| ())
     }
 
     pub(crate) fn protect(&mut self, page: u64, permissions: Permissions) -> Result<(), Error> {
@@ -102,7 +123,22 @@ impl<'kernel> AddressSpace<'kernel> {
     pub(crate) fn unmap(&mut self, page: u64, frames: &mut impl FrameAccess) -> Result<(), Error> {
         Self::require_kernel(self.kernel)?;
         let indices = Self::user_indices(page)?;
-        self.tables.unmap_owned(page, indices, frames)
+        let before = self.owned_frames;
+        let mut frames = AccountedFrames::new(frames, &mut self.owned_frames);
+        let result = self.tables.unmap_owned(page, indices, &mut frames);
+        if result.is_ok() {
+            let returned = before
+                .checked_sub(self.owned_frames)
+                .expect("unmap returns owned frames");
+            assert!((1..=4).contains(&returned));
+            assert!(self.owned_frames >= 1, "unmap retains the owned root");
+        } else {
+            assert_eq!(
+                self.owned_frames, before,
+                "failed unmap retains its frame count"
+            );
+        }
+        result
     }
 
     fn user_leaf(&self, indices: [usize; 4], write: bool) -> Result<(u64, u64), Error> {
@@ -229,6 +265,8 @@ impl<'kernel> AddressSpace<'kernel> {
 
     pub(crate) fn destroy(self, frames: &mut impl FrameAccess) {
         Self::require_kernel(self.kernel).expect("destroy inactive process root");
+        let mut remaining = self.owned_frames;
+        let mut frames = AccountedFrames::new(frames, &mut remaining);
         for slot in 0..USER_SLOTS {
             let entry = self.tables.read(self.tables.root, slot);
             if entry & PRESENT != 0 {
@@ -236,11 +274,15 @@ impl<'kernel> AddressSpace<'kernel> {
                 self.reclaim(
                     self.tables.parent(entry).expect("owned lower table"),
                     2,
-                    frames,
+                    &mut frames,
                 );
             }
         }
         frames.free(self.tables.root).expect("owned process root");
+        assert_eq!(
+            remaining, 0,
+            "destroy returns the complete context frame count"
+        );
     }
 
     fn reclaim(&self, table: u64, level: usize, frames: &mut impl FrameAccess) {
@@ -288,9 +330,14 @@ impl<'kernel> AddressSpace<'kernel> {
 pub(crate) fn probe(kernel: &Tables, frames: &mut FrameAllocator<'_>) -> Result<(), Error> {
     let available = frames.available();
     let mut space = AddressSpace::new(kernel, frames)?;
+    assert_eq!(space.owned_frames, 1);
     let result = (|| {
         let page = FRAME_BYTES;
+        let sibling = page + FRAME_BYTES;
         space.map(page, RW, frames)?;
+        assert_eq!(space.owned_frames, 5);
+        space.map(sibling, RO, frames)?;
+        assert_eq!(space.owned_frames, 6);
         space.copy_to_user(page, &[0x31, 0x72])?;
         space.protect(page, RO)?;
         let mut value = [0; 2];
@@ -298,7 +345,11 @@ pub(crate) fn probe(kernel: &Tables, frames: &mut FrameAllocator<'_>) -> Result<
         if value != [0x31, 0x72] {
             return Err(Error::InvalidHierarchy);
         }
-        space.unmap(page, frames)
+        space.unmap(page, frames)?;
+        assert_eq!(space.owned_frames, 5);
+        space.unmap(sibling, frames)?;
+        assert_eq!(space.owned_frames, 1);
+        Ok(())
     })();
     space.destroy(frames);
     if frames.available() != available {
