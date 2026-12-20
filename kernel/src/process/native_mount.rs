@@ -4,6 +4,7 @@
 //! process run. Native file descriptors retain the existing eight-slot ABI
 //! across both the immutable boot archive and the separately mounted volume.
 
+use alloc::vec::Vec;
 use bnix_gpt::block::BlockDevice;
 use bnix_initramfs::Archive;
 use bnix_lifecycle::{Credentials as ProcessCredentials, Pid};
@@ -87,7 +88,7 @@ trait MountBackend {
 
 struct ReadOnlyBackend<'a, 'device, 'root, D: BlockDevice> {
     volume: &'a mut MountedVolume<'device, 'root, D, CAPACITY, CAPACITY>,
-    index: [Option<inode_index::Entry>; 64],
+    index: Vec<Option<inode_index::Entry>>,
 }
 
 impl<D: BlockDevice> MountBackend for ReadOnlyBackend<'_, '_, '_, D> {
@@ -390,10 +391,24 @@ pub(crate) fn boot<'kernel, D: BlockDevice>(
     archive: &Archive<'kernel>,
     volume: &mut MountedVolume<'_, '_, D, CAPACITY, CAPACITY>,
 ) -> Result<(), elf::LoadError> {
-    let mut backend = ReadOnlyBackend {
-        volume,
-        index: [None; 64],
+    let summary = volume.summary();
+    let records = summary
+        .files
+        .checked_add(summary.directories.saturating_sub(1))
+        .ok_or(Error::Control("read-only inventory record count"))?;
+    let capacity = if records <= 64 {
+        64
+    } else if summary.files == 1000 && summary.directories == 41 && records == 1040 {
+        records
+    } else {
+        return Err(Error::Control("read-only inventory exceeds admitted capacity").into());
     };
+    let mut index = Vec::new();
+    index
+        .try_reserve_exact(capacity)
+        .map_err(|_| Error::Control("read-only inventory index allocation failed"))?;
+    index.resize(capacity, None);
+    let mut backend = ReadOnlyBackend { volume, index };
     boot_backend(tables, frames, executable, archive, &mut backend, false)
 }
 

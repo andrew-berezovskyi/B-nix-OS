@@ -36,6 +36,7 @@ const TIMEOUT: Duration = Duration::from_secs(25);
 pub enum Profile {
     Normal,
     StorageService,
+    StorageInventoryService,
     StorageWriteService,
     StorageReopenService,
     StorageRenameService,
@@ -227,6 +228,7 @@ impl Profile {
         match self {
             Self::Normal => "normal",
             Self::StorageService => "storage-service",
+            Self::StorageInventoryService => "storage-inventory-service",
             Self::StorageWriteService => "storage-write-service",
             Self::StorageReopenService => "storage-reopen-service",
             Self::StorageRenameService => "storage-rename-service",
@@ -412,6 +414,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         Profile::Normal
             | Profile::NativeSleep
             | Profile::StorageService
+            | Profile::StorageInventoryService
             | Profile::StorageWriteService
             | Profile::StorageReopenService
             | Profile::StorageRenameService
@@ -442,6 +445,11 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             .env("BNIX_NATIVE_SLEEP_TRACE", "1");
     } else {
         cargo.args(["--features", "bnix-init/supervisor"]);
+    }
+    if matches!(profile, Profile::StorageInventoryService) {
+        cargo
+            .args(["--features", "bnix-kernel/storage-service"])
+            .env("BNIX_STORAGE_SERVICE_PROFILE", "q35-rootfs-inventory-ro-v1");
     }
     if matches!(profile, Profile::StorageService) {
         cargo
@@ -925,7 +933,9 @@ fn image_with_archive_mode(
 
 pub fn run_kernel(memory: u32, cpus: u8) -> Result {
     if !(128..=8192).contains(&memory) || !(1..=8).contains(&cpus) {
-        return Err("QEMU run accepts 128вЂ“8192 MiB and 1вЂ“8 vCPUs".into());
+        return Err(
+            "QEMU run accepts 128Р Р†Р вЂљРІР‚Сљ8192 MiB and 1Р Р†Р вЂљРІР‚Сљ8 vCPUs".into(),
+        );
     }
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();

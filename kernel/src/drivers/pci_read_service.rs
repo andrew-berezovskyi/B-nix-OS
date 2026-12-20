@@ -6,8 +6,10 @@ use bnix_rootfs::{
     file::Credentials,
     inventory,
     mounted::{Error, MountedVolume, ReadScratch},
+    publication_guard::Snapshot,
     recover,
     space::Extent,
+    volume,
     volume_read::{self, Limits, PathScratch},
 };
 use bnix_vfs::Seek;
@@ -37,6 +39,14 @@ pub(crate) type StorageVolume<'device, 'root, 'partition, 'blocks, 'configuratio
         8,
     >;
 const BLOCKS: u64 = 4096;
+const INVENTORY_LAST: u64 = 2111;
+const INVENTORY_BUDGET: u32 = 120;
+
+const fn inventory_guid(kind: u8) -> [u8; 16] {
+    [
+        kind, 0, 0x3f, 0xb4, 0x69, 0x6e, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1,
+    ]
+}
 const OWNER: Credentials = Credentials {
     uid: 1001,
     gid: 2002,
@@ -123,8 +133,16 @@ pub(super) fn mount_and_read<T>(
         ReadProfile::NestedDirectoryReopen => Some(Scope::NestedDirectory),
         _ => None,
     };
-    let identity = |kind| scope.map_or_else(|| guid(kind), |scope| scope.guid(kind));
-    let last = if scope.is_some() {
+    let identity = |kind| {
+        if profile == ReadProfile::Inventory {
+            inventory_guid(kind)
+        } else {
+            scope.map_or_else(|| guid(kind), |scope| scope.guid(kind))
+        }
+    };
+    let last = if profile == ReadProfile::Inventory {
+        INVENTORY_LAST
+    } else if scope.is_some() {
         storage_native::LAST
     } else {
         255
@@ -154,6 +172,9 @@ pub(super) fn mount_and_read<T>(
     disk.trace_attempts(&trace);
     let mut partition =
         PartitionDevice::new(&mut disk, partition).map_err(|_| "partition-bounds")?;
+    if profile == ReadProfile::Inventory {
+        return mount_inventory(&mut partition, tables, frames, &reads, operation);
+    }
     if let Some(scope) = scope {
         return mount_native(&mut partition, tables, frames, scope, operation);
     }
@@ -165,7 +186,8 @@ pub(super) fn mount_and_read<T>(
         ReadProfile::UnlinkReopen => (0, 13, 16, 12, 8),
         ReadProfile::CreateReopen | ReadProfile::MkdirReopen => (0, 13, 17, 12, 8),
         ReadProfile::RmdirReopen => (1, 14, 4, 13, 17),
-        ReadProfile::NativeReopen
+        ReadProfile::Inventory
+        | ReadProfile::NativeReopen
         | ReadProfile::NestedReopen
         | ReadProfile::NestedCreateReopen
         | ReadProfile::NestedGeneralReopen
@@ -492,20 +514,15 @@ fn prepare_native_mount<'device, 'root, D: BlockDevice>(
     device: &'device mut D,
     root: &'root mut [u8],
     inventory: &mut Inventory,
-    scope: Scope,
+    identity: [u8; 16],
+    budget: u32,
 ) -> Result<Vec<MountedVolume<'device, 'root, D, 8, 8>>, &'static str> {
     let mut owner = Vec::new();
     owner
         .try_reserve_exact(1)
         .map_err(|_| "native-volume-allocation")?;
-    let mounted = MountedVolume::mount(
-        device,
-        scope.guid(3),
-        root,
-        inventory.scratch(),
-        scope.budget(),
-    )
-    .map_err(|_| "native-volume-inventory")?;
+    let mounted = MountedVolume::mount(device, identity, root, inventory.scratch(), budget)
+        .map_err(|_| "native-volume-inventory")?;
     owner.push(mounted);
     Ok(owner)
 }
@@ -533,11 +550,151 @@ fn mount_native<T, D: BlockDevice>(
     let summary = inventory.scan(device, scope, state.current, state.previous)?;
     let evidence = storage_native::Evidence::new(state, &summary);
     let mut root = [0; BYTES];
-    let mut mount_owner = prepare_native_mount(device, &mut root, &mut inventory, scope)?;
+    let mut mount_owner = prepare_native_mount(
+        device,
+        &mut root,
+        &mut inventory,
+        scope.guid(3),
+        scope.budget(),
+    )?;
     let mounted = &mut mount_owner[0];
     if mounted.checkpoint() != state.current || *mounted.summary() != summary {
         return Err("native-reopen-mount");
     }
     let result = operation(mounted, tables, frames)?;
     Ok((result, Some(evidence)))
+}
+
+#[inline(never)]
+fn mount_inventory<T, D: BlockDevice>(
+    device: &mut D,
+    tables: &Tables,
+    frames: &mut FrameAllocator<'_>,
+    reads: &Cell<u64>,
+    operation: impl FnOnce(
+        &mut MountedVolume<'_, '_, D, 8, 8>,
+        &Tables,
+        &mut FrameAllocator<'_>,
+    ) -> Result<T, &'static str>,
+) -> Result<(T, Option<storage_native::Evidence>), &'static str> {
+    let recovered = recover(device, &mut [0; BYTES]).map_err(|_| "inventory-recovery")?;
+    let previous = recovered.other.map_err(|_| "inventory-peer")?;
+    let state = Snapshot {
+        slot: recovered.slot,
+        current: recovered.checkpoint,
+        previous,
+    };
+    let identity = inventory_guid(3);
+    if state.slot != 1
+        || state.current.volume != identity
+        || state.previous.volume != identity
+        || state.current.generation.get() != 2
+        || state.previous.generation.get() != 1
+        || state.current.root_lba != 3
+        || state.previous.root_lba != 2
+    {
+        return Err("inventory-checkpoint-identity");
+    }
+    let mut inventory = Inventory::readonly_inventory()?;
+    // Independently scan both complete retained trees under the same
+    // exclusive immutable device borrow.
+    let mut selected = None;
+    for (current, peer) in [
+        (state.previous, state.current),
+        (state.current, state.previous),
+    ] {
+        let summary = inventory::scan(
+            device,
+            current,
+            Some(peer),
+            inventory.scratch(),
+            INVENTORY_BUDGET,
+        )
+        .map_err(|error| match error {
+            inventory::Error::Overlap(_) => "inventory-overlap",
+            _ => "inventory-invalid",
+        })?;
+        if summary.directories != 41
+            || summary.files != 1000
+            || summary.file_bytes != 2
+            || summary.owned_blocks != 1166
+        {
+            return Err("inventory-summary");
+        }
+        let root = volume::Root::parse(
+            device.geometry(),
+            current.root_lba,
+            inventory.scratch().root,
+        )
+        .map_err(|_| "inventory-root-format")?;
+        let owner = volume::RootDirectory {
+            inode: NonZeroU64::MIN,
+            uid: OWNER.uid,
+            gid: OWNER.gid,
+            mode: 0o700,
+        };
+        if root.directory != owner
+            || !root.directory_extents().eq([Extent { start: 4, end: 6 }])
+            || !root.index_extents().eq([Extent {
+                start: 64,
+                end: 102,
+            }])
+        {
+            return Err("inventory-root-shape");
+        }
+        selected = Some(summary);
+    }
+    let summary = selected.ok_or("inventory-summary")?;
+    let mut root = [0; BYTES];
+    let mut owner = prepare_native_mount(
+        device,
+        &mut root,
+        &mut inventory,
+        identity,
+        INVENTORY_BUDGET,
+    )?;
+    let mounted = &mut owner[0];
+    if mounted.checkpoint() != state.current || *mounted.summary() != summary {
+        return Err("inventory-reopen-mount");
+    }
+
+    verify_inventory_denied(mounted, reads)?;
+    let result = operation(mounted, tables, frames)?;
+    Ok((result, Some(storage_native::Evidence::new(state, &summary))))
+}
+
+#[inline(never)]
+fn verify_inventory_denied<D: BlockDevice>(
+    mounted: &mut MountedVolume<'_, '_, D, 8, 8>,
+    reads: &Cell<u64>,
+) -> Result<(), &'static str> {
+    let caller = NonZeroU64::MIN;
+    mounted
+        .register(
+            caller,
+            Credentials {
+                uid: 1002,
+                gid: 2003,
+            },
+        )
+        .map_err(|_| "inventory-caller")?;
+    let before = reads.get();
+    let result = mounted.open(
+        caller,
+        "dir-00/dir-00",
+        open_scratch(
+            &mut [EMPTY_EXTENT; 8],
+            &mut [],
+            &mut [0; BYTES],
+            &mut [0; BYTES],
+        ),
+        limits(),
+    );
+    mounted
+        .remove(caller)
+        .map_err(|_| "inventory-caller-cleanup")?;
+    if !matches!(result, Err(Error::Lookup(volume_read::Error::Denied))) || before != reads.get() {
+        return Err("inventory-denied-read");
+    }
+    Ok(())
 }

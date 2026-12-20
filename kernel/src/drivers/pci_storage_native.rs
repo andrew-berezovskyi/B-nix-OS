@@ -81,10 +81,20 @@ pub(super) fn filled<T: Clone>(length: usize, value: T) -> Result<Vec<T>, &'stat
 
 impl Inventory {
     pub(super) fn new() -> Result<Self, &'static str> {
+        Self::with_capacity(NODES, NODES, CLAIMS)
+    }
+
+    // Only the explicitly enrolled immutable inventory fixture uses this
+    // capacity; the writable publication guard retains its smaller bounds.
+    pub(super) fn readonly_inventory() -> Result<Self, &'static str> {
+        Self::with_capacity(1040, 40, 1100)
+    }
+
+    fn with_capacity(nodes: usize, jobs: usize, claims: usize) -> Result<Self, &'static str> {
         Ok(Self {
-            nodes: filled(NODES, inventory::Node::default())?,
-            jobs: filled(NODES, inventory::DirectoryJob::default())?,
-            claims: filled(CLAIMS, EMPTY)?,
+            nodes: filled(nodes, inventory::Node::default())?,
+            jobs: filled(jobs, inventory::DirectoryJob::default())?,
+            claims: filled(claims, EMPTY)?,
             root: [0; BYTES],
             leaf: [0; BYTES],
             inode: [0; BYTES],
