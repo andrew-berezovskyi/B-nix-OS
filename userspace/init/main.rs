@@ -7,6 +7,9 @@ use core::ptr::{read_volatile, with_exposed_provenance};
 
 use bnix_runtime::{exit, write_console};
 
+#[cfg(feature = "sleep-probe")]
+mod sleep_probe;
+
 global_asm!(
     r#".section .text.entry,"ax""#,
     ".global _start",
@@ -38,12 +41,14 @@ extern "C" fn init(stack: *const usize) -> ! {
     if write_console(b"init: native userspace started\n").is_err() {
         exit(3);
     }
-    #[cfg(feature = "supervisor")]
+    #[cfg(all(feature = "supervisor", not(feature = "sleep-probe")))]
     supervise();
+    #[cfg(feature = "sleep-probe")]
+    sleep_probe::run();
     exit(0);
 }
 
-#[cfg(feature = "supervisor")]
+#[cfg(all(feature = "supervisor", not(feature = "sleep-probe")))]
 fn supervise() {
     use bnix_runtime::{ChildStatus, ProcessError, read_console_byte, send_message, spawn, wait};
 
@@ -88,7 +93,7 @@ fn supervise() {
     unreachable!();
 }
 
-#[cfg(feature = "supervisor")]
+#[cfg(all(feature = "supervisor", not(feature = "sleep-probe")))]
 fn report_exit(status: u32) {
     let mut decimal = [0u8; 10];
     let mut first = decimal.len();

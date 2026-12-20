@@ -14,6 +14,9 @@ use bnix_shell::{Command, CommandError, LineEvent, LineInput, MAX_COMMAND_BYTES,
 #[cfg(feature = "storage-probe")]
 mod storage_probe;
 
+#[cfg(feature = "sleep-probe")]
+mod sleep_probe;
+
 global_asm!(
     r#".section .text.entry,"ax""#,
     ".global _start",
@@ -114,6 +117,10 @@ fn interactive() -> u32 {
 }
 
 fn execute(line: &[u8]) -> Result<LineResult, WriteError> {
+    #[cfg(feature = "sleep-probe")]
+    if line == b"sleep-child" {
+        return Ok(LineResult::Exit(sleep_probe::run()?));
+    }
     #[cfg(feature = "storage-probe")]
     if let Some(status) = storage_probe::dispatch(line)? {
         return Ok(LineResult::Continue(status));

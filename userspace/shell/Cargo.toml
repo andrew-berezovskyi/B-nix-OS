@@ -11,6 +11,7 @@ bnix-abi = { path = "../../crates/bnix-abi", optional = true }
 
 [features]
 supervision-probe = []
+sleep-probe = []
 storage-probe = ["dep:bnix-abi"]
 
 [[bin]]
