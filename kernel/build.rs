@@ -49,7 +49,7 @@ fn main() {
         .ok()
         .as_deref()
     {
-        Some("valid" | "bad-address" | "bad-handle") => {
+        Some("valid" | "bad-address" | "bad-handle" | "cancel") => {
             println!("cargo:rustc-cfg=bnix_ap_native_deferred_write");
             build_probe(
                 "ap-native-deferred-write-probe",
