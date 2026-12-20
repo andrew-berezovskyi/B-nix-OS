@@ -7,7 +7,10 @@
 
 use bnix_gpt::Geometry;
 use bnix_vfs::Seek;
-use core::num::{NonZeroU32, NonZeroU64};
+use core::{
+    convert::Infallible,
+    num::{NonZeroU32, NonZeroU64},
+};
 
 use crate::{
     Checkpoint,
@@ -29,6 +32,7 @@ pub enum Error<E> {
     Mount(MountError<E>),
     Lookup(volume_read::Error<E>),
     Write(file_write::Error<E>),
+    StreamWrite(file_write::StreamError<E, Infallible>),
     Namespace(namespace_edit::Error<E>),
     RecoveryRequired,
     Stale,
@@ -54,6 +58,27 @@ struct Handle {
 impl Handle {
     fn name(&self) -> &str {
         core::str::from_utf8(&self.name[..usize::from(self.name_len)]).expect("validated filename")
+    }
+}
+
+/// The kernel already owns this complete immutable syscall input. A source
+/// sees only its own checked range, never any preserved filesystem bytes.
+struct SliceSource<'a>(&'a [u8]);
+
+impl file_write::Source for SliceSource<'_> {
+    type Error = Infallible;
+
+    fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, Self::Error> {
+        let source = usize::try_from(offset).ok().and_then(|start| {
+            start
+                .checked_add(output.len())
+                .and_then(|end| self.0.get(start..end))
+        });
+        let Some(source) = source else {
+            return Ok(0);
+        };
+        output.copy_from_slice(source);
+        Ok(output.len())
     }
 }
 
@@ -252,24 +277,8 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         scratch: file_write::Scratch<'_>,
         options: WriteOptions<'_>,
     ) -> Result<usize, Error<D::Error>> {
-        self.check_healthy()?;
-        let (index, credentials, handle) = self.handle(id, descriptor)?;
-        if !handle.access.permits_write() {
-            return Err(Error::Access);
-        }
-        let after = handle
-            .cursor
-            .checked_add(u64::try_from(bytes.len()).map_err(|_| Error::Offset)?)
-            .ok_or(Error::Offset)?;
-        if scratch.root.len() < self.geometry.block_bytes() as usize {
-            return Err(Error::Write(file_write::Error::Scratch));
-        }
-        // The range publisher checks the expected volume and generation. Bind
-        // those values to the entire mounted checkpoint before any mutation,
-        // including a checksum-valid replacement root at the same generation.
-        {
-            let _verified = self.reader(&mut *scratch.root)?;
-        }
+        let (index, credentials, handle, after) =
+            self.write_target(id, descriptor, bytes.len(), &mut *scratch.root)?;
         let result = file_write::write_at(
             self.device,
             file_write::Request {
@@ -287,12 +296,109 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
             options.transfer,
         );
         match result {
-            Ok(Outcome::Unchanged { .. }) if bytes.is_empty() => Ok(0),
-            Ok(Outcome::Committed {
+            Ok(outcome) => self.complete_write(index, descriptor, bytes.len(), after, outcome),
+            Err(error) => self.write_failure(error),
+        }
+    }
+
+    /// Stream one immutable, kernel-owned input range through private sector
+    /// scratch rather than reconstructing the entire file at once. The same
+    /// descriptor access, complete checkpoint and cursor rules apply. The
+    /// owner must recover after any uncertain staging or publication result.
+    pub fn write_streaming(
+        &mut self,
+        id: NonZeroU64,
+        descriptor: usize,
+        bytes: &[u8],
+        scratch: file_write::StreamScratch<'_>,
+        options: WriteOptions<'_>,
+    ) -> Result<usize, Error<D::Error>> {
+        let (index, credentials, handle, after) =
+            self.write_target(id, descriptor, bytes.len(), &mut *scratch.root)?;
+        let mut source = SliceSource(bytes);
+        let result = file_write::write_at_streaming(
+            self.device,
+            file_write::StreamRequest {
+                volume: self.checkpoint.volume,
+                generation: self.checkpoint.generation,
+                credentials,
+                name: handle.name(),
+                inode: handle.inode,
+                offset: handle.cursor,
+                length: after - handle.cursor,
+            },
+            &mut source,
+            options.pinned,
+            scratch,
+            options.inventory_budget,
+            options.transfer,
+        );
+        match result {
+            Ok(outcome) => self.complete_write(index, descriptor, bytes.len(), after, outcome),
+            Err(file_write::StreamError::File(error)) => {
+                // These preflight errors may indicate an exhausted or stale
+                // transport even though no new sector has been submitted.
+                if matches!(
+                    error,
+                    file_write::Error::Read { .. }
+                        | file_write::Error::ShortRead { .. }
+                        | file_write::Error::Layout
+                ) {
+                    self.healthy = false;
+                }
+                self.write_failure(error)
+            }
+            Err(error) => {
+                // A source or old-data read failure can follow earlier staged
+                // writes. Preserve the exact stream evidence and fail closed.
+                self.healthy = false;
+                Err(Error::StreamWrite(error))
+            }
+        }
+    }
+
+    fn write_target(
+        &mut self,
+        id: NonZeroU64,
+        descriptor: usize,
+        count: usize,
+        root: &mut [u8],
+    ) -> Result<(usize, Credentials, Handle, u64), Error<D::Error>> {
+        self.check_healthy()?;
+        let (index, credentials, handle) = self.handle(id, descriptor)?;
+        if !handle.access.permits_write() {
+            return Err(Error::Access);
+        }
+        let after = handle
+            .cursor
+            .checked_add(u64::try_from(count).map_err(|_| Error::Offset)?)
+            .ok_or(Error::Offset)?;
+        if root.len() < self.geometry.block_bytes() as usize {
+            return Err(Error::Write(file_write::Error::Scratch));
+        }
+        // The range publishers check volume and generation. Bind those to
+        // the complete admitted checkpoint before any mutation.
+        {
+            let _verified = self.reader(root)?;
+        }
+        Ok((index, credentials, handle, after))
+    }
+
+    fn complete_write(
+        &mut self,
+        index: usize,
+        descriptor: usize,
+        requested: usize,
+        after: u64,
+        outcome: Outcome,
+    ) -> Result<usize, Error<D::Error>> {
+        match outcome {
+            Outcome::Unchanged { .. } if requested == 0 => Ok(0),
+            Outcome::Committed {
                 commit,
                 bytes: count,
                 ..
-            }) if count == bytes.len()
+            } if count == requested
                 && commit.checkpoint.volume == self.checkpoint.volume
                 && self.checkpoint.generation.get().checked_add(1)
                     == Some(commit.checkpoint.generation.get()) =>
@@ -301,33 +407,36 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                 self.set_cursor(index, descriptor, after);
                 Ok(count)
             }
-            Ok(_) => {
+            _ => {
                 self.healthy = false;
                 Err(Error::RecoveryRequired)
-            }
-            Err(error) => {
-                if matches!(
-                    error,
-                    file_write::Error::Stale
-                        | file_write::Error::Geometry
-                        | file_write::Error::Recovery(_)
-                        | file_write::Error::AlternateUnverified
-                        | file_write::Error::RootChecksum
-                        | file_write::Error::Inventory(_)
-                        | file_write::Error::Stage(_)
-                        | file_write::Error::UncertainStagedIdentity
-                        | file_write::Error::UncertainGeometry
-                        | file_write::Error::UncertainIndexWrite { .. }
-                        | file_write::Error::UncertainIndexTransfer { .. }
-                        | file_write::Error::Publish(_)
-                ) {
-                    self.healthy = false;
-                }
-                Err(Error::Write(error))
             }
         }
     }
 
+    fn write_failure(
+        &mut self,
+        error: file_write::Error<D::Error>,
+    ) -> Result<usize, Error<D::Error>> {
+        if matches!(
+            error,
+            file_write::Error::Stale
+                | file_write::Error::Geometry
+                | file_write::Error::Recovery(_)
+                | file_write::Error::AlternateUnverified
+                | file_write::Error::RootChecksum
+                | file_write::Error::Inventory(_)
+                | file_write::Error::Stage(_)
+                | file_write::Error::UncertainStagedIdentity
+                | file_write::Error::UncertainGeometry
+                | file_write::Error::UncertainIndexWrite { .. }
+                | file_write::Error::UncertainIndexTransfer { .. }
+                | file_write::Error::Publish(_)
+        ) {
+            self.healthy = false;
+        }
+        Err(Error::Write(error))
+    }
     /// Rename the file identity already held by this registered descriptor.
     /// The descriptor's data access remains unchanged. Parent-directory
     /// mutation permission, not the regular file's write bit, authorizes rename.

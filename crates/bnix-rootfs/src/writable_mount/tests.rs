@@ -1606,3 +1606,322 @@ fn unacknowledged_creation_poison_requires_reopen_before_retrying_uncommitted_id
         native_id(9)
     );
 }
+
+fn stream_write<D: WritableBlockDevice, const P: usize, const F: usize>(
+    owner: &mut WritableMount<'_, D, P, F>,
+    process: NonZeroU64,
+    descriptor: usize,
+    bytes: &[u8],
+    pins: &[Extent],
+) -> Result<usize, Error<D::Error>> {
+    owner.write_streaming(
+        process,
+        descriptor,
+        bytes,
+        file_write::StreamScratch {
+            nodes: &mut [inventory::Node::default(); 4],
+            jobs: &mut [inventory::DirectoryJob::default(); 2],
+            current_claims: &mut [EMPTY; 16],
+            previous_claims: &mut [EMPTY; 16],
+            root: &mut [0; WIDTH],
+            leaf: &mut [0; WIDTH],
+            index: &mut [0; WIDTH],
+            inode: &mut [0; WIDTH],
+            new_index: &mut [0; WIDTH],
+            transfer: &mut [0; WIDTH],
+            stage: &mut [0; WIDTH * 2],
+        },
+        WriteOptions {
+            pinned: pins,
+            inventory_budget: 8,
+            transfer: NonZeroU32::MIN,
+        },
+    )
+}
+
+#[test]
+fn streaming_owner_preserves_live_cursors_and_writes_with_empty_child_present() {
+    let mut disk = disk(0o640);
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    owner.register(id(2), GROUP).unwrap();
+    let writer = owner
+        .open(id(1), "report", Access::ReadWrite, Lookup::new().scratch())
+        .unwrap();
+    let reader = owner
+        .open(id(2), "report", Access::ReadOnly, Lookup::new().scratch())
+        .unwrap();
+    assert!(
+        matches!(create_name(&mut owner, 1, "folder", Creation::Directory { mode: 0o750 }, &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(9))
+    );
+    owner
+        .seek(id(1), writer, Seek::Absolute(509), Lookup::new().scratch())
+        .unwrap();
+    owner
+        .seek(id(2), reader, Seek::Absolute(45), Lookup::new().scratch())
+        .unwrap();
+    let before = owner.device.sectors;
+    assert_eq!(
+        stream_write(&mut owner, id(2), reader, b"denied", &[]),
+        Err(Error::Access)
+    );
+    assert_eq!(owner.device.sectors, before);
+    assert_eq!(stream_write(&mut owner, id(1), writer, &[], &[]), Ok(0));
+    assert_eq!(owner.checkpoint().generation, id(9));
+    assert_eq!(
+        stream_write(&mut owner, id(1), writer, b"ABCDE", &[]),
+        Ok(5)
+    );
+    assert_eq!(owner.checkpoint().generation, id(10));
+    assert_eq!(owner.handle(id(1), writer).unwrap().2.cursor, 514);
+    assert_eq!(owner.handle(id(2), reader).unwrap().2.cursor, 45);
+    let mut observed = [0; 5];
+    owner
+        .seek(id(2), reader, Seek::Absolute(509), Lookup::new().scratch())
+        .unwrap();
+    assert_eq!(read(&mut owner, 2, reader, &mut observed), Ok(5));
+    assert_eq!(&observed, b"ABCDE");
+    assert_eq!((owner.device.writes, owner.device.flushes), (11, 4));
+    assert!(!owner.requires_recovery());
+}
+
+#[test]
+fn streaming_owner_checks_exact_checkpoint_and_poison_preserves_cursor() {
+    let mut stale = disk(0o640);
+    let mut owner = mount(&mut stale);
+    owner.register(id(1), OWNER).unwrap();
+    let descriptor = owner
+        .open(id(1), "report", Access::ReadWrite, Lookup::new().scratch())
+        .unwrap();
+    owner
+        .seek(
+            id(1),
+            descriptor,
+            Seek::Absolute(7),
+            Lookup::new().scratch(),
+        )
+        .unwrap();
+    replace_same_generation_checkpoint(&mut owner);
+    let before = owner.device.sectors;
+    assert_eq!(
+        stream_write(&mut owner, id(1), descriptor, b"stale", &[]),
+        Err(Error::Stale)
+    );
+    assert!(owner.requires_recovery());
+    assert_eq!(owner.handle(id(1), descriptor).unwrap().2.cursor, 7);
+    assert_eq!(owner.device.sectors, before);
+    assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+    let mut disk = disk(0o640);
+    disk.fail_flush = true;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    let descriptor = owner
+        .open(id(1), "report", Access::ReadWrite, Lookup::new().scratch())
+        .unwrap();
+    owner
+        .seek(
+            id(1),
+            descriptor,
+            Seek::Absolute(509),
+            Lookup::new().scratch(),
+        )
+        .unwrap();
+    assert!(matches!(
+        stream_write(&mut owner, id(1), descriptor, b"uncertain", &[]),
+        Err(Error::StreamWrite(file_write::StreamError::AfterStage {
+            error: file_write::Error::Publish(_),
+            completed_data_blocks: 2
+        }))
+    ));
+    assert_eq!(owner.checkpoint().generation, id(8));
+    assert_eq!(owner.handle(id(1), descriptor).unwrap().2.cursor, 509);
+    assert!(owner.requires_recovery());
+    assert_eq!(
+        stream_write(&mut owner, id(1), descriptor, b"retry", &[]),
+        Err(Error::RecoveryRequired)
+    );
+    owner.close(id(1), descriptor).unwrap();
+    owner.remove(id(1)).unwrap();
+}
+
+#[test]
+fn slice_stream_source_only_copies_exact_available_range() {
+    use crate::file_write::Source;
+    let mut source = SliceSource(b"abcdef");
+    let mut output = [0x23; 3];
+    assert_eq!(source.read_at(2, &mut output), Ok(3));
+    assert_eq!(&output, b"cde");
+    assert_eq!(source.read_at(u64::MAX, &mut output), Ok(0));
+    assert_eq!(&output, b"cde");
+    assert_eq!(source.read_at(4, &mut output), Ok(0));
+    assert_eq!(&output, b"cde");
+}
+
+#[test]
+fn streaming_mount_reopens_file_beyond_legacy_full_payload_limit() {
+    extern crate std;
+    use std::{vec, vec::Vec};
+    struct LargeDisk {
+        sectors: Vec<[u8; WIDTH]>,
+        writes: usize,
+        flushes: usize,
+    }
+    impl BlockDevice for LargeDisk {
+        type Error = &'static str;
+        fn geometry(&self) -> Geometry {
+            Geometry::new(WIDTH as u32, self.sectors.len() as u64).unwrap()
+        }
+        fn read_blocks(
+            &mut self,
+            lbas: Range<u64>,
+            bytes: &mut [u8],
+        ) -> Result<usize, Self::Error> {
+            assert_eq!(bytes.len(), (lbas.end - lbas.start) as usize * WIDTH);
+            for (lba, output) in lbas.zip(bytes.chunks_exact_mut(WIDTH)) {
+                output.copy_from_slice(&self.sectors[lba as usize]);
+            }
+            Ok(bytes.len())
+        }
+    }
+    impl WritableBlockDevice for LargeDisk {
+        fn write_block(&mut self, lba: u64, bytes: &[u8]) -> Result<usize, Self::Error> {
+            self.writes += 1;
+            self.sectors[lba as usize].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+    fn mount_large(disk: &mut LargeDisk) -> WritableMount<'_, LargeDisk, 1, 1> {
+        WritableMount::mount(
+            disk,
+            VOLUME,
+            &mut [0; WIDTH],
+            inventory::Scratch {
+                nodes: &mut [inventory::Node::default(); 1],
+                jobs: &mut [],
+                claims: &mut [EMPTY; 12],
+                root: &mut [0; WIDTH],
+                leaf: &mut [0; WIDTH],
+                inode: &mut [0; WIDTH],
+            },
+            4,
+        )
+        .unwrap()
+    }
+    let mut disk = LargeDisk {
+        sectors: vec![[0; WIDTH]; 512],
+        writes: 0,
+        flushes: 0,
+    };
+    let geometry = disk.geometry();
+    let directory = RootDirectory {
+        inode: id(1),
+        uid: OWNER.uid,
+        gid: OWNER.gid,
+        mode: 0o750,
+    };
+    directory::encode(
+        id(1),
+        &[Entry {
+            inode: id(9),
+            kind: Kind::File,
+            name: "report",
+        }],
+        &mut disk.sectors[4],
+    )
+    .unwrap();
+    inode_index::encode(
+        geometry,
+        5,
+        &[inode_index::Entry {
+            inode: id(9),
+            metadata_lba: 6,
+        }],
+        &mut disk.sectors[5],
+    )
+    .unwrap();
+    inode::encode(
+        geometry,
+        6,
+        inode::Metadata {
+            inode: id(9),
+            len_bytes: 0,
+            uid: OWNER.uid,
+            gid: OWNER.gid,
+            mode: 0o640,
+        },
+        &[],
+        &mut disk.sectors[6],
+    )
+    .unwrap();
+    for (slot, root) in [(0, 2), (1, 3)] {
+        volume::encode(
+            geometry,
+            root,
+            directory,
+            &[extent(4, 5)],
+            &[extent(5, 6)],
+            &mut disk.sectors[root as usize],
+        )
+        .unwrap();
+        Checkpoint {
+            volume: VOLUME,
+            generation: id(7 + slot as u64),
+            root_lba: root,
+            root_checksum: root_checksum(&disk.sectors[root as usize]),
+        }
+        .encode(geometry, &mut disk.sectors[slot])
+        .unwrap();
+    }
+    let offset = 128 * WIDTH as u64;
+    {
+        let mut owner = mount_large(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        let fd = owner
+            .open(id(1), "report", Access::ReadWrite, Lookup::new().scratch())
+            .unwrap();
+        owner
+            .seek(id(1), fd, Seek::Absolute(offset), Lookup::new().scratch())
+            .unwrap();
+        assert_eq!(stream_write(&mut owner, id(1), fd, b"X", &[]), Ok(1));
+        assert_eq!(owner.checkpoint().generation, id(9));
+        assert_eq!(
+            owner.seek(id(1), fd, Seek::End(0), Lookup::new().scratch()),
+            Ok(offset + 1)
+        );
+        assert_eq!((owner.device.writes, owner.device.flushes), (133, 2));
+    }
+    let mut owner = mount_large(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    let fd = owner
+        .open(id(1), "report", Access::ReadOnly, Lookup::new().scratch())
+        .unwrap();
+    assert_eq!(
+        owner.seek(
+            id(1),
+            fd,
+            Seek::Absolute(offset - 1),
+            Lookup::new().scratch()
+        ),
+        Ok(offset - 1)
+    );
+    let mut observed = [0x23; 3];
+    assert_eq!(
+        owner.read(
+            id(1),
+            fd,
+            &mut observed,
+            Lookup::new().scratch(),
+            ReadScratch {
+                inode: &mut [0; WIDTH],
+                sector: &mut [0; WIDTH],
+                limit: NonZeroU32::MIN
+            }
+        ),
+        Ok(2)
+    );
+    assert_eq!(observed, [0, b'X', 0x23]);
+}
