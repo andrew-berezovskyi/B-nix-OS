@@ -26,9 +26,11 @@ pub(crate) struct NestedEdit<'a> {
 }
 
 /// Modify files or empty child directories in the authorized existing child.
-/// A one-page index permits relocating that child's descriptor without
-/// changing any ancestor directory leaf: references use stable inode IDs.
-/// Each replacement block is reserved outside both complete trees.
+/// For rename, relocating the child's descriptor requires replacing only
+/// its index page, even if the source file's index record is on another
+/// page. Ancestor directory leaves remain unchanged because references use
+/// stable inode IDs. Other namespace edits remain limited to one-page
+/// roots and indexes. Each replacement block is outside both complete trees.
 pub(crate) fn edit_child<D: WritableBlockDevice>(
     device: &mut D,
     request: NestedEdit<'_>,
@@ -80,15 +82,44 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
     }
     let root = Root::parse(geometry, checkpoint.root_lba, root_sector).map_err(Error::Root)?;
     let root_directory = root.directory;
-    let root_leaf = single_block(root.directory_extents()).ok_or(Error::Layout)?;
-    let index_lba = single_block(root.index_extents()).ok_or(Error::Layout)?;
+    let root_leaf = single_block(root.directory_extents());
+    let legacy_index = single_block(root.index_extents());
+    let rename_inode = match request.change {
+        NestedChange::Rename { inode, .. } => Some(inode),
+        _ => None,
+    };
+    if rename_inode.is_none() && (root_leaf.is_none() || legacy_index.is_none()) {
+        return Err(Error::Layout);
+    }
 
     let parent = request.parent.metadata();
-    read(device, index_lba, index_sector)?;
-    let index = Index::parse(geometry, index_lba, index_sector).map_err(Error::Index)?;
-    if index.lookup(parent.directory.inode) != Some(request.parent.lba()) {
-        return Err(Error::Stale);
-    }
+    let (index_lba, source_record) = if let Some(index_lba) = legacy_index {
+        read(device, index_lba, index_sector)?;
+        let index = Index::parse(geometry, index_lba, index_sector).map_err(Error::Index)?;
+        if index.lookup(parent.directory.inode) != Some(request.parent.lba()) {
+            return Err(Error::Stale);
+        }
+        (
+            index_lba,
+            rename_inode.and_then(|inode| {
+                index.lookup(inode).map(|metadata_lba| IndexRecordLocation {
+                    page: index_lba,
+                    metadata_lba,
+                })
+            }),
+        )
+    } else {
+        let source = rename_inode.ok_or(Error::Layout)?;
+        let (parent_page, source_record) = locate_rename_index(
+            device,
+            &root,
+            request.parent,
+            source,
+            index_sector,
+            inventory_budget,
+        )?;
+        (parent_page, Some(source_record))
+    };
     verify_parent(device, geometry, request.parent, transfer)?;
 
     // The resolver supplied search+write authority on the parent and
@@ -167,7 +198,7 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
         NestedChange::Rename { inode, destination } => {
             let leaf = old_leaf.ok_or(Error::Stale)?;
             let target = leaf.lookup(request.name).ok_or(Error::Stale)?;
-            if target.inode != inode || target.kind != Kind::File || index.lookup(inode).is_none() {
+            if target.inode != inode || target.kind != Kind::File || source_record.is_none() {
                 return Err(Error::Stale);
             }
             if destination != request.name && leaf.lookup(destination).is_some() {
@@ -253,9 +284,22 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
 
     read(device, index_lba, index_sector)?;
     let index = Index::parse(geometry, index_lba, index_sector).map_err(Error::Index)?;
-    if index.lookup(parent.directory.inode) != Some(request.parent.lba())
-        || index.lookup(inode).is_none() != creating
-    {
+    if index.lookup(parent.directory.inode) != Some(request.parent.lba()) {
+        return Err(Error::Stale);
+    }
+    if let Some(source) = source_record {
+        let observed_location = if source.page == index_lba {
+            index.lookup(inode)
+        } else {
+            read(device, source.page, transfer)?;
+            Index::parse(geometry, source.page, transfer)
+                .map_err(Error::Index)?
+                .lookup(inode)
+        };
+        if observed_location != Some(source.metadata_lba) {
+            return Err(Error::Stale);
+        }
+    } else if index.lookup(inode).is_none() != creating {
         return Err(Error::Stale);
     }
     let relocated = index.entries().map(|record| {
@@ -336,15 +380,28 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
     let leaves = leaf_lba.map(one_block);
     child::encode(geometry, parent_lba, parent, leaves.as_slice(), leaf_sector)
         .map_err(Error::Child)?;
-    volume::encode(
-        geometry,
-        root_lba,
-        root_directory,
-        &[one_block(root_leaf)],
-        &[one_block(new_index_lba)],
-        root_sector,
-    )
-    .map_err(Error::Root)?;
+    if let (Some(root_leaf), Some(_)) = (root_leaf, legacy_index) {
+        volume::encode(
+            geometry,
+            root_lba,
+            root_directory,
+            &[one_block(root_leaf)],
+            &[one_block(new_index_lba)],
+            root_sector,
+        )
+        .map_err(Error::Root)?;
+    } else {
+        // Both inventory scans reused root_sector. Restore and verify the
+        // selected descriptor before relocating the one changed index page.
+        read(device, checkpoint.root_lba, transfer)?;
+        if root_checksum(transfer) != checkpoint.root_checksum {
+            return Err(Error::RootChecksum);
+        }
+        let old_root = Root::parse(geometry, checkpoint.root_lba, transfer).map_err(Error::Root)?;
+        old_root
+            .encode_replaced_index_page(geometry, root_lba, index_lba, new_index_lba, root_sector)
+            .map_err(Error::Root)?;
+    }
 
     // Before staging anything, require the same recoverable checkpoint pair.
     // The caller retains exclusive ownership through the two-barrier commit.
@@ -370,6 +427,56 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
     commit::publish(device, root_lba, root_sector, transfer)
         .map(Outcome::Committed)
         .map_err(Error::Publish)
+}
+
+struct IndexRecordLocation {
+    page: u64,
+    metadata_lba: u64,
+}
+
+/// Locate the parent page and the source-file record in logical index order.
+/// Mutation still requires full independently validated inventories.
+fn locate_rename_index<D: BlockDevice>(
+    device: &mut D,
+    root: &Root<'_>,
+    parent: &ParentGrant,
+    source: NonZeroU64,
+    scratch: &mut [u8],
+    budget: u32,
+) -> Result<(u64, IndexRecordLocation), Error<D::Error>> {
+    let geometry = device.geometry();
+    let mut remaining = budget;
+    let mut parent_page = None;
+    let mut source_record = None;
+    for page in root
+        .index_extents()
+        .flat_map(|extent| extent.start..extent.end)
+    {
+        remaining = remaining
+            .checked_sub(1)
+            .ok_or(Error::Inventory(inventory::Error::Budget))?;
+        read(device, page, scratch)?;
+        let index = Index::parse(geometry, page, scratch).map_err(Error::Index)?;
+        if let Some(location) = index.lookup(parent.metadata().directory.inode)
+            && (location != parent.lba() || parent_page.replace(page).is_some())
+        {
+            return Err(Error::Stale);
+        }
+        if let Some(location) = index.lookup(source)
+            && source_record
+                .replace(IndexRecordLocation {
+                    page,
+                    metadata_lba: location,
+                })
+                .is_some()
+        {
+            return Err(Error::Stale);
+        }
+    }
+    Ok((
+        parent_page.ok_or(Error::Stale)?,
+        source_record.ok_or(Error::Stale)?,
+    ))
 }
 
 fn verify_parent<D: BlockDevice>(
