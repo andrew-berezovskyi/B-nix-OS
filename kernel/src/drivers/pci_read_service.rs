@@ -19,6 +19,7 @@ use core::{
 use super::{
     BYTES, ReadBus,
     blocks::{GptScratch, NativeBlocks},
+    storage_fixture::{self, ReadProfile},
 };
 
 use crate::memory::paging::Tables;
@@ -75,7 +76,7 @@ pub(super) fn mount_and_read<T>(
     reader: &mut Reader<'_, ReadBus<'_>>,
     tables: &Tables,
     frames: &mut FrameAllocator<'_>,
-    reopen: bool,
+    profile: ReadProfile,
     operation: impl FnOnce(
         &mut StorageVolume<'_, '_, '_, '_, '_, '_>,
         &Tables,
@@ -108,10 +109,10 @@ pub(super) fn mount_and_read<T>(
     let mut partition =
         PartitionDevice::new(&mut disk, partition).map_err(|_| "partition-bounds")?;
     let state = recover(&mut partition, &mut [0; BYTES]).map_err(|_| "checkpoint-recovery")?;
-    let (slot, generation, root_lba, previous_generation, previous_root) = if reopen {
-        (0, 13, 18, 12, 8)
-    } else {
-        (1, 12, 8, 7, 2)
+    let (slot, generation, root_lba, previous_generation, previous_root) = match profile {
+        ReadProfile::Initial => (1, 12, 8, 7, 2),
+        ReadProfile::RangeReopen => (0, 13, 18, 12, 8),
+        ReadProfile::RenameReopen => (0, 13, 15, 12, 8),
     };
     let previous = state.other.map_err(|_| "checkpoint-identity")?;
     if state.slot != slot
@@ -124,7 +125,7 @@ pub(super) fn mount_and_read<T>(
     {
         return Err("checkpoint-identity");
     }
-    if reopen {
+    if profile != ReadProfile::Initial {
         let summary = inventory::scan(
             &mut partition,
             previous,
@@ -148,6 +149,15 @@ pub(super) fn mount_and_read<T>(
             return Err("previous-volume-summary");
         }
     }
+    if profile == ReadProfile::RenameReopen {
+        storage_fixture::verify_predecessors(&mut partition)?;
+        storage_fixture::verify_publication(&mut partition)?;
+    }
+    let name = if profile == ReadProfile::RenameReopen {
+        "renamed"
+    } else {
+        "report"
+    };
     let mut root = [0; BYTES];
     let mut mounted = MountedVolume::<_, 8, 8>::mount(
         &mut partition,
@@ -191,7 +201,7 @@ pub(super) fn mount_and_read<T>(
     if !matches!(
         mounted.open(
             denied,
-            "report",
+            name,
             open_scratch(
                 &mut [EMPTY_EXTENT; 1],
                 &mut [None; 1],
@@ -206,10 +216,28 @@ pub(super) fn mount_and_read<T>(
         return Err("volume-permission");
     }
     mounted.remove(denied).map_err(|_| "caller-removal")?;
+    if profile == ReadProfile::RenameReopen
+        && !matches!(
+            mounted.open(
+                owner,
+                "report",
+                open_scratch(
+                    &mut [EMPTY_EXTENT; 1],
+                    &mut [None; 1],
+                    &mut [0; BYTES],
+                    &mut [0; BYTES]
+                ),
+                limits()
+            ),
+            Err(Error::Lookup(volume_read::Error::Missing))
+        )
+    {
+        return Err("rename-source-visibility");
+    }
     let descriptor = mounted
         .open(
             owner,
-            "report",
+            name,
             open_scratch(
                 &mut [EMPTY_EXTENT; 1],
                 &mut [None; 1],
@@ -234,7 +262,7 @@ pub(super) fn mount_and_read<T>(
         .ok()
         != Some(payload.len())
         || !payload.iter().enumerate().all(|(index, &byte)| {
-            let expected = if reopen && (509..519).contains(&index) {
+            let expected = if profile == ReadProfile::RangeReopen && (509..519).contains(&index) {
                 b"BNIX-RANGE"[index - 509]
             } else {
                 (index as u8).wrapping_mul(17).wrapping_add(0x42)

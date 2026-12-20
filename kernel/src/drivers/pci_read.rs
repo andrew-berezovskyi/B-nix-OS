@@ -125,6 +125,13 @@ const SECTOR_FIXTURE_BLOCKS: u64 = 4096;
 mod service;
 #[cfg(feature = "storage-service")]
 pub(crate) use service::StorageVolume;
+#[cfg(feature = "storage-service")]
+#[path = "pci_storage_fixture.rs"]
+mod storage_fixture;
+#[cfg(feature = "storage-service")]
+pub(super) use storage_fixture::ReadProfile;
+#[cfg(feature = "storage-write-service")]
+pub(super) use storage_fixture::WriteProfile;
 #[cfg(feature = "storage-write-service")]
 #[path = "pci_read_write_service.rs"]
 mod write_service;
@@ -339,7 +346,7 @@ pub(super) fn run_storage<T>(
     tables: &mut Tables,
     frames: &mut FrameAllocator<'_>,
     fixture: &mut HotplugFixture,
-    reopen: bool,
+    profile: ReadProfile,
     operation: impl FnOnce(
         &mut StorageVolume<'_, '_, '_, '_, '_, '_>,
         &Tables,
@@ -353,7 +360,7 @@ pub(super) fn run_storage<T>(
         Access::ReadOnlyStorage,
         |adapter, tables, frames| {
             run_workload(adapter, |reader| {
-                service::mount_and_read(reader, tables, frames, reopen, operation)
+                service::mount_and_read(reader, tables, frames, profile, operation)
             })
         },
     )
@@ -363,6 +370,7 @@ pub(super) fn run_write_storage<T>(
     tables: &mut Tables,
     frames: &mut FrameAllocator<'_>,
     fixture: &mut HotplugFixture,
+    profile: WriteProfile,
     operation: impl FnOnce(
         &mut StorageWritable<'_, '_>,
         &Tables,
@@ -375,7 +383,7 @@ pub(super) fn run_write_storage<T>(
         fixture,
         Access::ReadWriteStorage,
         |adapter, tables, frames| {
-            write_service::mount_and_write(adapter, tables, frames, operation)
+            write_service::mount_and_write(adapter, tables, frames, profile, operation)
         },
     )
 }
