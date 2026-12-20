@@ -46,15 +46,29 @@ pub fn encode(
     extents: &[Extent],
     sector: &mut [u8],
 ) -> Result<(), Error> {
-    validate_location(geometry, sector.len(), inode_lba)?;
-    let end = records_end(extents.len(), sector.len())?;
-    validate_mode(metadata.mode)?;
-    validate_extents(
+    encode_extents(
         geometry,
         inode_lba,
-        metadata.len_bytes,
+        metadata,
         extents.iter().copied(),
-    )?;
+        sector,
+    )
+}
+
+/// Internal streaming metadata encoder; validation and destination atomicity
+/// are identical to the slice-based public API.
+pub(crate) fn encode_extents(
+    geometry: Geometry,
+    inode_lba: u64,
+    metadata: Metadata,
+    extents: impl Iterator<Item = Extent> + Clone,
+    sector: &mut [u8],
+) -> Result<(), Error> {
+    validate_location(geometry, sector.len(), inode_lba)?;
+    let count = extents.clone().count();
+    let end = records_end(count, sector.len())?;
+    validate_mode(metadata.mode)?;
+    validate_extents(geometry, inode_lba, metadata.len_bytes, extents.clone())?;
 
     sector.fill(0);
     sector[..8].copy_from_slice(MAGIC);
@@ -63,7 +77,7 @@ pub fn encode(
     sector[24..28].copy_from_slice(&metadata.uid.to_le_bytes());
     sector[28..32].copy_from_slice(&metadata.gid.to_le_bytes());
     sector[32..34].copy_from_slice(&metadata.mode.to_le_bytes());
-    sector[34..36].copy_from_slice(&(extents.len() as u16).to_le_bytes());
+    sector[34..36].copy_from_slice(&(count as u16).to_le_bytes());
     sector[36..40].copy_from_slice(&geometry.block_bytes().to_le_bytes());
     sector[40..48].copy_from_slice(&geometry.block_count().to_le_bytes());
     sector[48..56].copy_from_slice(&inode_lba.to_le_bytes());
@@ -144,7 +158,7 @@ impl<'a> Inode<'a> {
         self.checksum
     }
 
-    pub fn extents(&self) -> impl ExactSizeIterator<Item = Extent> + 'a {
+    pub fn extents(&self) -> impl ExactSizeIterator<Item = Extent> + Clone + 'a {
         self.records.chunks_exact(RECORD).map(read_extent)
     }
 }
