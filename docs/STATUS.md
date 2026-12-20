@@ -10,6 +10,8 @@ The resumed storage classification distinguishes recovery-required media from un
 
 The resumed scheduler slice adds native ABI 16 for bounded actual BSP scheduler ticks with exact generation-owned deadline waits. Independent ordinary private qemu64/max guests verify peer progress, true idle, invalid and legacy call refusal and complete retirement with three matching wakes. The existing VM-only call 2 remains unsupported in ordinary images. Production multicore acceptance remains open.
 
+The writable mount additionally latches terminal metadata and data transport failures after checkpoint preflight while preserving typed errors and handle retirement. Independent portable tests cover short transfers, backend errors and retryable ordinary refusals. Broader device ownership and native large namespace acceptance remain open.
+
 | Milestone | State | Evidence or next check |
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
