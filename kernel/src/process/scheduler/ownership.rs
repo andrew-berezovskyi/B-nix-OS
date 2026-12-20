@@ -4,6 +4,8 @@
 //! queue and migration reservation. No thread references leave the table.
 //! A grant moves only a ready thread, after removing it from dispatch.
 //! Running contexts must return to their owner before any migration.
+//! Ready entries, active Runs and source rollback reservations together
+//! occupy at most Q slots per CPU. Blocking releases the active slot.
 
 use super::{ReadyQueue, ThreadId};
 
@@ -407,6 +409,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         ready.slots[ready.index(position)] = Some(id);
         ready.len += 1;
         self.set_state(index, State::Ready { cpu, order });
+        assert!(self.runnable_load(cpu) <= Q);
     }
 
     #[cfg(any(feature = "vm-test", test))]
@@ -426,7 +429,13 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
     }
 
     fn publish_ready(&mut self, index: usize, cpu: Cpu) -> Result<(), Error> {
-        self.require_room(cpu)?;
+        if matches!(self.entry(index).state, State::Running { cpu: owner, .. } if owner == cpu) {
+            // An exact finish converts the active Run's reserved capacity.
+            // No additional slot is needed, even when committed load is Q.
+            assert!(self.runnable_load(cpu) <= Q);
+        } else {
+            self.require_room(cpu)?;
+        }
         let order = self.stamp()?;
         let id = self.entry(index).id;
         self.ready[cpu]
@@ -479,7 +488,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
     }
 
     fn require_room(&self, cpu: Cpu) -> Result<(), Error> {
-        if self.ready[cpu].len + self.reservations[cpu] < Q {
+        if self.runnable_load(cpu) < Q {
             Ok(())
         } else {
             Err(Error::QueueFull)
