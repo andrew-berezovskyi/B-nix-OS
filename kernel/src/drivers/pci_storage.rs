@@ -74,6 +74,7 @@ pub(crate) unsafe fn run_service<T>(
     tables: &mut Tables,
     frames: &mut FrameAllocator<'_>,
     boot: &Boot,
+    boot_inventory: Option<&inventory::Inventory>,
     operation: impl FnOnce(
         &mut StorageVolume<'_, '_, '_, '_, '_, '_>,
         &Tables,
@@ -145,7 +146,7 @@ pub(crate) unsafe fn run_service<T>(
     // consumer exists. IRQs are masked for each selector/data access and
     // restore. Timer and user slices may run only between transactions; no
     // interrupt path may access the PCI configuration or queue.
-    let fixture = unsafe { acquire_late_endpoint() };
+    let fixture = unsafe { acquire_late_endpoint(boot_inventory) };
     let mut fixture = match fixture {
         Ok(fixture) => fixture,
         Err(failure) => {
@@ -274,6 +275,7 @@ pub(crate) unsafe fn run_write_service<T>(
     tables: &mut Tables,
     frames: &mut FrameAllocator<'_>,
     boot: &Boot,
+    boot_inventory: Option<&inventory::Inventory>,
     operation: impl FnOnce(
         &mut StorageWritable<'_, '_>,
         &Tables,
@@ -316,7 +318,7 @@ pub(crate) unsafe fn run_write_service<T>(
     }
     // SAFETY: The identical sole-BSP and explicit synthetic reservation gates
     // were verified. IRQ handlers never access this PCI device or selector.
-    let mut fixture = match unsafe { acquire_late_endpoint() } {
+    let mut fixture = match unsafe { acquire_late_endpoint(boot_inventory) } {
         Ok(fixture) => fixture,
         Err(failure) => {
             serial::line(format_args!(
@@ -588,16 +590,26 @@ fn restore<T>(io: Mechanism1, result: Result<T, &'static str>) -> Result<T, Refu
 /// The caller has verified the sole live BSP, masked IRQs, TCG platform and
 /// exclusive externally reserved fixture lifetime. Each wait releases the
 /// configuration guard before enabling the timer interrupt.
-unsafe fn acquire_late_endpoint() -> Result<HotplugFixture, Refusal> {
+unsafe fn acquire_late_endpoint(
+    boot_inventory: Option<&inventory::Inventory>,
+) -> Result<HotplugFixture, Refusal> {
     // SAFETY: The caller established exclusive configuration-port ownership.
     let mut io = unsafe { Mechanism1::claim() };
     let mut read = |address, offset| io.read(address, offset);
     let route = read_route(&mut read).and_then(|route| {
         check_routed_buses(&mut read, route, false)?;
+        let observed = boot_inventory.ok_or("boot-inventory-unavailable")?;
+        if observed.observed_storage_on_route(route.bus, route.last_bus) {
+            return Err("boot-storage-observed");
+        }
         Ok(route)
     });
     let route = restore(io, route)?;
     let bus = route.bus;
+    serial::line(format_args!(
+        "BNIX_STORAGE_BOOT_REGISTRY first={bus:02x} last={:02x} observed_storage=0 verified=1",
+        route.last_bus
+    ));
     serial::line(format_args!(
         "BNIX_STORAGE_SERVICE_ROUTE primary=0 secondary={bus:02x} subordinate={:02x} empty=1",
         route.last_bus

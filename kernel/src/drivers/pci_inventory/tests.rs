@@ -107,6 +107,20 @@ fn captures_root_multifunction_storage_and_nested_bus_storage() {
 }
 
 #[test]
+fn boot_storage_observation_survives_later_empty_route_reads() {
+    let mut fabric = Fabric::q35();
+    fabric.bridge(0, 6, 0, 1, 2);
+    fabric.function(addr(1, 0, 0), 0x1042_1af4, 0x0100_0001, 0);
+    let boot = fabric.run().unwrap();
+    assert!(boot.observed_storage_on_route(1, 2));
+    assert!(!boot.observed_storage_on_route(0, 0));
+    fabric.config.retain(|&(bus, _, _, _), _| bus != 1);
+    let later = fabric.run().unwrap();
+    assert!(!later.observed_storage_on_route(1, 2));
+    assert!(boot.observed_storage_on_route(1, 2));
+}
+
+#[test]
 fn unknown_root_host_stops_before_exploring_the_bus() {
     let mut fabric = Fabric::q35();
     fabric.function(ROOT_HOST, 0x1237_8086, 0x0600_0000, 0);

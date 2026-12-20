@@ -395,8 +395,16 @@ fn storage_result_verdict(log: &str, prefix: &str, marker: &str, expect_ready: b
     if route.next() != expected_route || route.next().is_some() {
         return Err("missing exact reserved PCI route evidence".into());
     }
+    let mut registry = log
+        .lines()
+        .filter(|line| line.starts_with("BNIX_STORAGE_BOOT_REGISTRY "));
+    let expected_registry = expected
+        .map(|_| "BNIX_STORAGE_BOOT_REGISTRY first=01 last=02 observed_storage=0 verified=1");
+    if registry.next() != expected_registry || registry.next().is_some() {
+        return Err("missing exact boot device registry evidence".into());
+    }
     if let (Some(route), Some(ready)) = (expected_route, expected) {
-        if !matches!((log.find(route), log.find(ready), log.find(marker)), (Some(a), Some(b), Some(c)) if a < b && b < c)
+        if !matches!((expected_registry.and_then(|value| log.find(value)), log.find(route), log.find(ready), log.find(marker)), (Some(registry), Some(a), Some(b), Some(c)) if registry < a && a < b && b < c)
         {
             return Err(
                 "reserved route, hotplug readiness, and storage result out of order".into(),
@@ -412,7 +420,8 @@ fn service_verdict_requires_authorized_outcome_and_exact_readiness() {
     let ready = "BNIX_PCI_HOTPLUG_READY bridge=00:06.0 bus=01 target=01:00.0";
     let route = "BNIX_STORAGE_SERVICE_ROUTE primary=0 secondary=01 subordinate=02 empty=1";
     let success = StorageCase::ReadOnly.marker();
-    let valid = format!("{route}\n{ready}\n{success}");
+    let registry = "BNIX_STORAGE_BOOT_REGISTRY first=01 last=02 observed_storage=0 verified=1";
+    let valid = format!("{registry}\n{route}\n{ready}\n{success}");
     assert!(storage_service_verdict(&valid, StorageCase::ReadOnly).is_ok());
     assert!(
         storage_service_verdict(
@@ -423,6 +432,13 @@ fn service_verdict_requires_authorized_outcome_and_exact_readiness() {
     );
     assert!(storage_service_verdict(&valid, StorageCase::Writable).is_err());
     assert!(storage_service_verdict(success, StorageCase::ReadOnly).is_err());
+    assert!(
+        storage_service_verdict(
+            &valid.replace("verified=1", "verified=0"),
+            StorageCase::ReadOnly
+        )
+        .is_err()
+    );
     assert!(
         storage_service_verdict(&format!("{valid}\n{success}"), StorageCase::ReadOnly).is_err()
     );
