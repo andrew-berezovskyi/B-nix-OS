@@ -1,5 +1,6 @@
 """Protocol and crash-model checks for the disposable NBD server."""
 
+import errno
 import json
 import shutil
 import socket
@@ -160,6 +161,38 @@ class DurabilityTest(unittest.TestCase):
                     self.assertEqual((folder / "durable.raw").read_bytes(), expected)
             self.assertEqual(original.read_bytes(), ORIGINAL)
 
+    def test_explicit_flush_eio_keeps_transport_live_without_publication(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            original = root / "fresh.raw"
+            original.write_bytes(ORIGINAL)
+            with self.fixture(root, "fault", original,
+                              "--fail-first-flush", "--timing") as (folder, path):
+                with connect(path) as channel:
+                    self.assertEqual(exchange(channel, 1, 2 * SECTOR, SECTOR, ROOT), 0)
+                    self.assertEqual(exchange(channel, 3), errno.EIO)
+                    self.assertEqual(exchange(channel, 0, 2 * SECTOR, SECTOR), ROOT)
+                    self.assertEqual(exchange(channel, 1, 0, SECTOR, CHECKPOINT), errno.EIO)
+                    self.assertEqual(exchange(channel, 3), errno.EIO)
+                    self.assertEqual(exchange(channel, 0, 0, SECTOR), bytes(SECTOR))
+                    exchange(channel, 2)
+            trace = [json.loads(line) for line in (folder / "trace.jsonl").read_text().splitlines()]
+            self.assertEqual([event["ordinal"] for event in trace if event["event"] == "applied"], [1])
+            self.assertEqual([event["ordinal"] for event in trace if event["event"] == "reply"], [1])
+            self.assertEqual(
+                [(event["ordinal"], event["operation"], event["errno"], event["first_flush"])
+                 for event in trace if event["event"] == "error_reply"],
+                [(2, "flush", errno.EIO, 1), (3, "write", errno.EIO, 0), (4, "flush", errno.EIO, 0)],
+            )
+            self.assertEqual(trace[-1]["result"], "disconnect")
+            self.assertEqual((folder / "durable.raw").read_bytes(), ORIGINAL)
+            self.assertEqual(original.read_bytes(), ORIGINAL)
+            with self.fixture(root, "reopen", folder / "durable.raw", "--readonly") as (reopen, path):
+                with connect(path) as channel:
+                    self.assertEqual(exchange(channel, 0, 0, len(ORIGINAL)), ORIGINAL)
+                    exchange(channel, 2)
+            self.assertEqual((reopen / "durable.raw").read_bytes(), ORIGINAL)
+
     @unittest.skipUnless(shutil.which("qemu-io"), "QEMU qemu-io is not installed")
     def test_qemu_client_write_flush_and_read(self):
         with tempfile.TemporaryDirectory() as name:
@@ -175,6 +208,65 @@ class DurabilityTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((folder / "durable.raw").read_bytes(), bytes(1024) + ROOT + bytes(512))
             self.assertEqual(original.read_bytes(), ORIGINAL)
+
+
+class OrdinaryReleaseVerdictTest(unittest.TestCase):
+    def test_explicit_error_guest_requires_request_error_and_exact_teardown(self):
+        from native_volume_release_failure import (
+            check_failure, FAILED, INIT_RETIRED, PRIMARY, RELEASE,
+        )
+        flush = (b"BNIX_VIRTIO_FLUSH_TIMING begin_tsc=1 end_tsc=Some(2) polls=1 "
+                 b"used_start=65535 used_last=Some(0) status=Some(1) result=RequestError "
+                 b"deadline_tsc=Some(3) timeout=None deadline_resampled=0")
+        records = [
+            flush,
+            b"BNIX_STORAGE_SCOPED_FLUSH_FAILURE phase=root completed_writes=5 completed_flushes=0 attempted_flushes=1 poisoned=1 error=Request(Io)",
+            b"storage-rw-flush-failure-ok",
+            b"init: native child reaped status=23",
+            INIT_RETIRED,
+            b"BNIX_STORAGE_NATIVE_EXIT_FAILURE recovery_required=1 owners=1 retired=1 live_owners=0 live_descriptors=0 retired_open=1",
+            RELEASE + b"1 owners=0 descriptors=0", PRIMARY, FAILED,
+            b"BNIX_PANIC at kernel/src/main.rs:175:40: writable storage after admission: native-writable-boot",
+        ]
+        raw = b"\n".join(records) + b"\n"
+        check_failure(raw)
+        for old, changed in [
+            (b"result=RequestError", b"result=Timeout"),
+            (b"used_last=Some(0)", b"used_last=Some(65535)"),
+            (b"error=Request(Io)", b"error=Timeout"),
+            (RELEASE + b"1", RELEASE + b"0"),
+            (b"retired_open=1", b"retired_open=0"),
+            (b"frames_restored=1", b"frames_restored=0"),
+        ]:
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                check_failure(raw.replace(old, changed))
+        with self.assertRaises(ValueError):
+            check_failure(raw + b"BNIX_BOOT_OK\n")
+        with self.assertRaises(ValueError):
+            check_failure(raw + RELEASE + b"1 owners=0 descriptors=0\n")
+        records[6], records[7] = records[7], records[6]
+        with self.assertRaises(ValueError):
+            check_failure(b"\n".join(records) + b"\n")
+
+    def test_exact_mutation_prefix_and_no_successful_failed_barrier(self):
+        from native_volume_release_failure import check_requests
+        requests = [{"event": "request", "ordinal": i, "operation": "write",
+                     "offset": lba * SECTOR, "length": SECTOR}
+                    for i, lba in enumerate(range(78, 83), 1)]
+        requests += [{"event": "request", "ordinal": 6, "operation": "flush", "offset": 0, "length": 0}]
+        trace = requests + [{"event": name, "ordinal": i}
+                            for name in ("applied", "reply") for i in range(1, 6)]
+        trace += [{"event": "error_reply", "ordinal": 6, "operation": "flush",
+                   "errno": errno.EIO, "first_flush": 1},
+                  {"event": "end", "result": "disconnect", "mutations": 6}]
+        check_requests(trace, False)
+        with self.assertRaises(ValueError):
+            check_requests(trace[:-1] + [{"event": "applied", "ordinal": 6}, trace[-1]], False)
+        with self.assertRaises(ValueError):
+            check_requests(trace[:-1] + [requests[-1], trace[-1]], False)
+        check_requests([{"event": "read", "offset": 0, "length": SECTOR}], True)
+        with self.assertRaises(ValueError):
+            check_requests([{"event": "read", "offset": 0, "length": SECTOR}, requests[-1]], True)
 
 
 if __name__ == "__main__":
