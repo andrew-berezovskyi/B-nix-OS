@@ -67,14 +67,23 @@ pub enum FlushWaitResult {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlushTimeoutCause {
+    Deadline,
+    Watchdog,
+    PollLimit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FlushWaitTrace {
     pub begin: u64,
     pub end: Option<u64>,
+    pub deadline: Option<u64>,
     pub polls: u32,
     pub used_start: u16,
     pub used_last: Option<u16>,
     pub status: Option<u8>,
     pub result: FlushWaitResult,
+    pub timeout: Option<FlushTimeoutCause>,
 }
 
 /// A transport that can stage a two-descriptor FLUSH. It must synchronize
@@ -498,11 +507,13 @@ impl<B: RequestBus> QueueSession<'_, B> {
         let mut trace = FlushWaitTrace {
             begin,
             end: None,
+            deadline,
             polls: 0,
             used_start,
             used_last: None,
             status: None,
             result: FlushWaitResult::TransportError,
+            timeout: None,
         };
         let result = self.notify_and_wait(head, status_address, Some(&mut trace), deadline);
         trace.end = self.configuration.bus_mut().flush_trace_time();
@@ -546,7 +557,7 @@ impl<B: RequestBus> QueueSession<'_, B> {
             }
             self.check_status()?;
             let bus = self.configuration.bus_mut();
-            let index = bus.used_index().map_err(Error::Bus)?;
+            let mut index = bus.used_index().map_err(Error::Bus)?;
             if let Some(trace) = trace.as_deref_mut() {
                 trace.used_last = Some(index);
             }
@@ -559,9 +570,27 @@ impl<B: RequestBus> QueueSession<'_, B> {
                     if let Some(deadline) = deadline
                         && bus.flush_deadline_expired(deadline).map_err(Error::Bus)?
                     {
-                        return Err(Error::Timeout);
+                        // The deadline sample follows the first acquire of the
+                        // used index. Resolve a completion published between
+                        // those observations with one final acquire, without
+                        // notifying again or extending the wait deadline.
+                        index = bus.used_index().map_err(Error::Bus)?;
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.used_last = Some(index);
+                        }
+                        match self.queue.state.next_used_slot(index) {
+                            Ok(slot) => slot,
+                            Err(QueueError::Empty) => {
+                                if let Some(trace) = trace.as_deref_mut() {
+                                    trace.timeout = Some(FlushTimeoutCause::Deadline);
+                                }
+                                return Err(Error::Timeout);
+                            }
+                            Err(error) => return Err(Error::Queue(error)),
+                        }
+                    } else {
+                        continue;
                     }
-                    continue;
                 }
                 Err(error) => return Err(Error::Queue(error)),
             };
@@ -581,6 +610,13 @@ impl<B: RequestBus> QueueSession<'_, B> {
                 .map_err(Error::Request)?;
             self.check_status()?;
             return Ok(());
+        }
+        if let Some(trace) = trace {
+            trace.timeout = Some(if deadline.is_some() {
+                FlushTimeoutCause::Watchdog
+            } else {
+                FlushTimeoutCause::PollLimit
+            });
         }
         Err(Error::Timeout)
     }

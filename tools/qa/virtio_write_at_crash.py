@@ -243,6 +243,8 @@ def main():
     parser.add_argument("--profile", choices=("all", *PROFILES), default="all")
     parser.add_argument("--cut", action="append", default=[], metavar="BEFORE_OR_AFTER:ORDINAL")
     parser.add_argument("--ovmf", type=Path, default=Path("/usr/share/OVMF"))
+    parser.add_argument("--timing", action="store_true",
+                        help="retain separate monotonic NBD and QEMU delivery observations")
     args = parser.parse_args()
     try:
         if args.prepare_dir is not None:

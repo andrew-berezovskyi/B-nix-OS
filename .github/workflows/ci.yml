@@ -395,10 +395,10 @@ jobs:
           scratch=$(mktemp -d)
           mkdir -p target/bnix
           export evidence="$PWD/target/bnix/range-crash-evidence.tar"
-          trap '(cd "$scratch" && find . -type f \( -name "*.log" -o -name "*.jsonl" \) -print0 | tar --null -T - -cf "$evidence")' EXIT
+          trap '(cd "$scratch" && find . -type f \( -name "*.log" -o -name "*.jsonl" -o -name "*.trace" \) -print0 | tar --null -T - -cf "$evidence")' EXIT
           python3 tools/qa/virtio_write_at_crash.py --prepare-dir "$scratch/media"
           python3 tools/qa/virtio_write_at_crash.py \
-            --fixture-dir "$scratch/media" --run-dir "$scratch/matrix" | tee target/bnix/range-crash.result.txt
+            --fixture-dir "$scratch/media" --run-dir "$scratch/matrix" --timing | tee target/bnix/range-crash.result.txt
       - name: Upload range interruption evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

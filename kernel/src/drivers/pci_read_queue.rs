@@ -1,10 +1,10 @@
 //! One fixed, disjoint DMA32 layout for disposable VirtIO block requests.
 
 use bnix_memory::FRAME_BYTES;
-#[cfg(any(feature = "vm-test", feature = "storage-write-service"))]
-use bnix_virtio_pci::read::{FlushBus, WriteBus};
 #[cfg(feature = "vm-test")]
-use bnix_virtio_pci::read::{FlushLayout, FlushWaitTrace};
+use bnix_virtio_pci::read::FlushLayout;
+#[cfg(any(feature = "vm-test", feature = "storage-write-service"))]
+use bnix_virtio_pci::read::{FlushBus, FlushWaitResult, FlushWaitTrace, WriteBus};
 use bnix_virtio_pci::read::{Layout, RequestBus, Submission};
 use core::sync::atomic::{Ordering, fence};
 
@@ -126,27 +126,31 @@ impl RequestBus for ReadBus<'_> {
             .expired(deadline)
     }
 
-    #[cfg(feature = "vm-test")]
+    #[cfg(any(feature = "vm-test", feature = "storage-write-service"))]
     fn flush_trace_time(&mut self) -> Option<u64> {
-        if option_env!("BNIX_VIRTIO_TRACE_FLUSH") != Some("1") {
-            return None;
-        }
         crate::arch::flush_clock::tsc()
     }
 
-    #[cfg(feature = "vm-test")]
+    #[cfg(any(feature = "vm-test", feature = "storage-write-service"))]
     fn report_flush_wait(&mut self, trace: FlushWaitTrace) {
+        if trace.result == FlushWaitResult::Complete
+            && option_env!("BNIX_VIRTIO_TRACE_FLUSH") != Some("1")
+        {
+            return;
+        }
         // Emit only after the request has reached a terminal observation.
         // No serial output takes place between notification and the wait.
         crate::arch::serial::line(format_args!(
-            "BNIX_VIRTIO_FLUSH_TIMING begin_tsc={} end_tsc={:?} polls={} used_start={} used_last={:?} status={:?} result={:?}",
+            "BNIX_VIRTIO_FLUSH_TIMING begin_tsc={} end_tsc={:?} polls={} used_start={} used_last={:?} status={:?} result={:?} deadline_tsc={:?} timeout={:?}",
             trace.begin,
             trace.end,
             trace.polls,
             trace.used_start,
             trace.used_last,
             trace.status,
-            trace.result
+            trace.result,
+            trace.deadline,
+            trace.timeout
         ));
     }
 
