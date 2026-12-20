@@ -39,8 +39,16 @@ whole-image digests were independently constructed by QA:
 
 The portable RootFS host suite passed all 152 tests after the branch merge.
 The first focused xtask compile detected a stock-refusal input array length
-mismatch (30 versus 32); corrected before follow-up testing. Strict target
-checks, hash oracle rerun, and native QEMU results remain pending. Do not
+mismatch (30 versus 32); corrected before follow-up testing. The corrected exact source checkpoint `799cd33eeb9b736ebe4e088b0d96c7cf35251b20` passed:
+- `cargo fmt --all -- --check` (exit 0).
+- `cargo test --locked -p xtask directory_oracle_matches_independent_exact_image_hashes` (1/1, all three image hashes, exit 0).
+- `cargo clippy --locked -p xtask --all-targets -- -D warnings` (exit 0).
+- `cargo clippy --locked --release -p bnix-shell --target x86_64-unknown-none --features storage-probe -- -D warnings` (exit 0).
+- `BNIX_STORAGE_WRITE_SERVICE_PROFILE=q35-rootfs-native-nested-dir-v1 cargo clippy --locked --release -p bnix-kernel --target x86_64-unknown-none --features storage-write-service -- -D warnings` (exit 0).
+- `BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-native-nested-dir-reopen-v1 cargo clippy --locked --release -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings` (exit 0).
+- `bash tools/qa/check-lock.sh --ref HEAD` (exit 0 in Git for Windows Bash; WSL Git could not resolve the Windows linked-worktree metadata path).
+
+Actual QEMU results remain pending. Do not
 claim native acceptance until the lead completes the actual guest run and
 exact image comparisons. Physical disks, ordinary arbitrary device binding,
 multi-page directories and general nested directory authority remain outside
