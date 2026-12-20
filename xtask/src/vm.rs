@@ -1021,7 +1021,13 @@ pub fn test_virtio_inventory() -> Result {
 
 pub fn test_virtio_namespace_edit() -> Result {
     use virtio_namespace::edit::{Operation, Phase, create_disk};
-    for operation in [Operation::Rename, Operation::Unlink, Operation::Create] {
+    for operation in [
+        Operation::Rename,
+        Operation::Unlink,
+        Operation::Create,
+        Operation::Mkdir,
+        Operation::Rmdir,
+    ] {
         test_disk_restart(
             Profile::VirtioNamespaceEdit(Phase {
                 operation,

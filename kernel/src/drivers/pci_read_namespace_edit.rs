@@ -9,11 +9,11 @@ use bnix_rootfs::{
     directory::{self, Entry, Kind},
     file::Credentials,
     inode, inode_index,
-    inventory::Node,
+    inventory::{DirectoryJob, Node},
     namespace_edit::{self, Change, Outcome, Request},
     recover,
     space::Extent,
-    volume::{self, RootDirectory},
+    volume::{self, RootDirectory, child},
     volume_read::{Error, Limits, PathRequest, PathScratch, Reader as Volume},
 };
 use bnix_virtio_pci::{
@@ -47,6 +47,8 @@ const FILE: NonZeroU64 = NonZeroU64::new(9).unwrap();
 const SOURCE: &str = "report";
 const RENAMED: &str = "summary";
 const CREATED: &str = "empty";
+const FOLDER: &str = "folder";
+const OLDER_PINS: &[Extent] = &[Extent { start: 2, end: 8 }];
 const NEW_FILE: NonZeroU64 = NonZeroU64::new(10).unwrap();
 const EMPTY_EXTENT: Extent = Extent { start: 0, end: 0 };
 
@@ -82,11 +84,21 @@ const CREATE: &[Io] = &[
     Io::Flush,
 ];
 
+const RMDIR: &[Io] = &[
+    Io::Write(18),
+    Io::Write(19),
+    Io::Write(20),
+    Io::Flush,
+    Io::Write(1),
+    Io::Flush,
+];
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Operation {
     Rename,
     Unlink,
     Create,
+    Mkdir,
+    Rmdir,
 }
 
 impl Operation {
@@ -94,7 +106,8 @@ impl Operation {
         match self {
             Self::Rename => 15,
             Self::Unlink => 16,
-            Self::Create => 17,
+            Self::Create | Self::Mkdir => 17,
+            Self::Rmdir => 20,
         }
     }
 
@@ -102,15 +115,29 @@ impl Operation {
         match self {
             Self::Rename => RENAME,
             Self::Unlink => UNLINK,
-            Self::Create => CREATE,
+            Self::Create | Self::Mkdir => CREATE,
+            Self::Rmdir => RMDIR,
         }
     }
 
+    fn checkpoint(self) -> (u8, u64, u64, u64) {
+        if self == Self::Rmdir {
+            (1, 14, 13, 17)
+        } else {
+            (0, 13, 12, 8)
+        }
+    }
+
+    fn pins(self) -> &'static [Extent] {
+        if self == Self::Rmdir { OLDER_PINS } else { &[] }
+    }
     fn outcome(self) -> &'static str {
         match self {
             Self::Rename => "renamed payload=600",
             Self::Unlink => "unlinked",
             Self::Create => "created empty_bytes=0 original_payload=600",
+            Self::Mkdir => "mkdir child_leaves=0 original_payload=600",
+            Self::Rmdir => "rmdir folder_absent=1 original_payload=600 pinned_old_gen7=1",
         }
     }
 }
@@ -129,6 +156,10 @@ pub(crate) unsafe fn probe_hotplug_virtio_namespace_edit(
         "unlink-reopen" => (Operation::Unlink, true),
         "create" => (Operation::Create, false),
         "create-reopen" => (Operation::Create, true),
+        "mkdir" => (Operation::Mkdir, false),
+        "mkdir-reopen" => (Operation::Mkdir, true),
+        "rmdir" => (Operation::Rmdir, false),
+        "rmdir-reopen" => (Operation::Rmdir, true),
         _ => panic!("unknown VirtIO namespace edit phase"),
     };
     let (bus, result) = if reopen {
@@ -156,11 +187,12 @@ pub(crate) unsafe fn probe_hotplug_virtio_namespace_edit(
         return;
     }
     let root = operation.root();
+    let (slot, generation, previous_generation, previous_root) = operation.checkpoint();
     let name = operation.outcome();
-    let controls = if operation == Operation::Create && !reopen {
-        " denied=1 duplicate=1 full=1"
-    } else {
-        ""
+    let controls = match (operation, reopen) {
+        (Operation::Create | Operation::Mkdir, false) => " denied=1 duplicate=1 full=1",
+        (Operation::Rmdir, false) => " denied=1 wrong_type=1 full=1",
+        _ => "",
     };
     let writes = if reopen {
         0
@@ -169,7 +201,7 @@ pub(crate) unsafe fn probe_hotplug_virtio_namespace_edit(
     };
     let flushes = if reopen { 0 } else { 2 };
     serial::line(format_args!(
-        "BNIX_VIRTIO_NAMESPACE_EDIT bdf={bus:02x}:00.0 phase={phase} slot=0 generation=13 root_lba={root} previous_generation=12 previous_root=8 outcome={name}{controls} old_trees_match=1 writes={writes} flushes={flushes} status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+        "BNIX_VIRTIO_NAMESPACE_EDIT bdf={bus:02x}:00.0 phase={phase} slot={slot} generation={generation} root_lba={root} previous_generation={previous_generation} previous_root={previous_root} outcome={name}{controls} old_trees_match=1 writes={writes} flushes={flushes} status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
     ));
 }
 
@@ -199,7 +231,7 @@ fn edit_fixture(
     {
         return Err("namespace edit permission denial issued a mutation");
     }
-    if operation == Operation::Create
+    if matches!(operation, Operation::Create | Operation::Mkdir)
         && (!matches!(
             edit(
                 &mut volume,
@@ -222,13 +254,50 @@ fn edit_fixture(
             Err(namespace_edit::Error::Full)
         ) || volume.completed != 0)
     {
-        return Err("create duplicate or full refusal issued a mutation");
+        return Err("creation duplicate or full refusal issued a mutation");
     }
-    let result = edit(&mut volume, edit_request(OWNER, operation), &[]).map_err(|error| {
+    if operation == Operation::Rmdir {
+        verify(&mut volume, Operation::Mkdir)?;
+        if !matches!(
+            edit(
+                &mut volume,
+                Request {
+                    name: SOURCE,
+                    inode: FILE,
+                    ..edit_request(OWNER, operation)
+                },
+                operation.pins()
+            ),
+            Err(namespace_edit::Error::NotDirectory)
+        ) || !matches!(
+            edit(
+                &mut volume,
+                edit_request(OWNER, operation),
+                &[
+                    Extent { start: 2, end: 8 },
+                    Extent {
+                        start: 18,
+                        end: 192
+                    }
+                ]
+            ),
+            Err(namespace_edit::Error::Full)
+        ) || volume.completed != 0
+        {
+            return Err("rmdir wrong type or full refusal issued a mutation");
+        }
+    }
+    let (slot, generation, _, _) = operation.checkpoint();
+    let result = edit(
+        &mut volume,
+        edit_request(OWNER, operation),
+        operation.pins(),
+    )
+    .map_err(|error| {
         serial::line(format_args!("Namespace edit: {error:?}"));
         "namespace edit refused"
     })?;
-    if !matches!(result, Outcome::Committed(committed) if committed.slot == 0 && committed.checkpoint.generation.get() == 13 && committed.checkpoint.root_lba == operation.root())
+    if !matches!(result, Outcome::Committed(committed) if committed.slot == slot && committed.checkpoint.generation.get() == generation && committed.checkpoint.root_lba == operation.root())
         || volume.completed != order.len()
     {
         return Err("namespace edit did not complete exact publication order");
@@ -241,10 +310,17 @@ fn edit_request(credentials: Credentials, operation: Operation) -> Request<'stat
         Operation::Rename => (SOURCE, FILE, Change::Rename(RENAMED)),
         Operation::Unlink => (SOURCE, FILE, Change::Unlink),
         Operation::Create => (CREATED, NEW_FILE, Change::Create { mode: 0o640 }),
+        Operation::Mkdir => (FOLDER, NEW_FILE, Change::Mkdir { mode: 0o750 }),
+        Operation::Rmdir => (FOLDER, NEW_FILE, Change::Rmdir),
     };
     Request {
         volume: VOLUME,
-        generation: NonZeroU64::new(12).unwrap(),
+        generation: NonZeroU64::new(if operation == Operation::Rmdir {
+            13
+        } else {
+            12
+        })
+        .unwrap(),
         credentials,
         name,
         inode,
@@ -263,7 +339,7 @@ fn edit<D: WritableBlockDevice>(
         pinned,
         namespace_edit::Scratch {
             nodes: &mut [Node::default(); 2],
-            jobs: &mut [],
+            jobs: &mut [DirectoryJob::default(); 1],
             current_claims: &mut [EMPTY_EXTENT; 12],
             previous_claims: &mut [EMPTY_EXTENT; 12],
             root: &mut [0; BYTES],
@@ -297,7 +373,7 @@ fn reopen_fixture(
             })
         {
             verify_predecessor_trees(&mut partition)?;
-            let staged = verify_create_staging(&mut partition)?;
+            let staged = verify_new_entry_staging(&mut partition, Kind::File)?;
             verify_contents(&mut partition, operation, false)?;
             return Ok(Some(staged));
         }
@@ -306,7 +382,10 @@ fn reopen_fixture(
     Ok(None)
 }
 
-fn verify_create_staging(device: &mut impl BlockDevice) -> Result<bool, &'static str> {
+fn verify_new_entry_staging(
+    device: &mut impl BlockDevice,
+    kind: Kind,
+) -> Result<bool, &'static str> {
     let mut observed = [0; BYTES];
     if device.read_blocks(14..15, &mut observed).ok() != Some(BYTES) {
         return Err("create staging leaf read failed");
@@ -326,8 +405,12 @@ fn verify_create_staging(device: &mut impl BlockDevice) -> Result<bool, &'static
         &[
             Entry {
                 inode: NEW_FILE,
-                kind: Kind::File,
-                name: CREATED,
+                kind,
+                name: if kind == Kind::Directory {
+                    FOLDER
+                } else {
+                    CREATED
+                },
             },
             Entry {
                 inode: FILE,
@@ -359,20 +442,39 @@ fn verify_create_staging(device: &mut impl BlockDevice) -> Result<bool, &'static
     )
     .map_err(|_| "create staged index encoding failed")?;
     let mut inode_sector = [0; BYTES];
-    inode::encode(
-        geometry,
-        16,
-        inode::Metadata {
-            inode: NEW_FILE,
-            len_bytes: 0,
-            uid: OWNER.uid,
-            gid: OWNER.gid,
-            mode: 0o640,
-        },
-        &[],
-        &mut inode_sector,
-    )
-    .map_err(|_| "create staged inode encoding failed")?;
+    if kind == Kind::Directory {
+        child::encode(
+            geometry,
+            16,
+            child::Metadata {
+                directory: RootDirectory {
+                    inode: NEW_FILE,
+                    uid: OWNER.uid,
+                    gid: OWNER.gid,
+                    mode: 0o750,
+                },
+                parent: NonZeroU64::MIN,
+            },
+            &[],
+            &mut inode_sector,
+        )
+        .map_err(|_| "mkdir staged child encoding failed")?;
+    } else {
+        inode::encode(
+            geometry,
+            16,
+            inode::Metadata {
+                inode: NEW_FILE,
+                len_bytes: 0,
+                uid: OWNER.uid,
+                gid: OWNER.gid,
+                mode: 0o640,
+            },
+            &[],
+            &mut inode_sector,
+        )
+        .map_err(|_| "create staged inode encoding failed")?;
+    }
     let mut root = [0; BYTES];
     volume::encode(
         geometry,
@@ -409,17 +511,25 @@ fn require_staged_sector(
 fn verify<D: BlockDevice>(device: &mut D, operation: Operation) -> Result<(), &'static str> {
     let state =
         recover(device, &mut [0; BYTES]).map_err(|_| "namespace checkpoint recovery failed")?;
-    if state.slot != 0
+    let (slot, generation, previous_generation, previous_root) = operation.checkpoint();
+    if state.slot != slot
         || state.checkpoint.volume != VOLUME
-        || state.checkpoint.generation.get() != 13
+        || state.checkpoint.generation.get() != generation
         || state.checkpoint.root_lba != operation.root()
-        || !state
-            .other
-            .is_ok_and(|old| old.generation.get() == 12 && old.root_lba == 8)
+        || !state.other.is_ok_and(|old| {
+            old.volume == VOLUME
+                && old.generation.get() == previous_generation
+                && old.root_lba == previous_root
+        })
     {
         return Err("unexpected namespace checkpoints");
     }
     verify_predecessor_trees(device)?;
+    if matches!(operation, Operation::Mkdir | Operation::Rmdir)
+        && !verify_new_entry_staging(device, Kind::Directory)?
+    {
+        return Err("mkdir metadata missing from retained tree");
+    }
     if operation == Operation::Create {
         let geometry = device.geometry();
         let mut sector = [0; BYTES];
@@ -476,7 +586,7 @@ fn verify_contents<D: BlockDevice>(
     };
     let payload_name = match operation {
         Operation::Rename => RENAMED,
-        Operation::Create => SOURCE,
+        Operation::Create | Operation::Mkdir | Operation::Rmdir => SOURCE,
         Operation::Unlink => {
             if !matches!(read(SOURCE), Err(Error::Missing))
                 || !matches!(read(RENAMED), Err(Error::Missing))
@@ -528,6 +638,42 @@ fn verify_contents<D: BlockDevice>(
         };
         if !valid || eof != [0x23; 16] {
             return Err("create reopen did not preserve empty-file visibility or output");
+        }
+    }
+    if matches!(operation, Operation::Mkdir | Operation::Rmdir) {
+        let mut untouched = [0x23; 16];
+        let mut lookup = |path| {
+            reader.read_path(
+                PathRequest {
+                    credentials: OWNER,
+                    path,
+                    offset: 0,
+                },
+                &mut untouched,
+                PathScratch {
+                    extents: &mut [EMPTY_EXTENT; 1],
+                    index: &mut [None; 2],
+                    sector: &mut [0; BYTES],
+                    inode: &mut [0; BYTES],
+                },
+                Limits {
+                    directory_blocks: NonZeroU32::MIN,
+                    index_blocks: NonZeroU32::MIN,
+                    data_transfer: NonZeroU32::MIN,
+                },
+            )
+        };
+        let direct = lookup(FOLDER);
+        let folder_visible = if operation == Operation::Mkdir {
+            matches!(direct, Err(Error::NotFile))
+        } else {
+            matches!(direct, Err(Error::Missing))
+        };
+        if !folder_visible
+            || !matches!(lookup("folder/missing"), Err(Error::Missing))
+            || untouched != [0x23; 16]
+        {
+            return Err("directory operation did not preserve exact folder visibility");
         }
     }
     Ok(())
