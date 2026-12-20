@@ -112,7 +112,7 @@ def check_reopen(raw):
                     for line in records), "unexpected reopened guest failure")
 
 
-def check_requests(trace, readonly):
+def check_requests(trace, readonly, timing=(), qemu_trace="", host_stop_ns=None):
     requested = [event for event in trace if event["event"] == "request"]
     if readonly:
         require(not requested and not any(event["event"] in ("applied", "reply", "error_reply", "write_refused")
@@ -122,18 +122,63 @@ def check_requests(trace, readonly):
         return
     expected = [("write", (64 + lba) * SECTOR, SECTOR) for lba in range(14, 19)]
     expected.append(("flush", 0, 0))
-    require([(e["operation"], e["offset"], e["length"]) for e in requested] == expected,
-            "unexpected staged writes, barrier, or extra mutation after the error")
+    require([(e["operation"], e["offset"], e["length"]) for e in requested[:6]] == expected,
+            "unexpected guest staged writes or failing barrier")
     require([e["ordinal"] for e in trace if e["event"] == "applied"] == [1, 2, 3, 4, 5],
             "the failed barrier must never apply staged data")
     require([e["ordinal"] for e in trace if e["event"] == "reply"] == [1, 2, 3, 4, 5],
             "unexpected successful mutation reply")
     errors = [e for e in trace if e["event"] == "error_reply"]
-    require(errors == [{"event": "error_reply", "ordinal": 6, "operation": "flush",
-                        "errno": errno.EIO, "first_flush": 1}], "missing exact explicit FLUSH EIO reply")
+    require(errors == [
+        {"event": "error_reply", "ordinal": ordinal, "operation": "flush",
+         "errno": errno.EIO, "first_flush": int(ordinal == 6)}
+        for ordinal in (6, 7, 8)
+    ], "missing exact explicit guest and host-teardown FLUSH EIO replies")
     require(not any(e["event"] == "cut" for e in trace), "unexpected connection-cut fault")
-    require(trace[-1]["event"] == "end" and trace[-1]["mutations"] == 6,
+    require(trace[-1]["event"] == "end" and trace[-1]["mutations"] == 8,
             "missing bounded completed session trace")
+
+    # In this QEMU runtime the graceful host stop sends two backend FLUSH
+    # requests after the device's only failed request has completed. Prove
+    # those exact requests occurred after our host-stop boundary and produced
+    # no device notification, completion, successful flush or write.
+    require(len(requested) == 8 and all(e["operation"] == "flush"
+            and e["offset"] == e["length"] == 0 for e in requested[6:]),
+            "unexpected backend teardown mutation shape")
+    require(host_stop_ns is not None and isinstance(host_stop_ns, int) and host_stop_ns > 0,
+            "missing host-stop monotonic boundary")
+    requests = [e for e in timing if e["event"] == "request"]
+    require([e["ordinal"] for e in requests] == list(range(1, 9)),
+            "missing one timing observation per NBD mutation")
+    require(all(e["mono_ns"] < host_stop_ns for e in requests[:6])
+            and all(e["mono_ns"] >= host_stop_ns for e in requests[6:]),
+            "extra FLUSH not proven to occur after host stop")
+    replies = [e for e in timing if e["event"] == "error_reply_end"]
+    require([e["ordinal"] for e in replies] == [6, 7, 8]
+            and replies[0]["mono_ns"] < host_stop_ns
+            and all(e["mono_ns"] >= host_stop_ns for e in replies[1:])
+            and all(reply["mono_ns"] >= requests[reply["ordinal"] - 1]["mono_ns"]
+                    and reply["handle"] == requests[reply["ordinal"] - 1]["handle"]
+                    and reply["errno"] == errno.EIO for reply in replies),
+            "NBD EIO reply timing does not match the proven stop boundary")
+
+    qemu = qemu_trace.splitlines()
+    completions = [i for i, line in enumerate(qemu) if line.startswith("virtio_blk_req_complete ")]
+    require(completions and qemu[completions[-1]].endswith(" status 1")
+            and sum(qemu[i].endswith(" status 1") for i in completions) == 1,
+            "missing one final actual guest device error completion")
+    prefix, suffix = qemu[:completions[-1]], qemu[completions[-1] + 1:]
+    require(sum(" .type = 3 (flush)" in line for line in prefix) == 1
+            and sum(" .error = 5 (EIO)" in line for line in prefix) == 1,
+            "unexpected guest FLUSH trace before final device completion")
+    require(not any(line.startswith(("virtio_queue_notify ", "virtio_blk_req_complete ")) for line in suffix),
+            "guest queued or completed a request after its terminal error")
+    sends = [line for line in suffix if line.startswith("nbd_send_request ")]
+    replies = [line for line in suffix if line.startswith("nbd_receive_simple_reply ")]
+    require(len(sends) == 3 and all(" .type = 3 (flush)" in line for line in sends[:2])
+            and " .type = 2 (disconnect)" in sends[2]
+            and len(replies) == 2 and all(" .error = 5 (EIO)" in line for line in replies),
+            "backend teardown must contain only two rejected FLUSHs and disconnect")
 
 
 def stop(process):
@@ -233,19 +278,25 @@ def launch(args, folder, source, iso, cpu, readonly):
             require(guest.poll() is None, "ordinary guest exited instead of waiting for host stop")
         finally:
             host_stopped = guest is not None and guest.poll() is None
+            host_stop_ns = time.monotonic_ns() if host_stopped else None
             if guest is not None:
                 stop(guest)
             try:
                 server.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 stop(server)
+            with (folder / "host-stop.json").open("x", encoding="utf-8") as record:
+                json.dump({"terminal_observed": observed, "host_stopped": host_stopped,
+                           "before_stop_mono_ns": host_stop_ns}, record)
+                record.write("\n")
             with (folder / "result.txt").open("x", encoding="utf-8") as result:
                 print(f"terminal_observed={int(observed)} host_stopped={int(host_stopped)} qemu_exit={guest.returncode if guest else None} "
                       f"nbd_exit={server.returncode} inputs={sent} elapsed={time.monotonic() - started:.2f}s"
                       if started is not None else "guest_not_started", file=result)
         require(server.returncode == 0, "NBD export did not end cleanly")
     trace = [json.loads(line) for line in (export / "trace.jsonl").read_text().splitlines()]
-    check_requests(trace, readonly)
+    timing = [json.loads(line) for line in (export / "timing.jsonl").read_text().splitlines()]
+    check_requests(trace, readonly, timing, (folder / "qemu.trace").read_text(), host_stop_ns)
     durable = export / "durable.raw"
     require(digest(load_initial(durable)) == ORIGINAL_SHA, "durable image changed after FLUSH failure/reopen")
     return durable

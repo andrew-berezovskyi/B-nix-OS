@@ -254,17 +254,41 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
         requests = [{"event": "request", "ordinal": i, "operation": "write",
                      "offset": lba * SECTOR, "length": SECTOR}
                     for i, lba in enumerate(range(78, 83), 1)]
-        requests += [{"event": "request", "ordinal": 6, "operation": "flush", "offset": 0, "length": 0}]
+        requests += [{"event": "request", "ordinal": ordinal, "operation": "flush", "offset": 0, "length": 0}
+                     for ordinal in (6, 7, 8)]
         trace = requests + [{"event": name, "ordinal": i}
                             for name in ("applied", "reply") for i in range(1, 6)]
-        trace += [{"event": "error_reply", "ordinal": 6, "operation": "flush",
-                   "errno": errno.EIO, "first_flush": 1},
-                  {"event": "end", "result": "disconnect", "mutations": 6}]
-        check_requests(trace, False)
+        trace += [{"event": "error_reply", "ordinal": ordinal, "operation": "flush",
+                   "errno": errno.EIO, "first_flush": int(ordinal == 6)} for ordinal in (6, 7, 8)]
+        trace += [{"event": "end", "result": "disconnect", "mutations": 8}]
+        boundary = 650
+        timing = [{"event": "request", "ordinal": ordinal, "mono_ns": ordinal * 100, "handle": "1"}
+                  for ordinal in range(1, 9)]
+        timing.extend({"event": "error_reply_end", "ordinal": ordinal, "mono_ns": ordinal * 100 + 1,
+                       "handle": "1", "errno": errno.EIO} for ordinal in (6, 7, 8))
+        send = "nbd_send_request Sending request: { .type = 3 (flush) }"
+        reply = "nbd_receive_simple_reply Got simple reply: { .error = 5 (EIO) }"
+        qemu = "\n".join([
+            "virtio_queue_notify vdev 0 n 0", send, reply,
+            "virtio_blk_req_complete vdev 0 req 0 status 1", send, reply, send, reply,
+            "nbd_send_request Sending request: { .type = 2 (disconnect) }",
+        ])
+        check_requests(trace, False, timing, qemu, boundary)
         with self.assertRaises(ValueError):
-            check_requests(trace[:-1] + [{"event": "applied", "ordinal": 6}, trace[-1]], False)
+            check_requests(trace, False, timing, qemu, 750)
         with self.assertRaises(ValueError):
-            check_requests(trace[:-1] + [requests[-1], trace[-1]], False)
+            check_requests(trace, False, timing, qemu)
+        with self.assertRaises(ValueError):
+            check_requests(trace[:-1] + [{"event": "applied", "ordinal": 6}, trace[-1]],
+                           False, timing, qemu, boundary)
+        with self.assertRaises(ValueError):
+            check_requests(trace[:-1] + [requests[-1], trace[-1]], False, timing, qemu, boundary)
+        changed = [dict(event) for event in trace]
+        changed[6]["operation"] = "write"
+        with self.assertRaises(ValueError):
+            check_requests(changed, False, timing, qemu, boundary)
+        with self.assertRaises(ValueError):
+            check_requests(trace, False, timing, qemu + "\nvirtio_queue_notify vdev 0 n 0", boundary)
         check_requests([{"event": "read", "offset": 0, "length": SECTOR}], True)
         with self.assertRaises(ValueError):
             check_requests([{"event": "read", "offset": 0, "length": SECTOR}, requests[-1]], True)
