@@ -5,6 +5,7 @@ use bnix_runtime::{WriteError, exit, write_console};
 use core::arch::asm;
 
 const REPORT: &str = "/mnt/rootfs/report";
+const RENAMED: &str = "/mnt/rootfs/renamed";
 const MOTD: &str = "/etc/motd";
 const SLOTS: u64 = 8;
 
@@ -158,6 +159,65 @@ fn exercise_write() -> bool {
         && close(peer) == 0
 }
 
+fn rename(descriptor: u64, destination: &str) -> i64 {
+    call(
+        syscall::FILE_RENAME,
+        descriptor,
+        destination.as_ptr() as u64,
+        destination.len() as u64,
+    )
+}
+
+fn exercise_rename() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let peer = first + 1;
+    let new = first + 2;
+    let mut before = [0; 10];
+    let mut after = [0; 10];
+    let mut retained = [0; 8];
+    let mut reopened = [0; 8];
+    open(MOTD) == first as i64
+        && rename(first, RENAMED) == -30
+        && close(first) == 0
+        && rename(first, RENAMED) == -9
+        && open(REPORT) == first as i64
+        && open(REPORT) == peer as i64
+        && seek(first, 509, 0) == 509
+        && read(first, &mut before) == 10
+        && payload_matches(&before, 509)
+        && seek(first, 509, 0) == 509
+        && seek(peer, 7, 0) == 7
+        && call(syscall::FILE_RENAME, first, 0xffff_8000_0000_0000, 8) == -14
+        && rename(first, MOTD) == -18
+        && rename(first, "/mnt/rootfs/sub/name") == -22
+        && rename(first, REPORT) == 0
+        && seek(first, 0, 1) == 509
+        && rename(first, RENAMED) == 0
+        && seek(first, 0, 1) == 509
+        && seek(peer, 0, 1) == 7
+        && read(first, &mut after) == 10
+        && after == before
+        && read(peer, &mut retained) == 8
+        && payload_matches(&retained, 7)
+        && open(REPORT) == -2
+        && open(RENAMED) == new as i64
+        && read(new, &mut reopened) == 8
+        && payload_matches(&reopened, 0)
+        && close(first) == 0
+        && rename(first, REPORT) == -9
+        && close(peer) == 0
+        && close(new) == 0
+}
+
+fn exercise_rename_refusal() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    open(REPORT) == -2
+        && open(RENAMED) == first as i64
+        && rename(first, REPORT) == -30
+        && seek(first, 0, 1) == 0
+        && close(first) == 0
+}
+
 pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
     match line {
         b"fd-fault" => {
@@ -184,6 +244,22 @@ pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
                 exit(1);
             }
             write_console(b"storage-rw-write-ok\n")?;
+            Ok(Some(0))
+        }
+        b"rw-rename" => {
+            if !exercise_rename() {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(b"storage-rw-rename-ok\n")?;
+            Ok(Some(0))
+        }
+        b"rw-rename-refused" => {
+            if !exercise_rename_refusal() {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(b"storage-rw-rename-refused-ok\n")?;
             Ok(Some(0))
         }
         _ => Ok(None),

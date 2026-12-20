@@ -594,7 +594,7 @@ fn stock_shell_refusal() -> Result {
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();
     const UNKNOWN: &str = "shell: unknown command";
-    const INPUT: [(&str, &[u8]); 8] = [
+    const INPUT: [(&str, &[u8]); 10] = [
         COMMANDS[0],
         COMMANDS[1],
         COMMANDS[2],
@@ -602,6 +602,8 @@ fn stock_shell_refusal() -> Result {
         (MISSING, b"fd-fault\r"),
         (UNKNOWN, b"fd-fresh\r"),
         (UNKNOWN, b"rw-write\r"),
+        (UNKNOWN, b"rw-rename\r"),
+        (UNKNOWN, b"rw-rename-refused\r"),
         (UNKNOWN, b"exit 23\r"),
     ];
     let byte_count = INPUT.iter().map(|(_, bytes)| bytes.len()).sum();
@@ -617,10 +619,12 @@ fn stock_shell_refusal() -> Result {
                 super::native_topology_verdict(log, 1)?;
                 ap_timer_verdict(log, 1, true)?;
                 frozen_tables_verdict(log, INIT_STARTED)?;
-                if log.lines().filter(|&line| line == UNKNOWN).count() != 3
+                if log.lines().filter(|&line| line == UNKNOWN).count() != 5
                     || log.contains("storage-fd-fault-ready")
                     || log.contains("storage-fd-fresh-ok")
                     || log.contains("storage-rw-write-ok")
+                    || log.contains("storage-rw-rename-ok")
+                    || log.contains("storage-rw-rename-refused-ok")
                     || log.contains("storage-probe-failed")
                 {
                     return Err(
@@ -690,6 +694,199 @@ pub(crate) fn storage_write_service() -> Result {
         native_storage_reopen(&reopen_iso, &output, &disk, cpu)?;
         native_storage_refusal(&write_iso, &output, cpu)?;
     }
+    Ok(())
+}
+
+const RENAME_PUBLISHED: &str = "BNIX_STORAGE_RENAME_SERVICE outcome=ready bdf=01:00.0 generation=13 slot=0 root_lba=15 previous_generation=12 previous_root=8 file_bytes=600 source_absent=1 destination=renamed writes=3 flushes=2 readonly=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+const RENAME_REOPENED: &str = "BNIX_STORAGE_SERVICE outcome=rename-reopened bdf=01:00.0 generation=13 slot=0 root_lba=15 previous_generation=12 previous_root=8 file_bytes=600 source_absent=1 destination=renamed readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+const RENAME_REFUSED: &str = "BNIX_STORAGE_RENAME_SERVICE outcome=refused reason=readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+
+/// A native Ring 3 rename with two retained handles, followed by a separate
+/// read-only boot of the exact same disposable image and device refusal.
+pub(crate) fn storage_rename_service() -> Result {
+    let output = std::path::PathBuf::from("target/bnix/storage-native-rename");
+    let commit_iso = private_shell_image(
+        Profile::StorageRenameService,
+        &output.join("commit"),
+        "storage-probe",
+        true,
+    )?;
+    let reopen_iso = private_shell_image(
+        Profile::StorageRenameReopenService,
+        &output.join("reopen"),
+        "storage-probe",
+        true,
+    )?;
+    for cpu in ["qemu64", "max"] {
+        let disk = super::virtio_namespace::rename_service_disk(&output)?;
+        native_rename_write(&commit_iso, &output, &disk, cpu)?;
+        native_rename_reopen(&reopen_iso, &output, &disk, cpu)?;
+        native_rename_refusal(&commit_iso, &output, cpu)?;
+    }
+    Ok(())
+}
+
+fn native_rename_write(
+    iso: &Path,
+    output: &Path,
+    disk: &super::virtio_write::Disk,
+    cpu: &str,
+) -> Result {
+    const INPUT: [(&str, &[u8]); 6] = [
+        COMMANDS[0],
+        COMMANDS[1],
+        COMMANDS[2],
+        COMMANDS[3],
+        (MISSING, b"rw-rename\r"),
+        ("storage-rw-rename-ok", b"exit 23\r"),
+    ];
+    let id = format!("native-rename-{cpu}");
+    let vars = copy_vars(output, &id)?;
+    let (command, endpoint) = late_storage_command(iso, &vars, disk.path(), false, cpu)?;
+    let boot = boot_case_with_fault(
+        command,
+        output,
+        &id,
+        &INPUT,
+        false,
+        Some(&endpoint),
+        |log| {
+            super::native_topology_verdict(log, 1)?;
+            ap_timer_verdict(log, 1, true)?;
+            storage_result_verdict(log, "BNIX_STORAGE_RENAME_SERVICE ", RENAME_PUBLISHED, true)?;
+            native_owner_verdict(
+                log,
+                "BNIX_STORAGE_NATIVE_WRITE_FILES ",
+                Some(
+                    "BNIX_STORAGE_NATIVE_WRITE_FILES owners=1 retired=1 archive_opens=2 persistent_opens=3 persistent_read_bytes=36 persistent_written_bytes=0 retired_open=0 descriptors=0",
+                ),
+                RENAME_PUBLISHED,
+            )?;
+            if log
+                .lines()
+                .filter(|&line| line == "storage-rw-rename-ok")
+                .count()
+                != 1
+                || log.contains("storage-probe-failed")
+            {
+                return Err("missing exact native rename and retained descriptor evidence".into());
+            }
+            ready_verdict_with_count(
+                log,
+                cpu == "max",
+                INPUT.iter().map(|(_, bytes)| bytes.len()).sum(),
+            )
+        },
+    );
+    verify_guest_media(boot, disk.verify_committed())?;
+    println!("PASS {id} exact committed rename image");
+    Ok(())
+}
+
+fn native_rename_reopen(
+    iso: &Path,
+    output: &Path,
+    disk: &super::virtio_write::Disk,
+    cpu: &str,
+) -> Result {
+    let expected: Vec<u8> = (0..600)
+        .map(|index| (index as u8).wrapping_mul(17).wrapping_add(0x42))
+        .collect();
+    let last_line = expected
+        .rsplit(|&byte| byte == b'\n')
+        .next()
+        .expect("fixture payload");
+    let prompt = format!("{}bnix> ", String::from_utf8_lossy(last_line));
+    let input: [(&str, &[u8]); 7] = [
+        COMMANDS[0],
+        COMMANDS[1],
+        COMMANDS[2],
+        COMMANDS[3],
+        (MISSING, b"rw-rename-refused\r"),
+        ("storage-rw-rename-refused-ok", b"cat /mnt/rootfs/renamed\r"),
+        (&prompt, b"exit 23\r"),
+    ];
+    let id = format!("native-rename-reopen-{cpu}");
+    let vars = copy_vars(output, &id)?;
+    let (command, endpoint) = late_storage_command(iso, &vars, disk.path(), true, cpu)?;
+    let boot = boot_case_with_fault(
+        command,
+        output,
+        &id,
+        &input,
+        false,
+        Some(&endpoint),
+        |log| {
+            super::native_topology_verdict(log, 1)?;
+            ap_timer_verdict(log, 1, true)?;
+            storage_result_verdict(log, "BNIX_STORAGE_SERVICE ", RENAME_REOPENED, true)?;
+            mounted_owner_verdict(
+                log,
+                Some(
+                    "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=2 persistent_read_bytes=600 retired_open=0 descriptors=0",
+                ),
+                RENAME_REOPENED,
+            )?;
+            if log
+                .lines()
+                .filter(|&line| line == "storage-rw-rename-refused-ok")
+                .count()
+                != 1
+                || log.contains("storage-probe-failed")
+            {
+                return Err("missing native read-only rename refusal".into());
+            }
+            let raw = fs::read(output.join(format!("{id}.serial.log")))?;
+            if raw
+                .windows(expected.len())
+                .filter(|window| *window == expected)
+                .count()
+                != 1
+            {
+                return Err("renamed file contents differ after fresh native reopen".into());
+            }
+            ready_verdict_with_count(
+                log,
+                cpu == "max",
+                input.iter().map(|(_, bytes)| bytes.len()).sum(),
+            )
+        },
+    );
+    verify_guest_media(boot, disk.verify_committed())?;
+    println!("PASS {id} exact durable renamed image unchanged");
+    Ok(())
+}
+
+fn native_rename_refusal(iso: &Path, output: &Path, cpu: &str) -> Result {
+    let disk = super::virtio_namespace::service_disk(
+        output,
+        super::virtio_namespace::ServiceMedia::Healthy,
+    )?;
+    let id = format!("native-rename-readonly-refused-{cpu}");
+    let vars = copy_vars(output, &id)?;
+    let (command, endpoint) = late_storage_command(iso, &vars, disk.path(), true, cpu)?;
+    let boot = boot_case_with_fault(
+        command,
+        output,
+        &id,
+        &COMMANDS,
+        false,
+        Some(&endpoint),
+        |log| {
+            super::native_topology_verdict(log, 1)?;
+            ap_timer_verdict(log, 1, true)?;
+            storage_result_verdict(log, "BNIX_STORAGE_RENAME_SERVICE ", RENAME_REFUSED, true)?;
+            native_owner_verdict(
+                log,
+                "BNIX_STORAGE_NATIVE_WRITE_FILES ",
+                None,
+                RENAME_REFUSED,
+            )?;
+            ready_verdict(log, cpu == "max")
+        },
+    );
+    verify_guest_media(boot, disk.verify_committed())?;
+    println!("PASS {id} whole disposable image unchanged");
     Ok(())
 }
 

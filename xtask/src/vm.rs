@@ -38,6 +38,8 @@ pub enum Profile {
     StorageService,
     StorageWriteService,
     StorageReopenService,
+    StorageRenameService,
+    StorageRenameReopenService,
     Boot,
     Fault(&'static str, u8),
     Memory,
@@ -208,6 +210,8 @@ impl Profile {
             Self::StorageService => "storage-service",
             Self::StorageWriteService => "storage-write-service",
             Self::StorageReopenService => "storage-reopen-service",
+            Self::StorageRenameService => "storage-rename-service",
+            Self::StorageRenameReopenService => "storage-rename-reopen-service",
             Self::Boot => "boot",
             Self::Fault(name, _) => name,
             Self::Memory => "memory",
@@ -368,6 +372,8 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             | Profile::StorageService
             | Profile::StorageWriteService
             | Profile::StorageReopenService
+            | Profile::StorageRenameService
+            | Profile::StorageRenameReopenService
     ) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
     } else {
@@ -387,6 +393,19 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         cargo
             .args(["--features", "bnix-kernel/storage-service"])
             .env("BNIX_STORAGE_SERVICE_PROFILE", "q35-rootfs-ro-reopen-v1");
+    }
+    if matches!(profile, Profile::StorageRenameService) {
+        cargo
+            .args(["--features", "bnix-kernel/storage-write-service"])
+            .env("BNIX_STORAGE_WRITE_SERVICE_PROFILE", "q35-rootfs-rename-v1");
+    }
+    if matches!(profile, Profile::StorageRenameReopenService) {
+        cargo
+            .args(["--features", "bnix-kernel/storage-service"])
+            .env(
+                "BNIX_STORAGE_SERVICE_PROFILE",
+                "q35-rootfs-rename-reopen-v1",
+            );
     }
     if let Profile::Fault(name, _) = profile {
         cargo.env("BNIX_FAULT", name);

@@ -49,6 +49,46 @@ pub(super) fn service_disk(
     super::virtio_write::Disk::create_with_images(output, &image, image.clone())
 }
 
+/// Independently encode the expected ordinary rename publication. The new
+/// root reuses the current inode index and both predecessor trees remain exact.
+pub(super) fn rename_service_disk(output: &std::path::Path) -> Result<super::virtio_write::Disk> {
+    use bnix_rootfs::{
+        directory::{self, Entry, Kind},
+        space::Extent,
+        volume::{self, RootDirectory},
+    };
+
+    let geometry = geometry(255);
+    let original = replacement::original_image(geometry)?;
+    let mut committed = original.clone();
+    directory::encode(
+        id(1),
+        &[Entry {
+            inode: id(9),
+            kind: Kind::File,
+            name: "renamed",
+        }],
+        sector(&mut committed, 14),
+    )
+    .map_err(|error| format!("rename fixture directory: {error:?}"))?;
+    volume::encode(
+        geometry,
+        15,
+        RootDirectory {
+            inode: id(1),
+            uid: 1001,
+            gid: 2002,
+            mode: 0o750,
+        },
+        &[Extent { start: 14, end: 15 }],
+        &[Extent { start: 10, end: 11 }],
+        sector(&mut committed, 15),
+    )
+    .map_err(|error| format!("rename fixture root: {error:?}"))?;
+    checkpoint(&mut committed, geometry, guid(0x38, 3), 0, 13, 15)?;
+    super::virtio_write::Disk::create_with_images(output, &original, committed)
+}
+
 fn partition_image(id: u8, last: u64) -> Vec<u8> {
     partitioned_image(4096, FIRST, last, guid(id, 0), guid(id, 2))
 }
