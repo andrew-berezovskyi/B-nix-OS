@@ -23,6 +23,7 @@ const WAIT_TICKS: u64 = 1_000;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Route {
     bus: u8,
+    last_bus: u8,
     windows: MemoryWindows,
     command: u16,
 }
@@ -137,7 +138,9 @@ fn read_route(read: &mut impl FnMut(Bdf, u8) -> u32) -> Result<Route, &'static s
         word.copy_from_slice(&read(TARGET, (index * 4) as u8).to_le_bytes());
     }
     let [primary, bus, subordinate, _] = snapshot[0x18..0x1c].try_into().unwrap();
-    if primary != 0 || bus == 0 || subordinate != bus {
+    // Q35 bus-reserve=1 may program the secondary bus plus one reserved
+    // bus. Admit this bounded span only after checking all routed functions.
+    if primary != 0 || bus == 0 || subordinate < bus || subordinate - bus > 1 {
         return Err("bridge-route");
     }
     let windows = bridge::decode(&snapshot).map_err(|_| "bridge-windows")?;
@@ -175,40 +178,42 @@ fn read_route(read: &mut impl FnMut(Bdf, u8) -> u32) -> Result<Route, &'static s
     }
     Ok(Route {
         bus,
+        last_bus: subordinate,
         windows,
         command: u16::from_le_bytes(snapshot[4..6].try_into().unwrap()),
     })
 }
 
-fn check_bus(
+fn check_routed_buses(
     read: &mut impl FnMut(Bdf, u8) -> u32,
-    bus: u8,
+    route: Route,
     attached: bool,
 ) -> Result<(), &'static str> {
-    for device in 0..32 {
-        for function in 0..8 {
-            let address = Bdf {
-                bus,
-                device,
-                function,
-            };
-            let identity = read(address, 0);
-            if attached && device == 0 && function == 0 {
-                if identity != MODERN_BLOCK {
-                    return Err("endpoint-identity");
+    for bus in route.bus..=route.last_bus {
+        for device in 0..32 {
+            for function in 0..8 {
+                let address = Bdf {
+                    bus,
+                    device,
+                    function,
+                };
+                let identity = read(address, 0);
+                if attached && bus == route.bus && device == 0 && function == 0 {
+                    if identity != MODERN_BLOCK {
+                        return Err("endpoint-identity");
+                    }
+                } else if identity as u16 != NO_VENDOR {
+                    return Err(if attached {
+                        "unexpected-sibling"
+                    } else {
+                        "cold-present"
+                    });
                 }
-            } else if identity as u16 != NO_VENDOR {
-                return Err(if attached {
-                    "unexpected-sibling"
-                } else {
-                    "cold-present"
-                });
             }
         }
     }
     Ok(())
 }
-
 fn endpoint_snapshot(
     read: &mut impl FnMut(Bdf, u8) -> u32,
     address: Bdf,
@@ -270,11 +275,15 @@ unsafe fn acquire_late_endpoint() -> Result<HotplugFixture, Refusal> {
     let mut io = unsafe { Mechanism1::claim() };
     let mut read = |address, offset| io.read(address, offset);
     let route = read_route(&mut read).and_then(|route| {
-        check_bus(&mut read, route.bus, false)?;
+        check_routed_buses(&mut read, route, false)?;
         Ok(route)
     });
     let route = restore(io, route)?;
     let bus = route.bus;
+    serial::line(format_args!(
+        "BNIX_STORAGE_SERVICE_ROUTE primary=0 secondary={bus:02x} subordinate={:02x} empty=1",
+        route.last_bus
+    ));
     let address = Bdf {
         bus,
         device: 0,
@@ -305,9 +314,9 @@ unsafe fn acquire_late_endpoint() -> Result<HotplugFixture, Refusal> {
                 if current != route {
                     return Err("bridge-changed");
                 }
-                check_bus(&mut read, bus, true)?;
+                check_routed_buses(&mut read, route, true)?;
                 let snapshot = endpoint_snapshot(&mut read, address)?;
-                check_bus(&mut read, bus, true)?;
+                check_routed_buses(&mut read, route, true)?;
                 Ok(snapshot)
             });
             drop(timer);
@@ -323,8 +332,12 @@ unsafe fn acquire_late_endpoint() -> Result<HotplugFixture, Refusal> {
         }
         let timed_out = timer.ticks().wrapping_sub(start) >= WAIT_TICKS;
         if timed_out {
-            let result = check_bus(&mut |address, offset| io.read(address, offset), bus, false)
-                .and(Err("target-absent"));
+            let result = check_routed_buses(
+                &mut |address, offset| io.read(address, offset),
+                route,
+                false,
+            )
+            .and(Err("target-absent"));
             return restore(io, result);
         }
         restore(io, Ok(()))?;
