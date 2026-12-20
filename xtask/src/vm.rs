@@ -252,6 +252,12 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_AP_ELF_WAKE_TEST")
         .env_remove("BNIX_AP_ELF_FAULT_TEST")
         .env_remove("BNIX_AP_ELF_TIMER_TEST")
+        .env_remove("BNIX_AP_ELF_DETACH_TEST")
+        .env_remove("BNIX_AP_ELF_INTERLEAVE_TEST")
+        .env_remove("BNIX_AP_ELF_CONCURRENT_TEST")
+        .env_remove("BNIX_AP_ELF_IPC_TEST")
+        .env_remove("BNIX_SMP_ALLOC_TEST")
+        .env_remove("BNIX_SMP_IPC_TEST")
         .env_remove("BNIX_SMP_LOCK_TEST")
         .env_remove("BNIX_HEAP_TEST");
     if !matches!(profile, Profile::Normal) {
