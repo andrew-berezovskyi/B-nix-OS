@@ -6,7 +6,7 @@ use super::{
     virtio_root::{checkpoint_record, guid},
     virtio_write::Disk,
 };
-use bnix_initramfs::crc32;
+use bnix_rootfs::root_checksum;
 use std::path::Path;
 
 const FIRST: u64 = 64;
@@ -27,7 +27,12 @@ fn install(disk: &mut [u8], slot: usize, generation: u64, root: usize, step: u8,
     for (index, byte) in root_bytes.iter_mut().enumerate() {
         *byte = (index as u8).wrapping_mul(step).wrapping_add(offset);
     }
-    let record = checkpoint_record(guid(0x29, 3), generation, root as u64, crc32(root_bytes));
+    let record = checkpoint_record(
+        guid(0x29, 3),
+        generation,
+        root as u64,
+        root_checksum(root_bytes),
+    );
     volume[slot * SECTOR..(slot + 1) * SECTOR].copy_from_slice(&record);
 }
 

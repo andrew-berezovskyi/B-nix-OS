@@ -1,7 +1,6 @@
 //! Bounded metadata and extent ownership scan of one stable checkpoint tree.
 
 use bnix_gpt::{Geometry, block::BlockDevice};
-use bnix_initramfs::crc32;
 use core::num::NonZeroU64;
 
 use crate::{
@@ -9,6 +8,7 @@ use crate::{
     directory::{self, Kind},
     inode,
     inode_index::{self, Index},
+    root_checksum,
     space::Extent,
     volume::{self, Root, child::Child},
     volume_read::MAX_PATH_DEPTH,
@@ -87,7 +87,7 @@ pub fn scan<D: BlockDevice>(
     let leaf = scratch.leaf.get_mut(..bytes).ok_or(Error::Budget)?;
     let inode = scratch.inode.get_mut(..bytes).ok_or(Error::Budget)?;
     read(device, geometry, checkpoint.root_lba, root_sector)?;
-    if crc32(root_sector) != checkpoint.root_checksum {
+    if root_checksum(root_sector) != checkpoint.root_checksum {
         return Err(Error::RootChecksum);
     }
     let root = Root::parse(geometry, checkpoint.root_lba, root_sector).map_err(|error| {

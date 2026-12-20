@@ -1,5 +1,5 @@
 use super::*;
-use bnix_initramfs::crc32;
+use bnix_rootfs::root_checksum;
 use bnix_rootfs::{
     Checkpoint,
     directory::{self, Entry, Kind},
@@ -127,7 +127,7 @@ fn write_roots(image: &mut Memory, leaves: Extent, indexes: Extent) {
             volume: VOLUME,
             generation: NonZeroU64::new(slot + 1).unwrap(),
             root_lba,
-            root_checksum: crc32(root),
+            root_checksum: root_checksum(root),
         };
         checkpoint.encode(geometry, image.sector(slot)).unwrap();
     }

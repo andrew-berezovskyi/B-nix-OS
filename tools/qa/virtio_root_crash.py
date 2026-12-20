@@ -41,6 +41,15 @@ def image(path):
         os.close(fd)
 
 
+def crc32c(data):
+    crc = 0xffffffff
+    for value in data:
+        crc ^= value
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82f63b78 if crc & 1 else 0)
+    return crc ^ 0xffffffff
+
+
 def expected_image(original, root_durable, checkpoint_durable):
     expected = bytearray(original)
     if not root_durable:
@@ -51,7 +60,7 @@ def expected_image(original, root_durable, checkpoint_durable):
         start = CHECKPOINT_LBA * SECTOR
         checkpoint = bytearray(original[start:start + SECTOR])
         struct.pack_into("<QQ", checkpoint, 24, 13, 27)
-        struct.pack_into("<I", checkpoint, 56, zlib.crc32(root))
+        struct.pack_into("<I", checkpoint, 56, crc32c(root))
         struct.pack_into("<I", checkpoint, 60, zlib.crc32(checkpoint[:60]))
         expected[start:start + SECTOR] = checkpoint
     return expected
@@ -229,7 +238,11 @@ def main():
                  args.ovmf / "OVMF_VARS_4M.fd")
         require(all(stat.S_ISREG(path.lstat().st_mode) for path in media),
                 "ISOs and firmware must be regular files")
+        require(crc32c(b"123456789") == 0xe3069283, "CRC-32C standard vector differs")
         original = image(args.initial)
+        require(all(original[lba * SECTOR:lba * SECTOR + 10] == b"BNIXROOT\x01\x00"
+                    for lba in (64, 65)),
+                "crash fixture requires checkpoint version one")
         require(len(os.fsencode(args.run_dir / "before-1-commit/nbd/export.sock")) < 108,
                 "run directory path is too long for the UNIX socket")
         args.run_dir.mkdir(mode=0o700)

@@ -5,6 +5,7 @@ use super::{
     virtio_gpt::{SECTOR, partitioned_image, put_u32},
 };
 use bnix_initramfs::crc32;
+use bnix_rootfs::root_checksum;
 use std::{fs, path::Path};
 
 const FIRST: u64 = 64;
@@ -43,7 +44,7 @@ pub(super) fn write_image(path: &Path, copies: Copies) -> Result {
         for (index, byte) in root_bytes.iter_mut().enumerate() {
             *byte = (index as u8).wrapping_mul(step).wrapping_add(offset);
         }
-        let root_crc = crc32(root_bytes);
+        let root_crc = root_checksum(root_bytes);
         if matches!(copies, Copies::Reject) || matches!(copies, Copies::Fallback) && slot == 1 {
             root_bytes[0] ^= 1;
         }
@@ -62,6 +63,7 @@ pub(super) fn checkpoint_record(
 ) -> [u8; SECTOR] {
     let mut record = [0; SECTOR];
     record[..8].copy_from_slice(b"BNIXROOT");
+    record[8..10].copy_from_slice(&1_u16.to_le_bytes());
     record[10..12].copy_from_slice(&64_u16.to_le_bytes());
     put_u32(&mut record, 12, SECTOR as u32);
     record[16..24].copy_from_slice(&(LAST - FIRST + 1).to_le_bytes());
