@@ -112,3 +112,32 @@ The aperture path checks 32-bit RGB format, distinct fields, aligned pitch, chec
 The original `4ab8a58` crash harness was replayed with the same exact persisted fixture and `--timing`, without delay injection. All eight strict commit/read-only-restart pairs passed, exit zero. Every commit exited QEMU 35 and every separate reopen exited 33. The harness checked exact NBD operation/apply/reply/cut sequences, failure phase and guest I/O status, durable full-image bytes and the read-only reopen oracle. Seven cases recovered generation 12 (before-1, before-2 and after-1 unchanged, remaining cases LBA 91 only). After-4 recovered generation 13 with only LBAs 64 and 91 changed. All three original hashes verified unchanged.
 
 An initial matrix preparation stopped before QEMU because the former WSL temporary directory had disappeared again. The repeat restored the exact verified inputs from the Windows evidence directory and extracted the unmodified harness files directly from the original `4ab8a58` Git archive. All 16 process result records and per-guest serial, NBD, QMP and QEMU trace evidence are persisted in `target/qa/dec20-scratch-clock/full-matrix-replay/`. The summary `full-result.log` has SHA-256 `0128863fa0925b01b2c64e998101d7e51cb30c5d82797d15f97a34cd4c917433`, and `full-rehash.log` has SHA-256 `ee1550637ad33c912d2f1ebf17f8ab2394b42d9736e94d247ac5509cc3f356c0`. This is measured evidence for the controlled fixture deadline and checkpoint v1 in the exact candidate. The production M4 gate remains subject to its remaining integration requirements.
+
+## Combined AP, ordinary production and native namespace regression
+
+The independent clean-source archive at `4d96389f425c5571432913ff211adf1b5844e917` passed the exact three-workspace lock check with `bash tools/qa/check-lock.sh`, followed by `cargo xtask doctor` (both exit zero). It used pinned Rust 1.88.0, QEMU 8.2.2 package `1:8.2.2+ds-0ubuntu1.16`, q35/TCG, verified Limine, OVMF and fresh regular-file virtual images only.
+
+| Command | Actual result |
+| --- | --- |
+| `cargo xtask test --suite ap-stress` | Exit 0, all six guests exit 33 for qemu64/max and 2/4/8 vCPUs. |
+| `cargo xtask test --suite ap-owner` | Exit 0, all six guests exit 33 for qemu64/max and 2/4/8 vCPUs. |
+| `cargo xtask test --suite ap-wake` | Exit 0, all six guests exit 33 for qemu64/max and 2/4/8 vCPUs. |
+| `cargo xtask test --suite production` | Exit 0, both ordinary 256 MiB, one-vCPU guests reached the required serial verdict. Host then stopped both. |
+| `cargo xtask test --suite virtio-namespace-edit` | Exit 0, four commit/reopen guests exit 33 for rename and unlink. |
+
+Both actual eight-vCPU stress logs give `aps=7 ipis=7 jobs=14 tls=isolated fpu=isolated roots=restored frames=restored`. Both eight-vCPU owner logs give `ap=1 grants=2 claims=2 wrong=2 wrong_ap=1 duplicate=2 runs=2 retained=1 frames=restored`. Both eight-vCPU wake logs give `aps=7 rounds=2 requests=14 wakes=14 acks=14 if=masked`. These are isolated VM profile results, with an ordinary BSP production owner still in use.
+
+Both ordinary shells handled the complete 54-byte interactive console input, a successful archive read and rejected missing path, delivered the 13-byte boot IPC and reaped the native child with status 23. The scheduler and init frame recovery markers and `BNIX_BOOT_OK` were present. The actual normal ISO SHA-256 is `53207988cc5149b53d900b1fe180300406b5d54f8da2fb5d7417c73bf9bc6b9f`. The host ended the ready guests in 6.36 s (qemu64) and 5.06 s (max).
+
+For native namespace rename, both profiles reported current checkpoint generation 13 at root LBA 15, preserved previous generation 12 at root LBA 8, and the 600-byte payload. Commit performed 3 writes and 2 flushes. Reopen performed zero writes and flushes. Unlink obtained generation 13 at root LBA 16, preserved the same preceding checkpoint, performed 4 writes and 2 flushes, then reopened with zero writes and flushes. Both pairs had exact old-tree checks, successful device status, bus-master and memory decode disabled and restored BAR, MMIO and frame ownership markers. The host runner's `verify_committed` compares the entire disposable disk to its byte oracle after each commit and again after the read-only reopen of the same image. These are fixed namespace fixtures rather than authorization for writable production mounting.
+
+The persistent Windows worktree evidence directory is `target/qa/4d96389-evidence/`. All suite logs and corresponding serial files were copied there after each suite. SHA-256 values:
+
+- `suites.log` `d7b42ee37b7d3f47325c56f132b19a654e981b8df3250ab49143260c5b449c06`
+- `ap-stress.log` `a975b85efd8a4f7193f1ca055ba96d4f89c169e8d4c1c036ca93dc8133c7016c`
+- `ap-owner.log` `bed63092244fdd78f49edd877b315e70a5bc8fbc15a9eaac9ef37fb7478e4cc4`
+- `ap-wake.log` `8676f31591d3914e8d67fed12772b4f6a451fbcf116e2309340eba3a90a67ec9`
+- `production.log` `1aedee9a0643dc444999fe20100a7e9f773af3b24abfcb072729941c11e36c50`
+- `virtio-namespace-edit.log` `4ed101eb7b6a3db011358e6073d00136082a32b78ec2f7fa84012957b226a220`
+
+No failures occurred in these five requested commands. The remaining M4 acceptance work includes ordinary concurrent native task placement, allocator and IPC stress, persistent VFS operations and physical hardware qualification.
