@@ -1192,3 +1192,417 @@ fn path_removal_stale_and_uncertain_publication_poison_owner() {
         id(8)
     );
 }
+
+fn create_name(
+    owner: &mut Owner<'_>,
+    process: u64,
+    name: &str,
+    creation: Creation,
+    pins: &[Extent],
+) -> Result<namespace_edit::Outcome, Error<&'static str>> {
+    owner.create_name(
+        id(process),
+        name,
+        creation,
+        pins,
+        namespace_edit::Scratch {
+            nodes: &mut [inventory::Node::default(); 4],
+            jobs: &mut [inventory::DirectoryJob::default(); 2],
+            current_claims: &mut [EMPTY; 16],
+            previous_claims: &mut [EMPTY; 16],
+            root: &mut [0; WIDTH],
+            leaf: &mut [0; WIDTH],
+            index: &mut [0; WIDTH],
+            new_leaf: &mut [0; WIDTH],
+            new_index: &mut [0; WIDTH],
+            transfer: &mut [0; WIDTH],
+        },
+        8,
+    )
+}
+
+fn native_id(generation: u64) -> NonZeroU64 {
+    id((1_u64 << 63) + generation)
+}
+
+fn named_inode(device: &Disk, checkpoint: Checkpoint, name: &str) -> NonZeroU64 {
+    let root = volume::Root::parse(
+        device.geometry(),
+        checkpoint.root_lba,
+        &device.sectors[checkpoint.root_lba as usize],
+    )
+    .unwrap();
+    let leaf = root.directory_extents().next().unwrap().start;
+    directory::Directory::parse(&device.sectors[leaf as usize])
+        .unwrap()
+        .lookup(name)
+        .unwrap()
+        .inode
+}
+
+#[test]
+fn filesystem_owned_creation_ids_are_distinct_across_commits_and_reopened_mounts() {
+    let mut disk = disk(0o640);
+    {
+        let mut owner = mount(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        let result =
+            create_name(&mut owner, 1, "fresh", Creation::File { mode: 0o640 }, &[]).unwrap();
+        assert!(
+            matches!(result, namespace_edit::Outcome::Committed(commit) if commit.checkpoint.generation == id(9))
+        );
+        let descriptor = owner
+            .open(id(1), "fresh", Access::ReadWrite, Lookup::new().scratch())
+            .unwrap();
+        assert_eq!(
+            owner.handle(id(1), descriptor).unwrap().2.inode,
+            native_id(9)
+        );
+        assert_eq!(read(&mut owner, 1, descriptor, &mut [0x23; 1]), Ok(0));
+        owner.close(id(1), descriptor).unwrap();
+    }
+    {
+        let mut owner = mount(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        let descriptor = owner
+            .open(id(1), "fresh", Access::ReadOnly, Lookup::new().scratch())
+            .unwrap();
+        assert_eq!(
+            owner.handle(id(1), descriptor).unwrap().2.inode,
+            native_id(9)
+        );
+        owner.close(id(1), descriptor).unwrap();
+        assert!(
+            matches!(remove_name(&mut owner, 1, "fresh", Removal::Unlink, &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(10))
+        );
+        assert!(
+            matches!(create_name(&mut owner, 1, "fresh", Creation::File { mode: 0o600 }, &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(11))
+        );
+        assert_eq!(
+            named_inode(owner.device, owner.checkpoint(), "fresh"),
+            native_id(11)
+        );
+        assert!(
+            matches!(create_name(&mut owner, 1, "folder", Creation::Directory { mode: 0o750 }, &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(12))
+        );
+        assert_eq!(
+            named_inode(owner.device, owner.checkpoint(), "folder"),
+            native_id(12)
+        );
+        let root_lba = owner.checkpoint().root_lba;
+        let root = volume::Root::parse(
+            owner.device.geometry(),
+            root_lba,
+            &owner.device.sectors[root_lba as usize],
+        )
+        .unwrap();
+        let index_lba = root.index_extents().next().unwrap().start;
+        let index = inode_index::Index::parse(
+            owner.device.geometry(),
+            index_lba,
+            &owner.device.sectors[index_lba as usize],
+        )
+        .unwrap();
+        let child_lba = index.lookup(native_id(12)).unwrap();
+        let child = volume::child::Child::parse(
+            owner.device.geometry(),
+            child_lba,
+            &owner.device.sectors[child_lba as usize],
+        )
+        .unwrap();
+        assert_eq!(
+            child.metadata.directory,
+            RootDirectory {
+                inode: native_id(12),
+                uid: OWNER.uid,
+                gid: OWNER.gid,
+                mode: 0o750
+            }
+        );
+        assert_eq!(child.leaf_extents().len(), 0);
+    }
+    {
+        let mut owner = mount(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        assert_eq!(owner.checkpoint().generation, id(12));
+        assert_eq!(
+            named_inode(owner.device, owner.checkpoint(), "fresh"),
+            native_id(11)
+        );
+        assert_eq!(
+            named_inode(owner.device, owner.checkpoint(), "folder"),
+            native_id(12)
+        );
+        assert!(
+            matches!(remove_name(&mut owner, 1, "folder", Removal::Rmdir, &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(13))
+        );
+        assert!(
+            matches!(create_name(&mut owner, 1, "folder", Creation::Directory { mode: 0o700 }, &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(14))
+        );
+        assert_eq!(
+            named_inode(owner.device, owner.checkpoint(), "folder"),
+            native_id(14)
+        );
+    }
+}
+
+#[test]
+fn imported_identity_collision_is_refused_in_current_and_retained_predecessor() {
+    let mut imported = disk(0o640);
+    let geometry = imported.geometry();
+    let candidate = native_id(9);
+    directory::encode(
+        id(1),
+        &[Entry {
+            inode: candidate,
+            kind: Kind::File,
+            name: "report",
+        }],
+        &mut imported.sectors[4],
+    )
+    .unwrap();
+    inode_index::encode(
+        geometry,
+        5,
+        &[inode_index::Entry {
+            inode: candidate,
+            metadata_lba: 6,
+        }],
+        &mut imported.sectors[5],
+    )
+    .unwrap();
+    inode::encode(
+        geometry,
+        6,
+        inode::Metadata {
+            inode: candidate,
+            len_bytes: 600,
+            uid: OWNER.uid,
+            gid: OWNER.gid,
+            mode: 0o640,
+        },
+        &[extent(7, 9)],
+        &mut imported.sectors[6],
+    )
+    .unwrap();
+    let before = imported.sectors;
+    {
+        let mut owner = mount(&mut imported);
+        owner.register(id(1), OWNER).unwrap();
+        assert_eq!(
+            create_name(&mut owner, 1, "else", Creation::File { mode: 0o600 }, &[]),
+            Err(Error::Namespace(namespace_edit::Error::InodeInUse(
+                candidate
+            )))
+        );
+        assert_eq!(owner.device.sectors, before);
+        assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+        assert!(!owner.requires_recovery());
+    }
+    let mut disk = disk(0o640);
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    let candidate = native_id(11);
+    assert!(
+        matches!(edit_namespace(&mut owner, 1, "imported", candidate.get(), Change::Create { mode: 0o600 }, &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(9))
+    );
+    assert!(
+        matches!(remove_name(&mut owner, 1, "imported", Removal::Unlink, &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(10))
+    );
+    let before = owner.device.sectors;
+    let counts = (owner.device.writes, owner.device.flushes);
+    assert_eq!(
+        create_name(
+            &mut owner,
+            1,
+            "else",
+            Creation::Directory { mode: 0o700 },
+            &[]
+        ),
+        Err(Error::Namespace(namespace_edit::Error::InodeInUse(
+            candidate
+        )))
+    );
+    assert_eq!(owner.device.sectors, before);
+    assert_eq!((owner.device.writes, owner.device.flushes), counts);
+    assert!(!owner.requires_recovery());
+}
+
+#[test]
+fn generated_candidate_colliding_with_live_handle_is_refused_without_writes() {
+    let mut disk = disk(0o640);
+    let before = disk.sectors;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    owner.register(id(2), GROUP).unwrap();
+    // Adversarial owner state: the live ID is no longer visible on media.
+    let mut name = [0; MAX_NAME];
+    name[..5].copy_from_slice(b"stale");
+    owner.processes[1].as_mut().unwrap().handles[0] = Some(Handle {
+        name,
+        name_len: 5,
+        inode: native_id(9),
+        access: Access::ReadOnly,
+        cursor: 13,
+    });
+    assert_eq!(
+        create_name(&mut owner, 1, "new", Creation::File { mode: 0o600 }, &[]),
+        Err(Error::Namespace(namespace_edit::Error::InodeInUse(
+            native_id(9)
+        )))
+    );
+    assert_eq!(owner.device.sectors, before);
+    assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+    assert!(!owner.requires_recovery());
+    owner.close(id(2), 0).unwrap();
+    assert!(matches!(
+        create_name(&mut owner, 1, "new", Creation::File { mode: 0o600 }, &[]),
+        Ok(namespace_edit::Outcome::Committed(_))
+    ));
+    assert_eq!(
+        named_inode(owner.device, owner.checkpoint(), "new"),
+        native_id(9)
+    );
+}
+
+#[test]
+fn generation_identity_boundary_is_checked_without_wrapping() {
+    let mut disk = disk(0o640);
+    let geometry = disk.geometry();
+    let last_generation = (1_u64 << 63) - 1;
+    for (slot, root_lba, generation) in [(0, 2, last_generation - 2), (1, 3, last_generation - 1)] {
+        Checkpoint {
+            volume: VOLUME,
+            generation: id(generation),
+            root_lba,
+            root_checksum: root_checksum(&disk.sectors[root_lba as usize]),
+        }
+        .encode(geometry, &mut disk.sectors[slot])
+        .unwrap();
+    }
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    owner.register(id(2), GROUP).unwrap();
+    assert!(
+        matches!(create_name(&mut owner, 1, "last", Creation::File { mode: 0o600 }, &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(last_generation))
+    );
+    assert_eq!(
+        named_inode(owner.device, owner.checkpoint(), "last"),
+        id(u64::MAX)
+    );
+    let before = owner.device.sectors;
+    let counts = (owner.device.writes, owner.device.flushes);
+    assert_eq!(
+        create_name(
+            &mut owner,
+            2,
+            "forbidden",
+            Creation::File { mode: 0o600 },
+            &[]
+        ),
+        Err(Error::Namespace(namespace_edit::Error::Denied))
+    );
+    assert_eq!(
+        create_name(&mut owner, 1, "last", Creation::File { mode: 0o600 }, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Exists))
+    );
+    assert_eq!(
+        create_name(
+            &mut owner,
+            1,
+            "exhausted",
+            Creation::Directory { mode: 0o700 },
+            &[]
+        ),
+        Err(Error::Namespace(namespace_edit::Error::IdentityExhausted))
+    );
+    assert_eq!(owner.device.sectors, before);
+    assert_eq!((owner.device.writes, owner.device.flushes), counts);
+    assert!(!owner.requires_recovery());
+}
+
+#[test]
+fn creation_permission_full_and_mode_refusals_keep_storage_unchanged() {
+    let mut disk = disk(0o640);
+    let before = disk.sectors;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    owner.register(id(2), GROUP).unwrap();
+    assert_eq!(
+        create_name(&mut owner, 2, "new", Creation::File { mode: 0o600 }, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Denied))
+    );
+    assert_eq!(
+        create_name(&mut owner, 1, "../new", Creation::File { mode: 0o600 }, &[]),
+        Err(Error::InvalidPath)
+    );
+    assert!(matches!(
+        create_name(&mut owner, 1, "new", Creation::File { mode: 0o4600 }, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Inode(_)))
+    ));
+    assert!(matches!(
+        create_name(
+            &mut owner,
+            1,
+            "new",
+            Creation::Directory { mode: 0o4700 },
+            &[]
+        ),
+        Err(Error::Namespace(namespace_edit::Error::Child(_)))
+    ));
+    assert_eq!(
+        create_name(&mut owner, 1, "report", Creation::File { mode: 0o600 }, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Exists))
+    );
+    assert_eq!(
+        create_name(
+            &mut owner,
+            1,
+            "new",
+            Creation::Directory { mode: 0o700 },
+            &[extent(9, 40)]
+        ),
+        Err(Error::Namespace(namespace_edit::Error::Full))
+    );
+    assert_eq!(owner.device.sectors, before);
+    assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+    assert!(!owner.requires_recovery());
+}
+
+#[test]
+fn unacknowledged_creation_poison_requires_reopen_before_retrying_uncommitted_id() {
+    let mut disk = disk(0o640);
+    disk.fail_flush = true;
+    {
+        let mut owner = mount(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        assert!(matches!(
+            create_name(&mut owner, 1, "new", Creation::File { mode: 0o600 }, &[]),
+            Err(Error::Namespace(namespace_edit::Error::Publish(_)))
+        ));
+        assert!(owner.requires_recovery());
+        assert_eq!(owner.checkpoint().generation, id(8));
+        assert_eq!((owner.device.writes, owner.device.flushes), (4, 1));
+        assert_eq!(
+            create_name(&mut owner, 1, "new", Creation::File { mode: 0o600 }, &[]),
+            Err(Error::RecoveryRequired)
+        );
+    }
+    assert_eq!(
+        crate::recover(&mut disk, &mut [0; WIDTH])
+            .unwrap()
+            .checkpoint
+            .generation,
+        id(8)
+    );
+    disk.fail_flush = false;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    assert!(
+        matches!(create_name(&mut owner, 1, "new", Creation::File { mode: 0o600 }, &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(9))
+    );
+    assert_eq!(
+        named_inode(owner.device, owner.checkpoint(), "new"),
+        native_id(9)
+    );
+}
