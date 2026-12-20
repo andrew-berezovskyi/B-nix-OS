@@ -211,3 +211,27 @@ Replacement first retains the staged allocations after flush request 6. Empty-fi
 | Creation transcript tar | `938e2a93115182d22b85000670e69e87c1e714059f52093594141c1d284bf5b4` |
 
 The Windows QA worktree `target/qa/711e37d-evidence/` contains all command statuses, media manifests before and after replay, healthy preparation logs and both full transcript archives. The source archive remains in `target/qa/711e37d.tar`. The experiment did not change shared code, guest deadlines, the strict verdict or any host disk settings.
+
+## Integrated assembly regression and ordinary shell supervision
+
+Independent QA rebuilt exact `50559e4315f1530cde833fd4239f56a54393a7ec` from a fresh WSL2 ext4 Git archive with SHA-256 `110515867c65ded39f1469c6bd40c0e156d951441890748de8749c089bf1ffe5`, Rust 1.88.0 and QEMU 8.2.2. The three-workspace lock check and doctor exited zero. All four focused QEMU suite commands exited zero. Fourteen individual guest scenarios passed.
+
+| Command | Guest cases | Exit evidence | ISO SHA-256 |
+| --- | --- | --- | --- |
+| `cargo xtask test --suite nested-syscall` | qemu64, max | QEMU 33 both | `50bb6f36f308af1bb33dbc60c44548a03aa083323f1a4094b2688285f6470b27` |
+| `cargo xtask test --suite extended-state` | qemu64, max | QEMU 33 both | `73aa2c7c61fd29770cd53302aa7a73b1c10df739c92e0dd5eaf6c6f805a7518d` |
+| `cargo xtask test --suite supervision` | qemu64, max | Host stopped after exact boot verdict | `6c0fd06071243a184fb81bb3f5240a221dae467698c8e044f2cd864bd8f77874` |
+| `cargo xtask test --suite production` | qemu64 and max, 1/2/4/8 vCPUs each | Host stopped after exact boot verdict | `af5330f1abd640472b0e23bd1abf8ae63f521080d3bcf9fa03a914832c88dedf` |
+
+The earlier assembly collision did not recur. Commit `27fa0a3` prefixes the persistent VFS assembly file's macros and named local labels. Neither mandatory profile shares those names. Both nested-syscall guests emitted `BNIX_NESTED_SYSCALL_OK` with two IRQs, kernel CS 0x8, RSP0, preserved CR3 and registers, IF masked, AC clear and exact free-frame restoration (53123 on qemu64 and 54149 on max). Both extended-state guests emitted `BNIX_EXTENDED_OK` with isolated x87, SSE and TLS state, preserved syscall state, one expected user fault and two sibling completions. FSGSBASE correctly differed between the CPU models. Both restored their exact free-frame baselines.
+
+The supervision tests use the ordinary kernel and init with the shell command enabled only by a private feature and separate cargo output tree. On each CPU model, the ordered serial transcript showed an authorized 13-byte IPC, original blocked session, one actual CPL3 invalid opcode at RIP 0x410646 (vector 6, CS 0x23, error 0), init reaping the fault and restarting, a fresh authorized IPC and blocked session, and replacement exit status 23. Both reported two spawned and reaped children, two parked waits, 20 UART reads/bytes, three scheduler tasks, restored frames and `BNIX_BOOT_OK`. The test runner stopped each successful live guest, as designed. The ordinary eight production boots all completed their normal child exit 23 and boot verdict without exception diagnostics.
+
+The ordinary and private shell ELF hashes differed (ordinary `9fe37e7c4c44c3519147d597e9e4cfa5ac72dbff1718caed18c511bfdb47a74d`, private `55382f892efc62261840df61b26d0ac4ecab145f3bd2a557b3dc4d356923b7d1`). The optional literal string diagnostic returned 1 because neither optimized ELF contains the full literal; this diagnostic provides no binary exclusion proof. Source feature gating, separate build paths and positive fault guest evidence establish the tested scope. A repeated-fault budget-exhaustion guest has not been independently launched. The source contains the bounded two-attempt loop and failure exit.
+
+Durable evidence is under the Windows QA worktree `target/qa/50559e4-evidence/`, including all individual serial/QEMU logs, command statuses and ISO hashes. Suite log hashes:
+
+- Nested syscall: `ca2a5ed2e3442b9dfe73b31b8ab1d7d8621872b99c204d1b2f7f86ac238ca0d8`
+- Extended state: `b5dc36cc15a0fd5c20e6d49a157af7af50aa028e2aa1dbfb996991ca8d491903`
+- Supervision: `3a24b110c71e4564615d80f9a63d12d68a19f533e4ab5a03cc680fff480a5e8e`
+- Production: `3b74394a7eba0a7eb993ddf7735d6421466be9c4377bfbda60025084159ac893`
