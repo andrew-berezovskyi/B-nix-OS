@@ -343,38 +343,157 @@ pub(crate) fn create_general_disk(output: &Path, refusal: bool) -> Result<Disk> 
     Disk::create_with_images(output, &original, expected)
 }
 
+// This host-only fixture is independent of the range writer and allocator.
+// Expose it to the ordinary runner only with the distinct enrolled profile.
 #[cfg(test)]
-fn assert_general_hashes(images: (Vec<u8>, Vec<u8>), published: &str) {
+const FIXED_RANGE_TAG: u8 = 0x40;
+#[cfg(test)]
+const FIXED_RANGE_INITIAL_SHA256: &str =
+    "b264ab35f770510066550c6885221cb4d5a691667e5f869f4093ec2bd36410f5";
+#[cfg(test)]
+const FIXED_RANGE_PUBLISHED_SHA256: &str =
+    "c697091c0679cd54513845d27c52c0ad10f870c68f328966f3388b383d9a55cd";
+
+#[cfg(test)]
+fn fixed_range_images() -> Result<(Vec<u8>, Vec<u8>)> {
+    let g = geometry(LAST);
+    let mut original = initial_image(g, FIXED_RANGE_TAG)?;
+    let mut committed = original.clone();
+    let mut first = [0; super::SECTOR];
+    first.copy_from_slice(sector(&mut original, 11));
+    first[75..80].copy_from_slice(b"RANGE");
+    sector(&mut committed, 15).copy_from_slice(&first);
+    inode::encode(
+        g,
+        16,
+        file_metadata(4, 0o660, 600),
+        &[extent(15, 1), extent(12, 1)],
+        sector(&mut committed, 16),
+    )
+    .map_err(|error| format!("fixed range inode: {error:?}"))?;
+    index(&mut committed, g, 17, 16)?;
+    root(&mut committed, g, 18, 17)?;
+    checkpoint(&mut committed, g, guid(FIXED_RANGE_TAG, 3), 0, 13, 18)?;
+    Ok((original, committed))
+}
+
+#[cfg(test)]
+#[test]
+fn fixed_range_oracle_preserves_all_predecessor_and_untouched_data_bytes() {
+    use bnix_rootfs::Checkpoint;
+
+    let g = geometry(LAST);
+    let (initial, committed) = fixed_range_images().unwrap();
+    assert_eq!(initial.len(), 4096 * super::SECTOR);
+    assert_eq!(committed.len(), initial.len());
+    let changed: Vec<_> = initial
+        .chunks_exact(super::SECTOR)
+        .zip(committed.chunks_exact(super::SECTOR))
+        .enumerate()
+        .filter_map(|(lba, (old, new))| (old != new).then_some(lba))
+        .collect();
+    assert_eq!(changed, [64, 79, 80, 81, 82]);
+    fn at(image: &[u8], lba: u64) -> &[u8] {
+        let start = (super::FIRST + lba) as usize * super::SECTOR;
+        &image[start..start + super::SECTOR]
+    }
+    let mut first = [0; super::SECTOR];
+    first.copy_from_slice(at(&initial, 11));
+    first[75..80].copy_from_slice(b"RANGE");
+    assert_eq!(at(&committed, 15), &first);
+    assert_eq!(at(&committed, 12), at(&initial, 12));
+    let inode = inode::Inode::parse(g, 16, at(&committed, 16)).unwrap();
+    assert_eq!(inode.metadata(), file_metadata(4, 0o660, 600));
+    assert!(inode.extents().eq([extent(15, 1), extent(12, 1)]));
+    let index = inode_index::Index::parse(g, 17, at(&committed, 17)).unwrap();
+    assert!(index.entries().eq([
+        reference(2, 6),
+        reference(3, 8),
+        reference(4, 16),
+        reference(5, 13)
+    ]));
+    let root = volume::Root::parse(g, 18, at(&committed, 18)).unwrap();
+    assert_eq!(root.directory, directory_identity(1, 0o750));
+    assert!(root.directory_extents().eq([extent(4, 1)]));
+    assert!(root.index_extents().eq([extent(17, 1)]));
+    let current = Checkpoint::decode(g, at(&committed, 0)).unwrap();
+    let retained = Checkpoint::decode(g, at(&committed, 1)).unwrap();
+    assert_eq!(
+        (current.volume, current.generation, current.root_lba),
+        (guid(FIXED_RANGE_TAG, 3), id(13), 18)
+    );
+    assert_eq!(
+        current.root_checksum,
+        bnix_rootfs::root_checksum(at(&committed, 18))
+    );
+    assert_eq!(
+        (retained.volume, retained.generation, retained.root_lba),
+        (guid(FIXED_RANGE_TAG, 3), id(12), 3)
+    );
+    assert_eq!(
+        retained.root_checksum,
+        bnix_rootfs::root_checksum(at(&committed, 3))
+    );
+    let mut report = at(&committed, 15).to_vec();
+    report.extend_from_slice(&at(&committed, 12)[..88]);
+    assert_eq!(
+        sha256(&report),
+        "053a22a35f536dfe6bb847866cb0a5fb216eecf899f294b7d1403d880aa1ffaa"
+    );
+    assert_image_hashes(
+        (initial, committed),
+        FIXED_RANGE_INITIAL_SHA256,
+        FIXED_RANGE_PUBLISHED_SHA256,
+    );
+}
+
+#[cfg(test)]
+fn sha256(image: &[u8]) -> String {
     use std::{
         io::Write,
         process::{Command, Stdio},
     };
+    let mut child = Command::new("sha256sum")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(image).unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    String::from_utf8(result.stdout)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned()
+}
 
+#[cfg(test)]
+fn assert_image_hashes(images: (Vec<u8>, Vec<u8>), initial_digest: &str, published: &str) {
     let (initial, committed) = images;
-    for (image, expected) in [(&initial, GENERAL_INITIAL_SHA256), (&committed, published)] {
-        let mut child = Command::new("sha256sum")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(image).unwrap();
-        let result = child.wait_with_output().unwrap();
-        assert!(result.status.success());
-        let digest = String::from_utf8(result.stdout).unwrap();
-        assert_eq!(digest.split_whitespace().next(), Some(expected));
-    }
+    assert_eq!(sha256(&initial), initial_digest);
+    assert_eq!(sha256(&committed), published);
 }
 
 #[cfg(test)]
 #[test]
 fn general_oracle_matches_independent_exact_image_hashes() {
-    assert_general_hashes(general_images().unwrap(), GENERAL_PUBLISHED_SHA256);
+    assert_image_hashes(
+        general_images().unwrap(),
+        GENERAL_INITIAL_SHA256,
+        GENERAL_PUBLISHED_SHA256,
+    );
 }
 
 #[cfg(test)]
 #[test]
 fn general_rename_oracle_matches_independent_exact_image_hashes() {
-    assert_general_hashes(general_rename_images().unwrap(), GENERAL_RENAME_SHA256);
+    assert_image_hashes(
+        general_rename_images().unwrap(),
+        GENERAL_INITIAL_SHA256,
+        GENERAL_RENAME_SHA256,
+    );
 }
 
 fn directory_images() -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
