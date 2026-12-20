@@ -191,6 +191,9 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
             OpenAccess::WriteOnly => Access::WriteOnly,
             OpenAccess::ReadWrite => Access::ReadWrite,
         };
+        if self.mode == WriteMode::NestedGeneral && !matches!(access, Access::ReadOnly) {
+            nested_general_child(path)?;
+        }
         let result = if matches!(
             self.mode,
             WriteMode::Nested | WriteMode::NestedCreate | WriteMode::NestedGeneral
@@ -279,7 +282,7 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
             if !matches!(kind, RemoveKind::Unlink) {
                 return Err(UNSUPPORTED);
             }
-            let (parent, name) = path.rsplit_once('/').ok_or(BAD_ARGUMENT)?;
+            let (parent, name) = nested_general_child(path)?;
             return self
                 .volume
                 .remove_file_in(
@@ -322,7 +325,11 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
                 if !matches!(kind, CreateKind::File) {
                     return Err(UNSUPPORTED);
                 }
-                let (parent, name) = path.rsplit_once('/').ok_or(BAD_ARGUMENT)?;
+                let (parent, name) = if self.mode == WriteMode::NestedGeneral {
+                    nested_general_child(path)?
+                } else {
+                    path.rsplit_once('/').ok_or(BAD_ARGUMENT)?
+                };
                 return self
                     .volume
                     .create_file_in(
@@ -351,6 +358,17 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
     fn requires_recovery(&self) -> bool {
         self.volume.requires_recovery()
     }
+}
+
+/// The dynamic nested fixture admits mutations only to direct regular-file
+/// children of its fixed notes directory. Reject out-of-scope operations
+/// before obtaining backend write authority, even with authorized credentials.
+fn nested_general_child(path: &str) -> Result<(&str, &str), i64> {
+    let (parent, name) = path.rsplit_once('/').ok_or(UNSUPPORTED)?;
+    if parent != "docs/notes" || name.is_empty() {
+        return Err(UNSUPPORTED);
+    }
+    Ok((parent, name))
 }
 
 fn destination_name(destination: &str) -> Result<&str, i64> {

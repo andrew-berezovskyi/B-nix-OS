@@ -572,7 +572,13 @@ fn exercise_nested_creation_refusal() -> bool {
 
 fn exercise_nested_general() -> bool {
     let first = FIRST_FILE_DESCRIPTOR;
-    open(NESTED_CREATED) == -2
+    open_access(SIBLING, file_access::READ_WRITE) == -95
+        && open_access("/mnt/rootfs/docs", file_access::WRITE_ONLY) == -95
+        && create("/mnt/rootfs/outside", 0o640) == -95
+        && create("/mnt/rootfs/docs/outside", 0o640) == -95
+        && remove(SIBLING, file_remove::UNLINK) == -95
+        && remove("/mnt/rootfs/docs/notes", file_remove::UNLINK) == -95
+        && open(NESTED_CREATED) == -2
         && create(NESTED_CREATED, file_create::DIRECTORY | 0o750) == -95
         && create(NESTED_CREATED, 0o640) == 0
         && create(NESTED_CREATED, 0o640) == -17
