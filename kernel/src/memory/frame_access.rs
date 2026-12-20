@@ -28,6 +28,55 @@ impl FrameAccess for FrameAllocator<'_> {
     }
 }
 
+/// Tracks the exact successful allocation and retirement operations of an
+/// existing frame owner. Its caller still holds the physical frame authority.
+pub(in crate::memory) struct AccountedFrames<'a, F> {
+    frames: &'a mut F,
+    owned: &'a mut usize,
+}
+
+impl<'a, F: FrameAccess> AccountedFrames<'a, F> {
+    pub(in crate::memory) fn new(frames: &'a mut F, owned: &'a mut usize) -> Self {
+        Self { frames, owned }
+    }
+}
+
+impl<F: FrameAccess> FrameAccess for AccountedFrames<'_, F> {
+    fn available(&self) -> usize {
+        self.frames.available()
+    }
+
+    fn allocate(&mut self) -> Option<u64> {
+        let next = self
+            .owned
+            .checked_add(1)
+            .expect("owned frame count overflow");
+        let frame = self.frames.allocate()?;
+        *self.owned = next;
+        Some(frame)
+    }
+
+    fn allocate_batch<const N: usize>(&mut self) -> Option<[u64; N]> {
+        let next = self
+            .owned
+            .checked_add(N)
+            .expect("owned frame count overflow");
+        let frames = self.frames.allocate_batch::<N>()?;
+        *self.owned = next;
+        Some(frames)
+    }
+
+    fn free(&mut self, frame: u64) -> Result<(), FreeError> {
+        let next = self
+            .owned
+            .checked_sub(1)
+            .expect("owned frame count underflow");
+        self.frames.free(frame)?;
+        *self.owned = next;
+        Ok(())
+    }
+}
+
 #[cfg(any(test, not(any(feature = "vm-test", feature = "storage-service"))))]
 use crate::arch::irq_lock::IrqLock;
 

@@ -112,3 +112,82 @@ fn independent_shared_handles_conserve_distinct_single_and_batch_frames() {
         assert_eq!(frames.available(), before);
     });
 }
+
+#[test]
+fn context_counts_follow_only_their_successful_shared_operations() {
+    with_allocator(|frames| {
+        let before = frames.available();
+        let owner = SharedFrames::new(frames);
+        let mut first_handle = &owner;
+        let mut second_handle = &owner;
+        let mut unrelated = &owner;
+        let mut first_owned = 0;
+        let mut second_owned = 0;
+        let mut first = AccountedFrames::new(&mut first_handle, &mut first_owned);
+        let mut second = AccountedFrames::new(&mut second_handle, &mut second_owned);
+
+        let root = first.allocate().unwrap();
+        let private = first.allocate_batch::<3>().unwrap();
+        let peer = second.allocate_batch::<2>().unwrap();
+        let independent = unrelated.allocate().unwrap();
+        assert_eq!(*first.owned, 4);
+        assert_eq!(*second.owned, 2);
+        assert_eq!(first.available(), before - 7);
+        assert!(first.allocate_batch::<81>().is_none());
+        assert_eq!(first.free(0), Err(FreeError::Unmanaged));
+        assert_eq!(*first.owned, 4);
+        assert_eq!(*second.owned, 2);
+        assert_eq!(first.available(), before - 7);
+
+        second.free(peer[0]).unwrap();
+        assert_eq!(second.free(peer[0]), Err(FreeError::AlreadyFree));
+        assert_eq!(*second.owned, 1);
+        assert_eq!(*first.owned, 4);
+        unrelated.free(independent).unwrap();
+        assert_eq!(*first.owned, 4);
+        assert_eq!(*second.owned, 1);
+        for frame in private {
+            first.free(frame).unwrap();
+        }
+        assert_eq!(*first.owned, 1);
+        first.free(root).unwrap();
+        second.free(peer[1]).unwrap();
+        assert_eq!(first_owned, 0);
+        assert_eq!(second_owned, 0);
+        assert_eq!(unrelated.available(), before);
+    });
+}
+
+#[test]
+fn counter_overflow_and_underflow_fail_before_bitmap_mutation() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    with_allocator(|frames| {
+        let available = frames.available();
+        let mut owned = usize::MAX;
+        let allocation = catch_unwind(AssertUnwindSafe(|| {
+            let mut counted = AccountedFrames::new(frames, &mut owned);
+            let _ = counted.allocate();
+        }));
+        assert!(allocation.is_err());
+        let batch = catch_unwind(AssertUnwindSafe(|| {
+            let mut counted = AccountedFrames::new(frames, &mut owned);
+            let _ = counted.allocate_batch::<2>();
+        }));
+        assert!(batch.is_err());
+        assert_eq!(owned, usize::MAX);
+        assert_eq!(frames.available(), available);
+
+        let frame = frames.allocate().unwrap();
+        assert_eq!(frames.available(), available - 1);
+        let mut zero = 0;
+        let reclamation = catch_unwind(AssertUnwindSafe(|| {
+            let mut counted = AccountedFrames::new(frames, &mut zero);
+            counted.free(frame).unwrap();
+        }));
+        assert!(reclamation.is_err());
+        assert_eq!(zero, 0);
+        assert_eq!(frames.available(), available - 1);
+        frames.free(frame).unwrap();
+        assert_eq!(frames.available(), available);
+    });
+}
