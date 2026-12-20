@@ -7,13 +7,17 @@ use bnix_lifecycle::{
 use super::*;
 use crate::process::{
     Blocking, native_files,
-    scheduler::ReadyQueue,
+    scheduler::ownership::{Disposition, Owners, Run},
     wait_queue::{Condition, Event as WaitEvent, WaitQueue},
 };
 
 pub(in crate::process) const WAIT_NO_CHILD: i64 = -10;
 pub(in crate::process) const WAIT_FAULT_TAG: i64 = 1_i64 << 60;
 const WAIT_INVALID_RETURN_TAG: i64 = 2_i64 << 60;
+// This table has exactly one logical scheduling owner. The actual hardware
+// BSP is checked on every dispatch; AP task placement remains disabled.
+const BSP_QUEUE: usize = 0;
+const BSP_AFFINITY: u64 = 1;
 
 #[cfg(not(feature = "vm-test"))]
 mod console;
@@ -32,7 +36,7 @@ struct Live<'kernel> {
 pub(in crate::process) struct Processes<'kernel, const N: usize> {
     live: [Option<Live<'kernel>>; N],
     identities: ProcessTable<N>,
-    ready: ReadyQueue<N>,
+    owners: Owners<N, 1, N>,
     waiting: WaitQueue<N>,
     #[cfg(not(feature = "vm-test"))]
     console: console::Console,
@@ -68,12 +72,14 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             task: init,
             files: native_files::Files::new(),
         });
-        let mut ready = ReadyQueue::new();
-        ready.enqueue(INIT).expect("initial ready slot");
+        let mut owners = Owners::new().expect("single logical BSP owner");
+        owners
+            .register(INIT, BSP_AFFINITY, BSP_QUEUE)
+            .expect("initial ready owner");
         Self {
             live,
             identities,
-            ready,
+            owners,
             waiting: WaitQueue::new(),
             #[cfg(not(feature = "vm-test"))]
             console: console::Console::default(),
@@ -93,7 +99,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         frames: &mut FrameAllocator<'_>,
     ) -> Result<Pid, LifecycleError> {
         let id = self.register(parent, task, frames)?;
-        self.ready.enqueue(id).expect("new process ready slot");
+        self.register_ready(id);
         Ok(id)
     }
 
@@ -122,6 +128,30 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             self.spawned += 1;
         }
         Ok(id)
+    }
+
+    fn register_ready(&mut self, id: Pid) {
+        self.owners
+            .register(id, BSP_AFFINITY, BSP_QUEUE)
+            .expect("registered live process has a ready owner");
+    }
+
+    fn finish(&mut self, run: &Run, disposition: Disposition) {
+        self.owners
+            .finish(BSP_QUEUE, run, disposition)
+            .expect("exact native dispatch grant");
+    }
+
+    fn validate_wake(&self, id: Pid) {
+        self.owners
+            .validate_wake(id, BSP_QUEUE)
+            .expect("blocked native process can wake");
+    }
+
+    fn wake(&mut self, id: Pid) {
+        self.owners
+            .wake(id, BSP_QUEUE)
+            .expect("exact blocked native owner");
     }
 
     pub(in crate::process) fn space(&self, id: Pid) -> Option<&AddressSpace<'kernel>> {
@@ -185,10 +215,17 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         )>,
         external: Option<&mut dyn native_files::ExternalService>,
     ) -> Result<Event, Error> {
-        let id = self
-            .ready
-            .dequeue()
+        if crate::arch::mp::native_bsp_slot().is_none() || !paging::interrupts_disabled() {
+            return Err(Error::Control(
+                "native dispatch requires the verified masked BSP",
+            ));
+        }
+        let run = self
+            .owners
+            .dispatch(BSP_QUEUE)
+            .map_err(|_| Error::Control("native queue dispatch ownership failed"))?
             .ok_or(Error::Control("process table has no runnable task"))?;
+        let id = run.thread();
         let index = self.index(id).expect("ready process owns a live root");
         let task = &mut self.live[index].as_mut().unwrap().task;
         let root = paging::root();
@@ -206,23 +243,23 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         assert!(paging::interrupts_disabled());
         match result {
             Ok(Slice::Preempted) => {
-                self.ready
-                    .enqueue(id)
-                    .expect("preempted process ready slot");
+                self.finish(&run, Disposition::Ready);
                 Ok(Event::Preempted(id))
             }
             Ok(Slice::Blocked(Blocking::Wait { child })) => {
                 let child = Pid::new(child).expect("syscall validated the child identity");
-                Ok(self.wait_for_child(id, child))
+                Ok(self.wait_for_child(&run, child))
             }
             Ok(Slice::Blocked(Blocking::Send { peer, message })) => {
-                Ok(self.send_ipc(id, peer, message))
+                Ok(self.send_ipc(&run, peer, message))
             }
             Ok(Slice::Blocked(Blocking::Receive { peer, target })) => {
-                Ok(self.receive_ipc(id, peer, target))
+                Ok(self.receive_ipc(&run, peer, target))
             }
             #[cfg(not(feature = "vm-test"))]
             Ok(Slice::Blocked(Blocking::Read(request))) => {
+                assert!(self.console.may_read(id) && !self.console.waiting());
+                self.finish(&run, Disposition::Blocked);
                 self.console.park(id, request);
                 Ok(Event::ConsoleParked(id))
             }
@@ -234,14 +271,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     None => super::super::NOT_IMPLEMENTED,
                 };
                 self.set_parked_result(id, result);
-                self.ready
-                    .enqueue(id)
-                    .expect("ready slot for completed spawn");
+                self.finish(&run, Disposition::Ready);
                 // Resume the caller before the newly admitted child. A
                 // subsequent wait can park while the child uses native calls.
                 if result > 0 {
                     let child = Pid::new(result as u64).unwrap();
-                    self.ready.enqueue(child).expect("new process ready slot");
+                    self.register_ready(child);
                 }
                 Ok(Event::SpawnReturned(id, result))
             }
@@ -256,9 +291,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     super::super::NOT_IMPLEMENTED
                 };
                 self.set_parked_result(id, result);
-                self.ready
-                    .enqueue(id)
-                    .expect("ready slot for completed file syscall");
+                self.finish(&run, Disposition::Ready);
                 Ok(Event::FileReturned)
             }
             Ok(Slice::Terminated(outcome)) if id != INIT => {
@@ -270,6 +303,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     },
                     Outcome::InvalidReturn => ExitStatus::InvalidReturn,
                 };
+                self.finish(&run, Disposition::Retired);
                 if let Some(service) = external {
                     service.retire(id)?;
                 }
@@ -286,6 +320,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             }
             #[cfg(not(feature = "vm-test"))]
             Ok(Slice::Terminated(outcome)) => {
+                self.finish(&run, Disposition::Retired);
                 if let Some(service) = external {
                     service.retire(INIT)?;
                 }
@@ -296,10 +331,16 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             #[cfg(feature = "vm-test")]
             // The disposable fixture rejects unsupported blocking and init shutdown.
             // The explicit owner retains cleanup responsibility on rejection.
-            Ok(Slice::Terminated(_)) | Ok(Slice::Blocked(_)) => Err(Error::Control(
-                "unexpected continuation outcome for this process table",
-            )),
-            Err(error) => Err(error),
+            Ok(Slice::Terminated(_)) | Ok(Slice::Blocked(_)) => {
+                self.finish(&run, Disposition::Retired);
+                Err(Error::Control(
+                    "unexpected continuation outcome for this process table",
+                ))
+            }
+            Err(error) => {
+                self.finish(&run, Disposition::Retired);
+                Err(error)
+            }
         }
     }
 
@@ -353,7 +394,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         }
     }
 
-    fn wait_for_child(&mut self, parent: Pid, child: Pid) -> Event {
+    fn wait_for_child(&mut self, run: &Run, child: Pid) -> Event {
+        let parent = run.thread();
         let result = match self.reap(parent, child) {
             Ok(Some(status)) => encode_wait_status(status),
             Ok(None) => {
@@ -362,22 +404,26 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 self.waiting
                     .block(parent, Condition::Event(WaitEvent::ChildExited(child)))
                     .expect("one wait per live process");
+                if let Err(error) = self.owners.finish(BSP_QUEUE, run, Disposition::Blocked) {
+                    assert!(self.waiting.cancel(parent));
+                    panic!("native wait lost its dispatch owner: {error:?}");
+                }
                 return Event::WaitParked(parent, child);
             }
             Err(LifecycleError::NotChild | LifecycleError::Missing) => WAIT_NO_CHILD,
             Err(other) => panic!("active wait lost its parent: {other:?}"),
         };
         self.set_parked_result(parent, result);
-        self.ready
-            .enqueue(parent)
-            .expect("ready slot for completed wait");
+        self.finish(run, Disposition::Ready);
         Event::WaitResolved(parent)
     }
 
     fn wake_parent(&mut self, child: Pid, parent: Pid) {
         let Some(waiter) = self
             .waiting
-            .notify(WaitEvent::ChildExited(child), &mut self.ready)
+            .notify_with(WaitEvent::ChildExited(child), |id| {
+                self.owners.wake(id, BSP_QUEUE)
+            })
             .expect("ready slot for blocked parent")
         else {
             return;
@@ -456,7 +502,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let mut parked_waits = 0;
         let outcome = loop {
             self.poll_console();
-            if self.ready.is_empty() && self.console.waiting() {
+            if self
+                .owners
+                .is_empty(BSP_QUEUE)
+                .expect("logical BSP ready queue")
+                && self.console.waiting()
+            {
                 let before = timer.ticks();
                 let after = timer.idle_until_tick();
                 self.console.record_idle(after - before);
@@ -498,6 +549,11 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     if self.spawned != self.reaped {
                         break Err(Error::Control(
                             "boot init exited before reaping every child",
+                        ));
+                    }
+                    if !self.owners.is_drained() || self.live.iter().any(Option::is_some) {
+                        break Err(Error::Control(
+                            "boot native ownership remained after terminal reap",
                         ));
                     }
                     break Ok(outcome);

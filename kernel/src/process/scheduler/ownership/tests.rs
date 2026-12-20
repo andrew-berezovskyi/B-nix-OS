@@ -176,3 +176,38 @@ fn only_ready_work_can_migrate_and_thread_reuse_does_not_revive_a_run() {
     assert_eq!(table.accept(1, &grant), Err(Error::StaleGrant));
     table.finish(0, &reused, Disposition::Retired).unwrap();
 }
+
+#[test]
+fn blocked_wake_preflight_and_stale_dispatch_completion_preserve_sole_queue() {
+    let mut table = Owners::<2, 1, 1>::new().unwrap();
+    table.register(id(1), 1, 0).unwrap();
+    let old = table.dispatch(0).unwrap().unwrap();
+    table.finish(0, &old, Disposition::Blocked).unwrap();
+    assert!(table.is_empty(0).unwrap() && !table.is_drained());
+    table.register(id(2), 1, 0).unwrap();
+    assert_eq!(table.validate_wake(id(1), 0), Err(Error::QueueFull));
+    assert_eq!(table.wake(id(1), 0), Err(Error::QueueFull));
+    let sibling = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(sibling.thread(), id(2));
+    table.finish(0, &sibling, Disposition::Retired).unwrap();
+    table.validate_wake(id(1), 0).unwrap();
+    table.wake(id(1), 0).unwrap();
+    let renewed = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(renewed.thread(), id(1));
+    assert_eq!(
+        table.finish(0, &old, Disposition::Ready),
+        Err(Error::StaleGrant)
+    );
+    table.finish(0, &renewed, Disposition::Blocked).unwrap();
+    table.generation = u64::MAX;
+    assert_eq!(
+        table.validate_wake(id(1), 0),
+        Err(Error::GenerationExhausted)
+    );
+    assert_eq!(table.wake(id(1), 0), Err(Error::GenerationExhausted));
+    assert!(matches!(
+        table.entry(table.find(id(1)).unwrap()).state,
+        State::Blocked
+    ));
+    assert!(table.is_empty(0).unwrap() && !table.is_drained());
+}
