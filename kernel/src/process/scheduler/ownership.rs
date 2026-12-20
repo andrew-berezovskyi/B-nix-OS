@@ -17,6 +17,7 @@ pub(crate) enum Error {
     UnknownThread,
     ForbiddenCpu,
     NotOwner,
+    #[cfg(any(feature = "vm-test", test))]
     WrongState,
     StaleGrant,
     TableFull,
@@ -41,7 +42,10 @@ enum State {
         cpu: Cpu,
         generation: u64,
     },
-    Blocked,
+    Blocked {
+        cpu: Cpu,
+        generation: u64,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -75,9 +79,24 @@ impl Run {
     }
 }
 
+/// Exact lifetime of one suspended running context. Copies may be retained
+/// by condition membership, but only the matching current block can wake.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Wake {
+    id: ThreadId,
+    cpu: Cpu,
+    generation: u64,
+}
+
+impl Wake {
+    pub(crate) fn thread(&self) -> ThreadId {
+        self.id
+    }
+}
+
 pub(crate) enum Disposition {
     Ready,
-    Blocked,
     Retired,
 }
 
@@ -156,6 +175,35 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         run: &Run,
         disposition: Disposition,
     ) -> Result<(), Error> {
+        let index = self.running_index(cpu, run)?;
+        match disposition {
+            Disposition::Ready => self.publish_ready(index, cpu),
+            Disposition::Retired => {
+                self.entries[index] = None;
+                Ok(())
+            }
+        }
+    }
+
+    /// Park the exact currently running grant, and return a typed wake for
+    /// this block only. Re-dispatch always allocates a newer generation.
+    pub(crate) fn park(&mut self, cpu: Cpu, run: &Run) -> Result<Wake, Error> {
+        let index = self.running_index(cpu, run)?;
+        self.set_state(
+            index,
+            State::Blocked {
+                cpu,
+                generation: run.generation,
+            },
+        );
+        Ok(Wake {
+            id: run.id,
+            cpu,
+            generation: run.generation,
+        })
+    }
+
+    fn running_index(&self, cpu: Cpu, run: &Run) -> Result<usize, Error> {
         self.require_cpu(cpu)?;
         if cpu != run.cpu {
             return Err(Error::NotOwner);
@@ -169,23 +217,13 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         {
             return Err(Error::StaleGrant);
         }
-        match disposition {
-            Disposition::Ready => self.publish_ready(index, cpu),
-            Disposition::Blocked => {
-                self.set_state(index, State::Blocked);
-                Ok(())
-            }
-            Disposition::Retired => {
-                self.entries[index] = None;
-                Ok(())
-            }
-        }
+        Ok(index)
     }
 
-    /// Validate a wake before the exclusive scheduler consumes pending input
-    /// or changes a wait condition. No queue state changes on rejection.
-    pub(crate) fn validate_wake(&self, id: ThreadId, cpu: Cpu) -> Result<(), Error> {
-        self.blocked_index(id, cpu)?;
+    /// Validate the exact pending block before the exclusive scheduler
+    /// consumes input or changes a condition. Failure cannot mutate state.
+    pub(crate) fn validate_wake(&self, cpu: Cpu, grant: &Wake) -> Result<(), Error> {
+        self.blocked_index(cpu, grant)?;
         self.require_room(cpu)?;
         self.generation
             .checked_add(1)
@@ -193,18 +231,26 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         Ok(())
     }
 
-    pub(crate) fn wake(&mut self, id: ThreadId, cpu: Cpu) -> Result<(), Error> {
-        let index = self.blocked_index(id, cpu)?;
+    pub(crate) fn wake(&mut self, cpu: Cpu, grant: &Wake) -> Result<(), Error> {
+        let index = self.blocked_index(cpu, grant)?;
         self.publish_ready(index, cpu)
     }
 
-    fn blocked_index(&self, id: ThreadId, cpu: Cpu) -> Result<usize, Error> {
+    fn blocked_index(&self, cpu: Cpu, grant: &Wake) -> Result<usize, Error> {
         self.require_cpu(cpu)?;
-        let index = self.find(id)?;
+        let index = self.find(grant.id)?;
         let thread = self.entry(index);
         Self::require_affinity(thread.affinity, cpu)?;
-        if thread.state != State::Blocked {
-            return Err(Error::WrongState);
+        if grant.cpu != cpu {
+            return Err(Error::NotOwner);
+        }
+        if thread.state
+            != (State::Blocked {
+                cpu: grant.cpu,
+                generation: grant.generation,
+            })
+        {
+            return Err(Error::StaleGrant);
         }
         Ok(index)
     }

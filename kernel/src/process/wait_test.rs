@@ -5,6 +5,7 @@ use super::{
         Task,
         processes::{Event, Processes, WAIT_FAULT_TAG, WAIT_NO_CHILD},
     },
+    scheduler::ownership::Error as OwnershipError,
     *,
 };
 
@@ -92,6 +93,8 @@ pub(crate) fn run(tables: &Tables, frames: &mut FrameAllocator<'_>) {
 
     let timer = arch::timer::PreemptionTimer::unmask();
     let mut parked = 0;
+    let mut first_grant = None;
+    let mut stale_rejected = 0;
     let mut completed = 0;
     let mut pending = None;
     let mut immediate = 0;
@@ -102,6 +105,24 @@ pub(crate) fn run(tables: &Tables, frames: &mut FrameAllocator<'_>) {
                 assert_eq!(caller, parent);
                 assert_eq!(child, [first, second][parked]);
                 assert!(pending.replace(child).is_none());
+                let current = processes
+                    .pending_wait_grant(caller)
+                    .expect("actual blocked wait grant");
+                assert_eq!(current.thread(), caller);
+                if let Some(first) = first_grant {
+                    assert_ne!(first, current);
+                    assert_eq!(
+                        processes.replay_wait_grant(&first),
+                        (
+                            Err(OwnershipError::StaleGrant),
+                            Err(OwnershipError::StaleGrant)
+                        )
+                    );
+                    assert_eq!(processes.pending_wait_grant(caller), Some(current));
+                    stale_rejected += 1;
+                } else {
+                    first_grant = Some(current);
+                }
                 parked += 1;
                 assert!(processes.space(child).is_some());
                 write(&mut processes, child, RELEASE, 1);
@@ -141,7 +162,7 @@ pub(crate) fn run(tables: &Tables, frames: &mut FrameAllocator<'_>) {
         }
     }
     assert!(parent_exited);
-    assert_eq!((parked, completed, immediate), (2, 2, 2));
+    assert_eq!((parked, completed, immediate, stale_rejected), (2, 2, 2, 1));
     let previous = progress(&processes);
     for _ in 0..8 {
         assert!(matches!(
