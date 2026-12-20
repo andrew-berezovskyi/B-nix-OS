@@ -4522,11 +4522,31 @@ fn rename_nested<D: WritableBlockDevice>(
     name: &str,
     pins: &[Extent],
 ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+    rename_nested_with_lookup(
+        owner,
+        process,
+        descriptor,
+        name,
+        pins,
+        nested_lookup(&mut Lookup::new()),
+        8,
+    )
+}
+
+fn rename_nested_with_lookup<D: WritableBlockDevice>(
+    owner: &mut WritableMount<'_, D, 3, 2>,
+    process: NonZeroU64,
+    descriptor: usize,
+    name: &str,
+    pins: &[Extent],
+    lookup: LookupScratch<'_>,
+    budget: u32,
+) -> Result<namespace_edit::Outcome, Error<D::Error>> {
     owner.rename_file_in(
         process,
         NestedRename { descriptor, name },
         pins,
-        nested_lookup(&mut Lookup::new()),
+        lookup,
         namespace_edit::Scratch {
             nodes: &mut [inventory::Node::default(); 8],
             jobs: &mut [inventory::DirectoryJob::default(); 2],
@@ -4539,8 +4559,441 @@ fn rename_nested<D: WritableBlockDevice>(
             new_index: &mut [0; WIDTH],
             transfer: &mut [0; WIDTH],
         },
-        8,
+        budget,
     )
+}
+
+fn multipage_rename_disk() -> Disk {
+    let mut disk = multipage_nested_disk();
+    let geometry = disk.geometry();
+    // An additional empty file on another index page gives a real
+    // same-parent collision. Group traversal is allowed, modification denied.
+    volume::child::encode(
+        geometry,
+        8,
+        volume::child::Metadata {
+            directory: RootDirectory {
+                inode: id(3),
+                uid: OWNER.uid,
+                gid: OWNER.gid,
+                mode: 0o750,
+            },
+            parent: id(2),
+        },
+        &[extent(9, 10)],
+        &mut disk.sectors[8],
+    )
+    .unwrap();
+    directory::encode(
+        id(3),
+        &[
+            Entry {
+                name: "report",
+                kind: Kind::File,
+                inode: id(4),
+            },
+            Entry {
+                name: "spare",
+                kind: Kind::File,
+                inode: id(6),
+            },
+        ],
+        &mut disk.sectors[9],
+    )
+    .unwrap();
+    inode_index::encode(
+        geometry,
+        17,
+        &[
+            inode_index::Entry {
+                inode: id(5),
+                metadata_lba: 13,
+            },
+            inode_index::Entry {
+                inode: id(6),
+                metadata_lba: 19,
+            },
+        ],
+        &mut disk.sectors[17],
+    )
+    .unwrap();
+    inode::encode(
+        geometry,
+        19,
+        inode::Metadata {
+            inode: id(6),
+            len_bytes: 0,
+            uid: OWNER.uid,
+            gid: OWNER.gid,
+            mode: 0o640,
+        },
+        &[],
+        &mut disk.sectors[19],
+    )
+    .unwrap();
+    disk
+}
+
+#[test]
+fn multipage_nested_rename_rebinds_handles_and_preserves_unrelated_pages() {
+    let mut disk = multipage_rename_disk();
+    let original = disk.sectors;
+    let checkpoint;
+    {
+        let mut owner = mount(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        owner.register(id(2), OWNER).unwrap();
+        owner.register(id(3), GROUP).unwrap();
+        let reader = owner
+            .open_path(
+                id(1),
+                NESTED_PATH,
+                Access::ReadOnly,
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        let writer = owner
+            .open_path(
+                id(2),
+                NESTED_PATH,
+                Access::WriteOnly,
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        let group = owner
+            .open_path(
+                id(3),
+                NESTED_PATH,
+                Access::ReadOnly,
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        owner
+            .seek(
+                id(1),
+                reader,
+                Seek::Absolute(75),
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        owner
+            .seek(
+                id(2),
+                writer,
+                Seek::Absolute(510),
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        assert_eq!(
+            rename_nested_with_lookup(
+                &mut owner,
+                id(3),
+                group,
+                "renamed",
+                &[],
+                multipage_lookup(&mut Lookup::new()),
+                8
+            ),
+            Err(Error::Lookup(volume_read::Error::Denied))
+        );
+        assert_eq!(
+            rename_nested_with_lookup(
+                &mut owner,
+                id(1),
+                reader,
+                "spare",
+                &[],
+                multipage_lookup(&mut Lookup::new()),
+                8
+            ),
+            Err(Error::Namespace(namespace_edit::Error::Exists))
+        );
+        assert_eq!(
+            rename_nested_with_lookup(
+                &mut owner,
+                id(1),
+                reader,
+                "renamed",
+                &[extent(20, 40)],
+                multipage_lookup(&mut Lookup::new()),
+                8
+            ),
+            Err(Error::Namespace(namespace_edit::Error::Full))
+        );
+        assert_eq!(
+            rename_nested_with_lookup(
+                &mut owner,
+                id(1),
+                reader,
+                "report",
+                &[],
+                multipage_lookup(&mut Lookup::new()),
+                8
+            ),
+            Ok(namespace_edit::Outcome::Unchanged)
+        );
+        assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+        assert_eq!(owner.device.sectors, original);
+        assert!(!owner.requires_recovery());
+        assert!(
+            matches!(rename_nested_with_lookup(&mut owner, id(1), reader, "renamed", &[],
+            multipage_lookup(&mut Lookup::new()), 8), Ok(namespace_edit::Outcome::Committed(commit))
+                if commit.slot == 0 && commit.checkpoint.generation == id(9) && commit.checkpoint.root_lba == 23)
+        );
+        checkpoint = owner.checkpoint();
+        assert_eq!((owner.device.writes, owner.device.flushes), (5, 2));
+        assert_eq!(&owner.device.sectors[1..20], &original[1..20]);
+        assert_eq!(&owner.device.sectors[24..], &original[24..]);
+        for (process, descriptor, access, cursor) in [
+            (id(1), reader, Access::ReadOnly, 75),
+            (id(2), writer, Access::WriteOnly, 510),
+            (id(3), group, Access::ReadOnly, 0),
+        ] {
+            let handle = owner.handle(process, descriptor).unwrap().2;
+            assert_eq!(
+                (handle.name(), handle.inode, handle.access, handle.cursor),
+                ("docs/notes/renamed", id(4), access, cursor)
+            );
+        }
+        let root = volume::Root::parse(owner.geometry, 23, &owner.device.sectors[23]).unwrap();
+        assert!(root.directory_extents().eq([extent(4, 5), extent(18, 19)]));
+        assert!(root.index_extents().eq([extent(22, 23), extent(16, 18)]));
+        let index =
+            inode_index::Index::parse(owner.geometry, 22, &owner.device.sectors[22]).unwrap();
+        assert_eq!(index.lookup(id(2)), Some(6));
+        assert_eq!(index.lookup(id(3)), Some(21));
+        assert_eq!(index.lookup(id(4)), None);
+        let child =
+            volume::child::Child::parse(owner.geometry, 21, &owner.device.sectors[21]).unwrap();
+        assert_eq!(child.metadata.directory.inode, id(3));
+        assert_eq!(child.metadata.parent, id(2));
+        assert!(child.leaf_extents().eq([extent(20, 21)]));
+        let leaf = directory::Directory::parse(&owner.device.sectors[20]).unwrap();
+        assert_eq!(leaf.lookup("renamed").unwrap().inode, id(4));
+        assert_eq!(leaf.lookup("spare").unwrap().inode, id(6));
+        assert!(leaf.lookup("report").is_none());
+    }
+    let recovered = crate::recover(&mut disk, &mut [0; WIDTH]).unwrap();
+    assert_eq!(recovered.checkpoint, checkpoint);
+    assert_eq!(recovered.other.unwrap().generation, id(8));
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    assert_eq!(
+        owner.open_path(
+            id(1),
+            NESTED_PATH,
+            Access::ReadOnly,
+            multipage_lookup(&mut Lookup::new())
+        ),
+        Err(Error::Lookup(volume_read::Error::Missing))
+    );
+    let renamed = owner
+        .open_path(
+            id(1),
+            "docs/notes/renamed",
+            Access::ReadOnly,
+            multipage_lookup(&mut Lookup::new()),
+        )
+        .unwrap();
+    let mut payload = [0x23; 601];
+    assert_eq!(
+        owner.read(
+            id(1),
+            renamed,
+            &mut payload,
+            multipage_lookup(&mut Lookup::new()),
+            ReadScratch {
+                inode: &mut [0; WIDTH],
+                sector: &mut [0; WIDTH],
+                limit: NonZeroU32::MIN
+            }
+        ),
+        Ok(600)
+    );
+    assert!(
+        payload[..600]
+            .iter()
+            .enumerate()
+            .all(|(i, &byte)| byte == (i as u8).wrapping_mul(17).wrapping_add(0x42))
+    );
+    assert_eq!(payload[600], 0x23);
+    owner.close(id(1), renamed).unwrap();
+    let spare = owner
+        .open_path(
+            id(1),
+            "docs/notes/spare",
+            Access::ReadOnly,
+            multipage_lookup(&mut Lookup::new()),
+        )
+        .unwrap();
+    assert_eq!(
+        owner.seek(
+            id(1),
+            spare,
+            Seek::End(0),
+            multipage_lookup(&mut Lookup::new())
+        ),
+        Ok(0)
+    );
+    owner.close(id(1), spare).unwrap();
+    let sibling = owner
+        .open_path(
+            id(1),
+            "sibling",
+            Access::ReadOnly,
+            multipage_lookup(&mut Lookup::new()),
+        )
+        .unwrap();
+    let mut guard = [0; 5];
+    assert_eq!(
+        owner.read(
+            id(1),
+            sibling,
+            &mut guard,
+            multipage_lookup(&mut Lookup::new()),
+            ReadScratch {
+                inode: &mut [0; WIDTH],
+                sector: &mut [0; WIDTH],
+                limit: NonZeroU32::MIN
+            }
+        ),
+        Ok(5)
+    );
+    assert_eq!(&guard, b"guard");
+}
+
+#[test]
+fn multipage_nested_rename_budget_and_root_flush_preserve_old_identity() {
+    for (budget, fail_flush) in [(2, false), (8, true)] {
+        let mut disk = multipage_rename_disk();
+        let original = disk.sectors;
+        disk.fail_flush = fail_flush;
+        let mut owner = mount(&mut disk);
+        let initial = owner.checkpoint();
+        owner.register(id(1), OWNER).unwrap();
+        let descriptor = owner
+            .open_path(
+                id(1),
+                NESTED_PATH,
+                Access::ReadOnly,
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        owner
+            .seek(
+                id(1),
+                descriptor,
+                Seek::Absolute(510),
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        let result = rename_nested_with_lookup(
+            &mut owner,
+            id(1),
+            descriptor,
+            "renamed",
+            &[],
+            multipage_lookup(&mut Lookup::new()),
+            budget,
+        );
+        if fail_flush {
+            assert_eq!(
+                result,
+                Err(Error::Namespace(namespace_edit::Error::Publish(
+                    crate::commit::Error::Device {
+                        phase: crate::commit::Phase::RootFlush,
+                        error: "flush refused"
+                    }
+                )))
+            );
+            assert_eq!((owner.device.writes, owner.device.flushes), (4, 1));
+            assert_eq!(&owner.device.sectors[..20], &original[..20]);
+        } else {
+            assert_eq!(
+                result,
+                Err(Error::Namespace(namespace_edit::Error::Inventory(
+                    inventory::Error::Budget
+                )))
+            );
+            assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+            assert_eq!(owner.device.sectors, original);
+        }
+        assert!(owner.requires_recovery());
+        assert_eq!(owner.checkpoint(), initial);
+        let handle = owner.handle(id(1), descriptor).unwrap().2;
+        assert_eq!(
+            (handle.name(), handle.inode, handle.access, handle.cursor),
+            (NESTED_PATH, id(4), Access::ReadOnly, 510)
+        );
+        assert_eq!(
+            rename_nested_with_lookup(
+                &mut owner,
+                id(1),
+                descriptor,
+                "again",
+                &[],
+                multipage_lookup(&mut Lookup::new()),
+                8
+            ),
+            Err(Error::RecoveryRequired)
+        );
+        owner.remove(id(1)).unwrap();
+        assert_eq!(
+            crate::recover(&mut disk, &mut [0; WIDTH])
+                .unwrap()
+                .checkpoint,
+            initial
+        );
+    }
+}
+
+#[test]
+fn multipage_nested_rename_short_stage_never_changes_live_handle() {
+    let mut disk = ShortDisk(multipage_rename_disk());
+    let original = disk.0.sectors;
+    let mut owner = mount(&mut disk);
+    let initial = owner.checkpoint();
+    owner.register(id(1), OWNER).unwrap();
+    let descriptor = owner
+        .open_path(
+            id(1),
+            NESTED_PATH,
+            Access::ReadOnly,
+            multipage_lookup(&mut Lookup::new()),
+        )
+        .unwrap();
+    assert_eq!(
+        rename_nested_with_lookup(
+            &mut owner,
+            id(1),
+            descriptor,
+            "renamed",
+            &[],
+            multipage_lookup(&mut Lookup::new()),
+            8
+        ),
+        Err(Error::Namespace(
+            namespace_edit::Error::UncertainShortWrite {
+                lba: 20,
+                actual: WIDTH - 1
+            }
+        ))
+    );
+    assert!(owner.requires_recovery());
+    assert_eq!(owner.checkpoint(), initial);
+    assert_eq!(
+        owner.handle(id(1), descriptor).unwrap().2.name(),
+        NESTED_PATH
+    );
+    assert_eq!((owner.device.0.writes, owner.device.0.flushes), (1, 0));
+    assert_eq!(&owner.device.0.sectors[..20], &original[..20]);
+    owner.remove(id(1)).unwrap();
+    assert_eq!(
+        crate::recover(&mut disk, &mut [0; WIDTH])
+            .unwrap()
+            .checkpoint,
+        initial
+    );
 }
 
 #[test]
