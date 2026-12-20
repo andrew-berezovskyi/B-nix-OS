@@ -43,11 +43,14 @@ fn descriptors_and_cursors_belong_to_one_process_table() {
 fn a_full_or_empty_table_preserves_handle_ownership() {
     let mut empty = Descriptors::<Bytes, 0>::new();
     assert_eq!(empty.insert(Bytes(b"a")), Err(Bytes(b"a")));
+    assert_eq!(empty.open_count(), 0);
     let mut table = Descriptors::<Bytes, 1>::new();
     let key = table.insert(Bytes(b"a")).unwrap();
     assert_eq!(table.insert(Bytes(b"b")), Err(Bytes(b"b")));
+    assert_eq!(table.open_count(), 1);
     assert_eq!(table.close(key), Some(Bytes(b"a")));
     assert_eq!(table.close(key), None);
+    assert_eq!(table.open_count(), 0);
     assert_eq!(table.close(usize::MAX), None);
     assert_eq!(table.insert(Bytes(b"b")), Ok(key));
     assert_eq!(table.seek(key, Seek::Current(0)), Ok(0));

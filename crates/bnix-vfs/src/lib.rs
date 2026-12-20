@@ -86,6 +86,11 @@ impl<F, const CAPACITY: usize> Descriptors<F, CAPACITY> {
         }
     }
 
+    /// Count the live descriptor entries without consulting the backend.
+    pub fn open_count(&self) -> usize {
+        self.open.iter().flatten().count()
+    }
+
     pub fn is_full(&self) -> bool {
         self.open.iter().all(Option::is_some)
     }
