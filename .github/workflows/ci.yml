@@ -237,6 +237,7 @@ jobs:
           bash tools/qa/check-lock.sh --ref HEAD
           cargo xtask fetch
           BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-ro-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
+          BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-inventory-ro-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
           BNIX_STORAGE_WRITE_SERVICE_PROFILE=q35-rootfs-rw-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-write-service -- -D warnings
           BNIX_STORAGE_WRITE_SERVICE_PROFILE=q35-rootfs-rename-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-write-service -- -D warnings
           BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-rename-reopen-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
@@ -265,6 +266,7 @@ jobs:
           set -o pipefail
           mkdir -p target/bnix
           cargo xtask test --suite storage-service | tee target/bnix/ordinary-storage.result.txt
+          cargo xtask test --suite storage-inventory-service | tee target/bnix/storage-inventory-service.result.txt
           cargo xtask test --suite storage-lifecycle | tee target/bnix/storage-lifecycle.result.txt
           cargo xtask test --suite storage-write-service | tee target/bnix/storage-native-write.result.txt
           cargo xtask test --suite storage-rename-service | tee target/bnix/storage-native-rename.result.txt
@@ -289,6 +291,11 @@ jobs:
             target/bnix/storage-service/*.result.txt
             target/bnix/ordinary-storage.result.txt
             target/bnix/storage-service/bnix.iso
+            target/bnix/storage-inventory-service/*.log
+            target/bnix/storage-inventory-service/*.result.txt
+            target/bnix/storage-inventory-service/private/bnix.iso
+            target/bnix/storage-inventory-service/disk-*/write-probe.raw
+            target/bnix/storage-inventory-service.result.txt
             target/bnix/storage-lifecycle/*.log
             target/bnix/storage-lifecycle/*.result.txt
             target/bnix/storage-lifecycle/bnix.iso

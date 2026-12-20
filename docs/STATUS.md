@@ -12,6 +12,8 @@ The resumed scheduler slice adds native ABI 16 for bounded actual BSP scheduler 
 
 The writable mount additionally latches terminal metadata and data transport failures after checkpoint preflight while preserving typed errors and handle retirement. Independent portable tests cover short transfers, backend errors and retryable ordinary refusals. Broader device ownership and native large namespace acceptance remain open.
 
+The separate ordinary read-only inventory profile validates both complete retained trees with 1,000 files and 41 directories on the same disposable 2 MiB image. Actual Ring 3 reads, independent cursors, permission and immutable-operation refusals, exact owner retirement and whole-image equality pass on both CPU models, including separately refused alias and writable device cases. Large ordinary mutable operations and general ownership remain open.
+
 | Milestone | State | Evidence or next check |
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
