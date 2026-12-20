@@ -43,7 +43,7 @@ static CONTROL: [control::Queue; MAX_CPUS] = [const { control::Queue::new() }; M
 const REGISTER_ENTRY: u64 = 1;
 const RETIRE_BOOT: u64 = 2;
 #[cfg(not(feature = "vm-test"))]
-const TIMER_CONTROL: u64 = 3;
+pub(super) const TIMER_CONTROL: u64 = 3;
 #[cfg(not(feature = "vm-test"))]
 const TIMER_WAIT: usize = 250_000_000;
 #[cfg(not(feature = "vm-test"))]
@@ -439,6 +439,7 @@ fn run_boot_control(slot: usize, lapic: u32, root: u64, rsp0: u64) -> bool {
         || queue.claim(foreign, REGISTER_ENTRY)
         || !queue.claim(slot, REGISTER_ENTRY)
         || queue.claim(slot, REGISTER_ENTRY)
+        || !queue.running(slot, REGISTER_ENTRY)
     {
         return false;
     }
@@ -464,6 +465,7 @@ fn run_boot_control(slot: usize, lapic: u32, root: u64, rsp0: u64) -> bool {
         || paging::root() != root
         || !paging::interrupts_disabled()
         || !super::syscall::parked_ap_entry_valid(slot, lapic, rsp0, STACK_BYTES as u64)
+        || !queue.running(slot, RETIRE_BOOT)
     {
         return false;
     }
@@ -495,6 +497,11 @@ pub(super) fn normal_timer_stack_valid(slot: usize, lapic: u32, top: u64, bytes:
         && (guard + PAGE_BYTES as u64..top).contains(&paging::stack_pointer())
         && idtr.base == TIMER_IDT.0.get().addr() as u64
         && idtr.limit == (size_of::<[Gate; 256]>() - 1) as u16
+}
+
+#[cfg(not(feature = "vm-test"))]
+pub(super) fn timer_control_owned(slot: usize, lapic: u32) -> bool {
+    registered_ap(slot, lapic) && CONTROL[slot].running(slot, TIMER_CONTROL)
 }
 
 #[cfg(not(feature = "vm-test"))]
@@ -597,10 +604,13 @@ fn run_timer_control(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64) {
         return;
     }
     let queue = &CONTROL[slot];
+    let foreign = (slot + 1) % MAX_CPUS;
     if resolution != RESOLVE_AVAILABLE
+        || queue.claim(foreign, TIMER_CONTROL)
         || !queue.claim(slot, TIMER_CONTROL)
         || queue.claim(slot, TIMER_CONTROL)
         || queue.claim(slot, RETIRE_BOOT)
+        || !timer_control_owned(slot, lapic)
     {
         super::halt();
     }

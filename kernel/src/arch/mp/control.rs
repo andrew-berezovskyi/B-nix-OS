@@ -67,6 +67,11 @@ impl Queue {
             .is_ok()
     }
 
+    pub(super) fn running(&self, owner: usize, generation: u64) -> bool {
+        Self::state(owner, generation, RUNNING)
+            .is_some_and(|expected| self.0.load(Ordering::Acquire) == expected)
+    }
+
     pub(super) fn retired(&self, owner: usize, generation: u64) -> bool {
         Self::state(owner, generation, RETIRED)
             .is_some_and(|expected| self.0.load(Ordering::Acquire) == expected)
@@ -94,10 +99,14 @@ mod tests {
             (left.join().unwrap(), right.join().unwrap())
         });
         assert_ne!(left, right);
+        assert!(q.running(2, 1));
+        assert!(!q.running(3, 1));
+        assert!(!q.running(2, 2));
         assert!(!q.claim(2, 1));
         assert!(!q.retire(3, 1));
         assert!(q.retire(2, 1));
         assert!(q.retired(2, 1));
+        assert!(!q.running(2, 1));
         assert!(!q.retire(2, 1));
         assert!(!q.publish(3, 2));
         assert!(q.publish(2, 2));

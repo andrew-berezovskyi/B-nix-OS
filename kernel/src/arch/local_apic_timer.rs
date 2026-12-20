@@ -32,7 +32,6 @@ const EMPTY: u8 = 0;
 const ARMED: u8 = 1;
 const DELIVERED: u8 = 2;
 const CLOSED: u8 = 3;
-const GENERATION: u64 = 3;
 
 global_asm!(include_str!("local_apic_timer.S"));
 
@@ -76,7 +75,7 @@ impl Controller {
         let observation = local_apic::observation()?;
         let hardware = local_apic::detect(false).ok()?;
         if slot >= observation.cpus
-            || !mp::registered_ap(slot, id)
+            || !mp::timer_control_owned(slot, id)
             || !paging::interrupts_disabled()
             || hardware.physical() != observation.physical
             || hardware.id() != id
@@ -189,6 +188,12 @@ impl ParkedRegisters {
             && device.read(CURRENT) == 0
     }
 
+    fn all_masked(&self, device: &Controller) -> bool {
+        LVTS[..self.count]
+            .iter()
+            .all(|register| device.read(*register) & MASKED != 0)
+    }
+
     fn restore(&self, device: &Controller) -> bool {
         let parked = self.park(device);
         device.write(DIVIDE, self.divide);
@@ -228,6 +233,7 @@ pub(super) fn run(slot: usize, id: u32, root: u64, stack_top: u64, stack_bytes: 
     if device.read(TPR) != 0xe0
         || device.read(SVR) != svr
         || device.read(DIVIDE) != 3
+        || !saved.all_masked(&device)
         || !device.no_pending()
         || !device.no_in_service()
     {
@@ -242,11 +248,12 @@ pub(super) fn run(slot: usize, id: u32, root: u64, stack_top: u64, stack_bytes: 
     owner.root.store(root, Ordering::Relaxed);
     owner.stack_top.store(stack_top, Ordering::Relaxed);
     owner.stack_bytes.store(stack_bytes, Ordering::Relaxed);
-    owner.generation.store(GENERATION, Ordering::Relaxed);
+    owner.generation.store(mp::TIMER_CONTROL, Ordering::Relaxed);
     owner.phase.store(ARMED, Ordering::Release);
     device.write(TIMER, u32::from(VECTOR));
     device.write(INITIAL, 250_000);
-    let armed = device.read(TIMER) & (MASKED | 0xff | 3 << 17) == u32::from(VECTOR);
+    let armed = device.read(TIMER) & (MASKED | 0xff | 3 << 17) == u32::from(VECTOR)
+        && device.read(INITIAL) == 250_000;
     let arrived = armed
         && (0..POLLS).any(|_| {
             // SAFETY: The immutable private AP IDT is loaded, all other local
@@ -269,6 +276,7 @@ pub(super) fn run(slot: usize, id: u32, root: u64, stack_top: u64, stack_bytes: 
         && device.no_pending()
         && device.no_in_service()
         && paging::root() == root
+        && mp::timer_control_owned(slot, id)
         && paging::interrupts_disabled();
     if !success {
         owner.phase.store(CLOSED, Ordering::Release);
@@ -309,7 +317,7 @@ extern "C" fn bnix_ap_boot_timer_irq(frame: *const HardwareFrame) {
         && end.is_some_and(|end| end <= top)
         && frame.is_aligned();
     let context_valid = on_stack
-        && owner.generation.load(Ordering::Relaxed) == GENERATION
+        && owner.generation.load(Ordering::Relaxed) == mp::TIMER_CONTROL
         && owner.root.load(Ordering::Relaxed) == paging::root()
         && mp::normal_timer_stack_valid(slot, id, top, bytes)
         && paging::interrupts_disabled();
