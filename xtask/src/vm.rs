@@ -153,6 +153,7 @@ pub enum Profile {
     },
     VirtioReplacement(virtio_namespace::replacement::Phase),
     VirtioNamespaceEdit(virtio_namespace::edit::Phase),
+    VirtioWriteAt(virtio_namespace::write_at::Phase),
     ScopedMmio {
         hardened: bool,
     },
@@ -253,6 +254,7 @@ impl Profile {
             Self::VirtioInventory { .. } => "virtio-inventory",
             Self::VirtioReplacement(_) => "virtio-replacement",
             Self::VirtioNamespaceEdit(phase) => phase.operation.directory(),
+            Self::VirtioWriteAt(phase) => phase.operation.directory(),
             Self::ScopedMmio { .. } => "scoped-mmio",
             Self::Display { .. } => "display",
         }
@@ -321,6 +323,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_VIRTIO_INVENTORY_TEST")
         .env_remove("BNIX_VIRTIO_REPLACEMENT_TEST")
         .env_remove("BNIX_VIRTIO_NAMESPACE_EDIT_TEST")
+        .env_remove("BNIX_VIRTIO_WRITE_AT_TEST")
         .env_remove("BNIX_VIRTIO_FILE_TEST")
         .env_remove("BNIX_VFS_TEST")
         .env_remove("BNIX_SCOPED_MMIO_TEST")
@@ -473,6 +476,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if let Profile::VirtioNamespaceEdit(phase) = profile {
         cargo.env("BNIX_VIRTIO_NAMESPACE_EDIT_TEST", phase.name());
+    }
+    if let Profile::VirtioWriteAt(phase) = profile {
+        cargo.env("BNIX_VIRTIO_WRITE_AT_TEST", phase.name());
     }
     if matches!(profile, Profile::ScopedMmio { .. }) {
         cargo.env("BNIX_SCOPED_MMIO_TEST", "1");
@@ -1253,6 +1259,24 @@ pub fn test_virtio_namespace_edit() -> Result {
     Ok(())
 }
 
+pub fn test_virtio_write_at() -> Result {
+    use virtio_namespace::write_at::{Operation, Phase, create_disk};
+    for operation in [Operation::Partial, Operation::Gap] {
+        test_disk_restart(
+            Profile::VirtioWriteAt(Phase {
+                operation,
+                reopen: false,
+            }),
+            Profile::VirtioWriteAt(Phase {
+                operation,
+                reopen: true,
+            }),
+            |output| create_disk(output, operation),
+        )?;
+    }
+    Ok(())
+}
+
 pub fn test_virtio_replacement() -> Result {
     use virtio_namespace::replacement::{Phase, create_disk};
     test_disk_restart(
@@ -1558,6 +1582,7 @@ fn test_case_with_disk(
             | Profile::VirtioInventory { .. }
             | Profile::VirtioReplacement(_)
             | Profile::VirtioNamespaceEdit(_)
+            | Profile::VirtioWriteAt(_)
     ) {
         let reserve = match profile {
             Profile::PciAssign { open: true }
@@ -1573,7 +1598,8 @@ fn test_case_with_disk(
             | Profile::VirtioVolume { .. }
             | Profile::VirtioInventory { .. }
             | Profile::VirtioReplacement(_)
-            | Profile::VirtioNamespaceEdit(_) => ",mem-reserve=1M,pref64-reserve=1M",
+            | Profile::VirtioNamespaceEdit(_)
+            | Profile::VirtioWriteAt(_) => ",mem-reserve=1M,pref64-reserve=1M",
             Profile::PciAssign { open: false } => ",mem-reserve=0,pref64-reserve=0",
             _ => "",
         };
@@ -1649,6 +1675,11 @@ fn test_case_with_disk(
         } else {
             WRITEBACK
         }),
+        Profile::VirtioWriteAt(phase) => Some(if phase.reopen {
+            READONLY_WRITEBACK
+        } else {
+            WRITEBACK
+        }),
         Profile::VirtioReplacement(phase) => Some(if phase.readonly() {
             READONLY_WRITEBACK
         } else {
@@ -1682,6 +1713,7 @@ fn test_case_with_disk(
             | Profile::VirtioInventory { .. }
             | Profile::VirtioReplacement(_)
             | Profile::VirtioNamespaceEdit(_)
+            | Profile::VirtioWriteAt(_)
     ) {
         let endpoint = pci_hotplug::Endpoint::create()?;
         qemu.args(["-qmp", &endpoint.qemu_argument()]);
@@ -1724,6 +1756,7 @@ fn test_case_with_disk(
                     | Profile::VirtioInventory { .. }
                     | Profile::VirtioReplacement(_)
                     | Profile::VirtioNamespaceEdit(_)
+                    | Profile::VirtioWriteAt(_)
             ),
         ) {
             Ok(pci_hotplug::AttachReply::Confirmed) => {}
@@ -2233,6 +2266,9 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     }
     if let Profile::VirtioNamespaceEdit(phase) = profile {
         return virtio_namespace::edit::check(after_ready, &exceptions, phase);
+    }
+    if let Profile::VirtioWriteAt(phase) = profile {
+        return virtio_namespace::write_at::check(after_ready, &exceptions, phase);
     }
     if matches!(profile, Profile::Vfs { .. }) {
         let mut evidence = after_ready
