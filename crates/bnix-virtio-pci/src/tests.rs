@@ -1861,6 +1861,7 @@ fn pci_flush_trace_keeps_completion_timeout_and_device_error_distinct() {
                 begin: 100,
                 end: Some(125),
                 deadline: None,
+                deadline_resampled: false,
                 polls: 2,
                 used_start: 0,
                 used_last,
@@ -1940,6 +1941,7 @@ fn completion_published_at_deadline_observation_is_checked_once() {
         let report = adapter.bus_mut().flush_reports[0];
         assert_eq!(report.polls, 1);
         assert_eq!(report.deadline, Some(1));
+        assert!(report.deadline_resampled);
         assert_eq!(report.timeout, cause);
         assert_eq!(report.result == FlushWaitResult::Timeout, cause.is_some());
         assert!(!adapter.bus_mut().trace.contains(&Access::CopyPayload));

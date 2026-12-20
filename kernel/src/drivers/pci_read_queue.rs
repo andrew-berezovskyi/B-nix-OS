@@ -134,6 +134,7 @@ impl RequestBus for ReadBus<'_> {
     #[cfg(any(feature = "vm-test", feature = "storage-write-service"))]
     fn report_flush_wait(&mut self, trace: FlushWaitTrace) {
         if trace.result == FlushWaitResult::Complete
+            && !trace.deadline_resampled
             && option_env!("BNIX_VIRTIO_TRACE_FLUSH") != Some("1")
         {
             return;
@@ -141,7 +142,7 @@ impl RequestBus for ReadBus<'_> {
         // Emit only after the request has reached a terminal observation.
         // No serial output takes place between notification and the wait.
         crate::arch::serial::line(format_args!(
-            "BNIX_VIRTIO_FLUSH_TIMING begin_tsc={} end_tsc={:?} polls={} used_start={} used_last={:?} status={:?} result={:?} deadline_tsc={:?} timeout={:?}",
+            "BNIX_VIRTIO_FLUSH_TIMING begin_tsc={} end_tsc={:?} polls={} used_start={} used_last={:?} status={:?} result={:?} deadline_tsc={:?} timeout={:?} deadline_resampled={}",
             trace.begin,
             trace.end,
             trace.polls,
@@ -150,7 +151,8 @@ impl RequestBus for ReadBus<'_> {
             trace.status,
             trace.result,
             trace.deadline,
-            trace.timeout
+            trace.timeout,
+            u8::from(trace.deadline_resampled)
         ));
     }
 
