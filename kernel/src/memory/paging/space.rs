@@ -8,7 +8,10 @@ use super::{
     ADDRESS, ENTRIES, Error, FRAME_BYTES, FrameAllocator, PRESENT, Permissions, RO, RW, Tables,
     USER, WRITABLE,
 };
-use crate::arch::{mp, paging};
+use crate::{
+    arch::{mp, paging},
+    memory::frame_access::FrameAccess,
+};
 
 pub(super) const USER_END: u64 = 0x0000_8000_0000_0000;
 const USER_SLOTS: usize = ENTRIES / 2;
@@ -25,7 +28,7 @@ pub(crate) struct AddressSpace<'kernel> {
 impl<'kernel> AddressSpace<'kernel> {
     pub(crate) fn new(
         kernel: &'kernel Tables,
-        frames: &mut FrameAllocator<'_>,
+        frames: &mut impl FrameAccess,
     ) -> Result<Self, Error> {
         Self::require_kernel(kernel)?;
         let root = kernel.new_table(frames)?;
@@ -77,7 +80,7 @@ impl<'kernel> AddressSpace<'kernel> {
         &mut self,
         page: u64,
         permissions: Permissions,
-        frames: &mut FrameAllocator<'_>,
+        frames: &mut impl FrameAccess,
     ) -> Result<(), Error> {
         Self::require_kernel(self.kernel)?;
         let indices = Self::user_indices(page)?;
@@ -96,11 +99,7 @@ impl<'kernel> AddressSpace<'kernel> {
         Ok(())
     }
 
-    pub(crate) fn unmap(
-        &mut self,
-        page: u64,
-        frames: &mut FrameAllocator<'_>,
-    ) -> Result<(), Error> {
+    pub(crate) fn unmap(&mut self, page: u64, frames: &mut impl FrameAccess) -> Result<(), Error> {
         Self::require_kernel(self.kernel)?;
         let indices = Self::user_indices(page)?;
         self.tables.unmap_owned(page, indices, frames)
@@ -228,7 +227,7 @@ impl<'kernel> AddressSpace<'kernel> {
         Ok(result)
     }
 
-    pub(crate) fn destroy(self, frames: &mut FrameAllocator<'_>) {
+    pub(crate) fn destroy(self, frames: &mut impl FrameAccess) {
         Self::require_kernel(self.kernel).expect("destroy inactive process root");
         for slot in 0..USER_SLOTS {
             let entry = self.tables.read(self.tables.root, slot);
@@ -244,7 +243,7 @@ impl<'kernel> AddressSpace<'kernel> {
         frames.free(self.tables.root).expect("owned process root");
     }
 
-    fn reclaim(&self, table: u64, level: usize, frames: &mut FrameAllocator<'_>) {
+    fn reclaim(&self, table: u64, level: usize, frames: &mut impl FrameAccess) {
         for slot in 0..ENTRIES {
             let entry = self.tables.read(table, slot);
             if entry & PRESENT == 0 {

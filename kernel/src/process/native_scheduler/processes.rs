@@ -136,7 +136,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     #[inline(never)]
     pub(in crate::process) fn try_heap(
         init: Task<'kernel>,
-        frames: &mut FrameAllocator<'_>,
+        frames: &mut impl FrameAccess,
     ) -> Result<alloc::vec::Vec<Self>, Error> {
         let mut owner = alloc::vec::Vec::new();
         if owner.try_reserve_exact(1).is_err() {
@@ -178,7 +178,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         &mut self,
         parent: Pid,
         task: Task<'kernel>,
-        frames: &mut FrameAllocator<'_>,
+        frames: &mut impl FrameAccess,
         credentials: Option<Credentials>,
     ) -> Result<Pid, LifecycleError> {
         let admitted = match credentials {
@@ -294,7 +294,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
 
     pub(in crate::process) fn step_with_archive(
         &mut self,
-        frames: &mut FrameAllocator<'_>,
+        frames: &mut impl FrameAccess,
         tables: &'kernel crate::memory::paging::Tables,
         archive: &bnix_initramfs::Archive<'kernel>,
         #[cfg(not(feature = "vm-test"))] trace_yield_successor: bool,
@@ -321,7 +321,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
 
     fn step_inner(
         &mut self,
-        frames: &mut FrameAllocator<'_>,
+        frames: &mut impl FrameAccess,
         images: Option<(
             &'kernel crate::memory::paging::Tables,
             &bnix_initramfs::Archive<'kernel>,
@@ -485,7 +485,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         tables: &'kernel crate::memory::paging::Tables,
         archive: &bnix_initramfs::Archive<'_>,
         request: &crate::process::spawn_input::SpawnInput,
-        frames: &mut FrameAllocator<'_>,
+        frames: &mut impl FrameAccess,
     ) -> i64 {
         use crate::process::{BAD_ARGUMENT, elf};
 
@@ -600,7 +600,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     /// frames. On rejection the caller must fail closed and keep the roots.
     fn drain_live(
         &mut self,
-        frames: &mut FrameAllocator<'_>,
+        frames: &mut impl FrameAccess,
         external: Option<&mut dyn native_files::ExternalService>,
     ) -> Result<(), Error> {
         if crate::arch::mp::native_bsp_slot().is_none() || !paging::interrupts_disabled() {
@@ -685,7 +685,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     pub(in crate::process) fn run_boot(
         &mut self,
         tables: &'kernel crate::memory::paging::Tables,
-        frames: &mut FrameAllocator<'_>,
+        frames: &mut impl FrameAccess,
         archive: &bnix_initramfs::Archive<'kernel>,
         mut external: Option<&mut dyn native_files::ExternalService>,
     ) -> Result<BootReport, Error> {
