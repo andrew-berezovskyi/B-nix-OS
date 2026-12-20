@@ -14,6 +14,8 @@ All three jobs for exact `50559e4` are green. `f181a8c` adds ordinary AP timer d
 
 ## Starting checkpoint
 
+The December 20 ordinary writable source `ded66f7` passed six native QEMU guests and an independent three-guest replay. The first large streaming verification failed after exact on-disk publication at `e2c3af9`. The failure and raw-media oracle are retained, and `7ff54f4` publishes the diagnostic path and mandatory ordinary-write and 32 MiB jobs. See the [exact checkpoint](../checkpoints/2026-12-20.md) for CI and subsequent guest outcomes. Keep the separate range-write cut lane and AP deferred-owner lane until their full matrices and intermittent failures are resolved. Main remains at the original owner-review base.
+
 The coordinator verified the protected `andrew-berezovskyi` account, fetched the stated origin and confirmed that `origin/main` and the active checkout matched at `0d2d8b73ae19566fd664e9be7716a696ce2f4ec2`. The existing main and branding worktrees were preserved. The three specialist branches started from that same baseline.
 
 The archived execution plan SHA-256 is `602305dbc4ab69ed0f9656b97cf494052c7e8a54c35b8ef0e97592f9afc8abef`. [The separate desktop specification](../M5_DESKTOP_SPEC.md) contains Appendix A from its title through its end marker.

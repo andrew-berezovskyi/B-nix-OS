@@ -6,6 +6,8 @@ The December 17 source revision was `26b5bf22dfd66e65903402680325d08eca385226`. 
 
 Portable evidence covers a library or freestanding build. Host evidence covers the CLI or Rust desktop and its fixture adapters. Private QEMU evidence covers a named sample and its guest verdict. Normal-image evidence identifies the exact artifact, input medium and guest verdict. Milestone acceptance requires the corresponding normal-image workflows in the specification.
 
+The restored M4 lane now has a separately authorized ordinary writable file service on the disposable Q35 layout. Existing high-level Files and package adapters still require production namespace mutation, authenticated process credentials, descriptor and volume lifetime across application launches, persistent preferences, and a general device owner. The isolated AP deferred-syscall and streaming-file probes remain independent prerequisites. Reuse their checked interfaces after the exact integrated native acceptance matrix passes and the owner approves main integration.
+
 The final component integration is `94b60a15be4ed357afb19deb66032324fd2bb177`. The [reference inventory](checkpoints/2026-12-17-refs.md) maps the component and archived branch names to their full SHAs. Read the [stabilization checkpoint](checkpoints/2026-12-17.md) for the published branch and CI evidence.
 
 ## Integrated checkpoints and evidence

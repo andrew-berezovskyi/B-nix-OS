@@ -19,6 +19,10 @@ The owner resumed M4 from `fda17bd`; unrelated higher-level features are deferre
 | Native empty directories | Storage | `6b0f737` verified 10 native namespace guests and 80 portable cases; integrated `50559e4`. Ordinary read-only service authorization and lifetime are next. |
 | Ordinary read-only RootFS | Lead / Storage / QA | `f181a8c` passed two independent 12-guest ordinary storage suites, exact raw stock-shell file bytes and whole-image preservation, including all refusal controls. Scoped credentials and one-BSP device ownership remain explicit. Mutable native file service is next. |
 | Native supervision and regression | Lead / QA | One attributable user fault restart verified in both CPU models. Exact `50559e4` independently passed the previously failing nested/extended assembly profiles. |
+| Ordinary writable RootFS | Lead / Storage / QA | `ded66f7` six ordinary QEMU guests plus three independent replays passed bounded write, fresh reopen and read-only device refusal. General namespace operations and device/credential lifetime remain open. |
+| Streaming 32 MiB publication | Lead / QA | Portable streaming and exact raw publication verified. The initial guest failed selected-handle verification read; diagnostic result and strict repeat are recorded in the dated checkpoint. |
+| Range-write interruption | Storage / QA | Separate `4bec779` retains eight passing selected publication-barrier pairs, one failed clock calibration, and 26 unexecuted pairs. Independent source review complete. |
+| K433–K436 AP deferred ownership | Kernel / QA | Separate experimental lane. K433 initial wake timeout remains unclassified; K434 and K435 verified deferred syscall/owned slot proofs. K436 validates overlapping scoped AP ownership, cancellation, finite wake authorization and identity reuse. Ordinary production AP placement remains open. |
 | Firmware and PCI | Lead / Storage | Live MADT matched 1/2/4/8 CPU profiles and ordinary PCI observational inventory at `35e23c1`; no device owner or IRQ routing claim. |
 | Display aperture | Lead | Six isolated display guests and two normal-image boots at `5595c65`; compositor and user ownership remain open. |
 

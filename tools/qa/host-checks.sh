@@ -46,6 +46,9 @@ rustc --edition 2024 --test -D warnings kernel/src/boot/memory_map_policy.rs -o 
 target/memory-map-policy-host-tests
 rustc --edition 2024 --test -D warnings kernel/src/arch/irq_lock.rs -o target/irq-lock-host-tests
 target/irq-lock-host-tests
+rustc --edition 2024 --test -D warnings kernel/src/arch/flush_clock/samples.rs -o target/flush-clock-samples-host-tests
+target/flush-clock-samples-host-tests
+clippy-driver --edition 2024 --test -D warnings kernel/src/arch/flush_clock/samples.rs -o target/flush-clock-samples-linted-tests
 scheduler_dir=$(mktemp -d)
 cp kernel/src/process/scheduler.rs "$scheduler_dir/scheduler.rs"
 cp -R kernel/src/process/scheduler "$scheduler_dir/scheduler"
