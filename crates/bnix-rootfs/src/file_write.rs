@@ -330,12 +330,32 @@ pub fn write_at_streaming_range<D: WritableBlockDevice, S: Source>(
     inventory_budget: u32,
     max_blocks_per_transfer: NonZeroU32,
 ) -> Result<Outcome, StreamError<D::Error, S::Error>> {
-    write_stream(
+    write_at_streaming_range_target(
         device,
         WriteTarget {
             request,
             authorized: None,
         },
+        source,
+        pinned,
+        scratch,
+        inventory_budget,
+        max_blocks_per_transfer,
+    )
+}
+
+pub(crate) fn write_at_streaming_range_target<D: WritableBlockDevice, S: Source>(
+    device: &mut D,
+    target: WriteTarget<'_>,
+    source: &mut S,
+    pinned: &[Extent],
+    scratch: StreamScratch<'_>,
+    inventory_budget: u32,
+    max_blocks_per_transfer: NonZeroU32,
+) -> Result<Outcome, StreamError<D::Error, S::Error>> {
+    write_stream(
+        device,
+        target,
         source,
         pinned,
         scratch,

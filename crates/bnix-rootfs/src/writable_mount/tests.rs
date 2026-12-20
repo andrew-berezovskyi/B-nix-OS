@@ -6582,6 +6582,10 @@ fn assert_released_write_operations(owner: &mut WritableMount<'_, ReleaseDisk<'_
         Err(Error::Released)
     );
     assert_eq!(
+        mounted_range_write(owner, id(1), 0, b"rejected", &[]),
+        Err(Error::Released)
+    );
+    assert_eq!(
         create_name(owner, 1, "new", Creation::File { mode: 0o640 }, &[]),
         Err(Error::Released)
     );
@@ -6721,4 +6725,355 @@ fn writable_recovery_required_release_preserves_original_checkpoint_and_stops_al
             recovery_required: false
         })
     );
+}
+
+fn mounted_range_write<D: WritableBlockDevice>(
+    owner: &mut WritableMount<'_, D, 3, 2>,
+    process: NonZeroU64,
+    descriptor: usize,
+    bytes: &[u8],
+    pins: &[Extent],
+) -> Result<usize, Error<D::Error>> {
+    owner.write_streaming_range_path(
+        process,
+        descriptor,
+        bytes,
+        multipage_lookup(&mut Lookup::new()),
+        file_write::StreamScratch {
+            nodes: &mut [inventory::Node::default(); 8],
+            jobs: &mut [inventory::DirectoryJob::default(); 2],
+            current_claims: &mut [EMPTY; 24],
+            previous_claims: &mut [EMPTY; 24],
+            root: &mut [0; WIDTH],
+            leaf: &mut [0; WIDTH],
+            index: &mut [0; WIDTH],
+            inode: &mut [0; WIDTH],
+            new_index: &mut [0; WIDTH],
+            transfer: &mut [0; WIDTH],
+            stage: &mut [0; 2 * WIDTH],
+        },
+        WriteOptions {
+            pinned: pins,
+            inventory_budget: 8,
+            transfer: NonZeroU32::MIN,
+        },
+    )
+}
+
+#[test]
+fn mounted_fixed_range_cow_preserves_other_data_extent_peer_cursor_and_release() {
+    let activity = core::cell::Cell::new([0; 4]);
+    let mut disk = ReleaseDisk {
+        inner: multipage_nested_disk(),
+        activity: &activity,
+    };
+    let original = disk.inner.sectors;
+    let checkpoint;
+    {
+        let mut owner = mount(&mut disk);
+        let initial = owner.checkpoint();
+        owner.register(id(1), OWNER).unwrap();
+        owner.register(id(2), OWNER).unwrap();
+        owner.register(id(3), GROUP).unwrap();
+        let writer = owner
+            .open_path(
+                id(1),
+                NESTED_PATH,
+                Access::ReadWrite,
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        let peer = owner
+            .open_path(
+                id(2),
+                NESTED_PATH,
+                Access::ReadOnly,
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        assert_eq!(
+            owner.open_path(
+                id(3),
+                NESTED_PATH,
+                Access::ReadWrite,
+                multipage_lookup(&mut Lookup::new())
+            ),
+            Err(Error::Lookup(volume_read::Error::Denied))
+        );
+        let before = activity.get();
+        assert_eq!(
+            mounted_range_write(&mut owner, id(2), peer, b"deny", &[]),
+            Err(Error::Access)
+        );
+        assert_eq!(
+            mounted_range_write(&mut owner, id(3), writer, b"deny", &[]),
+            Err(Error::InvalidDescriptor)
+        );
+        assert_eq!(
+            mounted_range_write(&mut owner, id(9), writer, b"deny", &[]),
+            Err(Error::UnknownProcess)
+        );
+        // The existing healthy check can inspect geometry, but invalid
+        // owner/descriptor/access never submits a block operation.
+        assert_eq!(&activity.get()[1..], &before[1..]);
+
+        owner
+            .seek(
+                id(1),
+                writer,
+                Seek::Absolute(599),
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        assert_eq!(
+            mounted_range_write(&mut owner, id(1), writer, b"no", &[]),
+            Err(Error::Write(file_write::Error::RangeOutsideFile))
+        );
+        assert_eq!(owner.handle(id(1), writer).unwrap().2.cursor, 599);
+        owner
+            .seek(
+                id(1),
+                writer,
+                Seek::Absolute(900),
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        assert_eq!(
+            mounted_range_write(&mut owner, id(1), writer, &[], &[]),
+            Ok(0)
+        );
+        assert_eq!(owner.handle(id(1), writer).unwrap().2.cursor, 900);
+        owner
+            .seek(
+                id(1),
+                writer,
+                Seek::Absolute(75),
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        owner
+            .seek(
+                id(2),
+                peer,
+                Seek::Absolute(70),
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        assert_eq!(
+            mounted_range_write(
+                &mut owner,
+                id(1),
+                writer,
+                b"RANGE",
+                &[extent(5, 6), extent(19, 40)]
+            ),
+            Err(Error::Write(file_write::Error::Full))
+        );
+        assert_eq!(owner.checkpoint(), initial);
+        assert!(!owner.requires_recovery());
+        assert_eq!(
+            (owner.device.inner.writes, owner.device.inner.flushes),
+            (0, 0)
+        );
+        assert_eq!(owner.device.inner.sectors, original);
+
+        assert_eq!(
+            mounted_range_write(&mut owner, id(1), writer, b"RANGE", &[]),
+            Ok(5)
+        );
+        checkpoint = owner.checkpoint();
+        assert_eq!((checkpoint.generation, checkpoint.root_lba), (id(9), 22));
+        assert_eq!(
+            (owner.device.inner.writes, owner.device.inner.flushes),
+            (5, 2)
+        );
+        assert_eq!(owner.handle(id(1), writer).unwrap().2.cursor, 80);
+        assert_eq!(owner.handle(id(2), peer).unwrap().2.cursor, 70);
+        assert_eq!(&owner.device.inner.sectors[1..19], &original[1..19]);
+        assert_eq!(&owner.device.inner.sectors[23..], &original[23..]);
+        let replacement =
+            inode::Inode::parse(owner.geometry, 20, &owner.device.inner.sectors[20]).unwrap();
+        assert_eq!(replacement.metadata().len_bytes, 600);
+        assert!(replacement.extents().eq([extent(19, 20), extent(12, 13)]));
+        let mut observed = [0; 10];
+        assert_eq!(
+            owner.read(
+                id(2),
+                peer,
+                &mut observed,
+                multipage_lookup(&mut Lookup::new()),
+                ReadScratch {
+                    inode: &mut [0; WIDTH],
+                    sector: &mut [0; WIDTH],
+                    limit: NonZeroU32::MIN
+                }
+            ),
+            Ok(10)
+        );
+        assert!(
+            observed[..5]
+                .iter()
+                .enumerate()
+                .all(|(i, &byte)| byte == (70_u8 + i as u8).wrapping_mul(17).wrapping_add(0x42))
+        );
+        assert_eq!(&observed[5..], b"RANGE");
+        assert_eq!(
+            owner.finish_release(),
+            Err(ReleaseError::Busy(OwnershipSummary {
+                registered_processes: 3,
+                open_descriptors: 2,
+            }))
+        );
+        let before_release = activity.get();
+        owner.close(id(1), writer).unwrap();
+        owner.remove(id(1)).unwrap();
+        owner.remove(id(2)).unwrap();
+        owner.remove(id(3)).unwrap();
+        let released = ReleaseEvidence {
+            last_verified_checkpoint: checkpoint,
+            recovery_required: false,
+        };
+        assert_eq!(owner.finish_release(), Ok(released));
+        assert_eq!(owner.finish_release(), Ok(released));
+        assert_eq!(
+            mounted_range_write(&mut owner, id(1), writer, b"deny", &[]),
+            Err(Error::Released)
+        );
+        assert_eq!(activity.get(), before_release);
+    }
+    let recovered = crate::recover(&mut disk, &mut [0; WIDTH]).unwrap();
+    assert_eq!(recovered.checkpoint, checkpoint);
+    assert_eq!(recovered.other.unwrap().generation, id(8));
+    let mut fresh = mount(&mut disk);
+    fresh.register(id(1), OWNER).unwrap();
+    let descriptor = fresh
+        .open_path(
+            id(1),
+            NESTED_PATH,
+            Access::ReadOnly,
+            multipage_lookup(&mut Lookup::new()),
+        )
+        .unwrap();
+    let mut payload = [0x23; 601];
+    assert_eq!(
+        fresh.read(
+            id(1),
+            descriptor,
+            &mut payload,
+            multipage_lookup(&mut Lookup::new()),
+            ReadScratch {
+                inode: &mut [0; WIDTH],
+                sector: &mut [0; WIDTH],
+                limit: NonZeroU32::MIN
+            }
+        ),
+        Ok(600)
+    );
+    assert!(payload[..600].iter().enumerate().all(|(i, &actual)| actual
+        == if (75..80).contains(&i) {
+            b"RANGE"[i - 75]
+        } else {
+            (i as u8).wrapping_mul(17).wrapping_add(0x42)
+        }));
+    assert_eq!(payload[600], 0x23);
+}
+
+#[test]
+fn mounted_fixed_range_failure_poison_keeps_cursor_and_release_blocks_all_backend_activity() {
+    let activity = core::cell::Cell::new([0; 4]);
+    let mut disk = ReleaseDisk {
+        inner: multipage_nested_disk(),
+        activity: &activity,
+    };
+    let original = disk.inner.sectors;
+    disk.inner.fail_flush = true;
+    let mut owner = mount(&mut disk);
+    let initial = owner.checkpoint();
+    owner.register(id(1), OWNER).unwrap();
+    let descriptor = owner
+        .open_path(
+            id(1),
+            NESTED_PATH,
+            Access::ReadWrite,
+            multipage_lookup(&mut Lookup::new()),
+        )
+        .unwrap();
+    owner
+        .seek(
+            id(1),
+            descriptor,
+            Seek::Absolute(75),
+            multipage_lookup(&mut Lookup::new()),
+        )
+        .unwrap();
+    assert_eq!(
+        mounted_range_write(&mut owner, id(1), descriptor, b"RANGE", &[]),
+        Err(Error::StreamWrite(file_write::StreamError::AfterStage {
+            completed_data_blocks: 1,
+            error: file_write::Error::Publish(crate::commit::Error::Device {
+                phase: crate::commit::Phase::RootFlush,
+                error: "flush refused",
+            }),
+        }))
+    );
+    assert!(owner.requires_recovery());
+    assert_eq!(owner.checkpoint(), initial);
+    assert_eq!(owner.handle(id(1), descriptor).unwrap().2.cursor, 75);
+    assert_eq!(
+        (owner.device.inner.writes, owner.device.inner.flushes),
+        (4, 1)
+    );
+    assert_eq!(&owner.device.inner.sectors[..19], &original[..19]);
+    let before_release = activity.get();
+    assert_eq!(
+        mounted_range_write(&mut owner, id(1), descriptor, b"again", &[]),
+        Err(Error::RecoveryRequired)
+    );
+    assert_eq!(
+        owner.finish_release(),
+        Err(ReleaseError::Busy(OwnershipSummary {
+            registered_processes: 1,
+            open_descriptors: 1,
+        }))
+    );
+    owner.remove(id(1)).unwrap();
+    let released = ReleaseEvidence {
+        last_verified_checkpoint: initial,
+        recovery_required: true,
+    };
+    assert_eq!(owner.finish_release(), Ok(released));
+    assert_eq!(owner.finish_release(), Ok(released));
+    assert_eq!(
+        mounted_range_write(&mut owner, id(1), descriptor, b"deny", &[]),
+        Err(Error::Released)
+    );
+    assert_eq!(activity.get(), before_release);
+    assert_eq!(
+        crate::recover(&mut disk, &mut [0; WIDTH])
+            .unwrap()
+            .checkpoint,
+        initial
+    );
+}
+
+#[test]
+fn mounted_fixed_range_rejects_substituted_complete_checkpoint_before_staging() {
+    let mut disk = disk(0o640);
+    let mut owner = mount(&mut disk);
+    let initial = owner.checkpoint();
+    owner.register(id(1), OWNER).unwrap();
+    let descriptor = owner
+        .open(id(1), "report", Access::ReadWrite, Lookup::new().scratch())
+        .unwrap();
+    replace_same_generation_checkpoint(&mut owner);
+    let substituted = owner.device.sectors;
+    assert_eq!(
+        mounted_range_write(&mut owner, id(1), descriptor, b"stale", &[]),
+        Err(Error::Stale)
+    );
+    assert!(owner.requires_recovery());
+    assert_eq!(owner.checkpoint(), initial);
+    assert_eq!(owner.handle(id(1), descriptor).unwrap().2.cursor, 0);
+    assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+    assert_eq!(owner.device.sectors, substituted);
 }
