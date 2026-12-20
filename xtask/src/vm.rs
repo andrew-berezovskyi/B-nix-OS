@@ -56,6 +56,8 @@ pub enum Profile {
     StorageNestedCreateReopenService,
     StorageNativeNestedService,
     StorageNativeNestedReopenService,
+    StorageNativeNestedDirectoryService,
+    StorageNativeNestedDirectoryReopenService,
     Boot,
     Fault(&'static str, u8),
     Memory,
@@ -244,6 +246,10 @@ impl Profile {
             Self::StorageNestedCreateReopenService => "storage-nested-create-reopen-service",
             Self::StorageNativeNestedService => "storage-native-nested-service",
             Self::StorageNativeNestedReopenService => "storage-native-nested-reopen-service",
+            Self::StorageNativeNestedDirectoryService => "storage-native-nested-dir-service",
+            Self::StorageNativeNestedDirectoryReopenService => {
+                "storage-native-nested-dir-reopen-service"
+            }
             Self::Boot => "boot",
             Self::Fault(name, _) => name,
             Self::Memory => "memory",
@@ -422,6 +428,8 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             | Profile::StorageNestedCreateReopenService
             | Profile::StorageNativeNestedService
             | Profile::StorageNativeNestedReopenService
+            | Profile::StorageNativeNestedDirectoryService
+            | Profile::StorageNativeNestedDirectoryReopenService
     ) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
     } else {
@@ -533,6 +541,16 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             "bnix-kernel/storage-write-service",
             "BNIX_STORAGE_WRITE_SERVICE_PROFILE",
             "q35-rootfs-native-nested-v1",
+        )),
+        Profile::StorageNativeNestedDirectoryService => Some((
+            "bnix-kernel/storage-write-service",
+            "BNIX_STORAGE_WRITE_SERVICE_PROFILE",
+            "q35-rootfs-native-nested-dir-v1",
+        )),
+        Profile::StorageNativeNestedDirectoryReopenService => Some((
+            "bnix-kernel/storage-service",
+            "BNIX_STORAGE_SERVICE_PROFILE",
+            "q35-rootfs-native-nested-dir-reopen-v1",
         )),
         Profile::StorageNativeNestedReopenService => Some((
             "bnix-kernel/storage-service",
@@ -899,7 +917,7 @@ fn image_with_archive_mode(
 
 pub fn run_kernel(memory: u32, cpus: u8) -> Result {
     if !(128..=8192).contains(&memory) || !(1..=8).contains(&cpus) {
-        return Err("QEMU run accepts 128–8192 MiB and 1–8 vCPUs".into());
+        return Err("QEMU run accepts 128вЂ“8192 MiB and 1вЂ“8 vCPUs".into());
     }
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();

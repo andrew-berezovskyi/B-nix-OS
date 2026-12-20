@@ -36,6 +36,7 @@ pub(crate) enum ReadProfile {
     NestedReopen,
     NestedCreateReopen,
     NestedGeneralReopen,
+    NestedDirectoryReopen,
 }
 
 #[cfg(feature = "storage-write-service")]
@@ -51,6 +52,7 @@ pub(crate) enum WriteProfile {
     Nested,
     NestedCreate,
     NestedGeneral,
+    NestedDirectory,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

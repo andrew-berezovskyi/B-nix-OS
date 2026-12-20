@@ -18,6 +18,14 @@ const LAST: u64 = 2047;
 const TAG: u8 = 0x3b;
 const CREATE_TAG: u8 = 0x3c;
 const GENERAL_TAG: u8 = 0x3d;
+const DIRECTORY_TAG: u8 = 0x3e;
+pub(crate) const DIRECTORY_INITIAL_SHA256: &str =
+    "45976babc60f96f132eac8d8bf04575c3c456c101d798daf3a2ef1446e9f998c";
+pub(crate) const DIRECTORY_PUBLISHED_SHA256: &str =
+    "3641d1a855f243827393a5a20982172ae5ab035f34b7161535d03c4d8fdf51fd";
+#[cfg(test)]
+const DIRECTORY_INTERMEDIATE_SHA256: &str =
+    "50e7d9620d977051bc8e83665425c2db7fce3a20d66f4aac97ee456812af7c31";
 pub(crate) const GENERAL_INITIAL_SHA256: &str =
     "d2d4eacc1b48e50c995896a1b93289e70f156585402233968726c5d4cc5331e3";
 pub(crate) const GENERAL_PUBLISHED_SHA256: &str =
@@ -367,4 +375,101 @@ fn general_oracle_matches_independent_exact_image_hashes() {
 #[test]
 fn general_rename_oracle_matches_independent_exact_image_hashes() {
     assert_general_hashes(general_rename_images().unwrap(), GENERAL_RENAME_SHA256);
+}
+
+fn directory_images() -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let g = geometry(LAST);
+    let original = initial_image(g, DIRECTORY_TAG)?;
+    let mut created = original.clone();
+    child::encode(
+        g,
+        17,
+        child::Metadata {
+            directory: directory_identity(CREATED, 0o750),
+            parent: id(3),
+        },
+        &[],
+        sector(&mut created, 17),
+    )
+    .map_err(|error| format!("nested directory descriptor: {error:?}"))?;
+    leaf(
+        &mut created,
+        15,
+        3,
+        &[
+            record("folder", CREATED, Kind::Directory),
+            record("report", 4, Kind::File),
+        ],
+    )?;
+    child_descriptor(&mut created, g, 16, directory_identity(3, 0o700), 2, 15)?;
+    inode_index::encode(
+        g,
+        18,
+        &[
+            reference(2, 6),
+            reference(3, 16),
+            reference(4, 10),
+            reference(5, 13),
+            reference(CREATED, 17),
+        ],
+        sector(&mut created, 18),
+    )
+    .map_err(|error| format!("nested directory mkdir index: {error:?}"))?;
+    root(&mut created, g, 19, 18)?;
+    checkpoint(&mut created, g, guid(DIRECTORY_TAG, 3), 0, 13, 19)?;
+    let mut removed = created.clone();
+    leaf(&mut removed, 20, 3, &[record("report", 4, Kind::File)])?;
+    child_descriptor(&mut removed, g, 21, directory_identity(3, 0o700), 2, 20)?;
+    inode_index::encode(
+        g,
+        22,
+        &[
+            reference(2, 6),
+            reference(3, 21),
+            reference(4, 10),
+            reference(5, 13),
+        ],
+        sector(&mut removed, 22),
+    )
+    .map_err(|error| format!("nested directory rmdir index: {error:?}"))?;
+    root(&mut removed, g, 23, 22)?;
+    checkpoint(&mut removed, g, guid(DIRECTORY_TAG, 3), 1, 14, 23)?;
+    Ok((original, created, removed))
+}
+
+pub(crate) fn create_directory_disk(output: &Path, refusal: bool) -> Result<Disk> {
+    let (original, _, removed) = directory_images()?;
+    let expected = if refusal { original.clone() } else { removed };
+    Disk::create_with_images(output, &original, expected)
+}
+
+#[cfg(test)]
+#[test]
+fn directory_oracle_matches_independent_exact_image_hashes() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let (original, intermediate, published) = directory_images().unwrap();
+    for (image, expected) in [
+        (&original, DIRECTORY_INITIAL_SHA256),
+        (&intermediate, DIRECTORY_INTERMEDIATE_SHA256),
+        (&published, DIRECTORY_PUBLISHED_SHA256),
+    ] {
+        let mut child = Command::new("sha256sum")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(image).unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(
+            String::from_utf8(result.stdout)
+                .unwrap()
+                .split_whitespace()
+                .next(),
+            Some(expected)
+        );
+    }
 }

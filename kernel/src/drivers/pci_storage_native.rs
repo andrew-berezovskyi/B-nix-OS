@@ -28,6 +28,7 @@ pub(super) enum Scope {
     Nested,
     NestedCreate,
     NestedGeneral,
+    NestedDirectory,
 }
 
 impl Scope {
@@ -37,6 +38,7 @@ impl Scope {
             Self::Nested => 0x3b,
             Self::NestedCreate => 0x3c,
             Self::NestedGeneral => 0x3d,
+            Self::NestedDirectory => 0x3e,
         };
         [
             kind, 0, tag, 0xb4, 0x69, 0x6e, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1,
@@ -54,7 +56,7 @@ impl Scope {
     pub(super) const fn budget(self) -> u32 {
         match self {
             Self::General => 2,
-            Self::Nested | Self::NestedCreate | Self::NestedGeneral => 4,
+            Self::Nested | Self::NestedCreate | Self::NestedGeneral | Self::NestedDirectory => 4,
         }
     }
 }
@@ -124,6 +126,14 @@ impl Inventory {
             }
             storage_nested::verify_general_tree(device, leaf, index)?;
         }
+        if scope == Scope::NestedDirectory {
+            let directories = if current.generation.get() == 13 { 4 } else { 3 };
+            if summary.directories != directories || summary.files != 2 || summary.file_bytes != 605
+            {
+                return Err("nested-directory-summary");
+            }
+            storage_nested::verify_directory_tree(device, current)?;
+        }
         Ok(summary)
     }
 }
@@ -173,6 +183,10 @@ pub(super) fn snapshot(
     };
     if current.volume != scope.guid(3) || previous.volume != scope.guid(3) {
         return Err("native-checkpoint-identity");
+    }
+    if scope == Scope::NestedDirectory {
+        storage_nested::verify_directory_snapshot(device, snapshot)?;
+        return Ok(snapshot);
     }
     if scope.fixed_nested() {
         storage_nested::verify(device, scope, snapshot)?;

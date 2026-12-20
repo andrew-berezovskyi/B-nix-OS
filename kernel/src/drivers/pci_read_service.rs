@@ -120,6 +120,7 @@ pub(super) fn mount_and_read<T>(
         ReadProfile::NestedReopen => Some(Scope::Nested),
         ReadProfile::NestedCreateReopen => Some(Scope::NestedCreate),
         ReadProfile::NestedGeneralReopen => Some(Scope::NestedGeneral),
+        ReadProfile::NestedDirectoryReopen => Some(Scope::NestedDirectory),
         _ => None,
     };
     let identity = |kind| scope.map_or_else(|| guid(kind), |scope| scope.guid(kind));
@@ -167,7 +168,8 @@ pub(super) fn mount_and_read<T>(
         ReadProfile::NativeReopen
         | ReadProfile::NestedReopen
         | ReadProfile::NestedCreateReopen
-        | ReadProfile::NestedGeneralReopen => {
+        | ReadProfile::NestedGeneralReopen
+        | ReadProfile::NestedDirectoryReopen => {
             return Err("native-profile-dispatch");
         }
     };
@@ -521,7 +523,9 @@ fn mount_native<T, D: BlockDevice>(
     ) -> Result<T, &'static str>,
 ) -> Result<(T, Option<storage_native::Evidence>), &'static str> {
     let state = storage_native::snapshot(device, scope)?;
-    if state.current.generation.get() < 13 {
+    if state.current.generation.get() < 13
+        || (scope == Scope::NestedDirectory && state.current.generation.get() != 14)
+    {
         return Err("native-reopen-generation");
     }
     let mut inventory = Inventory::new()?;

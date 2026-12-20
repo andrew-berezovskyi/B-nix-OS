@@ -571,6 +571,55 @@ fn exercise_nested_creation_refusal() -> bool {
         && remove(NESTED_CREATED, file_remove::UNLINK) == -30
 }
 
+const NESTED_FOLDER: &str = "/mnt/rootfs/docs/notes/folder";
+
+fn nested_report_preserved() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let mut buffer = [0; 256];
+    if open(NESTED) != first as i64 {
+        return false;
+    }
+    for offset in [0, 256, 512] {
+        let count = core::cmp::min(256, 600 - offset);
+        if read(first, &mut buffer[..count]) != count as i64
+            || !payload_matches(&buffer[..count], offset)
+        {
+            return false;
+        }
+    }
+    read(first, &mut buffer) == 0 && close(first) == 0 && sibling_preserved()
+}
+
+fn exercise_nested_directory() -> bool {
+    let flags = file_create::DIRECTORY | 0o750;
+    open(NESTED_FOLDER) == -2
+        && open_access(NESTED, file_access::READ_WRITE) == -95
+        && create(NESTED_FOLDER, 0o640) == -95
+        && create(NESTED_FOLDER, file_create::DIRECTORY | 0o700) == -95
+        && create("/mnt/rootfs/docs/folder", flags) == -95
+        && remove(NESTED_FOLDER, file_remove::RMDIR) == -95
+        && create(NESTED_FOLDER, flags) == 0
+        && open(NESTED_FOLDER) == -21
+        && open("/mnt/rootfs/docs/notes/folder/missing") == -2
+        && create(NESTED_FOLDER, flags) == -95
+        && remove(NESTED_FOLDER, file_remove::UNLINK) == -95
+        && remove("/mnt/rootfs/docs/notes", file_remove::RMDIR) == -95
+        && remove(NESTED_FOLDER, file_remove::RMDIR) == 0
+        && open(NESTED_FOLDER) == -2
+        && open("/mnt/rootfs/docs/notes/folder/missing") == -2
+        && remove(NESTED_FOLDER, file_remove::RMDIR) == -95
+        && create(NESTED_FOLDER, flags) == -95
+        && nested_report_preserved()
+}
+
+fn exercise_nested_directory_refusal() -> bool {
+    open(NESTED_FOLDER) == -2
+        && open("/mnt/rootfs/docs/notes/folder/missing") == -2
+        && create(NESTED_FOLDER, file_create::DIRECTORY | 0o750) == -30
+        && remove(NESTED_FOLDER, file_remove::RMDIR) == -30
+        && nested_report_preserved()
+}
+
 fn exercise_nested_general() -> bool {
     let first = FIRST_FILE_DESCRIPTOR;
     open_access(SIBLING, file_access::READ_WRITE) == -95
@@ -689,6 +738,23 @@ pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
         return Ok(Some(0));
     }
     match line {
+        b"rw-nested-dir" | b"rw-nested-dir-refused" => {
+            let writable = line == b"rw-nested-dir";
+            if !(if writable {
+                exercise_nested_directory()
+            } else {
+                exercise_nested_directory_refusal()
+            }) {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(if writable {
+                b"storage-rw-nested-dir-ok\n"
+            } else {
+                b"storage-rw-nested-dir-refused-ok\n"
+            })?;
+            Ok(Some(0))
+        }
         b"rw-nested-general-rename" | b"rw-nested-general-rename-refused" => {
             let writable = line == b"rw-nested-general-rename";
             if !(if writable {
