@@ -22,6 +22,8 @@ The subsequent cooperative-yield source `b381ba2` verifies ABI 17 and actual rea
 
 Native full-volume workload `958042c` independently passed all six ordinary QEMU cases and four lifecycle controls, including real ENOSPC for file write and create, independent unchanged descriptor offsets, no mutation or FLUSH, exact immutable reopen and inactive transport teardown. Both fresh disk pairs retain the independent fixed SHA-256. The CI ordinary-storage job now requires that suite with direct-file traces and disposable image artifacts. This establishes full-disk handling in the existing enrolled 1,984-block ordinary volume, while generalized volume ownership, larger mutable inventories and integrated interruption behavior remain pending.
 
+The exact combined `3239545` candidate passed 970 Rust tests, 16 Python tests and 36 targeted ordinary QEMU cases. Subsequent portable partial fixed-range COW `8cfaa2a` and registered mounted adapter `9df5894` established bounded touched-sector replacement and last-verified recovery semantics in 177 combined RootFS host tests, and `c45d7d8` adds explicit release of drained logical volume owners. Exact `70946d9` passed 192 combined allocator/RootFS/VFS checks. The separately verified ordinary page-table batch caller `302d1be` passed all 21 existing focused QEMU guests. The native volume callback and fixed-range ordinary workload remain distinct candidate integration tasks; neither generalized persistent VFS nor ordinary production multicore acceptance has been established.
+
 | Milestone | State | Evidence or next check |
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
