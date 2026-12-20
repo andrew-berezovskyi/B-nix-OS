@@ -231,6 +231,9 @@ fn published_sector(
     lba: u64,
     output: &mut [u8; BYTES],
 ) -> Result<(), &'static str> {
+    if scope == Scope::NestedFixedRange {
+        return fixed_range_sector(geometry, lba, output);
+    }
     if lba == 0 {
         return checkpoint(geometry, scope, 13, 19, 18, output);
     }
@@ -324,7 +327,10 @@ fn published_sector(
             .map_err(|_| "nested-create-index-encoding"),
             _ => Err("nested-create-publication-lba"),
         },
-        Scope::General | Scope::NestedGeneral | Scope::NestedDirectory => Err("nested-scope"),
+        Scope::General
+        | Scope::NestedGeneral
+        | Scope::NestedDirectory
+        | Scope::NestedFixedRange => Err("nested-scope"),
     }
 }
 
@@ -424,7 +430,8 @@ pub(super) fn verify(
         state.previous.root_lba,
     ) {
         (1, 12, 3, 7, 2) => false,
-        (0, 13, 19, 12, 3) => true,
+        (0, 13, 18, 12, 3) if scope == Scope::NestedFixedRange => true,
+        (0, 13, 19, 12, 3) if scope != Scope::NestedFixedRange => true,
         _ => return Err("nested-checkpoint-identity"),
     };
     let geometry = device.geometry();
@@ -434,7 +441,12 @@ pub(super) fn verify(
         verify_sector(device, lba, &expected)?;
     }
     if published {
-        for lba in [15, 16, 17, 18, 19, 0] {
+        let stages: &[u64] = if scope == Scope::NestedFixedRange {
+            &[15, 16, 17, 18, 0]
+        } else {
+            &[15, 16, 17, 18, 19, 0]
+        };
+        for &lba in stages {
             published_sector(geometry, scope, lba, &mut expected)?;
             verify_sector(device, lba, &expected)?;
         }
@@ -450,15 +462,16 @@ pub(super) fn authorize_write(
     lba: u64,
     sector: &[u8],
 ) -> Result<(), &'static str> {
+    let order: &[u64] = match scope {
+        Scope::Nested => &[15, 16, 17, 18, 19],
+        Scope::NestedCreate => &[17, 15, 16, 18, 19],
+        Scope::NestedFixedRange => &[15, 16, 17, 18],
+        _ => return Err("nested-scope"),
+    };
+    let stage_count = order.len() as u64;
     let expected = match (counts.writes, counts.flushes, counts.commits) {
-        (writes @ 0..=4, 0, 0) => match scope {
-            Scope::Nested => 15 + writes,
-            Scope::NestedCreate => [17, 15, 16, 18, 19][writes as usize],
-            Scope::General | Scope::NestedGeneral | Scope::NestedDirectory => {
-                return Err("nested-scope");
-            }
-        },
-        (5, 1, 0) => 0,
+        (writes, 0, 0) if writes < stage_count => order[writes as usize],
+        (writes, 1, 0) if writes == stage_count => 0,
         _ => return Err("nested-write-order"),
     };
     if lba != expected {
@@ -473,9 +486,11 @@ pub(super) fn authorize_write(
 }
 
 #[cfg(feature = "storage-write-service")]
-pub(super) fn authorize_flush(counts: Counts) -> Result<(), &'static str> {
+pub(super) fn authorize_flush(scope: Scope, counts: Counts) -> Result<(), &'static str> {
+    let stage_count = scope.fixed_stage_count().ok_or("nested-scope")?;
     match (counts.writes, counts.flushes, counts.commits) {
-        (5, 0, 0) | (6, 1, 0) => Ok(()),
+        (writes, 0, 0) if writes == stage_count => Ok(()),
+        (writes, 1, 0) if writes == stage_count + 1 => Ok(()),
         _ => Err("nested-flush-order"),
     }
 }
@@ -676,4 +691,73 @@ pub(super) fn authorize_directory_flush(counts: Counts) -> Result<(), &'static s
         (5, 0, 0) | (6, 1, 0) | (10, 2, 1) | (11, 3, 1) => Ok(()),
         _ => Err("nested-directory-flush-order"),
     }
+}
+
+// Exact one-sector fixed-range publication for the separately enrolled
+// immutable predecessor fixture. The shared old logical suffix is not
+// rewritten, and the original data remains reachable in the peer tree.
+fn fixed_range_sector(
+    geometry: Geometry,
+    lba: u64,
+    output: &mut [u8; BYTES],
+) -> Result<(), &'static str> {
+    match lba {
+        15 => {
+            payload(0, false, output);
+            output[75..80].copy_from_slice(b"RANGE");
+            Ok(())
+        }
+        16 => inode::encode(
+            geometry,
+            lba,
+            inode::Metadata {
+                inode: REPORT,
+                len_bytes: 600,
+                uid: OWNER.uid,
+                gid: OWNER.gid,
+                mode: 0o660,
+            },
+            &[extent(15, 16), extent(12, 13)],
+            output,
+        )
+        .map_err(|_| "nested-fixed-range-inode"),
+        17 => index(geometry, lba, 16, output),
+        18 => root(geometry, lba, 17, output),
+        0 => checkpoint(geometry, Scope::NestedFixedRange, 13, 18, 17, output),
+        _ => Err("nested-fixed-range-lba"),
+    }
+}
+
+/// Independently compare the tree bytes before any prospective checkpoint
+/// can be admitted. This does not read a not-yet-published checkpoint slot.
+pub(super) fn verify_fixed_range_tree(
+    device: &mut impl BlockDevice,
+    current: Checkpoint,
+) -> Result<(), &'static str> {
+    let geometry = device.geometry();
+    let (root_lba, index_lba, published) = match current.generation.get() {
+        7 => (2, 5, false),
+        12 => (3, 5, false),
+        13 => (18, 17, true),
+        _ => return Err("nested-fixed-range-generation"),
+    };
+    let mut expected = [0; BYTES];
+    root(geometry, root_lba, index_lba, &mut expected)?;
+    if current.volume != Scope::NestedFixedRange.guid(3)
+        || current.root_lba != root_lba
+        || current.root_checksum != root_checksum(&expected)
+    {
+        return Err("nested-fixed-range-checkpoint");
+    }
+    for lba in 2..=14 {
+        initial_sector(geometry, Scope::NestedFixedRange, lba, &mut expected)?;
+        verify_sector(device, lba, &expected)?;
+    }
+    if published {
+        for lba in 15..=18 {
+            fixed_range_sector(geometry, lba, &mut expected)?;
+            verify_sector(device, lba, &expected)?;
+        }
+    }
+    Ok(())
 }

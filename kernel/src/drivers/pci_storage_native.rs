@@ -29,6 +29,7 @@ pub(super) enum Scope {
     NestedCreate,
     NestedGeneral,
     NestedDirectory,
+    NestedFixedRange,
 }
 
 impl Scope {
@@ -39,6 +40,7 @@ impl Scope {
             Self::NestedCreate => 0x3c,
             Self::NestedGeneral => 0x3d,
             Self::NestedDirectory => 0x3e,
+            Self::NestedFixedRange => 0x40,
         };
         [
             kind, 0, tag, 0xb4, 0x69, 0x6e, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1,
@@ -50,13 +52,25 @@ impl Scope {
     }
 
     pub(super) const fn fixed_nested(self) -> bool {
-        matches!(self, Self::Nested | Self::NestedCreate)
+        self.fixed_stage_count().is_some()
+    }
+
+    pub(super) const fn fixed_stage_count(self) -> Option<u64> {
+        match self {
+            Self::Nested | Self::NestedCreate => Some(5),
+            Self::NestedFixedRange => Some(4),
+            _ => None,
+        }
     }
 
     pub(super) const fn budget(self) -> u32 {
         match self {
             Self::General => 2,
-            Self::Nested | Self::NestedCreate | Self::NestedGeneral | Self::NestedDirectory => 4,
+            Self::Nested
+            | Self::NestedCreate
+            | Self::NestedGeneral
+            | Self::NestedDirectory
+            | Self::NestedFixedRange => 4,
         }
     }
 }
@@ -135,6 +149,14 @@ impl Inventory {
                 return Err("native-nested-directory-shape");
             }
             storage_nested::verify_general_tree(device, leaf, index)?;
+        }
+        if scope == Scope::NestedFixedRange {
+            if summary.directories != 3 || summary.files != 2 || summary.file_bytes != 605 {
+                return Err("nested-fixed-range-summary");
+            }
+            // On the prospective scan this proves the exact staged data
+            // and all retained bytes before the checkpoint slot is written.
+            storage_nested::verify_fixed_range_tree(device, current)?;
         }
         if scope == Scope::NestedDirectory {
             let directories = if current.generation.get() == 13 { 4 } else { 3 };

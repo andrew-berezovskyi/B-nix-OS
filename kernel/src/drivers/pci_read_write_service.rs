@@ -886,7 +886,8 @@ impl NativeAuthority {
 
     fn flush(&mut self, disk: &mut WritableDisk<'_, '_>) -> Result<(), DeviceError> {
         if self.scope.fixed_nested() {
-            storage_nested::authorize_flush(self.guard.counts()).map_err(ReadError::Bus)?;
+            storage_nested::authorize_flush(self.scope, self.guard.counts())
+                .map_err(ReadError::Bus)?;
         }
         if self.scope == Scope::NestedDirectory {
             storage_nested::authorize_directory_flush(self.guard.counts())
@@ -917,10 +918,10 @@ impl NativeAuthority {
             .guard
             .finish()
             .map_err(|_| "native-publication-incomplete")?;
-        if self.scope.fixed_nested()
+        if let Some(stage_count) = self.scope.fixed_stage_count()
             && counts
                 != (Counts {
-                    writes: 6,
+                    writes: stage_count + 1,
                     flushes: 2,
                     commits: 1,
                 })
