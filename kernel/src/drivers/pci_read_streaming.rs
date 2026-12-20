@@ -269,7 +269,10 @@ fn verify_tree<D: BlockDevice>(
     .map_err(|_| "streaming inode encoding")?;
     exact_sector(device, inode_lba, &sector)
 }
-fn verify<D: BlockDevice>(device: &mut D, published: bool) -> Result<(), &'static str> {
+fn verify<D: BlockDevice>(device: &mut D, published: bool) -> Result<(), &'static str>
+where
+    D::Error: core::fmt::Debug,
+{
     let state = recover(device, &mut [0; BYTES]).map_err(|_| "streaming recovery failed")?;
     let (slot, generation, root, previous_generation, previous_root) = if published {
         (0, 13, ROOT, 12, 3)
@@ -310,7 +313,7 @@ fn verify<D: BlockDevice>(device: &mut D, published: bool) -> Result<(), &'stati
     let mut transfer = [0; BYTES];
     let mut crc = u32::MAX;
     for offset in (0..LENGTH).step_by(CHUNK) {
-        if file::read_at(
+        let result = file::read_at(
             device,
             &old_inode,
             OWNER,
@@ -318,10 +321,11 @@ fn verify<D: BlockDevice>(device: &mut D, published: bool) -> Result<(), &'stati
             &mut chunk,
             &mut transfer,
             READ_BLOCKS,
-        )
-        .ok()
-            != Some(CHUNK)
-        {
+        );
+        if !matches!(result, Ok(CHUNK)) {
+            serial::line(format_args!(
+                "BNIX_STREAMING_READ_FAILURE snapshot=old published={published} offset={offset} result={result:?}"
+            ));
             return Err("streaming old payload read");
         }
         check_chunk(&chunk, offset, false, &mut crc)?;
@@ -356,18 +360,18 @@ fn verify<D: BlockDevice>(device: &mut D, published: bool) -> Result<(), &'stati
     let mut inode_sector = [0; BYTES];
     crc = u32::MAX;
     for offset in (0..LENGTH).step_by(CHUNK) {
-        if volume
-            .read_open(
-                &handle,
-                offset,
-                &mut chunk,
-                &mut inode_sector,
-                &mut transfer,
-                READ_BLOCKS,
-            )
-            .ok()
-            != Some(CHUNK)
-        {
+        let result = volume.read_open(
+            &handle,
+            offset,
+            &mut chunk,
+            &mut inode_sector,
+            &mut transfer,
+            READ_BLOCKS,
+        );
+        if !matches!(result, Ok(CHUNK)) {
+            serial::line(format_args!(
+                "BNIX_STREAMING_READ_FAILURE snapshot=published offset={offset} result={result:?}"
+            ));
             return Err("streaming published payload read");
         }
         check_chunk(&chunk, offset, true, &mut crc)?;
