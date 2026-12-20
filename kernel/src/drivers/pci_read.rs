@@ -101,6 +101,12 @@ mod write;
 pub(crate) use write::probe_hotplug_virtio_write;
 
 #[cfg(feature = "vm-test")]
+#[path = "pci_read_write_at.rs"]
+mod write_at;
+#[cfg(feature = "vm-test")]
+pub(crate) use write_at::probe_hotplug_virtio_write_at;
+
+#[cfg(feature = "vm-test")]
 const LBA: u64 = 7;
 #[cfg(feature = "vm-test")]
 const SECTOR_FIXTURE_BLOCKS: u64 = 4096;
