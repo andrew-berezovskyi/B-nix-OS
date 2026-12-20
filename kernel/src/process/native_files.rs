@@ -1,8 +1,8 @@
 //! Scheduler-owned file requests from native processes.
 
 use bnix_abi::{
-    FIRST_FILE_DESCRIPTOR, MAX_FILE_READ_BYTES, MAX_FILE_WRITE_BYTES, file_access, file_remove,
-    syscall,
+    FIRST_FILE_DESCRIPTOR, MAX_FILE_READ_BYTES, MAX_FILE_WRITE_BYTES, file_access, file_create,
+    file_remove, syscall,
 };
 use bnix_initramfs::Archive;
 use bnix_vfs::{Descriptors, Error as FileError, Seek, initramfs::ArchiveFile};
@@ -46,12 +46,23 @@ pub(super) enum Request {
         path: spawn_input::SpawnInput,
         kind: RemoveKind,
     },
+    Create {
+        path: spawn_input::SpawnInput,
+        kind: CreateKind,
+        mode: u16,
+    },
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum RemoveKind {
     Unlink,
     Rmdir,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CreateKind {
+    File,
+    Directory,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -80,6 +91,19 @@ pub(super) fn capture(space: &AddressSpace<'_>, frame: &Frame) -> Result<Request
         };
         let path = spawn_input::capture(space, frame.rdi, frame.rsi, 0, 0)?;
         return Ok(Request::Remove { path, kind });
+    }
+    if frame.rax == syscall::FILE_CREATE {
+        if frame.rdx & !(file_create::MODE_MASK | file_create::DIRECTORY) != 0 {
+            return Err(BAD_ARGUMENT);
+        }
+        let mode = (frame.rdx & file_create::MODE_MASK) as u16;
+        let kind = if frame.rdx & file_create::DIRECTORY != 0 {
+            CreateKind::Directory
+        } else {
+            CreateKind::File
+        };
+        let path = spawn_input::capture(space, frame.rdi, frame.rsi, 0, 0)?;
+        return Ok(Request::Create { path, kind, mode });
     }
     let slot = frame
         .rdi
@@ -165,6 +189,9 @@ pub(super) trait FileOperations {
         Err(READ_ONLY_FS)
     }
     fn remove_entry(&mut self, _path: &str, _kind: RemoveKind) -> Result<(), i64> {
+        Err(READ_ONLY_FS)
+    }
+    fn create_entry(&mut self, _path: &str, _kind: CreateKind, _mode: u16) -> Result<(), i64> {
         Err(READ_ONLY_FS)
     }
 }
@@ -258,6 +285,9 @@ fn execute(
         Request::Close(slot) => files.close(slot).map(|()| 0),
         Request::Rename { slot, destination } => files.rename(slot, destination.path()).map(|()| 0),
         Request::Remove { path, kind } => files.remove_entry(path.path(), kind).map(|()| 0),
+        Request::Create { path, kind, mode } => {
+            files.create_entry(path.path(), kind, mode).map(|()| 0)
+        }
         Request::Write {
             slot,
             bytes,

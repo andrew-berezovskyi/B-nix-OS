@@ -442,6 +442,7 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
             | bnix_abi::syscall::FILE_WRITE
             | bnix_abi::syscall::FILE_RENAME
             | bnix_abi::syscall::FILE_REMOVE
+            | bnix_abi::syscall::FILE_CREATE
                 if context.preemptible
                     && (cfg!(not(feature = "vm-test"))
                         || option_env!("BNIX_VFS_TEST") == Some("1")

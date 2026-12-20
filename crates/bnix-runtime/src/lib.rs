@@ -159,6 +159,31 @@ fn remove_path(path: &str, kind: u64) -> Result<(), ProcessError> {
     decode_mutation(result)
 }
 
+/// Create an empty regular file with ordinary permission bits.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn create_file(path: &str, mode: u16) -> Result<(), ProcessError> {
+    create_path(path, u64::from(mode))
+}
+
+/// Create an empty directory with ordinary permission bits.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn create_dir(path: &str, mode: u16) -> Result<(), ProcessError> {
+    create_path(path, u64::from(mode) | bnix_abi::file_create::DIRECTORY)
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn create_path(path: &str, flags: u64) -> Result<(), ProcessError> {
+    let result: i64;
+    // SAFETY: The path is borrowed until the kernel captures it. Only the
+    // filesystem owner allocates the persistent identity.
+    unsafe {
+        asm!("syscall", inlateout("rax") bnix_abi::syscall::FILE_CREATE => result,
+            in("rdi") path.as_ptr(), in("rsi") path.len(), in("rdx") flags,
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    decode_mutation(result)
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 fn seek_file(descriptor: u64, position: SeekFrom) -> Result<u64, ProcessError> {
     let (offset, origin) = match position {

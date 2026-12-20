@@ -1,6 +1,6 @@
 //! Two native workers exercise independently owned archive descriptors.
 use super::{
-    native_files::{ArchiveFiles, FileOperations, Files, READ_ONLY_FS, RemoveKind},
+    native_files::{ArchiveFiles, CreateKind, FileOperations, Files, READ_ONLY_FS, RemoveKind},
     native_scheduler::{
         Task,
         processes::{Event, Processes},
@@ -70,6 +70,14 @@ pub(crate) fn run<'kernel>(
         table: &mut descriptors,
         archive,
     };
+    assert_eq!(
+        files.create_entry("/etc/new", CreateKind::File, 0o640),
+        Err(READ_ONLY_FS)
+    );
+    assert_eq!(
+        files.create_entry("/etc/new", CreateKind::Directory, 0o750),
+        Err(READ_ONLY_FS)
+    );
     let descriptor = files.open("/etc/motd").unwrap();
     assert_eq!(files.seek(descriptor, bnix_vfs::Seek::Absolute(2)), Ok(2));
     assert_eq!(

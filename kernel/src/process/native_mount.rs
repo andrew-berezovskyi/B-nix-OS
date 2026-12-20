@@ -21,7 +21,7 @@ use super::{
     AddressSpace, BAD_ARGUMENT, BAD_HANDLE, Error, FrameAllocator, IO_ERROR, Tables, elf,
     native_files::{self, ArchiveFiles, ExternalService, FileOperations, Files, Request},
 };
-use native_files::{OpenAccess, READ_ONLY_FS, RemoveKind};
+use native_files::{CreateKind, OpenAccess, READ_ONLY_FS, RemoveKind};
 
 #[cfg(feature = "storage-write-service")]
 mod writable;
@@ -68,6 +68,15 @@ trait MountBackend {
         Err(READ_ONLY_FS)
     }
     fn remove_entry(&mut self, _id: NonZeroU64, _path: &str, _kind: RemoveKind) -> Result<(), i64> {
+        Err(READ_ONLY_FS)
+    }
+    fn create_entry(
+        &mut self,
+        _id: NonZeroU64,
+        _path: &str,
+        _kind: CreateKind,
+        _mode: u16,
+    ) -> Result<(), i64> {
         Err(READ_ONLY_FS)
     }
     fn requires_recovery(&self) -> bool {
@@ -251,6 +260,13 @@ impl<M: MountBackend> FileOperations for Operations<'_, '_, M> {
         };
         let owner = self.owner_id();
         self.volume.remove_entry(owner, relative, kind)
+    }
+    fn create_entry(&mut self, path: &str, kind: CreateKind, mode: u16) -> Result<(), i64> {
+        let Some(relative) = path.strip_prefix(MOUNT_PREFIX) else {
+            return Err(READ_ONLY_FS);
+        };
+        let owner = self.owner_id();
+        self.volume.create_entry(owner, relative, kind, mode)
     }
 }
 

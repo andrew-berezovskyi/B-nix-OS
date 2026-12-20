@@ -16,13 +16,57 @@ use bnix_vfs::Seek;
 use core::num::{NonZeroU32, NonZeroU64};
 
 use super::{
-    BAD_ARGUMENT, BAD_HANDLE, CAPACITY, Error, FrameAllocator, IO_ERROR, MOUNT_PREFIX,
+    BAD_ARGUMENT, BAD_HANDLE, CAPACITY, CreateKind, Error, FrameAllocator, IO_ERROR, MOUNT_PREFIX,
     MountBackend, OpenAccess, RemoveKind, SECTOR, Tables, boot_backend, elf, limits,
 };
 
 const EMPTY: Extent = Extent { start: 0, end: 0 };
 const PAYLOAD_LIMIT: usize = 128 * SECTOR;
 const CROSS_DEVICE: i64 = -18;
+
+struct NamespaceBuffers {
+    nodes: [inventory::Node; 2],
+    jobs: [inventory::DirectoryJob; 1],
+    current_claims: [Extent; 12],
+    previous_claims: [Extent; 12],
+    root: [u8; SECTOR],
+    leaf: [u8; SECTOR],
+    index: [u8; SECTOR],
+    new_leaf: [u8; SECTOR],
+    new_index: [u8; SECTOR],
+    transfer: [u8; SECTOR],
+}
+
+impl NamespaceBuffers {
+    fn new() -> Self {
+        Self {
+            nodes: [inventory::Node::default(); 2],
+            jobs: [inventory::DirectoryJob::default(); 1],
+            current_claims: [EMPTY; 12],
+            previous_claims: [EMPTY; 12],
+            root: [0; SECTOR],
+            leaf: [0; SECTOR],
+            index: [0; SECTOR],
+            new_leaf: [0; SECTOR],
+            new_index: [0; SECTOR],
+            transfer: [0; SECTOR],
+        }
+    }
+    fn scratch(&mut self) -> namespace_edit::Scratch<'_> {
+        namespace_edit::Scratch {
+            nodes: &mut self.nodes,
+            jobs: &mut self.jobs,
+            current_claims: &mut self.current_claims,
+            previous_claims: &mut self.previous_claims,
+            root: &mut self.root,
+            leaf: &mut self.leaf,
+            index: &mut self.index,
+            new_leaf: &mut self.new_leaf,
+            new_index: &mut self.new_index,
+            transfer: &mut self.transfer,
+        }
+    }
+}
 
 struct LookupBuffers {
     root: [u8; SECTOR],
@@ -135,26 +179,9 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
         // validated the issuing owner's persistent descriptor. RootFS exposes
         // only its shallow directory, and never renames into the boot archive.
         let name = destination_name(destination)?;
+        let mut buffers = NamespaceBuffers::new();
         self.volume
-            .rename_open(
-                id,
-                descriptor,
-                name,
-                &[],
-                namespace_edit::Scratch {
-                    nodes: &mut [inventory::Node::default(); 2],
-                    jobs: &mut [],
-                    current_claims: &mut [EMPTY; 12],
-                    previous_claims: &mut [EMPTY; 12],
-                    root: &mut [0; SECTOR],
-                    leaf: &mut [0; SECTOR],
-                    index: &mut [0; SECTOR],
-                    new_leaf: &mut [0; SECTOR],
-                    new_index: &mut [0; SECTOR],
-                    transfer: &mut [0; SECTOR],
-                },
-                4,
-            )
+            .rename_open(id, descriptor, name, &[], buffers.scratch(), 8)
             .map(|_| ())
             .map_err(mount_error)
     }
@@ -163,26 +190,27 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
             RemoveKind::Unlink => namespace_edit::Removal::Unlink,
             RemoveKind::Rmdir => namespace_edit::Removal::Rmdir,
         };
+        let mut buffers = NamespaceBuffers::new();
         self.volume
-            .remove_name(
-                id,
-                path,
-                removal,
-                &[],
-                namespace_edit::Scratch {
-                    nodes: &mut [inventory::Node::default(); 2],
-                    jobs: &mut [],
-                    current_claims: &mut [EMPTY; 12],
-                    previous_claims: &mut [EMPTY; 12],
-                    root: &mut [0; SECTOR],
-                    leaf: &mut [0; SECTOR],
-                    index: &mut [0; SECTOR],
-                    new_leaf: &mut [0; SECTOR],
-                    new_index: &mut [0; SECTOR],
-                    transfer: &mut [0; SECTOR],
-                },
-                4,
-            )
+            .remove_name(id, path, removal, &[], buffers.scratch(), 8)
+            .map(|_| ())
+            .map_err(mount_error)
+    }
+
+    fn create_entry(
+        &mut self,
+        id: NonZeroU64,
+        path: &str,
+        kind: CreateKind,
+        mode: u16,
+    ) -> Result<(), i64> {
+        let creation = match kind {
+            CreateKind::File => namespace_edit::Creation::File { mode },
+            CreateKind::Directory => namespace_edit::Creation::Directory { mode },
+        };
+        let mut buffers = NamespaceBuffers::new();
+        self.volume
+            .create_name(id, path, creation, &[], buffers.scratch(), 8)
             .map(|_| ())
             .map_err(mount_error)
     }
@@ -227,6 +255,8 @@ fn mount_error<E>(error: MountError<E>) -> i64 {
         MountError::Write(file_write::Error::Full)
         | MountError::Namespace(namespace_edit::Error::Full) => -28,
         MountError::Namespace(namespace_edit::Error::Exists) => -17,
+        MountError::Namespace(namespace_edit::Error::InodeInUse(_)) => -17,
+        MountError::Namespace(namespace_edit::Error::IdentityExhausted) => -75,
         MountError::Namespace(namespace_edit::Error::Busy) => -16,
         MountError::Namespace(namespace_edit::Error::NotEmpty) => -39,
         MountError::Write(file_write::Error::TooLarge) => -27,

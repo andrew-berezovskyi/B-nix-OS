@@ -99,6 +99,140 @@ pub(super) fn unlink_service_disk(output: &std::path::Path) -> Result<super::vir
     super::virtio_write::Disk::create_with_images(output, &original, committed)
 }
 
+pub(super) fn create_service_disk(
+    output: &std::path::Path,
+    directory: bool,
+) -> Result<super::virtio_write::Disk> {
+    let (original, committed) = create_service_images(directory)?;
+    super::virtio_write::Disk::create_with_images(output, &original, committed)
+}
+
+fn create_service_images(directory: bool) -> Result<(Vec<u8>, Vec<u8>)> {
+    use bnix_rootfs::{
+        directory::{self as leaf, Entry, Kind},
+        inode, inode_index,
+        space::Extent,
+        volume::{self, RootDirectory, child},
+    };
+    let geometry = geometry(255);
+    let original = replacement::original_image(geometry)?;
+    let mut committed = original.clone();
+    let generated = id((1 << 63) | 13);
+    let (name, kind) = if directory {
+        ("folder", Kind::Directory)
+    } else {
+        ("created", Kind::File)
+    };
+    if directory {
+        child::encode(
+            geometry,
+            16,
+            child::Metadata {
+                directory: RootDirectory {
+                    inode: generated,
+                    uid: 1001,
+                    gid: 2002,
+                    mode: 0o750,
+                },
+                parent: id(1),
+            },
+            &[],
+            sector(&mut committed, 16),
+        )
+        .map_err(|error| format!("mkdir fixture child: {error:?}"))?;
+    } else {
+        inode::encode(
+            geometry,
+            16,
+            inode::Metadata {
+                inode: generated,
+                len_bytes: 0,
+                uid: 1001,
+                gid: 2002,
+                mode: 0o640,
+            },
+            &[],
+            sector(&mut committed, 16),
+        )
+        .map_err(|error| format!("create fixture inode: {error:?}"))?;
+    }
+    leaf::encode(
+        id(1),
+        &[
+            Entry {
+                inode: generated,
+                kind,
+                name,
+            },
+            Entry {
+                inode: id(9),
+                kind: Kind::File,
+                name: "report",
+            },
+        ],
+        sector(&mut committed, 14),
+    )
+    .map_err(|error| format!("creation fixture leaf: {error:?}"))?;
+    inode_index::encode(
+        geometry,
+        15,
+        &[
+            inode_index::Entry {
+                inode: id(9),
+                metadata_lba: 11,
+            },
+            inode_index::Entry {
+                inode: generated,
+                metadata_lba: 16,
+            },
+        ],
+        sector(&mut committed, 15),
+    )
+    .map_err(|error| format!("creation fixture index: {error:?}"))?;
+    volume::encode(
+        geometry,
+        17,
+        RootDirectory {
+            inode: id(1),
+            uid: 1001,
+            gid: 2002,
+            mode: 0o750,
+        },
+        &[Extent { start: 14, end: 15 }],
+        &[Extent { start: 15, end: 16 }],
+        sector(&mut committed, 17),
+    )
+    .map_err(|error| format!("creation fixture root: {error:?}"))?;
+    checkpoint(&mut committed, geometry, guid(0x38, 3), 0, 13, 17)?;
+    Ok((original, committed))
+}
+
+#[cfg(test)]
+#[test]
+fn creation_service_oracles_preserve_report_and_encode_generated_identity() {
+    use bnix_rootfs::directory::{Directory, Kind};
+    for directory in [false, true] {
+        let (original, committed) = create_service_images(directory).unwrap();
+        let changed: Vec<_> = original
+            .chunks_exact(SECTOR)
+            .zip(committed.chunks_exact(SECTOR))
+            .enumerate()
+            .filter_map(|(lba, (old, new))| (old != new).then_some(lba))
+            .collect();
+        assert_eq!(changed, [64, 78, 79, 80, 81]);
+        let leaf = Directory::parse(&committed[78 * SECTOR..79 * SECTOR]).unwrap();
+        let (name, kind) = if directory {
+            ("folder", Kind::Directory)
+        } else {
+            ("created", Kind::File)
+        };
+        let entry = leaf.lookup(name).unwrap();
+        assert_eq!(entry.inode, id((1 << 63) | 13));
+        assert_eq!(entry.kind, kind);
+        assert_eq!(leaf.lookup("report").unwrap().inode, id(9));
+    }
+}
+
 fn unlink_service_images() -> Result<(Vec<u8>, Vec<u8>)> {
     use bnix_rootfs::{
         directory, inode_index,

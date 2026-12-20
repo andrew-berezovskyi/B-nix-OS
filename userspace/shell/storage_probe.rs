@@ -1,11 +1,13 @@
 //! Opt-in native syscall regressions for the ordinary mounted services.
 
-use bnix_abi::{FIRST_FILE_DESCRIPTOR, file_access, file_remove, syscall};
+use bnix_abi::{FIRST_FILE_DESCRIPTOR, file_access, file_create, file_remove, syscall};
 use bnix_runtime::{WriteError, exit, write_console};
 use core::arch::asm;
 
 const REPORT: &str = "/mnt/rootfs/report";
 const RENAMED: &str = "/mnt/rootfs/renamed";
+const CREATED: &str = "/mnt/rootfs/created";
+const FOLDER: &str = "/mnt/rootfs/folder";
 const MOTD: &str = "/etc/motd";
 const SLOTS: u64 = 8;
 
@@ -255,6 +257,68 @@ fn exercise_unlink_refusal() -> bool {
     open(REPORT) == -2 && remove(REPORT, file_remove::UNLINK) == -30
 }
 
+fn create(path: &str, flags: u64) -> i64 {
+    call(
+        syscall::FILE_CREATE,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        flags,
+    )
+}
+
+fn empty_file() -> bool {
+    let fd = FIRST_FILE_DESCRIPTOR;
+    let mut byte = [0x5a];
+    open(CREATED) == fd as i64
+        && read(fd, &mut byte) == 0
+        && byte == [0x5a]
+        && seek(fd, 0, 2) == 0
+        && close(fd) == 0
+}
+
+fn report_preserved() -> bool {
+    let fd = FIRST_FILE_DESCRIPTOR;
+    let mut bytes = [0; 8];
+    open(REPORT) == fd as i64
+        && read(fd, &mut bytes) == 8
+        && payload_matches(&bytes, 0)
+        && close(fd) == 0
+}
+
+fn exercise_creation(directory: bool) -> bool {
+    let (path, flags) = if directory {
+        (FOLDER, file_create::DIRECTORY | 0o750)
+    } else {
+        (CREATED, 0o640)
+    };
+    create(MOTD, flags) == -30
+        && create(path, flags | (1 << 20)) == -22
+        && call(
+            syscall::FILE_CREATE,
+            0xffff_8000_0000_0000,
+            path.len() as u64,
+            flags,
+        ) == -14
+        && create("/mnt/rootfs/sub/new", flags) == -22
+        && create(REPORT, flags) == -17
+        && create(path, flags) == 0
+        && create(path, flags) == -17
+        && (if directory {
+            open(FOLDER) == -21 && remove(FOLDER, file_remove::UNLINK) == -21
+        } else {
+            empty_file()
+        })
+        && report_preserved()
+}
+
+fn exercise_creation_refusal(directory: bool) -> bool {
+    if directory {
+        open(FOLDER) == -21 && create(FOLDER, file_create::DIRECTORY | 0o750) == -30
+    } else {
+        empty_file() && create(CREATED, 0o640) == -30
+    }
+}
+
 pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
     match line {
         b"fd-fault" => {
@@ -313,6 +377,32 @@ pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
                 exit(1);
             }
             write_console(b"storage-rw-unlink-refused-ok\n")?;
+            Ok(Some(0))
+        }
+        b"rw-create" | b"rw-mkdir" => {
+            let directory = line == b"rw-mkdir";
+            if !exercise_creation(directory) {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(if directory {
+                b"storage-rw-mkdir-ok\n"
+            } else {
+                b"storage-rw-create-ok\n"
+            })?;
+            Ok(Some(0))
+        }
+        b"rw-create-refused" | b"rw-mkdir-refused" => {
+            let directory = line == b"rw-mkdir-refused";
+            if !exercise_creation_refusal(directory) {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(if directory {
+                b"storage-rw-mkdir-refused-ok\n"
+            } else {
+                b"storage-rw-create-refused-ok\n"
+            })?;
             Ok(Some(0))
         }
         _ => Ok(None),

@@ -42,6 +42,10 @@ pub enum Profile {
     StorageRenameReopenService,
     StorageUnlinkService,
     StorageUnlinkReopenService,
+    StorageCreateService,
+    StorageCreateReopenService,
+    StorageMkdirService,
+    StorageMkdirReopenService,
     Boot,
     Fault(&'static str, u8),
     Memory,
@@ -216,6 +220,10 @@ impl Profile {
             Self::StorageRenameReopenService => "storage-rename-reopen-service",
             Self::StorageUnlinkService => "storage-unlink-service",
             Self::StorageUnlinkReopenService => "storage-unlink-reopen-service",
+            Self::StorageCreateService => "storage-create-service",
+            Self::StorageCreateReopenService => "storage-create-reopen-service",
+            Self::StorageMkdirService => "storage-mkdir-service",
+            Self::StorageMkdirReopenService => "storage-mkdir-reopen-service",
             Self::Boot => "boot",
             Self::Fault(name, _) => name,
             Self::Memory => "memory",
@@ -380,6 +388,10 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             | Profile::StorageRenameReopenService
             | Profile::StorageUnlinkService
             | Profile::StorageUnlinkReopenService
+            | Profile::StorageCreateService
+            | Profile::StorageCreateReopenService
+            | Profile::StorageMkdirService
+            | Profile::StorageMkdirReopenService
     ) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
     } else {
@@ -425,6 +437,31 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
                 "BNIX_STORAGE_SERVICE_PROFILE",
                 "q35-rootfs-unlink-reopen-v1",
             );
+    }
+    if let Some((feature, variable, value)) = match profile {
+        Profile::StorageCreateService => Some((
+            "bnix-kernel/storage-write-service",
+            "BNIX_STORAGE_WRITE_SERVICE_PROFILE",
+            "q35-rootfs-create-v1",
+        )),
+        Profile::StorageCreateReopenService => Some((
+            "bnix-kernel/storage-service",
+            "BNIX_STORAGE_SERVICE_PROFILE",
+            "q35-rootfs-create-reopen-v1",
+        )),
+        Profile::StorageMkdirService => Some((
+            "bnix-kernel/storage-write-service",
+            "BNIX_STORAGE_WRITE_SERVICE_PROFILE",
+            "q35-rootfs-mkdir-v1",
+        )),
+        Profile::StorageMkdirReopenService => Some((
+            "bnix-kernel/storage-service",
+            "BNIX_STORAGE_SERVICE_PROFILE",
+            "q35-rootfs-mkdir-reopen-v1",
+        )),
+        _ => None,
+    } {
+        cargo.args(["--features", feature]).env(variable, value);
     }
     if let Profile::Fault(name, _) = profile {
         cargo.env("BNIX_FAULT", name);

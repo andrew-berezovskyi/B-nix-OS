@@ -24,6 +24,11 @@ pub mod file_remove {
     pub const RMDIR: u64 = 1;
 }
 
+pub mod file_create {
+    pub const MODE_MASK: u64 = 0o777;
+    pub const DIRECTORY: u64 = 1 << 16;
+}
+
 pub mod syscall {
     pub const EXIT: u64 = 0;
     pub const WRITE: u64 = 1;
@@ -39,4 +44,5 @@ pub mod syscall {
     pub const FILE_WRITE: u64 = 12;
     pub const FILE_RENAME: u64 = 13;
     pub const FILE_REMOVE: u64 = 14;
+    pub const FILE_CREATE: u64 = 15;
 }

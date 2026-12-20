@@ -52,7 +52,8 @@ clippy-driver --edition 2024 --test -D warnings kernel/src/arch/flush_clock/samp
 scheduler_dir=$(mktemp -d)
 cp kernel/src/process/scheduler.rs "$scheduler_dir/scheduler.rs"
 cp -R kernel/src/process/scheduler "$scheduler_dir/scheduler"
-printf 'mod scheduler;\n' > "$scheduler_dir/harness.rs"
+cp kernel/src/process/wait_queue.rs "$scheduler_dir/wait_queue.rs"
+printf 'mod scheduler;\nmod wait_queue;\n' > "$scheduler_dir/harness.rs"
 rustc --edition 2024 --test -D warnings "$scheduler_dir/harness.rs" -o "$scheduler_dir/tests"
 "$scheduler_dir/tests"
 clippy-driver --edition 2024 --test -D warnings "$scheduler_dir/harness.rs" -o "$scheduler_dir/linted-tests"
