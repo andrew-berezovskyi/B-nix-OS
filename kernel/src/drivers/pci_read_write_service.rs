@@ -1,5 +1,6 @@
 //! Scoped writable admission for explicitly authorized range and namespace fixtures.
 
+use alloc::vec::Vec;
 use bnix_gpt::{
     Geometry,
     block::{BlockDevice, Copies},
@@ -8,7 +9,9 @@ use bnix_rootfs::{
     Checkpoint,
     commit::WritableBlockDevice,
     file::Credentials,
-    inventory, recover,
+    inventory,
+    publication_guard::{Counts, FlushKind, Guard},
+    recover,
     space::Extent,
     volume_read::{self, Limits, PathRequest, PathScratch, Reader},
 };
@@ -19,6 +22,7 @@ use super::{
     BYTES, FrameAllocator, ReadBus, Tables,
     blocks::GptScratch,
     storage_fixture::{self, CreationFixture, WriteProfile},
+    storage_native::{self, Inventory},
     write_blocks::WritableDisk,
 };
 
@@ -128,6 +132,7 @@ impl WriteProfile {
             Self::Unlink => UNLINK_ORDER,
             Self::Create | Self::Mkdir => CREATION_ORDER,
             Self::Rmdir => RMDIR_ORDER,
+            Self::Native => &[],
         }
     }
     pub(super) fn root(self) -> u64 {
@@ -137,6 +142,7 @@ impl WriteProfile {
             Self::Unlink => 16,
             Self::Create | Self::Mkdir => 17,
             Self::Rmdir => 4,
+            Self::Native => 0,
         }
     }
 }
@@ -151,12 +157,21 @@ pub(crate) struct StorageWritable<'configuration, 'dma> {
     initial: Snapshot,
     next: usize,
     poisoned: bool,
+    native: Option<Vec<NativeAuthority>>,
 }
 
 impl StorageWritable<'_, '_> {
     /// Exact volume identity already verified by the admission path.
     pub(crate) fn volume_id(&self) -> [u8; 16] {
-        guid(3)
+        if self.native_profile() {
+            storage_native::guid(3)
+        } else {
+            guid(3)
+        }
+    }
+
+    pub(crate) fn native_profile(&self) -> bool {
+        self.profile == WriteProfile::Native
     }
 
     fn begin(&mut self, event: Mutation) -> Result<(), DeviceError> {
@@ -187,13 +202,32 @@ impl BlockDevice for StorageWritable<'_, '_> {
         if self.poisoned || range.start >= range.end || range.end > self.geometry.block_count() {
             return Err(ReadError::BufferLength);
         }
-        self.disk
-            .read_blocks(FIRST + range.start..FIRST + range.end, data)
+        let expected = usize::try_from(range.end - range.start)
+            .ok()
+            .and_then(|blocks| blocks.checked_mul(BYTES));
+        let result = self
+            .disk
+            .read_blocks(FIRST + range.start..FIRST + range.end, data);
+        if self.native_profile() && !matches!(&result, Ok(actual) if Some(*actual) == expected) {
+            self.poisoned = true;
+        }
+        result
     }
 }
 
 impl WritableBlockDevice for StorageWritable<'_, '_> {
     fn write_block(&mut self, lba: u64, sector: &[u8]) -> Result<usize, Self::Error> {
+        if let Some(native) = self.native.as_mut() {
+            if self.poisoned {
+                return Err(ReadError::Bus("native storage poisoned"));
+            }
+            let result = native[0].write(&mut self.disk, lba, sector);
+            if result.is_err() {
+                self.poisoned = true;
+                native[0].guard.poison();
+            }
+            return result;
+        }
         self.begin(Mutation::Block(lba))?;
         // The checked profile order grants this exact LBA. Namespace profiles
         // additionally admit only the exact authorized v1 metadata bytes.
@@ -238,6 +272,17 @@ impl WritableBlockDevice for StorageWritable<'_, '_> {
     }
 
     fn flush(&mut self) -> Result<(), Self::Error> {
+        if let Some(native) = self.native.as_mut() {
+            if self.poisoned {
+                return Err(ReadError::Bus("native storage poisoned"));
+            }
+            let result = native[0].flush(&mut self.disk);
+            if result.is_err() {
+                self.poisoned = true;
+                native[0].guard.poison();
+            }
+            return result;
+        }
         self.begin(Mutation::Flush)?;
         self.disk.flush()?;
         self.complete();
@@ -249,6 +294,7 @@ pub(crate) struct Evidence {
     pub(crate) published: bool,
     pub(crate) writes: usize,
     pub(crate) flushes: usize,
+    pub(crate) native: Option<NativeEvidence>,
 }
 
 /// The write queue is already within the exclusive BAR/MMIO/DMA lease. The
@@ -267,10 +313,13 @@ pub(super) fn mount_and_write<T>(
     ) -> Result<T, &'static str>,
 ) -> Result<(T, Evidence), &'static str> {
     let mut disk = WritableDisk::new(adapter, BLOCKS).map_err(|_| "writable-init")?;
+    let native = profile == WriteProfile::Native;
+    let identity: fn(u8) -> [u8; 16] = if native { storage_native::guid } else { guid };
+    let last = if native { storage_native::LAST } else { LAST };
     let mut gpt = GptScratch::new().map_err(|_| "gpt-scratch")?;
     let table = gpt.discover(&mut disk).map_err(|_| "gpt-invalid")?;
     if !matches!(table.copies, Copies::Matched)
-        || table.header.disk_guid() != guid(0)
+        || table.header.disk_guid() != identity(0)
         || table.header.usable_lbas() != (34..=4062)
     {
         return Err("gpt-identity");
@@ -278,16 +327,16 @@ pub(super) fn mount_and_write<T>(
     let mut entries = table.table.iter();
     let partition = entries.next().ok_or("partition-missing")?;
     if partition.slot != 1
-        || partition.type_guid != guid(2)
-        || partition.unique_guid != guid(1)
-        || partition.lbas() != (FIRST..=LAST)
+        || partition.type_guid != identity(2)
+        || partition.unique_guid != identity(1)
+        || partition.lbas() != (FIRST..=last)
         || partition.attributes != 0
         || entries.next().is_some()
     {
         return Err("partition-identity");
     }
     let geometry =
-        Geometry::new(BYTES as u32, LAST - FIRST + 1).map_err(|_| "partition-geometry")?;
+        Geometry::new(BYTES as u32, last - FIRST + 1).map_err(|_| "partition-geometry")?;
     let mut volume = StorageWritable {
         disk,
         geometry,
@@ -295,7 +344,27 @@ pub(super) fn mount_and_write<T>(
         initial: Snapshot::Published,
         next: 0,
         poisoned: false,
+        native: None,
     };
+    if native {
+        volume.native = Some(NativeAuthority::prepare(&mut volume.disk)?);
+        let result = operation(&mut volume, tables, frames)?;
+        if volume.poisoned {
+            return Err("native-write-uncertain");
+        }
+        let evidence = volume.native.as_mut().unwrap()[0].finish(&mut volume.disk)?;
+        return Ok((
+            result,
+            Evidence {
+                published: evidence.counts.commits != 0,
+                writes: usize::try_from(evidence.counts.writes)
+                    .map_err(|_| "native-write-count")?,
+                flushes: usize::try_from(evidence.counts.flushes)
+                    .map_err(|_| "native-flush-count")?,
+                native: Some(evidence),
+            },
+        ));
+    }
     volume.initial = validate(&mut volume, profile)?;
     if profile != WriteProfile::Range && volume.initial != Snapshot::Initial {
         return Err("checkpoint-identity");
@@ -313,6 +382,7 @@ pub(super) fn mount_and_write<T>(
             WriteProfile::Create => return Err("create-not-published"),
             WriteProfile::Mkdir => return Err("mkdir-not-published"),
             WriteProfile::Rmdir => return Err("rmdir-not-published"),
+            WriteProfile::Native => return Err("native-profile-dispatch"),
         }
     }
     let expected = if published {
@@ -333,6 +403,7 @@ pub(super) fn mount_and_write<T>(
                 0
             },
             flushes: if published { 2 } else { 0 },
+            native: None,
         },
     ))
 }
@@ -613,4 +684,158 @@ fn verify_removed_directory<D: BlockDevice>(
         }
     }
     Ok(())
+}
+
+/// Only the native authorization uses the independent dynamic publication
+/// guard. Its transport is the same exclusive checked writable lease.
+struct NativeAuthority {
+    guard: Guard<31>,
+    inventory: Inventory,
+    initial_generation: u64,
+}
+
+pub(crate) struct NativeEvidence {
+    pub(crate) initial_generation: u64,
+    pub(crate) counts: Counts,
+    pub(crate) volume: storage_native::Evidence,
+}
+
+struct NativePartition<'disk, 'configuration, 'dma>(&'disk mut WritableDisk<'configuration, 'dma>);
+
+impl BlockDevice for NativePartition<'_, '_, '_> {
+    type Error = DeviceError;
+
+    fn geometry(&self) -> Geometry {
+        storage_native::geometry()
+    }
+
+    fn read_blocks(&mut self, range: Range<u64>, data: &mut [u8]) -> Result<usize, Self::Error> {
+        if range.start >= range.end || range.end > self.geometry().block_count() {
+            return Err(ReadError::BufferLength);
+        }
+        self.0.read_blocks(
+            storage_native::FIRST + range.start..storage_native::FIRST + range.end,
+            data,
+        )
+    }
+}
+
+impl NativeAuthority {
+    #[inline(never)]
+    fn prepare(disk: &mut WritableDisk<'_, '_>) -> Result<Vec<Self>, &'static str> {
+        let mut partition = NativePartition(disk);
+        let state = storage_native::snapshot(&mut partition)?;
+        let mut inventory = Inventory::new()?;
+        let current = inventory.scan(&mut partition, state.current, state.previous)?;
+        let mut current_claims = Vec::new();
+        current_claims
+            .try_reserve_exact(current.extent_count)
+            .map_err(|_| "native-claims-allocation")?;
+        current_claims.extend_from_slice(&inventory.claims[..current.extent_count]);
+        let previous = inventory.scan(&mut partition, state.previous, state.current)?;
+        let guard = Guard::new(
+            partition.geometry(),
+            state,
+            &current_claims,
+            &inventory.claims[..previous.extent_count],
+        )
+        .map_err(|_| "native-retained-inventory")?;
+        let mut owner = Vec::new();
+        owner
+            .try_reserve_exact(1)
+            .map_err(|_| "native-authority-allocation")?;
+        owner.push(Self {
+            guard,
+            inventory,
+            initial_generation: state.current.generation.get(),
+        });
+        Ok(owner)
+    }
+
+    fn write(
+        &mut self,
+        disk: &mut WritableDisk<'_, '_>,
+        lba: u64,
+        sector: &[u8],
+    ) -> Result<usize, DeviceError> {
+        if sector.len() != BYTES {
+            return Err(ReadError::BufferLength);
+        }
+        if lba < 2 {
+            let candidate = self
+                .guard
+                .checkpoint_candidate(lba, sector)
+                .map_err(|_| ReadError::Bus("native-checkpoint-candidate"))?;
+            let summary = self
+                .inventory
+                .scan(
+                    &mut NativePartition(disk),
+                    candidate,
+                    self.guard.snapshot().current,
+                )
+                .map_err(ReadError::Bus)?;
+            self.guard
+                .begin_checkpoint(lba, sector, &self.inventory.claims[..summary.extent_count])
+                .map_err(|_| ReadError::Bus("native-checkpoint-admission"))?;
+        } else {
+            self.guard
+                .begin_stage(lba)
+                .map_err(|_| ReadError::Bus("native-stage-admission"))?;
+        }
+        let count = disk.write_sector(storage_native::FIRST + lba, sector)?;
+        if count != BYTES {
+            return Err(ReadError::BufferLength);
+        }
+        self.guard
+            .ack_write(lba)
+            .map_err(|_| ReadError::Bus("native-write-ack"))?;
+        Ok(count)
+    }
+
+    fn flush(&mut self, disk: &mut WritableDisk<'_, '_>) -> Result<(), DeviceError> {
+        let kind = self
+            .guard
+            .begin_flush()
+            .map_err(|_| ReadError::Bus("native-flush-order"))?;
+        disk.flush()?;
+        match kind {
+            FlushKind::Root => self
+                .guard
+                .ack_root_flush()
+                .map_err(|_| ReadError::Bus("native-root-flush-ack")),
+            FlushKind::Checkpoint => {
+                let observed =
+                    storage_native::snapshot(&mut NativePartition(disk)).map_err(ReadError::Bus)?;
+                self.guard
+                    .ack_final_flush(observed)
+                    .map_err(|_| ReadError::Bus("native-final-flush-ack"))
+            }
+        }
+    }
+
+    fn finish(&mut self, disk: &mut WritableDisk<'_, '_>) -> Result<NativeEvidence, &'static str> {
+        let counts = self
+            .guard
+            .finish()
+            .map_err(|_| "native-publication-incomplete")?;
+        let mut partition = NativePartition(disk);
+        let state = storage_native::snapshot(&mut partition)?;
+        if state != self.guard.snapshot()
+            || self.initial_generation.checked_add(counts.commits)
+                != Some(state.current.generation.get())
+            || counts.commits.checked_mul(2) != Some(counts.flushes)
+        {
+            return Err("native-final-snapshot");
+        }
+        self.inventory
+            .scan(&mut partition, state.previous, state.current)?;
+        let summary = self
+            .inventory
+            .scan(&mut partition, state.current, state.previous)?;
+        Ok(NativeEvidence {
+            initial_generation: self.initial_generation,
+            counts,
+            volume: storage_native::Evidence::new(state, &summary),
+        })
+    }
 }

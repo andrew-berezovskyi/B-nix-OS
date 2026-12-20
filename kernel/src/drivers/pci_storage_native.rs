@@ -1,0 +1,151 @@
+//! Bounded admission and complete inventory for the explicit native Q35 fixture.
+
+use alloc::vec::Vec;
+use bnix_gpt::{Geometry, block::BlockDevice};
+use bnix_rootfs::{
+    Checkpoint, inventory, publication_guard::Snapshot, recover, space::Extent, volume,
+};
+use core::num::NonZeroU64;
+
+use super::{BYTES, storage_fixture};
+
+pub(super) const FIRST: u64 = 64;
+pub(super) const LAST: u64 = 2047;
+const BLOCKS: u64 = LAST - FIRST + 1;
+const NODES: usize = 29;
+const CLAIMS: usize = 4 + NODES * 29;
+const EMPTY: Extent = Extent { start: 0, end: 0 };
+const OWNER: volume::RootDirectory = volume::RootDirectory {
+    inode: NonZeroU64::MIN,
+    uid: 1001,
+    gid: 2002,
+    mode: 0o750,
+};
+
+pub(super) const fn guid(kind: u8) -> [u8; 16] {
+    [
+        kind, 0, 0x3a, 0xb4, 0x69, 0x6e, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1,
+    ]
+}
+
+pub(super) struct Inventory {
+    nodes: Vec<inventory::Node>,
+    jobs: Vec<inventory::DirectoryJob>,
+    pub(super) claims: Vec<Extent>,
+    root: [u8; BYTES],
+    leaf: [u8; BYTES],
+    inode: [u8; BYTES],
+}
+
+pub(super) fn filled<T: Clone>(length: usize, value: T) -> Result<Vec<T>, &'static str> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(length)
+        .map_err(|_| "native-inventory-allocation")?;
+    buffer.resize(length, value);
+    Ok(buffer)
+}
+
+impl Inventory {
+    pub(super) fn new() -> Result<Self, &'static str> {
+        Ok(Self {
+            nodes: filled(NODES, inventory::Node::default())?,
+            jobs: filled(NODES, inventory::DirectoryJob::default())?,
+            claims: filled(CLAIMS, EMPTY)?,
+            root: [0; BYTES],
+            leaf: [0; BYTES],
+            inode: [0; BYTES],
+        })
+    }
+
+    pub(super) fn scratch(&mut self) -> inventory::Scratch<'_> {
+        inventory::Scratch {
+            nodes: &mut self.nodes,
+            jobs: &mut self.jobs,
+            claims: &mut self.claims,
+            root: &mut self.root,
+            leaf: &mut self.leaf,
+            inode: &mut self.inode,
+        }
+    }
+
+    pub(super) fn scan(
+        &mut self,
+        device: &mut impl BlockDevice,
+        current: Checkpoint,
+        peer: Checkpoint,
+    ) -> Result<inventory::Summary, &'static str> {
+        // The inventory budget counts the root index and directory leaf blocks,
+        // so child directory leaves cannot be present in this shallow profile.
+        let summary = inventory::scan(device, current, Some(peer), self.scratch(), 2)
+            .map_err(|_| "native-volume-inventory")?;
+        let descriptor = volume::Root::parse(device.geometry(), current.root_lba, &self.root)
+            .map_err(|_| "native-root-format")?;
+        if descriptor.directory != OWNER
+            || !single(descriptor.directory_extents())
+            || !single(descriptor.index_extents())
+        {
+            return Err("native-root-shape");
+        }
+        Ok(summary)
+    }
+}
+
+fn single(mut extents: impl Iterator<Item = Extent>) -> bool {
+    matches!(extents.next(), Some(extent) if extent.end - extent.start == 1)
+        && extents.next().is_none()
+}
+
+pub(super) fn geometry() -> Geometry {
+    Geometry::new(BYTES as u32, BLOCKS).unwrap()
+}
+
+#[derive(Debug)]
+pub(crate) struct Evidence {
+    pub(crate) state: Snapshot,
+    pub(crate) directories: usize,
+    pub(crate) files: usize,
+    pub(crate) file_bytes: u64,
+}
+
+impl Evidence {
+    pub(super) fn new(state: Snapshot, summary: &inventory::Summary) -> Self {
+        Self {
+            state,
+            directories: summary.directories,
+            files: summary.files,
+            file_bytes: summary.file_bytes,
+        }
+    }
+}
+
+pub(super) fn snapshot(device: &mut impl BlockDevice) -> Result<Snapshot, &'static str> {
+    if device.geometry() != geometry() {
+        return Err("native-geometry");
+    }
+    let state = recover(device, &mut [0; BYTES]).map_err(|_| "native-recovery")?;
+    let previous = state.other.map_err(|_| "native-peer")?;
+    let current = state.checkpoint;
+    let generation = current.generation.get();
+    if current.volume != guid(3)
+        || previous.volume != guid(3)
+        || generation < 12
+        || state.slot != (1 ^ ((generation - 12) & 1) as u8)
+        || current.root_lba == previous.root_lba
+        || if generation == 12 {
+            current.root_lba != 8 || previous.generation.get() != 7 || previous.root_lba != 2
+        } else {
+            previous.generation.get().checked_add(1) != Some(generation)
+        }
+    {
+        return Err("native-checkpoint-identity");
+    }
+    if generation == 12 {
+        storage_fixture::verify_predecessors(device).map_err(|_| "native-initial-trees")?;
+    }
+    Ok(Snapshot {
+        slot: state.slot,
+        current,
+        previous,
+    })
+}

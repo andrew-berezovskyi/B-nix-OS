@@ -129,6 +129,9 @@ pub(crate) use service::StorageVolume;
 #[path = "pci_storage_fixture.rs"]
 mod storage_fixture;
 #[cfg(feature = "storage-service")]
+#[path = "pci_storage_native.rs"]
+pub(super) mod storage_native;
+#[cfg(feature = "storage-service")]
 pub(super) use storage_fixture::ReadProfile;
 #[cfg(feature = "storage-write-service")]
 pub(super) use storage_fixture::WriteProfile;
@@ -352,7 +355,7 @@ pub(super) fn run_storage<T>(
         &Tables,
         &mut FrameAllocator<'_>,
     ) -> Result<T, &'static str>,
-) -> Result<T, &'static str> {
+) -> Result<(T, Option<storage_native::Evidence>), &'static str> {
     run_admitted_device(
         tables,
         frames,

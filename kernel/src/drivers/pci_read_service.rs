@@ -21,6 +21,7 @@ use super::{
     BYTES, ReadBus,
     blocks::{GptScratch, NativeBlocks},
     storage_fixture::{self, CreationFixture, ReadProfile},
+    storage_native::{self, Inventory},
 };
 
 use crate::memory::paging::Tables;
@@ -113,12 +114,15 @@ pub(super) fn mount_and_read<T>(
         &Tables,
         &mut FrameAllocator<'_>,
     ) -> Result<T, &'static str>,
-) -> Result<T, &'static str> {
+) -> Result<(T, Option<storage_native::Evidence>), &'static str> {
+    let native = profile == ReadProfile::NativeReopen;
+    let identity: fn(u8) -> [u8; 16] = if native { storage_native::guid } else { guid };
+    let last = if native { storage_native::LAST } else { 255 };
     let mut disk = NativeBlocks::new(reader, BLOCKS).map_err(|_| "geometry")?;
     let mut gpt = GptScratch::new().map_err(|_| "gpt-scratch")?;
     let table = gpt.discover(&mut disk).map_err(|_| "gpt-invalid")?;
     if !matches!(table.copies, Copies::Matched)
-        || table.header.disk_guid() != guid(0)
+        || table.header.disk_guid() != identity(0)
         || table.header.usable_lbas() != (34..=4062)
     {
         return Err("gpt-identity");
@@ -126,9 +130,9 @@ pub(super) fn mount_and_read<T>(
     let mut entries = table.table.iter();
     let partition = entries.next().ok_or("partition-missing")?;
     if partition.slot != 1
-        || partition.type_guid != guid(2)
-        || partition.unique_guid != guid(1)
-        || partition.lbas() != (64..=255)
+        || partition.type_guid != identity(2)
+        || partition.unique_guid != identity(1)
+        || partition.lbas() != (64..=last)
         || partition.attributes != 0
         || entries.next().is_some()
     {
@@ -139,6 +143,9 @@ pub(super) fn mount_and_read<T>(
     disk.trace_attempts(&trace);
     let mut partition =
         PartitionDevice::new(&mut disk, partition).map_err(|_| "partition-bounds")?;
+    if native {
+        return mount_native(&mut partition, tables, frames, operation);
+    }
     let state = recover(&mut partition, &mut [0; BYTES]).map_err(|_| "checkpoint-recovery")?;
     let (slot, generation, root_lba, previous_generation, previous_root) = match profile {
         ReadProfile::Initial => (1, 12, 8, 7, 2),
@@ -147,6 +154,7 @@ pub(super) fn mount_and_read<T>(
         ReadProfile::UnlinkReopen => (0, 13, 16, 12, 8),
         ReadProfile::CreateReopen | ReadProfile::MkdirReopen => (0, 13, 17, 12, 8),
         ReadProfile::RmdirReopen => (1, 14, 4, 13, 17),
+        ReadProfile::NativeReopen => return Err("native-profile-dispatch"),
     };
     let previous = state.other.map_err(|_| "checkpoint-identity")?;
     if state.slot != slot
@@ -282,7 +290,7 @@ pub(super) fn mount_and_read<T>(
             return Err("unlink-source-visibility");
         }
         mounted.remove(owner).map_err(|_| "caller-removal")?;
-        return operation(mounted, tables, frames);
+        return operation(mounted, tables, frames).map(|value| (value, None));
     }
     if profile == ReadProfile::RenameReopen
         && !matches!(
@@ -374,7 +382,7 @@ pub(super) fn mount_and_read<T>(
     ) {
         return Err("caller-retirement");
     }
-    operation(mounted, tables, frames)
+    operation(mounted, tables, frames).map(|value| (value, None))
 }
 
 // Keep the small new-entry lookup/EOF scratch outside the active native
@@ -460,4 +468,55 @@ fn verify_removed_mounted<D: BlockDevice>(
         }
     }
     Ok(())
+}
+
+#[inline(never)]
+fn prepare_native_mount<'device, 'root, D: BlockDevice>(
+    device: &'device mut D,
+    root: &'root mut [u8],
+    inventory: &mut Inventory,
+) -> Result<Vec<MountedVolume<'device, 'root, D, 8, 8>>, &'static str> {
+    let mut owner = Vec::new();
+    owner
+        .try_reserve_exact(1)
+        .map_err(|_| "native-volume-allocation")?;
+    let mounted = MountedVolume::mount(
+        device,
+        storage_native::guid(3),
+        root,
+        inventory.scratch(),
+        2,
+    )
+    .map_err(|_| "native-volume-inventory")?;
+    owner.push(mounted);
+    Ok(owner)
+}
+
+#[inline(never)]
+fn mount_native<T, D: BlockDevice>(
+    device: &mut D,
+    tables: &Tables,
+    frames: &mut FrameAllocator<'_>,
+    operation: impl FnOnce(
+        &mut MountedVolume<'_, '_, D, 8, 8>,
+        &Tables,
+        &mut FrameAllocator<'_>,
+    ) -> Result<T, &'static str>,
+) -> Result<(T, Option<storage_native::Evidence>), &'static str> {
+    let state = storage_native::snapshot(device)?;
+    if state.current.generation.get() < 13 {
+        return Err("native-reopen-generation");
+    }
+    let mut inventory = Inventory::new()?;
+    inventory.scan(device, state.previous, state.current)?;
+    let summary = inventory.scan(device, state.current, state.previous)?;
+    let evidence = storage_native::Evidence::new(state, &summary);
+    let mut root = [0; BYTES];
+    let mut mount_owner = prepare_native_mount(device, &mut root, &mut inventory)?;
+    let mounted = &mut mount_owner[0];
+    if mounted.checkpoint() != state.current || *mounted.summary() != summary {
+        return Err("native-reopen-mount");
+    }
+    let result = operation(mounted, tables, frames)?;
+    Ok((result, Some(evidence)))
 }

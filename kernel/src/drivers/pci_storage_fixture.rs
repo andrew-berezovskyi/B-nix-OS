@@ -32,6 +32,7 @@ pub(crate) enum ReadProfile {
     CreateReopen,
     MkdirReopen,
     RmdirReopen,
+    NativeReopen,
 }
 
 #[cfg(feature = "storage-write-service")]
@@ -43,6 +44,7 @@ pub(crate) enum WriteProfile {
     Create,
     Mkdir,
     Rmdir,
+    Native,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

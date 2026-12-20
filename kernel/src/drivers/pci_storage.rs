@@ -23,6 +23,7 @@ const UNLINK_REOPEN_PROFILE: &str = "q35-rootfs-unlink-reopen-v1";
 const CREATE_REOPEN_PROFILE: &str = "q35-rootfs-create-reopen-v1";
 const MKDIR_REOPEN_PROFILE: &str = "q35-rootfs-mkdir-reopen-v1";
 const RMDIR_REOPEN_PROFILE: &str = "q35-rootfs-rmdir-reopen-v1";
+const NATIVE_REOPEN_PROFILE: &str = "q35-rootfs-native-reopen-v1";
 #[cfg(feature = "storage-write-service")]
 const WRITE_PROFILE: &str = "q35-rootfs-rw-v1";
 #[cfg(feature = "storage-write-service")]
@@ -35,6 +36,8 @@ const CREATE_PROFILE: &str = "q35-rootfs-create-v1";
 const MKDIR_PROFILE: &str = "q35-rootfs-mkdir-v1";
 #[cfg(feature = "storage-write-service")]
 const RMDIR_PROFILE: &str = "q35-rootfs-rmdir-v1";
+#[cfg(feature = "storage-write-service")]
+const NATIVE_PROFILE: &str = "q35-rootfs-native-v1";
 const ROOT_PORT: u32 = 0x000c_1b36;
 const MODERN_BLOCK: u32 = 0x1042_1af4;
 const WINDOW_BYTES: u64 = 1 << 20;
@@ -106,6 +109,11 @@ pub(crate) unsafe fn run_service<T>(
         {
             read::ReadProfile::RmdirReopen
         }
+        Some(NATIVE_REOPEN_PROFILE)
+            if option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE").is_none() =>
+        {
+            read::ReadProfile::NativeReopen
+        }
         _ => {
             serial::line(format_args!(
                 "BNIX_STORAGE_SERVICE outcome=skipped reason=profile config_writes=0"
@@ -142,7 +150,17 @@ pub(crate) unsafe fn run_service<T>(
         }
     };
     let bus = fixture.address.bus;
-    let outcome = read::run_storage(tables, frames, &mut fixture, profile, operation);
+    let mut started = false;
+    let outcome = read::run_storage(
+        tables,
+        frames,
+        &mut fixture,
+        profile,
+        |mounted, tables, frames| {
+            started = true;
+            operation(mounted, tables, frames)
+        },
+    );
     assert!(
         fixture.io.restore_verified(),
         "storage PCI selector restore failed"
@@ -150,43 +168,58 @@ pub(crate) unsafe fn run_service<T>(
     // The generic lease returned only after reset, exact PCI Command/BAR
     // restoration, scoped MMIO revocation and DMA frame reclamation.
     match outcome {
-        Ok(value) if profile == read::ReadProfile::RmdirReopen => {
+        Ok((value, Some(evidence))) => {
+            assert!(profile == read::ReadProfile::NativeReopen);
+            let state = evidence.state;
+            serial::line(format_args!(
+                "BNIX_STORAGE_SERVICE outcome=native-reopened bdf={bus:02x}:00.0 generation={} slot={} previous_generation={} root_lba={} directories={} files={} file_bytes={} readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1",
+                state.current.generation,
+                state.slot,
+                state.previous.generation,
+                state.current.root_lba,
+                evidence.directories,
+                evidence.files,
+                evidence.file_bytes,
+            ));
+            Some(value)
+        }
+        Ok((value, None)) if profile == read::ReadProfile::RmdirReopen => {
             serial::line(format_args!(
                 "BNIX_STORAGE_SERVICE outcome=rmdir-reopened bdf={bus:02x}:00.0 generation=14 slot=1 root_lba=4 previous_generation=13 previous_root=17 directories=1 files=1 file_bytes=600 directory_absent=1 report_preserved=1 reused_free=1 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
             ));
             Some(value)
         }
-        Ok(value) if profile == read::ReadProfile::CreateReopen => {
+        Ok((value, None)) if profile == read::ReadProfile::CreateReopen => {
             serial::line(format_args!(
                 "BNIX_STORAGE_SERVICE outcome=create-reopened bdf={bus:02x}:00.0 generation=13 slot=0 root_lba=17 previous_generation=12 previous_root=8 directories=1 files=2 file_bytes=600 created=created inode=0x800000000000000d empty_bytes=0 report_preserved=1 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
             ));
             Some(value)
         }
-        Ok(value) if profile == read::ReadProfile::MkdirReopen => {
+        Ok((value, None)) if profile == read::ReadProfile::MkdirReopen => {
             serial::line(format_args!(
                 "BNIX_STORAGE_SERVICE outcome=mkdir-reopened bdf={bus:02x}:00.0 generation=13 slot=0 root_lba=17 previous_generation=12 previous_root=8 directories=2 files=1 file_bytes=600 directory=folder inode=0x800000000000000d child_leaves=0 report_preserved=1 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
             ));
             Some(value)
         }
-        Ok(value) if profile == read::ReadProfile::UnlinkReopen => {
+        Ok((value, None)) if profile == read::ReadProfile::UnlinkReopen => {
             serial::line(format_args!(
                 "BNIX_STORAGE_SERVICE outcome=unlink-reopened bdf={bus:02x}:00.0 generation=13 slot=0 root_lba=16 previous_generation=12 previous_root=8 files=0 file_bytes=0 source_absent=1 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
             ));
             Some(value)
         }
-        Ok(value) if profile == read::ReadProfile::RenameReopen => {
+        Ok((value, None)) if profile == read::ReadProfile::RenameReopen => {
             serial::line(format_args!(
                 "BNIX_STORAGE_SERVICE outcome=rename-reopened bdf={bus:02x}:00.0 generation=13 slot=0 root_lba=15 previous_generation=12 previous_root=8 file_bytes=600 source_absent=1 destination=renamed readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
             ));
             Some(value)
         }
-        Ok(value) if profile == read::ReadProfile::RangeReopen => {
+        Ok((value, None)) if profile == read::ReadProfile::RangeReopen => {
             serial::line(format_args!(
                 "BNIX_STORAGE_SERVICE outcome=reopened bdf={bus:02x}:00.0 generation=13 slot=0 root_lba=18 previous_generation=12 previous_root=8 file_bytes=600 range_bytes=10 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
             ));
             Some(value)
         }
-        Ok(value) => {
+        Ok((value, None)) => {
             serial::line(format_args!(
                 "BNIX_STORAGE_SERVICE outcome=ready bdf={bus:02x}:00.0 generation=12 directories=1 files=1 bytes=600 denied_reads=0 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
             ));
@@ -197,6 +230,9 @@ pub(crate) unsafe fn run_service<T>(
                 "BNIX_STORAGE_SERVICE outcome=refused reason=not-readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
             ));
             None
+        }
+        Err(reason) if started && profile == read::ReadProfile::NativeReopen => {
+            panic!("native storage reopen callback failed: {reason}");
         }
         Err(reason) => {
             serial::line(format_args!(
@@ -233,6 +269,7 @@ pub(crate) unsafe fn run_write_service<T>(
         Some(CREATE_PROFILE) => (read::WriteProfile::Create, "BNIX_STORAGE_CREATE_SERVICE"),
         Some(MKDIR_PROFILE) => (read::WriteProfile::Mkdir, "BNIX_STORAGE_MKDIR_SERVICE"),
         Some(RMDIR_PROFILE) => (read::WriteProfile::Rmdir, "BNIX_STORAGE_RMDIR_SERVICE"),
+        Some(NATIVE_PROFILE) => (read::WriteProfile::Native, "BNIX_STORAGE_NATIVE_SERVICE"),
         _ => {
             serial::line(format_args!(
                 "BNIX_STORAGE_WRITE_SERVICE outcome=skipped reason=profile config_writes=0"
@@ -288,6 +325,25 @@ pub(crate) unsafe fn run_write_service<T>(
         "writable storage PCI selector restore failed"
     );
     match outcome {
+        Ok((value, evidence)) if profile == read::WriteProfile::Native => {
+            let native = evidence.native.expect("native publication evidence");
+            let state = native.volume.state;
+            serial::line(format_args!(
+                "{prefix} outcome=ready bdf={bus:02x}:00.0 initial_generation={} generation={} slot={} previous_generation={} root_lba={} directories={} files={} file_bytes={} commits={} writes={} flushes={} readonly=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1",
+                native.initial_generation,
+                state.current.generation,
+                state.slot,
+                state.previous.generation,
+                state.current.root_lba,
+                native.volume.directories,
+                native.volume.files,
+                native.volume.file_bytes,
+                native.counts.commits,
+                native.counts.writes,
+                native.counts.flushes,
+            ));
+            Ok(Some(value))
+        }
         Ok((value, evidence)) if profile == read::WriteProfile::Rmdir => {
             assert!(evidence.published && evidence.writes == 4 && evidence.flushes == 2);
             serial::line(format_args!(
