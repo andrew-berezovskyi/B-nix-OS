@@ -59,7 +59,7 @@ pub(in crate::process) use crate::process::ipc_slot::{
     IPC_ACCESS, IPC_BROKEN, IPC_FULL, IPC_SHORT,
 };
 #[cfg(not(feature = "vm-test"))]
-use root_ledger::RootLedger;
+use root_ledger::{Error as ReservationError, Reservation, RootLedger};
 
 #[cfg(not(feature = "vm-test"))]
 enum SpawnAdmissionError {
@@ -98,7 +98,7 @@ pub(in crate::process) struct Processes<'kernel, const N: usize> {
     console: console::Console,
     mailbox: Option<ipc::Mailbox>,
     #[cfg(not(feature = "vm-test"))]
-    root_ledger: RootLedger,
+    root_ledger: RootLedger<RootIdentity, N>,
     #[cfg(not(feature = "vm-test"))]
     spawned: u64,
     #[cfg(not(feature = "vm-test"))]
@@ -131,9 +131,13 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let identities =
             ProcessTable::new(BOOT_INIT_CREDENTIALS).expect("scheduler capacity includes init");
         #[cfg(not(feature = "vm-test"))]
-        let root_ledger = RootLedger::new()
-            .after_admission(init.admitted_frames())
-            .expect("initial native root reservation");
+        let root_ledger = {
+            let mut ledger = RootLedger::new();
+            ledger
+                .register(0, Self::root_reservation(&init))
+                .expect("initial native root reservation");
+            ledger
+        };
         live[0] = Some(Live {
             id: INIT,
             task: init,
@@ -216,12 +220,22 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         credentials: Option<Credentials>,
     ) -> Result<Pid, LifecycleError> {
         #[cfg(not(feature = "vm-test"))]
-        let next_ledger = match self.root_ledger.after_admission(task.admitted_frames()) {
-            Ok(next) => next,
-            Err(error) => {
+        let (index, reservation) = {
+            let Some(index) = self.live.iter().position(Option::is_none) else {
                 task.retire(frames);
+                return Err(LifecycleError::Full);
+            };
+            let reservation = Self::root_reservation(&task);
+            if let Err(error) = self.root_ledger.validate_admission(index, reservation) {
+                // Only arithmetic refusal proves that the provisional root is
+                // distinct from every published reservation. A conflicting
+                // owner is an invariant failure; do not reclaim its frames.
+                if error == ReservationError::Overflow {
+                    task.retire(frames);
+                }
                 panic!("native root reservation accounting: {error:?}");
             }
+            (index, reservation)
         };
         let admitted = match credentials {
             Some(assigned) => self.identities.spawn_with_credentials(parent, assigned),
@@ -239,14 +253,19 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         };
         // The lifecycle table counts every live root plus the zombies. A
         // newly registered identity guarantees room in both live and ready.
-        *self.live.iter_mut().find(|slot| slot.is_none()).unwrap() = Some(Live {
+        #[cfg(feature = "vm-test")]
+        let index = self.live.iter().position(Option::is_none).unwrap();
+        assert!(self.live[index].is_none());
+        self.live[index] = Some(Live {
             id,
             task,
             files: native_files::Files::new(),
         });
         #[cfg(not(feature = "vm-test"))]
         {
-            self.root_ledger = next_ledger;
+            self.root_ledger
+                .register(index, reservation)
+                .expect("preflighted native root reservation");
             self.spawned += 1;
         }
         Ok(id)
@@ -391,6 +410,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             crate::arch::serial::line(format_args!("BNIX_BOOT_YIELD_DISPATCH pid={}", id.get()));
         }
         let index = self.index(id).expect("ready process owns a live root");
+        #[cfg(not(feature = "vm-test"))]
+        self.verify_live_root(index);
         let task = &mut self.live[index].as_mut().unwrap().task;
         let root = paging::root();
         #[cfg(not(feature = "vm-test"))]
@@ -458,6 +479,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 Ok(Event::SpawnReturned(id, result))
             }
             Ok(Slice::Blocked(Blocking::File(request))) => {
+                #[cfg(not(feature = "vm-test"))]
+                self.verify_live_root(index);
                 let result = if let Some(service) = external {
                     let credentials = self.credentials(id).expect("dispatched process is live");
                     let live = self.live[index].as_mut().unwrap();
@@ -482,7 +505,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 #[cfg(feature = "vm-test")]
                 task.space.destroy(frames);
                 #[cfg(not(feature = "vm-test"))]
-                Self::retire_task(&mut self.root_ledger, task, frames);
+                Self::retire_task(&mut self.root_ledger, index, task, frames);
                 let notification = self
                     .identities
                     .exit(id, exit_status)
@@ -500,7 +523,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     service.retire(INIT)?;
                 }
                 let task = self.live[index].take().unwrap().task;
-                Self::retire_task(&mut self.root_ledger, task, frames);
+                Self::retire_task(&mut self.root_ledger, index, task, frames);
                 self.identities
                     .retire_init(lifecycle_status(&outcome))
                     .expect("one terminal result for the initial supervisor");
@@ -666,6 +689,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let index = self
             .index(parent)
             .expect("wait reply belongs to a live parent");
+        #[cfg(not(feature = "vm-test"))]
+        self.verify_live_root(index);
         self.live[index]
             .as_mut()
             .unwrap()
@@ -674,13 +699,44 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     }
 
     #[cfg(not(feature = "vm-test"))]
-    fn retire_task(ledger: &mut RootLedger, task: Task<'kernel>, frames: &mut impl FrameAccess) {
+    fn root_reservation(task: &Task<'kernel>) -> Reservation<RootIdentity> {
+        task.verify_continuation_root()
+            .expect("exact native reservation lifetime");
         let count = task.admitted_frames();
-        let next = ledger
-            .after_retirement(count)
+        assert_eq!(
+            task.space.owned_frame_count(),
+            count,
+            "static native root reservation changed"
+        );
+        Reservation::new(task.space.identity(), task.space.root(), count)
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    fn verify_live_root(&self, index: usize) {
+        let task = &self.live[index]
+            .as_ref()
+            .expect("live root reservation slot")
+            .task;
+        self.root_ledger
+            .verify(index, Self::root_reservation(task))
+            .expect("registered native root lifetime");
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    fn retire_task(
+        ledger: &mut RootLedger<RootIdentity, N>,
+        index: usize,
+        task: Task<'kernel>,
+        frames: &mut impl FrameAccess,
+    ) {
+        let reservation = Self::root_reservation(&task);
+        ledger
+            .validate_retirement(index, reservation)
             .expect("native root retirement accounting");
-        assert_eq!(task.retire(frames), count);
-        *ledger = next;
+        assert_eq!(task.retire(frames), reservation.frames);
+        ledger
+            .retire(index, reservation)
+            .expect("preflighted native root retirement");
     }
 
     /// Revoke the inactive owner and every pending condition before freeing
@@ -712,12 +768,16 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         }
         // Do not move the large table onto the supervisor stack or publish
         // fabricated terminal records for abandoned, inactive tasks.
+        #[cfg(feature = "vm-test")]
         for slot in &mut self.live {
             if let Some(task) = slot.take() {
-                #[cfg(feature = "vm-test")]
                 task.task.space.destroy(frames);
-                #[cfg(not(feature = "vm-test"))]
-                Self::retire_task(&mut self.root_ledger, task.task, frames);
+            }
+        }
+        #[cfg(not(feature = "vm-test"))]
+        for (index, slot) in self.live.iter_mut().enumerate() {
+            if let Some(task) = slot.take() {
+                Self::retire_task(&mut self.root_ledger, index, task.task, frames);
             }
         }
         #[cfg(not(feature = "vm-test"))]

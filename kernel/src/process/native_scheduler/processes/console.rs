@@ -90,6 +90,7 @@ impl<const N: usize> Processes<'_, N> {
         let index = self
             .index(pid)
             .expect("blocked console reader owns a live process");
+        self.verify_live_root(index);
         self.live[index]
             .as_ref()
             .unwrap()
