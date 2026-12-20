@@ -102,7 +102,7 @@ pub struct NamespaceRequest<'a> {
     pub change: Change<'a>,
 }
 
-/// Create an empty regular file under an existing canonical child parent.
+/// Create an empty regular file or directory under a canonical child parent.
 /// The new file ID and its ownership come solely from the mounted owner.
 pub struct NestedCreation<'a> {
     pub parent: &'a str,
@@ -110,7 +110,7 @@ pub struct NestedCreation<'a> {
     pub mode: u16,
 }
 
-/// Unlink a regular file in an existing canonical child parent. The target
+/// Unlink a regular file or remove an empty directory in a canonical child. The target
 /// inode is resolved from the authorized namespace and never caller-supplied.
 pub struct NestedRemoval<'a> {
     pub parent: &'a str,
@@ -618,12 +618,38 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         scratch: namespace_edit::Scratch<'_>,
         inventory_budget: u32,
     ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
-        self.edit_file_in(
+        self.edit_child_in(
             id,
             NestedMountEdit {
                 parent: request.parent,
                 name: request.name,
                 change: namespace_edit::nested::NestedChange::Create { mode: request.mode },
+            },
+            pinned,
+            lookup,
+            scratch,
+            inventory_budget,
+        )
+    }
+
+    /// Create a new empty directory below an existing canonical child parent.
+    /// The new zero-leaf child descriptor binds its trusted inode, credentials
+    /// and stable parent identity through the same COW publication.
+    pub fn create_dir_in(
+        &mut self,
+        id: NonZeroU64,
+        request: NestedCreation<'_>,
+        pinned: &[Extent],
+        lookup: LookupScratch<'_>,
+        scratch: namespace_edit::Scratch<'_>,
+        inventory_budget: u32,
+    ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+        self.edit_child_in(
+            id,
+            NestedMountEdit {
+                parent: request.parent,
+                name: request.name,
+                change: namespace_edit::nested::NestedChange::Mkdir { mode: request.mode },
             },
             pinned,
             lookup,
@@ -644,12 +670,38 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         scratch: namespace_edit::Scratch<'_>,
         inventory_budget: u32,
     ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
-        self.edit_file_in(
+        self.edit_child_in(
             id,
             NestedMountEdit {
                 parent: request.parent,
                 name: request.name,
                 change: namespace_edit::nested::NestedChange::Unlink,
+            },
+            pinned,
+            lookup,
+            scratch,
+            inventory_budget,
+        )
+    }
+
+    /// Remove an existing empty child directory from its canonical parent.
+    /// A live descriptor inside the child or nonempty contents refuse before
+    /// mutation. The stable parent identity and both retained trees persist.
+    pub fn remove_dir_in(
+        &mut self,
+        id: NonZeroU64,
+        request: NestedRemoval<'_>,
+        pinned: &[Extent],
+        lookup: LookupScratch<'_>,
+        scratch: namespace_edit::Scratch<'_>,
+        inventory_budget: u32,
+    ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+        self.edit_child_in(
+            id,
+            NestedMountEdit {
+                parent: request.parent,
+                name: request.name,
+                change: namespace_edit::nested::NestedChange::Rmdir,
             },
             pinned,
             lookup,
@@ -674,7 +726,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         self.check_healthy()?;
         let (_, _, handle) = self.handle(id, request.descriptor)?;
         let (parent, name) = handle.name().rsplit_once('/').ok_or(Error::InvalidPath)?;
-        self.edit_file_in(
+        self.edit_child_in(
             id,
             NestedMountEdit {
                 parent,
@@ -722,7 +774,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         )
     }
 
-    fn edit_file_in(
+    fn edit_child_in(
         &mut self,
         id: NonZeroU64,
         request: NestedMountEdit<'_>,
@@ -752,9 +804,16 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         {
             return Err(Error::InvalidPath);
         }
-        if let namespace_edit::nested::NestedChange::Create { mode } = request.change {
-            crate::inode::validate_mode(mode)
-                .map_err(|error| Error::Namespace(namespace_edit::Error::Inode(error)))?;
+        match request.change {
+            namespace_edit::nested::NestedChange::Create { mode } => {
+                crate::inode::validate_mode(mode)
+                    .map_err(|error| Error::Namespace(namespace_edit::Error::Inode(error)))?
+            }
+            namespace_edit::nested::NestedChange::Mkdir { mode } => {
+                crate::volume::validate_mode(mode)
+                    .map_err(|error| Error::Namespace(namespace_edit::Error::Child(error)))?
+            }
+            _ => {}
         }
         let process = self.process_index(id)?;
         let credentials = self.processes[process].as_ref().unwrap().credentials;
@@ -777,14 +836,25 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                     .strip_prefix(request.parent)
                     .and_then(|suffix| suffix.strip_prefix('/'));
                 let same_path = tail == Some(request.name);
+                let descendant = tail
+                    .and_then(|tail| tail.strip_prefix(request.name))
+                    .and_then(|tail| tail.strip_prefix('/'))
+                    .is_some();
                 if matches!(
                     request.change,
                     namespace_edit::nested::NestedChange::Create { .. }
+                        | namespace_edit::nested::NestedChange::Mkdir { .. }
                 ) {
                     if same_inode {
                         return Err(namespace_edit::Error::InodeInUse(inode));
                     }
-                    if same_path {
+                    if same_path
+                        || descendant
+                            && matches!(
+                                request.change,
+                                namespace_edit::nested::NestedChange::Mkdir { .. }
+                            )
+                    {
                         return Err(namespace_edit::Error::Stale);
                     }
                 } else {
@@ -795,7 +865,13 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                         return Err(namespace_edit::Error::Stale);
                     }
                     if same_inode
-                        && matches!(request.change, namespace_edit::nested::NestedChange::Unlink)
+                        && matches!(
+                            request.change,
+                            namespace_edit::nested::NestedChange::Unlink
+                                | namespace_edit::nested::NestedChange::Rmdir
+                        )
+                        || descendant
+                            && matches!(request.change, namespace_edit::nested::NestedChange::Rmdir)
                     {
                         return Err(namespace_edit::Error::Busy);
                     }
@@ -803,7 +879,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
             }
             Ok(())
         };
-        let result = namespace_edit::nested::edit_file(
+        let result = namespace_edit::nested::edit_child(
             self.device,
             namespace_edit::nested::NestedEdit {
                 checkpoint: self.checkpoint,
