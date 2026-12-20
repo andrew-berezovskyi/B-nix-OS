@@ -1254,3 +1254,131 @@ fn streaming_old_read_and_publication_errors_keep_exact_progress() {
     assert_eq!(transfer, [0; BYTES]);
     assert_eq!(stage, [0; 2 * BYTES]);
 }
+
+#[test]
+fn buffered_write_replaces_one_page_of_shallow_multipage_index() {
+    let mut disk = disk(0o640);
+    let geometry = disk.geometry();
+    let directory = Root::parse(geometry, 3, &disk.sectors[3])
+        .unwrap()
+        .directory;
+    directory::encode(
+        directory.inode,
+        &[
+            directory::Entry {
+                inode: id(9),
+                kind: Kind::File,
+                name: "report",
+            },
+            directory::Entry {
+                inode: id(10),
+                kind: Kind::File,
+                name: "spare",
+            },
+        ],
+        &mut disk.sectors[4],
+    )
+    .unwrap();
+    for (lba, entry) in [
+        (
+            13,
+            inode_index::Entry {
+                inode: id(9),
+                metadata_lba: 6,
+            },
+        ),
+        (
+            14,
+            inode_index::Entry {
+                inode: id(10),
+                metadata_lba: 15,
+            },
+        ),
+    ] {
+        inode_index::encode(geometry, lba as u64, &[entry], &mut disk.sectors[lba]).unwrap();
+    }
+    inode::encode(
+        geometry,
+        15,
+        inode::Metadata {
+            inode: id(10),
+            len_bytes: 0,
+            uid: OWNER.uid,
+            gid: OWNER.gid,
+            mode: 0o640,
+        },
+        &[],
+        &mut disk.sectors[15],
+    )
+    .unwrap();
+    for (slot, root_lba) in [(0, 2), (1, 3)] {
+        volume::encode(
+            geometry,
+            root_lba,
+            directory,
+            &[one_block(4)],
+            &[Extent { start: 13, end: 15 }],
+            &mut disk.sectors[root_lba as usize],
+        )
+        .unwrap();
+        Checkpoint {
+            volume: VOLUME,
+            generation: id(7 + slot as u64),
+            root_lba,
+            root_checksum: root_checksum(&disk.sectors[root_lba as usize]),
+        }
+        .encode(geometry, &mut disk.sectors[slot])
+        .unwrap();
+    }
+    let original = disk.sectors;
+    assert_eq!(
+        execute(&mut disk, request(510, &[]), &[]),
+        Ok(Outcome::Unchanged { length: 600 })
+    );
+    assert!(disk.actions.is_empty());
+    assert!(matches!(
+        execute(&mut disk, request(510, b"range"), &[]),
+        Ok(Outcome::Committed {
+            bytes: 5,
+            length: 600,
+            ..
+        })
+    ));
+    let recovered = recover(&mut disk, &mut [0; BYTES]).unwrap();
+    assert_eq!(recovered.checkpoint.generation, id(9));
+    assert_eq!(recovered.other.unwrap().generation, id(8));
+    let root_sector = disk.sectors[recovered.checkpoint.root_lba as usize];
+    let root = Root::parse(geometry, recovered.checkpoint.root_lba, &root_sector).unwrap();
+    assert!(root.directory_extents().eq([one_block(4)]));
+    let mut pages = root
+        .index_extents()
+        .flat_map(|extent| extent.start..extent.end);
+    let page = pages.next().unwrap();
+    assert_ne!(page, 13);
+    assert_eq!(pages.next(), Some(14));
+    assert_eq!(pages.next(), None);
+    let index = Index::parse(geometry, page, &disk.sectors[page as usize]).unwrap();
+    let location = index.lookup(id(9)).unwrap();
+    assert_ne!(location, 6);
+    let inode_sector = disk.sectors[location as usize];
+    let inode = Inode::parse(geometry, location, &inode_sector).unwrap();
+    let mut payload = [0; 600];
+    assert_eq!(
+        file::read_at(
+            &mut disk,
+            &inode,
+            OWNER,
+            0,
+            &mut payload,
+            &mut [0; BYTES],
+            NonZeroU32::MIN
+        ),
+        Ok(600)
+    );
+    let mut expected = old_bytes();
+    expected[510..515].copy_from_slice(b"range");
+    assert_eq!(&payload[..], &expected);
+    for lba in [1, 2, 3, 4, 6, 8, 11, 13, 14, 15] {
+        assert_eq!(disk.sectors[lba], original[lba]);
+    }
+}

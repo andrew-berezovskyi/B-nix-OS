@@ -63,24 +63,39 @@ pub fn encode(
     index: &[Extent],
     sector: &mut [u8],
 ) -> Result<(), Error> {
+    encode_extents(
+        geometry,
+        lba,
+        directory,
+        leaves.iter().copied(),
+        index.iter().copied(),
+        sector,
+    )
+}
+
+fn encode_extents(
+    geometry: Geometry,
+    lba: u64,
+    directory: RootDirectory,
+    leaves: impl Iterator<Item = Extent> + Clone,
+    index: impl Iterator<Item = Extent> + Clone,
+    sector: &mut [u8],
+) -> Result<(), Error> {
     validate_sector(geometry, lba, sector.len())?;
     validate_mode(directory.mode)?;
-    let count = leaves.len().checked_add(index.len()).ok_or(Error::Full)?;
+    let leaf_count = leaves.clone().count();
+    let index_count = index.clone().count();
+    let count = leaf_count.checked_add(index_count).ok_or(Error::Full)?;
     if count > (sector.len() - HEADER - CHECKSUM) / RECORD {
         return Err(Error::Full);
     }
-    validate_extents(geometry, lba, count, |i| {
-        leaves
-            .get(i)
-            .copied()
-            .unwrap_or_else(|| index[i - leaves.len()])
-    })?;
+    validate_extents(geometry, lba, leaves.clone().chain(index.clone()))?;
     sector.fill(0);
     sector[..8].copy_from_slice(MAGIC);
     sector[8..12].copy_from_slice(&geometry.block_bytes().to_le_bytes());
     sector[12..14].copy_from_slice(&directory.mode.to_le_bytes());
-    sector[14] = leaves.len() as u8;
-    sector[15] = index.len() as u8;
+    sector[14] = leaf_count as u8;
+    sector[15] = index_count as u8;
     sector[16..24].copy_from_slice(&geometry.block_count().to_le_bytes());
     sector[24..32].copy_from_slice(&lba.to_le_bytes());
     sector[32..40].copy_from_slice(&directory.inode.get().to_le_bytes());
@@ -89,7 +104,7 @@ pub fn encode(
     let end = HEADER + count * RECORD;
     for (record, extent) in sector[HEADER..end]
         .chunks_exact_mut(RECORD)
-        .zip(leaves.iter().chain(index))
+        .zip(leaves.chain(index))
     {
         record[..8].copy_from_slice(&extent.start.to_le_bytes());
         record[8..].copy_from_slice(&extent.end.to_le_bytes());
@@ -137,9 +152,11 @@ impl<'a> Root<'a> {
             mode,
         };
         let records = &sector[HEADER..end];
-        validate_extents(geometry, lba, count, |i| {
-            decode_extent(&records[i * RECORD..(i + 1) * RECORD])
-        })?;
+        validate_extents(
+            geometry,
+            lba,
+            records.chunks_exact(RECORD).map(decode_extent),
+        )?;
         let (leaves, index) = records.split_at(leaves * RECORD);
         Ok(Self {
             directory,
@@ -148,12 +165,66 @@ impl<'a> Root<'a> {
         })
     }
 
-    pub fn directory_extents(&self) -> impl ExactSizeIterator<Item = Extent> + '_ {
+    pub fn directory_extents(&self) -> impl ExactSizeIterator<Item = Extent> + Clone + '_ {
         self.leaves.chunks_exact(RECORD).map(decode_extent)
     }
 
-    pub fn index_extents(&self) -> impl ExactSizeIterator<Item = Extent> + '_ {
+    pub fn index_extents(&self) -> impl ExactSizeIterator<Item = Extent> + Clone + '_ {
         self.index.chunks_exact(RECORD).map(decode_extent)
+    }
+
+    /// Copy this descriptor to a new root, replacing exactly one global-index
+    /// page. Leave directory extents and other index pages in logical order.
+    /// The caller must reserve both new locations outside retained ownership.
+    pub(crate) fn encode_replaced_index_page(
+        &self,
+        geometry: Geometry,
+        root_lba: u64,
+        old_page: u64,
+        new_page: u64,
+        output: &mut [u8],
+    ) -> Result<(), Error> {
+        if !self
+            .index_extents()
+            .any(|extent| (extent.start..extent.end).contains(&old_page))
+            || self
+                .directory_extents()
+                .chain(self.index_extents())
+                .any(|extent| (extent.start..extent.end).contains(&new_page))
+        {
+            return Err(Error::Extent);
+        }
+        let new_end = new_page.checked_add(1).ok_or(Error::Extent)?;
+        let replacement = self.index_extents().flat_map(|extent| {
+            if (extent.start..extent.end).contains(&old_page) {
+                [
+                    (extent.start < old_page).then_some(Extent {
+                        start: extent.start,
+                        end: old_page,
+                    }),
+                    Some(Extent {
+                        start: new_page,
+                        end: new_end,
+                    }),
+                    (old_page + 1 < extent.end).then_some(Extent {
+                        start: old_page + 1,
+                        end: extent.end,
+                    }),
+                ]
+            } else {
+                [Some(extent), None, None]
+            }
+            .into_iter()
+            .flatten()
+        });
+        encode_extents(
+            geometry,
+            root_lba,
+            self.directory,
+            self.directory_extents(),
+            replacement,
+            output,
+        )
     }
 }
 
@@ -188,17 +259,16 @@ pub(crate) fn validate_mode(mode: u16) -> Result<(), Error> {
 fn validate_extents(
     geometry: Geometry,
     lba: u64,
-    count: usize,
-    extent: impl Fn(usize) -> Extent,
+    extents: impl Iterator<Item = Extent> + Clone,
 ) -> Result<(), Error> {
-    for index in 0..count {
-        let current = extent(index);
+    for (index, current) in extents.clone().enumerate() {
         if current.start < FIRST_ROOT_LBA
             || current.start >= current.end
             || current.end > geometry.block_count()
             || (current.start..current.end).contains(&lba)
-            || (0..index)
-                .map(&extent)
+            || extents
+                .clone()
+                .take(index)
                 .any(|prior| prior.start < current.end && current.start < prior.end)
         {
             return Err(Error::Extent);
