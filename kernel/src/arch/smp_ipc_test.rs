@@ -5,7 +5,7 @@ use crate::{
     boot::mp::Boot,
     process::ipc_slot::{IPC_ACCESS, IPC_BROKEN, IPC_SHORT, IpcMessage, IpcSlot},
 };
-use bnix_lifecycle::{INIT, Pid, ProcessTable};
+use bnix_lifecycle::{Credentials, INIT, Pid, ProcessTable};
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -106,7 +106,11 @@ pub(crate) fn run_bsp(boot: &Boot) -> Result<(), &'static str> {
         .enumerate()
         .find(|&(slot, _)| slot != bsp)
         .ok_or("SMP IPC requires an AP")?;
-    let mut identities = ProcessTable::<3>::new().map_err(|_| "SMP IPC identity table")?;
+    let mut identities = ProcessTable::<3>::new(Credentials {
+        uid: 1000,
+        gid: 1000,
+    })
+    .map_err(|_| "SMP IPC identity table")?;
     let receiver = identities
         .spawn(INIT)
         .map_err(|_| "SMP IPC receiver identity")?;

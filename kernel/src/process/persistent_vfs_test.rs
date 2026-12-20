@@ -2,7 +2,7 @@
 
 use bnix_abi::{FIRST_FILE_DESCRIPTOR, syscall};
 use bnix_gpt::block::BlockDevice;
-use bnix_lifecycle::{ExitStatus, INIT, Pid};
+use bnix_lifecycle::{Credentials as ProcessCredentials, ExitStatus, INIT, Pid};
 use bnix_rootfs::{
     file::Credentials,
     inode_index,
@@ -31,6 +31,11 @@ const RELEASE: u64 = DATA + 16;
 const CAPACITY: usize = 4;
 const DENIED: i64 = -13;
 const SECTOR: usize = 512;
+const ALLOWED_CREDENTIALS: ProcessCredentials = ProcessCredentials { uid: 0, gid: 0 };
+const DENIED_CREDENTIALS: ProcessCredentials = ProcessCredentials {
+    uid: 1000,
+    gid: 1000,
+};
 
 global_asm!(include_str!("persistent_vfs_test.S"), exit = const syscall::EXIT, data = const DATA,
     open = const syscall::FILE_OPEN, read = const syscall::FILE_READ, seek = const syscall::FILE_SEEK,
@@ -125,9 +130,19 @@ impl<D: BlockDevice> ExternalService for Service<'_, '_, '_, D> {
     fn serve(
         &mut self,
         owner: Pid,
+        credentials: ProcessCredentials,
         space: &mut AddressSpace<'_>,
         request: native_files::Request,
     ) -> i64 {
+        let expected = if owner == self.denied {
+            DENIED_CREDENTIALS
+        } else {
+            ALLOWED_CREDENTIALS
+        };
+        assert_eq!(
+            credentials, expected,
+            "actual process credentials at dispatch"
+        );
         let before = self.reads.get();
         let mut operations = Operations {
             volume: self.volume,
@@ -207,29 +222,33 @@ pub(crate) fn run<D: BlockDevice>(
 ) {
     let baseline = frames.available();
     let mut processes = Processes::<CAPACITY>::new(task(tables, frames));
-    let first = processes.spawn(INIT, task(tables, frames), frames).unwrap();
-    let second = processes.spawn(INIT, task(tables, frames), frames).unwrap();
-    let denied = processes.spawn(INIT, task(tables, frames), frames).unwrap();
+    let first = processes
+        .spawn_with_credentials(INIT, task(tables, frames), frames, ALLOWED_CREDENTIALS)
+        .unwrap();
+    let second = processes
+        .spawn_with_credentials(INIT, task(tables, frames), frames, ALLOWED_CREDENTIALS)
+        .unwrap();
+    let denied = processes
+        .spawn_with_credentials(INIT, task(tables, frames), frames, DENIED_CREDENTIALS)
+        .unwrap();
     let roots = [INIT, first, second, denied].map(|id| processes.space(id).unwrap().root());
     for (index, root) in roots.iter().enumerate() {
         assert!(!roots[..index].contains(root));
     }
-    for (id, kind, credentials) in [
-        (first, 1, Credentials { uid: 0, gid: 0 }),
-        (second, 2, Credentials { uid: 0, gid: 0 }),
-        (
-            denied,
-            3,
-            Credentials {
-                uid: 1000,
-                gid: 1000,
-            },
-        ),
-    ] {
+    for (id, kind) in [(first, 1), (second, 2), (denied, 3)] {
         write(&mut processes, id, DATA, kind);
+        // The checked mounted owner receives the actual admitted process
+        // credentials, including for the deliberately denied third worker.
+        let credentials = processes.credentials(id).unwrap();
         assert!(
             volume
-                .register(NonZeroU64::new(id.get()).unwrap(), credentials)
+                .register(
+                    NonZeroU64::new(id.get()).unwrap(),
+                    Credentials {
+                        uid: credentials.uid,
+                        gid: credentials.gid,
+                    },
+                )
                 .is_ok()
         );
     }

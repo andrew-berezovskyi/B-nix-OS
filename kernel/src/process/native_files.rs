@@ -196,12 +196,14 @@ pub(super) trait FileOperations {
     }
 }
 
-/// A scoped service receives identities selected by the scheduler, never a
-/// caller-supplied owner. Terminal process cleanup retires its descriptor set.
+/// A scoped service receives the live issuing identity and its immutable
+/// effective credentials from the scheduler, never a caller-supplied owner
+/// or UID/GID. Terminal process cleanup retires its descriptor set.
 pub(super) trait ExternalService {
     fn serve(
         &mut self,
         owner: bnix_lifecycle::Pid,
+        credentials: bnix_lifecycle::Credentials,
         space: &mut AddressSpace<'_>,
         request: Request,
     ) -> i64;
