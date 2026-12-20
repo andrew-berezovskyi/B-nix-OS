@@ -17,6 +17,7 @@ use crate::{
 };
 
 pub(crate) mod nested;
+mod root_rename;
 
 #[derive(Clone, Copy)]
 pub enum Change<'a> {
@@ -246,8 +247,42 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
     if !directory.modifiable(request.credentials) {
         return Err(Error::Denied);
     }
-    let leaf = single_block(root.directory_extents()).ok_or(Error::Layout)?;
-    let index = single_block(root.index_extents()).ok_or(Error::Layout)?;
+    let leaf = single_block(root.directory_extents());
+    let index = single_block(root.index_extents());
+    if let Change::Rename(destination) = change
+        && (leaf.is_none() || index.is_none())
+    {
+        return root_rename::rename(
+            device,
+            crate::publication_guard::Snapshot {
+                slot: recovered.slot,
+                current: checkpoint,
+                previous,
+            },
+            root_rename::Rename {
+                source: request.name,
+                destination,
+                expected_inode,
+            },
+            pinned,
+            Scratch {
+                nodes: scratch.nodes,
+                jobs: scratch.jobs,
+                current_claims: scratch.current_claims,
+                previous_claims: scratch.previous_claims,
+                root: root_sector,
+                leaf: leaf_sector,
+                index: index_sector,
+                new_leaf,
+                new_index,
+                transfer,
+            },
+            inventory_budget,
+            guard,
+        );
+    }
+    let leaf = leaf.ok_or(Error::Layout)?;
+    let index = index.ok_or(Error::Layout)?;
 
     read(device, leaf, leaf_sector)?;
     let entries = Directory::parse(leaf_sector).map_err(Error::Directory)?;
