@@ -124,6 +124,14 @@ pub struct NestedRename<'a> {
     pub name: &'a str,
 }
 
+/// Rename within a particular authorized canonical parent. The owner checks
+/// the stored source descriptor's parent against this scope before I/O.
+pub struct NestedRenameWithin<'a> {
+    pub descriptor: usize,
+    pub parent: &'a str,
+    pub name: &'a str,
+}
+
 struct NestedMountEdit<'a> {
     parent: &'a str,
     name: &'a str,
@@ -675,6 +683,37 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                     inode: handle.inode,
                     destination: request.name,
                 },
+            },
+            pinned,
+            lookup,
+            scratch,
+            inventory_budget,
+        )
+    }
+
+    /// Bind a descriptor-based same-parent rename to an explicit path scope.
+    /// Checking the stored parent cannot access the device or change a handle.
+    /// The same exclusive owner then executes the existing exact rename.
+    pub fn rename_file_within(
+        &mut self,
+        id: NonZeroU64,
+        request: NestedRenameWithin<'_>,
+        pinned: &[Extent],
+        lookup: LookupScratch<'_>,
+        scratch: namespace_edit::Scratch<'_>,
+        inventory_budget: u32,
+    ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+        self.check_healthy()?;
+        let (_, _, handle) = self.handle(id, request.descriptor)?;
+        let (parent, _) = handle.name().rsplit_once('/').ok_or(Error::InvalidPath)?;
+        if parent != request.parent {
+            return Err(Error::InvalidPath);
+        }
+        self.rename_file_in(
+            id,
+            NestedRename {
+                descriptor: request.descriptor,
+                name: request.name,
             },
             pinned,
             lookup,

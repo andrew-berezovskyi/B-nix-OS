@@ -4346,3 +4346,97 @@ fn nested_rename_short_leaf_keeps_retained_tree_and_never_rebinds() {
     assert_eq!((owner.device.0.writes, owner.device.0.flushes), (1, 0));
     assert_eq!(&owner.device.0.sectors[..15], &original[..15]);
 }
+
+#[test]
+fn scoped_nested_rename_rejects_wrong_stored_parent_before_backend_access() {
+    struct ReadAudit {
+        disk: Disk,
+        reads: usize,
+    }
+    impl BlockDevice for ReadAudit {
+        type Error = &'static str;
+        fn geometry(&self) -> Geometry {
+            self.disk.geometry()
+        }
+        fn read_blocks(
+            &mut self,
+            range: Range<u64>,
+            output: &mut [u8],
+        ) -> Result<usize, Self::Error> {
+            self.reads += 1;
+            self.disk.read_blocks(range, output)
+        }
+    }
+    impl WritableBlockDevice for ReadAudit {
+        fn write_block(&mut self, lba: u64, data: &[u8]) -> Result<usize, Self::Error> {
+            self.disk.write_block(lba, data)
+        }
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.disk.flush()
+        }
+    }
+    let mut disk = ReadAudit {
+        disk: nested_write_disk(),
+        reads: 0,
+    };
+    let original = disk.disk.sectors;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    let sibling = owner
+        .open(id(1), "sibling", Access::ReadOnly, Lookup::new().scratch())
+        .unwrap();
+    let report = owner
+        .open_path(
+            id(1),
+            NESTED_PATH,
+            Access::ReadOnly,
+            nested_lookup(&mut Lookup::new()),
+        )
+        .unwrap();
+    let attempt = |owner: &mut WritableMount<'_, ReadAudit, 3, 2>, descriptor, parent| {
+        owner.rename_file_within(
+            id(1),
+            NestedRenameWithin {
+                descriptor,
+                parent,
+                name: "renamed",
+            },
+            &[],
+            nested_lookup(&mut Lookup::new()),
+            namespace_edit::Scratch {
+                nodes: &mut [inventory::Node::default(); 8],
+                jobs: &mut [inventory::DirectoryJob::default(); 2],
+                current_claims: &mut [EMPTY; 24],
+                previous_claims: &mut [EMPTY; 24],
+                root: &mut [0; WIDTH],
+                leaf: &mut [0; WIDTH],
+                index: &mut [0; WIDTH],
+                new_leaf: &mut [0; WIDTH],
+                new_index: &mut [0; WIDTH],
+                transfer: &mut [0; WIDTH],
+            },
+            8,
+        )
+    };
+    let reads = owner.device.reads;
+    assert_eq!(
+        attempt(&mut owner, sibling, "docs/notes"),
+        Err(Error::InvalidPath)
+    );
+    assert_eq!(attempt(&mut owner, report, "docs"), Err(Error::InvalidPath));
+    assert_eq!(owner.device.reads, reads);
+    assert_eq!(
+        (owner.device.disk.writes, owner.device.disk.flushes),
+        (0, 0)
+    );
+    assert_eq!(owner.device.disk.sectors, original);
+    assert!(!owner.requires_recovery());
+    assert_eq!(owner.handle(id(1), sibling).unwrap().2.name(), "sibling");
+    assert!(
+        matches!(attempt(&mut owner, report, "docs/notes"), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.root_lba == 18)
+    );
+    assert_eq!(
+        owner.handle(id(1), report).unwrap().2.name(),
+        "docs/notes/renamed"
+    );
+}

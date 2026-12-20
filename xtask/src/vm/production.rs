@@ -610,7 +610,7 @@ fn stock_shell_refusal() -> Result {
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();
     const UNKNOWN: &str = "shell: unknown command";
-    const INPUT: [(&str, &[u8]); 28] = [
+    const INPUT: [(&str, &[u8]); 30] = [
         COMMANDS[0],
         COMMANDS[1],
         COMMANDS[2],
@@ -638,6 +638,8 @@ fn stock_shell_refusal() -> Result {
         (UNKNOWN, b"rw-nested-create-refused\r"),
         (UNKNOWN, b"rw-nested-general\r"),
         (UNKNOWN, b"rw-nested-general-refused\r"),
+        (UNKNOWN, b"rw-nested-general-rename\r"),
+        (UNKNOWN, b"rw-nested-general-rename-refused\r"),
         (UNKNOWN, b"exit 23\r"),
     ];
     let byte_count = INPUT.iter().map(|(_, bytes)| bytes.len()).sum();
@@ -653,7 +655,7 @@ fn stock_shell_refusal() -> Result {
                 super::native_topology_verdict(log, 1)?;
                 ap_timer_verdict(log, 1, true)?;
                 frozen_tables_verdict(log, INIT_STARTED)?;
-                if log.lines().filter(|&line| line == UNKNOWN).count() != 23
+                if log.lines().filter(|&line| line == UNKNOWN).count() != 25
                     || log.contains("storage-fd-fault-ready")
                     || log.contains("storage-fd-fresh-ok")
                     || log.contains("storage-rw-write-ok")
@@ -677,6 +679,8 @@ fn stock_shell_refusal() -> Result {
                     || log.contains("storage-rw-nested-create-refused-ok")
                     || log.contains("storage-rw-nested-general-ok")
                     || log.contains("storage-rw-nested-general-refused-ok")
+                    || log.contains("storage-rw-nested-general-rename-ok")
+                    || log.contains("storage-rw-nested-general-rename-refused-ok")
                     || log.contains("storage-probe-failed")
                 {
                     return Err(
@@ -778,6 +782,9 @@ const NESTED_GENERAL_PUBLISHED: &str = "BNIX_STORAGE_NATIVE_NESTED_SERVICE outco
 const NESTED_GENERAL_REOPENED: &str = "BNIX_STORAGE_SERVICE outcome=native-nested-reopened bdf=01:00.0 generation=15 slot=0 previous_generation=14 root_lba=28 directories=3 files=2 file_bytes=605 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
 const NESTED_GENERAL_REFUSED: &str = "BNIX_STORAGE_NATIVE_NESTED_SERVICE outcome=refused reason=readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
 
+const NESTED_GENERAL_RENAME_PUBLISHED: &str = "BNIX_STORAGE_NATIVE_NESTED_SERVICE outcome=ready bdf=01:00.0 initial_generation=12 generation=13 slot=0 previous_generation=12 root_lba=18 directories=3 files=2 file_bytes=605 commits=1 writes=5 flushes=2 readonly=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+const NESTED_GENERAL_RENAME_REOPENED: &str = "BNIX_STORAGE_SERVICE outcome=native-nested-reopened bdf=01:00.0 generation=13 slot=0 previous_generation=12 root_lba=18 directories=3 files=2 file_bytes=605 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+
 struct NamespaceMutation {
     name: &'static str,
     command: &'static [u8],
@@ -871,6 +878,16 @@ const NESTED_GENERAL_MUTATION: NamespaceMutation = NamespaceMutation {
     owner: "BNIX_STORAGE_NATIVE_WRITE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=5 persistent_read_bytes=23 persistent_written_bytes=6 retired_open=0 descriptors=0",
 };
 
+const NESTED_GENERAL_RENAME_MUTATION: NamespaceMutation = NamespaceMutation {
+    name: "nested-general-rename",
+    command: b"rw-nested-general-rename\r",
+    success: "storage-rw-nested-general-rename-ok",
+    prefix: "BNIX_STORAGE_NATIVE_NESTED_SERVICE ",
+    published: NESTED_GENERAL_RENAME_PUBLISHED,
+    refused: NESTED_GENERAL_REFUSED,
+    owner: "BNIX_STORAGE_NATIVE_WRITE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=4 persistent_read_bytes=19 persistent_written_bytes=0 retired_open=0 descriptors=0",
+};
+
 #[derive(Clone, Copy)]
 enum ReportReopen {
     FileCreated,
@@ -880,6 +897,7 @@ enum ReportReopen {
     Nested,
     NestedCreate,
     NestedGeneral,
+    NestedGeneralRename,
 }
 
 /// A native Ring 3 rename with two retained handles, followed by a separate
@@ -1102,10 +1120,40 @@ pub(crate) fn storage_nested_create_service() -> Result {
 /// Run three ordinary nested-file publications on the same mount and reopen
 /// the exact independently encoded image in a fresh read-only guest.
 pub(crate) fn storage_native_nested_service() -> Result {
+    use super::virtio_namespace::nested_service::{GENERAL_PUBLISHED_SHA256, create_general_disk};
+    native_nested_cases(
+        "storage-native-nested-general",
+        &NESTED_GENERAL_MUTATION,
+        ReportReopen::NestedGeneral,
+        create_general_disk,
+        GENERAL_PUBLISHED_SHA256,
+    )
+}
+
+/// Run a single descriptor-bound rename on a new tag3d fixture and verify the
+/// same medium in a fresh readonly boot. No extra device authority is needed.
+pub(crate) fn storage_native_nested_rename_service() -> Result {
     use super::virtio_namespace::nested_service::{
-        GENERAL_INITIAL_SHA256 as INITIAL, GENERAL_PUBLISHED_SHA256 as PUBLISHED,
+        GENERAL_RENAME_SHA256, create_general_rename_disk,
     };
-    let output = std::path::PathBuf::from("target/bnix/storage-native-nested-general");
+    native_nested_cases(
+        "storage-native-nested-rename",
+        &NESTED_GENERAL_RENAME_MUTATION,
+        ReportReopen::NestedGeneralRename,
+        create_general_rename_disk,
+        GENERAL_RENAME_SHA256,
+    )
+}
+
+fn native_nested_cases(
+    directory: &str,
+    mutation: &NamespaceMutation,
+    kind: ReportReopen,
+    fixture: fn(&Path, bool) -> Result<super::virtio_write::Disk>,
+    published: &str,
+) -> Result {
+    use super::virtio_namespace::nested_service::GENERAL_INITIAL_SHA256 as INITIAL;
+    let output = std::path::PathBuf::from("target/bnix").join(directory);
     let commit = private_shell_image(
         Profile::StorageNativeNestedService,
         &output.join("commit"),
@@ -1119,31 +1167,26 @@ pub(crate) fn storage_native_nested_service() -> Result {
         true,
     )?;
     for cpu in ["qemu64", "max"] {
-        let disk = super::virtio_namespace::nested_service::create_general_disk(&output, false)?;
+        let disk = fixture(&output, false)?;
         if !crate::matches_hash(disk.path(), INITIAL)? {
             return Err("nested general initial independent image differs".into());
         }
-        native_namespace_write(&commit, &output, &disk, cpu, &NESTED_GENERAL_MUTATION)?;
-        if !crate::matches_hash(disk.path(), PUBLISHED)? {
+        native_namespace_write(&commit, &output, &disk, cpu, mutation)?;
+        if !crate::matches_hash(disk.path(), published)? {
             return Err("nested general published independent image differs".into());
         }
-        native_report_reopen(&reopen, &output, &disk, cpu, ReportReopen::NestedGeneral)?;
-        if !crate::matches_hash(disk.path(), PUBLISHED)? {
+        native_report_reopen(&reopen, &output, &disk, cpu, kind)?;
+        if !crate::matches_hash(disk.path(), published)? {
             return Err("nested general reopened independent image differs".into());
         }
-        let readonly = super::virtio_namespace::nested_service::create_general_disk(&output, true)?;
-        native_namespace_refusal_on_disk(
-            &commit,
-            &output,
-            &readonly,
-            cpu,
-            &NESTED_GENERAL_MUTATION,
-        )?;
+        let readonly = fixture(&output, true)?;
+        native_namespace_refusal_on_disk(&commit, &output, &readonly, cpu, mutation)?;
         if !crate::matches_hash(readonly.path(), INITIAL)? {
             return Err("nested general refused independent image differs".into());
         }
         println!(
-            "PASS native-nested-general-{cpu} independent image sha256={PUBLISHED} readonly_sha256={INITIAL}"
+            "PASS native-{}-{cpu} independent image sha256={published} readonly_sha256={INITIAL}",
+            mutation.name
         );
     }
     Ok(())
@@ -1648,6 +1691,13 @@ fn native_report_reopen(
             NESTED_GENERAL_REOPENED,
             "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=3 persistent_read_bytes=1205 retired_open=0 descriptors=0",
         ),
+        ReportReopen::NestedGeneralRename => (
+            "nested-general-rename",
+            b"rw-nested-general-rename-refused\r".as_slice(),
+            "storage-rw-nested-general-rename-refused-ok",
+            NESTED_GENERAL_RENAME_REOPENED,
+            "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=3 persistent_read_bytes=1205 retired_open=0 descriptors=0",
+        ),
     };
     let mut expected: Vec<u8> = (0..600)
         .map(|index| (index as u8).wrapping_mul(17).wrapping_add(0x42))
@@ -1655,7 +1705,9 @@ fn native_report_reopen(
     if matches!(kind, ReportReopen::Nested | ReportReopen::NestedGeneral) {
         expected[510..516].copy_from_slice(b"nested");
     }
-    let cat = if matches!(
+    let cat = if matches!(kind, ReportReopen::NestedGeneralRename) {
+        b"cat /mnt/rootfs/docs/notes/renamed\r".as_slice()
+    } else if matches!(
         kind,
         ReportReopen::Nested | ReportReopen::NestedCreate | ReportReopen::NestedGeneral
     ) {
