@@ -105,6 +105,7 @@ fn dispatch() -> Result {
             vm::test_virtio_volume()?;
             vm::test_virtio_inventory()?;
             vm::test_virtio_replacement()?;
+            vm::test_virtio_namespace_edit()?;
             vm::test_virtio_file()?;
             vm::test_smp()?;
             vm::test_smp_lock()?;
@@ -188,6 +189,7 @@ fn dispatch() -> Result {
         ["test", "--suite", "virtio-volume"] => vm::test_virtio_volume(),
         ["test", "--suite", "virtio-inventory"] => vm::test_virtio_inventory(),
         ["test", "--suite", "virtio-replacement"] => vm::test_virtio_replacement(),
+        ["test", "--suite", "virtio-namespace-edit"] => vm::test_virtio_namespace_edit(),
         ["test", "--suite", "virtio-file"] => vm::test_virtio_file(),
         ["test", "--suite", "scoped-mmio"] => vm::test_scoped_mmio(),
         ["test", "--suite", "display"] => vm::test_display(),
@@ -202,7 +204,7 @@ fn dispatch() -> Result {
         ["test", "--suite", "ipc"] => vm::test_ipc(),
         ["test", "--suite", "spawn"] => vm::test_spawn(),
         ["test", "--suite", "spawn-args"] => vm::test_spawn_args(),
-        _ => Err("usage: cargo xtask <doctor|fetch|build|image|desktop-preview OUTPUT|desktop-live [PORT [720p|1080p en|uk]]|desktop-capture OUTPUT [en|uk]|installer-preview OUTPUT|installer-gpt-fixture NEW_RAW [boot]|uefi-disk-smoke RAW NEW_EVIDENCE_DIR|sdk-cli-smoke ELF NEW_EVIDENCE_DIR|sdk-ui-smoke ELF NEW_EVIDENCE_DIR|store-preview OUTPUT THEME LANGUAGE QUERY MANIFEST...|root-check RAW SECTOR PARTITION_ID VOLUME_ID|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|smp-alloc|smp-ipc|apic-ipi|apic-tlb|apic-tlb-range|ap-ring3|ap-queue|ap-stress|ap-wake|ap-owner|ap-syscall|ap-elf|ap-elf-wake|ap-elf-fault|ap-elf-timer|ap-elf-detach|ap-elf-interleave|ap-elf-concurrent|ap-elf-ipc|scoped-mmio|display|pci|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|virtio-fat32|virtio-flush|virtio-write|virtio-root|virtio-root-commit|virtio-file|virtio-volume|virtio-inventory|virtio-replacement|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args|vfs]>".into()),
+        _ => Err("usage: cargo xtask <doctor|fetch|build|image|desktop-preview OUTPUT|desktop-live [PORT [720p|1080p en|uk]]|desktop-capture OUTPUT [en|uk]|installer-preview OUTPUT|installer-gpt-fixture NEW_RAW [boot]|uefi-disk-smoke RAW NEW_EVIDENCE_DIR|sdk-cli-smoke ELF NEW_EVIDENCE_DIR|sdk-ui-smoke ELF NEW_EVIDENCE_DIR|store-preview OUTPUT THEME LANGUAGE QUERY MANIFEST...|root-check RAW SECTOR PARTITION_ID VOLUME_ID|run [--memory MIB --cpus COUNT]|test [--suite boot|exceptions|memory|memory-high|paging|heap|userspace|syscalls|elf|initramfs|extended-state|nested-syscall|smp|smp-lock|smp-alloc|smp-ipc|apic-ipi|apic-tlb|apic-tlb-range|ap-ring3|ap-queue|ap-stress|ap-wake|ap-owner|ap-syscall|ap-elf|ap-elf-wake|ap-elf-fault|ap-elf-timer|ap-elf-detach|ap-elf-interleave|ap-elf-concurrent|ap-elf-ipc|scoped-mmio|display|pci|pci-hotplug|pci-assign|virtio-mmio|virtio-read|virtio-gpt|virtio-fat32|virtio-flush|virtio-write|virtio-root|virtio-root-commit|virtio-file|virtio-volume|virtio-inventory|virtio-replacement|virtio-namespace-edit|shell|scheduler|wakeup|sleep|production|lifecycle|wait|console-read|ipc|spawn|spawn-args|vfs]>".into()),
     }
 }
 

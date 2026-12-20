@@ -46,6 +46,10 @@ pub(crate) use gpt::probe_hotplug_virtio_gpt;
 mod inventory;
 pub(crate) use inventory::probe_hotplug_virtio_inventory;
 
+#[path = "pci_read_namespace_edit.rs"]
+mod namespace_edit;
+pub(crate) use namespace_edit::probe_hotplug_virtio_namespace_edit;
+
 #[path = "pci_read_queue.rs"]
 mod queue;
 use queue::{BYTES, QUEUE_SIZE, RequestQueue};

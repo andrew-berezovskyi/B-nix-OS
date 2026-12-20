@@ -81,6 +81,7 @@ pub struct Inode<'a> {
     geometry: Geometry,
     metadata: Metadata,
     records: &'a [u8],
+    checksum: u32,
 }
 
 impl<'a> Inode<'a> {
@@ -96,7 +97,8 @@ impl<'a> Inode<'a> {
         if sector[end + CHECKSUM..].iter().any(|&byte| byte != 0) {
             return Err(Error::Header);
         }
-        if crc32(&sector[..end]) != le32(sector, end) {
+        let checksum = le32(sector, end);
+        if crc32(&sector[..end]) != checksum {
             return Err(Error::Checksum);
         }
         if le32(sector, 36) != geometry.block_bytes() || le64(sector, 40) != geometry.block_count()
@@ -126,6 +128,7 @@ impl<'a> Inode<'a> {
             geometry,
             metadata,
             records,
+            checksum,
         })
     }
 
@@ -135,6 +138,10 @@ impl<'a> Inode<'a> {
 
     pub const fn metadata(&self) -> Metadata {
         self.metadata
+    }
+
+    pub(crate) const fn checksum(&self) -> u32 {
+        self.checksum
     }
 
     pub fn extents(&self) -> impl ExactSizeIterator<Item = Extent> + 'a {

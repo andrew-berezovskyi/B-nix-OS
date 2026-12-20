@@ -3,8 +3,8 @@
 use core::num::NonZeroU32;
 
 use super::{
-    BlockDevice, Credentials, Error, Extent, Kind, Limits, Reader, directory_read, file, inode,
-    inode_index, read_sector, volume,
+    BlockDevice, Checkpoint, Credentials, Error, Extent, Geometry, Kind, Limits, Reader,
+    directory_read, file, inode, inode_index, read_sector, volume,
 };
 use crate::directory::validate_name;
 
@@ -29,6 +29,29 @@ pub struct PathScratch<'a> {
     pub inode: &'a mut [u8],
 }
 
+/// A lookup and permission grant tied to one immutable volume checkpoint.
+/// The owner must keep that snapshot reachable while any handle is open.
+pub struct OpenFile {
+    checkpoint: Checkpoint,
+    geometry: Geometry,
+    credentials: Credentials,
+    lba: u64,
+    inode: inode::Metadata,
+    checksum: u32,
+}
+
+impl OpenFile {
+    pub fn len_bytes(&self) -> u64 {
+        self.inode.len_bytes
+    }
+}
+
+struct Resolved<'a> {
+    lba: u64,
+    inode: inode::Inode<'a>,
+    transfer_sector: &'a mut [u8],
+}
+
 impl<D: BlockDevice> Reader<'_, '_, D> {
     /// Traverse at most eight components and read the final regular file.
     /// The directory and index block budgets are cumulative per request.
@@ -42,9 +65,98 @@ impl<D: BlockDevice> Reader<'_, '_, D> {
         scratch: PathScratch<'_>,
         limits: Limits,
     ) -> Result<usize, Error<D::Error>> {
-        let component_count = validate_path(request.path).ok_or(Error::InvalidPath)?;
+        let resolved = self.resolve_path(request.path, request.credentials, scratch, &limits)?;
+        file::read_at(
+            self.device,
+            &resolved.inode,
+            request.credentials,
+            request.offset,
+            output,
+            resolved.transfer_sector,
+            limits.data_transfer,
+        )
+        .map_err(Error::File)
+    }
+
+    /// Resolve and authorize a file without reading its payload. The resulting
+    /// handle does not borrow the device or caller scratch.
+    pub fn open_path(
+        &mut self,
+        path: &str,
+        credentials: Credentials,
+        scratch: PathScratch<'_>,
+        limits: Limits,
+    ) -> Result<OpenFile, Error<D::Error>> {
+        let resolved = self.resolve_path(path, credentials, scratch, &limits)?;
+        let inode = resolved.inode.metadata();
+        if !file::may_read(inode, credentials) {
+            return Err(Error::Denied);
+        }
+        Ok(OpenFile {
+            checkpoint: self.checkpoint,
+            geometry: self.geometry,
+            credentials,
+            lba: resolved.lba,
+            inode,
+            checksum: resolved.inode.checksum(),
+        })
+    }
+
+    /// Check a handle's immutable snapshot identity before exposing its cached
+    /// length to an owning backend. This issues no block reads.
+    pub fn open_length(&self, handle: &OpenFile) -> Result<u64, Error<D::Error>> {
+        if self.checkpoint != handle.checkpoint || self.geometry != handle.geometry {
+            return Err(Error::OpenFileChanged);
+        }
+        if self.device.geometry() != self.geometry {
+            return Err(Error::GeometryChanged);
+        }
+        Ok(handle.len_bytes())
+    }
+
+    /// Read through a previously authorized handle on the same snapshot.
+    /// A changed checkpoint is refused before any block access. On possible
+    /// data I/O errors callers discard the output.
+    pub fn read_open(
+        &mut self,
+        handle: &OpenFile,
+        offset: u64,
+        output: &mut [u8],
+        inode_sector: &mut [u8],
+        transfer_sector: &mut [u8],
+        limit: NonZeroU32,
+    ) -> Result<usize, Error<D::Error>> {
+        self.open_length(handle)?;
+        let sector = inode_sector
+            .get_mut(..self.geometry.block_bytes() as usize)
+            .ok_or(Error::ScratchSize)?;
+        read_sector(self.device, self.geometry, handle.lba, sector)?;
+        let inode = inode::Inode::parse(self.geometry, handle.lba, sector).map_err(Error::Inode)?;
+        if inode.checksum() != handle.checksum || inode.metadata() != handle.inode {
+            return Err(Error::OpenFileChanged);
+        }
+        file::read_at(
+            self.device,
+            &inode,
+            handle.credentials,
+            offset,
+            output,
+            transfer_sector,
+            limit,
+        )
+        .map_err(Error::File)
+    }
+
+    fn resolve_path<'a>(
+        &mut self,
+        path: &str,
+        credentials: Credentials,
+        scratch: PathScratch<'a>,
+        limits: &Limits,
+    ) -> Result<Resolved<'a>, Error<D::Error>> {
+        let component_count = validate_path(path).ok_or(Error::InvalidPath)?;
         let mut directory = self.root.directory;
-        if !directory.searchable(request.credentials) {
+        if !directory.searchable(credentials) {
             return Err(Error::Denied);
         }
         let mut ancestors = [directory.inode; MAX_PATH_DEPTH];
@@ -67,7 +179,7 @@ impl<D: BlockDevice> Reader<'_, '_, D> {
             .ok_or(Error::ScratchSize)?;
 
         let mut index_len = 0;
-        for (depth, component) in request.path.split('/').enumerate() {
+        for (depth, component) in path.split('/').enumerate() {
             let leaves = &extents[first_leaf..claimed_count];
             let entry = lookup(
                 self.device,
@@ -106,16 +218,11 @@ impl<D: BlockDevice> Reader<'_, '_, D> {
                 {
                     return Err(Error::BadReference);
                 }
-                return file::read_at(
-                    self.device,
-                    &inode,
-                    request.credentials,
-                    request.offset,
-                    output,
-                    sector,
-                    limits.data_transfer,
-                )
-                .map_err(Error::File);
+                return Ok(Resolved {
+                    lba: location,
+                    inode,
+                    transfer_sector: sector,
+                });
             }
 
             let child = volume::child::Child::parse(self.geometry, location, inode_sector)
@@ -126,7 +233,7 @@ impl<D: BlockDevice> Reader<'_, '_, D> {
                 return Err(Error::BadReference);
             }
             directory = child.metadata.directory;
-            if !directory.searchable(request.credentials) {
+            if !directory.searchable(credentials) {
                 return Err(Error::Denied);
             }
             let (claimed, available) = extents.split_at_mut(claimed_count);

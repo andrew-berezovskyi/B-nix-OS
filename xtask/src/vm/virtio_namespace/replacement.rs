@@ -40,24 +40,7 @@ impl Phase {
 
 pub(crate) fn create_disk(output: &Path, full: bool) -> Result<Disk> {
     let geometry = geometry(LAST);
-    let mut original = partition_image(0x38, LAST);
-    for (root, file, step, offset) in [(2, 6, 11, 0x65), (8, 12, 17, 0x42)] {
-        encode_tree(
-            &mut original,
-            geometry,
-            Tree {
-                root,
-                dir: root + 1,
-                index: root + 2,
-                inode: root + 3,
-                data: file,
-            },
-            600,
-        )?;
-        write_payload(&mut original, file, 600, step, offset);
-    }
-    checkpoint(&mut original, geometry, VOLUME, 0, 7, 2)?;
-    checkpoint(&mut original, geometry, VOLUME, 1, 12, 8)?;
+    let original = original_image(geometry)?;
     let mut committed = original.clone();
     if !full {
         encode_tree(
@@ -76,6 +59,28 @@ pub(crate) fn create_disk(output: &Path, full: bool) -> Result<Disk> {
         checkpoint(&mut committed, geometry, VOLUME, 0, 13, 18)?;
     }
     Disk::create_with_images(output, &original, committed)
+}
+
+pub(super) fn original_image(geometry: Geometry) -> Result<Vec<u8>> {
+    let mut original = partition_image(0x38, LAST);
+    for (root, file, step, offset) in [(2, 6, 11, 0x65), (8, 12, 17, 0x42)] {
+        encode_tree(
+            &mut original,
+            geometry,
+            Tree {
+                root,
+                dir: root + 1,
+                index: root + 2,
+                inode: root + 3,
+                data: file,
+            },
+            600,
+        )?;
+        write_payload(&mut original, file, 600, step, offset);
+    }
+    checkpoint(&mut original, geometry, VOLUME, 0, 7, 2)?;
+    checkpoint(&mut original, geometry, VOLUME, 1, 12, 8)?;
+    Ok(original)
 }
 
 struct Tree {
