@@ -154,13 +154,15 @@ fn run_case(
         ap_timer_verdict(log, 1, true)?;
         let (prefix, result) = stage.result();
         storage_result_verdict(log, prefix, result, true)?;
-        native_owner_verdict(
-            log,
-            "BNIX_STORAGE_NATIVE_WRITE_FILES ",
-            (stage == Stage::Writable).then_some(RW_OWNER),
-            result,
-        )?;
-        mounted_owner_verdict(log, (stage == Stage::Reopen).then_some(RO_OWNER), result)?;
+        match stage {
+            Stage::Writable => {
+                native_owner_verdict(log, RW_OWNER_PREFIX, Some(RW_OWNER), result, disk.path())?
+            }
+            Stage::Reopen => mounted_owner_verdict(log, Some(RO_OWNER), result, disk.path())?,
+            Stage::DeviceRefusal => {
+                native_owner_verdict(log, RW_OWNER_PREFIX, None, result, disk.path())?
+            }
+        }
         if log.lines().filter(|&line| line == RW_MARKER).count()
             != usize::from(stage == Stage::Writable)
             || log.lines().filter(|&line| line == RO_MARKER).count()

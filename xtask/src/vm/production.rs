@@ -216,7 +216,7 @@ pub(crate) fn storage_service() -> Result {
                     super::native_topology_verdict(log, cpus)?;
                     ap_timer_verdict(log, cpus, true)?;
                     storage_service_verdict(log, case)?;
-                    storage_native_verdict(log, case)?;
+                    storage_native_verdict(log, case, disk.path())?;
                     if case == StorageCase::ReadOnly {
                         let raw_serial = fs::read(output.join(format!("{id}.serial.log")))?;
                         if raw_serial
@@ -306,7 +306,7 @@ pub(crate) fn storage_inventory_service() -> Result {
                     super::native_topology_verdict(log, 1)?;
                     ap_timer_verdict(log, 1, true)?;
                     storage_result_verdict(log, "BNIX_STORAGE_SERVICE ", marker, true)?;
-                    mounted_owner_verdict(log, mounted.then_some(OWNER), marker)?;
+                    mounted_owner_verdict(log, mounted.then_some(OWNER), marker, disk.path())?;
                     if log.lines().filter(|&line| line == SUCCESS).count() != usize::from(mounted)
                         || log.contains("storage-probe-failed")
                     {
@@ -329,13 +329,75 @@ pub(crate) fn storage_inventory_service() -> Result {
     Ok(())
 }
 
-fn storage_native_verdict(log: &str, case: StorageCase) -> Result {
+fn storage_native_verdict(log: &str, case: StorageCase, media: &Path) -> Result {
     let expected = (case == StorageCase::ReadOnly).then_some("BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=600 retired_open=0 descriptors=0");
-    mounted_owner_verdict(log, expected, case.marker())
+    mounted_owner_verdict(log, expected, case.marker(), media)
 }
 
-fn mounted_owner_verdict(log: &str, expected: Option<&str>, release_marker: &str) -> Result {
-    native_owner_verdict(log, "BNIX_STORAGE_NATIVE_FILES ", expected, release_marker)
+fn mounted_owner_verdict(
+    log: &str,
+    expected: Option<&str>,
+    release_marker: &str,
+    media: &Path,
+) -> Result {
+    native_owner_verdict(
+        log,
+        "BNIX_STORAGE_NATIVE_FILES ",
+        expected,
+        release_marker,
+        media,
+    )
+}
+
+const LOGICAL_RELEASE: &str = "BNIX_STORAGE_VOLUME_RELEASE";
+const RO_OWNER_PREFIX: &str = "BNIX_STORAGE_NATIVE_FILES ";
+const RW_OWNER_PREFIX: &str = "BNIX_STORAGE_NATIVE_WRITE_FILES ";
+
+/// Read the two checkpoint sectors and the selected root of the ordinary
+/// 4096-sector fixture. All these profiles use partition start LBA 64.
+/// The caller also requires the complete final image to match its oracle.
+fn fixture_release_checkpoint(media: &Path) -> Result<bnix_rootfs::Checkpoint> {
+    use std::io::{Seek, SeekFrom};
+
+    const WIDTH: u64 = 512;
+    const FIRST: u64 = 64;
+    const TOTAL: u64 = 4096;
+    if !fs::symlink_metadata(media)?.is_file() {
+        return Err("logical release requires a regular disposable image".into());
+    }
+    let mut file = File::open(media)?;
+    if file.metadata()?.len() != TOTAL * WIDTH {
+        return Err("unexpected ordinary release fixture geometry".into());
+    }
+    let mut slots = [[0_u8; WIDTH as usize]; 2];
+    file.seek(SeekFrom::Start(FIRST * WIDTH))?;
+    for slot in &mut slots {
+        file.read_exact(slot)?;
+    }
+    let blocks = u64::from_le_bytes(slots[0][16..24].try_into()?);
+    if !(3..=TOTAL - FIRST).contains(&blocks) {
+        return Err("invalid ordinary RootFS release geometry".into());
+    }
+    let geometry = bnix_gpt::Geometry::new(WIDTH as u32, blocks)
+        .map_err(|error| format!("release fixture geometry {error:?}"))?;
+    let [older, newer] = slots.map(|sector| bnix_rootfs::Checkpoint::decode(geometry, &sector));
+    let older = older.map_err(|error| format!("release fixture slot 0 {error:?}"))?;
+    let newer = newer.map_err(|error| format!("release fixture slot 1 {error:?}"))?;
+    if older.volume != newer.volume || older.generation == newer.generation {
+        return Err("ordinary release checkpoints disagree".into());
+    }
+    let selected = if older.generation > newer.generation {
+        older
+    } else {
+        newer
+    };
+    let mut root = [0; WIDTH as usize];
+    file.seek(SeekFrom::Start((FIRST + selected.root_lba) * WIDTH))?;
+    file.read_exact(&mut root)?;
+    if bnix_rootfs::root_checksum(&root) != selected.root_checksum {
+        return Err("ordinary logical release root checksum differs".into());
+    }
+    Ok(selected)
 }
 
 fn native_owner_verdict(
@@ -343,18 +405,70 @@ fn native_owner_verdict(
     prefix: &str,
     expected: Option<&str>,
     release_marker: &str,
+    media: &Path,
 ) -> Result {
-    let mut lines = log.lines().filter(|line| line.starts_with(prefix));
-    if lines.next() != expected || lines.next().is_some() {
+    let checkpoint = expected
+        .map(|_| fixture_release_checkpoint(media))
+        .transpose()?;
+    native_owner_checkpoint_verdict(log, prefix, expected, release_marker, checkpoint)
+}
+
+fn native_owner_checkpoint_verdict(
+    log: &str,
+    prefix: &str,
+    expected: Option<&str>,
+    release_marker: &str,
+    checkpoint: Option<bnix_rootfs::Checkpoint>,
+) -> Result {
+    let mut lines = log
+        .lines()
+        .filter(|line| line.starts_with(RO_OWNER_PREFIX) || line.starts_with(RW_OWNER_PREFIX));
+    if lines.next() != expected
+        || lines.next().is_some()
+        || expected.is_some_and(|marker| !marker.starts_with(prefix))
+    {
         return Err("missing exact native mounted file descriptor ownership evidence".into());
     }
+    if log.lines().any(|line| {
+        line.starts_with("BNIX_STORAGE_NATIVE_PRIMARY_FAILURE ")
+            || line.starts_with("BNIX_STORAGE_NATIVE_EXIT_FAILURE ")
+    }) {
+        return Err("native mounted owner reported an unsuccessful exit".into());
+    }
+    let mut releases = log.lines().filter(|line| line.starts_with(LOGICAL_RELEASE));
     if let Some(marker) = expected {
+        let checkpoint = checkpoint.ok_or("missing expected release checkpoint")?;
+        let generation = checkpoint.generation.to_string();
+        let root = checkpoint.root_lba.to_string();
+        if !release_marker
+            .split_ascii_whitespace()
+            .any(|field| field.strip_prefix("generation=") == Some(generation.as_str()))
+            || release_marker
+                .split_ascii_whitespace()
+                .find_map(|field| field.strip_prefix("root_lba="))
+                .is_some_and(|value| value != root)
+        {
+            return Err("device release refers to a different logical checkpoint".into());
+        }
+        let logical = format!(
+            "{LOGICAL_RELEASE} generation={} root_lba={} root_crc={:08x} recovery_required=0 owners=0 descriptors=0",
+            checkpoint.generation, checkpoint.root_lba, checkpoint.root_checksum
+        );
+        if releases.next() != Some(logical.as_str()) || releases.next().is_some() {
+            return Err("missing exact healthy logical volume release evidence".into());
+        }
         let init = log.find("BNIX_INIT_READY abi=1 exit=0 frames=restored");
+        let retired = log.find(&logical);
         let native = log.find(marker);
         let release = log.find(release_marker);
-        if !matches!((init, native, release), (Some(a), Some(b), Some(c)) if a < b && b < c) {
-            return Err("mounted owners must retire after init and before device release".into());
+        if !matches!((init, retired, native, release), (Some(a), Some(b), Some(c), Some(d)) if a < b && b < c && c < d)
+        {
+            return Err(
+                "logical release must follow init and precede owner and device release".into(),
+            );
         }
+    } else if checkpoint.is_some() || releases.next().is_some() {
+        return Err("unexpected logical volume release".into());
     }
     Ok(())
 }
@@ -563,25 +677,62 @@ fn service_verdict_requires_authorized_outcome_and_exact_readiness() {
 fn mounted_native_owners_retire_before_device_release() {
     let init = "BNIX_INIT_READY abi=1 exit=0 frames=restored";
     let native = "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=600 retired_open=0 descriptors=0";
+    let logical = "BNIX_STORAGE_VOLUME_RELEASE generation=12 root_lba=8 root_crc=abc12345 recovery_required=0 owners=0 descriptors=0";
     let release = StorageCase::ReadOnly.marker();
-    let complete = format!("{init}\n{native}\n{release}");
-    assert!(storage_native_verdict(&complete, StorageCase::ReadOnly).is_ok());
-    assert!(
-        storage_native_verdict(
-            &format!("{init}\n{release}\n{native}"),
-            StorageCase::ReadOnly
+    let checkpoint = bnix_rootfs::Checkpoint {
+        volume: [1; 16],
+        generation: std::num::NonZeroU64::new(12).unwrap(),
+        root_lba: 8,
+        root_checksum: 0xabc12345,
+    };
+    let verdict = |log: &str| {
+        native_owner_checkpoint_verdict(
+            log,
+            RO_OWNER_PREFIX,
+            Some(native),
+            release,
+            Some(checkpoint),
         )
+    };
+    let complete = format!("{init}\n{logical}\n{native}\n{release}");
+    assert!(verdict(&complete).is_ok());
+    assert!(verdict(&format!("{init}\n{native}\n{logical}\n{release}")).is_err());
+    assert!(verdict(&format!("{init}\n{native}\n{release}")).is_err());
+    assert!(
+        verdict(&format!(
+            "{init}\n{logical}\n{logical}\n{native}\n{release}"
+        ))
         .is_err()
     );
-    assert!(
-        storage_native_verdict(
-            &complete.replace("descriptors=0", "descriptors=1"),
-            StorageCase::ReadOnly
+    for (old, wrong) in [
+        ("generation=12", "generation=11"),
+        ("root_lba=8", "root_lba=2"),
+        ("abc12345", "abc12346"),
+        ("recovery_required=0", "recovery_required=1"),
+        ("descriptors=0", "descriptors=1"),
+    ] {
+        assert!(verdict(&complete.replace(old, wrong)).is_err());
+    }
+    let refuse = |log: &str| {
+        native_owner_checkpoint_verdict(
+            log,
+            RO_OWNER_PREFIX,
+            None,
+            StorageCase::ColdPresent.marker(),
+            None,
         )
-        .is_err()
-    );
-    assert!(storage_native_verdict(&complete, StorageCase::ColdPresent).is_err());
-    assert!(storage_native_verdict("", StorageCase::ColdPresent).is_ok());
+    };
+    assert!(refuse("").is_ok());
+    assert!(refuse(&complete).is_err());
+    assert!(refuse(logical).is_err());
+    for failure in [
+        "BNIX_STORAGE_NATIVE_PRIMARY_FAILURE test",
+        "BNIX_STORAGE_NATIVE_EXIT_FAILURE test",
+        "BNIX_STORAGE_VOLUME_RELEASE_FAILURE test",
+    ] {
+        assert!(verdict(&format!("{complete}\n{failure}")).is_err());
+        assert!(refuse(failure).is_err());
+    }
 }
 
 /// Run the ordinary kernel and init against a private shell ELF that can
@@ -693,6 +844,7 @@ pub(crate) fn storage_lifecycle() -> Result {
                     log,
                     cpu == "max",
                     INPUT.iter().map(|(_, bytes)| bytes.len()).sum(),
+                    disk.path(),
                 )
             },
         );
@@ -798,6 +950,7 @@ fn stock_shell_refusal() -> Result {
                             .into(),
                     );
                 }
+                native_owner_checkpoint_verdict(log, RO_OWNER_PREFIX, None, "", None)?;
                 ready_verdict_with_count(log, cpu == "max", byte_count)
             },
         )?;
@@ -805,7 +958,12 @@ fn stock_shell_refusal() -> Result {
     Ok(())
 }
 
-fn storage_lifecycle_verdict(log: &str, expect_smap: bool, byte_count: usize) -> Result {
+fn storage_lifecycle_verdict(
+    log: &str,
+    expect_smap: bool,
+    byte_count: usize,
+    media: &Path,
+) -> Result {
     supervision_verdict_with_count(log, expect_smap, byte_count)?;
     let lines: Vec<_> = log.lines().collect();
     let fault_ready = lines
@@ -837,6 +995,7 @@ fn storage_lifecycle_verdict(log: &str, expect_smap: bool, byte_count: usize) ->
             "BNIX_STORAGE_NATIVE_FILES owners=2 retired=2 archive_opens=8 persistent_opens=9 persistent_read_bytes=38 retired_open=8 descriptors=0",
         ),
         StorageCase::ReadOnly.marker(),
+        media,
     )
 }
 
@@ -1558,7 +1717,7 @@ fn native_restart_stage(
             super::native_topology_verdict(log, 1)?;
             ap_timer_verdict(log, 1, true)?;
             storage_result_verdict(log, prefix, &marker, true)?;
-            native_owner_verdict(log, owner_prefix, Some(&owner), &marker)?;
+            native_owner_verdict(log, owner_prefix, Some(&owner), &marker, disk.path())?;
             if log.lines().filter(|&line| line == success).count() != 1
                 || log.contains("storage-probe-failed")
             {
@@ -1627,6 +1786,7 @@ fn native_namespace_write(
                 "BNIX_STORAGE_NATIVE_WRITE_FILES ",
                 Some(mutation.owner),
                 mutation.published,
+                disk.path(),
             )?;
             if log.lines().filter(|&line| line == mutation.success).count() != 1
                 || log.contains("storage-probe-failed")
@@ -1692,6 +1852,7 @@ fn native_rename_reopen(
                     "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=2 persistent_read_bytes=600 retired_open=0 descriptors=0",
                 ),
                 RENAME_REOPENED,
+                disk.path(),
             )?;
             if log
                 .lines()
@@ -1758,6 +1919,7 @@ fn native_unlink_reopen(
                     "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=0 persistent_read_bytes=0 retired_open=0 descriptors=0",
                 ),
                 UNLINK_REOPENED,
+                disk.path(),
             )?;
             if log
                 .lines()
@@ -1909,7 +2071,7 @@ fn native_report_reopen(
             super::native_topology_verdict(log, 1)?;
             ap_timer_verdict(log, 1, true)?;
             storage_result_verdict(log, "BNIX_STORAGE_SERVICE ", marker, true)?;
-            mounted_owner_verdict(log, Some(owner), marker)?;
+            mounted_owner_verdict(log, Some(owner), marker, disk.path())?;
             if log.lines().filter(|&line| line == success).count() != 1
                 || log.contains("storage-probe-failed")
             {
@@ -1975,6 +2137,7 @@ fn native_namespace_refusal_on_disk(
                 "BNIX_STORAGE_NATIVE_WRITE_FILES ",
                 None,
                 mutation.refused,
+                disk.path(),
             )?;
             ready_verdict(log, cpu == "max")
         },
@@ -2019,6 +2182,7 @@ fn native_storage_write(
                     "BNIX_STORAGE_NATIVE_WRITE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=2 persistent_read_bytes=30 persistent_written_bytes=10 retired_open=0 descriptors=0",
                 ),
                 WRITE_PUBLISHED,
+                disk.path(),
             )?;
             if log
                 .lines()
@@ -2084,6 +2248,7 @@ fn native_storage_reopen(
                     "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=600 retired_open=0 descriptors=0",
                 ),
                 WRITE_REOPENED,
+                disk.path(),
             )?;
             let raw = fs::read(output.join(format!("{id}.serial.log")))?;
             if raw
@@ -2127,7 +2292,13 @@ fn native_storage_refusal(iso: &Path, output: &Path, cpu: &str) -> Result {
             super::native_topology_verdict(log, 1)?;
             ap_timer_verdict(log, 1, true)?;
             storage_result_verdict(log, "BNIX_STORAGE_WRITE_SERVICE ", WRITE_REFUSED, true)?;
-            native_owner_verdict(log, "BNIX_STORAGE_NATIVE_WRITE_FILES ", None, WRITE_REFUSED)?;
+            native_owner_verdict(
+                log,
+                "BNIX_STORAGE_NATIVE_WRITE_FILES ",
+                None,
+                WRITE_REFUSED,
+                disk.path(),
+            )?;
             ready_verdict(log, cpu == "max")
         },
     );
@@ -2523,6 +2694,7 @@ fn sdk_verdict(log: &str, expect_smap: bool, example: SdkExample) -> Result {
 }
 
 fn ready_verdict(log: &str, expect_smap: bool) -> Result {
+    native_owner_checkpoint_verdict(log, RO_OWNER_PREFIX, None, "", None)?;
     ready_verdict_with_count(
         log,
         expect_smap,

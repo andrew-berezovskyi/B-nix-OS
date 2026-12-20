@@ -6,7 +6,7 @@ use bnix_rootfs::{
     commit::WritableBlockDevice,
     file::{Access, Credentials},
     file_write, inode_index, inventory,
-    mounted::ReadScratch,
+    mounted::{ReadScratch, ReleaseError, ReleaseEvidence},
     namespace_edit,
     space::Extent,
     volume_read::{self, PathScratch},
@@ -180,6 +180,9 @@ struct Backend<'device, D: WritableBlockDevice> {
 }
 
 impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
+    fn finish_release(&mut self) -> Result<ReleaseEvidence, ReleaseError> {
+        self.volume.finish_release()
+    }
     fn register(&mut self, id: NonZeroU64, credentials: Credentials) -> Result<(), i64> {
         self.volume.register(id, credentials).map_err(mount_error)
     }
