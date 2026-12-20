@@ -6,11 +6,14 @@ use bnix_gpt::{
 };
 use bnix_rootfs::{
     commit::WritableBlockDevice,
+    directory::{self, Entry, Kind},
     file::Credentials,
+    inode, inode_index,
     inventory::Node,
     namespace_edit::{self, Change, Outcome, Request},
     recover,
     space::Extent,
+    volume::{self, RootDirectory},
     volume_read::{Error, Limits, PathRequest, PathScratch, Reader as Volume},
 };
 use bnix_virtio_pci::{
@@ -43,6 +46,8 @@ const OWNER: Credentials = Credentials {
 const FILE: NonZeroU64 = NonZeroU64::new(9).unwrap();
 const SOURCE: &str = "report";
 const RENAMED: &str = "summary";
+const CREATED: &str = "empty";
+const NEW_FILE: NonZeroU64 = NonZeroU64::new(10).unwrap();
 const EMPTY_EXTENT: Extent = Extent { start: 0, end: 0 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -67,6 +72,48 @@ const UNLINK: &[Io] = &[
     Io::Flush,
 ];
 
+const CREATE: &[Io] = &[
+    Io::Write(16),
+    Io::Write(14),
+    Io::Write(15),
+    Io::Write(17),
+    Io::Flush,
+    Io::Write(0),
+    Io::Flush,
+];
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Operation {
+    Rename,
+    Unlink,
+    Create,
+}
+
+impl Operation {
+    fn root(self) -> u64 {
+        match self {
+            Self::Rename => 15,
+            Self::Unlink => 16,
+            Self::Create => 17,
+        }
+    }
+
+    fn order(self) -> &'static [Io] {
+        match self {
+            Self::Rename => RENAME,
+            Self::Unlink => UNLINK,
+            Self::Create => CREATE,
+        }
+    }
+
+    fn outcome(self) -> &'static str {
+        match self {
+            Self::Rename => "renamed payload=600",
+            Self::Unlink => "unlinked",
+            Self::Create => "created empty_bytes=0 original_payload=600",
+        }
+    }
+}
 /// # Safety
 /// The one-BSP fixture owns the exclusive late-inserted QEMU function and its
 /// fresh regular-file image. Reopen phases require read-only backing.
@@ -75,58 +122,66 @@ pub(crate) unsafe fn probe_hotplug_virtio_namespace_edit(
     frames: &mut FrameAllocator<'_>,
     phase: &str,
 ) {
-    let (unlink, reopen) = match phase {
-        "rename" => (false, false),
-        "rename-reopen" => (false, true),
-        "unlink" => (true, false),
-        "unlink-reopen" => (true, true),
+    let (operation, reopen) = match phase {
+        "rename" => (Operation::Rename, false),
+        "rename-reopen" => (Operation::Rename, true),
+        "unlink" => (Operation::Unlink, false),
+        "unlink-reopen" => (Operation::Unlink, true),
+        "create" => (Operation::Create, false),
+        "create-reopen" => (Operation::Create, true),
         _ => panic!("unknown VirtIO namespace edit phase"),
     };
     let (bus, result) = if reopen {
         // SAFETY: Only the authorized read-only fixture can reach this path.
-        unsafe { probe(tables, frames, |reader| reopen_fixture(reader, unlink)) }
+        unsafe { probe(tables, frames, |reader| reopen_fixture(reader, operation)) }
     } else {
         // SAFETY: Commit owns the new writable fixture and the isolated DMA.
         unsafe {
             probe_device(tables, frames, Access::BusMaster, |adapter| {
-                edit_fixture(adapter, unlink)
+                edit_fixture(adapter, operation).map(|()| None)
             })
         }
     };
-    if result.is_none() {
+    let Some(previous) = result else {
         serial::line(format_args!(
             "BNIX_VIRTIO_NAMESPACE_EDIT target=absent phase={phase} bus={bus:02x}"
         ));
         return;
+    };
+    if let Some(staged) = previous {
+        serial::line(format_args!(
+            "BNIX_VIRTIO_NAMESPACE_EDIT bdf={bus:02x}:00.0 phase=create-reopen slot=1 generation=12 root_lba=8 previous_generation=7 previous_root=2 outcome=prior empty_absent=1 original_payload=600 staged={} old_trees_match=1 writes=0 flushes=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1",
+            u8::from(staged),
+        ));
+        return;
     }
-    let root = if unlink { 16 } else { 15 };
-    let name = if unlink {
-        "unlinked"
+    let root = operation.root();
+    let name = operation.outcome();
+    let controls = if operation == Operation::Create && !reopen {
+        " denied=1 duplicate=1 full=1"
     } else {
-        "renamed payload=600"
+        ""
     };
     let writes = if reopen {
         0
-    } else if unlink {
-        4
     } else {
-        3
+        operation.order().len() - 2
     };
     let flushes = if reopen { 0 } else { 2 };
     serial::line(format_args!(
-        "BNIX_VIRTIO_NAMESPACE_EDIT bdf={bus:02x}:00.0 phase={phase} slot=0 generation=13 root_lba={root} previous_generation=12 previous_root=8 outcome={name} old_trees_match=1 writes={writes} flushes={flushes} status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+        "BNIX_VIRTIO_NAMESPACE_EDIT bdf={bus:02x}:00.0 phase={phase} slot=0 generation=13 root_lba={root} previous_generation=12 previous_root=8 outcome={name}{controls} old_trees_match=1 writes={writes} flushes={flushes} status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
     ));
 }
 
 fn edit_fixture(
     adapter: &mut BlockConfiguration<ReadBus<'_>>,
-    unlink: bool,
+    operation: Operation,
 ) -> Result<(), &'static str> {
     let mut disk = WritableDisk::new(adapter, BLOCKS)?;
     let partition = fixture_partition(&mut disk)?;
     let geometry = Geometry::new(BYTES as u32, partition.last_lba - partition.first_lba + 1)
         .map_err(|_| "namespace fixture partition geometry")?;
-    let order = if unlink { UNLINK } else { RENAME };
+    let order = operation.order();
     let mut volume = NamespaceDisk {
         disk,
         geometry,
@@ -138,44 +193,74 @@ fn edit_fixture(
         gid: OWNER.gid,
     };
     if !matches!(
-        edit(&mut volume, denied, unlink),
+        edit(&mut volume, edit_request(denied, operation), &[]),
         Err(namespace_edit::Error::Denied)
     ) || volume.completed != 0
     {
         return Err("namespace edit permission denial issued a mutation");
     }
-    let result = edit(&mut volume, OWNER, unlink).map_err(|error| {
+    if operation == Operation::Create
+        && (!matches!(
+            edit(
+                &mut volume,
+                Request {
+                    name: SOURCE,
+                    ..edit_request(OWNER, operation)
+                },
+                &[]
+            ),
+            Err(namespace_edit::Error::Exists)
+        ) || !matches!(
+            edit(
+                &mut volume,
+                edit_request(OWNER, operation),
+                &[Extent {
+                    start: 14,
+                    end: 192
+                }]
+            ),
+            Err(namespace_edit::Error::Full)
+        ) || volume.completed != 0)
+    {
+        return Err("create duplicate or full refusal issued a mutation");
+    }
+    let result = edit(&mut volume, edit_request(OWNER, operation), &[]).map_err(|error| {
         serial::line(format_args!("Namespace edit: {error:?}"));
         "namespace edit refused"
     })?;
-    if !matches!(result, Outcome::Committed(committed) if committed.slot == 0 && committed.checkpoint.generation.get() == 13)
+    if !matches!(result, Outcome::Committed(committed) if committed.slot == 0 && committed.checkpoint.generation.get() == 13 && committed.checkpoint.root_lba == operation.root())
         || volume.completed != order.len()
     {
         return Err("namespace edit did not complete exact publication order");
     }
-    verify(&mut volume, unlink)
+    verify(&mut volume, operation)
+}
+
+fn edit_request(credentials: Credentials, operation: Operation) -> Request<'static> {
+    let (name, inode, change) = match operation {
+        Operation::Rename => (SOURCE, FILE, Change::Rename(RENAMED)),
+        Operation::Unlink => (SOURCE, FILE, Change::Unlink),
+        Operation::Create => (CREATED, NEW_FILE, Change::Create { mode: 0o640 }),
+    };
+    Request {
+        volume: VOLUME,
+        generation: NonZeroU64::new(12).unwrap(),
+        credentials,
+        name,
+        inode,
+        change,
+    }
 }
 
 fn edit<D: WritableBlockDevice>(
     volume: &mut D,
-    credentials: Credentials,
-    unlink: bool,
+    request: Request<'_>,
+    pinned: &[Extent],
 ) -> Result<Outcome, namespace_edit::Error<D::Error>> {
     namespace_edit::apply(
         volume,
-        Request {
-            volume: VOLUME,
-            generation: NonZeroU64::new(12).unwrap(),
-            credentials,
-            name: SOURCE,
-            inode: FILE,
-            change: if unlink {
-                Change::Unlink
-            } else {
-                Change::Rename(RENAMED)
-            },
-        },
-        &[],
+        request,
+        pinned,
         namespace_edit::Scratch {
             nodes: &mut [Node::default(); 2],
             jobs: &mut [],
@@ -192,21 +277,142 @@ fn edit<D: WritableBlockDevice>(
     )
 }
 
-fn reopen_fixture(reader: &mut Reader<'_, ReadBus<'_>>, unlink: bool) -> Result<(), &'static str> {
+fn reopen_fixture(
+    reader: &mut Reader<'_, ReadBus<'_>>,
+    operation: Operation,
+) -> Result<Option<bool>, &'static str> {
     let mut disk = NativeBlocks::new(reader, BLOCKS)?;
     let entry = fixture_partition(&mut disk)?;
     let mut partition =
         PartitionDevice::new(&mut disk, entry).map_err(|_| "namespace reopen bounds")?;
-    verify(&mut partition, unlink)
+    if operation == Operation::Create {
+        let state = recover(&mut partition, &mut [0; BYTES])
+            .map_err(|_| "create reopen checkpoint recovery failed")?;
+        if state.slot == 1
+            && state.checkpoint.volume == VOLUME
+            && state.checkpoint.generation.get() == 12
+            && state.checkpoint.root_lba == 8
+            && state.other.is_ok_and(|old| {
+                old.volume == VOLUME && old.generation.get() == 7 && old.root_lba == 2
+            })
+        {
+            verify_predecessor_trees(&mut partition)?;
+            let staged = verify_create_staging(&mut partition)?;
+            verify_contents(&mut partition, operation, false)?;
+            return Ok(Some(staged));
+        }
+    }
+    verify(&mut partition, operation)?;
+    Ok(None)
 }
 
-fn verify<D: BlockDevice>(device: &mut D, unlink: bool) -> Result<(), &'static str> {
+fn verify_create_staging(device: &mut impl BlockDevice) -> Result<bool, &'static str> {
+    let mut observed = [0; BYTES];
+    if device.read_blocks(14..15, &mut observed).ok() != Some(BYTES) {
+        return Err("create staging leaf read failed");
+    }
+    let blank = [0; BYTES];
+    if observed == blank {
+        for lba in 15..18 {
+            require_staged_sector(device, lba, &blank)?;
+        }
+        return Ok(false);
+    }
+
+    let geometry = device.geometry();
+    let mut leaf = [0; BYTES];
+    directory::encode(
+        NonZeroU64::MIN,
+        &[
+            Entry {
+                inode: NEW_FILE,
+                kind: Kind::File,
+                name: CREATED,
+            },
+            Entry {
+                inode: FILE,
+                kind: Kind::File,
+                name: SOURCE,
+            },
+        ],
+        &mut leaf,
+    )
+    .map_err(|_| "create staged leaf encoding failed")?;
+    if observed != leaf {
+        return Err("create staged leaf differs");
+    }
+    let mut index = [0; BYTES];
+    inode_index::encode(
+        geometry,
+        15,
+        &[
+            inode_index::Entry {
+                inode: FILE,
+                metadata_lba: 11,
+            },
+            inode_index::Entry {
+                inode: NEW_FILE,
+                metadata_lba: 16,
+            },
+        ],
+        &mut index,
+    )
+    .map_err(|_| "create staged index encoding failed")?;
+    let mut inode_sector = [0; BYTES];
+    inode::encode(
+        geometry,
+        16,
+        inode::Metadata {
+            inode: NEW_FILE,
+            len_bytes: 0,
+            uid: OWNER.uid,
+            gid: OWNER.gid,
+            mode: 0o640,
+        },
+        &[],
+        &mut inode_sector,
+    )
+    .map_err(|_| "create staged inode encoding failed")?;
+    let mut root = [0; BYTES];
+    volume::encode(
+        geometry,
+        17,
+        RootDirectory {
+            inode: NonZeroU64::MIN,
+            uid: OWNER.uid,
+            gid: OWNER.gid,
+            mode: 0o750,
+        },
+        &[Extent { start: 14, end: 15 }],
+        &[Extent { start: 15, end: 16 }],
+        &mut root,
+    )
+    .map_err(|_| "create staged root encoding failed")?;
+    require_staged_sector(device, 15, &index)?;
+    require_staged_sector(device, 16, &inode_sector)?;
+    require_staged_sector(device, 17, &root)?;
+    Ok(true)
+}
+
+fn require_staged_sector(
+    device: &mut impl BlockDevice,
+    lba: u64,
+    expected: &[u8; BYTES],
+) -> Result<(), &'static str> {
+    let mut observed = [0; BYTES];
+    if device.read_blocks(lba..lba + 1, &mut observed).ok() != Some(BYTES) || observed != *expected
+    {
+        return Err("create staged sector differs");
+    }
+    Ok(())
+}
+fn verify<D: BlockDevice>(device: &mut D, operation: Operation) -> Result<(), &'static str> {
     let state =
         recover(device, &mut [0; BYTES]).map_err(|_| "namespace checkpoint recovery failed")?;
     if state.slot != 0
         || state.checkpoint.volume != VOLUME
         || state.checkpoint.generation.get() != 13
-        || state.checkpoint.root_lba != if unlink { 16 } else { 15 }
+        || state.checkpoint.root_lba != operation.root()
         || !state
             .other
             .is_ok_and(|old| old.generation.get() == 12 && old.root_lba == 8)
@@ -214,6 +420,35 @@ fn verify<D: BlockDevice>(device: &mut D, unlink: bool) -> Result<(), &'static s
         return Err("unexpected namespace checkpoints");
     }
     verify_predecessor_trees(device)?;
+    if operation == Operation::Create {
+        let geometry = device.geometry();
+        let mut sector = [0; BYTES];
+        if device.read_blocks(16..17, &mut sector).ok() != Some(BYTES) {
+            return Err("created inode read failed");
+        }
+        let created =
+            inode::Inode::parse(geometry, 16, &sector).map_err(|_| "created inode invalid")?;
+        if created.metadata()
+            != (inode::Metadata {
+                inode: NEW_FILE,
+                len_bytes: 0,
+                uid: OWNER.uid,
+                gid: OWNER.gid,
+                mode: 0o640,
+            })
+            || created.extents().len() != 0
+        {
+            return Err("created inode ownership or allocation changed");
+        }
+    }
+    verify_contents(device, operation, true)
+}
+
+fn verify_contents<D: BlockDevice>(
+    device: &mut D,
+    operation: Operation,
+    published: bool,
+) -> Result<(), &'static str> {
     let mut root = [0; BYTES];
     let mut reader =
         Volume::open(device, VOLUME, &mut root).map_err(|_| "namespace reader refused")?;
@@ -228,7 +463,7 @@ fn verify<D: BlockDevice>(device: &mut D, unlink: bool) -> Result<(), &'static s
             &mut buffer,
             PathScratch {
                 extents: &mut [EMPTY_EXTENT; 1],
-                index: &mut [None; 1],
+                index: &mut [None; 2],
                 sector: &mut [0; BYTES],
                 inode: &mut [0; BYTES],
             },
@@ -239,21 +474,61 @@ fn verify<D: BlockDevice>(device: &mut D, unlink: bool) -> Result<(), &'static s
             },
         )
     };
-    if !matches!(read(SOURCE), Err(Error::Missing)) {
-        return Err("removed name remains available in published namespace");
-    }
-    let renamed = read(RENAMED);
-    if unlink {
-        if !matches!(renamed, Err(Error::Missing)) {
-            return Err("unlinked fixture has an unexpected remaining file");
+    let payload_name = match operation {
+        Operation::Rename => RENAMED,
+        Operation::Create => SOURCE,
+        Operation::Unlink => {
+            if !matches!(read(SOURCE), Err(Error::Missing))
+                || !matches!(read(RENAMED), Err(Error::Missing))
+            {
+                return Err("unlinked fixture has an unexpected remaining file");
+            }
+            return Ok(());
         }
-    } else if !matches!(renamed, Ok(600))
+    };
+    let missing = if operation == Operation::Rename {
+        SOURCE
+    } else {
+        RENAMED
+    };
+    if !matches!(read(missing), Err(Error::Missing))
+        || !matches!(read(payload_name), Ok(600))
         || !buffer
             .iter()
             .enumerate()
             .all(|(i, &byte)| byte == (i as u8).wrapping_mul(17).wrapping_add(0x42))
     {
-        return Err("renamed file payload changed");
+        return Err("namespace original payload or missing name changed");
+    }
+    if operation == Operation::Create {
+        let mut eof = [0x23; 16];
+        let opened = reader.read_path(
+            PathRequest {
+                credentials: OWNER,
+                path: CREATED,
+                offset: 0,
+            },
+            &mut eof,
+            PathScratch {
+                extents: &mut [EMPTY_EXTENT; 1],
+                index: &mut [None; 2],
+                sector: &mut [0; BYTES],
+                inode: &mut [0; BYTES],
+            },
+            Limits {
+                directory_blocks: NonZeroU32::MIN,
+                index_blocks: NonZeroU32::MIN,
+                data_transfer: NonZeroU32::MIN,
+            },
+        );
+        let valid = if published {
+            matches!(opened, Ok(0))
+        } else {
+            matches!(opened, Err(Error::Missing))
+        };
+        if !valid || eof != [0x23; 16] {
+            return Err("create reopen did not preserve empty-file visibility or output");
+        }
     }
     Ok(())
 }

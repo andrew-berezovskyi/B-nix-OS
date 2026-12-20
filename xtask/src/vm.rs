@@ -246,13 +246,7 @@ impl Profile {
             Self::VirtioVolume { .. } => "virtio-volume",
             Self::VirtioInventory { .. } => "virtio-inventory",
             Self::VirtioReplacement(_) => "virtio-replacement",
-            Self::VirtioNamespaceEdit(phase) => {
-                if phase.unlink {
-                    "virtio-unlink"
-                } else {
-                    "virtio-rename"
-                }
-            }
+            Self::VirtioNamespaceEdit(phase) => phase.operation.directory(),
             Self::ScopedMmio { .. } => "scoped-mmio",
             Self::Display { .. } => "display",
         }
@@ -1171,18 +1165,18 @@ pub fn test_virtio_inventory() -> Result {
 }
 
 pub fn test_virtio_namespace_edit() -> Result {
-    use virtio_namespace::edit::{Phase, create_disk};
-    for unlink in [false, true] {
+    use virtio_namespace::edit::{Operation, Phase, create_disk};
+    for operation in [Operation::Rename, Operation::Unlink, Operation::Create] {
         test_disk_restart(
             Profile::VirtioNamespaceEdit(Phase {
-                unlink,
+                operation,
                 reopen: false,
             }),
             Profile::VirtioNamespaceEdit(Phase {
-                unlink,
+                operation,
                 reopen: true,
             }),
-            |output| create_disk(output, unlink),
+            |output| create_disk(output, operation),
         )?;
     }
     Ok(())

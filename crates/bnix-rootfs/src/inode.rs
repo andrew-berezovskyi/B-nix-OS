@@ -166,7 +166,7 @@ fn records_end(count: usize, sector_size: usize) -> Result<usize, Error> {
     Ok(HEADER + count * RECORD)
 }
 
-fn validate_mode(mode: u16) -> Result<(), Error> {
+pub(crate) fn validate_mode(mode: u16) -> Result<(), Error> {
     if mode & !PERMISSIONS != 0 {
         return Err(Error::Mode);
     }
