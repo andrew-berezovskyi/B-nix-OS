@@ -255,3 +255,33 @@ Using a read-only copy of the kernel specialist's inspected `no-pat.py` test har
 Independent K-429 review confirmed disjoint owner, generation and phase fields, exact atomic claim and retirement, release/acquire publication and duplicate or wrong-owner rejection. The BSP publishes only static dense CPU slots. An AP must match its current hardware ID, loaded registered GDT, TSS selector and guarded RSP0 before writing its private scratch. Registration verifies unchanged STAR, LSTAR, FMASK and EFER after installing KERNEL_GS_BASE. Ordinary user entry remains BSP-only.
 
 K-430 checks CPUID APIC, MSR and PAT before relevant MSR reads, then exact enabled classic xAPIC mode, physical address and width, strong UC PAT slot 3, whole-page memory-map exclusion and existing direct/virtual mapping absence. The permanent leaf is supervisor RW/NX/UC. Framebuffer pages must be explicitly type 7 and scoped MMIO policy excludes the permanent hardware page, so these mapping paths cannot introduce a second alias. Firmware observation requires the final masked kernel root, strict MADT candidate, exact CPU set and hardware base agreement from every registered CPU. The ordinary path issues no LAPIC MMIO register accesses and grants no interrupt routing. No blocker was found in this scope. Existing boot topology requires classic xAPIC. An unsupported x2APIC boot is outside the verified no-PAT fallback. General AP timers, user scheduling and interrupt routing remain open.
+
+## Ordinary AP timer and attributable native faults
+
+Review of exact `1647f7d4c20c0d200ad14df5416858484b24c6b8` confirmed that the new CANCELLED phase can consume only an exact READY grant of the same owner and generation. It cannot claim, retire or admit a successor. The BSP releases the generation only after publishing all AP grants. A failed publication cancels its preceding unclaimed grants, and an AP timeout before resolution requires exact cancellation by the BSP before continuing.
+
+The pinned Rust 1.88.0 independent test wrapper compiled the exact control module with `rustc --test --edition=2024 -D warnings` and passed all three built-in tests. A separate disposable wrapper raced the same claim and cancel from two barrier-synchronized host threads for 256 iterations. Exactly one won each time. A claimed queue could retire, and a canceled queue could neither run, retire nor publish its successor. All four wrapper tests passed. The reproducer and logs are in `target/qa/1647f7d-evidence/`.
+
+The timer owner checks the local registry identity, exact running generation, PAT, hardware base, masked kernel root and guarded supervisor stack. The immutable private AP IDT is installed before release. The IRQ path validates the complete five-word CPL0 hardware frame, CS and SS, saved IF and AC, exact resume instruction, one in-service interrupt and the local guarded stack. It masks the timer before verifying EOI. Success requires pending/in-service queues empty and restored local register masks and IF. On an unavailable outcome a permanently parked AP may still retain a pending local interrupt if an earlier check failed. General future AP activation must explicitly revalidate or drain it before admitting interrupts or user scheduling. The current unavailable verdict grants no successful timer authority.
+
+Independent QA built exact `f181a8cb77be122dbe194df3f2982946ffbd5b0f` from a fresh ext4 Git archive (SHA-256 `3d4de71317f207a197cb415df9dbd77a179c45d0c99d9656233ab401cf8ca9cb`). The root and both SDK lock checks and doctor passed. All five requested suite commands exited zero, with 26 successful real guests:
+
+| Suite | Guests | Verified outcome |
+| --- | --- | --- |
+| `production` | 8 qemu64/max at 1/2/4/8 vCPUs | Host stops after boot verdict, one-vCPU skip and exact 1/3/7 guarded AP timer deliveries and EOIs at 2/4/8 vCPUs |
+| `apic-refusal` | 4 qemu64,-pat at 1/2/4/8 vCPUs | Host stops after boot verdict, mapping/authority unavailable and timer skip |
+| `ap-native-ud` | 6 qemu64/max at 2/4/8 vCPUs | QEMU 33, vector 6, error 0x0, CR2 0x0 |
+| `ap-native-pf` | 6 qemu64/max at 2/4/8 vCPUs | QEMU 33, vector 14, error 0x4, CR2 0x0 |
+| `supervision` | 2 qemu64/max | Host stops after real child fault, fresh replacement session, two reaps and final boot verdict |
+
+Both AP exception profiles report one participating AP, two tasks, one attributable fault, healthy successor exit 29, two generations, restored frames and masked IRQs. The exact scope validates the shared exception entry and isolated AP execution. General ordinary AP user dispatch or multi-AP native process scheduling is still open.
+
+The scoped mounted RootFS adapter was independently reviewed during integration. A scheduler-selected live PID owns one eight-slot descriptor namespace shared between the archive and persistent backends. It performs full writable user-span preflight before reading, preserves cursors on failure, binds fixed credentials to the boot init and its allowlisted shell children, and clears descriptor ownership before successful terminal publication. The failed-boot path drops remaining service owners after process-root shutdown. The explicit boot callback preserves even a failed native init result, avoiding a duplicate fallback launch. The PCI guard requires masked access for each transaction and mapped VirtIO accesses require the owning kernel root with IF clear. The repaired Q35 route admits the observed secondary bus and at most one reserved subordinate bus, scans every routed device/function before insertion and after attachment, and rechecks route/window and endpoint identity. The runner demands the exact measured route 01..02, an independently computed 600-byte binary payload exactly once in the stock shell's raw serial stream, native file-owner retirement, and unchanged entire disposable media. The separate storage suite was assigned to the platform and integration owners and was not rerun by this independent pass.
+
+Windows QA evidence is under `target/qa/f181a8c-evidence/`. The exact ordinary ISO SHA-256 is `1d67b76c2b42ef32a2c274d84e4b9d607d5414bcdf8802be0883bd1392e268c0`. The per-suite log hashes are:
+
+- Production: `bf694e8618146d80c0edbedc5a3e32e9ae4e667b9c3a90d0a6669f4846d2e163`
+- APIC refusal: `8b95a8239f2db63f5fd38384c615fe70a81bd89a6897d08b28a45cc92f8b05ab`
+- AP invalid opcode: `fd902d5079aa96bea6649957ca344c2ae7e2e894079748d75b221565c183a442`
+- AP page fault: `95e345a25aa61fa0b02963ac7cc7ce2761912e3367de7ed1ebd02daceeeb9d69`
+- Supervision: `47b8485ac7dca6c09abd9def43ffa9646809e3ff8888e83930be6e2545559a29`
