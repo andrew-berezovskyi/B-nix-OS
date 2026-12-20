@@ -6,12 +6,14 @@ use bnix_gpt::{
 };
 use bnix_rootfs::{
     commit::WritableBlockDevice,
+    directory::{self, Entry, Kind},
     file::Credentials,
-    inode,
+    inode, inode_index,
     inventory::Node,
     namespace_edit::{self, Change, Outcome, Request},
     recover,
     space::Extent,
+    volume::{self, RootDirectory},
     volume_read::{Error, Limits, PathRequest, PathScratch, Reader as Volume},
 };
 use bnix_virtio_pci::{
@@ -136,13 +138,20 @@ pub(crate) unsafe fn probe_hotplug_virtio_namespace_edit(
         // SAFETY: Commit owns the new writable fixture and the isolated DMA.
         unsafe {
             probe_device(tables, frames, Access::BusMaster, |adapter| {
-                edit_fixture(adapter, operation)
+                edit_fixture(adapter, operation).map(|()| None)
             })
         }
     };
-    if result.is_none() {
+    let Some(previous) = result else {
         serial::line(format_args!(
             "BNIX_VIRTIO_NAMESPACE_EDIT target=absent phase={phase} bus={bus:02x}"
+        ));
+        return;
+    };
+    if let Some(staged) = previous {
+        serial::line(format_args!(
+            "BNIX_VIRTIO_NAMESPACE_EDIT bdf={bus:02x}:00.0 phase=create-reopen slot=1 generation=12 root_lba=8 previous_generation=7 previous_root=2 outcome=prior empty_absent=1 original_payload=600 staged={} old_trees_match=1 writes=0 flushes=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1",
+            u8::from(staged),
         ));
         return;
     }
@@ -271,14 +280,132 @@ fn edit<D: WritableBlockDevice>(
 fn reopen_fixture(
     reader: &mut Reader<'_, ReadBus<'_>>,
     operation: Operation,
-) -> Result<(), &'static str> {
+) -> Result<Option<bool>, &'static str> {
     let mut disk = NativeBlocks::new(reader, BLOCKS)?;
     let entry = fixture_partition(&mut disk)?;
     let mut partition =
         PartitionDevice::new(&mut disk, entry).map_err(|_| "namespace reopen bounds")?;
-    verify(&mut partition, operation)
+    if operation == Operation::Create {
+        let state = recover(&mut partition, &mut [0; BYTES])
+            .map_err(|_| "create reopen checkpoint recovery failed")?;
+        if state.slot == 1
+            && state.checkpoint.volume == VOLUME
+            && state.checkpoint.generation.get() == 12
+            && state.checkpoint.root_lba == 8
+            && state.other.is_ok_and(|old| {
+                old.volume == VOLUME && old.generation.get() == 7 && old.root_lba == 2
+            })
+        {
+            verify_predecessor_trees(&mut partition)?;
+            let staged = verify_create_staging(&mut partition)?;
+            verify_contents(&mut partition, operation, false)?;
+            return Ok(Some(staged));
+        }
+    }
+    verify(&mut partition, operation)?;
+    Ok(None)
 }
 
+fn verify_create_staging(device: &mut impl BlockDevice) -> Result<bool, &'static str> {
+    let mut observed = [0; BYTES];
+    if device.read_blocks(14..15, &mut observed).ok() != Some(BYTES) {
+        return Err("create staging leaf read failed");
+    }
+    let blank = [0; BYTES];
+    if observed == blank {
+        for lba in 15..18 {
+            require_staged_sector(device, lba, &blank)?;
+        }
+        return Ok(false);
+    }
+
+    let geometry = device.geometry();
+    let mut leaf = [0; BYTES];
+    directory::encode(
+        NonZeroU64::MIN,
+        &[
+            Entry {
+                inode: NEW_FILE,
+                kind: Kind::File,
+                name: CREATED,
+            },
+            Entry {
+                inode: FILE,
+                kind: Kind::File,
+                name: SOURCE,
+            },
+        ],
+        &mut leaf,
+    )
+    .map_err(|_| "create staged leaf encoding failed")?;
+    if observed != leaf {
+        return Err("create staged leaf differs");
+    }
+    let mut index = [0; BYTES];
+    inode_index::encode(
+        geometry,
+        15,
+        &[
+            inode_index::Entry {
+                inode: FILE,
+                metadata_lba: 11,
+            },
+            inode_index::Entry {
+                inode: NEW_FILE,
+                metadata_lba: 16,
+            },
+        ],
+        &mut index,
+    )
+    .map_err(|_| "create staged index encoding failed")?;
+    let mut inode_sector = [0; BYTES];
+    inode::encode(
+        geometry,
+        16,
+        inode::Metadata {
+            inode: NEW_FILE,
+            len_bytes: 0,
+            uid: OWNER.uid,
+            gid: OWNER.gid,
+            mode: 0o640,
+        },
+        &[],
+        &mut inode_sector,
+    )
+    .map_err(|_| "create staged inode encoding failed")?;
+    let mut root = [0; BYTES];
+    volume::encode(
+        geometry,
+        17,
+        RootDirectory {
+            inode: NonZeroU64::MIN,
+            uid: OWNER.uid,
+            gid: OWNER.gid,
+            mode: 0o750,
+        },
+        &[Extent { start: 14, end: 15 }],
+        &[Extent { start: 15, end: 16 }],
+        &mut root,
+    )
+    .map_err(|_| "create staged root encoding failed")?;
+    require_staged_sector(device, 15, &index)?;
+    require_staged_sector(device, 16, &inode_sector)?;
+    require_staged_sector(device, 17, &root)?;
+    Ok(true)
+}
+
+fn require_staged_sector(
+    device: &mut impl BlockDevice,
+    lba: u64,
+    expected: &[u8; BYTES],
+) -> Result<(), &'static str> {
+    let mut observed = [0; BYTES];
+    if device.read_blocks(lba..lba + 1, &mut observed).ok() != Some(BYTES) || observed != *expected
+    {
+        return Err("create staged sector differs");
+    }
+    Ok(())
+}
 fn verify<D: BlockDevice>(device: &mut D, operation: Operation) -> Result<(), &'static str> {
     let state =
         recover(device, &mut [0; BYTES]).map_err(|_| "namespace checkpoint recovery failed")?;
@@ -314,6 +441,14 @@ fn verify<D: BlockDevice>(device: &mut D, operation: Operation) -> Result<(), &'
             return Err("created inode ownership or allocation changed");
         }
     }
+    verify_contents(device, operation, true)
+}
+
+fn verify_contents<D: BlockDevice>(
+    device: &mut D,
+    operation: Operation,
+    published: bool,
+) -> Result<(), &'static str> {
     let mut root = [0; BYTES];
     let mut reader =
         Volume::open(device, VOLUME, &mut root).map_err(|_| "namespace reader refused")?;
@@ -386,8 +521,13 @@ fn verify<D: BlockDevice>(device: &mut D, operation: Operation) -> Result<(), &'
                 data_transfer: NonZeroU32::MIN,
             },
         );
-        if !matches!(opened, Ok(0)) || eof != [0x23; 16] {
-            return Err("created empty file did not reopen as EOF");
+        let valid = if published {
+            matches!(opened, Ok(0))
+        } else {
+            matches!(opened, Err(Error::Missing))
+        };
+        if !valid || eof != [0x23; 16] {
+            return Err("create reopen did not preserve empty-file visibility or output");
         }
     }
     Ok(())
