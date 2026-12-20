@@ -29,6 +29,7 @@ FAILED = b"BNIX_STORAGE_WRITE_SERVICE outcome=failed reason=native-writable-boot
 REOPENED = (b"BNIX_STORAGE_SERVICE outcome=ready bdf=01:00.0 generation=12 directories=1 "
             b"files=1 bytes=600 denied_reads=0 readonly=1 " + TEARDOWN)
 PRIMARY = b'BNIX_STORAGE_NATIVE_BOOT_FAILURE Memory(Control("native mounted volume requires recovery after normal init exit"))'
+PANIC_MESSAGE = b"writable storage after admission: native-writable-boot"
 TIMEOUT = 25  # The existing ordinary per-guest host deadline.
 LIMIT = 256 * 1024
 
@@ -71,7 +72,10 @@ def check_failure(raw):
             and int(completion[2]) == (int(completion[1]) + 1) % 65536,
             "FLUSH must report a completed device I/O error (not a timeout)")
     panics = [line for line in records if line.startswith(b"BNIX_PANIC ")]
-    require(len(panics) == 1 and panics[0].endswith(b"writable storage after admission: native-writable-boot"),
+    require(len(panics) == 1
+            and re.fullmatch(rb"BNIX_PANIC panicked at kernel/src/main\.rs:\d+:\d+:", panics[0]) is not None
+            and records.index(panics[0]) + 1 < len(records)
+            and records[records.index(panics[0]) + 1] == PANIC_MESSAGE,
             "missing exact terminal ordinary storage panic")
     require(sum(line.startswith(b"BNIX_STORAGE_VOLUME_RELEASE") for line in records) == 1,
             "expected one logical volume retirement")
@@ -79,7 +83,7 @@ def check_failure(raw):
         flush[0], marker, b"storage-rw-flush-failure-ok",
         b"init: native child reaped status=23", INIT_RETIRED,
         b"BNIX_STORAGE_NATIVE_EXIT_FAILURE recovery_required=1 owners=1 retired=1 live_owners=0 live_descriptors=0 retired_open=1",
-        RELEASE + b"1 owners=0 descriptors=0", PRIMARY, FAILED, panics[0],
+        RELEASE + b"1 owners=0 descriptors=0", PRIMARY, FAILED, panics[0], PANIC_MESSAGE,
     ])
     require(not any(line.startswith((b"BNIX_STORAGE_NATIVE_FILES ", b"BNIX_STORAGE_NATIVE_WRITE_FILES ",
                                     b"BNIX_STORAGE_VOLUME_RELEASE_FAILURE ",
@@ -217,7 +221,7 @@ def launch(args, folder, source, iso, cpu, readonly):
                         next_line = index + 1
                 if b"storage-probe-failed" in records or b"BNIX_EXCEPTION " in raw:
                     raise ValueError("ordinary probe or CPU fault")
-                terminal = any(line.startswith(b"BNIX_PANIC ") for line in records)
+                terminal = any(line.startswith(b"BNIX_PANIC ") for line in records[:-1])
                 ready = b"BNIX_BOOT_OK" in records
                 if terminal or ready:
                     require(sent == len(inputs), "guest terminated before expected input")

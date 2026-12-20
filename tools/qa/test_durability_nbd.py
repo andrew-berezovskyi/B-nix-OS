@@ -213,7 +213,7 @@ class DurabilityTest(unittest.TestCase):
 class OrdinaryReleaseVerdictTest(unittest.TestCase):
     def test_explicit_error_guest_requires_request_error_and_exact_teardown(self):
         from native_volume_release_failure import (
-            check_failure, FAILED, INIT_RETIRED, PRIMARY, RELEASE,
+            check_failure, FAILED, INIT_RETIRED, PANIC_MESSAGE, PRIMARY, RELEASE,
         )
         flush = (b"BNIX_VIRTIO_FLUSH_TIMING begin_tsc=1 end_tsc=Some(2) polls=1 "
                  b"used_start=65535 used_last=Some(0) status=Some(1) result=RequestError "
@@ -226,7 +226,8 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
             INIT_RETIRED,
             b"BNIX_STORAGE_NATIVE_EXIT_FAILURE recovery_required=1 owners=1 retired=1 live_owners=0 live_descriptors=0 retired_open=1",
             RELEASE + b"1 owners=0 descriptors=0", PRIMARY, FAILED,
-            b"BNIX_PANIC at kernel/src/main.rs:175:40: writable storage after admission: native-writable-boot",
+            b"BNIX_PANIC panicked at kernel/src/main.rs:175:40:",
+            PANIC_MESSAGE,
         ]
         raw = b"\n".join(records) + b"\n"
         check_failure(raw)
