@@ -168,7 +168,7 @@ fn edit(disk: &mut Disk, request: Request<'_>, pinned: &[Extent]) -> Result<Outc
         pinned,
         Scratch {
             nodes: &mut [Node::default(); 4],
-            jobs: &mut [],
+            jobs: &mut [DirectoryJob::default(); 4],
             current_claims: &mut [EMPTY; 12],
             previous_claims: &mut [EMPTY; 12],
             root: &mut [0; BYTES],
@@ -640,4 +640,484 @@ fn create_short_stage_never_publishes_and_new_inode_gets_callers_primary_identit
     assert_eq!(new.metadata().uid, caller.uid);
     assert_eq!(new.metadata().gid, caller.gid);
     assert_eq!(new.metadata().mode, 0o640);
+}
+
+fn mkdir_request(mode: u16) -> Request<'static> {
+    Request {
+        name: "folder",
+        inode: id(5),
+        ..request(Change::Mkdir { mode })
+    }
+}
+
+fn rmdir_request() -> Request<'static> {
+    Request {
+        generation: id(9),
+        name: "folder",
+        inode: id(5),
+        ..request(Change::Rmdir)
+    }
+}
+
+#[test]
+fn mkdir_publishes_zero_leaf_child_and_reopens_empty_name() {
+    use crate::volume_read::{self, Limits, PathRequest, PathScratch, Reader};
+    use core::num::NonZeroU32;
+    let mut disk = disk();
+    let before = disk.sectors;
+    let Outcome::Committed(result) =
+        edit(&mut disk, mkdir_request(0o750), &[one_block(10)]).unwrap()
+    else {
+        panic!("mkdir must publish");
+    };
+    assert_eq!(result.checkpoint.root_lba, 14);
+    assert_eq!(result.checkpoint.generation, id(9));
+    assert_eq!(
+        disk.writes,
+        [
+            Action::Write(13),
+            Action::Write(11),
+            Action::Write(12),
+            Action::Write(14),
+            Action::Flush,
+            Action::Write(0),
+            Action::Flush
+        ]
+    );
+    assert_eq!(changed(&before, &disk.sectors), [0, 11, 12, 13, 14]);
+    let leaf = Directory::parse(&disk.sectors[11]).unwrap();
+    assert_eq!(
+        leaf.lookup("folder"),
+        Some(Entry {
+            inode: id(5),
+            name: "folder",
+            kind: Kind::Directory
+        })
+    );
+    let index = Index::parse(disk.geometry(), 12, &disk.sectors[12]).unwrap();
+    assert_eq!(index.lookup(id(5)), Some(13));
+    let child = child::Child::parse(disk.geometry(), 13, &disk.sectors[13]).unwrap();
+    assert_eq!(
+        child.metadata,
+        child::Metadata {
+            directory: RootDirectory {
+                inode: id(5),
+                uid: OWNER.uid,
+                gid: OWNER.gid,
+                mode: 0o750
+            },
+            parent: id(1)
+        }
+    );
+    assert_eq!(child.leaf_extents().len(), 0);
+    let before_reads = disk.reads.len();
+    let mut root = [0; BYTES];
+    let mut reader = Reader::open(&mut disk, VOLUME, &mut root).unwrap();
+    let mut output = [0x23; 16];
+    let mut read = |name| {
+        reader.read_path(
+            PathRequest {
+                credentials: OWNER,
+                path: name,
+                offset: 0,
+            },
+            &mut output,
+            PathScratch {
+                extents: &mut [Extent { start: 0, end: 0 }; 2],
+                index: &mut [None; 3],
+                sector: &mut [0; BYTES],
+                inode: &mut [0; BYTES],
+            },
+            Limits {
+                directory_blocks: NonZeroU32::MIN,
+                index_blocks: NonZeroU32::MIN,
+                data_transfer: NonZeroU32::MIN,
+            },
+        )
+    };
+    assert_eq!(read("folder"), Err(volume_read::Error::NotFile));
+    assert_eq!(read("folder/missing"), Err(volume_read::Error::Missing));
+    assert_eq!(output, [0x23; 16]);
+    assert!(!disk.reads[before_reads..].contains(&7) && !disk.reads[before_reads..].contains(&9));
+}
+
+#[test]
+fn rmdir_empty_child_preserves_predecessor_and_refuses_recycling_its_identity() {
+    let mut disk = disk();
+    // Child mode is intentionally inaccessible. Removal authorizes the parent.
+    edit(&mut disk, mkdir_request(0), &[]).unwrap();
+    let before = disk.sectors;
+    disk.writes.clear();
+    let Outcome::Committed(result) = edit(&mut disk, rmdir_request(), &[one_block(14)]).unwrap()
+    else {
+        panic!("rmdir must publish");
+    };
+    assert_eq!(result.checkpoint.generation, id(10));
+    assert_eq!(result.checkpoint.root_lba, 17);
+    assert_eq!(
+        disk.writes,
+        [
+            Action::Write(15),
+            Action::Write(16),
+            Action::Write(17),
+            Action::Flush,
+            Action::Write(1),
+            Action::Flush
+        ]
+    );
+    assert_eq!(changed(&before, &disk.sectors), [1, 15, 16, 17]);
+    assert!(
+        Directory::parse(&disk.sectors[15])
+            .unwrap()
+            .lookup("folder")
+            .is_none()
+    );
+    assert_eq!(
+        Index::parse(disk.geometry(), 16, &disk.sectors[16])
+            .unwrap()
+            .lookup(id(5)),
+        None
+    );
+    assert_eq!(
+        Directory::parse(&disk.sectors[10])
+            .unwrap()
+            .lookup("folder")
+            .unwrap()
+            .inode,
+        id(5)
+    );
+    assert_eq!(
+        Index::parse(disk.geometry(), 11, &disk.sectors[11])
+            .unwrap()
+            .lookup(id(5)),
+        Some(12)
+    );
+    assert_eq!(
+        child::Child::parse(disk.geometry(), 12, &disk.sectors[12])
+            .unwrap()
+            .metadata
+            .directory
+            .mode,
+        0
+    );
+    let recovered = recover(&mut disk, &mut [0; BYTES]).unwrap();
+    assert_eq!(recovered.checkpoint, result.checkpoint);
+    assert_eq!(recovered.other.unwrap().generation, id(9));
+    {
+        use crate::volume_read::{self, Limits, PathRequest, PathScratch, Reader};
+        use core::num::NonZeroU32;
+        let mut root = [0; BYTES];
+        let mut reader = Reader::open(&mut disk, VOLUME, &mut root).unwrap();
+        let mut untouched = [0x23; 8];
+        assert_eq!(
+            reader.read_path(
+                PathRequest {
+                    credentials: OWNER,
+                    path: "folder/missing",
+                    offset: 0
+                },
+                &mut untouched,
+                PathScratch {
+                    extents: &mut [Extent { start: 0, end: 0 }; 2],
+                    index: &mut [None; 3],
+                    sector: &mut [0; BYTES],
+                    inode: &mut [0; BYTES]
+                },
+                Limits {
+                    directory_blocks: NonZeroU32::MIN,
+                    index_blocks: NonZeroU32::MIN,
+                    data_transfer: NonZeroU32::MIN
+                }
+            ),
+            Err(volume_read::Error::Missing)
+        );
+        assert_eq!(untouched, [0x23; 8]);
+    }
+    let before = disk.sectors;
+    disk.writes.clear();
+    assert_eq!(
+        edit(
+            &mut disk,
+            Request {
+                generation: id(10),
+                name: "other",
+                ..mkdir_request(0o700)
+            },
+            &[]
+        ),
+        Err(Error::InodeInUse(id(5)))
+    );
+    assert!(disk.writes.is_empty());
+    assert_eq!(disk.sectors, before);
+}
+
+fn child_with_leaf(nonempty: bool) -> Disk {
+    let mut disk = disk();
+    edit(&mut disk, mkdir_request(0o700), &[]).unwrap();
+    disk.writes.clear();
+    let geometry = disk.geometry();
+    child::encode(
+        geometry,
+        12,
+        child::Metadata {
+            directory: RootDirectory {
+                inode: id(5),
+                uid: OWNER.uid,
+                gid: OWNER.gid,
+                mode: 0o700,
+            },
+            parent: id(1),
+        },
+        &[one_block(14)],
+        &mut disk.sectors[12],
+    )
+    .unwrap();
+    if nonempty {
+        directory::encode(
+            id(5),
+            &[Entry {
+                inode: id(6),
+                kind: Kind::File,
+                name: "inner",
+            }],
+            &mut disk.sectors[14],
+        )
+        .unwrap();
+        inode::encode(
+            geometry,
+            15,
+            inode::Metadata {
+                inode: id(6),
+                len_bytes: 0,
+                uid: OWNER.uid,
+                gid: OWNER.gid,
+                mode: 0o600,
+            },
+            &[],
+            &mut disk.sectors[15],
+        )
+        .unwrap();
+        inode_index::encode(
+            geometry,
+            11,
+            &[
+                inode_index::Entry {
+                    inode: id(3),
+                    metadata_lba: 6,
+                },
+                inode_index::Entry {
+                    inode: id(4),
+                    metadata_lba: 8,
+                },
+                inode_index::Entry {
+                    inode: id(5),
+                    metadata_lba: 12,
+                },
+                inode_index::Entry {
+                    inode: id(6),
+                    metadata_lba: 15,
+                },
+            ],
+            &mut disk.sectors[11],
+        )
+        .unwrap();
+    } else {
+        directory::encode(id(5), &[], &mut disk.sectors[14]).unwrap();
+    }
+    disk
+}
+
+#[test]
+fn rmdir_checks_real_allocated_child_leaves_and_refuses_nonempty() {
+    let mut disk = child_with_leaf(true);
+    let before = disk.sectors;
+    assert_eq!(
+        edit(&mut disk, rmdir_request(), &[Extent { start: 16, end: 32 }]),
+        Err(Error::NotEmpty)
+    );
+    assert!(disk.writes.is_empty());
+    assert_eq!(disk.sectors, before);
+    let mut disk = child_with_leaf(false);
+    let before = disk.sectors;
+    let Outcome::Committed(commit) = edit(&mut disk, rmdir_request(), &[]).unwrap() else {
+        panic!("empty leaf directory must be removable");
+    };
+    assert_eq!(commit.checkpoint.root_lba, 17);
+    assert_eq!(changed(&before, &disk.sectors), [1, 15, 16, 17]);
+    assert_eq!(disk.sectors[14], before[14]);
+}
+
+#[test]
+fn directory_mutations_refuse_wrong_type_mode_permission_full_and_mixed_version() {
+    let mut disk = disk();
+    let before = disk.sectors;
+    assert_eq!(
+        edit(&mut disk, mkdir_request(0o2750), &[]),
+        Err(Error::Child(volume::Error::Mode))
+    );
+    assert_eq!(
+        edit(
+            &mut disk,
+            Request {
+                name: "..",
+                ..mkdir_request(0o700)
+            },
+            &[]
+        ),
+        Err(Error::BadName)
+    );
+    assert!(disk.reads.is_empty());
+    let denied = Credentials {
+        uid: OWNER.uid + 1,
+        gid: OWNER.gid,
+    };
+    assert_eq!(
+        edit(
+            &mut disk,
+            Request {
+                credentials: denied,
+                ..mkdir_request(0o700)
+            },
+            &[]
+        ),
+        Err(Error::Denied)
+    );
+    assert!(!disk.reads.contains(&4));
+    assert_eq!(
+        edit(
+            &mut disk,
+            Request {
+                name: "note",
+                ..mkdir_request(0o700)
+            },
+            &[]
+        ),
+        Err(Error::Exists)
+    );
+    assert_eq!(
+        edit(
+            &mut disk,
+            Request {
+                generation: id(8),
+                name: "note",
+                inode: id(4),
+                ..rmdir_request()
+            },
+            &[]
+        ),
+        Err(Error::NotDirectory)
+    );
+    assert_eq!(
+        edit(
+            &mut disk,
+            mkdir_request(0o700),
+            &[Extent { start: 13, end: 32 }]
+        ),
+        Err(Error::Full)
+    );
+    assert!(disk.writes.is_empty());
+    assert_eq!(disk.sectors, before);
+    let old = disk.sectors[2];
+    crate::tests::encode_legacy_checksum(&mut disk.sectors[0], &old);
+    let before = disk.sectors;
+    assert_eq!(
+        edit(&mut disk, mkdir_request(0o700), &[]),
+        Err(Error::AlternateUnverified)
+    );
+    assert!(disk.writes.is_empty());
+    assert_eq!(disk.sectors, before);
+    let mut disk = child_with_leaf(false);
+    let before = disk.sectors;
+    assert_eq!(
+        edit(
+            &mut disk,
+            Request {
+                credentials: denied,
+                ..rmdir_request()
+            },
+            &[]
+        ),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        edit(
+            &mut disk,
+            Request {
+                inode: id(6),
+                ..rmdir_request()
+            },
+            &[]
+        ),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        edit(
+            &mut disk,
+            Request {
+                generation: id(9),
+                name: "folder",
+                inode: id(5),
+                ..request(Change::Unlink)
+            },
+            &[]
+        ),
+        Err(Error::NotFile)
+    );
+    assert_eq!(
+        edit(&mut disk, rmdir_request(), &[Extent { start: 17, end: 32 }]),
+        Err(Error::Full)
+    );
+    assert!(disk.writes.is_empty());
+    assert_eq!(disk.sectors, before);
+    let old = disk.sectors[3];
+    crate::tests::encode_legacy_checksum(&mut disk.sectors[1], &old);
+    let before = disk.sectors;
+    assert_eq!(
+        edit(&mut disk, rmdir_request(), &[]),
+        Err(Error::AlternateUnverified)
+    );
+    assert!(disk.writes.is_empty());
+    assert_eq!(disk.sectors, before);
+}
+
+#[test]
+fn uncertain_mkdir_and_rmdir_writes_leave_both_selected_predecessors_intact() {
+    let mut disk = disk();
+    let before = disk.sectors;
+    disk.short_write = Some(10);
+    assert_eq!(
+        edit(&mut disk, mkdir_request(0o700), &[]),
+        Err(Error::UncertainShortWrite {
+            lba: 10,
+            actual: BYTES / 2
+        })
+    );
+    assert_eq!(disk.writes, [Action::Write(12), Action::Write(10)]);
+    assert_eq!(changed(&before, &disk.sectors), [10, 12]);
+    assert_eq!(
+        recover(&mut disk, &mut [0; BYTES])
+            .unwrap()
+            .checkpoint
+            .generation,
+        id(8)
+    );
+    let mut disk = child_with_leaf(false);
+    let before = disk.sectors;
+    disk.short_write = Some(16);
+    assert_eq!(
+        edit(&mut disk, rmdir_request(), &[]),
+        Err(Error::UncertainShortWrite {
+            lba: 16,
+            actual: BYTES / 2
+        })
+    );
+    assert_eq!(disk.writes, [Action::Write(15), Action::Write(16)]);
+    assert_eq!(changed(&before, &disk.sectors), [15, 16]);
+    assert_eq!(
+        recover(&mut disk, &mut [0; BYTES])
+            .unwrap()
+            .checkpoint
+            .generation,
+        id(9)
+    );
 }

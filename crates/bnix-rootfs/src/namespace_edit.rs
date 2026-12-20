@@ -1,4 +1,4 @@
-//! Copy-on-write edits for one shallow, single-leaf regular-file namespace.
+//! Copy-on-write edits for a shallow root with single directory and index leaves.
 
 use bnix_gpt::{Geometry, block::BlockDevice};
 use core::num::NonZeroU64;
@@ -13,13 +13,15 @@ use crate::{
     inventory::{self, DirectoryJob, Node},
     recover, root_checksum,
     space::{self, Extent},
-    volume::{self, Root},
+    volume::{self, Root, RootDirectory, child},
 };
 
 pub enum Change<'a> {
     Rename(&'a str),
     Unlink,
     Create { mode: u16 },
+    Mkdir { mode: u16 },
+    Rmdir,
 }
 
 pub struct Request<'a> {
@@ -27,7 +29,7 @@ pub struct Request<'a> {
     pub generation: NonZeroU64,
     pub credentials: Credentials,
     pub name: &'a str,
-    /// Existing identity for rename/unlink, globally fresh caller-owned identity for create.
+    /// Existing identity for rename/unlink/rmdir, globally fresh caller-owned identity for create/mkdir.
     /// Creation independently rejects identities reachable in either checkpoint.
     pub inode: NonZeroU64,
     pub change: Change<'a>,
@@ -56,6 +58,8 @@ pub enum Error<E> {
     Exists,
     InodeInUse(NonZeroU64),
     NotFile,
+    NotDirectory,
+    NotEmpty,
     Layout,
     Geometry,
     Scratch,
@@ -63,6 +67,7 @@ pub enum Error<E> {
     Full,
     Recovery(RecoveryError<E>),
     Root(volume::Error),
+    Child(volume::Error),
     Directory(directory::Error),
     Index(inode_index::Error),
     Inode(inode::Error),
@@ -85,8 +90,9 @@ pub enum Outcome {
 /// exclusive device access and supplies sorted ranges pinned by open snapshots.
 /// Both existing trees must pass the bounded inventory before any write. The
 /// same call reserves, stages and publishes a new root. Creation inserts an
-/// empty regular file with the supplied caller identity and ordinary rwx bits. Reopen and recover
-/// before retrying any uncertain write or publication error.
+/// empty regular file or child directory with caller identity and ordinary rwx
+/// bits. Rmdir authorizes the parent and removes only an empty child; its
+/// old extents stay reserved. Reopen and recover after uncertain errors.
 pub fn apply<D: WritableBlockDevice>(
     device: &mut D,
     request: Request<'_>,
@@ -98,7 +104,8 @@ pub fn apply<D: WritableBlockDevice>(
     match request.change {
         Change::Rename(name) => directory::validate_name(name).map_err(|_| Error::BadName)?,
         Change::Create { mode } => inode::validate_mode(mode).map_err(Error::Inode)?,
-        Change::Unlink => {}
+        Change::Mkdir { mode } => volume::validate_mode(mode).map_err(Error::Child)?,
+        Change::Unlink | Change::Rmdir => {}
     }
     let geometry = device.geometry();
     let bytes = geometry.block_bytes() as usize;
@@ -132,7 +139,8 @@ pub fn apply<D: WritableBlockDevice>(
     if entries.owner() != directory.inode {
         return Err(Error::Layout);
     }
-    let creating = matches!(request.change, Change::Create { .. });
+    let creating = matches!(request.change, Change::Create { .. } | Change::Mkdir { .. });
+    let directory_operation = matches!(request.change, Change::Mkdir { .. } | Change::Rmdir);
     let target = entries.lookup(request.name);
     if creating {
         if target.is_some() {
@@ -148,8 +156,17 @@ pub fn apply<D: WritableBlockDevice>(
         if target.inode != request.inode {
             return Err(Error::Stale);
         }
-        if target.kind != Kind::File {
-            return Err(Error::NotFile);
+        let expected = if directory_operation {
+            Kind::Directory
+        } else {
+            Kind::File
+        };
+        if target.kind != expected {
+            return Err(if directory_operation {
+                Error::NotDirectory
+            } else {
+                Error::NotFile
+            });
         }
         match request.change {
             Change::Rename(name) if name == target.name => return Ok(Outcome::Unchanged),
@@ -163,8 +180,8 @@ pub fn apply<D: WritableBlockDevice>(
 
     let inserted_name = match request.change {
         Change::Rename(name) => Some(name),
-        Change::Create { .. } => Some(request.name),
-        Change::Unlink => None,
+        Change::Create { .. } | Change::Mkdir { .. } => Some(request.name),
+        Change::Unlink | Change::Rmdir => None,
     };
     let remaining = entries.entries().filter(|entry| entry.name != request.name);
     if let Some(name) = inserted_name {
@@ -173,7 +190,11 @@ pub fn apply<D: WritableBlockDevice>(
         let entry = Entry {
             name,
             inode: request.inode,
-            kind: Kind::File,
+            kind: if directory_operation {
+                Kind::Directory
+            } else {
+                Kind::File
+            },
         };
         directory::encode_entries(
             directory.inode,
@@ -208,10 +229,21 @@ pub fn apply<D: WritableBlockDevice>(
     };
     let active_claims = scan(checkpoint, previous, scratch.current_claims)?;
     let previous_claims = scan(previous, checkpoint, scratch.previous_claims)?;
+    if matches!(request.change, Change::Rmdir) {
+        require_empty_child(
+            device,
+            geometry,
+            directory.inode,
+            request.inode,
+            index,
+            [index_sector, transfer, leaf_sector],
+            inventory_budget,
+        )?;
+    }
     let block_count = match request.change {
         Change::Rename(_) => 2,
-        Change::Unlink => 3,
-        Change::Create { .. } => 4,
+        Change::Unlink | Change::Rmdir => 3,
+        Change::Create { .. } | Change::Mkdir { .. } => 4,
     };
     let blocks = NonZeroU64::new(block_count).unwrap();
     let allocated = space::find_free(
@@ -235,7 +267,7 @@ pub fn apply<D: WritableBlockDevice>(
     if rewrites_index {
         read(device, index, index_sector)?;
         let old = Index::parse(geometry, index, index_sector).map_err(Error::Index)?;
-        if let Change::Create { mode } = request.change {
+        if let Change::Create { mode } | Change::Mkdir { mode } = request.change {
             let new_inode_lba = allocated.start + 2;
             let earlier = old
                 .entries()
@@ -254,20 +286,39 @@ pub fn apply<D: WritableBlockDevice>(
                 new_index,
             )
             .map_err(Error::Index)?;
-            inode::encode(
-                geometry,
-                new_inode_lba,
-                inode::Metadata {
-                    inode: request.inode,
-                    len_bytes: 0,
-                    uid: request.credentials.uid,
-                    gid: request.credentials.gid,
-                    mode,
-                },
-                &[],
-                index_sector,
-            )
-            .map_err(Error::Inode)?;
+            if directory_operation {
+                child::encode(
+                    geometry,
+                    new_inode_lba,
+                    child::Metadata {
+                        directory: RootDirectory {
+                            inode: request.inode,
+                            uid: request.credentials.uid,
+                            gid: request.credentials.gid,
+                            mode,
+                        },
+                        parent: directory.inode,
+                    },
+                    &[],
+                    index_sector,
+                )
+                .map_err(Error::Child)?;
+            } else {
+                inode::encode(
+                    geometry,
+                    new_inode_lba,
+                    inode::Metadata {
+                        inode: request.inode,
+                        len_bytes: 0,
+                        uid: request.credentials.uid,
+                        gid: request.credentials.gid,
+                        mode,
+                    },
+                    &[],
+                    index_sector,
+                )
+                .map_err(Error::Inode)?;
+            }
         } else {
             inode_index::encode_entries(
                 geometry,
@@ -300,6 +351,44 @@ pub fn apply<D: WritableBlockDevice>(
         .map_err(Error::Publish)
 }
 
+fn require_empty_child<D: BlockDevice>(
+    device: &mut D,
+    geometry: Geometry,
+    parent: NonZeroU64,
+    target: NonZeroU64,
+    index: u64,
+    sectors: [&mut [u8]; 3],
+    inventory_budget: u32,
+) -> Result<(), Error<D::Error>> {
+    let [index_sector, child_sector, leaf_sector] = sectors;
+    read(device, index, index_sector)?;
+    let index = Index::parse(geometry, index, index_sector).map_err(Error::Index)?;
+    let location = index.lookup(target).ok_or(Error::Layout)?;
+    read(device, location, child_sector)?;
+    let child = child::Child::parse(geometry, location, child_sector).map_err(Error::Child)?;
+    if child.metadata.directory.inode != target || child.metadata.parent != parent {
+        return Err(Error::Layout);
+    }
+    let mut remaining = inventory_budget;
+    for extent in child.leaf_extents() {
+        let count = u32::try_from(extent.end - extent.start)
+            .map_err(|_| Error::Inventory(inventory::Error::Budget))?;
+        remaining = remaining
+            .checked_sub(count)
+            .ok_or(Error::Inventory(inventory::Error::Budget))?;
+        for lba in extent.start..extent.end {
+            read(device, lba, leaf_sector)?;
+            let leaf = Directory::parse(leaf_sector).map_err(Error::Directory)?;
+            if leaf.owner() != target {
+                return Err(Error::Layout);
+            }
+            if leaf.entries().next().is_some() {
+                return Err(Error::NotEmpty);
+            }
+        }
+    }
+    Ok(())
+}
 fn single_block(mut extents: impl ExactSizeIterator<Item = Extent>) -> Option<u64> {
     if extents.len() == 1 {
         let extent = extents.next()?;

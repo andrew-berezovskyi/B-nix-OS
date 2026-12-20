@@ -20,6 +20,7 @@ pub struct Metadata {
 }
 
 /// Encode a child descriptor bound to its partition geometry and sector.
+/// Zero leaf extents represent an empty child directory.
 /// A rejected descriptor leaves the destination unchanged.
 pub fn encode(
     geometry: Geometry,

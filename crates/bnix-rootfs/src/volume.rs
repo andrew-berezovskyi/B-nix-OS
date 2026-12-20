@@ -178,7 +178,7 @@ fn validate_sector(geometry: Geometry, lba: u64, length: usize) -> Result<(), Er
     Ok(())
 }
 
-fn validate_mode(mode: u16) -> Result<(), Error> {
+pub(crate) fn validate_mode(mode: u16) -> Result<(), Error> {
     if mode & !0o777 != 0 {
         return Err(Error::Mode);
     }
