@@ -371,6 +371,13 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                 }
             }
             #[cfg(not(feature = "vm-test"))]
+            bnix_abi::syscall::YIELD if context.preemptible => {
+                context.blocking.set(Some(Blocking::Yield));
+                frame.rax = 0;
+                frame.enable_preemptible_return();
+                return Disposition::Park;
+            }
+            #[cfg(not(feature = "vm-test"))]
             bnix_abi::syscall::SLEEP_TICKS if context.preemptible => {
                 let at = arch::timer::scheduled_ticks();
                 match (1..=bnix_abi::MAX_SLEEP_TICKS)
@@ -705,6 +712,8 @@ fn boot_init_inner<'kernel>(
 }
 
 enum Blocking {
+    #[cfg(not(feature = "vm-test"))]
+    Yield,
     #[cfg(feature = "vm-test")]
     Sleep(u64),
     #[cfg(not(feature = "vm-test"))]

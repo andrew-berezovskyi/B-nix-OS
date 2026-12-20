@@ -16,6 +16,8 @@ mod storage_probe;
 
 #[cfg(feature = "sleep-probe")]
 mod sleep_probe;
+#[cfg(feature = "yield-probe")]
+mod yield_probe;
 
 global_asm!(
     r#".section .text.entry,"ax""#,
@@ -117,6 +119,10 @@ fn interactive() -> u32 {
 }
 
 fn execute(line: &[u8]) -> Result<LineResult, WriteError> {
+    #[cfg(feature = "yield-probe")]
+    if line == b"yield-child" {
+        return Ok(LineResult::Exit(yield_probe::run()?));
+    }
     #[cfg(feature = "sleep-probe")]
     if line == b"sleep-child" {
         return Ok(LineResult::Exit(sleep_probe::run()?));

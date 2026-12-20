@@ -11,6 +11,8 @@ use bnix_runtime::{exit, write_console};
 mod sleep_cancel_probe;
 #[cfg(feature = "sleep-probe")]
 mod sleep_probe;
+#[cfg(feature = "yield-probe")]
+mod yield_probe;
 
 global_asm!(
     r#".section .text.entry,"ax""#,
@@ -45,19 +47,29 @@ extern "C" fn init(stack: *const usize) -> ! {
     }
     #[cfg(all(
         feature = "supervisor",
-        not(any(feature = "sleep-probe", feature = "sleep-cancel-probe"))
+        not(any(
+            feature = "sleep-probe",
+            feature = "sleep-cancel-probe",
+            feature = "yield-probe"
+        ))
     ))]
     supervise();
     #[cfg(feature = "sleep-probe")]
     sleep_probe::run();
     #[cfg(feature = "sleep-cancel-probe")]
     sleep_cancel_probe::run();
+    #[cfg(feature = "yield-probe")]
+    yield_probe::run();
     exit(0);
 }
 
 #[cfg(all(
     feature = "supervisor",
-    not(any(feature = "sleep-probe", feature = "sleep-cancel-probe"))
+    not(any(
+        feature = "sleep-probe",
+        feature = "sleep-cancel-probe",
+        feature = "yield-probe"
+    ))
 ))]
 fn supervise() {
     use bnix_runtime::{ChildStatus, ProcessError, read_console_byte, send_message, spawn, wait};
@@ -105,7 +117,11 @@ fn supervise() {
 
 #[cfg(all(
     feature = "supervisor",
-    not(any(feature = "sleep-probe", feature = "sleep-cancel-probe"))
+    not(any(
+        feature = "sleep-probe",
+        feature = "sleep-cancel-probe",
+        feature = "yield-probe"
+    ))
 ))]
 fn report_exit(status: u32) {
     let mut decimal = [0u8; 10];

@@ -44,6 +44,12 @@ const TRACE_SLEEP_CANCEL: bool = match option_env!("BNIX_NATIVE_SLEEP_CANCEL_TRA
 };
 
 #[cfg(not(feature = "vm-test"))]
+const TRACE_NATIVE_YIELD: bool = match option_env!("BNIX_NATIVE_YIELD_TRACE") {
+    Some(value) => matches!(value.as_bytes(), [b'1']),
+    None => false,
+};
+
+#[cfg(not(feature = "vm-test"))]
 mod console;
 mod ipc;
 #[cfg(feature = "vm-test")]
@@ -74,6 +80,8 @@ pub(in crate::process) struct Processes<'kernel, const N: usize> {
 #[derive(Debug)]
 pub(in crate::process) enum Event {
     Preempted(Pid),
+    #[cfg(not(feature = "vm-test"))]
+    Yielded(Pid),
     Terminal(Pid, ExitNotification),
     WaitParked(Pid, Pid),
     WaitResolved(Pid),
@@ -318,6 +326,10 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             .map_err(|_| Error::Control("native queue dispatch ownership failed"))?
             .ok_or(Error::Control("process table has no runnable task"))?;
         let id = run.thread();
+        #[cfg(not(feature = "vm-test"))]
+        if TRACE_NATIVE_YIELD {
+            crate::arch::serial::line(format_args!("BNIX_BOOT_YIELD_DISPATCH pid={}", id.get()));
+        }
         let index = self.index(id).expect("ready process owns a live root");
         let task = &mut self.live[index].as_mut().unwrap().task;
         let root = paging::root();
@@ -337,6 +349,13 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             Ok(Slice::Preempted) => {
                 self.finish(&run, Disposition::Ready);
                 Ok(Event::Preempted(id))
+            }
+            #[cfg(not(feature = "vm-test"))]
+            Ok(Slice::Blocked(Blocking::Yield)) => {
+                // The saved syscall continuation already contains result 0.
+                // Discard the exact Run and append its task to the ready FIFO.
+                self.finish(&run, Disposition::Ready);
+                Ok(Event::Yielded(id))
             }
             #[cfg(not(feature = "vm-test"))]
             Ok(Slice::Blocked(Blocking::NativeSleep { at, deadline })) => {
@@ -712,6 +731,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 None => self.step_with_archive(frames, tables, archive),
             };
             match event {
+                Ok(Event::Yielded(id)) => {
+                    assert!(self.space(id).is_some());
+                    if TRACE_NATIVE_YIELD {
+                        crate::arch::serial::line(format_args!("BNIX_BOOT_YIELD pid={}", id.get()));
+                    }
+                }
                 Ok(Event::Preempted(id)) => {
                     assert!(self.space(id).is_some());
                     preemptions += 1;
