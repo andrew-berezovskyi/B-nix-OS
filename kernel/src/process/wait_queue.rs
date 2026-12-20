@@ -112,8 +112,16 @@ impl<const N: usize, W: WaitKey> WaitQueue<N, W> {
 
     #[cfg(not(feature = "vm-test"))]
     pub(crate) fn has_deadline(&self) -> bool {
-        self.find(|waiter| matches!(waiter.condition, Condition::Deadline(_)))
-            .is_some()
+        self.deadline_count() != 0
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    pub(crate) fn deadline_count(&self) -> usize {
+        self.entries[..self.len]
+            .iter()
+            .flatten()
+            .filter(|waiter| matches!(waiter.condition, Condition::Deadline(_)))
+            .count()
     }
 
     #[cfg(feature = "vm-test")]
@@ -251,9 +259,9 @@ mod tests {
             waiting.expire_with(7, |grant| owners.wake(0, &grant)),
             Err(Error::UnknownThread)
         );
-        assert!(waiting.has_deadline());
+        assert_eq!(waiting.deadline_count(), 1);
         waiting = WaitQueue::new();
-        assert!(!waiting.has_deadline());
+        assert_eq!(waiting.deadline_count(), 0);
         assert!(owners.is_drained());
     }
 
