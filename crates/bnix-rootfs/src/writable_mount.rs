@@ -110,6 +110,19 @@ pub struct NestedCreation<'a> {
     pub mode: u16,
 }
 
+/// Unlink a regular file in an existing canonical child parent. The target
+/// inode is resolved from the authorized namespace and never caller-supplied.
+pub struct NestedRemoval<'a> {
+    pub parent: &'a str,
+    pub name: &'a str,
+}
+
+struct NestedMountEdit<'a> {
+    parent: &'a str,
+    name: &'a str,
+    change: namespace_edit::nested::NestedChange,
+}
+
 pub struct WriteOptions<'a> {
     pub pinned: &'a [Extent],
     pub inventory_budget: u32,
@@ -590,6 +603,55 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         scratch: namespace_edit::Scratch<'_>,
         inventory_budget: u32,
     ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+        self.edit_file_in(
+            id,
+            NestedMountEdit {
+                parent: request.parent,
+                name: request.name,
+                change: namespace_edit::nested::NestedChange::Create { mode: request.mode },
+            },
+            pinned,
+            lookup,
+            scratch,
+            inventory_budget,
+        )
+    }
+
+    /// Unlink a regular file under an existing child parent. Parent search
+    /// and write permission authorize removal without data access. Every
+    /// dependent live descriptor must be retired before publication.
+    pub fn remove_file_in(
+        &mut self,
+        id: NonZeroU64,
+        request: NestedRemoval<'_>,
+        pinned: &[Extent],
+        lookup: LookupScratch<'_>,
+        scratch: namespace_edit::Scratch<'_>,
+        inventory_budget: u32,
+    ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+        self.edit_file_in(
+            id,
+            NestedMountEdit {
+                parent: request.parent,
+                name: request.name,
+                change: namespace_edit::nested::NestedChange::Unlink,
+            },
+            pinned,
+            lookup,
+            scratch,
+            inventory_budget,
+        )
+    }
+
+    fn edit_file_in(
+        &mut self,
+        id: NonZeroU64,
+        request: NestedMountEdit<'_>,
+        pinned: &[Extent],
+        lookup: LookupScratch<'_>,
+        scratch: namespace_edit::Scratch<'_>,
+        inventory_budget: u32,
+    ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
         self.check_healthy()?;
         let depth = volume_read::validate_path(request.parent).ok_or(Error::InvalidPath)?;
         if depth >= volume_read::MAX_PATH_DEPTH
@@ -603,16 +665,22 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         {
             return Err(Error::InvalidPath);
         }
-        crate::inode::validate_mode(request.mode)
-            .map_err(|error| Error::Namespace(namespace_edit::Error::Inode(error)))?;
+        if let namespace_edit::nested::NestedChange::Create { mode } = request.change {
+            crate::inode::validate_mode(mode)
+                .map_err(|error| Error::Namespace(namespace_edit::Error::Inode(error)))?;
+        }
         let process = self.process_index(id)?;
         let credentials = self.processes[process].as_ref().unwrap().credentials;
         let parent = {
             let mut reader = self.reader(lookup.root)?;
             reader
-                .open_parent_for_create(request.parent, credentials, lookup.path, lookup.limits)
+                .open_parent_for_edit(request.parent, credentials, lookup.path, lookup.limits)
                 .map_err(Error::Lookup)?
         };
+        let creating = matches!(
+            request.change,
+            namespace_edit::nested::NestedChange::Create { .. }
+        );
         let processes = &self.processes;
         let guard = |inode| {
             for handle in processes
@@ -620,28 +688,38 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                 .flatten()
                 .flat_map(|process| process.handles.iter().flatten())
             {
-                if handle.inode == inode {
-                    return Err(namespace_edit::Error::InodeInUse(inode));
-                }
-                if handle
+                let same_inode = handle.inode == inode;
+                let same_path = handle
                     .name()
                     .strip_prefix(request.parent)
                     .and_then(|suffix| suffix.strip_prefix('/'))
-                    == Some(request.name)
-                {
-                    return Err(namespace_edit::Error::Stale);
+                    == Some(request.name);
+                if creating {
+                    if same_inode {
+                        return Err(namespace_edit::Error::InodeInUse(inode));
+                    }
+                    if same_path {
+                        return Err(namespace_edit::Error::Stale);
+                    }
+                } else {
+                    if same_inode != same_path {
+                        return Err(namespace_edit::Error::Stale);
+                    }
+                    if same_inode {
+                        return Err(namespace_edit::Error::Busy);
+                    }
                 }
             }
             Ok(())
         };
-        let result = namespace_edit::nested::create_file(
+        let result = namespace_edit::nested::edit_file(
             self.device,
-            namespace_edit::nested::NestedCreate {
+            namespace_edit::nested::NestedEdit {
                 checkpoint: self.checkpoint,
                 credentials,
                 parent: &parent,
                 name: request.name,
-                mode: request.mode,
+                change: request.change,
             },
             pinned,
             scratch,

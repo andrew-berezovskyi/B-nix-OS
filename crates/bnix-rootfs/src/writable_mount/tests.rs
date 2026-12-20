@@ -3232,7 +3232,7 @@ fn nested_create_rejects_stale_parent_grant_and_live_path() {
         let scratch = nested_lookup(&mut lookup);
         let checkpoint = reader.checkpoint();
         let grant = reader
-            .open_parent_for_create("docs/notes", OWNER, scratch.path, scratch.limits)
+            .open_parent_for_edit("docs/notes", OWNER, scratch.path, scratch.limits)
             .unwrap();
         (checkpoint, grant)
     };
@@ -3254,14 +3254,14 @@ fn nested_create_rejects_stale_parent_grant_and_live_path() {
     .unwrap();
     let unchanged = disk.sectors;
     assert_eq!(
-        namespace_edit::nested::create_file(
+        namespace_edit::nested::edit_file(
             &mut disk,
-            namespace_edit::nested::NestedCreate {
+            namespace_edit::nested::NestedEdit {
                 checkpoint: grant.0,
                 credentials: OWNER,
                 parent: &grant.1,
                 name: "fresh",
-                mode: 0o640,
+                change: namespace_edit::nested::NestedChange::Create { mode: 0o640 },
             },
             &[],
             namespace_edit::Scratch {
@@ -3309,31 +3309,28 @@ fn nested_create_rejects_stale_parent_grant_and_live_path() {
     assert_eq!(owner.device.sectors, original);
 }
 
+struct ShortDisk(Disk);
+impl BlockDevice for ShortDisk {
+    type Error = &'static str;
+    fn geometry(&self) -> Geometry {
+        self.0.geometry()
+    }
+    fn read_blocks(&mut self, lbas: Range<u64>, bytes: &mut [u8]) -> Result<usize, Self::Error> {
+        self.0.read_blocks(lbas, bytes)
+    }
+}
+impl WritableBlockDevice for ShortDisk {
+    fn write_block(&mut self, lba: u64, bytes: &[u8]) -> Result<usize, Self::Error> {
+        self.0.write_block(lba, bytes)?;
+        Ok(bytes.len() - 1)
+    }
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.0.flush()
+    }
+}
+
 #[test]
 fn nested_create_short_stage_requires_recovery_without_checkpoint_write() {
-    struct ShortDisk(Disk);
-    impl BlockDevice for ShortDisk {
-        type Error = &'static str;
-        fn geometry(&self) -> Geometry {
-            self.0.geometry()
-        }
-        fn read_blocks(
-            &mut self,
-            lbas: Range<u64>,
-            bytes: &mut [u8],
-        ) -> Result<usize, Self::Error> {
-            self.0.read_blocks(lbas, bytes)
-        }
-    }
-    impl WritableBlockDevice for ShortDisk {
-        fn write_block(&mut self, lba: u64, bytes: &[u8]) -> Result<usize, Self::Error> {
-            self.0.write_block(lba, bytes)?;
-            Ok(bytes.len() - 1)
-        }
-        fn flush(&mut self) -> Result<(), Self::Error> {
-            self.0.flush()
-        }
-    }
     let mut disk = ShortDisk(nested_write_disk());
     let original = disk.0.sectors;
     let mut owner = mount(&mut disk);
@@ -3354,6 +3351,371 @@ fn nested_create_short_stage_requires_recovery_without_checkpoint_write() {
     assert_eq!(&owner.device.0.sectors[..15], &original[..15]);
     assert_eq!(
         create_nested(&mut owner, id(1), "docs/notes", "fresh", 0o640, &[]),
+        Err(Error::RecoveryRequired)
+    );
+}
+
+fn remove_nested<D: WritableBlockDevice>(
+    owner: &mut WritableMount<'_, D, 3, 2>,
+    process: NonZeroU64,
+    parent: &str,
+    name: &str,
+    pins: &[Extent],
+) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+    owner.remove_file_in(
+        process,
+        NestedRemoval { parent, name },
+        pins,
+        nested_lookup(&mut Lookup::new()),
+        namespace_edit::Scratch {
+            nodes: &mut [inventory::Node::default(); 8],
+            jobs: &mut [inventory::DirectoryJob::default(); 2],
+            current_claims: &mut [EMPTY; 24],
+            previous_claims: &mut [EMPTY; 24],
+            root: &mut [0; WIDTH],
+            leaf: &mut [0; WIDTH],
+            index: &mut [0; WIDTH],
+            new_leaf: &mut [0; WIDTH],
+            new_index: &mut [0; WIDTH],
+            transfer: &mut [0; WIDTH],
+        },
+        8,
+    )
+}
+
+#[test]
+fn nested_unlink_retains_other_entry_and_refuses_every_live_handle() {
+    let mut disk = nested_write_disk();
+    let geometry = disk.geometry();
+    {
+        let mut owner = mount(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        owner.register(id(2), OWNER).unwrap();
+        owner.register(id(3), GROUP).unwrap();
+        create_nested(&mut owner, id(1), "docs/notes", "fresh", 0o640, &[]).unwrap();
+        let prior = owner.device.sectors;
+        let counts = (owner.device.writes, owner.device.flushes);
+        let first = owner
+            .open_path(
+                id(1),
+                NESTED_PATH,
+                Access::ReadOnly,
+                nested_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        let second = owner
+            .open_path(
+                id(2),
+                NESTED_PATH,
+                Access::WriteOnly,
+                nested_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        let fresh = owner
+            .open_path(
+                id(1),
+                "docs/notes/fresh",
+                Access::ReadWrite,
+                nested_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        assert_eq!(
+            remove_nested(&mut owner, id(3), "docs/notes", "report", &[]),
+            Err(Error::Lookup(volume_read::Error::Denied))
+        );
+        assert_eq!(
+            remove_nested(&mut owner, id(1), "docs/notes", "report", &[]),
+            Err(Error::Namespace(namespace_edit::Error::Busy))
+        );
+        owner.close(id(1), first).unwrap();
+        assert_eq!(
+            remove_nested(&mut owner, id(1), "docs/notes", "report", &[]),
+            Err(Error::Namespace(namespace_edit::Error::Busy))
+        );
+        assert_eq!((owner.device.writes, owner.device.flushes), counts);
+        assert_eq!(owner.device.sectors, prior);
+        owner.close(id(2), second).unwrap();
+        assert!(
+            matches!(remove_nested(&mut owner, id(1), "docs/notes", "report", &[]),
+            Ok(namespace_edit::Outcome::Committed(commit)) if commit.slot == 1 && commit.checkpoint.generation == id(10) && commit.checkpoint.root_lba == 23)
+        );
+        assert_eq!(
+            (
+                owner.device.writes - counts.0,
+                owner.device.flushes - counts.1
+            ),
+            (5, 2)
+        );
+        assert_eq!(&owner.device.sectors[2..20], &prior[2..20]);
+        assert_eq!(owner.device.sectors[0], prior[0]);
+        let root = volume::Root::parse(geometry, 23, &owner.device.sectors[23]).unwrap();
+        assert_eq!(root.directory_extents().next(), Some(extent(4, 5)));
+        assert_eq!(root.index_extents().next(), Some(extent(22, 23)));
+        let index = inode_index::Index::parse(geometry, 22, &owner.device.sectors[22]).unwrap();
+        assert_eq!(index.lookup(id(3)), Some(21));
+        assert_eq!(index.lookup(id(4)), None);
+        assert_eq!(index.lookup(native_id(9)), Some(17));
+        assert_eq!(index.lookup(id(5)), Some(13));
+        let parent = volume::child::Child::parse(geometry, 21, &owner.device.sectors[21]).unwrap();
+        assert_eq!(parent.metadata.parent, id(2));
+        assert_eq!(parent.metadata.directory.inode, id(3));
+        assert_eq!(parent.leaf_extents().next(), Some(extent(20, 21)));
+        let leaf = directory::Directory::parse(&owner.device.sectors[20]).unwrap();
+        assert_eq!(leaf.entries().count(), 1);
+        assert_eq!(leaf.lookup("fresh").unwrap().inode, native_id(9));
+        let mut eof = [0x23];
+        assert_eq!(read_nested(&mut owner, id(1), fresh, &mut eof), Ok(0));
+        assert_eq!(eof, [0x23]);
+        owner.close(id(1), fresh).unwrap();
+    }
+    let recovered = crate::recover(&mut disk, &mut [0; WIDTH]).unwrap();
+    assert_eq!(recovered.checkpoint.generation, id(10));
+    assert_eq!(recovered.other.unwrap().generation, id(9));
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    assert_eq!(
+        owner.open_path(
+            id(1),
+            NESTED_PATH,
+            Access::ReadOnly,
+            nested_lookup(&mut Lookup::new())
+        ),
+        Err(Error::Lookup(volume_read::Error::Missing))
+    );
+    let fresh = owner
+        .open_path(
+            id(1),
+            "docs/notes/fresh",
+            Access::ReadOnly,
+            nested_lookup(&mut Lookup::new()),
+        )
+        .unwrap();
+    assert_eq!(read_nested(&mut owner, id(1), fresh, &mut [0; 1]), Ok(0));
+}
+
+#[test]
+fn nested_unlink_last_entry_keeps_zero_leaf_parent_without_file_permission() {
+    let mut disk = nested_write_disk();
+    let geometry = disk.geometry();
+    // Parent ownership grants unlink even when regular file data is denied.
+    inode::encode(
+        geometry,
+        10,
+        inode::Metadata {
+            inode: id(4),
+            len_bytes: 600,
+            uid: OWNER.uid,
+            gid: OWNER.gid,
+            mode: 0,
+        },
+        &[extent(11, 13)],
+        &mut disk.sectors[10],
+    )
+    .unwrap();
+    let original = disk.sectors;
+    {
+        let mut owner = mount(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        assert_eq!(
+            owner.open_path(
+                id(1),
+                NESTED_PATH,
+                Access::ReadOnly,
+                nested_lookup(&mut Lookup::new())
+            ),
+            Err(Error::Lookup(volume_read::Error::Denied))
+        );
+        assert!(
+            matches!(remove_nested(&mut owner, id(1), "docs/notes", "report", &[]),
+            Ok(namespace_edit::Outcome::Committed(commit)) if commit.slot == 0 && commit.checkpoint.generation == id(9) && commit.checkpoint.root_lba == 17)
+        );
+        assert_eq!((owner.device.writes, owner.device.flushes), (4, 2));
+        assert_eq!(&owner.device.sectors[1..15], &original[1..15]);
+        let root = volume::Root::parse(geometry, 17, &owner.device.sectors[17]).unwrap();
+        assert_eq!(root.directory_extents().next(), Some(extent(4, 5)));
+        assert_eq!(root.index_extents().next(), Some(extent(16, 17)));
+        let index = inode_index::Index::parse(geometry, 16, &owner.device.sectors[16]).unwrap();
+        assert_eq!(index.lookup(id(2)), Some(6));
+        assert_eq!(index.lookup(id(3)), Some(15));
+        assert_eq!(index.lookup(id(4)), None);
+        assert_eq!(index.lookup(id(5)), Some(13));
+        let parent = volume::child::Child::parse(geometry, 15, &owner.device.sectors[15]).unwrap();
+        assert_eq!(
+            parent.metadata.directory,
+            RootDirectory {
+                inode: id(3),
+                uid: OWNER.uid,
+                gid: OWNER.gid,
+                mode: 0o700
+            }
+        );
+        assert_eq!(parent.metadata.parent, id(2));
+        assert_eq!(parent.leaf_extents().len(), 0);
+    }
+    let recovered = crate::recover(&mut disk, &mut [0; WIDTH]).unwrap();
+    assert_eq!(recovered.checkpoint.root_lba, 17);
+    assert_eq!(recovered.other.unwrap().root_lba, 3);
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    assert_eq!(
+        owner.open_path(
+            id(1),
+            NESTED_PATH,
+            Access::ReadOnly,
+            nested_lookup(&mut Lookup::new())
+        ),
+        Err(Error::Lookup(volume_read::Error::Missing))
+    );
+    assert_eq!(
+        owner.open_path(
+            id(1),
+            "docs/notes",
+            Access::ReadOnly,
+            nested_lookup(&mut Lookup::new())
+        ),
+        Err(Error::Lookup(volume_read::Error::NotFile))
+    );
+    let sibling = owner
+        .open(id(1), "sibling", Access::ReadOnly, Lookup::new().scratch())
+        .unwrap();
+    let mut bytes = [0; 5];
+    assert_eq!(read(&mut owner, 1, sibling, &mut bytes), Ok(5));
+    assert_eq!(&bytes, b"guard");
+    // A fresh create proves the zero-leaf descriptor remains a live directory.
+    assert!(create_nested(&mut owner, id(1), "docs/notes", "new", 0o640, &[]).is_ok());
+    let new = owner
+        .open_path(
+            id(1),
+            "docs/notes/new",
+            Access::ReadOnly,
+            nested_lookup(&mut Lookup::new()),
+        )
+        .unwrap();
+    assert_eq!(owner.handle(id(1), new).unwrap().2.inode, native_id(10));
+}
+
+#[test]
+fn nested_unlink_type_missing_path_and_space_refusals_do_not_write() {
+    let mut disk = nested_write_disk();
+    let original = disk.sectors;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    owner.register(id(2), GROUP).unwrap();
+    assert_eq!(
+        remove_nested(&mut owner, id(2), "docs/notes", "nonexistent", &[]),
+        Err(Error::Lookup(volume_read::Error::Denied))
+    );
+    assert_eq!(
+        remove_nested(&mut owner, id(2), "docs", "notes", &[]),
+        Err(Error::Lookup(volume_read::Error::Denied))
+    );
+    assert_eq!(
+        remove_nested(&mut owner, id(1), "docs", "notes", &[]),
+        Err(Error::Namespace(namespace_edit::Error::NotFile))
+    );
+    assert_eq!(
+        remove_nested(&mut owner, id(1), "docs/notes", "nonexistent", &[]),
+        Err(Error::Namespace(namespace_edit::Error::Missing))
+    );
+    assert_eq!(
+        remove_nested(&mut owner, id(1), "docs/../notes", "report", &[]),
+        Err(Error::InvalidPath)
+    );
+    assert_eq!(
+        remove_nested(&mut owner, id(1), "docs/notes", "report", &[extent(15, 40)]),
+        Err(Error::Namespace(namespace_edit::Error::Full))
+    );
+    assert_eq!(owner.device.sectors, original);
+    assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+    assert!(!owner.requires_recovery());
+    assert!(remove_nested(&mut owner, id(1), "docs/notes", "report", &[]).is_ok());
+}
+
+#[test]
+fn nested_unlink_stale_live_path_and_uncertain_flush_poison() {
+    let mut disk = nested_write_disk();
+    let original = disk.sectors;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    let fd = owner
+        .open_path(
+            id(1),
+            NESTED_PATH,
+            Access::ReadOnly,
+            nested_lookup(&mut Lookup::new()),
+        )
+        .unwrap();
+    let live = owner.processes[0].as_mut().unwrap().handles[fd]
+        .as_mut()
+        .unwrap();
+    live.inode = id(5);
+    assert_eq!(
+        remove_nested(&mut owner, id(1), "docs/notes", "report", &[]),
+        Err(Error::Namespace(namespace_edit::Error::Stale))
+    );
+    assert!(owner.requires_recovery());
+    assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+    assert_eq!(owner.device.sectors, original);
+    let mut disk = nested_write_disk();
+    let original = disk.sectors;
+    disk.fail_flush = true;
+    {
+        let mut owner = mount(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        assert!(matches!(
+            remove_nested(&mut owner, id(1), "docs/notes", "report", &[]),
+            Err(Error::Namespace(namespace_edit::Error::Publish(
+                crate::commit::Error::Device {
+                    phase: crate::commit::Phase::RootFlush,
+                    ..
+                }
+            )))
+        ));
+        assert!(owner.requires_recovery());
+        assert_eq!((owner.device.writes, owner.device.flushes), (3, 1));
+        assert_eq!(owner.checkpoint().generation, id(8));
+        assert_eq!(&owner.device.sectors[..15], &original[..15]);
+        assert_eq!(
+            remove_nested(&mut owner, id(1), "docs/notes", "report", &[]),
+            Err(Error::RecoveryRequired)
+        );
+    }
+    disk.fail_flush = false;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    let old = owner
+        .open_path(
+            id(1),
+            NESTED_PATH,
+            Access::ReadOnly,
+            nested_lookup(&mut Lookup::new()),
+        )
+        .unwrap();
+    owner.close(id(1), old).unwrap();
+    assert!(remove_nested(&mut owner, id(1), "docs/notes", "report", &[]).is_ok());
+}
+
+#[test]
+fn nested_unlink_short_parent_stage_refuses_checkpoint_and_retry() {
+    let mut disk = ShortDisk(nested_write_disk());
+    let original = disk.0.sectors;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    assert_eq!(
+        remove_nested(&mut owner, id(1), "docs/notes", "report", &[]),
+        Err(Error::Namespace(
+            namespace_edit::Error::UncertainShortWrite {
+                lba: 15,
+                actual: 511
+            }
+        ))
+    );
+    assert!(owner.requires_recovery());
+    assert_eq!(owner.checkpoint().generation, id(8));
+    assert_eq!((owner.device.0.writes, owner.device.0.flushes), (1, 0));
+    assert_eq!(&owner.device.0.sectors[..15], &original[..15]);
+    assert_eq!(
+        remove_nested(&mut owner, id(1), "docs/notes", "report", &[]),
         Err(Error::RecoveryRequired)
     );
 }
