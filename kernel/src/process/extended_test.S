@@ -87,6 +87,19 @@ bnix_extended_start:
     jne .Lfailed
     cmp byte ptr gs:[0], 0x78
     jne .Lfailed
+    /* A canonical supervisor address in the user GS base must never be
+       used as kernel scratch before selecting the protected alternate GS. */
+    mov r14, 0xffff800000000000
+    wrgsbase r14
+    mov eax, 0xffff
+    syscall
+    cmp rax, -38
+    jne .Lfailed
+    rdgsbase rdx
+    cmp rdx, r14
+    jne .Lfailed
+    lea rax, [rbx + 2]
+    wrgsbase rax
 .Lfinish:
     cmp r12d, 1
     je .Lfault
