@@ -16,6 +16,7 @@ pub mod file;
 pub mod inode;
 pub mod inode_index;
 pub mod inventory;
+pub mod namespace_edit;
 pub mod replacement;
 pub mod volume;
 pub mod volume_read;

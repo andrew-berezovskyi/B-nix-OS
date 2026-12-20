@@ -82,3 +82,12 @@ fn checksum_valid_bad_metadata_is_still_refused() {
         Some(Error::Geometry)
     );
 }
+
+#[test]
+fn oversized_slice_keeps_the_full_error_before_record_validation() {
+    let geometry = Geometry::new(512, 32).unwrap();
+    let mut output = [0x83; 512];
+    let entries = [entry(1, 0); 30];
+    assert_eq!(encode(geometry, 4, &entries, &mut output), Err(Error::Full));
+    assert_eq!(output, [0x83; 512]);
+}

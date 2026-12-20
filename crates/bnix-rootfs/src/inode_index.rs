@@ -36,29 +36,47 @@ pub fn encode(
     entries: &[Entry],
     sector: &mut [u8],
 ) -> Result<(), Error> {
+    encode_entries(geometry, location, entries.iter().copied(), sector)
+}
+
+pub(crate) fn encode_entries(
+    geometry: Geometry,
+    location: u64,
+    entries: impl Iterator<Item = Entry> + Clone,
+    sector: &mut [u8],
+) -> Result<(), Error> {
     validate_sector(geometry, location, sector.len())?;
-    if entries.len() > (sector.len() - HEADER - CHECKSUM) / RECORD {
+    let capacity = (sector.len() - HEADER - CHECKSUM) / RECORD;
+    if entries.size_hint().0 > capacity {
         return Err(Error::Full);
     }
-    for (index, entry) in entries.iter().enumerate() {
+    let mut count = 0;
+    let mut previous = None;
+    for (index, entry) in entries.clone().enumerate() {
+        if index == capacity {
+            return Err(Error::Full);
+        }
         validate_location(geometry, location, entry.metadata_lba)?;
-        if index > 0 && entries[index - 1].inode >= entry.inode {
+        if previous.is_some_and(|prior| prior >= entry.inode) {
             return Err(Error::Order);
         }
-        if entries[..index]
-            .iter()
+        if entries
+            .clone()
+            .take(index)
             .any(|prior| prior.metadata_lba == entry.metadata_lba)
         {
             return Err(Error::AliasedMetadata);
         }
+        previous = Some(entry.inode);
+        count += 1;
     }
     sector.fill(0);
     sector[..8].copy_from_slice(MAGIC);
     sector[8..12].copy_from_slice(&geometry.block_bytes().to_le_bytes());
-    sector[12..14].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+    sector[12..14].copy_from_slice(&(count as u16).to_le_bytes());
     sector[16..24].copy_from_slice(&geometry.block_count().to_le_bytes());
     sector[24..32].copy_from_slice(&location.to_le_bytes());
-    let end = HEADER + entries.len() * RECORD;
+    let end = HEADER + count * RECORD;
     for (record, entry) in sector[HEADER..end].chunks_exact_mut(RECORD).zip(entries) {
         record[..8].copy_from_slice(&entry.inode.get().to_le_bytes());
         record[8..].copy_from_slice(&entry.metadata_lba.to_le_bytes());
@@ -129,7 +147,7 @@ impl<'a> Index<'a> {
         None
     }
 
-    pub fn entries(&self) -> impl ExactSizeIterator<Item = Entry> + '_ {
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = Entry> + Clone + '_ {
         self.records.chunks_exact(RECORD).map(|record| Entry {
             inode: NonZeroU64::new(read_u64(&record[..8])).expect("validated inode identity"),
             metadata_lba: read_u64(&record[8..]),
