@@ -848,3 +848,122 @@ fn child_preflight_requires_both_publication_stamps_without_wrapping() {
     exact.revoke_inactive(0).unwrap();
     assert!(exact.is_drained());
 }
+
+#[test]
+fn ipc_preflight_preserves_receiver_first_publication_and_existing_fifo() {
+    let mut table = Owners::<4, 1, 4>::new().unwrap();
+    for thread in 1..=3 {
+        table.register(id(thread), 1, 0).unwrap();
+    }
+    let receiver = table.dispatch(0).unwrap().unwrap();
+    let pending = table.park(0, &receiver).unwrap();
+    let sender = table.dispatch(0).unwrap().unwrap();
+    let stamp = table.generation;
+    assert_eq!(
+        table.validate_return_with_wake(0, &sender, Some(&pending)),
+        Ok(())
+    );
+    assert_eq!(table.generation, stamp);
+    assert_eq!(table.ready[0].len, 1);
+    table.wake(0, &pending).unwrap();
+    table.finish(0, &sender, Disposition::Ready).unwrap();
+    assert_eq!(table.generation, stamp + 2);
+    for expected in [3, 1, 2] {
+        let run = table.dispatch(0).unwrap().unwrap();
+        assert_eq!(run.thread(), id(expected));
+        table.finish(0, &run, Disposition::Retired).unwrap();
+    }
+    assert!(table.is_drained());
+}
+
+#[test]
+fn ipc_preflight_rejects_capacity_or_stale_tokens_without_publication() {
+    let mut table = Owners::<4, 2, 2>::new().unwrap();
+    table.register(id(1), 3, 0).unwrap();
+    let old_receiver = table.dispatch(0).unwrap().unwrap();
+    let old_pending = table.park(0, &old_receiver).unwrap();
+    table.wake(0, &old_pending).unwrap();
+    let receiver = table.dispatch(0).unwrap().unwrap();
+    let pending = table.park(0, &receiver).unwrap();
+    table.register(id(2), 3, 0).unwrap();
+    table.register(id(3), 3, 0).unwrap();
+    let sender = table.dispatch(0).unwrap().unwrap();
+    let stamp = table.generation;
+    assert_eq!(
+        table.validate_return_with_wake(1, &sender, Some(&pending)),
+        Err(Error::NotOwner)
+    );
+    assert_eq!(
+        table.validate_return_with_wake(0, &old_receiver, Some(&pending)),
+        Err(Error::StaleGrant)
+    );
+    assert_eq!(
+        table.validate_return_with_wake(0, &sender, Some(&old_pending)),
+        Err(Error::StaleGrant)
+    );
+    assert_eq!(
+        table.validate_return_with_wake(0, &sender, Some(&pending)),
+        Err(Error::QueueFull)
+    );
+    assert_eq!(table.validate_return_with_wake(0, &sender, None), Ok(()));
+    assert_eq!(table.generation, stamp);
+    assert_eq!(table.ready[0].len, 1);
+    // The error path can retire the exact active grant without a new stamp.
+    table.finish(0, &sender, Disposition::Retired).unwrap();
+    assert_eq!(table.generation, stamp);
+    table.wake(0, &pending).unwrap();
+    for expected in [3, 1] {
+        let run = table.dispatch(0).unwrap().unwrap();
+        assert_eq!(run.thread(), id(expected));
+        table.finish(0, &run, Disposition::Retired).unwrap();
+    }
+    assert!(table.is_drained());
+}
+
+#[test]
+fn ipc_preflight_checks_the_whole_generation_budget() {
+    let mut table = Owners::<2, 1, 2>::new().unwrap();
+    table.register(id(1), 1, 0).unwrap();
+    let receiver = table.dispatch(0).unwrap().unwrap();
+    let pending = table.park(0, &receiver).unwrap();
+    table.register(id(2), 1, 0).unwrap();
+    let sender = table.dispatch(0).unwrap().unwrap();
+    table.generation = u64::MAX - 1;
+    assert_eq!(
+        table.validate_return_with_wake(0, &sender, Some(&pending)),
+        Err(Error::GenerationExhausted)
+    );
+    assert_eq!(table.validate_return_with_wake(0, &sender, None), Ok(()));
+    assert_eq!(table.generation, u64::MAX - 1);
+    assert!(table.ready[0].is_empty());
+    assert!(table.blocked_index(0, &pending).is_ok());
+    table.generation = u64::MAX;
+    assert_eq!(
+        table.validate_return_with_wake(0, &sender, None),
+        Err(Error::GenerationExhausted)
+    );
+    assert_eq!(table.generation, u64::MAX);
+    table.finish(0, &sender, Disposition::Retired).unwrap();
+    assert!(table.blocked_index(0, &pending).is_ok());
+    table.revoke_inactive(0).unwrap();
+    assert!(table.is_drained());
+
+    let mut exact = Owners::<2, 1, 2>::new().unwrap();
+    exact.register(id(1), 1, 0).unwrap();
+    let receiver = exact.dispatch(0).unwrap().unwrap();
+    let pending = exact.park(0, &receiver).unwrap();
+    exact.register(id(2), 1, 0).unwrap();
+    let sender = exact.dispatch(0).unwrap().unwrap();
+    exact.generation = u64::MAX - 2;
+    assert_eq!(
+        exact.validate_return_with_wake(0, &sender, Some(&pending)),
+        Ok(())
+    );
+    exact.wake(0, &pending).unwrap();
+    exact.finish(0, &sender, Disposition::Ready).unwrap();
+    assert_eq!(exact.generation, u64::MAX);
+    assert_eq!(exact.ready[0].slots[exact.ready[0].index(0)], Some(id(1)));
+    assert_eq!(exact.ready[0].slots[exact.ready[0].index(1)], Some(id(2)));
+    exact.revoke_inactive(0).unwrap();
+    assert!(exact.is_drained());
+}
