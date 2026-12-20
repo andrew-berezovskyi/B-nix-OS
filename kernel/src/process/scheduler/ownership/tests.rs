@@ -607,3 +607,132 @@ fn generation_exhaustion_does_not_consume_active_reserved_capacity() {
     table.finish(0, &run, Disposition::Retired).unwrap();
     assert!(table.is_drained());
 }
+
+#[test]
+fn draining_cpu_refuses_new_work_but_progresses_existing_exact_owners() {
+    let mut table = Owners::<5, 2, 3>::new().unwrap();
+    table.register(id(1), 3, 0).unwrap();
+    table.register(id(2), 3, 0).unwrap();
+    table.register(id(3), 3, 1).unwrap();
+    let stamp = table.generation;
+    assert_eq!(table.begin_drain(2), Err(Error::InvalidCpu));
+    assert_eq!(table.complete_drain(0), Err(Error::WrongState));
+    table.begin_drain(0).unwrap();
+    assert_eq!(table.begin_drain(0), Err(Error::CpuUnavailable));
+    assert_eq!(table.complete_drain(0), Err(Error::ActiveGrant));
+    assert_eq!(table.register(id(4), 3, 0), Err(Error::CpuUnavailable));
+    assert_eq!(
+        table.register_balanced(id(4), 1),
+        Err(Error::CpuUnavailable)
+    );
+    assert_eq!(
+        table.begin_migration(id(3), 1, 0),
+        Err(Error::CpuUnavailable)
+    );
+    assert_eq!(table.generation, stamp);
+    assert_eq!(table.register_balanced(id(4), 3), Ok(1));
+
+    let first = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(first.thread(), id(1));
+    table.finish(0, &first, Disposition::Ready).unwrap();
+    let second = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(second.thread(), id(2));
+    table.finish(0, &second, Disposition::Retired).unwrap();
+    let running = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(running.thread(), id(1));
+    assert_eq!(table.complete_drain(0), Err(Error::ActiveGrant));
+    let blocked = table.park(0, &running).unwrap();
+    assert!(table.dispatch(0).unwrap().is_none());
+    let stamp = table.generation;
+    assert_eq!(table.complete_drain(0), Err(Error::ActiveGrant));
+    assert_eq!(table.generation, stamp);
+    table.validate_wake(0, &blocked).unwrap();
+    table.wake(0, &blocked).unwrap();
+    let resumed = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(table.wake(0, &blocked), Err(Error::StaleGrant));
+    table.finish(0, &resumed, Disposition::Retired).unwrap();
+    table.complete_drain(0).unwrap();
+    assert_eq!(table.admission[0], Admission::Drained);
+    assert_eq!(table.begin_drain(0), Err(Error::CpuUnavailable));
+    assert_eq!(table.complete_drain(0), Err(Error::WrongState));
+    assert!(table.dispatch(0).unwrap().is_none());
+    assert_eq!(table.register(id(5), 3, 0), Err(Error::CpuUnavailable));
+    assert_eq!(
+        table.begin_migration(id(3), 1, 0),
+        Err(Error::CpuUnavailable)
+    );
+    for thread in [3, 4] {
+        let run = table.dispatch(1).unwrap().unwrap();
+        assert_eq!(run.thread(), id(thread));
+        table.finish(1, &run, Disposition::Retired).unwrap();
+    }
+    assert!(table.is_drained());
+}
+
+#[test]
+fn drain_requires_resolution_of_inbound_and_outbound_migration_grants() {
+    let mut table = Owners::<4, 3, 3>::new().unwrap();
+    for thread in 1..=2 {
+        table.register(id(thread), 7, 0).unwrap();
+    }
+    let inbound = table.begin_migration(id(1), 0, 1).unwrap();
+    table.begin_drain(1).unwrap();
+    assert_eq!(table.runnable_load(1), 0);
+    // An empty destination is still related to the outstanding grant.
+    assert_eq!(table.complete_drain(1), Err(Error::ActiveGrant));
+    let stamp = table.generation;
+    assert_eq!(table.accept(2, &inbound), Err(Error::NotOwner));
+    assert_eq!(table.complete_drain(1), Err(Error::ActiveGrant));
+    assert_eq!(table.accept(1, &inbound), Err(Error::CpuUnavailable));
+    assert_eq!(table.accept(1, &inbound), Err(Error::StaleGrant));
+    assert_eq!(table.generation, stamp);
+    assert_eq!(table.reservations, [0, 0, 0]);
+    table.complete_drain(1).unwrap();
+    let first = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(first.thread(), id(1));
+    table.finish(0, &first, Disposition::Retired).unwrap();
+
+    table.begin_drain(0).unwrap();
+    let outbound = table.begin_migration(id(2), 0, 2).unwrap();
+    assert_eq!(table.complete_drain(0), Err(Error::ActiveGrant));
+    let stamp = table.generation;
+    table.cancel(0, &outbound).unwrap();
+    assert_eq!(table.generation, stamp);
+    assert_eq!(table.complete_drain(0), Err(Error::ActiveGrant));
+    let later = table.begin_migration(id(2), 0, 2).unwrap();
+    assert_eq!(table.accept(2, &outbound), Err(Error::StaleGrant));
+    table.accept(2, &later).unwrap();
+    table.complete_drain(0).unwrap();
+    assert_eq!(
+        table.admission,
+        [Admission::Drained, Admission::Drained, Admission::Eligible]
+    );
+    assert_eq!(table.reservations, [0, 0, 0]);
+    let transferred = table.dispatch(2).unwrap().unwrap();
+    assert_eq!(transferred.thread(), id(2));
+    table.finish(2, &transferred, Disposition::Retired).unwrap();
+    assert!(table.is_drained());
+}
+
+#[test]
+fn logical_drain_is_terminal_and_preserves_exact_single_cpu_teardown() {
+    let mut table = Owners::<2, 1, 2>::new().unwrap();
+    table.register_balanced(id(1), 1).unwrap();
+    table.begin_drain(0).unwrap();
+    let run = table.dispatch(0).unwrap().unwrap();
+    let blocked = table.park(0, &run).unwrap();
+    assert_eq!(table.complete_drain(0), Err(Error::ActiveGrant));
+    table.revoke_inactive(0).unwrap();
+    assert_eq!(table.wake(0, &blocked), Err(Error::UnknownThread));
+    assert_eq!(table.admission[0], Admission::Draining);
+    table.generation = u64::MAX;
+    table.complete_drain(0).unwrap();
+    assert!(table.is_drained());
+    assert_eq!(
+        table.register_balanced(id(2), 1),
+        Err(Error::CpuUnavailable)
+    );
+    assert_eq!(table.register(id(2), 1, 0), Err(Error::CpuUnavailable));
+    assert_eq!(table.generation, u64::MAX);
+    assert_eq!(table.admission[0], Admission::Drained);
+}
