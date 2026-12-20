@@ -141,6 +141,7 @@ fn dispatch() -> Result {
             vm::production::supervision()?;
             vm::production::native_sleep()?;
             vm::production::native_sleep_cancel()?;
+            vm::production::native_yield()?;
             vm::test_lifecycle()?;
             vm::test_wait()?;
             vm::test_console_read()?;
