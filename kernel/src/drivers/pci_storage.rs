@@ -49,6 +49,8 @@ const NESTED_PROFILE: &str = "q35-rootfs-nested-v1";
 #[cfg(feature = "storage-write-service")]
 const NESTED_CREATE_PROFILE: &str = "q35-rootfs-nested-create-v1";
 #[cfg(feature = "storage-write-service")]
+const FIXED_RANGE_NESTED_PROFILE: &str = "q35-rootfs-nested-fixed-range-v1";
+#[cfg(feature = "storage-write-service")]
 const DIRECTORY_NESTED_PROFILE: &str = "q35-rootfs-native-nested-dir-v1";
 #[cfg(feature = "storage-write-service")]
 const GENERAL_NESTED_PROFILE: &str = "q35-rootfs-native-nested-v1";
@@ -345,6 +347,10 @@ pub(crate) unsafe fn run_write_service<T>(
         Some(NESTED_CREATE_PROFILE) => (
             read::WriteProfile::NestedCreate,
             "BNIX_STORAGE_NESTED_CREATE_SERVICE",
+        ),
+        Some(FIXED_RANGE_NESTED_PROFILE) => (
+            read::WriteProfile::NestedFixedRange,
+            "BNIX_STORAGE_NESTED_FIXED_RANGE_SERVICE",
         ),
         Some(DIRECTORY_NESTED_PROFILE) => (
             read::WriteProfile::NestedDirectory,

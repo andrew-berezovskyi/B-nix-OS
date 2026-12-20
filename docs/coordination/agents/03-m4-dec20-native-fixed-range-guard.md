@@ -33,3 +33,24 @@ Logs: `target/bnix/native-fixed-range-guard-host/{oracle,ro-clippy,legacy-rw-cli
 2. Wire a separate writable profile and exact canonical report path / five-byte fixed-range `WriteMode`, using the existing owner-bound mounted range writer. Refuse other mutation requests before staging and retain all previously approved profile semantics.
 3. Register the actual normal Ring 3 workload and independent full-media oracle for the same disposable regular-file image, then perform writable commit and fresh read-only reopen under the serialized QEMU test window.
 4. Check the exact generation 13/root 18, write/FLUSH order, unchanged suffix data and complete image, retirement and device teardown. Preserve the first failing result, if any. Keep physical-disk and default device admission unchanged.
+
+## Complete native profile source checkpoint
+
+The specialist branch also merges QA's native logical-release evidence `6092934` and EIO private command source `d33ad934`, and Kernel's verified frozen-frame checkpoint `d24b537`. The two private fixed-range commands remain unavailable in the regular shell.
+
+The final source now enrolls writable `q35-rootfs-nested-fixed-range-v1` separately from the read-only reopen. `WriteMode::NestedFixedRange` admits writable opens only for the canonical relative path `docs/notes/report`. The operation requires generation 12, owner-bound cursor 75 and exact captured bytes `RANGE`. The existing mounted range publisher rechecks descriptor access and the complete current checkpoint, canonical path and inode before I/O. Wrong operations, input, offsets and subsequent publication requests return unsupported before staging. The workload verifies both descriptors' cursors/readback, ordinary access refusal, immutable suffix and sibling, and rejects all namespace mutation.
+
+Run `cargo xtask test --suite storage-nested-fixed-range-service` for the two CPU profiles, each requiring the writable publication, fresh read-only reopen and pre-queue writable-transport refusal on a separate immutable copy. The runner checks the existing owner retirement and logical-volume release ordering, exact checkpoint CRC, device teardown, full-image oracle and independent initial/final hashes. The expected writable owner evidence is three persistent opens, 22 read bytes, five written bytes and no retained descriptors. The expected read-only owner evidence is three persistent opens, 1205 read bytes and no retained descriptors. The stock `storage-lifecycle` suite also requires both new commands and the QA EIO command to be absent.
+
+The complete source passed these checks in the same WSL pinned environment (`CARGO_BUILD_JOBS=1`, `CARGO_INCREMENTAL=0`), all exit 0:
+
+- `cargo fmt --all`
+- `cargo test --locked --offline -p xtask nested_service` — 4/4, including prior scope byte-oracle tests.
+- `cargo clippy --locked --offline -p xtask --all-targets -- -D warnings`
+- `cargo clippy --locked --offline --release -p bnix-shell --target x86_64-unknown-none --features storage-probe -- -D warnings`
+- `BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-nested-fixed-range-reopen-v1 cargo clippy --locked --offline --release -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings`
+- `BNIX_STORAGE_WRITE_SERVICE_PROFILE=q35-rootfs-nested-fixed-range-v1 cargo clippy --locked --offline --release -p bnix-kernel --target x86_64-unknown-none --features storage-write-service -- -D warnings`
+- `BNIX_STORAGE_WRITE_SERVICE_PROFILE=q35-rootfs-nested-v1 cargo clippy --locked --offline --release -p bnix-kernel --target x86_64-unknown-none --features storage-write-service -- -D warnings`
+- `git diff --check`
+
+Logs: `target/bnix/native-fixed-range-guard-host/final-*.log`. Actual native QEMU validation remains pending the exclusive VM window. Keep the branch isolated until the actual six guests and stock refusal regression pass.

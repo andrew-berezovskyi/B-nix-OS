@@ -252,7 +252,9 @@ impl Profile {
             Self::StorageNestedCreateService => "storage-nested-create-service",
             Self::StorageNestedCreateReopenService => "storage-nested-create-reopen-service",
             Self::StorageNestedFixedRangeService => "storage-nested-fixed-range-service",
-            Self::StorageNestedFixedRangeReopenService => "storage-nested-fixed-range-reopen-service",
+            Self::StorageNestedFixedRangeReopenService => {
+                "storage-nested-fixed-range-reopen-service"
+            }
             Self::StorageNativeNestedService => "storage-native-nested-service",
             Self::StorageNativeNestedReopenService => "storage-native-nested-reopen-service",
             Self::StorageNativeNestedDirectoryService => "storage-native-nested-dir-service",

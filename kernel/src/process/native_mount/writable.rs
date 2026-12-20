@@ -272,8 +272,11 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
                 // full admitted checkpoint and inode before staging any bytes.
                 if self.volume.checkpoint().generation.get() != 12
                     || input != FIXED_RANGE_PATCH
-                    || self.volume.seek(id, descriptor, Seek::Current(0), self.lookup.scratch())
-                        .map_err(mount_error)? != FIXED_RANGE_OFFSET
+                    || self
+                        .volume
+                        .seek(id, descriptor, Seek::Current(0), self.lookup.scratch())
+                        .map_err(mount_error)?
+                        != FIXED_RANGE_OFFSET
                 {
                     return Err(UNSUPPORTED);
                 }
