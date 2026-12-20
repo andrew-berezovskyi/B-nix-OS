@@ -19,6 +19,9 @@ SECTOR = 512
 ORIGINAL = bytes(4 * SECTOR)
 ROOT = bytes([0x41]) * SECTOR
 CHECKPOINT = bytes([0x92]) * SECTOR
+TIMEOUT_MARKER = (b"BNIX_VIRTIO_FLUSH_TIMING begin_tsc=1000 end_tsc=Some(25001001) polls=20 "
+                  b"used_start=65535 used_last=Some(65535) status=None result=Timeout "
+                  b"deadline_tsc=Some(25001000) timeout=Some(Deadline) deadline_resampled=1")
 
 
 def receive(channel, size):
@@ -194,6 +197,63 @@ class DurabilityTest(unittest.TestCase):
             self.assertEqual((reopen / "durable.raw").read_bytes(), ORIGINAL)
 
     @unittest.skipUnless(shutil.which("qemu-io"), "QEMU qemu-io is not installed")
+    def test_timeout_mode_waits_for_complete_deadline_record_and_keeps_media(self):
+        from durability_nbd import timeout_marker, await_timeout, open_timeout_serial
+        import io
+        self.assertIsNone(timeout_marker(TIMEOUT_MARKER))
+        self.assertEqual(timeout_marker(TIMEOUT_MARKER + b"\r\n"), TIMEOUT_MARKER)
+        with self.assertRaises(ValueError):
+            await_timeout(io.BytesIO(), watchdog_ns=0)
+        for bad in [TIMEOUT_MARKER.replace(b"Some(65535)", b"Some(0)"),
+                    TIMEOUT_MARKER.replace(b"Some(25001001)", b"Some(25000999)"),
+                    TIMEOUT_MARKER.replace(b"status=None", b"status=Some(1)"),
+                    TIMEOUT_MARKER.replace(b"resampled=1", b"resampled=0"),
+                    TIMEOUT_MARKER + b"\n" + TIMEOUT_MARKER]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                timeout_marker(bad + b"\n")
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            original = root / "fresh.raw"
+            original.write_bytes(ORIGINAL)
+            serial = root / "guest.serial.log"
+            serial.touch()
+            stale = root / "stale.log"
+            stale.write_bytes(TIMEOUT_MARKER + b"\n")
+            alias = root / "alias.log"
+            alias.symlink_to(serial)
+            for path in (stale, alias):
+                with self.assertRaises(ValueError):
+                    open_timeout_serial(path)
+            with self.fixture(root, "timeout", original, "--timing", "--fail-first-flush-after-timeout",
+                              str(serial)) as (folder, path):
+                with connect(path) as channel:
+                    self.assertEqual(exchange(channel, 1, 2 * SECTOR, SECTOR, ROOT), 0)
+                    channel.sendall(struct.pack(">IHHQQI", 0x25609513, 0, 3, 7, 0, 0))
+                    channel.settimeout(0.05)
+                    with self.assertRaises(socket.timeout):
+                        channel.recv(1)
+                    serial.write_bytes(TIMEOUT_MARKER)
+                    with self.assertRaises(socket.timeout):
+                        channel.recv(1)
+                    with serial.open("ab") as stream:
+                        stream.write(b"\r\n")
+                    channel.settimeout(3)
+                    self.assertEqual(struct.unpack(">IIQ", receive(channel, 16)), (0x67446698, errno.EIO, 7))
+                    self.assertEqual(exchange(channel, 3), errno.EIO)
+                    self.assertIsNone(exchange(channel, 2))
+            self.assertEqual((folder / "durable.raw").read_bytes(), ORIGINAL)
+            self.assertEqual(original.read_bytes(), ORIGINAL)
+            timing = [json.loads(line) for line in (folder / "timing.jsonl").read_text().splitlines()]
+            hold = next(e for e in timing if e["event"] == "flush_hold_start")
+            observation = next(e for e in timing if e["event"] == "flush_timeout_observed")
+            reply = next(e for e in timing if e["event"] == "error_reply_start")
+            self.assertEqual([e["ordinal"] for e in (hold, observation, reply)], [2, 2, 2])
+            self.assertEqual(observation["marker"], TIMEOUT_MARKER.decode())
+            self.assertLess(hold["mono_ns"], observation["mono_ns"])
+            self.assertLessEqual(observation["mono_ns"], reply["mono_ns"])
+            trace = [json.loads(line) for line in (folder / "trace.jsonl").read_text().splitlines()]
+            self.assertEqual([e["ordinal"] for e in trace if e["event"] == "applied"], [1])
+
     def test_qemu_client_write_flush_and_read(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -281,6 +341,16 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
         ]
         raw = b"\n".join(records) + b"\n"
         check_failure(raw)
+        clock = b"BNIX_VIRTIO_FLUSH_CLOCK pit_divisor=11932 samples=1000000,1000010 deadline_ticks=25000000"
+        delayed = raw.replace(flush, clock + b"\n" + TIMEOUT_MARKER).replace(b"error=Request(Io)", b"error=Timeout")
+        check_failure(delayed, expect_timeout=True)
+        for invalid, mode in [(raw, True), (delayed, False),
+                              (delayed.replace(b"status=None", b"status=Some(1)"), True),
+                              (delayed.replace(b"deadline_ticks=25000000", b"deadline_ticks=100000000"), True),
+                              (delayed.replace(clock + b"\n", b""), True),
+                              (delayed.replace(b"retired_open=1", b"retired_open=0"), True)]:
+            with self.assertRaises(ValueError):
+                check_failure(invalid, expect_timeout=mode)
         for old, changed in [
             (b"result=RequestError", b"result=Timeout"),
             (b"used_last=Some(0)", b"used_last=Some(65535)"),
@@ -328,6 +398,22 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
             "nbd_send_request Sending request: { .type = 2 (disconnect) }",
         ])
         check_requests(trace, False, timing, qemu, boundary)
+        proof = [{"event": event, "ordinal": 6, "operation": "flush", "handle": "1", "mono_ns": timestamp}
+                 for event, timestamp in [("flush_hold_start", 600), ("flush_timeout_observed", 601),
+                                          ("error_reply_start", 601)]]
+        proof[1]["marker"] = TIMEOUT_MARKER.decode()
+        delayed_timing = timing + proof
+        check_requests(trace, False, delayed_timing, qemu, boundary, TIMEOUT_MARKER)
+        for modified in [timing, delayed_timing[:-1], timing + [proof[0], {**proof[1], "mono_ns": 602}, proof[2]],
+                         timing + [proof[0], {**proof[1], "handle": "2"}, proof[2]]]:
+            with self.assertRaises(ValueError):
+                check_requests(trace, False, modified, qemu, boundary, TIMEOUT_MARKER)
+        with self.assertRaises(ValueError):
+            check_requests(trace, False, delayed_timing, qemu, boundary)
+        with self.assertRaises(ValueError):
+            check_requests(trace, False, delayed_timing,
+                           qemu.replace(send, send + "\nvirtio_queue_notify vdev 0 n 0", 1),
+                           boundary, TIMEOUT_MARKER)
         with self.assertRaises(ValueError):
             check_requests(trace, False, timing, qemu, 750)
         with self.assertRaises(ValueError):
