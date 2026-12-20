@@ -224,8 +224,7 @@ pub(crate) fn storage_service() -> Result {
                 },
             );
             // Evaluate the media oracle even when the boot verdict is negative.
-            disk.verify_committed()?;
-            boot?;
+            verify_guest_media(boot, disk.verify_committed())?;
             println!("PASS {id} whole disposable image unchanged");
         }
     }
@@ -582,8 +581,7 @@ pub(crate) fn storage_lifecycle() -> Result {
                 )
             },
         );
-        disk.verify_committed()?;
-        boot?;
+        verify_guest_media(boot, disk.verify_committed())?;
         println!("PASS {id} whole disposable image unchanged");
     }
     stock_shell_refusal()
@@ -743,8 +741,7 @@ fn native_storage_write(
             )
         },
     );
-    disk.verify_committed()?;
-    boot?;
+    verify_guest_media(boot, disk.verify_committed())?;
     println!("PASS {id} exact committed whole image");
     Ok(())
 }
@@ -811,8 +808,7 @@ fn native_storage_reopen(
             )
         },
     );
-    disk.verify_committed()?;
-    boot?;
+    verify_guest_media(boot, disk.verify_committed())?;
     println!("PASS {id} exact durable whole image unchanged");
     Ok(())
 }
@@ -840,8 +836,7 @@ fn native_storage_refusal(iso: &Path, output: &Path, cpu: &str) -> Result {
             ready_verdict(log, cpu == "max")
         },
     );
-    disk.verify_committed()?;
-    boot?;
+    verify_guest_media(boot, disk.verify_committed())?;
     println!("PASS {id} whole disposable image unchanged");
     Ok(())
 }
@@ -863,6 +858,15 @@ fn late_storage_command(
     };
     command.args(["-device", "pcie-root-port,id=p416rp,bus=pcie.0,addr=0x6,slot=6,chassis=6,bus-reserve=1,mem-reserve=1M,pref64-reserve=1M", "-drive", &format!("if=none,id=pci-probe,format=raw,{media},file={path}"), "-qmp", &endpoint.qemu_argument()]);
     Ok((command, endpoint))
+}
+
+fn verify_guest_media(boot: Result, media: Result) -> Result {
+    match (boot, media) {
+        (Ok(()), result) | (result, Ok(())) => result,
+        (Err(guest), Err(disk)) => {
+            Err(format!("guest verdict: {guest}; whole-image verdict: {disk}").into())
+        }
+    }
 }
 
 pub(crate) fn disk_smoke(disk: &Path, output: &Path) -> Result {

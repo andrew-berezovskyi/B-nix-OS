@@ -164,6 +164,18 @@ pub(crate) fn boot<'kernel, D: WritableBlockDevice>(
     device: &mut D,
     volume_id: [u8; 16],
 ) -> Result<(), elf::LoadError> {
+    let mut backend = prepare_backend(device, volume_id)?;
+    boot_backend(tables, frames, executable, archive, &mut backend[0], true)
+}
+
+// Construct the large fixed descriptor table outside the native scheduling
+// call stack, using a fallible heap allocation. The BSP's guarded stack is
+// limited to 64 KiB and child ELF loading has its own substantial frame.
+#[inline(never)]
+fn prepare_backend<'device, D: WritableBlockDevice>(
+    device: &'device mut D,
+    volume_id: [u8; 16],
+) -> Result<Vec<Backend<'device, D>>, elf::LoadError> {
     let volume = WritableMount::mount(
         device,
         volume_id,
@@ -184,10 +196,14 @@ pub(crate) fn boot<'kernel, D: WritableBlockDevice>(
         .try_reserve_exact(PAYLOAD_LIMIT)
         .map_err(|_| Error::Control("writable RootFS scratch allocation failed"))?;
     payload.resize(PAYLOAD_LIMIT, 0);
-    let mut backend = Backend {
+    let mut backend = Vec::new();
+    backend
+        .try_reserve_exact(1)
+        .map_err(|_| Error::Control("writable RootFS owner allocation failed"))?;
+    backend.push(Backend {
         volume,
         lookup: LookupBuffers::new(),
         payload,
-    };
-    boot_backend(tables, frames, executable, archive, &mut backend, true)
+    });
+    Ok(backend)
 }
