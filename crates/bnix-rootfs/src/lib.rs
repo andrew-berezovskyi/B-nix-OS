@@ -13,6 +13,7 @@ pub mod commit;
 pub mod directory;
 pub mod directory_read;
 pub mod file;
+pub mod file_write;
 pub mod inode;
 pub mod inode_index;
 pub mod inventory;
