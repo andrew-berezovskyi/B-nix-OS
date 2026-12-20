@@ -19,6 +19,8 @@ The current integration baseline is the independently reproduced, green `23db4d5
 
 The critical path runs through production shared-resource ownership and scalable ordinary persistent VFS. A green focused test or portable layer does not close either dependency. Integrate disjoint verified slices as they finish and assign the next feasible dependency without waiting for unrelated work. Reserve exact combined CI and owner review for each integration candidate and the final acceptance gate.
 
+Current rotation: the lead published `00207f8` after the full host suite (1,010 Rust and 20 Python tests) and integrated scoped PCI source `f0895e9` with its independent 40-guest handoff. The kernel specialist has the exclusive local QEMU window for the exact ordinary root-identity and context-publication candidates, in that order. The platform specialist completed the portable index-growth candidate with 196 RootFS tests, including an actual 1,015-to-1,016-file mounted fixture; independent QA review is pending before integration. The next portable namespace task is bounded directory-leaf growth, subject to the existing format and preserved snapshot invariants. Local guest runs are serialized to avoid obscuring storage timing observations while independent host work continues.
+
 | Work | Role | Current focused state |
 | --- | --- | --- |
 | Baseline / integration | Lead | Required baseline checks passed; combined regression and owner review pending. |
