@@ -5,7 +5,7 @@
 
 mod madt;
 
-pub use madt::{InterruptController, MAX_MADT_RECORDS, Madt};
+pub use madt::{InterruptController, MAX_MADT_RECORDS, Madt, routing};
 
 pub const MAX_RSDP_BYTES: usize = 4096;
 pub const SDT_HEADER_BYTES: usize = 36;

@@ -183,3 +183,5 @@ fn madt_rejects_zero_length_truncation_duplicates_and_record_budget() {
         );
     }
 }
+
+mod routing;
