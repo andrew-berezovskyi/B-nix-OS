@@ -54,9 +54,11 @@ impl Snapshot {
         current: Checkpoint,
         previous: Checkpoint,
     ) -> bool {
-        let expected = match self {
-            Self::Initial => (1, 12, 8, 7, 2),
-            Self::Published => (0, 13, profile.root(), 12, 8),
+        let expected = match (profile, self) {
+            (WriteProfile::Rmdir, Self::Initial) => (0, 13, 17, 12, 8),
+            (WriteProfile::Rmdir, Self::Published) => (1, 14, 4, 13, 17),
+            (_, Self::Initial) => (1, 12, 8, 7, 2),
+            (_, Self::Published) => (0, 13, profile.root(), 12, 8),
         };
         current.volume == guid(3)
             && previous.volume == guid(3)
@@ -109,6 +111,14 @@ const CREATION_ORDER: &[Mutation] = &[
     Mutation::Block(0),
     Mutation::Flush,
 ];
+const RMDIR_ORDER: &[Mutation] = &[
+    Mutation::Block(2),
+    Mutation::Block(3),
+    Mutation::Block(4),
+    Mutation::Flush,
+    Mutation::Block(1),
+    Mutation::Flush,
+];
 
 impl WriteProfile {
     fn order(self) -> &'static [Mutation] {
@@ -117,6 +127,7 @@ impl WriteProfile {
             Self::Rename => RENAME_ORDER,
             Self::Unlink => UNLINK_ORDER,
             Self::Create | Self::Mkdir => CREATION_ORDER,
+            Self::Rmdir => RMDIR_ORDER,
         }
     }
     pub(super) fn root(self) -> u64 {
@@ -125,6 +136,7 @@ impl WriteProfile {
             Self::Rename => 15,
             Self::Unlink => 16,
             Self::Create | Self::Mkdir => 17,
+            Self::Rmdir => 4,
         }
     }
 }
@@ -207,6 +219,14 @@ impl WritableBlockDevice for StorageWritable<'_, '_> {
                 .map_err(ReadError::Bus)?;
             if sector != expected {
                 return Err(ReadError::Bus("unapproved creation sector contents"));
+            }
+        }
+        if self.profile == WriteProfile::Rmdir {
+            let mut expected = [0; BYTES];
+            storage_fixture::rmdir_sector(self.geometry, lba, &mut expected)
+                .map_err(ReadError::Bus)?;
+            if sector != expected {
+                return Err(ReadError::Bus("unapproved rmdir sector contents"));
             }
         }
         let count = self.disk.write_sector(FIRST + lba, sector)?;
@@ -292,6 +312,7 @@ pub(super) fn mount_and_write<T>(
             WriteProfile::Unlink => return Err("unlink-not-published"),
             WriteProfile::Create => return Err("create-not-published"),
             WriteProfile::Mkdir => return Err("mkdir-not-published"),
+            WriteProfile::Rmdir => return Err("rmdir-not-published"),
         }
     }
     let expected = if published {
@@ -343,19 +364,23 @@ fn validate(
             4,
         )
         .map_err(|_| "volume-inventory")?;
-        let (directories, files, bytes, owned_blocks) =
-            if snapshot == Snapshot::Published && tree == current {
-                if profile == WriteProfile::Unlink {
-                    (1, 0, 0, 6)
-                } else if let Some(fixture) = profile.creation() {
-                    let (directories, files) = fixture.counts();
-                    (directories, files, 600, 10)
-                } else {
-                    (1, 1, 600, 9)
-                }
+        let retained_mkdir = profile == WriteProfile::Rmdir
+            && ((snapshot == Snapshot::Initial && tree == current)
+                || (snapshot == Snapshot::Published && tree == previous));
+        let (directories, files, bytes, owned_blocks) = if retained_mkdir {
+            (2, 1, 600, 10)
+        } else if snapshot == Snapshot::Published && tree == current {
+            if profile == WriteProfile::Unlink {
+                (1, 0, 0, 6)
+            } else if let Some(fixture) = profile.creation() {
+                let (directories, files) = fixture.counts();
+                (directories, files, 600, 10)
             } else {
                 (1, 1, 600, 9)
-            };
+            }
+        } else {
+            (1, 1, 600, 9)
+        };
         if summary.directories != directories
             || summary.files != files
             || summary.file_bytes != bytes
@@ -383,6 +408,15 @@ fn validate(
         match snapshot {
             Snapshot::Initial => storage_fixture::verify_creation_unpublished(device)?,
             Snapshot::Published => storage_fixture::verify_creation_publication(device, fixture)?,
+        }
+    }
+    if profile == WriteProfile::Rmdir {
+        match snapshot {
+            Snapshot::Initial => storage_fixture::verify_rmdir_initial(device)?,
+            Snapshot::Published => {
+                storage_fixture::verify_rmdir_retained(device)?;
+                storage_fixture::verify_rmdir_publication(device)?;
+            }
         }
     }
     // Verify the selected file name and complete expected content before
@@ -495,6 +529,14 @@ fn validate(
     if let Some(fixture) = profile.creation() {
         verify_creation_visibility(&mut reader, fixture, snapshot == Snapshot::Published)?;
     }
+    if profile == WriteProfile::Rmdir {
+        match snapshot {
+            Snapshot::Initial => {
+                verify_creation_visibility(&mut reader, CreationFixture::Directory, true)?
+            }
+            Snapshot::Published => verify_removed_directory(&mut reader)?,
+        }
+    }
     Ok(snapshot)
 }
 
@@ -535,6 +577,40 @@ fn verify_creation_visibility<D: BlockDevice>(
     };
     if !valid || output != [0x23] {
         return Err("creation-entry-visibility");
+    }
+    Ok(())
+}
+
+fn verify_removed_directory<D: BlockDevice>(
+    reader: &mut Reader<'_, '_, D>,
+) -> Result<(), &'static str> {
+    for path in ["folder", "folder/missing"] {
+        let mut output = [0x23];
+        if !matches!(
+            reader.read_path(
+                PathRequest {
+                    credentials: OWNER,
+                    path,
+                    offset: 0
+                },
+                &mut output,
+                PathScratch {
+                    extents: &mut [EMPTY; 2],
+                    index: &mut [None; 2],
+                    sector: &mut [0; BYTES],
+                    inode: &mut [0; BYTES]
+                },
+                Limits {
+                    directory_blocks: NonZeroU32::new(2).unwrap(),
+                    index_blocks: NonZeroU32::MIN,
+                    data_transfer: NonZeroU32::MIN
+                },
+            ),
+            Err(volume_read::Error::Missing)
+        ) || output != [0x23]
+        {
+            return Err("rmdir-directory-visibility");
+        }
     }
     Ok(())
 }
