@@ -256,6 +256,7 @@ struct Bus {
     completion_delay: u8,
     trace: std::vec::Vec<Access>,
     flush_tick: Option<u64>,
+    deadline_remaining: Option<u8>,
     flush_reports: std::vec::Vec<crate::read::FlushWaitTrace>,
 }
 
@@ -281,6 +282,7 @@ impl Bus {
             completion_delay: 1,
             trace: std::vec::Vec::new(),
             flush_tick: None,
+            deadline_remaining: None,
             flush_reports: std::vec::Vec::new(),
         }
     }
@@ -655,6 +657,16 @@ enum RequestBehavior {
 const READ_BUFFERS: [u64; 3] = [0x1_0000_3100, 0x1_0000_3500, 0x1_0000_4500];
 
 impl RequestBus for Bus {
+    fn flush_deadline(&mut self) -> Result<Option<u64>, ()> {
+        Ok(self.deadline_remaining.map(u64::from))
+    }
+
+    fn flush_deadline_expired(&mut self, _: u64) -> Result<bool, ()> {
+        let remaining = self.deadline_remaining.as_mut().ok_or(())?;
+        *remaining = remaining.checked_sub(1).ok_or(())?;
+        Ok(*remaining == 0)
+    }
+
     fn flush_trace_time(&mut self) -> Option<u64> {
         let tick = self.flush_tick.as_mut()?;
         let stamp = *tick;
@@ -1855,6 +1867,38 @@ fn pci_flush_trace_keeps_completion_timeout_and_device_error_distinct() {
                 result: outcome,
             }]
         );
+    }
+}
+
+#[test]
+fn clock_backed_flush_observes_deadline_and_preserves_terminal_results() {
+    use bnix_virtio_block::Error as BlockError;
+    let attempts = 2.try_into().unwrap();
+    for (behavior, ticks, verdict) in [
+        (RequestBehavior::Good, 5, Ok(())),
+        (
+            RequestBehavior::Io,
+            5,
+            Err(ReadError::Request(BlockError::Io)),
+        ),
+        (RequestBehavior::Good, 1, Err(ReadError::Timeout)),
+        (RequestBehavior::Timeout, 3, Err(ReadError::Timeout)),
+        (RequestBehavior::Timeout, 0, Err(ReadError::Bus(()))),
+    ] {
+        let mut bus = Bus::new(0);
+        bus.offered_low = 0x246;
+        bus.behavior = behavior;
+        bus.completion_delay = 3;
+        bus.deadline_remaining = Some(ticks);
+        let mut adapter =
+            BlockConfiguration::discover(&block_fixture(24), BARS, bus, attempts).unwrap();
+        let mut flusher = Flusher::start(&mut adapter, flush_layout(), attempts, attempts).unwrap();
+        let success = verdict.is_ok();
+        assert_eq!(flusher.flush(), verdict);
+        if !success {
+            assert_eq!(flusher.flush(), Err(ReadError::ResetRequired));
+        }
+        assert!(!adapter.bus_mut().trace.contains(&Access::CopyPayload));
     }
 }
 

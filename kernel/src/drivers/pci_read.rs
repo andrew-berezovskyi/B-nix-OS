@@ -247,6 +247,7 @@ fn inspect<T>(
             device: device.mapped(device_va),
             notify: notify.mapped(notify_va),
             queue,
+            flush_clock: None,
         },
         RESET_ATTEMPTS,
     );
@@ -395,6 +396,7 @@ struct ReadBus<'a> {
     device: MappedRegion,
     notify: MappedRegion,
     queue: RequestQueue<'a>,
+    flush_clock: Option<crate::arch::flush_clock::Clock>,
 }
 
 impl BarIo for ReadBus<'_> {

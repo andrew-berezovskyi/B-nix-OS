@@ -45,6 +45,17 @@ pub trait RequestBus: BarIo {
     }
 
     fn report_flush_wait(&mut self, _trace: FlushWaitTrace) {}
+
+    /// A transport with a validated elapsed-time source may replace the
+    /// iteration budget for FLUSH with a deadline in its own clock domain.
+    /// A clock error freezes the session just like other transport errors.
+    fn flush_deadline(&mut self) -> Result<Option<u64>, Self::Error> {
+        Ok(None)
+    }
+
+    fn flush_deadline_expired(&mut self, _deadline: u64) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,7 +70,7 @@ pub enum FlushWaitResult {
 pub struct FlushWaitTrace {
     pub begin: u64,
     pub end: Option<u64>,
-    pub polls: u16,
+    pub polls: u32,
     pub used_start: u16,
     pub used_last: Option<u16>,
     pub status: Option<u8>,
@@ -249,7 +260,7 @@ impl<'a, B: RequestBus> Reader<'a, B> {
             )
             .map_err(Error::Bus)?;
         self.session
-            .notify_and_wait(submission.descriptors[0], status_address, None)?;
+            .notify_and_wait(submission.descriptors[0], status_address, None, None)?;
         self.session
             .configuration
             .bus_mut()
@@ -376,7 +387,7 @@ impl<'a, B: WriteBus> Writer<'a, B> {
                 STATUS_PENDING,
             )
             .map_err(Error::Bus)
-            .and_then(|()| session.notify_and_wait(submission.descriptors[0], status, None));
+            .and_then(|()| session.notify_and_wait(submission.descriptors[0], status, None, None));
         if result.is_err() {
             session.reset_required = true;
         }
@@ -424,6 +435,13 @@ fn start_flush_session<B: FlushBus>(
 impl<B: FlushBus> QueueSession<'_, B> {
     fn flush(&mut self, request: Flush, addresses: [u64; 2]) -> Result<(), Error<B::Error>> {
         self.prepare()?;
+        let deadline = match self.configuration.bus_mut().flush_deadline() {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                self.reset_required = true;
+                return Err(Error::Bus(error));
+            }
+        };
         let submission = self
             .queue
             .state
@@ -446,6 +464,7 @@ impl<B: FlushBus> QueueSession<'_, B> {
                     submission.descriptors[0],
                     status,
                     submission.next_available_index.wrapping_sub(1),
+                    deadline,
                 )
             });
         if result.is_err() {
@@ -471,9 +490,10 @@ impl<B: RequestBus> QueueSession<'_, B> {
         head: u16,
         status_address: u64,
         used_start: u16,
+        deadline: Option<u64>,
     ) -> Result<(), Error<B::Error>> {
         let Some(begin) = self.configuration.bus_mut().flush_trace_time() else {
-            return self.notify_and_wait(head, status_address, None);
+            return self.notify_and_wait(head, status_address, None, deadline);
         };
         let mut trace = FlushWaitTrace {
             begin,
@@ -484,7 +504,7 @@ impl<B: RequestBus> QueueSession<'_, B> {
             status: None,
             result: FlushWaitResult::TransportError,
         };
-        let result = self.notify_and_wait(head, status_address, Some(&mut trace));
+        let result = self.notify_and_wait(head, status_address, Some(&mut trace), deadline);
         trace.end = self.configuration.bus_mut().flush_trace_time();
         trace.result = match &result {
             Ok(()) => FlushWaitResult::Complete,
@@ -501,6 +521,7 @@ impl<B: RequestBus> QueueSession<'_, B> {
         head: u16,
         status_address: u64,
         mut trace: Option<&mut FlushWaitTrace>,
+        deadline: Option<u64>,
     ) -> Result<(), Error<B::Error>> {
         let notify = self.queue.notification;
         self.configuration
@@ -512,7 +533,14 @@ impl<B: RequestBus> QueueSession<'_, B> {
             )
             .map_err(Error::Bus)?;
 
-        for poll in 1..=self.poll_attempts.get() {
+        // The extra ceiling is a finite fail-safe for a stalled clock. A
+        // clock-backed FLUSH normally terminates by completion or deadline.
+        const CLOCK_WATCHDOG_POLLS: u32 = 1 << 24;
+        let polls = match deadline {
+            Some(_) => CLOCK_WATCHDOG_POLLS,
+            None => u32::from(self.poll_attempts.get()),
+        };
+        for poll in 1..=polls {
             if let Some(trace) = trace.as_deref_mut() {
                 trace.polls = poll;
             }
@@ -524,7 +552,14 @@ impl<B: RequestBus> QueueSession<'_, B> {
             }
             let slot = match self.queue.state.next_used_slot(index) {
                 Ok(slot) => slot,
-                Err(QueueError::Empty) => continue,
+                Err(QueueError::Empty) => {
+                    if let Some(deadline) = deadline
+                        && bus.flush_deadline_expired(deadline).map_err(Error::Bus)?
+                    {
+                        return Err(Error::Timeout);
+                    }
+                    continue;
+                }
                 Err(error) => return Err(Error::Queue(error)),
             };
             let used = Used::from_le_bytes(bus.used_element(slot).map_err(Error::Bus)?);

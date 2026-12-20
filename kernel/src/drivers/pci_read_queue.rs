@@ -107,29 +107,25 @@ impl<'a> RequestQueue<'a> {
 }
 
 impl RequestBus for ReadBus<'_> {
+    fn flush_deadline(&mut self) -> Result<Option<u64>, Self::Error> {
+        if self.flush_clock.is_none() {
+            self.flush_clock = Some(crate::arch::flush_clock::Clock::calibrate()?);
+        }
+        self.flush_clock.as_mut().unwrap().deadline().map(Some)
+    }
+
+    fn flush_deadline_expired(&mut self, deadline: u64) -> Result<bool, Self::Error> {
+        self.flush_clock
+            .as_mut()
+            .ok_or("missing FLUSH clock")?
+            .expired(deadline)
+    }
+
     fn flush_trace_time(&mut self) -> Option<u64> {
         if option_env!("BNIX_VIRTIO_TRACE_FLUSH") != Some("1") {
             return None;
         }
-        // SAFETY: CPUID leaf one is validated at kernel boot. RDTSC is
-        // conditional on its advertised feature, and this BSP fixture has
-        // SSE2. LFENCE orders the local observation. These are raw guest
-        // cycles and do not establish an elapsed-time or timeout budget.
-        unsafe {
-            if core::arch::x86_64::__cpuid(1).edx & (1 << 4) == 0 {
-                return None;
-            }
-            let (low, high): (u32, u32);
-            core::arch::asm!(
-                "lfence",
-                "rdtsc",
-                "lfence",
-                out("eax") low,
-                out("edx") high,
-                options(nostack, preserves_flags)
-            );
-            Some(u64::from(high) << 32 | u64::from(low))
-        }
+        crate::arch::flush_clock::tsc()
     }
 
     fn report_flush_wait(&mut self, trace: FlushWaitTrace) {

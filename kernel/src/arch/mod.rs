@@ -15,6 +15,8 @@ pub(crate) mod apic;
 pub mod cpu;
 pub mod exceptions;
 #[cfg(feature = "vm-test")]
+pub(crate) mod flush_clock;
+#[cfg(feature = "vm-test")]
 mod irq_lock;
 pub(crate) mod mp;
 pub mod paging;
