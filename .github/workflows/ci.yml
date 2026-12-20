@@ -242,6 +242,10 @@ jobs:
           BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-rename-reopen-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
           BNIX_STORAGE_WRITE_SERVICE_PROFILE=q35-rootfs-unlink-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-write-service -- -D warnings
           BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-unlink-reopen-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
+          BNIX_STORAGE_WRITE_SERVICE_PROFILE=q35-rootfs-create-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-write-service -- -D warnings
+          BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-create-reopen-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
+          BNIX_STORAGE_WRITE_SERVICE_PROFILE=q35-rootfs-mkdir-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-write-service -- -D warnings
+          BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-mkdir-reopen-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
       - name: Verify ordinary storage ownership and native file access
         run: |
           set -o pipefail
@@ -251,6 +255,7 @@ jobs:
           cargo xtask test --suite storage-write-service | tee target/bnix/storage-native-write.result.txt
           cargo xtask test --suite storage-rename-service | tee target/bnix/storage-native-rename.result.txt
           cargo xtask test --suite storage-unlink-service | tee target/bnix/storage-native-unlink.result.txt
+          cargo xtask test --suite storage-create-service | tee target/bnix/storage-native-create.result.txt
       - name: Upload ordinary storage evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -283,6 +288,15 @@ jobs:
             target/bnix/storage-native-unlink/commit/bnix.iso
             target/bnix/storage-native-unlink/reopen/bnix.iso
             target/bnix/storage-native-unlink.result.txt
+            target/bnix/storage-native-create/*.log
+            target/bnix/storage-native-create/*.result.txt
+            target/bnix/storage-native-create/commit/bnix.iso
+            target/bnix/storage-native-create/reopen/bnix.iso
+            target/bnix/storage-native-create.result.txt
+            target/bnix/storage-native-mkdir/*.log
+            target/bnix/storage-native-mkdir/*.result.txt
+            target/bnix/storage-native-mkdir/commit/bnix.iso
+            target/bnix/storage-native-mkdir/reopen/bnix.iso
 
   large-storage:
     runs-on: ubuntu-24.04
