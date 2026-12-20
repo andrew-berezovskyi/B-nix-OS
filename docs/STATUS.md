@@ -6,6 +6,8 @@ The current owner-directed cycle resumes M4 implementation and stabilization on 
 
 The [December 20 checkpoint](checkpoints/2026-12-20.md) records the exact M4 integration candidate and evidence. See the [December 17 checkpoint](checkpoints/2026-12-17.md), [M4 resume record](M4_RESUME_AND_INTEGRATION.md) and [master integration plan](NATIVE_INTEGRATION_MASTER_PLAN.md) for prior evidence and native service dependencies.
 
+The resumed storage classification distinguishes recovery-required media from unretired file owners, propagates read-only callback failures after verified device teardown, and extends the independent portable retirement regression. See the continued storage entry in the December 20 checkpoint for exact passing native and host evidence. The original ordinary FLUSH cause and actual native failure-path acceptance remain open.
+
 | Milestone | State | Evidence or next check |
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |
