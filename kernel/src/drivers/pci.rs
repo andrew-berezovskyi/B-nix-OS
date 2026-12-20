@@ -30,8 +30,12 @@ pub(crate) use read::{
 mod storage;
 #[cfg(feature = "storage-service")]
 pub(crate) use read::StorageVolume;
+#[cfg(feature = "storage-write-service")]
+pub(crate) use read::StorageWritable;
 #[cfg(feature = "storage-service")]
 pub(crate) use storage::run_service;
+#[cfg(feature = "storage-write-service")]
+pub(crate) use storage::run_write_service;
 const ENABLE: u32 = 1 << 31;
 const NO_VENDOR: u16 = 0xffff;
 const MULTIFUNCTION: u8 = 1 << 7;

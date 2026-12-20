@@ -75,6 +75,7 @@ pub(super) fn mount_and_read<T>(
     reader: &mut Reader<'_, ReadBus<'_>>,
     tables: &Tables,
     frames: &mut FrameAllocator<'_>,
+    reopen: bool,
     operation: impl FnOnce(
         &mut StorageVolume<'_, '_, '_, '_, '_, '_>,
         &Tables,
@@ -107,15 +108,45 @@ pub(super) fn mount_and_read<T>(
     let mut partition =
         PartitionDevice::new(&mut disk, partition).map_err(|_| "partition-bounds")?;
     let state = recover(&mut partition, &mut [0; BYTES]).map_err(|_| "checkpoint-recovery")?;
-    if state.slot != 1
+    let (slot, generation, root_lba, previous_generation, previous_root) = if reopen {
+        (0, 13, 18, 12, 8)
+    } else {
+        (1, 12, 8, 7, 2)
+    };
+    let previous = state.other.map_err(|_| "checkpoint-identity")?;
+    if state.slot != slot
         || state.checkpoint.volume != guid(3)
-        || state.checkpoint.generation.get() != 12
-        || state.checkpoint.root_lba != 8
-        || !state.other.is_ok_and(|old| {
-            old.volume == guid(3) && old.generation.get() == 7 && old.root_lba == 2
-        })
+        || state.checkpoint.generation.get() != generation
+        || state.checkpoint.root_lba != root_lba
+        || previous.volume != guid(3)
+        || previous.generation.get() != previous_generation
+        || previous.root_lba != previous_root
     {
         return Err("checkpoint-identity");
+    }
+    if reopen {
+        let summary = inventory::scan(
+            &mut partition,
+            previous,
+            Some(state.checkpoint),
+            inventory::Scratch {
+                nodes: &mut [inventory::Node::default(); 1],
+                jobs: &mut [],
+                claims: &mut [EMPTY_EXTENT; 8],
+                root: &mut [0; BYTES],
+                leaf: &mut [0; BYTES],
+                inode: &mut [0; BYTES],
+            },
+            4,
+        )
+        .map_err(|_| "previous-volume-inventory")?;
+        if summary.directories != 1
+            || summary.files != 1
+            || summary.file_bytes != 600
+            || summary.owned_blocks != 9
+        {
+            return Err("previous-volume-summary");
+        }
     }
     let mut root = [0; BYTES];
     let mut mounted = MountedVolume::<_, 8, 8>::mount(
@@ -202,10 +233,14 @@ pub(super) fn mount_and_read<T>(
         )
         .ok()
         != Some(payload.len())
-        || !payload
-            .iter()
-            .enumerate()
-            .all(|(index, &byte)| byte == (index as u8).wrapping_mul(17).wrapping_add(0x42))
+        || !payload.iter().enumerate().all(|(index, &byte)| {
+            let expected = if reopen && (509..519).contains(&index) {
+                b"BNIX-RANGE"[index - 509]
+            } else {
+                (index as u8).wrapping_mul(17).wrapping_add(0x42)
+            };
+            byte == expected
+        })
         || mounted.seek(owner, descriptor, Seek::Current(0)).ok() != Some(600)
     {
         return Err("file-payload");

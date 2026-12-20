@@ -12,9 +12,14 @@ use crate::{
     memory::paging::Tables,
 };
 
+#[cfg(feature = "storage-write-service")]
+use super::StorageWritable;
 use super::{Bdf, HotplugFixture, Mechanism1, NO_VENDOR, StorageVolume, TARGET, inventory, read};
 
 const PROFILE: &str = "q35-rootfs-ro-v1";
+const REOPEN_PROFILE: &str = "q35-rootfs-ro-reopen-v1";
+#[cfg(feature = "storage-write-service")]
+const WRITE_PROFILE: &str = "q35-rootfs-rw-v1";
 const ROOT_PORT: u32 = 0x000c_1b36;
 const MODERN_BLOCK: u32 = 0x1042_1af4;
 const WINDOW_BYTES: u64 = 1 << 20;
@@ -54,12 +59,16 @@ pub(crate) unsafe fn run_service<T>(
         &mut FrameAllocator<'_>,
     ) -> Result<T, &'static str>,
 ) -> Option<T> {
-    if option_env!("BNIX_STORAGE_SERVICE_PROFILE") != Some(PROFILE) {
-        serial::line(format_args!(
-            "BNIX_STORAGE_SERVICE outcome=skipped reason=profile config_writes=0"
-        ));
-        return None;
-    }
+    let reopen = match option_env!("BNIX_STORAGE_SERVICE_PROFILE") {
+        Some(PROFILE) if option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE").is_none() => false,
+        Some(REOPEN_PROFILE) if option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE").is_none() => true,
+        _ => {
+            serial::line(format_args!(
+                "BNIX_STORAGE_SERVICE outcome=skipped reason=profile config_writes=0"
+            ));
+            return None;
+        }
+    };
     if boot.cpus().len() != 1 {
         serial::line(format_args!(
             "BNIX_STORAGE_SERVICE outcome=skipped reason=multiple-cpus config_writes=0"
@@ -89,7 +98,7 @@ pub(crate) unsafe fn run_service<T>(
         }
     };
     let bus = fixture.address.bus;
-    let outcome = read::run_storage(tables, frames, &mut fixture, operation);
+    let outcome = read::run_storage(tables, frames, &mut fixture, reopen, operation);
     assert!(
         fixture.io.restore_verified(),
         "storage PCI selector restore failed"
@@ -97,6 +106,12 @@ pub(crate) unsafe fn run_service<T>(
     // The generic lease returned only after reset, exact PCI Command/BAR
     // restoration, scoped MMIO revocation and DMA frame reclamation.
     match outcome {
+        Ok(value) if reopen => {
+            serial::line(format_args!(
+                "BNIX_STORAGE_SERVICE outcome=reopened bdf={bus:02x}:00.0 generation=13 slot=0 root_lba=18 previous_generation=12 previous_root=8 file_bytes=600 range_bytes=10 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+            ));
+            Some(value)
+        }
         Ok(value) => {
             serial::line(format_args!(
                 "BNIX_STORAGE_SERVICE outcome=ready bdf={bus:02x}:00.0 generation=12 directories=1 files=1 bytes=600 denied_reads=0 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
@@ -114,6 +129,103 @@ pub(crate) unsafe fn run_service<T>(
                 "BNIX_STORAGE_SERVICE outcome=refused reason={reason} status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
             ));
             None
+        }
+    }
+}
+
+/// Admit only the explicit separate disposable writable profile. A refused
+/// device/media before entering the workload permits normal archive boot.
+/// Once the workload starts, any error is terminal for this boot attempt.
+///
+/// # Safety
+/// Identical exclusive synthetic Q35 device, sole-BSP, configuration, DMA
+/// and address-space ownership contract to `run_service`. The workload is
+/// trusted kernel code and may never retain the scoped partition or frames.
+#[cfg(feature = "storage-write-service")]
+pub(crate) unsafe fn run_write_service<T>(
+    tables: &mut Tables,
+    frames: &mut FrameAllocator<'_>,
+    boot: &Boot,
+    operation: impl FnOnce(
+        &mut StorageWritable<'_, '_>,
+        &Tables,
+        &mut FrameAllocator<'_>,
+    ) -> Result<T, &'static str>,
+) -> Result<Option<T>, &'static str> {
+    if option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE") != Some(WRITE_PROFILE)
+        || option_env!("BNIX_STORAGE_SERVICE_PROFILE").is_some()
+    {
+        serial::line(format_args!(
+            "BNIX_STORAGE_WRITE_SERVICE outcome=skipped reason=profile config_writes=0"
+        ));
+        return Ok(None);
+    }
+    if boot.cpus().len() != 1 {
+        serial::line(format_args!(
+            "BNIX_STORAGE_WRITE_SERVICE outcome=skipped reason=multiple-cpus config_writes=0"
+        ));
+        return Ok(None);
+    }
+    if !inventory::current_tcg_bsp(boot) {
+        serial::line(format_args!(
+            "BNIX_STORAGE_WRITE_SERVICE outcome=skipped reason=unsupported-platform config_writes=0"
+        ));
+        return Ok(None);
+    }
+    // SAFETY: The identical sole-BSP and explicit synthetic reservation gates
+    // were verified. IRQ handlers never access this PCI device or selector.
+    let mut fixture = match unsafe { acquire_late_endpoint() } {
+        Ok(fixture) => fixture,
+        Err(failure) => {
+            serial::line(format_args!(
+                "BNIX_STORAGE_WRITE_SERVICE outcome=refused reason={} config_writes=0 selector_restored={}",
+                failure.reason,
+                u8::from(failure.selector_restored)
+            ));
+            return Ok(None);
+        }
+    };
+    let bus = fixture.address.bus;
+    let mut started = false;
+    let outcome =
+        read::run_write_storage(tables, frames, &mut fixture, |volume, tables, frames| {
+            started = true;
+            operation(volume, tables, frames)
+        });
+    assert!(
+        fixture.io.restore_verified(),
+        "writable storage PCI selector restore failed"
+    );
+    match outcome {
+        Ok((value, evidence)) => {
+            let (generation, slot, root, previous) = if evidence.published {
+                (13, 0, 18, 12)
+            } else {
+                (12, 1, 8, 7)
+            };
+            serial::line(format_args!(
+                "BNIX_STORAGE_WRITE_SERVICE outcome=ready bdf={bus:02x}:00.0 generation={generation} slot={slot} root_lba={root} previous_generation={previous} file_bytes=600 writes={} flushes={} readonly=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1",
+                evidence.writes, evidence.flushes
+            ));
+            Ok(Some(value))
+        }
+        Err(reason) if started => {
+            serial::line(format_args!(
+                "BNIX_STORAGE_WRITE_SERVICE outcome=failed reason={reason} callback_started=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+            ));
+            Err(reason)
+        }
+        Err(reason @ ("readonly" | "flush-unsupported" | "version-unsupported")) => {
+            serial::line(format_args!(
+                "BNIX_STORAGE_WRITE_SERVICE outcome=refused reason={reason} bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+            ));
+            Ok(None)
+        }
+        Err(reason) => {
+            serial::line(format_args!(
+                "BNIX_STORAGE_WRITE_SERVICE outcome=refused reason={reason} status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+            ));
+            Ok(None)
         }
     }
 }
