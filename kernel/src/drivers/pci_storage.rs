@@ -19,10 +19,13 @@ use super::{Bdf, HotplugFixture, Mechanism1, NO_VENDOR, StorageVolume, TARGET, i
 const PROFILE: &str = "q35-rootfs-ro-v1";
 const REOPEN_PROFILE: &str = "q35-rootfs-ro-reopen-v1";
 const RENAME_REOPEN_PROFILE: &str = "q35-rootfs-rename-reopen-v1";
+const UNLINK_REOPEN_PROFILE: &str = "q35-rootfs-unlink-reopen-v1";
 #[cfg(feature = "storage-write-service")]
 const WRITE_PROFILE: &str = "q35-rootfs-rw-v1";
 #[cfg(feature = "storage-write-service")]
 const RENAME_PROFILE: &str = "q35-rootfs-rename-v1";
+#[cfg(feature = "storage-write-service")]
+const UNLINK_PROFILE: &str = "q35-rootfs-unlink-v1";
 const ROOT_PORT: u32 = 0x000c_1b36;
 const MODERN_BLOCK: u32 = 0x1042_1af4;
 const WINDOW_BYTES: u64 = 1 << 20;
@@ -74,6 +77,11 @@ pub(crate) unsafe fn run_service<T>(
         {
             read::ReadProfile::RenameReopen
         }
+        Some(UNLINK_REOPEN_PROFILE)
+            if option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE").is_none() =>
+        {
+            read::ReadProfile::UnlinkReopen
+        }
         _ => {
             serial::line(format_args!(
                 "BNIX_STORAGE_SERVICE outcome=skipped reason=profile config_writes=0"
@@ -118,6 +126,12 @@ pub(crate) unsafe fn run_service<T>(
     // The generic lease returned only after reset, exact PCI Command/BAR
     // restoration, scoped MMIO revocation and DMA frame reclamation.
     match outcome {
+        Ok(value) if profile == read::ReadProfile::UnlinkReopen => {
+            serial::line(format_args!(
+                "BNIX_STORAGE_SERVICE outcome=unlink-reopened bdf={bus:02x}:00.0 generation=13 slot=0 root_lba=16 previous_generation=12 previous_root=8 files=0 file_bytes=0 source_absent=1 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+            ));
+            Some(value)
+        }
         Ok(value) if profile == read::ReadProfile::RenameReopen => {
             serial::line(format_args!(
                 "BNIX_STORAGE_SERVICE outcome=rename-reopened bdf={bus:02x}:00.0 generation=13 slot=0 root_lba=15 previous_generation=12 previous_root=8 file_bytes=600 source_absent=1 destination=renamed readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
@@ -173,6 +187,7 @@ pub(crate) unsafe fn run_write_service<T>(
     let (profile, prefix) = match option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE") {
         Some(WRITE_PROFILE) => (read::WriteProfile::Range, "BNIX_STORAGE_WRITE_SERVICE"),
         Some(RENAME_PROFILE) => (read::WriteProfile::Rename, "BNIX_STORAGE_RENAME_SERVICE"),
+        Some(UNLINK_PROFILE) => (read::WriteProfile::Unlink, "BNIX_STORAGE_UNLINK_SERVICE"),
         _ => {
             serial::line(format_args!(
                 "BNIX_STORAGE_WRITE_SERVICE outcome=skipped reason=profile config_writes=0"
@@ -228,6 +243,13 @@ pub(crate) unsafe fn run_write_service<T>(
         "writable storage PCI selector restore failed"
     );
     match outcome {
+        Ok((value, evidence)) if profile == read::WriteProfile::Unlink => {
+            assert!(evidence.published && evidence.writes == 4 && evidence.flushes == 2);
+            serial::line(format_args!(
+                "{prefix} outcome=ready bdf={bus:02x}:00.0 generation=13 slot=0 root_lba=16 previous_generation=12 previous_root=8 files=0 file_bytes=0 source_absent=1 writes=4 flushes=2 readonly=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+            ));
+            Ok(Some(value))
+        }
         Ok((value, evidence)) if profile == read::WriteProfile::Rename => {
             assert!(evidence.published && evidence.writes == 3 && evidence.flushes == 2);
             serial::line(format_args!(

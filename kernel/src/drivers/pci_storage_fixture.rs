@@ -1,4 +1,4 @@
-//! Exact byte authority for the disposable ordinary Q35 rename fixture.
+//! Exact byte authority for disposable ordinary Q35 namespace fixtures.
 
 use super::BYTES;
 use bnix_gpt::{Geometry, block::BlockDevice};
@@ -27,6 +27,7 @@ pub(crate) enum ReadProfile {
     Initial,
     RangeReopen,
     RenameReopen,
+    UnlinkReopen,
 }
 
 #[cfg(feature = "storage-write-service")]
@@ -34,6 +35,7 @@ pub(crate) enum ReadProfile {
 pub(crate) enum WriteProfile {
     Range,
     Rename,
+    Unlink,
 }
 
 fn root(
@@ -96,6 +98,35 @@ pub(super) fn rename_sector(
             .map_err(|_| "rename fixture checkpoint encoding")
         }
         _ => Err("unapproved rename sector"),
+    }
+}
+
+/// Only these exact sectors may be written by the approved unlink workload.
+pub(super) fn unlink_sector(
+    geometry: Geometry,
+    lba: u64,
+    output: &mut [u8; BYTES],
+) -> Result<(), &'static str> {
+    match lba {
+        14 => {
+            directory::encode(OWNER.inode, &[], output).map_err(|_| "unlink fixture leaf encoding")
+        }
+        15 => inode_index::encode(geometry, 15, &[], output)
+            .map_err(|_| "unlink fixture index encoding"),
+        16 => root(geometry, 16, 14, 15, output),
+        0 => {
+            let mut descriptor = [0; BYTES];
+            root(geometry, 16, 14, 15, &mut descriptor)?;
+            Checkpoint {
+                volume: VOLUME,
+                generation: NonZeroU64::new(13).unwrap(),
+                root_lba: 16,
+                root_checksum: root_checksum(&descriptor),
+            }
+            .encode(geometry, output)
+            .map_err(|_| "unlink fixture checkpoint encoding")
+        }
+        _ => Err("unapproved unlink sector"),
     }
 }
 
@@ -178,6 +209,24 @@ pub(super) fn verify_publication(device: &mut impl BlockDevice) -> Result<(), &'
         let mut expected = [0; BYTES];
         rename_sector(geometry, lba, &mut expected)?;
         require_sector(device, lba, &expected)?;
+    }
+    Ok(())
+}
+#[cfg(feature = "storage-write-service")]
+pub(super) fn verify_unlink_unpublished(device: &mut impl BlockDevice) -> Result<(), &'static str> {
+    for lba in [14, 15, 16] {
+        require_sector(device, lba, &[0; BYTES])
+            .map_err(|_| "unlink fixture allocation differs")?;
+    }
+    Ok(())
+}
+
+pub(super) fn verify_unlink_publication(device: &mut impl BlockDevice) -> Result<(), &'static str> {
+    let geometry = device.geometry();
+    for lba in [14, 15, 16, 0] {
+        let mut expected = [0; BYTES];
+        unlink_sector(geometry, lba, &mut expected)?;
+        require_sector(device, lba, &expected).map_err(|_| "unlink fixture sector differs")?;
     }
     Ok(())
 }
