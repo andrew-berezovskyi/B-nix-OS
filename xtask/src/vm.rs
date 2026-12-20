@@ -67,6 +67,8 @@ pub enum Profile {
     ApSyscall { hardened: bool },
     ApElf { hardened: bool, mode: ApElfMode },
     SmpLock { hardened: bool },
+    SmpAllocator { hardened: bool },
+    SmpIpc { hardened: bool },
     Pci { attached: bool },
     PciHotplug { attached: bool },
     PciAssign { open: bool },
@@ -91,6 +93,10 @@ pub(crate) enum ApElfMode {
     Wake,
     Fault,
     Timer,
+    Detach,
+    Interleave,
+    Concurrent,
+    IpcReceive,
 }
 
 impl ApElfMode {
@@ -100,6 +106,10 @@ impl ApElfMode {
             Self::Wake => "ap-elf-wake",
             Self::Fault => "ap-elf-fault",
             Self::Timer => "ap-elf-timer",
+            Self::Detach => "ap-elf-detach",
+            Self::Interleave => "ap-elf-interleave",
+            Self::Concurrent => "ap-elf-concurrent",
+            Self::IpcReceive => "ap-elf-ipc",
         }
     }
 }
@@ -143,6 +153,8 @@ impl Profile {
             Self::ApSyscall { .. } => "ap-syscall",
             Self::ApElf { mode, .. } => mode.name(),
             Self::SmpLock { .. } => "smp-lock",
+            Self::SmpAllocator { .. } => "smp-alloc",
+            Self::SmpIpc { .. } => "smp-ipc",
             Self::Pci { .. } => "pci",
             Self::PciHotplug { .. } => "pci-hotplug",
             Self::PciAssign { .. } => "pci-assign",
@@ -396,9 +408,19 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
                 ApElfMode::Wake => "BNIX_AP_ELF_WAKE_TEST",
                 ApElfMode::Fault => "BNIX_AP_ELF_FAULT_TEST",
                 ApElfMode::Timer => "BNIX_AP_ELF_TIMER_TEST",
+                ApElfMode::Detach => "BNIX_AP_ELF_DETACH_TEST",
+                ApElfMode::Interleave => "BNIX_AP_ELF_INTERLEAVE_TEST",
+                ApElfMode::Concurrent => "BNIX_AP_ELF_CONCURRENT_TEST",
+                ApElfMode::IpcReceive => "BNIX_AP_ELF_IPC_TEST",
             },
             "1",
         );
+    }
+    if matches!(profile, Profile::SmpAllocator { .. }) {
+        cargo.env("BNIX_SMP_ALLOC_TEST", "1");
+    }
+    if matches!(profile, Profile::SmpIpc { .. }) {
+        cargo.env("BNIX_SMP_IPC_TEST", "1");
     }
     if matches!(profile, Profile::SmpLock { .. }) {
         cargo.env("BNIX_SMP_LOCK_TEST", "1");
@@ -1126,6 +1148,20 @@ pub fn test_smp_lock() -> Result {
     )
 }
 
+pub fn test_smp_allocator() -> Result {
+    test_apic_pair(
+        Profile::SmpAllocator { hardened: false },
+        Profile::SmpAllocator { hardened: true },
+    )
+}
+
+pub fn test_smp_ipc() -> Result {
+    test_apic_pair(
+        Profile::SmpIpc { hardened: false },
+        Profile::SmpIpc { hardened: true },
+    )
+}
+
 fn test_apic_pair(baseline: Profile, hardened: Profile) -> Result {
     let iso = image(baseline)?;
     let cpu_counts: &[u8] = if matches!(
@@ -1227,6 +1263,8 @@ fn test_case_with_disk(
         | Profile::ApElf { hardened: true, .. }
         | Profile::Vfs { hardened: true }
         | Profile::SmpLock { hardened: true }
+        | Profile::SmpAllocator { hardened: true }
+        | Profile::SmpIpc { hardened: true }
         | Profile::ScopedMmio { hardened: true } => "max",
         Profile::User("address-spaces", _)
         | Profile::Native
@@ -1623,7 +1661,44 @@ fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Resul
                     format!("BNIX_AP_ELF_TIMER_OK cpus={cpus} ap_slot=1 jobs=2 wakes=2 ticks=2 resumes=2 exits=31,29 eoi=2 roots=restored frames=restored"),
                     false,
                 ),
+                ApElfMode::Detach => (
+                    "BNIX_AP_ELF_DETACH_OK ",
+                    format!("BNIX_AP_ELF_DETACH_OK cpus={cpus} ap_slot=1 jobs=2 wakes=2 ticks=2 detached=2 resumes=2 exits=31,29 eoi=2 roots=restored frames=restored"),
+                    false,
+                ),
+                ApElfMode::Interleave => (
+                    "BNIX_AP_ELF_INTERLEAVE_OK ",
+                    format!("BNIX_AP_ELF_INTERLEAVE_OK cpus={cpus} ap_slot=1 jobs=2 wakes=1 ticks=2 detached=2 peer_between=1 resumes=2 peer_exit=29 origin_exit=31 eoi=2 roots=restored frames=restored"),
+                    false,
+                ),
+                ApElfMode::Concurrent => (
+                    "BNIX_AP_ELF_CONCURRENT_OK ",
+                    format!("BNIX_AP_ELF_CONCURRENT_OK cpus={cpus} ap_slot=1 tasks=2 bsp_exit=31 ap_exit=31 bsp_preempt=verified ap_progress=verified roots=distinct frames=restored"),
+                    false,
+                ),
+                ApElfMode::IpcReceive => (
+                    "BNIX_AP_ELF_IPC_OK ",
+                    format!("BNIX_AP_ELF_IPC_OK cpus={cpus} ap_slot=1 wakes=2 parked=1 delivered=24 bad_address=1 exit=37 roots=restored frames=restored"),
+                    false,
+                ),
             }
+        }
+        Profile::SmpAllocator { hardened } => {
+            hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
+            let contention = cpus - 1;
+            (
+                "BNIX_SMP_ALLOC_OK ",
+                format!("BNIX_SMP_ALLOC_OK cpus={cpus} workers={cpus} rounds=64 frames=32 allocs=2048 frees=2048 exhausted=64 contention={contention} irq=verified conserved=1"),
+                false,
+            )
+        }
+        Profile::SmpIpc { hardened } => {
+            hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
+            (
+                "BNIX_SMP_IPC_OK ",
+                format!("BNIX_SMP_IPC_OK cpus={cpus} ap_slot=1 generations=2 wakes=2 delivered=1 cancelled=1 stale=2 denied=2 short=1 bytes=24 conserved=1"),
+                false,
+            )
         }
         Profile::SmpLock { hardened } => {
             hardware_bootstrap_verdict(Profile::Smp { hardened }, serial, cpus)?;
@@ -1773,6 +1848,8 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
             | Profile::ApElf { hardened: true, .. }
             | Profile::Vfs { hardened: true }
             | Profile::SmpLock { hardened: true }
+            | Profile::SmpAllocator { hardened: true }
+            | Profile::SmpIpc { hardened: true }
             | Profile::ScopedMmio { hardened: true }
     ) && !before_ready.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1")
     {
@@ -2338,6 +2415,63 @@ mod tests {
         assert!(hardware_bootstrap_verdict(Profile::Pci { attached: false }, present, 1).is_err());
         assert!(hardware_bootstrap_verdict(Profile::Pci { attached: false }, absent, 1).is_ok());
         assert!(hardware_bootstrap_verdict(Profile::Pci { attached: true }, absent, 1).is_err());
+    }
+
+    #[test]
+    fn restored_smp_profiles_require_exact_ordered_evidence() {
+        let bootstrap = concat!(
+            "BNIX_CPU_REGISTRY_OK cpus=4 bsp_slot=0 registered=4 ap_rsp0=3 native_owners=1\n",
+            "BNIX_SMP_ONLINE cpus=4 aps=3 work=3 guards=4\n",
+        );
+        let cases = [
+            (
+                Profile::ApElf {
+                    hardened: true,
+                    mode: ApElfMode::Detach,
+                },
+                "BNIX_AP_ELF_DETACH_OK cpus=4 ap_slot=1 jobs=2 wakes=2 ticks=2 detached=2 resumes=2 exits=31,29 eoi=2 roots=restored frames=restored",
+            ),
+            (
+                Profile::ApElf {
+                    hardened: true,
+                    mode: ApElfMode::Interleave,
+                },
+                "BNIX_AP_ELF_INTERLEAVE_OK cpus=4 ap_slot=1 jobs=2 wakes=1 ticks=2 detached=2 peer_between=1 resumes=2 peer_exit=29 origin_exit=31 eoi=2 roots=restored frames=restored",
+            ),
+            (
+                Profile::ApElf {
+                    hardened: true,
+                    mode: ApElfMode::Concurrent,
+                },
+                "BNIX_AP_ELF_CONCURRENT_OK cpus=4 ap_slot=1 tasks=2 bsp_exit=31 ap_exit=31 bsp_preempt=verified ap_progress=verified roots=distinct frames=restored",
+            ),
+            (
+                Profile::ApElf {
+                    hardened: true,
+                    mode: ApElfMode::IpcReceive,
+                },
+                "BNIX_AP_ELF_IPC_OK cpus=4 ap_slot=1 wakes=2 parked=1 delivered=24 bad_address=1 exit=37 roots=restored frames=restored",
+            ),
+            (
+                Profile::SmpAllocator { hardened: true },
+                "BNIX_SMP_ALLOC_OK cpus=4 workers=4 rounds=64 frames=32 allocs=2048 frees=2048 exhausted=64 contention=3 irq=verified conserved=1",
+            ),
+            (
+                Profile::SmpIpc { hardened: true },
+                "BNIX_SMP_IPC_OK cpus=4 ap_slot=1 generations=2 wakes=2 delivered=1 cancelled=1 stale=2 denied=2 short=1 bytes=24 conserved=1",
+            ),
+        ];
+        for (profile, marker) in cases {
+            let exact = format!("{bootstrap}BNIX_BOOT_OK\n{marker}\n");
+            assert!(hardware_bootstrap_verdict(profile, &exact, 4).is_ok());
+            let duplicate = format!("{exact}{marker}\n");
+            assert!(hardware_bootstrap_verdict(profile, &duplicate, 4).is_err());
+            let premature = format!("{bootstrap}{marker}\nBNIX_BOOT_OK\n");
+            assert!(hardware_bootstrap_verdict(profile, &premature, 4).is_err());
+            assert!(
+                hardware_bootstrap_verdict(profile, &exact.replace("cpus=4", "cpus=2"), 4).is_err()
+            );
+        }
     }
 
     const BOOT: &str = "B-nix OS 2.0.0-dev x86_64\nBNIX_METADATA uefi64 fixture\nBNIX_VMM_READY root=0x2000 previous=0x1000 nxe=1 wp=1\nBNIX_STACKS_READY guards=5 limine=unmapped\nBNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144\nBNIX_INITRAMFS_READY path=/sbin/init mapping=ro-nx\ninit: native userspace started\nBNIX_INIT_READY abi=1 exit=0 frames=restored\nBNIX_PIT ticks=2\nBNIX_FB_OK 800x600\nBNIX_BOOT_OK\n";
