@@ -328,6 +328,33 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         }
     }
 
+    /// Rename the file identity already held by this registered descriptor.
+    /// The descriptor's data access remains unchanged. Parent-directory
+    /// mutation permission, not the regular file's write bit, authorizes rename.
+    pub fn rename_open(
+        &mut self,
+        id: NonZeroU64,
+        descriptor: usize,
+        new_name: &str,
+        pinned: &[Extent],
+        scratch: namespace_edit::Scratch<'_>,
+        inventory_budget: u32,
+    ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+        self.check_healthy()?;
+        let (_, _, handle) = self.handle(id, descriptor)?;
+        self.edit_namespace(
+            id,
+            NamespaceRequest {
+                name: handle.name(),
+                inode: handle.inode,
+                change: Change::Rename(new_name),
+            },
+            pinned,
+            scratch,
+            inventory_budget,
+        )
+    }
+
     /// Apply one authorized shallow namespace change through the existing
     /// two-barrier publisher. Root directory permission and target identity
     /// must succeed before the mount inspects other processes' live handles.
