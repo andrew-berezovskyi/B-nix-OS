@@ -242,6 +242,7 @@ jobs:
           set -o pipefail
           mkdir -p target/bnix
           cargo xtask test --suite storage-service | tee target/bnix/ordinary-storage.result.txt
+          cargo xtask test --suite storage-lifecycle | tee target/bnix/storage-lifecycle.result.txt
       - name: Upload ordinary storage evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -253,3 +254,9 @@ jobs:
             target/bnix/storage-service/*.result.txt
             target/bnix/ordinary-storage.result.txt
             target/bnix/storage-service/bnix.iso
+            target/bnix/storage-lifecycle/*.log
+            target/bnix/storage-lifecycle/*.result.txt
+            target/bnix/storage-lifecycle/bnix.iso
+            target/bnix/storage-lifecycle.result.txt
+            target/bnix/normal/stock-storage-probe-refusal-*.log
+            target/bnix/normal/stock-storage-probe-refusal-*.result.txt

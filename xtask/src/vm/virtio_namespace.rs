@@ -17,8 +17,33 @@ use super::{
 
 const FIRST: u64 = 64;
 
-pub(super) fn service_disk(output: &std::path::Path) -> Result<super::virtio_write::Disk> {
-    let image = replacement::original_image(geometry(255))?;
+#[derive(Clone, Copy)]
+pub(super) enum ServiceMedia {
+    Healthy,
+    BadGpt,
+    BadCheckpoints,
+    BadActiveRoot,
+    BadDirectory,
+}
+
+pub(super) fn service_disk(
+    output: &std::path::Path,
+    media: ServiceMedia,
+) -> Result<super::virtio_write::Disk> {
+    let mut image = replacement::original_image(geometry(255))?;
+    match media {
+        ServiceMedia::Healthy => {}
+        ServiceMedia::BadGpt => {
+            image[SECTOR] ^= 1;
+            image[4095 * SECTOR] ^= 1;
+        }
+        ServiceMedia::BadCheckpoints => {
+            sector(&mut image, 0)[0] ^= 1;
+            sector(&mut image, 1)[0] ^= 1;
+        }
+        ServiceMedia::BadActiveRoot => sector(&mut image, 8)[0] ^= 1,
+        ServiceMedia::BadDirectory => sector(&mut image, 9)[0] ^= 1,
+    }
     super::virtio_write::Disk::create_with_images(output, &image, image.clone())
 }
 

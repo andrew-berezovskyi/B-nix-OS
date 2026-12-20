@@ -163,7 +163,7 @@ pub(crate) fn storage_service() -> Result {
             };
             let id = format!("storage-service-{cpu}-{}", case.name());
             let vars = copy_vars(&output, &id)?;
-            let disk = super::virtio_namespace::service_disk(&output)?;
+            let disk = super::virtio_namespace::service_disk(&output, case.media())?;
             let mut command = qemu(&iso, &vars, 256, cpus, true, cpu);
             if case != StorageCase::BridgeAbsent {
                 command.args(["-device", "pcie-root-port,id=p416rp,bus=pcie.0,addr=0x6,slot=6,chassis=6,bus-reserve=1,mem-reserve=1M,pref64-reserve=1M"]);
@@ -181,7 +181,7 @@ pub(crate) fn storage_service() -> Result {
             if case == StorageCase::ColdPresent {
                 command.args(["-device", "virtio-blk-pci,bus=p416rp,addr=0,drive=pci-probe,disable-legacy=on,queue-size=8"]);
             }
-            let hotplug = if matches!(case, StorageCase::ReadOnly | StorageCase::Writable) {
+            let hotplug = if case.late_device() {
                 let endpoint = super::pci_hotplug::Endpoint::create()?;
                 command.args(["-qmp", &endpoint.qemu_argument()]);
                 Some(endpoint)
@@ -263,17 +263,48 @@ enum StorageCase {
     BridgeAbsent,
     TargetAbsent,
     MultipleCpus,
+    BadGpt,
+    BadCheckpoints,
+    BadActiveRoot,
+    BadDirectory,
 }
 
 impl StorageCase {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 10] = [
         Self::ReadOnly,
         Self::Writable,
         Self::ColdPresent,
         Self::BridgeAbsent,
         Self::TargetAbsent,
         Self::MultipleCpus,
+        Self::BadGpt,
+        Self::BadCheckpoints,
+        Self::BadActiveRoot,
+        Self::BadDirectory,
     ];
+
+    fn late_device(self) -> bool {
+        matches!(
+            self,
+            Self::ReadOnly
+                | Self::Writable
+                | Self::BadGpt
+                | Self::BadCheckpoints
+                | Self::BadActiveRoot
+                | Self::BadDirectory
+        )
+    }
+
+    fn media(self) -> super::virtio_namespace::ServiceMedia {
+        use super::virtio_namespace::ServiceMedia;
+        match self {
+            Self::BadGpt => ServiceMedia::BadGpt,
+            Self::BadCheckpoints => ServiceMedia::BadCheckpoints,
+            Self::BadActiveRoot => ServiceMedia::BadActiveRoot,
+            Self::BadDirectory => ServiceMedia::BadDirectory,
+            _ => ServiceMedia::Healthy,
+        }
+    }
 
     fn name(self) -> &'static str {
         match self {
@@ -283,6 +314,10 @@ impl StorageCase {
             Self::BridgeAbsent => "bridge-absent",
             Self::TargetAbsent => "target-absent",
             Self::MultipleCpus => "multiple-cpus",
+            Self::BadGpt => "bad-gpt",
+            Self::BadCheckpoints => "bad-checkpoints",
+            Self::BadActiveRoot => "bad-active-root",
+            Self::BadDirectory => "bad-directory",
         }
     }
 
@@ -306,6 +341,18 @@ impl StorageCase {
             Self::MultipleCpus => {
                 "BNIX_STORAGE_SERVICE outcome=skipped reason=multiple-cpus config_writes=0"
             }
+            Self::BadGpt => {
+                "BNIX_STORAGE_SERVICE outcome=refused reason=gpt-invalid status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+            }
+            Self::BadCheckpoints => {
+                "BNIX_STORAGE_SERVICE outcome=refused reason=checkpoint-recovery status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+            }
+            Self::BadActiveRoot => {
+                "BNIX_STORAGE_SERVICE outcome=refused reason=checkpoint-identity status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+            }
+            Self::BadDirectory => {
+                "BNIX_STORAGE_SERVICE outcome=refused reason=volume-inventory status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+            }
         }
     }
 }
@@ -320,11 +367,8 @@ fn storage_service_verdict(log: &str, case: StorageCase) -> Result {
     let mut hotplug_ready = log
         .lines()
         .filter(|line| line.starts_with("BNIX_PCI_HOTPLUG_READY "));
-    let expected = matches!(
-        case,
-        StorageCase::ReadOnly | StorageCase::Writable | StorageCase::TargetAbsent
-    )
-    .then_some("BNIX_PCI_HOTPLUG_READY bridge=00:06.0 bus=01 target=01:00.0");
+    let expected = (case.late_device() || case == StorageCase::TargetAbsent)
+        .then_some("BNIX_PCI_HOTPLUG_READY bridge=00:06.0 bus=01 target=01:00.0");
     if hotplug_ready.next() != expected || hotplug_ready.next().is_some() {
         return Err("unexpected storage service hotplug readiness".into());
     }
@@ -498,7 +542,10 @@ pub(crate) fn storage_lifecycle() -> Result {
     for cpu in ["qemu64", "max"] {
         let id = format!("storage-lifecycle-{cpu}");
         let vars = copy_vars(&output, &id)?;
-        let disk = super::virtio_namespace::service_disk(&output)?;
+        let disk = super::virtio_namespace::service_disk(
+            &output,
+            super::virtio_namespace::ServiceMedia::Healthy,
+        )?;
         let endpoint = super::pci_hotplug::Endpoint::create()?;
         let mut command = qemu(&iso, &vars, 256, 1, true, cpu);
         let path = disk.path().to_string_lossy().replace(',', ",,");
@@ -524,6 +571,48 @@ pub(crate) fn storage_lifecycle() -> Result {
         disk.verify_committed()?;
         boot?;
         println!("PASS {id} whole disposable image unchanged");
+    }
+    stock_shell_refusal()
+}
+
+fn stock_shell_refusal() -> Result {
+    let iso = image(Profile::Normal)?;
+    let output = Profile::Normal.output();
+    const UNKNOWN: &str = "shell: unknown command";
+    const INPUT: [(&str, &[u8]); 7] = [
+        COMMANDS[0],
+        COMMANDS[1],
+        COMMANDS[2],
+        COMMANDS[3],
+        (MISSING, b"fd-fault\r"),
+        (UNKNOWN, b"fd-fresh\r"),
+        (UNKNOWN, b"exit 23\r"),
+    ];
+    let byte_count = INPUT.iter().map(|(_, bytes)| bytes.len()).sum();
+    for cpu in ["qemu64", "max"] {
+        let id = format!("stock-storage-probe-refusal-{cpu}");
+        let vars = copy_vars(&output, &id)?;
+        boot_case(
+            qemu(&iso, &vars, 256, 1, true, cpu),
+            &output,
+            &id,
+            &INPUT,
+            |log| {
+                super::native_topology_verdict(log, 1)?;
+                ap_timer_verdict(log, 1, true)?;
+                if log.lines().filter(|&line| line == UNKNOWN).count() != 2
+                    || log.contains("storage-fd-fault-ready")
+                    || log.contains("storage-fd-fresh-ok")
+                    || log.contains("storage-probe-failed")
+                {
+                    return Err(
+                        "a private storage regression command was exposed in the stock shell"
+                            .into(),
+                    );
+                }
+                ready_verdict_with_count(log, cpu == "max", byte_count)
+            },
+        )?;
     }
     Ok(())
 }
