@@ -387,8 +387,8 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
     /// Stream a write to an existing file resolved through its stored
     /// canonical path. The same exclusive checkpoint owner is retained
     /// through path authorization, index replacement, and both FLUSHes.
-    /// This slice supports a single root leaf and global index page; existing
-    /// child descriptors and all directory leaves are preserved.
+    /// Replaces one global index page, preserving the logical order of all
+    /// other pages, existing child descriptors and every directory leaf.
     pub fn write_streaming_path(
         &mut self,
         id: NonZeroU64,

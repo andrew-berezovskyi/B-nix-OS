@@ -1,4 +1,4 @@
-//! Bounded copy-on-write writes to an existing regular file with a single-page global index.
+//! Bounded copy-on-write writes to an existing regular file, replacing one global-index page.
 
 use bnix_gpt::{Geometry, block::BlockDevice};
 use core::num::{NonZeroU32, NonZeroU64};
@@ -565,9 +565,10 @@ fn prepare<'a, D: WritableBlockDevice>(
     if !directory.searchable(request.credentials) {
         return Err(Error::Denied);
     }
-    let leaf = single_block(root.directory_extents()).ok_or(Error::Layout)?;
-    let index = single_block(root.index_extents()).ok_or(Error::Layout)?;
+    let legacy_leaf = single_block(root.directory_extents());
+    let legacy_index = single_block(root.index_extents());
     if target.authorized.is_none() {
+        let leaf = legacy_leaf.ok_or(Error::Layout)?;
         read_sector(device, geometry, leaf, leaf_sector)?;
         let entries = Directory::parse(leaf_sector).map_err(Error::Directory)?;
         if entries.owner() != directory.inode {
@@ -581,9 +582,30 @@ fn prepare<'a, D: WritableBlockDevice>(
             return Err(Error::NotFile);
         }
     }
-    read_sector(device, geometry, index, index_sector)?;
-    let old_index = Index::parse(geometry, index, index_sector).map_err(Error::Index)?;
-    let location = old_index.lookup(request.inode).ok_or(Error::Layout)?;
+    let (index, location) = if let Some(index) = legacy_index {
+        read_sector(device, geometry, index, index_sector)?;
+        let old_index = Index::parse(geometry, index, index_sector).map_err(Error::Index)?;
+        (index, old_index.lookup(request.inode).ok_or(Error::Layout)?)
+    } else {
+        let mut remaining = inventory_budget;
+        let mut selected = None;
+        for lba in root
+            .index_extents()
+            .flat_map(|extent| extent.start..extent.end)
+        {
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or(Error::Inventory(inventory::Error::Budget))?;
+            read_sector(device, geometry, lba, index_sector)?;
+            let page = Index::parse(geometry, lba, index_sector).map_err(Error::Index)?;
+            if let Some(location) = page.lookup(request.inode)
+                && selected.replace((lba, location)).is_some()
+            {
+                return Err(Error::Layout);
+            }
+        }
+        selected.ok_or(Error::Layout)?
+    };
     read_sector(device, geometry, location, inode_sector)?;
     let old_inode = Inode::parse(geometry, location, inode_sector).map_err(Error::Inode)?;
     let metadata = old_inode.metadata();
@@ -694,15 +716,35 @@ fn prepare<'a, D: WritableBlockDevice>(
         new_index,
     )
     .map_err(Error::Index)?;
-    volume::encode(
-        geometry,
-        placement.root_lba,
-        directory,
-        &[one_block(leaf)],
-        &[one_block(placement.index_lba)],
-        root_sector,
-    )
-    .map_err(Error::Root)?;
+    if let (Some(leaf), Some(_)) = (legacy_leaf, legacy_index) {
+        volume::encode(
+            geometry,
+            placement.root_lba,
+            directory,
+            &[one_block(leaf)],
+            &[one_block(placement.index_lba)],
+            root_sector,
+        )
+        .map_err(Error::Root)?;
+    } else {
+        // Inventory scans used the old root scratch for both generations.
+        // Re-read the exact selected descriptor before deriving the new one.
+        read_sector(device, geometry, checkpoint.root_lba, leaf_sector)?;
+        if root_checksum(leaf_sector) != checkpoint.root_checksum {
+            return Err(Error::RootChecksum);
+        }
+        let old_root =
+            Root::parse(geometry, checkpoint.root_lba, leaf_sector).map_err(Error::Root)?;
+        old_root
+            .encode_replaced_index_page(
+                geometry,
+                placement.root_lba,
+                index,
+                placement.index_lba,
+                root_sector,
+            )
+            .map_err(Error::Root)?;
+    }
     read_sector(device, geometry, location, inode_sector)?;
     let old_inode = Inode::parse(geometry, location, inode_sector).map_err(Error::Inode)?;
     if old_inode.metadata() != metadata || old_inode.checksum() != old_checksum {

@@ -123,3 +123,87 @@ fn valid_checksums_do_not_authorize_bad_block_pointers() {
     output[end..end + CHECKSUM].copy_from_slice(&checksum.to_le_bytes());
     assert_eq!(Root::parse(geometry, 5, &output).err(), Some(Error::Extent));
 }
+
+#[test]
+fn relocate_one_index_page_preserves_logical_extent_order_and_capacity() {
+    let geometry = Geometry::new(512, 200).unwrap();
+    let mut old = [0; 512];
+    let mut output = [0x29; 512];
+    let leaves = [Extent { start: 81, end: 82 }, Extent { start: 8, end: 10 }];
+    let indexes = [Extent { start: 30, end: 33 }, Extent { start: 20, end: 21 }];
+    encode(geometry, 5, DIRECTORY, &leaves, &indexes, &mut old).unwrap();
+    let root = Root::parse(geometry, 5, &old).unwrap();
+    for (page, expected) in [
+        (
+            30,
+            [
+                Extent { start: 12, end: 13 },
+                Extent { start: 31, end: 33 },
+                indexes[1],
+                Extent { start: 0, end: 0 },
+            ],
+        ),
+        (
+            31,
+            [
+                Extent { start: 30, end: 31 },
+                Extent { start: 12, end: 13 },
+                Extent { start: 32, end: 33 },
+                indexes[1],
+            ],
+        ),
+        (
+            32,
+            [
+                Extent { start: 30, end: 32 },
+                Extent { start: 12, end: 13 },
+                indexes[1],
+                Extent { start: 0, end: 0 },
+            ],
+        ),
+    ] {
+        root.encode_replaced_index_page(geometry, 6, page, 12, &mut output)
+            .unwrap();
+        let relocated = Root::parse(geometry, 6, &output).unwrap();
+        assert_eq!(relocated.directory, DIRECTORY);
+        assert!(relocated.directory_extents().eq(leaves));
+        assert!(
+            relocated
+                .index_extents()
+                .eq(expected.into_iter().filter(|extent| extent.start != 0))
+        );
+    }
+    output.fill(0x29);
+    for (old_page, new_page) in [(29, 12), (31, 20), (31, 8), (31, 6), (31, u64::MAX)] {
+        assert_eq!(
+            root.encode_replaced_index_page(geometry, 6, old_page, new_page, &mut output),
+            Err(Error::Extent)
+        );
+        assert_eq!(output, [0x29; 512]);
+    }
+
+    // All record slots are occupied. Splitting an interior page may require
+    // two extra descriptors; refuse before changing the caller's output.
+    let leaves = core::array::from_fn::<_, 27, _>(|i| Extent {
+        start: 10 + i as u64 * 2,
+        end: 11 + i as u64 * 2,
+    });
+    encode(
+        geometry,
+        5,
+        DIRECTORY,
+        &leaves,
+        &[Extent {
+            start: 100,
+            end: 103,
+        }],
+        &mut old,
+    )
+    .unwrap();
+    let root = Root::parse(geometry, 5, &old).unwrap();
+    assert_eq!(
+        root.encode_replaced_index_page(geometry, 6, 101, 120, &mut output),
+        Err(Error::Full)
+    );
+    assert_eq!(output, [0x29; 512]);
+}

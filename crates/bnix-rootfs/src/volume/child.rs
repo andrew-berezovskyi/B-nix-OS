@@ -34,7 +34,7 @@ pub fn encode(
     if leaves.len() > (sector.len() - HEADER - CHECKSUM) / RECORD {
         return Err(Error::Full);
     }
-    validate_extents(geometry, lba, leaves.len(), |index| leaves[index])?;
+    validate_extents(geometry, lba, leaves.iter().copied())?;
 
     let directory = metadata.directory;
     sector.fill(0);
@@ -97,9 +97,11 @@ impl<'sector> Child<'sector> {
         };
         validate_metadata(metadata)?;
         let leaves = &sector[HEADER..end];
-        validate_extents(geometry, lba, count, |index| {
-            decode_extent(&leaves[index * RECORD..(index + 1) * RECORD])
-        })?;
+        validate_extents(
+            geometry,
+            lba,
+            leaves.chunks_exact(RECORD).map(decode_extent),
+        )?;
         Ok(Self { metadata, leaves })
     }
 

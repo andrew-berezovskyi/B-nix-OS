@@ -2829,6 +2829,353 @@ fn read_nested<D: WritableBlockDevice>(
     )
 }
 
+fn multipage_nested_disk() -> Disk {
+    let mut disk = nested_write_disk();
+    let geometry = disk.geometry();
+    let original_root = volume::Root::parse(geometry, 3, &disk.sectors[3])
+        .unwrap()
+        .directory;
+    for (lba, entry) in [
+        (
+            4,
+            Entry {
+                inode: id(2),
+                kind: Kind::Directory,
+                name: "docs",
+            },
+        ),
+        (
+            18,
+            Entry {
+                inode: id(5),
+                kind: Kind::File,
+                name: "sibling",
+            },
+        ),
+    ] {
+        directory::encode(id(1), &[entry], &mut disk.sectors[lba]).unwrap();
+    }
+    for (lba, entries) in [
+        (
+            15,
+            &[
+                inode_index::Entry {
+                    inode: id(2),
+                    metadata_lba: 6,
+                },
+                inode_index::Entry {
+                    inode: id(3),
+                    metadata_lba: 8,
+                },
+            ][..],
+        ),
+        (
+            16,
+            &[inode_index::Entry {
+                inode: id(4),
+                metadata_lba: 10,
+            }],
+        ),
+        (
+            17,
+            &[inode_index::Entry {
+                inode: id(5),
+                metadata_lba: 13,
+            }],
+        ),
+    ] {
+        inode_index::encode(geometry, lba as u64, entries, &mut disk.sectors[lba]).unwrap();
+    }
+    for (slot, lba) in [(0, 2), (1, 3)] {
+        volume::encode(
+            geometry,
+            lba,
+            original_root,
+            &[extent(4, 5), extent(18, 19)],
+            &[extent(15, 18)],
+            &mut disk.sectors[lba as usize],
+        )
+        .unwrap();
+        Checkpoint {
+            volume: VOLUME,
+            generation: id(7 + slot as u64),
+            root_lba: lba,
+            root_checksum: root_checksum(&disk.sectors[lba as usize]),
+        }
+        .encode(geometry, &mut disk.sectors[slot])
+        .unwrap();
+    }
+    disk
+}
+
+fn multipage_lookup(lookup: &mut Lookup) -> LookupScratch<'_> {
+    let mut scratch = lookup.scratch();
+    scratch.limits.directory_blocks = NonZeroU32::new(4).unwrap();
+    scratch.limits.index_blocks = NonZeroU32::new(3).unwrap();
+    scratch
+}
+
+fn multipage_stream_write(
+    owner: &mut Owner<'_>,
+    descriptor: usize,
+    bytes: &[u8],
+    options: WriteOptions<'_>,
+) -> Result<usize, Error<&'static str>> {
+    owner.write_streaming_path(
+        id(1),
+        descriptor,
+        bytes,
+        multipage_lookup(&mut Lookup::new()),
+        file_write::StreamScratch {
+            nodes: &mut [inventory::Node::default(); 8],
+            jobs: &mut [inventory::DirectoryJob::default(); 2],
+            current_claims: &mut [EMPTY; 24],
+            previous_claims: &mut [EMPTY; 24],
+            root: &mut [0; WIDTH],
+            leaf: &mut [0; WIDTH],
+            index: &mut [0; WIDTH],
+            inode: &mut [0; WIDTH],
+            new_index: &mut [0; WIDTH],
+            transfer: &mut [0; WIDTH],
+            stage: &mut [0; WIDTH * 2],
+        },
+        options,
+    )
+}
+
+#[test]
+fn multipage_nested_streaming_replaces_one_index_page_and_reopens() {
+    let mut disk = multipage_nested_disk();
+    let original = disk.sectors;
+    let checkpoint;
+    {
+        let mut owner = mount(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        owner.register(id(2), GROUP).unwrap();
+        assert_eq!(
+            owner.open_path(
+                id(2),
+                NESTED_PATH,
+                Access::ReadWrite,
+                multipage_lookup(&mut Lookup::new())
+            ),
+            Err(Error::Lookup(volume_read::Error::Denied))
+        );
+        let writer = owner
+            .open_path(
+                id(1),
+                NESTED_PATH,
+                Access::ReadWrite,
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        let peer = owner
+            .open_path(
+                id(1),
+                NESTED_PATH,
+                Access::ReadOnly,
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        owner
+            .seek(
+                id(1),
+                writer,
+                Seek::Absolute(510),
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        owner
+            .seek(
+                id(1),
+                peer,
+                Seek::Absolute(507),
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        assert_eq!(
+            multipage_stream_write(
+                &mut owner,
+                writer,
+                b"nested",
+                WriteOptions {
+                    pinned: &[],
+                    inventory_budget: 8,
+                    transfer: NonZeroU32::MIN,
+                }
+            ),
+            Ok(6)
+        );
+        checkpoint = owner.checkpoint();
+        assert_eq!(checkpoint.generation, id(9));
+        assert_eq!((owner.device.writes, owner.device.flushes), (6, 2));
+        assert_eq!(owner.handle(id(1), writer).unwrap().2.cursor, 516);
+        assert_eq!(owner.handle(id(1), peer).unwrap().2.cursor, 507);
+        let root_sector = owner.device.sectors[checkpoint.root_lba as usize];
+        let root = volume::Root::parse(owner.geometry, checkpoint.root_lba, &root_sector).unwrap();
+        assert!(root.directory_extents().eq([extent(4, 5), extent(18, 19)]));
+        let mut pages = root
+            .index_extents()
+            .flat_map(|extent| extent.start..extent.end);
+        assert_eq!(pages.next(), Some(15));
+        let replacement = pages.next().unwrap();
+        assert!(!(15..18).contains(&replacement));
+        assert_eq!(pages.next(), Some(17));
+        assert_eq!(pages.next(), None);
+        let index = inode_index::Index::parse(
+            owner.geometry,
+            replacement,
+            &owner.device.sectors[replacement as usize],
+        )
+        .unwrap();
+        assert_eq!(index.entries().count(), 1);
+        assert_ne!(index.lookup(id(4)), Some(10));
+        // Old checkpoint slot zero changed, but every reachable predecessor
+        // directory, file, index page, and root remains byte-exact.
+        for lba in (1..19).filter(|&lba| lba != 5) {
+            assert_eq!(owner.device.sectors[lba], original[lba]);
+        }
+        owner.remove(id(1)).unwrap();
+        owner.remove(id(2)).unwrap();
+    }
+    let reopened = crate::recover(&mut disk, &mut [0; WIDTH]).unwrap();
+    assert_eq!(reopened.checkpoint, checkpoint);
+    assert_eq!(reopened.other.unwrap().generation, id(8));
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    let descriptor = owner
+        .open_path(
+            id(1),
+            NESTED_PATH,
+            Access::ReadOnly,
+            multipage_lookup(&mut Lookup::new()),
+        )
+        .unwrap();
+    let mut payload = [0x23; 601];
+    assert_eq!(
+        owner.read(
+            id(1),
+            descriptor,
+            &mut payload,
+            multipage_lookup(&mut Lookup::new()),
+            ReadScratch {
+                inode: &mut [0; WIDTH],
+                sector: &mut [0; WIDTH],
+                limit: NonZeroU32::MIN
+            }
+        ),
+        Ok(600)
+    );
+    assert!(payload[..600].iter().enumerate().all(|(i, &actual)| actual
+        == if (510..516).contains(&i) {
+            b"nested"[i - 510]
+        } else {
+            (i as u8).wrapping_mul(17).wrapping_add(0x42)
+        }));
+    assert_eq!(payload[600], 0x23);
+    let sibling = owner
+        .open_path(
+            id(1),
+            "sibling",
+            Access::ReadOnly,
+            multipage_lookup(&mut Lookup::new()),
+        )
+        .unwrap();
+    let mut guard = [0; 5];
+    assert_eq!(
+        owner.read(
+            id(1),
+            sibling,
+            &mut guard,
+            multipage_lookup(&mut Lookup::new()),
+            ReadScratch {
+                inode: &mut [0; WIDTH],
+                sector: &mut [0; WIDTH],
+                limit: NonZeroU32::MIN
+            }
+        ),
+        Ok(5)
+    );
+    assert_eq!(&guard, b"guard");
+}
+
+#[test]
+fn multipage_streaming_refuses_budget_full_and_uncertain_publication() {
+    for (budget, pins, fail_flush) in [
+        (2, &[][..], false),
+        (8, &[extent(5, 6), extent(19, 40)][..], false),
+        (8, &[][..], true),
+    ] {
+        let mut disk = multipage_nested_disk();
+        let original = disk.sectors;
+        disk.fail_flush = fail_flush;
+        let mut owner = mount(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        let descriptor = owner
+            .open_path(
+                id(1),
+                NESTED_PATH,
+                Access::ReadWrite,
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        owner
+            .seek(
+                id(1),
+                descriptor,
+                Seek::Absolute(510),
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        let initial = owner.checkpoint();
+        let result = multipage_stream_write(
+            &mut owner,
+            descriptor,
+            b"nested",
+            WriteOptions {
+                pinned: pins,
+                inventory_budget: budget,
+                transfer: NonZeroU32::MIN,
+            },
+        );
+        if fail_flush {
+            assert!(matches!(
+                result,
+                Err(Error::StreamWrite(file_write::StreamError::AfterStage {
+                    error: file_write::Error::Publish(crate::commit::Error::Device {
+                        phase: crate::commit::Phase::RootFlush,
+                        ..
+                    }),
+                    ..
+                }))
+            ));
+            assert!(owner.requires_recovery());
+            assert_eq!(owner.device.flushes, 1);
+            for lba in (0..19).filter(|&lba| lba != 5) {
+                assert_eq!(owner.device.sectors[lba], original[lba]);
+            }
+        } else {
+            let expected = if budget == 2 {
+                Error::Write(file_write::Error::Inventory(inventory::Error::Budget))
+            } else {
+                Error::Write(file_write::Error::Full)
+            };
+            assert_eq!(result, Err(expected));
+            assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+            assert_eq!(owner.device.sectors, original);
+        }
+        assert_eq!(owner.checkpoint(), initial);
+        assert_eq!(owner.handle(id(1), descriptor).unwrap().2.cursor, 510);
+        owner.remove(id(1)).unwrap();
+        assert_eq!(
+            crate::recover(&mut disk, &mut [0; WIDTH])
+                .unwrap()
+                .checkpoint,
+            initial
+        );
+    }
+}
+
 #[test]
 fn nested_streaming_file_publication_preserves_ancestors_sibling_and_retained_data() {
     let mut disk = nested_write_disk();
