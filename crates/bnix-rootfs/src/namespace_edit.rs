@@ -1,4 +1,4 @@
-//! Copy-on-write edits for a shallow root with single directory and index leaves.
+//! Copy-on-write root namespace edits with bounded metadata relocation.
 
 use bnix_gpt::{Geometry, block::BlockDevice};
 use core::num::NonZeroU64;
@@ -18,6 +18,7 @@ use crate::{
 
 pub(crate) mod nested;
 mod root_rename;
+mod root_unlink;
 
 #[derive(Clone, Copy)]
 pub enum Change<'a> {
@@ -174,7 +175,7 @@ pub enum Outcome {
     Unchanged,
 }
 
-/// Modify the root's single directory and index leaves. The caller owns
+/// Modify the root namespace. The caller owns
 /// exclusive device access and supplies sorted ranges pinned by open snapshots.
 /// Both existing trees must pass the bounded inventory before any write. The
 /// same call reserves, stages and publishes a new root. Creation inserts an
@@ -262,6 +263,35 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
             root_rename::Rename {
                 source: request.name,
                 destination,
+                expected_inode,
+            },
+            pinned,
+            Scratch {
+                nodes: scratch.nodes,
+                jobs: scratch.jobs,
+                current_claims: scratch.current_claims,
+                previous_claims: scratch.previous_claims,
+                root: root_sector,
+                leaf: leaf_sector,
+                index: index_sector,
+                new_leaf,
+                new_index,
+                transfer,
+            },
+            inventory_budget,
+            guard,
+        );
+    }
+    if matches!(change, Change::Unlink) && (leaf.is_none() || index.is_none()) {
+        return root_unlink::unlink(
+            device,
+            crate::publication_guard::Snapshot {
+                slot: recovered.slot,
+                current: checkpoint,
+                previous,
+            },
+            root_unlink::Target {
+                name: request.name,
                 expected_inode,
             },
             pinned,

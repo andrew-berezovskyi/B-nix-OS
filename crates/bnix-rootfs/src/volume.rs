@@ -200,37 +200,59 @@ impl<'a> Root<'a> {
         {
             return Err(Error::Extent);
         }
-        let new_end = new_page.checked_add(1).ok_or(Error::Extent)?;
-        let replacement = self.index_extents().flat_map(|extent| {
-            if (extent.start..extent.end).contains(&old_page) {
-                [
-                    (extent.start < old_page).then_some(Extent {
-                        start: extent.start,
-                        end: old_page,
-                    }),
-                    Some(Extent {
-                        start: new_page,
-                        end: new_end,
-                    }),
-                    (old_page + 1 < extent.end).then_some(Extent {
-                        start: old_page + 1,
-                        end: extent.end,
-                    }),
-                ]
-            } else {
-                [Some(extent), None, None]
-            }
-            .into_iter()
-            .flatten()
-        });
+        new_page.checked_add(1).ok_or(Error::Extent)?;
+        let replacement = PageReplacement { old_page, new_page };
+        let relocated = self
+            .index_extents()
+            .flat_map(|extent| split_page(extent, replacement).into_iter().flatten());
         encode_extents(
             geometry,
             root_lba,
             self.directory,
             self.directory_extents(),
-            replacement,
+            relocated,
             output,
         )
+    }
+
+    /// Relocate one directory leaf and one global index page without changing
+    /// the order or ownership of any other metadata extent. Both newly allocated
+    /// pages must remain outside the retained inventories.
+    pub(crate) fn encode_replaced_namespace_pages(
+        &self,
+        geometry: Geometry,
+        root_lba: u64,
+        directory: PageReplacement,
+        index: PageReplacement,
+        output: &mut [u8],
+    ) -> Result<(), Error> {
+        if directory.new_page == index.new_page
+            || !self
+                .directory_extents()
+                .any(|extent| (extent.start..extent.end).contains(&directory.old_page))
+            || !self
+                .index_extents()
+                .any(|extent| (extent.start..extent.end).contains(&index.old_page))
+        {
+            return Err(Error::Extent);
+        }
+        for replacement in [directory, index] {
+            if replacement.new_page.checked_add(1).is_none()
+                || self
+                    .directory_extents()
+                    .chain(self.index_extents())
+                    .any(|extent| (extent.start..extent.end).contains(&replacement.new_page))
+            {
+                return Err(Error::Extent);
+            }
+        }
+        let leaves = self
+            .directory_extents()
+            .flat_map(|extent| split_page(extent, directory).into_iter().flatten());
+        let indices = self
+            .index_extents()
+            .flat_map(|extent| split_page(extent, index).into_iter().flatten());
+        encode_extents(geometry, root_lba, self.directory, leaves, indices, output)
     }
 
     /// Relocate one or two directory pages while keeping every other page,
@@ -308,6 +330,29 @@ impl<'a> Root<'a> {
             output,
         )
     }
+}
+
+// The caller validates the replacement page's non-overflowing end and the
+// original descriptor extents. Preserve prefix/suffix logical ordering.
+fn split_page(extent: Extent, replacement: PageReplacement) -> [Option<Extent>; 3] {
+    let PageReplacement { old_page, new_page } = replacement;
+    if !(extent.start..extent.end).contains(&old_page) {
+        return [Some(extent), None, None];
+    }
+    [
+        (extent.start < old_page).then_some(Extent {
+            start: extent.start,
+            end: old_page,
+        }),
+        Some(Extent {
+            start: new_page,
+            end: new_page + 1,
+        }),
+        (old_page + 1 < extent.end).then_some(Extent {
+            start: old_page + 1,
+            end: extent.end,
+        }),
+    ]
 }
 
 fn read_u64(bytes: &[u8]) -> u64 {
