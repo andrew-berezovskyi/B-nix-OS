@@ -180,3 +180,34 @@ Source review confirms current scheduler PID ownership, captured canonical names
 The old initramfs VFS profile passed both CPU models with QEMU exit 33, exact 16 file returns, isolated descriptors and restored frames. All eight ordinary production profiles (qemu64 and max, 1/2/4/8 vCPUs each) passed the live serial verdict and were stopped by the host. No persistent probe marker appeared in the ordinary logs. The normal ISO SHA-256 is `e536907206d59a694c47ed63a67d9a2b8374e0573fa538e5259c9ca5d28a0a9d`.
 
 Durable evidence is in the independent Windows QA worktree `target/qa/7e415e2-evidence/` (command results, per-guest serial logs, ISO and media hashes). The tested source archive is retained alongside it.
+
+## Published mutable-file interruption matrices
+
+Independent QA tested published `711e37dce558835f5f0ec78534c0bed177372ac2` from a fresh WSL2 Git archive (SHA-256 `a92a0eb050ea408f7d94e961d52e6958d5f5ed70eab800e469426258fea98561`) with pinned Rust 1.88.0, QEMU 8.2.2 and Python 3.12.3. The root and both SDK workspace lock checks in `bash tools/qa/check-lock.sh` and `cargo xtask doctor` exited zero.
+
+For each of `replacement` and `create`, the command `python3 tools/qa/virtio_file_crash.py --profile PROFILE --prepare-dir NEW_MEDIA` passed. The replacement preparation ran three healthy guests (commit, reopen, full). The creation preparation ran six healthy guests (rename, unlink and create, each commit and reopen). All nine ended with QEMU status 33. The independently constructed version-one publication matched each complete healthy final regular-file image.
+
+The command `python3 tools/qa/virtio_file_crash.py --profile PROFILE --commit-iso NEW_MEDIA/commit.iso --reopen-iso NEW_MEDIA/reopen.iso --initial NEW_MEDIA/initial.raw --published NEW_MEDIA/published.raw --run-dir NEW_MATRIX` then passed for both profiles. All 30 interrupted guests returned status 35 with the exact native operation phase and request I/O error. All 30 separately launched read-only recovery guests returned status 33, verified the selected snapshot and file contents, issued no mutation and produced the exact expected durable image. Every NBD process exited zero. Each whole input image and both captured ISOs retained their SHA-256 before and after the corresponding matrix.
+
+| Profile | Cases | Generation 12, original | Generation 12, staged LBAs | Generation 13, published LBAs |
+| --- | --- | --- | --- | --- |
+| Replacement | 16 | 11 | 4 (78 through 82) | 1 (64, 78 through 82) |
+| Empty-file creation | 14 | 9 | 4 (78 through 81) | 1 (64, 78 through 81) |
+
+Replacement first retains the staged allocations after flush request 6. Empty-file creation first retains its staged allocations after flush request 5. Only the cut after the last flush selects generation 13. The previous snapshot remains readable throughout. No unexpected failures occurred. These are actual guest operations against fresh regular-file virtual media through a deterministic staged NBD model. Native production mounting and physical power-loss qualification remain open.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Common pristine image | `084f456c1b64e466ca2fea39c20dbb8789f928e71477b91fcc6c6d2c1cb7faa8` |
+| Replacement commit ISO | `8c63f93246a39e5945e61722790aa891d125d890f266ec46a385b3b98a2d6a6c` |
+| Replacement reopen ISO | `9ef62825d434d8afa31c1e9dfc6be48db413094dfe9a133333f97c17e1d0603d` |
+| Replacement published image | `2c8fa49f8927224fd1b2c84a375f4d286e41db5a901e1af1a99cc11fa69dc574` |
+| Replacement matrix log | `55dd27b2babef27d958f2f4d3324847036a53cb38a22d3d6804fba05be70cc2e` |
+| Replacement transcript tar | `98def21b76550dd7cea2708318c4ad71f390bd012e0a4e301da9613ef584f466` |
+| Creation commit ISO | `9127d0d05469007ba5ee88432896c6488cdd3e22b8ef3cbfbc3a999a4ada8a60` |
+| Creation reopen ISO | `af8014c497cf0cff85a40e8f954fc338c12baeac3df99f294af2621edbcda20a` |
+| Creation published image | `3691ccfe7e261a88394e614d380aa2ce5df5c9c8ebff0217141319c772ee0f28` |
+| Creation matrix log | `94a0e9fab1808424f22b0736dc21f19e29a8c1dc3300f2e8a28c3690d80e82aa` |
+| Creation transcript tar | `938e2a93115182d22b85000670e69e87c1e714059f52093594141c1d284bf5b4` |
+
+The Windows QA worktree `target/qa/711e37d-evidence/` contains all command statuses, media manifests before and after replay, healthy preparation logs and both full transcript archives. The source archive remains in `target/qa/711e37d.tar`. The experiment did not change shared code, guest deadlines, the strict verdict or any host disk settings.
