@@ -1,4 +1,4 @@
-//! Bounded root file creation and unlink with one leaf and one index relocation.
+//! Bounded root file creation and unlink with selected metadata relocation.
 
 use super::*;
 use crate::{publication_guard::Snapshot, volume::PageReplacement};
@@ -18,6 +18,12 @@ impl Operation {
 struct LeafSelection {
     page: u64,
     existing: Option<(NonZeroU64, Kind)>,
+}
+
+#[derive(Clone, Copy)]
+struct IndexSelection {
+    page: u64,
+    full: bool,
 }
 
 /// The caller already validated the complete current checkpoint and permission
@@ -80,7 +86,7 @@ pub(super) fn apply<D: WritableBlockDevice>(
     if snapshot.current.generation.get() == u64::MAX {
         return Err(Error::Publish(commit::Error::GenerationExhausted));
     }
-    let index_page = select_index(
+    let index_selection = select_index(
         device,
         &root,
         inode,
@@ -89,7 +95,14 @@ pub(super) fn apply<D: WritableBlockDevice>(
         &mut remaining,
     )?;
 
-    let mut scan = |selected, peer, claims| {
+    let split = creating && index_selection.full;
+    let index_pages = 1 + u64::from(split);
+    // Growth adds exactly one metadata page to the selected tree. Reserve
+    // that page in the caller's traversal budget before any writes.
+    let selected_budget = inventory_budget
+        .checked_sub(u32::from(split))
+        .ok_or(Error::Inventory(inventory::Error::Budget))?;
+    let mut scan = |selected, peer, claims, budget| {
         inventory::scan_requiring_unused(
             device,
             selected,
@@ -102,7 +115,7 @@ pub(super) fn apply<D: WritableBlockDevice>(
                 leaf: scratch.leaf,
                 inode: scratch.index,
             },
-            inventory_budget,
+            budget,
             creating.then_some(inode),
         )
         .map(|summary| summary.extent_count)
@@ -111,11 +124,21 @@ pub(super) fn apply<D: WritableBlockDevice>(
             other => Error::Inventory(other),
         })
     };
-    let current_count = scan(snapshot.current, snapshot.previous, scratch.current_claims)?;
-    let previous_count = scan(snapshot.previous, snapshot.current, scratch.previous_claims)?;
+    let current_count = scan(
+        snapshot.current,
+        snapshot.previous,
+        scratch.current_claims,
+        selected_budget,
+    )?;
+    let previous_count = scan(
+        snapshot.previous,
+        snapshot.current,
+        scratch.previous_claims,
+        inventory_budget,
+    )?;
     let allocated = space::find_free(
         geometry,
-        NonZeroU64::new(3 + u64::from(creating)).unwrap(),
+        NonZeroU64::new(2 + index_pages + u64::from(creating)).unwrap(),
         &scratch.current_claims[..current_count],
         &scratch.previous_claims[..previous_count],
         pinned,
@@ -129,11 +152,11 @@ pub(super) fn apply<D: WritableBlockDevice>(
         new_page: allocated.start,
     };
     let index = PageReplacement {
-        old_page: index_page,
+        old_page: index_selection.page,
         new_page: allocated.start + 1,
     };
     let root_lba = allocated.end - 1;
-    let inode_lba = allocated.start + 2;
+    let inode_lba = allocated.start + 1 + index_pages;
 
     read(device, leaf.old_page, scratch.leaf)?;
     let directory = Directory::parse(scratch.leaf).map_err(Error::Directory)?;
@@ -181,7 +204,7 @@ pub(super) fn apply<D: WritableBlockDevice>(
     read(device, index.old_page, scratch.index)?;
     let old_index = Index::parse(geometry, index.old_page, scratch.index).map_err(Error::Index)?;
     if creating {
-        if old_index.lookup(inode).is_some() {
+        if old_index.lookup(inode).is_some() || old_index.is_full(geometry) != split {
             return Err(Error::Stale);
         }
         let entry = inode_index::Entry {
@@ -190,12 +213,28 @@ pub(super) fn apply<D: WritableBlockDevice>(
         };
         let earlier = old_index.entries().take_while(|value| value.inode < inode);
         let later = old_index.entries().skip_while(|value| value.inode < inode);
-        inode_index::encode_entries(
-            geometry,
-            index.new_page,
-            earlier.chain(core::iter::once(entry)).chain(later),
-            scratch.new_index,
-        )
+        let entries = earlier.chain(core::iter::once(entry)).chain(later);
+        if split {
+            // Fixed-width records allow a deterministic balanced split. At
+            // 512 bytes the original 29 records plus one become 15+15.
+            let midpoint = old_index.entries().len().div_ceil(2);
+            inode_index::encode_entries(
+                geometry,
+                index.new_page,
+                entries.clone().take(midpoint),
+                scratch.new_index,
+            )
+            .and_then(|()| {
+                inode_index::encode_entries(
+                    geometry,
+                    index.new_page + 1,
+                    entries.skip(midpoint),
+                    scratch.transfer,
+                )
+            })
+        } else {
+            inode_index::encode_entries(geometry, index.new_page, entries, scratch.new_index)
+        }
     } else {
         if old_index.lookup(inode).is_none() {
             return Err(Error::Stale);
@@ -225,17 +264,17 @@ pub(super) fn apply<D: WritableBlockDevice>(
         .map_err(Error::Inode)?;
     }
 
-    read(device, snapshot.current.root_lba, scratch.transfer)?;
-    if root_checksum(scratch.transfer) != snapshot.current.root_checksum {
+    read(device, snapshot.current.root_lba, scratch.leaf)?;
+    if root_checksum(scratch.leaf) != snapshot.current.root_checksum {
         return Err(Error::RootChecksum);
     }
     let old_root =
-        Root::parse(geometry, snapshot.current.root_lba, scratch.transfer).map_err(Error::Root)?;
+        Root::parse(geometry, snapshot.current.root_lba, scratch.leaf).map_err(Error::Root)?;
     old_root
-        .encode_replaced_namespace_pages(geometry, root_lba, leaf, index, scratch.root)
+        .encode_replaced_namespace_pages(geometry, root_lba, leaf, index, index_pages, scratch.root)
         .map_err(Error::Root)?;
 
-    let observed = recover(device, scratch.transfer).map_err(Error::Recovery)?;
+    let observed = recover(device, scratch.leaf).map_err(Error::Recovery)?;
     if device.geometry() != geometry {
         return Err(Error::Geometry);
     }
@@ -250,7 +289,10 @@ pub(super) fn apply<D: WritableBlockDevice>(
     }
     stage(device, geometry, leaf.new_page, scratch.new_leaf)?;
     stage(device, geometry, index.new_page, scratch.new_index)?;
-    commit::publish(device, root_lba, scratch.root, scratch.transfer)
+    if split {
+        stage(device, geometry, index.new_page + 1, scratch.transfer)?;
+    }
+    commit::publish(device, root_lba, scratch.root, scratch.leaf)
         .map(Outcome::Committed)
         .map_err(Error::Publish)
 }
@@ -324,7 +366,7 @@ fn select_index<D: BlockDevice>(
     creating: bool,
     scratch: &mut [u8],
     remaining: &mut u32,
-) -> Result<u64, Error<D::Error>> {
+) -> Result<IndexSelection, Error<D::Error>> {
     let geometry = device.geometry();
     let mut previous = None;
     let mut found = None;
@@ -339,17 +381,21 @@ fn select_index<D: BlockDevice>(
             .ok_or(Error::Inventory(inventory::Error::Budget))?;
         read(device, page, scratch)?;
         let index = Index::parse(geometry, page, scratch).map_err(Error::Index)?;
-        last_page = Some(page);
+        let selection = IndexSelection {
+            page,
+            full: index.is_full(geometry),
+        };
+        last_page = Some(selection);
         for entry in index.entries() {
             if Some(entry.inode) <= previous || entry.inode == root.directory.inode {
                 return Err(Error::Inventory(inventory::Error::IndexOrder));
             }
             previous = Some(entry.inode);
             if entry.inode == inode {
-                found = Some(page);
+                found = Some(selection);
             }
             if entry.inode > inode && insertion.is_none() {
-                insertion = Some(page);
+                insertion = Some(selection);
             }
         }
     }
@@ -362,3 +408,6 @@ fn select_index<D: BlockDevice>(
         found.ok_or(Error::Layout)
     }
 }
+
+#[cfg(test)]
+mod scale_tests;
