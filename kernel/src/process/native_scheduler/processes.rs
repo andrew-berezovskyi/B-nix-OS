@@ -351,12 +351,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let can_read_console = self.console.may_read(id);
         #[cfg(feature = "vm-test")]
         let can_read_console = false;
-        let result = run_scheduled_with_console(
-            &task.space,
-            &mut task.continuation,
-            can_read_console,
-            external.is_some(),
-        );
+        let result = task.run_with_console(can_read_console, external.is_some());
         assert_eq!(paging::root(), root);
         assert!(paging::interrupts_disabled());
         match result {
@@ -590,7 +585,6 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             .as_mut()
             .unwrap()
             .task
-            .continuation
             .set_syscall_result(result);
     }
 
