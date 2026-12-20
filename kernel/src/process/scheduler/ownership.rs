@@ -91,6 +91,11 @@ impl Run {
     pub(crate) fn thread(&self) -> ThreadId {
         self.id
     }
+
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 /// Exact lifetime of one suspended running context. Copies may be retained

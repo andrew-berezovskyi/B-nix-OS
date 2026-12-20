@@ -1,6 +1,6 @@
 //! Static ELF frame reservations indexed by the canonical ordinary live
 //! process slot. A Task owns the actual frames; this ledger records the exact
-//! associated resource lifetime and accounting while the slot is live.
+//! associated resource lifetime, accounting and executing CPU pin.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Error {
@@ -10,6 +10,8 @@ pub(super) enum Error {
     Duplicate,
     Missing,
     Mismatch,
+    Pinned,
+    StalePin,
     Overflow,
     Underflow,
     Inconsistent,
@@ -32,13 +34,35 @@ impl<Identity> Reservation<Identity> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Execution<Cpu> {
+    cpu: Cpu,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Entry<Identity, Cpu> {
+    reservation: Reservation<Identity>,
+    last_generation: u64,
+    executing: Option<Execution<Cpu>>,
+}
+
+/// A resource pin accompanies an existing canonical Run. It cannot dispatch
+/// a task, grant mapping access or release the local CR3 activation scope.
+#[must_use]
+pub(super) struct ExecutionPin<Identity, Cpu> {
+    slot: usize,
+    root: Reservation<Identity>,
+    execution: Execution<Cpu>,
+}
+
 #[derive(Debug, Eq, PartialEq)]
-pub(super) struct RootLedger<Identity, const N: usize> {
-    entries: [Option<Reservation<Identity>>; N],
+pub(super) struct RootLedger<Identity, Cpu, const N: usize> {
+    entries: [Option<Entry<Identity, Cpu>>; N],
     frames: usize,
 }
 
-impl<Identity: Copy + Eq, const N: usize> RootLedger<Identity, N> {
+impl<Identity: Copy + Eq, Cpu: Copy + Eq, const N: usize> RootLedger<Identity, Cpu, N> {
     pub(super) const fn new() -> Self {
         Self {
             entries: [None; N],
@@ -53,12 +77,10 @@ impl<Identity: Copy + Eq, const N: usize> RootLedger<Identity, N> {
         if self.entries.get(slot).ok_or(Error::InvalidSlot)?.is_some() {
             return Err(Error::Occupied);
         }
-        if self
-            .entries
-            .iter()
-            .flatten()
-            .any(|entry| entry.identity == root.identity || entry.physical == root.physical)
-        {
+        if self.entries.iter().flatten().any(|entry| {
+            entry.reservation.identity == root.identity
+                || entry.reservation.physical == root.physical
+        }) {
             return Err(Error::Duplicate);
         }
         self.frames.checked_add(root.frames).ok_or(Error::Overflow)
@@ -80,7 +102,11 @@ impl<Identity: Copy + Eq, const N: usize> RootLedger<Identity, N> {
         root: Reservation<Identity>,
     ) -> Result<(), Error> {
         let total = self.admission_total(slot, root)?;
-        self.entries[slot] = Some(root);
+        self.entries[slot] = Some(Entry {
+            reservation: root,
+            last_generation: 0,
+            executing: None,
+        });
         self.frames = total;
         Ok(())
     }
@@ -91,14 +117,67 @@ impl<Identity: Copy + Eq, const N: usize> RootLedger<Identity, N> {
             .get(slot)
             .ok_or(Error::InvalidSlot)?
             .ok_or(Error::Missing)?;
-        if existing != root {
+        if existing.reservation != root {
             return Err(Error::Mismatch);
         }
         Ok(())
     }
 
+    /// Only the existing scheduler's exact Run and verified CPU may acquire
+    /// this pin. All identity and generation checks precede mutation.
+    pub(super) fn pin(
+        &mut self,
+        slot: usize,
+        root: Reservation<Identity>,
+        cpu: Cpu,
+        generation: u64,
+    ) -> Result<ExecutionPin<Identity, Cpu>, Error> {
+        self.verify(slot, root)?;
+        let entry = self.entries[slot].as_ref().unwrap();
+        if entry.executing.is_some()
+            || self.entries.iter().flatten().any(|entry| {
+                entry
+                    .executing
+                    .is_some_and(|execution| execution.cpu == cpu)
+            })
+        {
+            return Err(Error::Pinned);
+        }
+        if generation <= entry.last_generation {
+            return Err(Error::StalePin);
+        }
+        let execution = Execution { cpu, generation };
+        let entry = self.entries[slot].as_mut().unwrap();
+        entry.last_generation = generation;
+        entry.executing = Some(execution);
+        Ok(ExecutionPin {
+            slot,
+            root,
+            execution,
+        })
+    }
+
+    /// The caller must have verified the same hardware CPU and inactive local
+    /// address-space scope after the actual user continuation returns.
+    pub(super) fn unpin(
+        &mut self,
+        pin: ExecutionPin<Identity, Cpu>,
+        cpu: Cpu,
+    ) -> Result<(), Error> {
+        self.verify(pin.slot, pin.root)?;
+        let entry = self.entries[pin.slot].as_mut().unwrap();
+        if pin.execution.cpu != cpu || entry.executing != Some(pin.execution) {
+            return Err(Error::StalePin);
+        }
+        entry.executing = None;
+        Ok(())
+    }
+
     fn retirement_total(&self, slot: usize, root: Reservation<Identity>) -> Result<usize, Error> {
         self.verify(slot, root)?;
+        if self.entries[slot].as_ref().unwrap().executing.is_some() {
+            return Err(Error::Pinned);
+        }
         let frames = self
             .frames
             .checked_sub(root.frames)
@@ -150,7 +229,7 @@ mod tests {
 
     #[test]
     fn admitted_roots_account_exact_retirement_without_global_availability() {
-        let mut ledger = RootLedger::<_, 3>::new();
+        let mut ledger = RootLedger::<_, usize, 3>::new();
         let init = root(0x1000, 1, 12);
         let peer = root(0x2000, 2, 9);
         ledger.validate_admission(0, init).unwrap();
@@ -172,7 +251,7 @@ mod tests {
 
     #[test]
     fn invalid_slots_duplicates_and_retirement_mismatch_leave_state_unchanged() {
-        let mut ledger = RootLedger::<_, 2>::new();
+        let mut ledger = RootLedger::<_, usize, 2>::new();
         let init = root(0x1000, 1, 7);
         let peer = root(0x2000, 2, 4);
         assert_eq!(
@@ -215,8 +294,97 @@ mod tests {
     }
 
     #[test]
+    fn execution_pin_rejects_duplicate_cpu_slot_and_retirement_until_exact_release() {
+        let mut ledger = RootLedger::<_, usize, 2>::new();
+        let first = root(0x1000, 1, 7);
+        let second = root(0x2000, 2, 4);
+        ledger.register(0, first).unwrap();
+        ledger.register(1, second).unwrap();
+        let current = ledger.pin(0, first, 0, 8).unwrap();
+        assert!(matches!(ledger.pin(0, first, 1, 9), Err(Error::Pinned)));
+        assert!(matches!(ledger.pin(1, second, 0, 9), Err(Error::Pinned)));
+        assert!(matches!(ledger.pin(1, first, 1, 9), Err(Error::Mismatch)));
+        assert_eq!(ledger.validate_retirement(0, first), Err(Error::Pinned));
+        assert_eq!(ledger.retire(0, first), Err(Error::Pinned));
+        assert_eq!(ledger.frames, 11);
+        let stale = ExecutionPin {
+            slot: 0,
+            root: first,
+            execution: Execution {
+                cpu: 0,
+                generation: 7,
+            },
+        };
+        assert_eq!(ledger.unpin(stale, 0), Err(Error::StalePin));
+        let foreign = ExecutionPin {
+            slot: 0,
+            root: first,
+            execution: Execution {
+                cpu: 0,
+                generation: 8,
+            },
+        };
+        assert_eq!(ledger.unpin(foreign, 1), Err(Error::StalePin));
+        assert_eq!(ledger.retire(0, first), Err(Error::Pinned));
+        let other = ledger.pin(1, second, 1, 9).unwrap();
+        ledger.unpin(other, 1).unwrap();
+        ledger.unpin(current, 0).unwrap();
+        assert!(matches!(ledger.pin(0, first, 0, 8), Err(Error::StalePin)));
+        assert!(matches!(ledger.pin(0, first, 0, 0), Err(Error::StalePin)));
+        let later = ledger.pin(0, first, 0, 10).unwrap();
+        let old = ExecutionPin {
+            slot: 0,
+            root: first,
+            execution: Execution {
+                cpu: 0,
+                generation: 8,
+            },
+        };
+        assert_eq!(ledger.unpin(old, 0), Err(Error::StalePin));
+        ledger.unpin(later, 0).unwrap();
+        ledger.retire(0, first).unwrap();
+        ledger.retire(1, second).unwrap();
+        assert!(ledger.is_empty());
+    }
+
+    #[test]
+    fn execution_pin_cannot_revive_a_retired_root_or_final_generation() {
+        let mut ledger = RootLedger::<_, usize, 1>::new();
+        let old = root(0x1000, 1, 7);
+        ledger.register(0, old).unwrap();
+        let final_pin = ledger.pin(0, old, 0, u64::MAX).unwrap();
+        ledger.unpin(final_pin, 0).unwrap();
+        assert!(matches!(
+            ledger.pin(0, old, 0, u64::MAX),
+            Err(Error::StalePin)
+        ));
+        assert!(matches!(ledger.pin(0, old, 0, 1), Err(Error::StalePin)));
+        ledger.retire(0, old).unwrap();
+        let fresh = root(0x1000, 2, 8);
+        ledger.register(0, fresh).unwrap();
+        assert!(matches!(
+            ledger.pin(0, old, 0, u64::MAX),
+            Err(Error::Mismatch)
+        ));
+        let current = ledger.pin(0, fresh, 0, 1).unwrap();
+        let stale = ExecutionPin {
+            slot: 0,
+            root: old,
+            execution: Execution {
+                cpu: 0,
+                generation: u64::MAX,
+            },
+        };
+        assert_eq!(ledger.unpin(stale, 0), Err(Error::Mismatch));
+        assert_eq!(ledger.retire(0, fresh), Err(Error::Pinned));
+        ledger.unpin(current, 0).unwrap();
+        ledger.retire(0, fresh).unwrap();
+        assert!(ledger.is_empty());
+    }
+
+    #[test]
     fn arithmetic_refusals_do_not_mutate_reservations() {
-        let mut ledger = RootLedger::<_, 2>::new();
+        let mut ledger = RootLedger::<_, usize, 2>::new();
         let full = root(0x1000, 1, usize::MAX);
         let peer = root(0x2000, 2, 1);
         ledger.register(0, full).unwrap();
