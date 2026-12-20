@@ -22,6 +22,7 @@ const EMPTY: Extent = Extent { start: 0, end: 0 };
 struct Disk {
     sectors: [[u8; WIDTH]; 40],
     reads: usize,
+    read_fault: Option<(u64, bool)>,
     writes: usize,
     flushes: usize,
     fail_flush: bool,
@@ -34,6 +35,15 @@ impl BlockDevice for Disk {
     }
     fn read_blocks(&mut self, range: Range<u64>, output: &mut [u8]) -> Result<usize, Self::Error> {
         self.reads += 1;
+        if let Some((lba, short)) = self.read_fault
+            && range.contains(&lba)
+        {
+            return if short {
+                Ok(output.len() - 1)
+            } else {
+                Err("read refused")
+            };
+        }
         assert_eq!(output.len(), (range.end - range.start) as usize * WIDTH);
         for (lba, bytes) in range.zip(output.chunks_exact_mut(WIDTH)) {
             bytes.copy_from_slice(&self.sectors[lba as usize]);
@@ -69,6 +79,7 @@ fn disk(mode: u16) -> Disk {
     let mut disk = Disk {
         sectors: [[0; WIDTH]; 40],
         reads: 0,
+        read_fault: None,
         writes: 0,
         flushes: 0,
         fail_flush: false,
@@ -449,6 +460,170 @@ fn uncertain_flush_poison_requires_recovery_but_retirement_remains_available() {
             .checkpoint,
         initial
     );
+}
+
+#[test]
+fn terminal_file_access_errors_poison_without_changing_existing_handles() {
+    use crate::{directory_read, file};
+
+    #[derive(Clone, Copy)]
+    enum Attempt {
+        Open,
+        Read,
+        SeekEnd,
+        BufferedWrite,
+    }
+
+    for (attempt, lba, short) in [
+        (Attempt::Open, 4, false),
+        (Attempt::Open, 4, true),
+        (Attempt::Read, 7, false),
+        (Attempt::Read, 7, true),
+        (Attempt::SeekEnd, 5, false),
+        (Attempt::SeekEnd, 5, true),
+        (Attempt::BufferedWrite, 7, false),
+        (Attempt::BufferedWrite, 7, true),
+    ] {
+        let mut disk = disk(0o640);
+        let original = disk.sectors;
+        let mut owner = mount(&mut disk);
+        let initial = owner.checkpoint();
+        owner.register(id(1), OWNER).unwrap();
+        owner
+            .open(id(1), "report", Access::ReadWrite, Lookup::new().scratch())
+            .unwrap();
+        owner
+            .seek(id(1), 0, Seek::Absolute(17), Lookup::new().scratch())
+            .unwrap();
+
+        // All checkpoint and root reads still succeed; only the subsequent
+        // metadata or file-data access returns a device or exact-count error.
+        owner.device.read_fault = Some((lba, short));
+        let expected = match (attempt, short) {
+            (Attempt::Open, false) => {
+                Error::Lookup(volume_read::Error::Directory(directory_read::Error::Read {
+                    lba,
+                    error: "read refused",
+                }))
+            }
+            (Attempt::Open, true) => Error::Lookup(volume_read::Error::Directory(
+                directory_read::Error::TransferLength {
+                    lba,
+                    expected: WIDTH,
+                    actual: WIDTH - 1,
+                },
+            )),
+            (Attempt::Read, false) => Error::Lookup(volume_read::Error::File(file::Error::Device(
+                "read refused",
+            ))),
+            (Attempt::Read, true) => {
+                Error::Lookup(volume_read::Error::File(file::Error::TransferLength {
+                    expected: WIDTH,
+                    actual: WIDTH - 1,
+                }))
+            }
+            (Attempt::SeekEnd, false) => Error::Lookup(volume_read::Error::Read {
+                lba,
+                error: "read refused",
+            }),
+            (Attempt::SeekEnd, true) => Error::Lookup(volume_read::Error::TransferLength {
+                lba,
+                expected: WIDTH,
+                actual: WIDTH - 1,
+            }),
+            (Attempt::BufferedWrite, false) => Error::Write(file_write::Error::OldPayload(
+                file::Error::Device("read refused"),
+            )),
+            (Attempt::BufferedWrite, true) => {
+                Error::Write(file_write::Error::OldPayload(file::Error::TransferLength {
+                    expected: WIDTH,
+                    actual: WIDTH - 1,
+                }))
+            }
+        };
+        let failure = match attempt {
+            Attempt::Open => owner
+                .open(id(1), "report", Access::ReadOnly, Lookup::new().scratch())
+                .map(|_| ()),
+            Attempt::Read => read(&mut owner, 1, 0, &mut [0; 7]).map(|_| ()),
+            Attempt::SeekEnd => owner
+                .seek(id(1), 0, Seek::End(0), Lookup::new().scratch())
+                .map(|_| ()),
+            Attempt::BufferedWrite => write(&mut owner, 1, 0, b"test", &[]).map(|_| ()),
+        };
+        assert_eq!(failure, Err(expected));
+        assert!(owner.requires_recovery());
+        assert_eq!(owner.checkpoint(), initial);
+        let (_, _, handle) = owner.handle(id(1), 0).unwrap();
+        assert_eq!(
+            (handle.name(), handle.inode, handle.access, handle.cursor),
+            ("report", id(9), Access::ReadWrite, 17)
+        );
+        assert!(matches!(
+            owner.handle(id(1), 1),
+            Err(Error::InvalidDescriptor)
+        ));
+        owner.device.read_fault = None;
+        let reads = owner.device.reads;
+        assert_eq!(
+            read(&mut owner, 1, 0, &mut [0; 1]),
+            Err(Error::RecoveryRequired)
+        );
+        assert_eq!(
+            owner.seek(id(1), 0, Seek::Current(0), Lookup::new().scratch()),
+            Err(Error::RecoveryRequired)
+        );
+        assert_eq!(
+            owner.open(id(1), "report", Access::ReadOnly, Lookup::new().scratch()),
+            Err(Error::RecoveryRequired)
+        );
+        owner.close(id(1), 0).unwrap();
+        owner.remove(id(1)).unwrap();
+        assert_eq!(
+            (
+                owner.device.reads,
+                owner.device.writes,
+                owner.device.flushes
+            ),
+            (reads, 0, 0)
+        );
+        assert_eq!(owner.device.sectors, original);
+    }
+}
+
+#[test]
+fn routine_lookup_errors_remain_retryable_on_the_writable_owner() {
+    let mut disk = disk(0o640);
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    owner.register(id(2), GROUP).unwrap();
+    assert_eq!(
+        owner.open(id(2), "report", Access::ReadWrite, Lookup::new().scratch()),
+        Err(Error::Lookup(volume_read::Error::Denied))
+    );
+    assert_eq!(
+        owner.open(id(1), "missing", Access::ReadOnly, Lookup::new().scratch()),
+        Err(Error::Lookup(volume_read::Error::Missing))
+    );
+    let mut scratch = Lookup::new();
+    let mut short = scratch.scratch();
+    short.path.inode = &mut [];
+    assert_eq!(
+        owner.open(id(1), "report", Access::ReadOnly, short),
+        Err(Error::Lookup(volume_read::Error::ScratchSize))
+    );
+    assert!(!owner.requires_recovery());
+    let descriptor = owner
+        .open(id(1), "report", Access::ReadOnly, Lookup::new().scratch())
+        .unwrap();
+    owner
+        .seek(id(1), descriptor, Seek::End(0), Lookup::new().scratch())
+        .unwrap();
+    let mut eof = [0x29];
+    assert_eq!(read(&mut owner, 1, descriptor, &mut eof), Ok(0));
+    assert_eq!(eof, [0x29]);
+    assert!(!owner.requires_recovery());
+    owner.close(id(1), descriptor).unwrap();
 }
 
 fn edit_namespace(

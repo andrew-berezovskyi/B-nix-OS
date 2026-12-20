@@ -2,7 +2,8 @@
 //!
 //! Open handles retain file identity and credentials, not a borrowed device
 //! or a stale root. Each access resolves the current durable generation.
-//! This owner refuses further I/O after an uncertain publication; closing
+//! This owner refuses further I/O after terminal device access errors or an
+//! uncertain publication; closing
 //! handles remains possible so the device can be recovered and remounted.
 
 use bnix_gpt::Geometry;
@@ -277,7 +278,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         let mut reader = self.reader(scratch.root)?;
         let file = reader
             .open_path_access(name, credentials, access, scratch.path, scratch.limits)
-            .map_err(Error::Lookup)?;
+            .map_err(|error| self.lookup_failure(error))?;
         let mut stored_name = [0; MAX_NAME];
         stored_name[..name.len()].copy_from_slice(name.as_bytes());
         self.processes[index].as_mut().unwrap().handles[slot] = Some(Handle {
@@ -304,15 +305,17 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
             return Err(Error::Access);
         }
         let mut reader = self.reader(scratch.root)?;
-        let file = reader
-            .open_path_access(
-                handle.name(),
-                credentials,
-                handle.access,
-                scratch.path,
-                scratch.limits,
-            )
-            .map_err(Error::Lookup)?;
+        let opened = reader.open_path_access(
+            handle.name(),
+            credentials,
+            handle.access,
+            scratch.path,
+            scratch.limits,
+        );
+        let file = match opened {
+            Ok(file) => file,
+            Err(error) => return Err(self.lookup_failure(error)),
+        };
         if file.inode_id() != handle.inode {
             return Err(Error::Stale);
         }
@@ -325,7 +328,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                 read.sector,
                 read.limit,
             )
-            .map_err(Error::Lookup)?;
+            .map_err(|error| self.lookup_failure(error))?;
         let after = handle
             .cursor
             .checked_add(count as u64)
@@ -419,7 +422,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                     lookup.path,
                     lookup.limits,
                 )
-                .map_err(Error::Lookup)?;
+                .map_err(|error| self.lookup_failure(error))?;
             if file.inode_id() != handle.inode {
                 self.healthy = false;
                 return Err(Error::Stale);
@@ -454,12 +457,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
             Err(file_write::StreamError::File(error)) => {
                 // These preflight errors may indicate an exhausted or stale
                 // transport even though no new sector has been submitted.
-                if matches!(
-                    error,
-                    file_write::Error::Read { .. }
-                        | file_write::Error::ShortRead { .. }
-                        | file_write::Error::Layout
-                ) {
+                if matches!(error, file_write::Error::Layout) {
                     self.healthy = false;
                 }
                 self.write_failure(error)
@@ -537,6 +535,13 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         if matches!(
             error,
             file_write::Error::Stale
+                | file_write::Error::Read { .. }
+                | file_write::Error::ShortRead { .. }
+                | file_write::Error::OldPayload(
+                    crate::file::Error::Device(_)
+                        | crate::file::Error::TransferLength { .. }
+                        | crate::file::Error::GeometryChanged
+                )
                 | file_write::Error::Geometry
                 | file_write::Error::Recovery(_)
                 | file_write::Error::AlternateUnverified
@@ -821,7 +826,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
             let mut reader = self.reader(lookup.root)?;
             reader
                 .open_parent_for_edit(request.parent, credentials, lookup.path, lookup.limits)
-                .map_err(Error::Lookup)?
+                .map_err(|error| self.lookup_failure(error))?
         };
         let processes = &self.processes;
         let guard = |inode| {
@@ -1132,7 +1137,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                         scratch.path,
                         scratch.limits,
                     )
-                    .map_err(Error::Lookup)?;
+                    .map_err(|error| self.lookup_failure(error))?;
                 if file.inode_id() != handle.inode {
                     return Err(Error::Stale);
                 }
@@ -1148,6 +1153,32 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         let (index, _, _) = self.handle(id, descriptor)?;
         self.processes[index].as_mut().unwrap().handles[descriptor] = None;
         Ok(())
+    }
+
+    /// Metadata and data lookup failures can occur after the full checkpoint
+    /// preflight succeeded. Preserve the exact failure and stop this owner's
+    /// I/O until recovery; ordinary path, authorization and scratch errors
+    /// remain retryable.
+    fn lookup_failure(&mut self, error: volume_read::Error<D::Error>) -> Error<D::Error> {
+        if matches!(
+            error,
+            volume_read::Error::Read { .. }
+                | volume_read::Error::TransferLength { .. }
+                | volume_read::Error::GeometryChanged
+                | volume_read::Error::Directory(
+                    crate::directory_read::Error::Read { .. }
+                        | crate::directory_read::Error::TransferLength { .. }
+                        | crate::directory_read::Error::GeometryChanged
+                )
+                | volume_read::Error::File(
+                    crate::file::Error::Device(_)
+                        | crate::file::Error::TransferLength { .. }
+                        | crate::file::Error::GeometryChanged
+                )
+        ) {
+            self.healthy = false;
+        }
+        Error::Lookup(error)
     }
 
     fn check_healthy(&mut self) -> Result<(), Error<D::Error>> {
