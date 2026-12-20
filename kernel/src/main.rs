@@ -63,6 +63,12 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
         )
     }
     .unwrap_or_else(|error| panic!("page table install: {error:?}"));
+    #[cfg(feature = "vm-test")]
+    if memory::paging::display::ENABLED {
+        tables
+            .verify_display(&info)
+            .unwrap_or_else(|error| panic!("display mapping: {error:?}"));
+    }
     tables
         .probe(&mut frames)
         .unwrap_or_else(|error| panic!("page table probe: {error:?}"));

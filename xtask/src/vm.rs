@@ -44,45 +44,114 @@ pub enum Profile {
     Native,
     Elf,
     Initramfs,
-    ExtendedState { fsgsbase: bool },
+    ExtendedState {
+        fsgsbase: bool,
+    },
     Shell,
     Scheduler,
-    Wakeup { idle: bool },
+    Wakeup {
+        idle: bool,
+    },
     Sleep,
-    Lifecycle { hardened: bool, syscall: bool },
-    ConsoleRead { hardened: bool },
-    Ipc { hardened: bool },
-    Spawn { hardened: bool, args: bool },
-    Vfs { hardened: bool },
-    NestedSyscall { hardened: bool },
-    Smp { hardened: bool },
-    ApicIpi { hardened: bool },
-    ApicTlb { hardened: bool },
-    ApicTlbRange { hardened: bool },
-    ApRing3 { hardened: bool },
-    ApQueue { hardened: bool },
-    ApStress { hardened: bool },
-    ApWake { hardened: bool },
-    ApOwner { hardened: bool },
-    ApSyscall { hardened: bool },
-    ApElf { hardened: bool, mode: ApElfMode },
-    SmpLock { hardened: bool },
-    Pci { attached: bool },
-    PciHotplug { attached: bool },
-    PciAssign { open: bool },
+    Lifecycle {
+        hardened: bool,
+        syscall: bool,
+    },
+    ConsoleRead {
+        hardened: bool,
+    },
+    Ipc {
+        hardened: bool,
+    },
+    Spawn {
+        hardened: bool,
+        args: bool,
+    },
+    Vfs {
+        hardened: bool,
+    },
+    NestedSyscall {
+        hardened: bool,
+    },
+    Smp {
+        hardened: bool,
+    },
+    ApicIpi {
+        hardened: bool,
+    },
+    ApicTlb {
+        hardened: bool,
+    },
+    ApicTlbRange {
+        hardened: bool,
+    },
+    ApRing3 {
+        hardened: bool,
+    },
+    ApQueue {
+        hardened: bool,
+    },
+    ApStress {
+        hardened: bool,
+    },
+    ApWake {
+        hardened: bool,
+    },
+    ApOwner {
+        hardened: bool,
+    },
+    ApSyscall {
+        hardened: bool,
+    },
+    ApElf {
+        hardened: bool,
+        mode: ApElfMode,
+    },
+    SmpLock {
+        hardened: bool,
+    },
+    Pci {
+        attached: bool,
+    },
+    PciHotplug {
+        attached: bool,
+    },
+    PciAssign {
+        open: bool,
+    },
     VirtioMmio,
-    VirtioRead { attached: bool },
+    VirtioRead {
+        attached: bool,
+    },
     VirtioGpt(virtio_gpt::Copies),
-    VirtioFat32 { corrupt: bool },
-    VirtioFlush { readonly: bool },
-    VirtioWrite { reopen: bool },
+    VirtioFat32 {
+        corrupt: bool,
+    },
+    VirtioFlush {
+        readonly: bool,
+    },
+    VirtioWrite {
+        reopen: bool,
+    },
     VirtioRoot(virtio_root::Copies),
-    VirtioRootCommit { reopen: bool },
+    VirtioRootCommit {
+        reopen: bool,
+    },
     VirtioFile,
-    VirtioVolume { alias: bool },
-    VirtioInventory { alias: bool },
+    VirtioVolume {
+        alias: bool,
+    },
+    VirtioInventory {
+        alias: bool,
+    },
     VirtioReplacement(virtio_namespace::replacement::Phase),
-    ScopedMmio { hardened: bool },
+    ScopedMmio {
+        hardened: bool,
+    },
+    Display {
+        mode: Option<(u16, u16)>,
+        hardened: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -159,6 +228,7 @@ impl Profile {
             Self::VirtioInventory { .. } => "virtio-inventory",
             Self::VirtioReplacement(_) => "virtio-replacement",
             Self::ScopedMmio { .. } => "scoped-mmio",
+            Self::Display { .. } => "display",
         }
     }
 
@@ -227,6 +297,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_VIRTIO_FILE_TEST")
         .env_remove("BNIX_VFS_TEST")
         .env_remove("BNIX_SCOPED_MMIO_TEST")
+        .env_remove("BNIX_DISPLAY_TEST")
         .env_remove("BNIX_APIC_IPI_TEST")
         .env_remove("BNIX_APIC_TLB_TEST")
         .env_remove("BNIX_AP_TLB_RANGE_TEST")
@@ -362,6 +433,9 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     if matches!(profile, Profile::ScopedMmio { .. }) {
         cargo.env("BNIX_SCOPED_MMIO_TEST", "1");
     }
+    if matches!(profile, Profile::Display { .. }) {
+        cargo.env("BNIX_DISPLAY_TEST", "1");
+    }
     if matches!(profile, Profile::ApicIpi { .. }) {
         cargo.env("BNIX_APIC_IPI_TEST", "1");
     }
@@ -491,19 +565,37 @@ pub fn image(profile: Profile) -> Result<PathBuf> {
     let elf = build(profile)?;
     let output = profile.output();
     let archive = fs::read(output.join("initramfs.bnix"))?;
-    image_with_archive(&elf, &output, &archive)
+    let mode = match profile {
+        Profile::Display { mode, .. } => mode,
+        _ => None,
+    };
+    image_with_archive_mode(&elf, &output, &archive, mode)
 }
 
 fn image_with_archive(elf: &Path, output: &Path, archive: &[u8]) -> Result<PathBuf> {
+    image_with_archive_mode(elf, output, archive, None)
+}
+
+fn image_with_archive_mode(
+    elf: &Path,
+    output: &Path,
+    archive: &[u8],
+    mode: Option<(u16, u16)>,
+) -> Result<PathBuf> {
     let directory = output.join("iso");
     fs::create_dir_all(directory.join("boot/limine"))?;
     fs::create_dir_all(directory.join("EFI/BOOT"))?;
     fs::copy(elf, directory.join("boot/bnix-kernel"))?;
     fs::write(directory.join("boot/initramfs.bnix"), archive)?;
-    fs::copy(
-        "boot/limine.conf",
-        directory.join("boot/limine/limine.conf"),
-    )?;
+    let config_path = directory.join("boot/limine/limine.conf");
+    if let Some((width, height)) = mode {
+        use std::fmt::Write;
+        let mut config = fs::read_to_string("boot/limine.conf")?;
+        writeln!(config, "    resolution: {width}x{height}x32")?;
+        fs::write(config_path, config)?;
+    } else {
+        fs::copy("boot/limine.conf", config_path)?;
+    }
     let limine = limine_directory();
     fs::copy(
         limine.join("BOOTX64.EFI"),
@@ -1036,6 +1128,40 @@ pub fn test_scoped_mmio() -> Result {
     )
 }
 
+pub fn test_display() -> Result {
+    for (id, mode) in [
+        ("display-720p", Some((1280, 720))),
+        ("display-1080p", Some((1920, 1080))),
+        ("display-headless", None),
+    ] {
+        let profile = Profile::Display {
+            mode,
+            hardened: false,
+        };
+        let iso = image(profile)?;
+        test_case(
+            profile,
+            &iso,
+            &format!("{id}-qemu64"),
+            1,
+            mode.is_some(),
+            256,
+        )?;
+        test_case(
+            Profile::Display {
+                mode,
+                hardened: true,
+            },
+            &iso,
+            &format!("{id}-max"),
+            1,
+            mode.is_some(),
+            256,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn test_apic_ipi() -> Result {
     test_apic_pair(
         Profile::ApicIpi { hardened: false },
@@ -1222,6 +1348,7 @@ fn test_case_with_disk(
         | Profile::ApQueue { hardened: true }
         | Profile::ApStress { hardened: true }
         | Profile::ApWake { hardened: true }
+        | Profile::Display { hardened: true, .. }
         | Profile::ApOwner { hardened: true }
         | Profile::ApSyscall { hardened: true }
         | Profile::ApElf { hardened: true, .. }
@@ -1639,6 +1766,14 @@ fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Resul
                 false,
             )
         }
+        Profile::Display { mode, .. } => (
+            "BNIX_DISPLAY_PAGING ",
+            match mode {
+                Some((width, height)) => format!("BNIX_DISPLAY_PAGING headless=0 width={width} height={height} rw=1 nx=1 uc=1 user=0 guards=2 readback=1"),
+                None => "BNIX_DISPLAY_PAGING headless=1 mapped=0".into(),
+            },
+            true,
+        ),
         Profile::ScopedMmio { .. } => (
             "BNIX_SCOPED_MMIO_OK ",
             "BNIX_SCOPED_MMIO_OK physical=0xfee00000 id=0 supervisor=rw-nx cache=uc frames=restored".into(),

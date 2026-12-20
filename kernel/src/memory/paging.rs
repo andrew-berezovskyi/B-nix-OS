@@ -8,6 +8,8 @@ use bnix_memory::{FRAME_BYTES, FrameAllocator};
 use crate::{arch, boot};
 
 #[cfg(feature = "vm-test")]
+pub(crate) mod display;
+#[cfg(feature = "vm-test")]
 pub(crate) mod platform_dma;
 #[cfg(feature = "vm-test")]
 pub(crate) mod platform_mmio;
@@ -204,6 +206,11 @@ impl Tables {
                 .ok_or(Error::InvalidBootMapping)?;
             tables.map_uc_mmio_page(arch::apic::VIRTUAL_PAGE, aperture, frames)?;
             arch::apic::publish_base(physical);
+        }
+
+        #[cfg(feature = "vm-test")]
+        if display::ENABLED {
+            tables.install_display(info, frames)?;
         }
 
         // SAFETY: The root maps all AP stacks except their guards and retains
