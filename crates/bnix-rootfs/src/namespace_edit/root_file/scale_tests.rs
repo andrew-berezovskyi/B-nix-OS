@@ -159,19 +159,26 @@ fn initial_image() -> MemoryDevice {
 }
 
 fn mount(device: &mut MemoryDevice) -> WritableMount<'_, MemoryDevice, 2, 2> {
+    mount_with_budget(device, BUDGET)
+}
+
+fn mount_with_budget(
+    device: &mut MemoryDevice,
+    budget: u32,
+) -> WritableMount<'_, MemoryDevice, 2, 2> {
     WritableMount::mount(
         device,
         VOLUME,
         &mut [0; WIDTH],
         inventory::Scratch {
-            nodes: &mut vec![Node::default(); FILES + 1],
+            nodes: &mut vec![Node::default(); FILES + 2],
             jobs: &mut [DirectoryJob::default(); 1],
             claims: &mut vec![EMPTY; BLOCKS],
             root: &mut [0; WIDTH],
             leaf: &mut [0; WIDTH],
             inode: &mut [0; WIDTH],
         },
-        BUDGET,
+        budget,
     )
     .unwrap()
 }
@@ -186,7 +193,7 @@ struct Lookup {
 impl Lookup {
     fn new() -> Self {
         Self {
-            index: vec![None; FILES + 1],
+            index: vec![None; FILES + 2],
             extents: [EMPTY; 4],
             root: [0; WIDTH],
             sector: [0; WIDTH],
@@ -194,6 +201,9 @@ impl Lookup {
         }
     }
     fn scratch(&mut self) -> LookupScratch<'_> {
+        self.scratch_with_leaves(LEAVES as u32)
+    }
+    fn scratch_with_leaves(&mut self, leaves: u32) -> LookupScratch<'_> {
         LookupScratch {
             root: &mut self.root,
             path: PathScratch {
@@ -203,7 +213,7 @@ impl Lookup {
                 inode: &mut self.inode,
             },
             limits: Limits {
-                directory_blocks: NonZeroU32::new(LEAVES as u32).unwrap(),
+                directory_blocks: NonZeroU32::new(leaves).unwrap(),
                 index_blocks: NonZeroU32::new((INDEX_PAGES + 1) as u32).unwrap(),
                 data_transfer: NonZeroU32::MIN,
             },
@@ -212,19 +222,28 @@ impl Lookup {
 }
 
 fn scan(device: &mut MemoryDevice, selected: Checkpoint, peer: Checkpoint) -> inventory::Summary {
+    scan_with_budget(device, selected, peer, BUDGET)
+}
+
+fn scan_with_budget(
+    device: &mut MemoryDevice,
+    selected: Checkpoint,
+    peer: Checkpoint,
+    budget: u32,
+) -> inventory::Summary {
     inventory::scan(
         device,
         selected,
         Some(peer),
         inventory::Scratch {
-            nodes: &mut vec![Node::default(); FILES + 1],
+            nodes: &mut vec![Node::default(); FILES + 2],
             jobs: &mut [DirectoryJob::default(); 1],
             claims: &mut vec![EMPTY; BLOCKS],
             root: &mut [0; WIDTH],
             leaf: &mut [0; WIDTH],
             inode: &mut [0; WIDTH],
         },
-        BUDGET,
+        budget,
     )
     .unwrap()
 }
@@ -373,4 +392,183 @@ fn multipage_root_create_grows_full_index_on_one_thousand_fifteen_file_fixture()
         owner.remove(id(1)).unwrap();
     }
     assert_eq!(device.events.len(), events);
+}
+
+fn create_scaled(device: &mut MemoryDevice, name: &str, budget: u32) -> Checkpoint {
+    let mut owner = mount_with_budget(device, budget);
+    owner.register(id(1), OWNER).unwrap();
+    let result = owner
+        .create_name(
+            id(1),
+            name,
+            Creation::File { mode: 0o640 },
+            &[],
+            Scratch {
+                nodes: &mut vec![Node::default(); FILES + 2],
+                jobs: &mut [DirectoryJob::default(); 1],
+                current_claims: &mut vec![EMPTY; BLOCKS],
+                previous_claims: &mut vec![EMPTY; BLOCKS],
+                root: &mut [0; WIDTH],
+                leaf: &mut [0; WIDTH],
+                index: &mut [0; WIDTH],
+                new_leaf: &mut [0; WIDTH],
+                new_index: &mut [0; WIDTH],
+                transfer: &mut [0; WIDTH],
+            },
+            budget,
+        )
+        .unwrap();
+    match result {
+        Outcome::Committed(commit) => commit.checkpoint,
+        Outcome::Unchanged => panic!("creation must publish"),
+    }
+}
+
+#[test]
+fn multipage_root_create_grows_directory_after_reopening_large_index_growth() {
+    let mut device = initial_image();
+    let original = device.sectors.clone();
+    let first = create_scaled(&mut device, "zzzz", BUDGET);
+    let start = FIRST_FREE as u64;
+    assert_eq!(first.generation, id(9));
+    assert_eq!(first.root_lba, start + 4);
+    use Event::{Flush, Write};
+    assert_eq!(
+        device.events,
+        [
+            Write(start + 3),
+            Write(start),
+            Write(start + 1),
+            Write(start + 2),
+            Write(start + 4),
+            Flush,
+            Write(0),
+            Flush
+        ]
+    );
+    let first_image = device.sectors.clone();
+    let first_events = device.events.len();
+    let mut name = [b'x'; 128];
+    name[..9].copy_from_slice(b"file-0000");
+    let name = core::str::from_utf8(&name).unwrap();
+    let second = create_scaled(&mut device, name, BUDGET + 1);
+    assert_eq!(second.generation, id(10));
+    let second_start = start + 5;
+    assert_eq!(second.root_lba, second_start + 4);
+    assert_eq!(
+        &device.events[first_events..],
+        [
+            Write(second_start + 3),
+            Write(second_start),
+            Write(second_start + 1),
+            Write(second_start + 2),
+            Write(second_start + 4),
+            Flush,
+            Write(1),
+            Flush
+        ]
+    );
+    for lba in
+        (0..BLOCKS).filter(|&lba| lba != 1 && !(FIRST_FREE + 5..FIRST_FREE + 10).contains(&lba))
+    {
+        assert_eq!(
+            device.sectors[lba], first_image[lba],
+            "retained block {lba}"
+        );
+    }
+    for (lba, expected) in original.iter().enumerate().take(FIRST_FREE).skip(2) {
+        assert_eq!(&device.sectors[lba], expected, "initial block {lba}");
+    }
+    let recovered = recover(&mut device, &mut [0; WIDTH]).unwrap();
+    assert_eq!(recovered.checkpoint, second);
+    assert_eq!(recovered.other.unwrap(), first);
+    let summary = scan_with_budget(&mut device, second, first, BUDGET + 1);
+    assert_eq!(
+        (
+            summary.directories,
+            summary.files,
+            summary.file_bytes,
+            summary.owned_blocks
+        ),
+        (1, FILES + 2, 0, FIRST_FREE as u64 + 4)
+    );
+    let prior = scan_with_budget(&mut device, first, second, BUDGET + 1);
+    assert_eq!(
+        (
+            prior.directories,
+            prior.files,
+            prior.file_bytes,
+            prior.owned_blocks
+        ),
+        (1, FILES + 1, 0, FIRST_FREE as u64 + 2)
+    );
+    let geometry = device.geometry();
+    let root = Root::parse(
+        geometry,
+        second.root_lba,
+        &device.sectors[second.root_lba as usize],
+    )
+    .unwrap();
+    assert!(root.directory_extents().eq([
+        extent(second_start as usize, second_start as usize + 2),
+        extent(FIRST_LEAF + 1, FIRST_INDEX - 1),
+        extent(FIRST_FREE, FIRST_FREE + 1)
+    ]));
+    assert!(root.index_extents().eq([
+        extent(FIRST_INDEX, FIRST_INODE - 1),
+        extent(FIRST_FREE + 1, FIRST_FREE + 2),
+        extent(second_start as usize + 2, second_start as usize + 3)
+    ]));
+    let left = directory::Directory::parse(&device.sectors[second_start as usize]).unwrap();
+    let right = directory::Directory::parse(&device.sectors[second_start as usize + 1]).unwrap();
+    assert_eq!((left.entries().count(), right.entries().count()), (7, 14));
+    let previous_leaf = directory::Directory::parse(&original[FIRST_LEAF]).unwrap();
+    let mut expected = previous_leaf.entries();
+    let first_entry = expected.next().unwrap();
+    assert!(
+        left.entries()
+            .chain(right.entries())
+            .eq(core::iter::once(first_entry)
+                .chain(core::iter::once(Entry {
+                    name,
+                    inode: id((1_u64 << 63) + 10),
+                    kind: Kind::File
+                }))
+                .chain(expected))
+    );
+    let event_count = device.events.len();
+    {
+        let mut owner = mount_with_budget(&mut device, BUDGET + 1);
+        owner.register(id(1), OWNER).unwrap();
+        let mut lookup = Lookup::new();
+        for file in ["file-0000", name, "file-0019", "file-1014", "zzzz"] {
+            let descriptor = owner
+                .open(
+                    id(1),
+                    file,
+                    Access::ReadOnly,
+                    lookup.scratch_with_leaves((LEAVES + 1) as u32),
+                )
+                .unwrap();
+            let mut bytes = [0x5a];
+            assert_eq!(
+                owner.read(
+                    id(1),
+                    descriptor,
+                    &mut bytes,
+                    lookup.scratch_with_leaves((LEAVES + 1) as u32),
+                    ReadScratch {
+                        inode: &mut [0; WIDTH],
+                        sector: &mut [0; WIDTH],
+                        limit: NonZeroU32::MIN
+                    }
+                ),
+                Ok(0)
+            );
+            assert_eq!(bytes, [0x5a]);
+            owner.close(id(1), descriptor).unwrap();
+        }
+        owner.remove(id(1)).unwrap();
+    }
+    assert_eq!(device.events.len(), event_count);
 }

@@ -120,6 +120,24 @@ pub(crate) struct PageReplacement {
     pub new_page: u64,
 }
 
+/// Bounded namespace growth relocates at most one metadata type to two pages.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum NamespaceGrowth {
+    None,
+    Directory,
+    Index,
+}
+
+impl NamespaceGrowth {
+    pub(crate) const fn directory_pages(self) -> u64 {
+        1 + matches!(self, Self::Directory) as u64
+    }
+
+    pub(crate) const fn index_pages(self) -> u64 {
+        1 + matches!(self, Self::Index) as u64
+    }
+}
+
 pub struct Root<'a> {
     pub directory: RootDirectory,
     leaves: &'a [u8],
@@ -215,22 +233,21 @@ impl<'a> Root<'a> {
         )
     }
 
-    /// Relocate one directory leaf and replace one index page with one or two
-    /// consecutive pages, preserving other logical metadata extents. All new
-    /// pages must already be reserved outside both retained inventories.
+    /// Relocate one directory leaf and one index page, optionally growing
+    /// exactly one to two consecutive pages while preserving other logical
+    /// metadata extents. All new pages must exclude both retained inventories.
     pub(crate) fn encode_replaced_namespace_pages(
         &self,
         geometry: Geometry,
         root_lba: u64,
         directory: PageReplacement,
         index: PageReplacement,
-        index_pages: u64,
+        growth: NamespaceGrowth,
         output: &mut [u8],
     ) -> Result<(), Error> {
-        if !(1..=2).contains(&index_pages)
-            || !self
-                .directory_extents()
-                .any(|extent| (extent.start..extent.end).contains(&directory.old_page))
+        if !self
+            .directory_extents()
+            .any(|extent| (extent.start..extent.end).contains(&directory.old_page))
             || !self
                 .index_extents()
                 .any(|extent| (extent.start..extent.end).contains(&index.old_page))
@@ -239,13 +256,16 @@ impl<'a> Root<'a> {
         }
         let directory_extent = Extent {
             start: directory.new_page,
-            end: directory.new_page.checked_add(1).ok_or(Error::Extent)?,
+            end: directory
+                .new_page
+                .checked_add(growth.directory_pages())
+                .ok_or(Error::Extent)?,
         };
         let index_extent = Extent {
             start: index.new_page,
             end: index
                 .new_page
-                .checked_add(index_pages)
+                .checked_add(growth.index_pages())
                 .ok_or(Error::Extent)?,
         };
         if directory_extent.start < index_extent.end && index_extent.start < directory_extent.end {
@@ -260,9 +280,11 @@ impl<'a> Root<'a> {
                 return Err(Error::Extent);
             }
         }
-        let leaves = self
-            .directory_extents()
-            .flat_map(|extent| split_page(extent, directory).into_iter().flatten());
+        let leaves = self.directory_extents().flat_map(|extent| {
+            split_page_extent(extent, directory.old_page, directory_extent)
+                .into_iter()
+                .flatten()
+        });
         let indices = self.index_extents().flat_map(|extent| {
             split_page_extent(extent, index.old_page, index_extent)
                 .into_iter()

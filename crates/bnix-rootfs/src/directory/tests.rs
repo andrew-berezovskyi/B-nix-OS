@@ -96,3 +96,27 @@ fn preserves_one_thousand_entries_across_bounded_leaf_sectors() {
         }
     }
 }
+
+#[test]
+fn directory_split_byte_balance_chooses_earliest_equal_boundary() {
+    let a = [b'a'; 190];
+    let b = [b'b'; 190];
+    let c = [b'c'; 190];
+    let entries = [
+        file(2, core::str::from_utf8(&a).unwrap()),
+        file(3, core::str::from_utf8(&b).unwrap()),
+        file(4, core::str::from_utf8(&c).unwrap()),
+    ];
+    assert_eq!(split_entries(inode(1), entries.iter().copied(), 512), Ok(1));
+    let mut first = [0; 512];
+    let mut second = [0; 512];
+    encode(inode(1), &entries[..1], &mut first).unwrap();
+    encode(inode(1), &entries[1..], &mut second).unwrap();
+    assert!(
+        Directory::parse(&first)
+            .unwrap()
+            .entries()
+            .chain(Directory::parse(&second).unwrap().entries())
+            .eq(entries)
+    );
+}

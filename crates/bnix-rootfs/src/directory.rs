@@ -44,7 +44,7 @@ pub(crate) fn encode_entries<'a>(
     sector: &mut [u8],
 ) -> Result<(), Error> {
     validate_sector_size(sector.len())?;
-    let available = sector.len() - HEADER - CHECKSUM;
+    let available = payload_capacity(sector.len());
     let mut previous = None;
     let mut used = 0;
     let mut count = 0_u16;
@@ -78,6 +78,45 @@ pub(crate) fn encode_entries<'a>(
     let checksum = crc32(&sector[..offset]);
     sector[offset..offset + CHECKSUM].copy_from_slice(&checksum.to_le_bytes());
     Ok(())
+}
+
+fn payload_capacity(sector_bytes: usize) -> usize {
+    sector_bytes - HEADER - CHECKSUM
+}
+
+/// Find a two-leaf insertion boundary that fits both ordered payloads. Split
+/// at the most even serialized record-byte counts, with the earlier boundary
+/// winning ties. Every entry is validated before an answer is returned.
+pub(crate) fn split_entries<'a>(
+    owner: NonZeroU64,
+    entries: impl Iterator<Item = Entry<'a>> + Clone,
+    sector_bytes: usize,
+) -> Result<usize, Error> {
+    validate_sector_size(sector_bytes)?;
+    let available = payload_capacity(sector_bytes);
+    let mut total = 0;
+    let mut previous = None;
+    for entry in entries.clone() {
+        validate_entry(owner, entry, previous)?;
+        previous = Some(entry.name);
+        total += RECORD + entry.name.len();
+        if total > 2 * available {
+            return Err(Error::Full);
+        }
+    }
+    let mut best = None;
+    let mut left = 0;
+    for (position, entry) in entries.enumerate() {
+        left += RECORD + entry.name.len();
+        let right = total - left;
+        if left <= available && right > 0 && right <= available {
+            let imbalance = left.abs_diff(right);
+            if best.is_none_or(|(_, best_imbalance)| imbalance < best_imbalance) {
+                best = Some((position + 1, imbalance));
+            }
+        }
+    }
+    best.map(|(position, _)| position).ok_or(Error::Full)
 }
 
 pub struct Directory<'a> {
@@ -127,6 +166,12 @@ impl<'a> Directory<'a> {
             (!records.is_empty())
                 .then(|| read_entry(&mut records).expect("validated directory record"))
         })
+    }
+
+    /// A validated leaf's existing payload plus the supplied validated name
+    /// requires growth when it exceeds the codec's payload capacity.
+    pub(crate) fn needs_page_for(&self, name: &str, sector_bytes: usize) -> bool {
+        self.records.len() + RECORD + name.len() > payload_capacity(sector_bytes)
     }
 
     pub fn lookup(&self, name: &str) -> Option<Entry<'a>> {
