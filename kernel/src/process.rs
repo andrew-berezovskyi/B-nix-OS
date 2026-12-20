@@ -19,6 +19,8 @@ use bnix_memory::FrameAllocator;
 use crate::arch::{self, paging, syscall::Frame, user};
 #[cfg(feature = "vm-test")]
 use crate::memory::paging::Permissions;
+#[cfg(not(feature = "vm-test"))]
+use crate::memory::paging::space::RootIdentity;
 use crate::memory::paging::{Error, Tables, space::AddressSpace};
 use ipc_slot::{IPC_LIMIT, IpcMessage};
 
@@ -109,6 +111,8 @@ pub(crate) enum Outcome {
 
 struct Context<'space, 'kernel> {
     space: &'space AddressSpace<'kernel>,
+    #[cfg(not(feature = "vm-test"))]
+    root_identity: RootIdentity,
     outcome: Cell<Option<Outcome>>,
     preemptible: bool,
     console_read: bool,
@@ -142,6 +146,12 @@ impl<'context> ContextPublication<'context> {
         let slot = current_native_slot().ok_or(Error::Control(
             "native process publication requires its authorized CPU with IRQs masked",
         ))?;
+        #[cfg(not(feature = "vm-test"))]
+        if context.space.active_identity() != Some(context.root_identity) {
+            return Err(Error::Control(
+                "native context publication requires its active root lifetime",
+            ));
+        }
         let pointer = core::ptr::from_ref(context)
             .cast_mut()
             .cast::<ErasedContext>();
@@ -184,6 +194,8 @@ fn with_context<T>(operation: impl FnOnce(&Context<'_, '_>) -> T) -> Option<T> {
     // IF clear and never return the pointer or an erased reference.
     let context = unsafe { &*context };
     assert_eq!(paging::root(), context.space.root());
+    #[cfg(not(feature = "vm-test"))]
+    assert_eq!(context.space.active_identity(), Some(context.root_identity));
     Some(operation(context))
 }
 
@@ -765,20 +777,37 @@ fn run_scheduled_with_console(
     }
     let context = Context {
         space,
+        #[cfg(not(feature = "vm-test"))]
+        root_identity: space.identity(),
         outcome: Cell::new(None),
         preemptible: true,
         console_read,
         external_files,
         blocking: Cell::new(None),
     };
-    let active = ContextPublication::new(&context)?;
     // SAFETY: The continuation belongs exclusively to the validated space.
     // The BSP and SYSCALL handlers keep interrupts disabled. CPL3 IRQ0 and
     // reviewed blocking syscalls may suspend a slice. Faults and exits
     // resume this same owner without retaining its published context.
-    let result = unsafe { space.with_active(|| continuation.run()) };
-    drop(active);
-    result?;
+    #[cfg(not(feature = "vm-test"))]
+    unsafe {
+        space.with_active(|| {
+            let active = ContextPublication::new(&context)?;
+            continuation.run();
+            // Withdraw the native context while its exact root is still
+            // active. Only then may with_active restore the kernel root.
+            assert_eq!(space.active_identity(), Some(context.root_identity));
+            drop(active);
+            Ok::<(), Error>(())
+        })??;
+    }
+    #[cfg(feature = "vm-test")]
+    {
+        let active = ContextPublication::new(&context)?;
+        let result = unsafe { space.with_active(|| continuation.run()) };
+        drop(active);
+        result?;
+    }
     Ok(match (context.outcome.take(), context.blocking.take()) {
         (Some(outcome), None) => Slice::Terminated(outcome),
         (None, Some(request)) => Slice::Blocked(request),
