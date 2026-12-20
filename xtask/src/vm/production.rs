@@ -240,6 +240,14 @@ fn storage_native_verdict(log: &str, case: StorageCase) -> Result {
     if lines.next() != expected || lines.next().is_some() {
         return Err("missing exact native mounted file descriptor ownership evidence".into());
     }
+    if let Some(marker) = expected {
+        let init = log.find("BNIX_INIT_READY abi=1 exit=0 frames=restored");
+        let native = log.find(marker);
+        let release = log.find(case.marker());
+        if !matches!((init, native, release), (Some(a), Some(b), Some(c)) if a < b && b < c) {
+            return Err("mounted owners must retire after init and before device release".into());
+        }
+    }
     Ok(())
 }
 
@@ -324,6 +332,14 @@ fn storage_service_verdict(log: &str, case: StorageCase) -> Result {
     if route.next() != expected_route || route.next().is_some() {
         return Err("missing exact reserved PCI route evidence".into());
     }
+    if let (Some(route), Some(ready)) = (expected_route, expected) {
+        if !matches!((log.find(route), log.find(ready), log.find(case.marker())), (Some(a), Some(b), Some(c)) if a < b && b < c)
+        {
+            return Err(
+                "reserved route, hotplug readiness, and storage result out of order".into(),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -335,6 +351,13 @@ fn service_verdict_requires_authorized_outcome_and_exact_readiness() {
     let success = StorageCase::ReadOnly.marker();
     let valid = format!("{route}\n{ready}\n{success}");
     assert!(storage_service_verdict(&valid, StorageCase::ReadOnly).is_ok());
+    assert!(
+        storage_service_verdict(
+            &format!("{ready}\n{route}\n{success}"),
+            StorageCase::ReadOnly
+        )
+        .is_err()
+    );
     assert!(storage_service_verdict(&valid, StorageCase::Writable).is_err());
     assert!(storage_service_verdict(success, StorageCase::ReadOnly).is_err());
     assert!(
@@ -358,6 +381,32 @@ fn service_verdict_requires_authorized_outcome_and_exact_readiness() {
         )
         .is_err()
     );
+}
+
+#[cfg(test)]
+#[test]
+fn mounted_native_owners_retire_before_device_release() {
+    let init = "BNIX_INIT_READY abi=1 exit=0 frames=restored";
+    let native = "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=600 descriptors=0";
+    let release = StorageCase::ReadOnly.marker();
+    let complete = format!("{init}\n{native}\n{release}");
+    assert!(storage_native_verdict(&complete, StorageCase::ReadOnly).is_ok());
+    assert!(
+        storage_native_verdict(
+            &format!("{init}\n{release}\n{native}"),
+            StorageCase::ReadOnly
+        )
+        .is_err()
+    );
+    assert!(
+        storage_native_verdict(
+            &complete.replace("descriptors=0", "descriptors=1"),
+            StorageCase::ReadOnly
+        )
+        .is_err()
+    );
+    assert!(storage_native_verdict(&complete, StorageCase::ColdPresent).is_err());
+    assert!(storage_native_verdict("", StorageCase::ColdPresent).is_ok());
 }
 
 /// Run the ordinary kernel and init against a private shell ELF that can

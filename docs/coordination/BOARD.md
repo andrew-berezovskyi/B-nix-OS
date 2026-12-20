@@ -12,10 +12,12 @@ The owner resumed M4 from `fda17bd`; unrelated higher-level features are deferre
 | K420–K425 | Kernel | Retained isolated SMP/AP tests replayed at `46443e0`, production scheduler remains incomplete. |
 | K426 / K427 | Kernel | Verified ordinary BSP alternate GS stack and CPU-selected continuation, integrated focused candidates. Native AP production placement still open. |
 | K428–K430 | Kernel / QA | Verified ordinary AP context in private workload, ordinary AP registration and two control generations, and live LAPIC hardware/MADT agreement with supervisor UC/NX mapping. Integrated `284c13c`; K431 local timer ownership under independent validation. |
+| K431 / K432 | Kernel / QA | Ordinary local hardware timer IRQ/EOI and isolated common native AP #UD/#PF paths verified in `1647f7d` / `de36fd9`; exact combined `f181a8c` independent replay passed. K433 common AP preemption is next. |
 | Q-650/Q-651 | Storage / QA | RootFS v1 portable/native and crash/restart verified at `68dfba8` and `14d5122`. |
 | RootFlush | Lead / QA | Timeout class reproduced with intentional delayed completion; scoped elapsed deadline at `4ab8a58` verified both 40 ms controls, two strict 300 ms timeout negatives, and all eight original interruption pairs. |
 | Namespace and descriptors | Storage | Shallow rename/unlink native at `38e348a`; snapshot handles at `90cdf3c`; scoped mounted descriptor owner at `442024a`; ordinary persistent mount remains open. |
 | Native empty directories | Storage | `6b0f737` verified 10 native namespace guests and 80 portable cases; integrated `50559e4`. Ordinary read-only service authorization and lifetime are next. |
+| Ordinary read-only RootFS | Lead / Storage / QA | `f181a8c` passed two independent 12-guest ordinary storage suites, exact raw stock-shell file bytes and whole-image preservation, including all refusal controls. Scoped credentials and one-BSP device ownership remain explicit. Mutable native file service is next. |
 | Native supervision and regression | Lead / QA | One attributable user fault restart verified in both CPU models. Exact `50559e4` independently passed the previously failing nested/extended assembly profiles. |
 | Firmware and PCI | Lead / Storage | Live MADT matched 1/2/4/8 CPU profiles and ordinary PCI observational inventory at `35e23c1`; no device owner or IRQ routing claim. |
 | Display aperture | Lead | Six isolated display guests and two normal-image boots at `5595c65`; compositor and user ownership remain open. |
