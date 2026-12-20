@@ -14,6 +14,7 @@ use crate::{
 };
 
 mod path;
+pub(crate) use path::validate_path;
 pub use path::{MAX_PATH_DEPTH, OpenFile, PathRequest, PathScratch};
 
 #[derive(Debug, Eq, PartialEq)]

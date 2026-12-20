@@ -49,6 +49,25 @@ impl OpenFile {
     pub fn inode_id(&self) -> NonZeroU64 {
         self.inode.inode
     }
+
+    /// Bind a replacement to the exact permission grant and file record.
+    /// Only the canonical path resolver can construct this handle.
+    pub(crate) fn matches_write_target(
+        &self,
+        checkpoint: Checkpoint,
+        geometry: Geometry,
+        credentials: Credentials,
+        lba: u64,
+        inode: &inode::Inode<'_>,
+    ) -> bool {
+        self.checkpoint == checkpoint
+            && self.geometry == geometry
+            && self.credentials == credentials
+            && self.access.permits_write()
+            && self.lba == lba
+            && self.inode == inode.metadata()
+            && self.checksum == inode.checksum()
+    }
 }
 
 struct Resolved<'a> {
@@ -346,7 +365,7 @@ impl<D: BlockDevice> Reader<'_, '_, D> {
     }
 }
 
-fn validate_path(path: &str) -> Option<usize> {
+pub(crate) fn validate_path(path: &str) -> Option<usize> {
     let max_bytes = usize::from(u8::MAX) * MAX_PATH_DEPTH + MAX_PATH_DEPTH - 1;
     if path.len() > max_bytes {
         return None;
