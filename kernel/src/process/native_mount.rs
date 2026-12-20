@@ -63,6 +63,10 @@ trait MountBackend {
     fn write(&mut self, _id: NonZeroU64, _descriptor: usize, _input: &[u8]) -> Result<usize, i64> {
         Err(BAD_HANDLE)
     }
+    fn rename(&mut self, id: NonZeroU64, descriptor: usize, _destination: &str) -> Result<(), i64> {
+        self.seek(id, descriptor, Seek::Current(0))?;
+        Err(READ_ONLY_FS)
+    }
     fn requires_recovery(&self) -> bool {
         false
     }
@@ -231,6 +235,13 @@ impl<M: MountBackend> FileOperations for Operations<'_, '_, M> {
         self.totals.persistent_written = self.totals.persistent_written.saturating_add(count);
         Ok(count)
     }
+    fn rename(&mut self, slot: usize, destination: &str) -> Result<(), i64> {
+        let owner = self.owner_id();
+        match self.handle(slot)? {
+            Handle::Archive(descriptor) => self.archive().rename(descriptor, destination),
+            Handle::Persistent(descriptor) => self.volume.rename(owner, descriptor, destination),
+        }
+    }
 }
 
 fn mount_error<E>(error: MountError<E>) -> i64 {
@@ -286,7 +297,17 @@ impl<M: MountBackend> Service<'_, '_, M> {
 
 impl<M: MountBackend> ExternalService for Service<'_, '_, M> {
     fn serve(&mut self, id: Pid, space: &mut AddressSpace<'_>, request: Request) -> i64 {
-        let index = match self.ensure_owner(id) {
+        let index = if matches!(&request, Request::Rename { .. }) {
+            // A rename refers to a live descriptor; an unknown issuing owner
+            // must not register new filesystem credentials or handles.
+            self.owners
+                .iter()
+                .position(|entry| entry.as_ref().is_some_and(|owner| owner.id == id))
+                .ok_or(BAD_HANDLE)
+        } else {
+            self.ensure_owner(id)
+        };
+        let index = match index {
             Ok(index) => index,
             Err(error) => return error,
         };

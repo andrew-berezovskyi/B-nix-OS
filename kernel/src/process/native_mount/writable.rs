@@ -7,6 +7,7 @@ use bnix_rootfs::{
     file::{Access, Credentials},
     file_write, inode_index, inventory,
     mounted::ReadScratch,
+    namespace_edit,
     space::Extent,
     volume_read::{self, PathScratch},
     writable_mount::{Error as MountError, LookupScratch, WritableMount, WriteOptions},
@@ -15,12 +16,13 @@ use bnix_vfs::Seek;
 use core::num::{NonZeroU32, NonZeroU64};
 
 use super::{
-    BAD_ARGUMENT, BAD_HANDLE, CAPACITY, Error, FrameAllocator, IO_ERROR, MountBackend, OpenAccess,
-    SECTOR, Tables, boot_backend, elf, limits,
+    BAD_ARGUMENT, BAD_HANDLE, CAPACITY, Error, FrameAllocator, IO_ERROR, MOUNT_PREFIX,
+    MountBackend, OpenAccess, SECTOR, Tables, boot_backend, elf, limits,
 };
 
 const EMPTY: Extent = Extent { start: 0, end: 0 };
 const PAYLOAD_LIMIT: usize = 128 * SECTOR;
+const CROSS_DEVICE: i64 = -18;
 
 struct LookupBuffers {
     root: [u8; SECTOR],
@@ -128,9 +130,49 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
             )
             .map_err(mount_error)
     }
+    fn rename(&mut self, id: NonZeroU64, descriptor: usize, destination: &str) -> Result<(), i64> {
+        // The scheduler has already captured one canonical absolute path and
+        // validated the issuing owner's persistent descriptor. RootFS exposes
+        // only its shallow directory, and never renames into the boot archive.
+        let name = destination_name(destination)?;
+        self.volume
+            .rename_open(
+                id,
+                descriptor,
+                name,
+                &[],
+                namespace_edit::Scratch {
+                    nodes: &mut [inventory::Node::default(); 2],
+                    jobs: &mut [],
+                    current_claims: &mut [EMPTY; 12],
+                    previous_claims: &mut [EMPTY; 12],
+                    root: &mut [0; SECTOR],
+                    leaf: &mut [0; SECTOR],
+                    index: &mut [0; SECTOR],
+                    new_leaf: &mut [0; SECTOR],
+                    new_index: &mut [0; SECTOR],
+                    transfer: &mut [0; SECTOR],
+                },
+                4,
+            )
+            .map(|_| ())
+            .map_err(mount_error)
+    }
+
     fn requires_recovery(&self) -> bool {
         self.volume.requires_recovery()
     }
+}
+
+fn destination_name(destination: &str) -> Result<&str, i64> {
+    if destination == MOUNT_PREFIX.trim_end_matches('/') {
+        return Err(BAD_ARGUMENT);
+    }
+    let name = destination.strip_prefix(MOUNT_PREFIX).ok_or(CROSS_DEVICE)?;
+    if name.is_empty() || name.contains('/') {
+        return Err(BAD_ARGUMENT);
+    }
+    Ok(name)
 }
 
 fn mount_error<E>(error: MountError<E>) -> i64 {
@@ -140,18 +182,29 @@ fn mount_error<E>(error: MountError<E>) -> i64 {
         }
         MountError::DescriptorLimit | MountError::ProcessLimit => -24,
         MountError::Lookup(volume_read::Error::Denied)
-        | MountError::Write(file_write::Error::Denied) => -13,
+        | MountError::Write(file_write::Error::Denied)
+        | MountError::Namespace(namespace_edit::Error::Denied) => -13,
         MountError::Lookup(volume_read::Error::Missing)
-        | MountError::Write(file_write::Error::Missing) => -2,
-        MountError::Lookup(volume_read::Error::NotDirectory) => -20,
+        | MountError::Write(file_write::Error::Missing)
+        | MountError::Namespace(namespace_edit::Error::Missing) => -2,
+        MountError::Lookup(volume_read::Error::NotDirectory)
+        | MountError::Namespace(namespace_edit::Error::NotDirectory) => -20,
         MountError::Lookup(volume_read::Error::NotFile)
-        | MountError::Write(file_write::Error::NotFile) => -21,
+        | MountError::Write(file_write::Error::NotFile)
+        | MountError::Namespace(namespace_edit::Error::NotFile) => -21,
         MountError::InvalidPath
         | MountError::Offset
-        | MountError::Write(file_write::Error::OffsetOverflow) => BAD_ARGUMENT,
-        MountError::Write(file_write::Error::Full) => -28,
+        | MountError::Write(file_write::Error::OffsetOverflow)
+        | MountError::Namespace(namespace_edit::Error::BadName) => BAD_ARGUMENT,
+        MountError::Write(file_write::Error::Full)
+        | MountError::Namespace(namespace_edit::Error::Full) => -28,
+        MountError::Namespace(namespace_edit::Error::Exists) => -17,
+        MountError::Namespace(namespace_edit::Error::Busy) => -16,
+        MountError::Namespace(namespace_edit::Error::NotEmpty) => -39,
         MountError::Write(file_write::Error::TooLarge) => -27,
-        MountError::Stale | MountError::Write(file_write::Error::Stale) => -116,
+        MountError::Stale
+        | MountError::Write(file_write::Error::Stale)
+        | MountError::Namespace(namespace_edit::Error::Stale) => -116,
         _ => IO_ERROR,
     }
 }
