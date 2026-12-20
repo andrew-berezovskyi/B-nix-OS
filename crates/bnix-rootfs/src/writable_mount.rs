@@ -143,6 +143,12 @@ struct NestedMountEdit<'a> {
     change: namespace_edit::nested::NestedChange<'a>,
 }
 
+enum StreamPath<'a> {
+    Shallow,
+    Canonical(LookupScratch<'a>),
+    FixedRange(LookupScratch<'a>),
+}
+
 pub struct WriteOptions<'a> {
     pub pinned: &'a [Extent],
     pub inventory_budget: u32,
@@ -406,7 +412,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         scratch: file_write::StreamScratch<'_>,
         options: WriteOptions<'_>,
     ) -> Result<usize, Error<D::Error>> {
-        self.stream_write(id, descriptor, bytes, scratch, options, None)
+        self.stream_write(id, descriptor, bytes, scratch, options, StreamPath::Shallow)
     }
 
     /// Stream a write to an existing file resolved through its stored
@@ -423,7 +429,39 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         scratch: file_write::StreamScratch<'_>,
         options: WriteOptions<'_>,
     ) -> Result<usize, Error<D::Error>> {
-        self.stream_write(id, descriptor, bytes, scratch, options, Some(lookup))
+        self.stream_write(
+            id,
+            descriptor,
+            bytes,
+            scratch,
+            options,
+            StreamPath::Canonical(lookup),
+        )
+    }
+
+    /// Publish a fixed-length write to the file identified by this registered
+    /// caller's stored canonical descriptor path. The immutable input is
+    /// supplied by the trusted caller, and only touched logical sectors are
+    /// replaced. Nonempty writes cannot extend the file; unchanged data
+    /// remains immutable in the retained trees. A successful publication
+    /// advances only the issuing descriptor's cursor.
+    pub fn write_streaming_range_path(
+        &mut self,
+        id: NonZeroU64,
+        descriptor: usize,
+        bytes: &[u8],
+        lookup: LookupScratch<'_>,
+        scratch: file_write::StreamScratch<'_>,
+        options: WriteOptions<'_>,
+    ) -> Result<usize, Error<D::Error>> {
+        self.stream_write(
+            id,
+            descriptor,
+            bytes,
+            scratch,
+            options,
+            StreamPath::FixedRange(lookup),
+        )
     }
 
     fn stream_write(
@@ -433,10 +471,15 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         bytes: &[u8],
         scratch: file_write::StreamScratch<'_>,
         options: WriteOptions<'_>,
-        lookup: Option<LookupScratch<'_>>,
+        path: StreamPath<'_>,
     ) -> Result<usize, Error<D::Error>> {
         let (index, credentials, handle, after) =
             self.write_target(id, descriptor, bytes.len(), &mut *scratch.root)?;
+        let fixed_range = matches!(&path, StreamPath::FixedRange(_));
+        let lookup = match path {
+            StreamPath::Shallow => None,
+            StreamPath::Canonical(lookup) | StreamPath::FixedRange(lookup) => Some(lookup),
+        };
         let authorized = if let Some(lookup) = lookup {
             let mut reader = self.reader(lookup.root)?;
             let file = reader
@@ -456,8 +499,18 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         } else {
             None
         };
+        let expected_length = if fixed_range {
+            Some(authorized.as_ref().ok_or(Error::Stale)?.len_bytes())
+        } else {
+            None
+        };
         let mut source = SliceSource(bytes);
-        let result = file_write::write_at_streaming_target(
+        let publish = if fixed_range {
+            file_write::write_at_streaming_range_target
+        } else {
+            file_write::write_at_streaming_target
+        };
+        let result = publish(
             self.device,
             file_write::WriteTarget {
                 request: file_write::StreamRequest {
@@ -478,7 +531,16 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
             options.transfer,
         );
         match result {
-            Ok(outcome) => self.complete_write(index, descriptor, bytes.len(), after, outcome),
+            Ok(outcome) => {
+                let length = match &outcome {
+                    Outcome::Unchanged { length } | Outcome::Committed { length, .. } => *length,
+                };
+                if expected_length.is_some_and(|expected| length != expected) {
+                    self.lifecycle = Lifecycle::RecoveryRequired;
+                    return Err(Error::RecoveryRequired);
+                }
+                self.complete_write(index, descriptor, bytes.len(), after, outcome)
+            }
             Err(file_write::StreamError::File(error)) => {
                 // These preflight errors may indicate an exhausted or stale
                 // transport even though no new sector has been submitted.
