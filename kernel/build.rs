@@ -7,6 +7,7 @@ fn main() {
         env!("CARGO_MANIFEST_DIR"),
     );
 
+    println!("cargo:rustc-check-cfg=cfg(bnix_ap_native_deferred_write)");
     if env::var_os("CARGO_FEATURE_VM_TEST").is_none() {
         return;
     }
@@ -42,6 +43,21 @@ fn main() {
     if env::var_os("BNIX_AP_NATIVE_TIMER_TEST").as_deref() == Some(std::ffi::OsStr::new("1")) {
         println!("cargo:rustc-cfg=bnix_ap_native_timer");
         build_probe("ap-native-timer-probe", "bnix_ap_native_timer_probe");
+    }
+    println!("cargo:rerun-if-env-changed=BNIX_AP_NATIVE_DEFERRED_WRITE_TEST");
+    match env::var("BNIX_AP_NATIVE_DEFERRED_WRITE_TEST")
+        .ok()
+        .as_deref()
+    {
+        Some("valid" | "bad-address" | "bad-handle") => {
+            println!("cargo:rustc-cfg=bnix_ap_native_deferred_write");
+            build_probe(
+                "ap-native-deferred-write-probe",
+                "bnix_ap_native_deferred_write_probe",
+            );
+        }
+        None => {}
+        Some(_) => panic!("unsupported ordinary AP deferred WRITE profile"),
     }
     println!("cargo:rustc-check-cfg=cfg(bnix_ap_elf_timer)");
     println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_TIMER_TEST");

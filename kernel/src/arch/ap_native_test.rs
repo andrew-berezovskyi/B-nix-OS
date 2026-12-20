@@ -32,10 +32,14 @@ const EXPECTED_FAULT: Option<Fault> = if cfg!(bnix_ap_native_fault_ud) {
 } else {
     None
 };
+#[cfg(bnix_ap_native_deferred_write)]
+mod deferred;
 mod timer;
+pub(crate) const DEFERRED_ENABLED: bool = cfg!(bnix_ap_native_deferred_write);
 pub(super) const TIMER_ENABLED: bool = cfg!(bnix_ap_native_timer);
 pub(super) const FAULT_ENABLED: bool = EXPECTED_FAULT.is_some();
-pub(crate) const ENABLED: bool = TIMER_ENABLED
+pub(crate) const ENABLED: bool = DEFERRED_ENABLED
+    || TIMER_ENABLED
     || FAULT_ENABLED
     || matches!(option_env!("BNIX_AP_NATIVE_CONTEXT_TEST"), Some(value) if matches!(value.as_bytes(), [b'1']));
 const WAIT: usize = 250_000_000;
@@ -89,6 +93,11 @@ static REQUEST: Request = Request {
 };
 
 pub(super) fn run_ap(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64, bytes: u64) {
+    if DEFERRED_ENABLED {
+        #[cfg(bnix_ap_native_deferred_write)]
+        deferred::run_ap(slot, lapic, root, rsp0, top, bytes);
+        return;
+    }
     if !(0..WAIT).any(|_| {
         let published = REQUEST.target.load(Ordering::Acquire) != usize::MAX;
         if !published {
@@ -223,6 +232,10 @@ pub(crate) fn run_bsp(
     boot: &Boot,
     archive: &bnix_initramfs::Archive<'_>,
 ) -> Result<(), Error> {
+    if DEFERRED_ENABLED {
+        #[cfg(bnix_ap_native_deferred_write)]
+        return deferred::run_bsp(tables, frames, boot);
+    }
     if !paging::interrupts_disabled()
         || mp::native_bsp_slot().map(mp::NativeCpuSlot::index) != Some(boot.bsp())
         || REQUEST.target.load(Ordering::Acquire) != usize::MAX

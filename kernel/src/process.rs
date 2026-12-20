@@ -339,6 +339,19 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
         }
         #[cfg(feature = "vm-test")]
         if arch::mp::native_bsp_slot().is_none() && frame.rax != EXIT {
+            #[cfg(bnix_ap_native_deferred_write)]
+            if arch::ap_native_test::DEFERRED_ENABLED && context.preemptible && frame.rax == WRITE {
+                context.blocking.set(Some(Blocking::ApDeferredWrite(
+                    ap_native_scheduler::DeferredWrite {
+                        handle: frame.rdi,
+                        address: frame.rsi,
+                        count: frame.rdx,
+                    },
+                )));
+                frame.rax = 0;
+                frame.enable_preemptible_return();
+                return Disposition::Park;
+            }
             arch::ap_native_test::record_denial(frame.rax);
             frame.rax = NOT_IMPLEMENTED as u64;
             if context.preemptible {
@@ -607,6 +620,8 @@ pub(crate) fn boot_init<'kernel>(
 }
 
 enum Blocking {
+    #[cfg(all(feature = "vm-test", bnix_ap_native_deferred_write))]
+    ApDeferredWrite(ap_native_scheduler::DeferredWrite),
     #[cfg(feature = "vm-test")]
     Sleep(u64),
     Wait {

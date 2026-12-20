@@ -308,7 +308,10 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
         // SAFETY: The BSP finishes all gates before releasing any AP.
         unsafe {
             *probe = core::array::from_fn(parked_gate);
-            if super::ap_native_test::FAULT_ENABLED || super::ap_native_test::TIMER_ENABLED {
+            if super::ap_native_test::FAULT_ENABLED
+                || super::ap_native_test::TIMER_ENABLED
+                || super::ap_native_test::DEFERRED_ENABLED
+            {
                 for vector in 0..32 {
                     (*probe)[vector] = super::exceptions::ap_process_gate(vector);
                 }

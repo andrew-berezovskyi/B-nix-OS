@@ -184,7 +184,9 @@ extern "C" fn bnix_exception(vector: usize, code: u64, ip: u64, frame: usize, cs
     // SAFETY: Reading CR2 at CPL0 is permitted and changes no machine state.
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags)) };
     #[cfg(feature = "vm-test")]
-    if (super::ap_native_test::FAULT_ENABLED || super::ap_native_test::TIMER_ENABLED)
+    if (super::ap_native_test::FAULT_ENABLED
+        || super::ap_native_test::TIMER_ENABLED
+        || super::ap_native_test::DEFERRED_ENABLED)
         && super::mp::current_registered_ap()
     {
         dispatch_ap_fault(vector, code, ip, frame, cs, cr2);
