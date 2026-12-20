@@ -145,14 +145,14 @@ fn mount(disk: &mut Disk) -> Owner<'_> {
         VOLUME,
         &mut [0; WIDTH],
         inventory::Scratch {
-            nodes: &mut [inventory::Node::default(); 2],
-            jobs: &mut [],
-            claims: &mut [EMPTY; 12],
+            nodes: &mut [inventory::Node::default(); 4],
+            jobs: &mut [inventory::DirectoryJob::default(); 2],
+            claims: &mut [EMPTY; 16],
             root: &mut [0; WIDTH],
             leaf: &mut [0; WIDTH],
             inode: &mut [0; WIDTH],
         },
-        4,
+        8,
     )
     .unwrap()
 }
@@ -890,4 +890,305 @@ fn descriptor_rename_uses_stored_source_and_parent_authority_without_widening_ac
         Ok(namespace_edit::Outcome::Unchanged)
     );
     assert_eq!((owner.device.writes, owner.device.flushes), (3, 2));
+}
+
+fn remove_name(
+    owner: &mut Owner<'_>,
+    process: u64,
+    name: &str,
+    removal: Removal,
+    pins: &[Extent],
+) -> Result<namespace_edit::Outcome, Error<&'static str>> {
+    owner.remove_name(
+        id(process),
+        name,
+        removal,
+        pins,
+        namespace_edit::Scratch {
+            nodes: &mut [inventory::Node::default(); 4],
+            jobs: &mut [inventory::DirectoryJob::default(); 2],
+            current_claims: &mut [EMPTY; 16],
+            previous_claims: &mut [EMPTY; 16],
+            root: &mut [0; WIDTH],
+            leaf: &mut [0; WIDTH],
+            index: &mut [0; WIDTH],
+            new_leaf: &mut [0; WIDTH],
+            new_index: &mut [0; WIDTH],
+            transfer: &mut [0; WIDTH],
+        },
+        8,
+    )
+}
+
+#[test]
+fn path_unlink_checks_parent_and_name_without_file_data_access() {
+    let mut disk = disk(0);
+    let original = disk.sectors;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    owner.register(id(2), GROUP).unwrap();
+    assert_eq!(
+        owner.open(id(1), "report", Access::ReadOnly, Lookup::new().scratch()),
+        Err(Error::Lookup(volume_read::Error::Denied))
+    );
+    assert_eq!(
+        remove_name(&mut owner, 2, "report", Removal::Unlink, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Denied))
+    );
+    assert_eq!(
+        remove_name(&mut owner, 2, "missing", Removal::Unlink, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Denied))
+    );
+    assert_eq!(
+        remove_name(&mut owner, 1, "missing", Removal::Unlink, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Missing))
+    );
+    assert_eq!(
+        remove_name(&mut owner, 1, "../report", Removal::Unlink, &[]),
+        Err(Error::InvalidPath)
+    );
+    assert_eq!(
+        remove_name(&mut owner, 1, "report", Removal::Rmdir, &[]),
+        Err(Error::Namespace(namespace_edit::Error::NotDirectory))
+    );
+    assert_eq!(
+        remove_name(&mut owner, 1, "report", Removal::Unlink, &[extent(9, 40)]),
+        Err(Error::Namespace(namespace_edit::Error::Full))
+    );
+    assert_eq!(owner.device.sectors, original);
+    assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+    let result = remove_name(&mut owner, 1, "report", Removal::Unlink, &[]).unwrap();
+    let namespace_edit::Outcome::Committed(commit) = result else {
+        panic!("unlink did not commit")
+    };
+    assert_eq!(owner.checkpoint(), commit.checkpoint);
+    assert_eq!(
+        (
+            commit.slot,
+            commit.checkpoint.generation,
+            commit.checkpoint.root_lba
+        ),
+        (0, id(9), 11)
+    );
+    assert_eq!(
+        owner.open(id(1), "report", Access::ReadOnly, Lookup::new().scratch()),
+        Err(Error::Lookup(volume_read::Error::Missing))
+    );
+    assert_eq!(&owner.device.sectors[2..9], &original[2..9]);
+    assert_eq!((owner.device.writes, owner.device.flushes), (4, 2));
+    // The old file's identity remains protected by the durable peer checkpoint.
+    assert_eq!(
+        edit_namespace(
+            &mut owner,
+            1,
+            "other",
+            9,
+            Change::Create { mode: 0o640 },
+            &[]
+        ),
+        Err(Error::Namespace(namespace_edit::Error::InodeInUse(id(9))))
+    );
+    assert!(!owner.requires_recovery());
+}
+
+#[test]
+fn path_unlink_busy_is_authorized_first_and_checks_all_registered_owners() {
+    let mut disk = disk(0o640);
+    let original = disk.sectors;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    owner.register(id(2), GROUP).unwrap();
+    let one = owner
+        .open(id(1), "report", Access::WriteOnly, Lookup::new().scratch())
+        .unwrap();
+    let two = owner
+        .open(id(2), "report", Access::ReadOnly, Lookup::new().scratch())
+        .unwrap();
+    assert_eq!(
+        remove_name(&mut owner, 2, "report", Removal::Unlink, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Denied))
+    );
+    assert_eq!(
+        remove_name(&mut owner, 1, "report", Removal::Unlink, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Busy))
+    );
+    owner.close(id(1), one).unwrap();
+    assert_eq!(
+        remove_name(&mut owner, 1, "report", Removal::Unlink, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Busy))
+    );
+    assert_eq!(owner.device.sectors, original);
+    assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+    assert_eq!(owner.handle(id(2), two).unwrap().2.name(), "report");
+    owner.remove(id(2)).unwrap();
+    assert!(
+        matches!(remove_name(&mut owner, 1, "report", Removal::Unlink, &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(9))
+    );
+    assert_eq!((owner.device.writes, owner.device.flushes), (4, 2));
+}
+
+#[test]
+fn path_rmdir_rejects_wrong_type_and_removes_inaccessible_empty_child() {
+    let mut disk = disk(0o640);
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    owner.register(id(2), GROUP).unwrap();
+    assert!(matches!(
+        edit_namespace(&mut owner, 1, "folder", 10, Change::Mkdir { mode: 0 }, &[]),
+        Ok(namespace_edit::Outcome::Committed(_))
+    ));
+    let before = owner.device.sectors;
+    let counts = (owner.device.writes, owner.device.flushes);
+    assert_eq!(
+        remove_name(&mut owner, 1, "folder", Removal::Unlink, &[]),
+        Err(Error::Namespace(namespace_edit::Error::NotFile))
+    );
+    assert_eq!(
+        remove_name(&mut owner, 2, "folder", Removal::Rmdir, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Denied))
+    );
+    assert_eq!(owner.device.sectors, before);
+    assert_eq!((owner.device.writes, owner.device.flushes), counts);
+    assert!(
+        matches!(remove_name(&mut owner, 1, "folder", Removal::Rmdir, &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(10))
+    );
+    assert_eq!(
+        remove_name(&mut owner, 1, "folder", Removal::Rmdir, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Missing))
+    );
+    assert_eq!((owner.device.writes, owner.device.flushes), (9, 4));
+    assert_eq!(
+        edit_namespace(
+            &mut owner,
+            1,
+            "new-folder",
+            10,
+            Change::Mkdir { mode: 0o700 },
+            &[]
+        ),
+        Err(Error::Namespace(namespace_edit::Error::InodeInUse(id(10))))
+    );
+    assert!(!owner.requires_recovery());
+}
+
+#[test]
+fn path_rmdir_valid_nonempty_child_refuses_without_mutation() {
+    let mut disk = disk(0o640);
+    {
+        let mut owner = mount(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        assert!(
+            matches!(edit_namespace(&mut owner, 1, "folder", 10, Change::Mkdir { mode: 0o700 }, &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.root_lba == 12)
+        );
+    }
+    let geometry = disk.geometry();
+    volume::child::encode(
+        geometry,
+        11,
+        volume::child::Metadata {
+            directory: RootDirectory {
+                inode: id(10),
+                uid: OWNER.uid,
+                gid: OWNER.gid,
+                mode: 0o700,
+            },
+            parent: id(1),
+        },
+        &[extent(13, 14)],
+        &mut disk.sectors[11],
+    )
+    .unwrap();
+    directory::encode(
+        id(10),
+        &[Entry {
+            inode: id(11),
+            kind: Kind::File,
+            name: "inner",
+        }],
+        &mut disk.sectors[13],
+    )
+    .unwrap();
+    inode::encode(
+        geometry,
+        14,
+        inode::Metadata {
+            inode: id(11),
+            len_bytes: 0,
+            uid: OWNER.uid,
+            gid: OWNER.gid,
+            mode: 0o600,
+        },
+        &[],
+        &mut disk.sectors[14],
+    )
+    .unwrap();
+    inode_index::encode(
+        geometry,
+        10,
+        &[
+            inode_index::Entry {
+                inode: id(9),
+                metadata_lba: 6,
+            },
+            inode_index::Entry {
+                inode: id(10),
+                metadata_lba: 11,
+            },
+            inode_index::Entry {
+                inode: id(11),
+                metadata_lba: 14,
+            },
+        ],
+        &mut disk.sectors[10],
+    )
+    .unwrap();
+    let before = disk.sectors;
+    let counts = (disk.writes, disk.flushes);
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    assert_eq!(
+        remove_name(&mut owner, 1, "folder", Removal::Rmdir, &[]),
+        Err(Error::Namespace(namespace_edit::Error::NotEmpty))
+    );
+    assert_eq!(owner.device.sectors, before);
+    assert_eq!((owner.device.writes, owner.device.flushes), counts);
+    assert!(!owner.requires_recovery());
+}
+
+#[test]
+fn path_removal_stale_and_uncertain_publication_poison_owner() {
+    let mut stale = disk(0o640);
+    let mut owner = mount(&mut stale);
+    owner.register(id(1), OWNER).unwrap();
+    replace_same_generation_checkpoint(&mut owner);
+    let before = owner.device.sectors;
+    assert_eq!(
+        remove_name(&mut owner, 1, "report", Removal::Unlink, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Stale))
+    );
+    assert_eq!(owner.device.sectors, before);
+    assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+    assert!(owner.requires_recovery());
+    let mut disk = disk(0o640);
+    disk.fail_flush = true;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    assert!(matches!(
+        remove_name(&mut owner, 1, "report", Removal::Unlink, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Publish(_)))
+    ));
+    assert!(owner.requires_recovery());
+    assert_eq!(owner.checkpoint().generation, id(8));
+    assert_eq!((owner.device.writes, owner.device.flushes), (3, 1));
+    assert_eq!(
+        remove_name(&mut owner, 1, "report", Removal::Unlink, &[]),
+        Err(Error::RecoveryRequired)
+    );
+    assert_eq!(
+        crate::recover(owner.device, &mut [0; WIDTH])
+            .unwrap()
+            .checkpoint
+            .generation,
+        id(8)
+    );
 }
