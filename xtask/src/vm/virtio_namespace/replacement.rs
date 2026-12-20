@@ -62,7 +62,11 @@ pub(crate) fn create_disk(output: &Path, full: bool) -> Result<Disk> {
 }
 
 pub(super) fn original_image(geometry: Geometry) -> Result<Vec<u8>> {
-    let mut original = partition_image(0x38, LAST);
+    original_image_for(geometry, 0x38, LAST)
+}
+
+pub(super) fn original_image_for(geometry: Geometry, tag: u8, last: u64) -> Result<Vec<u8>> {
+    let mut original = partition_image(tag, last);
     for (root, file, step, offset) in [(2, 6, 11, 0x65), (8, 12, 17, 0x42)] {
         encode_tree(
             &mut original,
@@ -78,8 +82,8 @@ pub(super) fn original_image(geometry: Geometry) -> Result<Vec<u8>> {
         )?;
         write_payload(&mut original, file, 600, step, offset);
     }
-    checkpoint(&mut original, geometry, VOLUME, 0, 7, 2)?;
-    checkpoint(&mut original, geometry, VOLUME, 1, 12, 8)?;
+    checkpoint(&mut original, geometry, guid(tag, 3), 0, 7, 2)?;
+    checkpoint(&mut original, geometry, guid(tag, 3), 1, 12, 8)?;
     Ok(original)
 }
 

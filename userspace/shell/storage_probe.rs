@@ -8,6 +8,8 @@ const REPORT: &str = "/mnt/rootfs/report";
 const RENAMED: &str = "/mnt/rootfs/renamed";
 const CREATED: &str = "/mnt/rootfs/created";
 const FOLDER: &str = "/mnt/rootfs/folder";
+const WORK: &str = "/mnt/rootfs/work";
+const TRASH: &str = "/mnt/rootfs/trash";
 const MOTD: &str = "/etc/motd";
 const SLOTS: u64 = 8;
 
@@ -340,8 +342,90 @@ fn exercise_rmdir_refusal() -> bool {
     open(FOLDER) == -2 && remove(FOLDER, file_remove::RMDIR) == -30
 }
 
+fn verify_work(descriptor: u64) -> bool {
+    let mut bytes = [0; 256];
+    let mut tail = [0x5a; 4];
+    seek(descriptor, 0, 0) == 0
+        && read(descriptor, &mut bytes) == 256
+        && &bytes[..5] == b"HELLO"
+        && bytes[5..].iter().all(|&byte| byte == 0)
+        && read(descriptor, &mut bytes) == 256
+        && bytes[..253].iter().all(|&byte| byte == 0)
+        && &bytes[253..] == b"RAN"
+        && read(descriptor, &mut tail) == 2
+        && &tail[..2] == b"GE"
+        && tail[2..] == [0x5a; 2]
+        && read(descriptor, &mut tail) == 0
+        && seek(descriptor, 0, 1) == 514
+}
+
+fn exercise_native() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let peer = first + 1;
+    let mut initial = [0; 5];
+    create(WORK, 0o640) == 0
+        && open_access(WORK, file_access::READ_WRITE) == first as i64
+        && write(first, b"HELLO") == 5
+        && seek(first, 0, 0) == 0
+        && read(first, &mut initial) == 5
+        && &initial == b"HELLO"
+        && create(FOLDER, file_create::DIRECTORY | 0o750) == 0
+        && open(FOLDER) == -21
+        && seek(first, 509, 0) == 509
+        && write(first, b"RANGE") == 5
+        && seek(first, 0, 1) == 514
+        && rename(first, RENAMED) == 0
+        && open(WORK) == -2
+        && open(RENAMED) == peer as i64
+        && seek(first, 0, 1) == 514
+        && seek(peer, 0, 1) == 0
+        && verify_work(first)
+        && seek(peer, 0, 1) == 0
+        && close(peer) == 0
+        && close(first) == 0
+        && create(TRASH, 0o640) == 0
+        && open(TRASH) == first as i64
+        && remove(TRASH, file_remove::UNLINK) == -16
+        && close(first) == 0
+        && remove(TRASH, file_remove::UNLINK) == 0
+        && remove(FOLDER, file_remove::RMDIR) == 0
+        && open(TRASH) == -2
+        && open(FOLDER) == -2
+        && report_preserved()
+}
+
+fn exercise_native_refusal() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    open(RENAMED) == first as i64
+        && verify_work(first)
+        && close(first) == 0
+        && open(WORK) == -2
+        && open(TRASH) == -2
+        && open(FOLDER) == -2
+        && open_access(RENAMED, file_access::READ_WRITE) == -30
+        && create(WORK, 0o640) == -30
+        && remove(RENAMED, file_remove::UNLINK) == -30
+}
+
 pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
     match line {
+        b"rw-native" | b"rw-native-refused" => {
+            let writable = line == b"rw-native";
+            if !(if writable {
+                exercise_native()
+            } else {
+                exercise_native_refusal()
+            }) {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(if writable {
+                b"storage-rw-native-ok\n"
+            } else {
+                b"storage-rw-native-refused-ok\n"
+            })?;
+            Ok(Some(0))
+        }
         b"fd-fault" => {
             if !exercise() {
                 write_console(b"storage-probe-failed\n")?;

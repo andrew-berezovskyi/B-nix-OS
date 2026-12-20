@@ -135,8 +135,9 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
                         &multiprocessor,
                         |device, tables, frames| {
                             let identity = device.volume_id();
+                            let native = device.native_profile();
                             let result = process::native_mount::boot_writable(
-                                tables, frames, init, &archive, device, identity,
+                                tables, frames, init, &archive, device, identity, native,
                             );
                             if let Err(error) = &result {
                                 arch::serial::line(format_args!(

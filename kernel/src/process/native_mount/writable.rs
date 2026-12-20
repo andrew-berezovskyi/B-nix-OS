@@ -24,35 +24,51 @@ const EMPTY: Extent = Extent { start: 0, end: 0 };
 const PAYLOAD_LIMIT: usize = 128 * SECTOR;
 const CROSS_DEVICE: i64 = -18;
 
-struct NamespaceBuffers {
-    nodes: [inventory::Node; 2],
-    jobs: [inventory::DirectoryJob; 1],
-    current_claims: [Extent; 12],
-    previous_claims: [Extent; 12],
+struct FilesystemBuffers {
+    nodes: Vec<inventory::Node>,
+    jobs: Vec<inventory::DirectoryJob>,
+    current_claims: Vec<Extent>,
+    previous_claims: Vec<Extent>,
     root: [u8; SECTOR],
     leaf: [u8; SECTOR],
     index: [u8; SECTOR],
     new_leaf: [u8; SECTOR],
     new_index: [u8; SECTOR],
     transfer: [u8; SECTOR],
+    inode: [u8; SECTOR],
+    stage: [u8; 2 * SECTOR],
 }
 
-impl NamespaceBuffers {
-    fn new() -> Self {
-        Self {
-            nodes: [inventory::Node::default(); 2],
-            jobs: [inventory::DirectoryJob::default(); 1],
-            current_claims: [EMPTY; 12],
-            previous_claims: [EMPTY; 12],
+fn filled_buffer<T: Clone>(count: usize, value: T) -> Result<Vec<T>, Error> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(count)
+        .map_err(|_| Error::Control("writable RootFS scratch allocation failed"))?;
+    buffer.resize(count, value);
+    Ok(buffer)
+}
+
+impl FilesystemBuffers {
+    fn new(native: bool) -> Result<Self, Error> {
+        // A 512-byte shallow index fits 29 nodes, with at most 28 data
+        // extents per file inode. Reserve all owned ranges per snapshot.
+        let (nodes, jobs, claims) = if native { (29, 29, 845) } else { (2, 1, 12) };
+        Ok(Self {
+            nodes: filled_buffer(nodes, inventory::Node::default())?,
+            jobs: filled_buffer(jobs, inventory::DirectoryJob::default())?,
+            current_claims: filled_buffer(claims, EMPTY)?,
+            previous_claims: filled_buffer(claims, EMPTY)?,
             root: [0; SECTOR],
             leaf: [0; SECTOR],
             index: [0; SECTOR],
             new_leaf: [0; SECTOR],
             new_index: [0; SECTOR],
             transfer: [0; SECTOR],
-        }
+            inode: [0; SECTOR],
+            stage: [0; 2 * SECTOR],
+        })
     }
-    fn scratch(&mut self) -> namespace_edit::Scratch<'_> {
+    fn namespace(&mut self) -> namespace_edit::Scratch<'_> {
         namespace_edit::Scratch {
             nodes: &mut self.nodes,
             jobs: &mut self.jobs,
@@ -64,6 +80,47 @@ impl NamespaceBuffers {
             new_leaf: &mut self.new_leaf,
             new_index: &mut self.new_index,
             transfer: &mut self.transfer,
+        }
+    }
+    fn inventory(&mut self) -> inventory::Scratch<'_> {
+        inventory::Scratch {
+            nodes: &mut self.nodes,
+            jobs: &mut self.jobs,
+            claims: &mut self.current_claims,
+            root: &mut self.root,
+            leaf: &mut self.leaf,
+            inode: &mut self.inode,
+        }
+    }
+    fn buffered<'a>(&'a mut self, payload: &'a mut [u8]) -> file_write::Scratch<'a> {
+        file_write::Scratch {
+            nodes: &mut self.nodes,
+            jobs: &mut self.jobs,
+            current_claims: &mut self.current_claims,
+            previous_claims: &mut self.previous_claims,
+            root: &mut self.root,
+            leaf: &mut self.leaf,
+            index: &mut self.index,
+            inode: &mut self.inode,
+            new_index: &mut self.new_index,
+            transfer: &mut self.transfer,
+            stage: &mut self.stage,
+            payload,
+        }
+    }
+    fn streaming(&mut self) -> file_write::StreamScratch<'_> {
+        file_write::StreamScratch {
+            nodes: &mut self.nodes,
+            jobs: &mut self.jobs,
+            current_claims: &mut self.current_claims,
+            previous_claims: &mut self.previous_claims,
+            root: &mut self.root,
+            leaf: &mut self.leaf,
+            index: &mut self.index,
+            inode: &mut self.inode,
+            new_index: &mut self.new_index,
+            transfer: &mut self.transfer,
+            stage: &mut self.stage,
         }
     }
 }
@@ -103,7 +160,9 @@ impl LookupBuffers {
 struct Backend<'device, D: WritableBlockDevice> {
     volume: WritableMount<'device, D, CAPACITY, CAPACITY>,
     lookup: LookupBuffers,
+    buffers: FilesystemBuffers,
     payload: Vec<u8>,
+    native: bool,
 }
 
 impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
@@ -147,41 +206,32 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
         self.volume.close(id, descriptor).map_err(mount_error)
     }
     fn write(&mut self, id: NonZeroU64, descriptor: usize, input: &[u8]) -> Result<usize, i64> {
-        self.volume
-            .write(
+        let options = WriteOptions {
+            pinned: &[],
+            inventory_budget: 8,
+            transfer: NonZeroU32::MIN,
+        };
+        let result = if self.native {
+            self.volume
+                .write_streaming(id, descriptor, input, self.buffers.streaming(), options)
+        } else {
+            self.volume.write(
                 id,
                 descriptor,
                 input,
-                file_write::Scratch {
-                    nodes: &mut [inventory::Node::default(); 2],
-                    jobs: &mut [],
-                    current_claims: &mut [EMPTY; 12],
-                    previous_claims: &mut [EMPTY; 12],
-                    root: &mut [0; SECTOR],
-                    leaf: &mut [0; SECTOR],
-                    index: &mut [0; SECTOR],
-                    inode: &mut [0; SECTOR],
-                    new_index: &mut [0; SECTOR],
-                    transfer: &mut [0; SECTOR],
-                    stage: &mut [0; SECTOR * 2],
-                    payload: &mut self.payload,
-                },
-                WriteOptions {
-                    pinned: &[],
-                    inventory_budget: 4,
-                    transfer: NonZeroU32::MIN,
-                },
+                self.buffers.buffered(&mut self.payload),
+                options,
             )
-            .map_err(mount_error)
+        };
+        result.map_err(mount_error)
     }
     fn rename(&mut self, id: NonZeroU64, descriptor: usize, destination: &str) -> Result<(), i64> {
         // The scheduler has already captured one canonical absolute path and
         // validated the issuing owner's persistent descriptor. RootFS exposes
         // only its shallow directory, and never renames into the boot archive.
         let name = destination_name(destination)?;
-        let mut buffers = NamespaceBuffers::new();
         self.volume
-            .rename_open(id, descriptor, name, &[], buffers.scratch(), 8)
+            .rename_open(id, descriptor, name, &[], self.buffers.namespace(), 8)
             .map(|_| ())
             .map_err(mount_error)
     }
@@ -190,9 +240,8 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
             RemoveKind::Unlink => namespace_edit::Removal::Unlink,
             RemoveKind::Rmdir => namespace_edit::Removal::Rmdir,
         };
-        let mut buffers = NamespaceBuffers::new();
         self.volume
-            .remove_name(id, path, removal, &[], buffers.scratch(), 8)
+            .remove_name(id, path, removal, &[], self.buffers.namespace(), 8)
             .map(|_| ())
             .map_err(mount_error)
     }
@@ -208,9 +257,8 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
             CreateKind::File => namespace_edit::Creation::File { mode },
             CreateKind::Directory => namespace_edit::Creation::Directory { mode },
         };
-        let mut buffers = NamespaceBuffers::new();
         self.volume
-            .create_name(id, path, creation, &[], buffers.scratch(), 8)
+            .create_name(id, path, creation, &[], self.buffers.namespace(), 8)
             .map(|_| ())
             .map_err(mount_error)
     }
@@ -233,6 +281,9 @@ fn destination_name(destination: &str) -> Result<&str, i64> {
 
 fn mount_error<E>(error: MountError<E>) -> i64 {
     match error {
+        MountError::StreamWrite(file_write::StreamError::File(error)) => {
+            mount_error(MountError::Write(error))
+        }
         MountError::UnknownProcess | MountError::InvalidDescriptor | MountError::Access => {
             BAD_HANDLE
         }
@@ -274,8 +325,9 @@ pub(crate) fn boot<'kernel, D: WritableBlockDevice>(
     archive: &Archive<'kernel>,
     device: &mut D,
     volume_id: [u8; 16],
+    native: bool,
 ) -> Result<(), elf::LoadError> {
-    let mut backend = prepare_backend(device, volume_id)?;
+    let mut backend = prepare_backend(device, volume_id, native)?;
     boot_backend(tables, frames, executable, archive, &mut backend[0], true)
 }
 
@@ -286,27 +338,16 @@ pub(crate) fn boot<'kernel, D: WritableBlockDevice>(
 fn prepare_backend<'device, D: WritableBlockDevice>(
     device: &'device mut D,
     volume_id: [u8; 16],
+    native: bool,
 ) -> Result<Vec<Backend<'device, D>>, elf::LoadError> {
-    let volume = WritableMount::mount(
-        device,
-        volume_id,
-        &mut [0; SECTOR],
-        inventory::Scratch {
-            nodes: &mut [inventory::Node::default(); 2],
-            jobs: &mut [inventory::DirectoryJob::default(); 1],
-            claims: &mut [EMPTY; 12],
-            root: &mut [0; SECTOR],
-            leaf: &mut [0; SECTOR],
-            inode: &mut [0; SECTOR],
-        },
-        8,
-    )
-    .map_err(|_| Error::Control("writable RootFS mount validation failed"))?;
-    let mut payload = Vec::new();
-    payload
-        .try_reserve_exact(PAYLOAD_LIMIT)
-        .map_err(|_| Error::Control("writable RootFS scratch allocation failed"))?;
-    payload.resize(PAYLOAD_LIMIT, 0);
+    let mut buffers = FilesystemBuffers::new(native)?;
+    let volume = WritableMount::mount(device, volume_id, &mut [0; SECTOR], buffers.inventory(), 8)
+        .map_err(|_| Error::Control("writable RootFS mount validation failed"))?;
+    let payload = if native {
+        Vec::new()
+    } else {
+        filled_buffer(PAYLOAD_LIMIT, 0)?
+    };
     let mut backend = Vec::new();
     backend
         .try_reserve_exact(1)
@@ -314,7 +355,9 @@ fn prepare_backend<'device, D: WritableBlockDevice>(
     backend.push(Backend {
         volume,
         lookup: LookupBuffers::new(),
+        buffers,
         payload,
+        native,
     });
     Ok(backend)
 }
