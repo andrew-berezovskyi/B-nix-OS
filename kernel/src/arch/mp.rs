@@ -11,6 +11,7 @@ use crate::boot::mp::{Boot, MAX_CPUS};
 use super::exceptions::Gate;
 use super::paging;
 
+mod control;
 mod registry;
 use registry::Registry;
 
@@ -38,6 +39,9 @@ const READY: u32 = 1;
 const FAILED: u32 = 2;
 static IDENTITIES: Registry<MAX_CPUS> = Registry::new();
 static NATIVE_BSP: AtomicUsize = AtomicUsize::new(usize::MAX);
+static CONTROL: [control::Queue; MAX_CPUS] = [const { control::Queue::new() }; MAX_CPUS];
+const REGISTER_ENTRY: u64 = 1;
+const RETIRE_BOOT: u64 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NativeCpuSlot(usize);
@@ -60,21 +64,18 @@ pub(crate) fn native_bsp_slot() -> Option<NativeCpuSlot> {
 }
 
 /// Check the hardware descriptor identity of the currently executing AP.
-#[cfg(feature = "vm-test")]
 pub(super) fn registered_ap(slot: usize, lapic_id: u32) -> bool {
     slot != NATIVE_BSP.load(Ordering::Acquire)
         && local_xapic_id(false) == Some(lapic_id)
         && IDENTITIES.active(slot, current_gdtr().base)
 }
 
-#[cfg(feature = "vm-test")]
 pub(super) fn native_ap_slot(slot: usize, lapic_id: u32) -> Option<NativeCpuSlot> {
     registered_ap(slot, lapic_id).then_some(NativeCpuSlot(slot))
 }
 
 /// Recover the already registered hardware TSS RSP0 and guard bounds; callers
 /// cannot install an ordinary native entry stack from a supplied address alone.
-#[cfg(feature = "vm-test")]
 pub(super) fn registered_ap_rsp0(slot: usize, lapic_id: u32) -> Option<(u64, u64)> {
     native_ap_slot(slot, lapic_id)?;
     let bsp = NATIVE_BSP.load(Ordering::Acquire);
@@ -313,6 +314,9 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
         if super::ap_ring3::ENABLED && ap_index == 0 {
             super::ap_ring3::designate(lapic_id);
         }
+        if !CONTROL[slot].publish(slot, REGISTER_ENTRY) {
+            return Err("AP registration control queue already owned");
+        }
         // SAFETY: The loader root still maps the launch record, assembly entry,
         // private stack and boot payload. Each slot is released once.
         unsafe { boot.launch(slot, bnix_mp_enter, slot_state.addr() as u64)? };
@@ -324,6 +328,11 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
                 &*addr_of!((*slot_state).work),
             )
         };
+        wait_control_retired(slot, REGISTER_ENTRY, phase)?;
+        if !CONTROL[slot].publish(slot, RETIRE_BOOT) {
+            return Err("AP retirement control queue publication failed");
+        }
+        wait_control_retired(slot, RETIRE_BOOT, phase)?;
         let mut arrived = false;
         for _ in 0..WAIT_SPINS {
             match phase.load(Ordering::Acquire) {
@@ -342,7 +351,11 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
     let count = boot.cpus().len();
     let aps = count - 1;
     let registered = IDENTITIES.active_count();
-    if registered != count || native_bsp_slot() != Some(NativeCpuSlot(bsp_slot)) {
+    let entry_registered = super::syscall::parked_ap_entries();
+    if registered != count
+        || entry_registered != aps
+        || native_bsp_slot() != Some(NativeCpuSlot(bsp_slot))
+    {
         return Err("final CPU registration disagrees with boot topology");
     }
     super::serial::line(format_args!(
@@ -351,7 +364,69 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
     super::serial::line(format_args!(
         "BNIX_SMP_ONLINE cpus={count} aps={aps} work={aps} guards={count}"
     ));
+    let jobs = aps * 2;
+    let generations = if aps == 0 { 0 } else { RETIRE_BOOT };
+    super::serial::line(format_args!(
+        "BNIX_AP_ENTRY_REGISTRY_OK cpus={count} aps={aps} registered={entry_registered} jobs={jobs} generations={generations} retired={jobs} native_owners=1 irq=masked"
+    ));
     Ok(())
+}
+
+fn wait_control_retired(
+    slot: usize,
+    generation: u64,
+    phase: &AtomicU32,
+) -> Result<(), &'static str> {
+    for _ in 0..WAIT_SPINS {
+        if CONTROL[slot].retired(slot, generation) {
+            return Ok(());
+        }
+        if phase.load(Ordering::Acquire) == FAILED {
+            return Err("AP control job failed");
+        }
+        core::hint::spin_loop();
+    }
+    Err("AP control job retirement timed out")
+}
+
+fn run_boot_control(slot: usize, lapic: u32, root: u64, rsp0: u64) -> bool {
+    let queue = &CONTROL[slot];
+    let foreign = (slot + 1) % MAX_CPUS;
+    if !registered_ap(slot, lapic)
+        || paging::root() != root
+        || !paging::interrupts_disabled()
+        || queue.claim(foreign, REGISTER_ENTRY)
+        || !queue.claim(slot, REGISTER_ENTRY)
+        || queue.claim(slot, REGISTER_ENTRY)
+    {
+        return false;
+    }
+    if super::cpu::detect().is_err()
+        || !super::syscall::register_parked_ap(slot, lapic, rsp0, STACK_BYTES as u64)
+        || !queue.retire(slot, REGISTER_ENTRY)
+        || queue.retire(slot, REGISTER_ENTRY)
+    {
+        return false;
+    }
+    // The first release authorizes the BSP to publish the exact successor.
+    // Only this AP can claim it; the bounded spin is boot-only with IF clear.
+    if !(0..WAIT_SPINS).any(|_| {
+        let claimed = queue.claim(slot, RETIRE_BOOT);
+        if !claimed {
+            core::hint::spin_loop();
+        }
+        claimed
+    }) || queue.claim(slot, REGISTER_ENTRY)
+        || queue.claim(foreign, RETIRE_BOOT)
+        || queue.claim(slot, RETIRE_BOOT)
+        || queue.retire(slot, REGISTER_ENTRY)
+        || paging::root() != root
+        || !paging::interrupts_disabled()
+        || !super::syscall::parked_ap_entry_valid(slot, lapic, rsp0, STACK_BYTES as u64)
+    {
+        return false;
+    }
+    queue.retire(slot, RETIRE_BOOT)
 }
 
 fn parked_gate(vector: usize) -> Gate {
@@ -478,6 +553,7 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
         && paging::protections_enabled()
         && paging::interrupts_disabled()
         && IDENTITIES.confirm(topology_slot, actual_gdtr.base).is_ok()
+        && run_boot_control(topology_slot, lapic_id, root, rsp0)
     {
         for _ in 0..WORK_STEPS {
             work.fetch_add(1, Ordering::Relaxed);
