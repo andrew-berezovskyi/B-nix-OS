@@ -84,17 +84,23 @@ impl<const N: usize> ProcessTable<N> {
         self.admit(parent, Some(credentials))
     }
 
-    fn admit(&mut self, parent: Pid, credentials: Option<Credentials>) -> Result<Pid, Error> {
+    /// Predict the next child identity without publishing it or consuming a
+    /// slot. The caller must retain exclusive scheduler ownership until admit.
+    /// Admission repeats the same validation before committing the record.
+    pub fn preflight_spawn(&self, parent: Pid) -> Result<Pid, Error> {
+        self.admission(parent).map(|(_, id, _)| id)
+    }
+
+    fn admission(&self, parent: Pid) -> Result<(usize, Pid, Credentials), Error> {
         let parent_slot = self.index(parent)?;
         let parent_record = self.slots[parent_slot].unwrap();
         if parent_record.outcome.is_some() {
             return Err(Error::ParentExited);
         }
-        let credentials = credentials.unwrap_or(parent_record.credentials);
         let slot = self
             .slots
-            .iter_mut()
-            .find(|slot| slot.is_none())
+            .iter()
+            .position(Option::is_none)
             .ok_or(Error::Full)?;
         // Native results use negative i64 values for errors, so even the
         // final process identity must fit the positive signed result range.
@@ -103,10 +109,15 @@ impl<const N: usize> ProcessTable<N> {
             .checked_add(1)
             .filter(|id| id.get() <= i64::MAX as u64)
             .ok_or(Error::IdExhausted)?;
-        *slot = Some(Process {
+        Ok((slot, id, parent_record.credentials))
+    }
+
+    fn admit(&mut self, parent: Pid, credentials: Option<Credentials>) -> Result<Pid, Error> {
+        let (slot, id, inherited) = self.admission(parent)?;
+        self.slots[slot] = Some(Process {
             id,
             parent,
-            credentials,
+            credentials: credentials.unwrap_or(inherited),
             outcome: None,
         });
         self.last = id;

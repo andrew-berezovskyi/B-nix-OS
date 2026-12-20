@@ -208,3 +208,43 @@ fn early_initial_supervisor_exit_is_terminal_without_fabricating_child_cleanup()
     assert_eq!(table.last, zombie);
     assert!(!table.shutdown_complete());
 }
+
+#[test]
+fn spawn_preflight_predicts_without_publishing_or_consuming_a_pid() {
+    let mut table = ProcessTable::<2>::new(BOOT).unwrap();
+    let predicted = table.preflight_spawn(INIT).unwrap();
+    assert_eq!(table.preflight_spawn(INIT), Ok(predicted));
+    assert_eq!(table.last, INIT);
+    assert_eq!(table.credentials(predicted), Err(Error::Missing));
+    assert!(table.slots[1].is_none());
+    assert_eq!(table.preflight_spawn(predicted), Err(Error::Missing));
+    assert_eq!(table.spawn_with_credentials(INIT, CHILD), Ok(predicted));
+    assert_eq!(table.credentials(predicted), Ok(CHILD));
+    assert_eq!(table.preflight_spawn(INIT), Err(Error::Full));
+    table.exit(predicted, ExitStatus::Exited(0)).unwrap();
+    assert_eq!(table.preflight_spawn(predicted), Err(Error::ParentExited));
+    assert_eq!(table.last, predicted);
+    table.reap(INIT, predicted).unwrap();
+    let replacement = table.preflight_spawn(INIT).unwrap();
+    assert!(replacement > predicted);
+    assert_eq!(table.credentials(replacement), Err(Error::Missing));
+    assert_eq!(table.spawn(INIT), Ok(replacement));
+    assert_eq!(table.credentials(replacement), Ok(BOOT));
+}
+
+#[test]
+fn spawn_preflight_reports_final_identity_and_never_wraps_after_exhaustion() {
+    let mut table = ProcessTable::<2>::new(BOOT).unwrap();
+    table.last = Pid::new(i64::MAX as u64 - 1).unwrap();
+    let final_pid = Pid::new(i64::MAX as u64).unwrap();
+    assert_eq!(table.preflight_spawn(INIT), Ok(final_pid));
+    assert_eq!(table.last.get(), i64::MAX as u64 - 1);
+    assert!(table.slots[1].is_none());
+    assert_eq!(table.spawn(INIT), Ok(final_pid));
+    table.exit(final_pid, ExitStatus::Exited(0)).unwrap();
+    table.reap(INIT, final_pid).unwrap();
+    assert_eq!(table.preflight_spawn(INIT), Err(Error::IdExhausted));
+    assert_eq!(table.spawn(INIT), Err(Error::IdExhausted));
+    assert_eq!(table.last, final_pid);
+    assert!(table.slots[1].is_none());
+}
