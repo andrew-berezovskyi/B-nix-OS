@@ -7,6 +7,10 @@ pub(crate) enum NestedChange<'a> {
         mode: u16,
     },
     Unlink,
+    Mkdir {
+        mode: u16,
+    },
+    Rmdir,
     Rename {
         inode: NonZeroU64,
         destination: &'a str,
@@ -21,11 +25,11 @@ pub(crate) struct NestedEdit<'a> {
     pub change: NestedChange<'a>,
 }
 
-/// Create, unlink or rename a regular file in the authorized existing child.
+/// Modify files or empty child directories in the authorized existing child.
 /// A one-page index permits relocating that child's descriptor without
 /// changing any ancestor directory leaf: references use stable inode IDs.
 /// Each replacement block is reserved outside both complete trees.
-pub(crate) fn edit_file<D: WritableBlockDevice>(
+pub(crate) fn edit_child<D: WritableBlockDevice>(
     device: &mut D,
     request: NestedEdit<'_>,
     pinned: &[Extent],
@@ -34,13 +38,21 @@ pub(crate) fn edit_file<D: WritableBlockDevice>(
     guard: impl FnOnce(NonZeroU64) -> Result<(), Error<D::Error>>,
 ) -> Result<Outcome, Error<D::Error>> {
     directory::validate_name(request.name).map_err(|_| Error::BadName)?;
-    let creating = matches!(request.change, NestedChange::Create { .. });
+    let creating = matches!(
+        request.change,
+        NestedChange::Create { .. } | NestedChange::Mkdir { .. }
+    );
+    let directory_operation = matches!(
+        request.change,
+        NestedChange::Mkdir { .. } | NestedChange::Rmdir
+    );
     match request.change {
         NestedChange::Create { mode } => inode::validate_mode(mode).map_err(Error::Inode)?,
+        NestedChange::Mkdir { mode } => volume::validate_mode(mode).map_err(Error::Child)?,
         NestedChange::Rename { destination, .. } => {
             directory::validate_name(destination).map_err(|_| Error::BadName)?
         }
-        NestedChange::Unlink => {}
+        NestedChange::Unlink | NestedChange::Rmdir => {}
     }
 
     let geometry = device.geometry();
@@ -92,7 +104,7 @@ pub(crate) fn edit_file<D: WritableBlockDevice>(
         None
     };
     let (inode, keep_leaf) = match request.change {
-        NestedChange::Create { .. } => {
+        NestedChange::Create { .. } | NestedChange::Mkdir { .. } => {
             if old_leaf
                 .as_ref()
                 .is_some_and(|leaf| leaf.lookup(request.name).is_some())
@@ -103,7 +115,11 @@ pub(crate) fn edit_file<D: WritableBlockDevice>(
             guard(inode)?;
             let entry = Entry {
                 inode,
-                kind: Kind::File,
+                kind: if directory_operation {
+                    Kind::Directory
+                } else {
+                    Kind::File
+                },
                 name: request.name,
             };
             if let Some(leaf) = old_leaf {
@@ -121,11 +137,20 @@ pub(crate) fn edit_file<D: WritableBlockDevice>(
             }
             (inode, true)
         }
-        NestedChange::Unlink => {
+        NestedChange::Unlink | NestedChange::Rmdir => {
             let leaf = old_leaf.ok_or(Error::Missing)?;
             let target = leaf.lookup(request.name).ok_or(Error::Missing)?;
-            if target.kind != Kind::File {
-                return Err(Error::NotFile);
+            let expected = if directory_operation {
+                Kind::Directory
+            } else {
+                Kind::File
+            };
+            if target.kind != expected {
+                return Err(if directory_operation {
+                    Error::NotDirectory
+                } else {
+                    Error::NotFile
+                });
             }
             guard(target.inode)?;
             if checkpoint.generation.get() == u64::MAX {
@@ -198,6 +223,17 @@ pub(crate) fn edit_file<D: WritableBlockDevice>(
     };
     let current_count = scan(checkpoint, previous, scratch.current_claims)?;
     let previous_count = scan(previous, checkpoint, scratch.previous_claims)?;
+    if matches!(request.change, NestedChange::Rmdir) {
+        require_empty_child(
+            device,
+            geometry,
+            parent.directory.inode,
+            inode,
+            index_lba,
+            [index_sector, transfer, leaf_sector],
+            inventory_budget,
+        )?;
+    }
     let allocated = space::find_free(
         geometry,
         NonZeroU64::new(3 + u64::from(keep_leaf) + u64::from(creating)).unwrap(),
@@ -233,7 +269,7 @@ pub(crate) fn edit_file<D: WritableBlockDevice>(
         }
     });
     match request.change {
-        NestedChange::Create { mode } => {
+        NestedChange::Create { mode } | NestedChange::Mkdir { mode } => {
             let earlier = relocated.clone().take_while(|record| record.inode < inode);
             let later = relocated.skip_while(|record| record.inode < inode);
             inode_index::encode_entries(
@@ -248,22 +284,41 @@ pub(crate) fn edit_file<D: WritableBlockDevice>(
                 new_index,
             )
             .map_err(Error::Index)?;
-            inode::encode(
-                geometry,
-                inode_lba,
-                inode::Metadata {
-                    inode,
-                    len_bytes: 0,
-                    uid: request.credentials.uid,
-                    gid: request.credentials.gid,
-                    mode,
-                },
-                &[],
-                index_sector,
-            )
-            .map_err(Error::Inode)?;
+            if directory_operation {
+                child::encode(
+                    geometry,
+                    inode_lba,
+                    child::Metadata {
+                        directory: RootDirectory {
+                            inode,
+                            uid: request.credentials.uid,
+                            gid: request.credentials.gid,
+                            mode,
+                        },
+                        parent: parent.directory.inode,
+                    },
+                    &[],
+                    index_sector,
+                )
+                .map_err(Error::Child)?;
+            } else {
+                inode::encode(
+                    geometry,
+                    inode_lba,
+                    inode::Metadata {
+                        inode,
+                        len_bytes: 0,
+                        uid: request.credentials.uid,
+                        gid: request.credentials.gid,
+                        mode,
+                    },
+                    &[],
+                    index_sector,
+                )
+                .map_err(Error::Inode)?;
+            }
         }
-        NestedChange::Unlink => {
+        NestedChange::Unlink | NestedChange::Rmdir => {
             inode_index::encode_entries(
                 geometry,
                 new_index_lba,

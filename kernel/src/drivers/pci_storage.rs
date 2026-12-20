@@ -26,6 +26,7 @@ const RMDIR_REOPEN_PROFILE: &str = "q35-rootfs-rmdir-reopen-v1";
 const NATIVE_REOPEN_PROFILE: &str = "q35-rootfs-native-reopen-v1";
 const NESTED_REOPEN_PROFILE: &str = "q35-rootfs-nested-reopen-v1";
 const NESTED_CREATE_REOPEN_PROFILE: &str = "q35-rootfs-nested-create-reopen-v1";
+const DIRECTORY_NESTED_REOPEN_PROFILE: &str = "q35-rootfs-native-nested-dir-reopen-v1";
 const GENERAL_NESTED_REOPEN_PROFILE: &str = "q35-rootfs-native-nested-reopen-v1";
 #[cfg(feature = "storage-write-service")]
 const WRITE_PROFILE: &str = "q35-rootfs-rw-v1";
@@ -45,6 +46,8 @@ const NATIVE_PROFILE: &str = "q35-rootfs-native-v1";
 const NESTED_PROFILE: &str = "q35-rootfs-nested-v1";
 #[cfg(feature = "storage-write-service")]
 const NESTED_CREATE_PROFILE: &str = "q35-rootfs-nested-create-v1";
+#[cfg(feature = "storage-write-service")]
+const DIRECTORY_NESTED_PROFILE: &str = "q35-rootfs-native-nested-dir-v1";
 #[cfg(feature = "storage-write-service")]
 const GENERAL_NESTED_PROFILE: &str = "q35-rootfs-native-nested-v1";
 const ROOT_PORT: u32 = 0x000c_1b36;
@@ -134,6 +137,11 @@ pub(crate) unsafe fn run_service<T>(
         {
             read::ReadProfile::NestedCreateReopen
         }
+        Some(DIRECTORY_NESTED_REOPEN_PROFILE)
+            if option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE").is_none() =>
+        {
+            read::ReadProfile::NestedDirectoryReopen
+        }
         Some(GENERAL_NESTED_REOPEN_PROFILE)
             if option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE").is_none() =>
         {
@@ -199,6 +207,7 @@ pub(crate) unsafe fn run_service<T>(
                 read::ReadProfile::NestedReopen => "nested-reopened",
                 read::ReadProfile::NestedCreateReopen => "nested-create-reopened",
                 read::ReadProfile::NestedGeneralReopen => "native-nested-reopened",
+                read::ReadProfile::NestedDirectoryReopen => "native-nested-dir-reopened",
                 _ => panic!("invalid native reopen profile evidence"),
             };
             let state = evidence.state;
@@ -270,6 +279,7 @@ pub(crate) unsafe fn run_service<T>(
                         | read::ReadProfile::NestedReopen
                         | read::ReadProfile::NestedCreateReopen
                         | read::ReadProfile::NestedGeneralReopen
+                        | read::ReadProfile::NestedDirectoryReopen
                 ) =>
         {
             panic!("native storage reopen callback failed: {reason}");
@@ -315,6 +325,10 @@ pub(crate) unsafe fn run_write_service<T>(
         Some(NESTED_CREATE_PROFILE) => (
             read::WriteProfile::NestedCreate,
             "BNIX_STORAGE_NESTED_CREATE_SERVICE",
+        ),
+        Some(DIRECTORY_NESTED_PROFILE) => (
+            read::WriteProfile::NestedDirectory,
+            "BNIX_STORAGE_NATIVE_NESTED_DIR_SERVICE",
         ),
         Some(GENERAL_NESTED_PROFILE) => (
             read::WriteProfile::NestedGeneral,
@@ -382,6 +396,7 @@ pub(crate) unsafe fn run_write_service<T>(
                     | read::WriteProfile::Nested
                     | read::WriteProfile::NestedCreate
                     | read::WriteProfile::NestedGeneral
+                    | read::WriteProfile::NestedDirectory
             ) =>
         {
             let native = evidence.native.expect("native publication evidence");

@@ -324,7 +324,7 @@ fn published_sector(
             .map_err(|_| "nested-create-index-encoding"),
             _ => Err("nested-create-publication-lba"),
         },
-        Scope::General | Scope::NestedGeneral => Err("nested-scope"),
+        Scope::General | Scope::NestedGeneral | Scope::NestedDirectory => Err("nested-scope"),
     }
 }
 
@@ -454,7 +454,9 @@ pub(super) fn authorize_write(
         (writes @ 0..=4, 0, 0) => match scope {
             Scope::Nested => 15 + writes,
             Scope::NestedCreate => [17, 15, 16, 18, 19][writes as usize],
-            Scope::General | Scope::NestedGeneral => return Err("nested-scope"),
+            Scope::General | Scope::NestedGeneral | Scope::NestedDirectory => {
+                return Err("nested-scope");
+            }
         },
         (5, 1, 0) => 0,
         _ => return Err("nested-write-order"),
@@ -475,5 +477,203 @@ pub(super) fn authorize_flush(counts: Counts) -> Result<(), &'static str> {
     match (counts.writes, counts.flushes, counts.commits) {
         (5, 0, 0) | (6, 1, 0) => Ok(()),
         _ => Err("nested-flush-order"),
+    }
+}
+
+// The directory profile has two exact publications. The stage bytes are
+// verified before queue submission; complete selected/retained trees are
+// independently checked before and after publishing each checkpoint.
+fn directory_sector(
+    geometry: Geometry,
+    lba: u64,
+    output: &mut [u8; BYTES],
+) -> Result<(), &'static str> {
+    let scope = Scope::NestedDirectory;
+    match lba {
+        0 => checkpoint(geometry, scope, 13, 19, 18, output),
+        1 => checkpoint(geometry, scope, 14, 23, 22, output),
+        15 => directory::encode(
+            NOTES,
+            &[
+                Entry {
+                    inode: CREATED,
+                    kind: Kind::Directory,
+                    name: "folder",
+                },
+                Entry {
+                    inode: REPORT,
+                    kind: Kind::File,
+                    name: "report",
+                },
+            ],
+            output,
+        )
+        .map_err(|_| "nested-directory-leaf"),
+        20 => directory::encode(
+            NOTES,
+            &[Entry {
+                inode: REPORT,
+                kind: Kind::File,
+                name: "report",
+            }],
+            output,
+        )
+        .map_err(|_| "nested-directory-leaf"),
+        16 | 21 => volume::child::encode(
+            geometry,
+            lba,
+            volume::child::Metadata {
+                directory: volume::RootDirectory {
+                    inode: NOTES,
+                    mode: 0o700,
+                    ..OWNER
+                },
+                parent: DOCS,
+            },
+            &[extent(lba - 1, lba)],
+            output,
+        )
+        .map_err(|_| "nested-directory-parent"),
+        17 => volume::child::encode(
+            geometry,
+            lba,
+            volume::child::Metadata {
+                directory: volume::RootDirectory {
+                    inode: CREATED,
+                    mode: 0o750,
+                    ..OWNER
+                },
+                parent: NOTES,
+            },
+            &[],
+            output,
+        )
+        .map_err(|_| "nested-directory-child"),
+        18 | 22 => {
+            let entries = [
+                inode_index::Entry {
+                    inode: DOCS,
+                    metadata_lba: 6,
+                },
+                inode_index::Entry {
+                    inode: NOTES,
+                    metadata_lba: if lba == 18 { 16 } else { 21 },
+                },
+                inode_index::Entry {
+                    inode: REPORT,
+                    metadata_lba: 10,
+                },
+                inode_index::Entry {
+                    inode: SIBLING,
+                    metadata_lba: 13,
+                },
+                inode_index::Entry {
+                    inode: CREATED,
+                    metadata_lba: 17,
+                },
+            ];
+            let count = if lba == 18 { 5 } else { 4 };
+            inode_index::encode(geometry, lba, &entries[..count], output)
+                .map_err(|_| "nested-directory-index")
+        }
+        19 | 23 => root(geometry, lba, lba - 1, output),
+        _ => Err("nested-directory-lba"),
+    }
+}
+
+pub(super) fn verify_directory_tree(
+    device: &mut impl BlockDevice,
+    current: Checkpoint,
+) -> Result<(), &'static str> {
+    let geometry = device.geometry();
+    let (root_lba, index_lba, stages): (_, _, &[u64]) = match current.generation.get() {
+        7 => (2, 5, &[]),
+        12 => (3, 5, &[]),
+        13 => (19, 18, &[15, 16, 17, 18, 19]),
+        14 => (23, 22, &[20, 21, 22, 23]),
+        _ => return Err("nested-directory-generation"),
+    };
+    let mut expected = [0; BYTES];
+    root(geometry, root_lba, index_lba, &mut expected)?;
+    if current.volume != Scope::NestedDirectory.guid(3)
+        || current.root_lba != root_lba
+        || current.root_checksum != root_checksum(&expected)
+    {
+        return Err("nested-directory-checkpoint");
+    }
+    // Even retired original tree bytes remain fixed in this scoped fixture.
+    for lba in 2..=14 {
+        initial_sector(geometry, Scope::NestedDirectory, lba, &mut expected)?;
+        verify_sector(device, lba, &expected)?;
+    }
+    for &lba in stages {
+        directory_sector(geometry, lba, &mut expected)?;
+        verify_sector(device, lba, &expected)?;
+    }
+    Ok(())
+}
+
+pub(super) fn verify_directory_snapshot(
+    device: &mut impl BlockDevice,
+    state: Snapshot,
+) -> Result<(), &'static str> {
+    let generations = (
+        state.slot,
+        state.current.generation.get(),
+        state.previous.generation.get(),
+    );
+    if !matches!(generations, (1, 12, 7) | (0, 13, 12) | (1, 14, 13)) {
+        return Err("nested-directory-pair");
+    }
+    verify_directory_tree(device, state.current)?;
+    verify_directory_tree(device, state.previous)?;
+    let geometry = device.geometry();
+    let mut expected = [0; BYTES];
+    for slot in [0, 1] {
+        let published = if slot == 0 {
+            generations.1 >= 13
+        } else {
+            generations.1 >= 14
+        };
+        if published {
+            directory_sector(geometry, slot, &mut expected)?;
+        } else {
+            initial_sector(geometry, Scope::NestedDirectory, slot, &mut expected)?;
+        }
+        verify_sector(device, slot, &expected)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "storage-write-service")]
+pub(super) fn authorize_directory_write(
+    geometry: Geometry,
+    counts: Counts,
+    lba: u64,
+    sector: &[u8],
+) -> Result<(), &'static str> {
+    let expected = match (counts.writes, counts.flushes, counts.commits) {
+        (writes @ 0..=4, 0, 0) => [17, 15, 16, 18, 19][writes as usize],
+        (5, 1, 0) => 0,
+        (writes @ 6..=9, 2, 1) => [20, 21, 22, 23][(writes - 6) as usize],
+        (10, 3, 1) => 1,
+        _ => return Err("nested-directory-write-order"),
+    };
+    if lba != expected {
+        return Err("nested-directory-write-lba");
+    }
+    let mut bytes = [0; BYTES];
+    directory_sector(geometry, lba, &mut bytes)?;
+    if sector != bytes {
+        return Err("nested-directory-write-bytes");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "storage-write-service")]
+pub(super) fn authorize_directory_flush(counts: Counts) -> Result<(), &'static str> {
+    match (counts.writes, counts.flushes, counts.commits) {
+        (5, 0, 0) | (6, 1, 0) | (10, 2, 1) | (11, 3, 1) => Ok(()),
+        _ => Err("nested-directory-flush-order"),
     }
 }

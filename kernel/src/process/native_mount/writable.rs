@@ -35,6 +35,7 @@ pub(crate) enum WriteMode {
     Nested,
     NestedCreate,
     NestedGeneral,
+    NestedDirectory,
 }
 
 struct FilesystemBuffers {
@@ -191,12 +192,18 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
             OpenAccess::WriteOnly => Access::WriteOnly,
             OpenAccess::ReadWrite => Access::ReadWrite,
         };
+        if self.mode == WriteMode::NestedDirectory && !matches!(access, Access::ReadOnly) {
+            return Err(UNSUPPORTED);
+        }
         if self.mode == WriteMode::NestedGeneral && !matches!(access, Access::ReadOnly) {
             nested_general_child(path)?;
         }
         let result = if matches!(
             self.mode,
-            WriteMode::Nested | WriteMode::NestedCreate | WriteMode::NestedGeneral
+            WriteMode::Nested
+                | WriteMode::NestedCreate
+                | WriteMode::NestedGeneral
+                | WriteMode::NestedDirectory
         ) {
             self.volume
                 .open_path(id, path, access, self.lookup.scratch())
@@ -257,7 +264,7 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
                 self.buffers.buffered(&mut self.payload),
                 options,
             ),
-            WriteMode::NestedCreate => return Err(UNSUPPORTED),
+            WriteMode::NestedCreate | WriteMode::NestedDirectory => return Err(UNSUPPORTED),
         };
         result.map_err(mount_error)
     }
@@ -287,7 +294,10 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
         }
         if matches!(
             self.mode,
-            WriteMode::Nested | WriteMode::NestedCreate | WriteMode::NestedGeneral
+            WriteMode::Nested
+                | WriteMode::NestedCreate
+                | WriteMode::NestedGeneral
+                | WriteMode::NestedDirectory
         ) {
             return Err(UNSUPPORTED);
         }
@@ -301,6 +311,29 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
             .map_err(mount_error)
     }
     fn remove_entry(&mut self, id: NonZeroU64, path: &str, kind: RemoveKind) -> Result<(), i64> {
+        if self.mode == WriteMode::NestedDirectory {
+            if path != "docs/notes/folder"
+                || !matches!(kind, RemoveKind::Rmdir)
+                || self.volume.checkpoint().generation.get() != 13
+            {
+                return Err(UNSUPPORTED);
+            }
+            return self
+                .volume
+                .remove_dir_in(
+                    id,
+                    NestedRemoval {
+                        parent: "docs/notes",
+                        name: "folder",
+                    },
+                    &[],
+                    self.lookup.scratch(),
+                    self.buffers.namespace(),
+                    8,
+                )
+                .map(|_| ())
+                .map_err(mount_error);
+        }
         if self.mode == WriteMode::NestedGeneral {
             if !matches!(kind, RemoveKind::Unlink) {
                 return Err(UNSUPPORTED);
@@ -321,7 +354,10 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
         }
         if matches!(
             self.mode,
-            WriteMode::Nested | WriteMode::NestedCreate | WriteMode::NestedGeneral
+            WriteMode::Nested
+                | WriteMode::NestedCreate
+                | WriteMode::NestedGeneral
+                | WriteMode::NestedDirectory
         ) {
             return Err(UNSUPPORTED);
         }
@@ -343,6 +379,31 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
         mode: u16,
     ) -> Result<(), i64> {
         match self.mode {
+            WriteMode::NestedDirectory => {
+                if path != "docs/notes/folder"
+                    || !matches!(kind, CreateKind::Directory)
+                    || mode != 0o750
+                    || self.volume.checkpoint().generation.get() != 12
+                {
+                    return Err(UNSUPPORTED);
+                }
+                return self
+                    .volume
+                    .create_dir_in(
+                        id,
+                        NestedCreation {
+                            parent: "docs/notes",
+                            name: "folder",
+                            mode,
+                        },
+                        &[],
+                        self.lookup.scratch(),
+                        self.buffers.namespace(),
+                        8,
+                    )
+                    .map(|_| ())
+                    .map_err(mount_error);
+            }
             WriteMode::Nested => return Err(UNSUPPORTED),
             WriteMode::NestedCreate | WriteMode::NestedGeneral => {
                 if !matches!(kind, CreateKind::File) {
