@@ -20,6 +20,7 @@ pub(crate) enum Error {
     #[cfg(any(feature = "vm-test", test))]
     WrongState,
     StaleGrant,
+    ActiveGrant,
     TableFull,
     QueueFull,
     GenerationExhausted,
@@ -261,7 +262,30 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         Ok(self.ready[cpu].is_empty())
     }
 
-    #[cfg(not(feature = "vm-test"))]
+    /// Withdraw the whole inactive owner before its process roots are
+    /// released. A running or migrating grant, or a different CPU owner,
+    /// prevents shutdown without changing any queue or token. The consumer
+    /// must separately cancel all conditions and prevent further dispatch.
+    /// The generation is retained so an old grant cannot revive on reuse.
+    pub(crate) fn revoke_inactive(&mut self, cpu: Cpu) -> Result<(), Error> {
+        self.require_cpu(cpu)?;
+        if self.reservations.iter().any(|count| *count != 0) {
+            return Err(Error::ActiveGrant);
+        }
+        for entry in self.entries.iter().flatten() {
+            match entry.state {
+                State::Ready { cpu: owner, .. } | State::Blocked { cpu: owner, .. }
+                    if owner == cpu => {}
+                State::Ready { .. } | State::Blocked { .. } => return Err(Error::NotOwner),
+                _ => return Err(Error::ActiveGrant),
+            }
+        }
+        self.ready[cpu] = ReadyQueue::new();
+        self.entries.fill(None);
+        assert!(self.is_drained());
+        Ok(())
+    }
+
     pub(crate) fn is_drained(&self) -> bool {
         self.entries.iter().all(Option::is_none)
             && self.ready.iter().all(ReadyQueue::is_empty)

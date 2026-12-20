@@ -498,21 +498,49 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             .set_syscall_result(result);
     }
 
-    /// Return every retained root without moving the live table onto the
-    /// call stack. The exclusive owner is retired or discarded by its caller.
-    fn drain_live(&mut self, frames: &mut FrameAllocator<'_>) {
+    /// Revoke the inactive owner and every pending condition before freeing
+    /// any root. Only the exclusive, IRQ-masked BSP may abandon an owner.
+    /// External descriptor ownership must also be removed before returning
+    /// frames. On rejection the caller must fail closed and keep the roots.
+    fn drain_live(
+        &mut self,
+        frames: &mut FrameAllocator<'_>,
+        external: Option<&mut dyn native_files::ExternalService>,
+    ) -> Result<(), Error> {
+        if crate::arch::mp::native_bsp_slot().is_none() || !paging::interrupts_disabled() {
+            return Err(Error::Control(
+                "native shutdown requires the verified masked BSP",
+            ));
+        }
+        self.owners
+            .revoke_inactive(BSP_QUEUE)
+            .map_err(|_| Error::Control("native shutdown has outstanding execution authority"))?;
+        self.waiting = WaitQueue::new();
+        self.mailbox = None;
+        #[cfg(not(feature = "vm-test"))]
+        self.console.revoke();
+        if let Some(service) = external {
+            for live in self.live.iter().flatten() {
+                // An externally unknown identity is an idempotent no-op.
+                service.retire(live.id)?;
+            }
+        }
+        // Do not move the large table onto the supervisor stack or publish
+        // fabricated terminal records for abandoned, inactive tasks.
         for slot in &mut self.live {
             if let Some(task) = slot.take() {
                 task.task.space.destroy(frames);
             }
         }
+        Ok(())
     }
 
     /// Shutdown the disposable fixture after its last reap. This does not
     /// publish a terminal status for init.
     #[cfg(feature = "vm-test")]
     pub(in crate::process) fn shutdown(mut self, frames: &mut FrameAllocator<'_>) {
-        self.drain_live(frames);
+        self.drain_live(frames, None)
+            .expect("inactive fixture shutdown");
     }
 
     fn index(&self, id: Pid) -> Option<usize> {
@@ -622,7 +650,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         drop(timer);
         let (spawned, reaped) = (self.spawned, self.reaped);
         let (console_reads, console_bytes, console_idle_ticks) = self.console.totals();
-        self.drain_live(frames);
+        if let Err(cleanup) = self.drain_live(frames, external) {
+            // A failed authority release must not make retained roots or
+            // external handles available to a new owner. Preserve both the
+            // original scheduler outcome and cleanup failure for diagnosis.
+            panic!("native scheduler shutdown after {outcome:?}: {cleanup:?}");
+        }
         Ok(BootReport {
             outcome: outcome?,
             preemptions,
