@@ -107,6 +107,80 @@ pub(super) fn create_service_disk(
     super::virtio_write::Disk::create_with_images(output, &original, committed)
 }
 
+pub(super) fn rmdir_service_disk(
+    output: &std::path::Path,
+    readonly: bool,
+) -> Result<super::virtio_write::Disk> {
+    let (initial, committed) = rmdir_service_images()?;
+    let expected = if readonly { initial.clone() } else { committed };
+    super::virtio_write::Disk::create_with_images(output, &initial, expected)
+}
+
+fn rmdir_service_images() -> Result<(Vec<u8>, Vec<u8>)> {
+    use bnix_rootfs::{
+        directory::{self, Entry, Kind},
+        inode_index,
+        space::Extent,
+        volume::{self, RootDirectory},
+    };
+    let geometry = geometry(255);
+    let (_, initial) = create_service_images(true)?;
+    let mut committed = initial.clone();
+    directory::encode(
+        id(1),
+        &[Entry {
+            inode: id(9),
+            kind: Kind::File,
+            name: "report",
+        }],
+        sector(&mut committed, 2),
+    )
+    .map_err(|error| format!("rmdir fixture directory: {error:?}"))?;
+    inode_index::encode(
+        geometry,
+        3,
+        &[inode_index::Entry {
+            inode: id(9),
+            metadata_lba: 11,
+        }],
+        sector(&mut committed, 3),
+    )
+    .map_err(|error| format!("rmdir fixture index: {error:?}"))?;
+    volume::encode(
+        geometry,
+        4,
+        RootDirectory {
+            inode: id(1),
+            uid: 1001,
+            gid: 2002,
+            mode: 0o750,
+        },
+        &[Extent { start: 2, end: 3 }],
+        &[Extent { start: 3, end: 4 }],
+        sector(&mut committed, 4),
+    )
+    .map_err(|error| format!("rmdir fixture root: {error:?}"))?;
+    checkpoint(&mut committed, geometry, guid(0x38, 3), 1, 14, 4)?;
+    Ok((initial, committed))
+}
+
+#[cfg(test)]
+#[test]
+fn rmdir_service_oracle_reuses_only_unretained_free_sectors() {
+    let (initial, committed) = rmdir_service_images().unwrap();
+    let changed: Vec<_> = initial
+        .chunks_exact(SECTOR)
+        .zip(committed.chunks_exact(SECTOR))
+        .enumerate()
+        .filter_map(|(lba, (old, new))| (old != new).then_some(lba))
+        .collect();
+    assert_eq!(changed, [65, 66, 67, 68]);
+    let leaf =
+        bnix_rootfs::directory::Directory::parse(&committed[66 * SECTOR..67 * SECTOR]).unwrap();
+    assert!(leaf.lookup("folder").is_none());
+    assert_eq!(leaf.lookup("report").unwrap().inode, id(9));
+}
+
 fn create_service_images(directory: bool) -> Result<(Vec<u8>, Vec<u8>)> {
     use bnix_rootfs::{
         directory::{self as leaf, Entry, Kind},

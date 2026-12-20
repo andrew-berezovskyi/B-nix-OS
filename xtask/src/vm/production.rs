@@ -594,7 +594,7 @@ fn stock_shell_refusal() -> Result {
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();
     const UNKNOWN: &str = "shell: unknown command";
-    const INPUT: [(&str, &[u8]); 16] = [
+    const INPUT: [(&str, &[u8]); 18] = [
         COMMANDS[0],
         COMMANDS[1],
         COMMANDS[2],
@@ -610,6 +610,8 @@ fn stock_shell_refusal() -> Result {
         (UNKNOWN, b"rw-create-refused\r"),
         (UNKNOWN, b"rw-mkdir\r"),
         (UNKNOWN, b"rw-mkdir-refused\r"),
+        (UNKNOWN, b"rw-rmdir\r"),
+        (UNKNOWN, b"rw-rmdir-refused\r"),
         (UNKNOWN, b"exit 23\r"),
     ];
     let byte_count = INPUT.iter().map(|(_, bytes)| bytes.len()).sum();
@@ -625,7 +627,7 @@ fn stock_shell_refusal() -> Result {
                 super::native_topology_verdict(log, 1)?;
                 ap_timer_verdict(log, 1, true)?;
                 frozen_tables_verdict(log, INIT_STARTED)?;
-                if log.lines().filter(|&line| line == UNKNOWN).count() != 11
+                if log.lines().filter(|&line| line == UNKNOWN).count() != 13
                     || log.contains("storage-fd-fault-ready")
                     || log.contains("storage-fd-fresh-ok")
                     || log.contains("storage-rw-write-ok")
@@ -637,6 +639,8 @@ fn stock_shell_refusal() -> Result {
                     || log.contains("storage-rw-create-refused-ok")
                     || log.contains("storage-rw-mkdir-ok")
                     || log.contains("storage-rw-mkdir-refused-ok")
+                    || log.contains("storage-rw-rmdir-ok")
+                    || log.contains("storage-rw-rmdir-refused-ok")
                     || log.contains("storage-probe-failed")
                 {
                     return Err(
@@ -721,6 +725,9 @@ const CREATE_REOPENED: &str = "BNIX_STORAGE_SERVICE outcome=create-reopened bdf=
 const MKDIR_REOPENED: &str = "BNIX_STORAGE_SERVICE outcome=mkdir-reopened bdf=01:00.0 generation=13 slot=0 root_lba=17 previous_generation=12 previous_root=8 directories=2 files=1 file_bytes=600 directory=folder inode=0x800000000000000d child_leaves=0 report_preserved=1 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
 const CREATE_REFUSED: &str = "BNIX_STORAGE_CREATE_SERVICE outcome=refused reason=readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
 const MKDIR_REFUSED: &str = "BNIX_STORAGE_MKDIR_SERVICE outcome=refused reason=readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+const RMDIR_PUBLISHED: &str = "BNIX_STORAGE_RMDIR_SERVICE outcome=ready bdf=01:00.0 generation=14 slot=1 root_lba=4 previous_generation=13 previous_root=17 directories=1 files=1 file_bytes=600 directory_absent=1 report_preserved=1 reused_free=1 writes=4 flushes=2 readonly=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+const RMDIR_REOPENED: &str = "BNIX_STORAGE_SERVICE outcome=rmdir-reopened bdf=01:00.0 generation=14 slot=1 root_lba=4 previous_generation=13 previous_root=17 directories=1 files=1 file_bytes=600 directory_absent=1 report_preserved=1 reused_free=1 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+const RMDIR_REFUSED: &str = "BNIX_STORAGE_RMDIR_SERVICE outcome=refused reason=readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
 
 struct NamespaceMutation {
     name: &'static str,
@@ -768,6 +775,22 @@ const MKDIR_MUTATION: NamespaceMutation = NamespaceMutation {
     refused: MKDIR_REFUSED,
     owner: "BNIX_STORAGE_NATIVE_WRITE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=8 persistent_written_bytes=0 retired_open=0 descriptors=0",
 };
+const RMDIR_MUTATION: NamespaceMutation = NamespaceMutation {
+    name: "rmdir",
+    command: b"rw-rmdir\r",
+    success: "storage-rw-rmdir-ok",
+    prefix: "BNIX_STORAGE_RMDIR_SERVICE ",
+    published: RMDIR_PUBLISHED,
+    refused: RMDIR_REFUSED,
+    owner: "BNIX_STORAGE_NATIVE_WRITE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=8 persistent_written_bytes=0 retired_open=0 descriptors=0",
+};
+
+#[derive(Clone, Copy)]
+enum ReportReopen {
+    FileCreated,
+    DirectoryCreated,
+    DirectoryRemoved,
+}
 
 /// A native Ring 3 rename with two retained handles, followed by a separate
 /// read-only boot of the exact same disposable image and device refusal.
@@ -842,9 +865,44 @@ pub(crate) fn storage_create_service() -> Result {
         for cpu in ["qemu64", "max"] {
             let disk = super::virtio_namespace::create_service_disk(&output, directory)?;
             native_namespace_write(&commit_iso, &output, &disk, cpu, mutation)?;
-            native_creation_reopen(&reopen_iso, &output, &disk, cpu, directory)?;
+            let kind = if directory {
+                ReportReopen::DirectoryCreated
+            } else {
+                ReportReopen::FileCreated
+            };
+            native_report_reopen(&reopen_iso, &output, &disk, cpu, kind)?;
             native_namespace_refusal(&commit_iso, &output, cpu, mutation)?;
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn storage_rmdir_service() -> Result {
+    let output = std::path::PathBuf::from("target/bnix/storage-native-rmdir");
+    let commit_iso = private_shell_image(
+        Profile::StorageRmdirService,
+        &output.join("commit"),
+        "storage-probe",
+        true,
+    )?;
+    let reopen_iso = private_shell_image(
+        Profile::StorageRmdirReopenService,
+        &output.join("reopen"),
+        "storage-probe",
+        true,
+    )?;
+    for cpu in ["qemu64", "max"] {
+        let disk = super::virtio_namespace::rmdir_service_disk(&output, false)?;
+        native_namespace_write(&commit_iso, &output, &disk, cpu, &RMDIR_MUTATION)?;
+        native_report_reopen(
+            &reopen_iso,
+            &output,
+            &disk,
+            cpu,
+            ReportReopen::DirectoryRemoved,
+        )?;
+        let readonly = super::virtio_namespace::rmdir_service_disk(&output, true)?;
+        native_namespace_refusal_on_disk(&commit_iso, &output, &readonly, cpu, &RMDIR_MUTATION)?;
     }
     Ok(())
 }
@@ -1046,29 +1104,35 @@ fn native_unlink_reopen(
     Ok(())
 }
 
-fn native_creation_reopen(
+fn native_report_reopen(
     iso: &Path,
     output: &Path,
     disk: &super::virtio_write::Disk,
     cpu: &str,
-    directory: bool,
+    kind: ReportReopen,
 ) -> Result {
-    let (name, command, success, marker, owner) = if directory {
-        (
+    let (name, command, success, marker, owner) = match kind {
+        ReportReopen::DirectoryCreated => (
             "mkdir",
             b"rw-mkdir-refused\r".as_slice(),
             "storage-rw-mkdir-refused-ok",
             MKDIR_REOPENED,
             "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=600 retired_open=0 descriptors=0",
-        )
-    } else {
-        (
+        ),
+        ReportReopen::FileCreated => (
             "create",
             b"rw-create-refused\r".as_slice(),
             "storage-rw-create-refused-ok",
             CREATE_REOPENED,
             "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=2 persistent_read_bytes=600 retired_open=0 descriptors=0",
-        )
+        ),
+        ReportReopen::DirectoryRemoved => (
+            "rmdir",
+            b"rw-rmdir-refused\r".as_slice(),
+            "storage-rw-rmdir-refused-ok",
+            RMDIR_REOPENED,
+            "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=600 retired_open=0 descriptors=0",
+        ),
     };
     let expected: Vec<u8> = (0..600)
         .map(|index| (index as u8).wrapping_mul(17).wrapping_add(0x42))
@@ -1105,7 +1169,7 @@ fn native_creation_reopen(
             if log.lines().filter(|&line| line == success).count() != 1
                 || log.contains("storage-probe-failed")
             {
-                return Err("missing native read-only create or mkdir refusal".into());
+                return Err("missing native read-only namespace refusal".into());
             }
             let raw = fs::read(output.join(format!("{id}.serial.log")))?;
             if raw
@@ -1124,7 +1188,7 @@ fn native_creation_reopen(
         },
     );
     verify_guest_media(boot, disk.verify_committed())?;
-    println!("PASS {id} exact durable creation image unchanged");
+    println!("PASS {id} exact durable namespace image unchanged");
     Ok(())
 }
 
@@ -1138,6 +1202,16 @@ fn native_namespace_refusal(
         output,
         super::virtio_namespace::ServiceMedia::Healthy,
     )?;
+    native_namespace_refusal_on_disk(iso, output, &disk, cpu, mutation)
+}
+
+fn native_namespace_refusal_on_disk(
+    iso: &Path,
+    output: &Path,
+    disk: &super::virtio_write::Disk,
+    cpu: &str,
+    mutation: &NamespaceMutation,
+) -> Result {
     let id = format!("native-{}-readonly-refused-{cpu}", mutation.name);
     let vars = copy_vars(output, &id)?;
     let (command, endpoint) = late_storage_command(iso, &vars, disk.path(), true, cpu)?;

@@ -319,6 +319,27 @@ fn exercise_creation_refusal(directory: bool) -> bool {
     }
 }
 
+fn exercise_rmdir() -> bool {
+    remove(MOTD, file_remove::RMDIR) == -30
+        && remove("/mnt/rootfs/folder/sub", file_remove::RMDIR) == -22
+        && call(
+            syscall::FILE_REMOVE,
+            0xffff_8000_0000_0000,
+            FOLDER.len() as u64,
+            file_remove::RMDIR,
+        ) == -14
+        && open(FOLDER) == -21
+        && remove(FOLDER, file_remove::UNLINK) == -21
+        && remove(FOLDER, file_remove::RMDIR) == 0
+        && open(FOLDER) == -2
+        && remove(FOLDER, file_remove::RMDIR) == -2
+        && report_preserved()
+}
+
+fn exercise_rmdir_refusal() -> bool {
+    open(FOLDER) == -2 && remove(FOLDER, file_remove::RMDIR) == -30
+}
+
 pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
     match line {
         b"fd-fault" => {
@@ -403,6 +424,22 @@ pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
             } else {
                 b"storage-rw-create-refused-ok\n"
             })?;
+            Ok(Some(0))
+        }
+        b"rw-rmdir" => {
+            if !exercise_rmdir() {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(b"storage-rw-rmdir-ok\n")?;
+            Ok(Some(0))
+        }
+        b"rw-rmdir-refused" => {
+            if !exercise_rmdir_refusal() {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(b"storage-rw-rmdir-refused-ok\n")?;
             Ok(Some(0))
         }
         _ => Ok(None),
