@@ -756,13 +756,13 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         frames: &mut impl FrameAccess,
     ) {
         let reservation = Self::root_reservation(&task);
-        ledger
-            .validate_retirement(index, reservation)
+        let retirement = ledger
+            .begin_retirement(index, reservation)
             .expect("native root retirement accounting");
         assert_eq!(task.retire(frames), reservation.frames);
         ledger
-            .retire(index, reservation)
-            .expect("preflighted native root retirement");
+            .commit_retirement(retirement)
+            .expect("exact closed native root retirement");
     }
 
     /// Revoke the inactive owner and every pending condition before freeing

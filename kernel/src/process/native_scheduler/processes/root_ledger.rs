@@ -12,6 +12,8 @@ pub(super) enum Error {
     Mismatch,
     Pinned,
     StalePin,
+    Closing,
+    StaleRetirement,
     Overflow,
     Underflow,
     Inconsistent,
@@ -45,6 +47,7 @@ struct Entry<Identity, Cpu> {
     reservation: Reservation<Identity>,
     last_generation: u64,
     executing: Option<Execution<Cpu>>,
+    closing: bool,
 }
 
 /// A resource pin accompanies an existing canonical Run. It cannot dispatch
@@ -54,6 +57,16 @@ pub(super) struct ExecutionPin<Identity, Cpu> {
     slot: usize,
     root: Reservation<Identity>,
     execution: Execution<Cpu>,
+}
+
+/// An exact inactive reservation is closed before its Task can reclaim any
+/// frame. Dropping this token never reopens or releases that reservation.
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct Retirement<Identity> {
+    slot: usize,
+    root: Reservation<Identity>,
+    generation: u64,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -106,12 +119,17 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq, const N: usize> RootLedger<Identity, C
             reservation: root,
             last_generation: 0,
             executing: None,
+            closing: false,
         });
         self.frames = total;
         Ok(())
     }
 
-    pub(super) fn verify(&self, slot: usize, root: Reservation<Identity>) -> Result<(), Error> {
+    fn exact_entry(
+        &self,
+        slot: usize,
+        root: Reservation<Identity>,
+    ) -> Result<Entry<Identity, Cpu>, Error> {
         let existing = self
             .entries
             .get(slot)
@@ -119,6 +137,13 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq, const N: usize> RootLedger<Identity, C
             .ok_or(Error::Missing)?;
         if existing.reservation != root {
             return Err(Error::Mismatch);
+        }
+        Ok(existing)
+    }
+
+    pub(super) fn verify(&self, slot: usize, root: Reservation<Identity>) -> Result<(), Error> {
+        if self.exact_entry(slot, root)?.closing {
+            return Err(Error::Closing);
         }
         Ok(())
     }
@@ -173,11 +198,7 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq, const N: usize> RootLedger<Identity, C
         Ok(())
     }
 
-    fn retirement_total(&self, slot: usize, root: Reservation<Identity>) -> Result<usize, Error> {
-        self.verify(slot, root)?;
-        if self.entries[slot].as_ref().unwrap().executing.is_some() {
-            return Err(Error::Pinned);
-        }
+    fn retirement_total(&self, root: Reservation<Identity>) -> Result<usize, Error> {
         let frames = self
             .frames
             .checked_sub(root.frames)
@@ -195,19 +216,44 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq, const N: usize> RootLedger<Identity, C
         Ok(frames)
     }
 
-    /// Check the exact retirement before reclaiming frames. Only the actual
-    /// inactive Task's counted retirement authorizes removing the entry.
-    pub(super) fn validate_retirement(
-        &self,
+    /// Close the exact inactive reservation before any physical reclamation.
+    /// The identity, slot and frame charge remain occupied until commit.
+    pub(super) fn begin_retirement(
+        &mut self,
         slot: usize,
         root: Reservation<Identity>,
-    ) -> Result<(), Error> {
-        self.retirement_total(slot, root).map(|_| ())
+    ) -> Result<Retirement<Identity>, Error> {
+        let entry = self.exact_entry(slot, root)?;
+        if entry.closing {
+            return Err(Error::Closing);
+        }
+        if entry.executing.is_some() {
+            return Err(Error::Pinned);
+        }
+        self.retirement_total(root)?;
+        self.entries[slot].as_mut().unwrap().closing = true;
+        Ok(Retirement {
+            slot,
+            root,
+            generation: entry.last_generation,
+        })
     }
 
-    pub(super) fn retire(&mut self, slot: usize, root: Reservation<Identity>) -> Result<(), Error> {
-        let total = self.retirement_total(slot, root)?;
-        self.entries[slot] = None;
+    /// Only actual counted root destruction authorizes this final removal.
+    /// The owning scheduler must not consume a token before that operation.
+    pub(super) fn commit_retirement(
+        &mut self,
+        retirement: Retirement<Identity>,
+    ) -> Result<(), Error> {
+        let entry = self.exact_entry(retirement.slot, retirement.root)?;
+        if !entry.closing
+            || entry.executing.is_some()
+            || entry.last_generation != retirement.generation
+        {
+            return Err(Error::StaleRetirement);
+        }
+        let total = self.retirement_total(retirement.root)?;
+        self.entries[retirement.slot] = None;
         self.frames = total;
         Ok(())
     }
@@ -227,6 +273,15 @@ mod tests {
         Reservation::new((physical, lifetime), physical, frames)
     }
 
+    fn retire<const N: usize>(
+        ledger: &mut RootLedger<Identity, usize, N>,
+        slot: usize,
+        root: Reservation<Identity>,
+    ) {
+        let token = ledger.begin_retirement(slot, root).unwrap();
+        ledger.commit_retirement(token).unwrap();
+    }
+
     #[test]
     fn admitted_roots_account_exact_retirement_without_global_availability() {
         let mut ledger = RootLedger::<_, usize, 3>::new();
@@ -239,13 +294,14 @@ mod tests {
         assert_eq!(ledger.frames, 21);
         assert_eq!(ledger.verify(0, init), Ok(()));
         assert_eq!(ledger.verify(2, peer), Ok(()));
-        ledger.validate_retirement(0, init).unwrap();
+        let retirement = ledger.begin_retirement(0, init).unwrap();
         assert_eq!(ledger.frames, 21);
-        ledger.retire(0, init).unwrap();
+        assert_eq!(ledger.verify(0, init), Err(Error::Closing));
+        ledger.commit_retirement(retirement).unwrap();
         assert_eq!(ledger.frames, 9);
         assert_eq!(ledger.verify(0, init), Err(Error::Missing));
         assert_eq!(ledger.verify(2, peer), Ok(()));
-        ledger.retire(2, peer).unwrap();
+        retire(&mut ledger, 2, peer);
         assert!(ledger.is_empty());
     }
 
@@ -259,7 +315,7 @@ mod tests {
             Err(Error::EmptyRoot)
         );
         assert_eq!(ledger.register(2, init), Err(Error::InvalidSlot));
-        assert_eq!(ledger.retire(0, init), Err(Error::Missing));
+        assert_eq!(ledger.begin_retirement(0, init), Err(Error::Missing));
         ledger.register(0, init).unwrap();
         assert_eq!(ledger.register(0, peer), Err(Error::Occupied));
         assert_eq!(ledger.register(1, init), Err(Error::Duplicate));
@@ -273,23 +329,26 @@ mod tests {
             Err(Error::Duplicate)
         );
         ledger.register(1, peer).unwrap();
-        assert_eq!(ledger.retire(1, init), Err(Error::Mismatch));
+        assert_eq!(ledger.begin_retirement(1, init), Err(Error::Mismatch));
         assert_eq!(
-            ledger.validate_retirement(0, root(0x1000, 1, 6)),
+            ledger.begin_retirement(0, root(0x1000, 1, 6)),
             Err(Error::Mismatch)
         );
-        assert_eq!(ledger.retire(0, root(0x1000, 3, 7)), Err(Error::Mismatch));
+        assert_eq!(
+            ledger.begin_retirement(0, root(0x1000, 3, 7)),
+            Err(Error::Mismatch)
+        );
         assert_eq!(ledger.frames, 11);
         assert_eq!(ledger.verify(0, init), Ok(()));
         assert_eq!(ledger.verify(1, peer), Ok(()));
-        ledger.retire(0, init).unwrap();
+        retire(&mut ledger, 0, init);
         let reused = root(0x1000, 3, 8);
         ledger.register(0, reused).unwrap();
-        assert_eq!(ledger.retire(0, init), Err(Error::Mismatch));
+        assert_eq!(ledger.begin_retirement(0, init), Err(Error::Mismatch));
         assert_eq!(ledger.verify(0, reused), Ok(()));
         assert_eq!(ledger.frames, 12);
-        ledger.retire(0, reused).unwrap();
-        ledger.retire(1, peer).unwrap();
+        retire(&mut ledger, 0, reused);
+        retire(&mut ledger, 1, peer);
         assert!(ledger.is_empty());
     }
 
@@ -304,8 +363,8 @@ mod tests {
         assert!(matches!(ledger.pin(0, first, 1, 9), Err(Error::Pinned)));
         assert!(matches!(ledger.pin(1, second, 0, 9), Err(Error::Pinned)));
         assert!(matches!(ledger.pin(1, first, 1, 9), Err(Error::Mismatch)));
-        assert_eq!(ledger.validate_retirement(0, first), Err(Error::Pinned));
-        assert_eq!(ledger.retire(0, first), Err(Error::Pinned));
+        assert_eq!(ledger.begin_retirement(0, first), Err(Error::Pinned));
+        assert_eq!(ledger.begin_retirement(0, first), Err(Error::Pinned));
         assert_eq!(ledger.frames, 11);
         let stale = ExecutionPin {
             slot: 0,
@@ -325,7 +384,7 @@ mod tests {
             },
         };
         assert_eq!(ledger.unpin(foreign, 1), Err(Error::StalePin));
-        assert_eq!(ledger.retire(0, first), Err(Error::Pinned));
+        assert_eq!(ledger.begin_retirement(0, first), Err(Error::Pinned));
         let other = ledger.pin(1, second, 1, 9).unwrap();
         ledger.unpin(other, 1).unwrap();
         ledger.unpin(current, 0).unwrap();
@@ -342,8 +401,8 @@ mod tests {
         };
         assert_eq!(ledger.unpin(old, 0), Err(Error::StalePin));
         ledger.unpin(later, 0).unwrap();
-        ledger.retire(0, first).unwrap();
-        ledger.retire(1, second).unwrap();
+        retire(&mut ledger, 0, first);
+        retire(&mut ledger, 1, second);
         assert!(ledger.is_empty());
     }
 
@@ -359,7 +418,7 @@ mod tests {
             Err(Error::StalePin)
         ));
         assert!(matches!(ledger.pin(0, old, 0, 1), Err(Error::StalePin)));
-        ledger.retire(0, old).unwrap();
+        retire(&mut ledger, 0, old);
         let fresh = root(0x1000, 2, 8);
         ledger.register(0, fresh).unwrap();
         assert!(matches!(
@@ -376,10 +435,85 @@ mod tests {
             },
         };
         assert_eq!(ledger.unpin(stale, 0), Err(Error::Mismatch));
-        assert_eq!(ledger.retire(0, fresh), Err(Error::Pinned));
+        assert_eq!(ledger.begin_retirement(0, fresh), Err(Error::Pinned));
         ledger.unpin(current, 0).unwrap();
-        ledger.retire(0, fresh).unwrap();
+        retire(&mut ledger, 0, fresh);
         assert!(ledger.is_empty());
+    }
+
+    #[test]
+    fn closing_reservation_blocks_pins_and_reuse_until_exact_commit() {
+        let mut ledger = RootLedger::<_, usize, 3>::new();
+        let first = root(0x1000, 1, 7);
+        let peer = root(0x2000, 2, 4);
+        ledger.register(0, first).unwrap();
+        ledger.register(1, peer).unwrap();
+        let pin = ledger.pin(0, first, 0, 11).unwrap();
+        assert_eq!(ledger.begin_retirement(0, first), Err(Error::Pinned));
+        ledger.unpin(pin, 0).unwrap();
+        let early = Retirement {
+            slot: 0,
+            root: first,
+            generation: 11,
+        };
+        assert_eq!(ledger.commit_retirement(early), Err(Error::StaleRetirement));
+        let token = ledger.begin_retirement(0, first).unwrap();
+        assert_eq!(ledger.frames, 11);
+        assert_eq!(ledger.verify(0, first), Err(Error::Closing));
+        assert!(matches!(ledger.pin(0, first, 0, 12), Err(Error::Closing)));
+        assert_eq!(ledger.begin_retirement(0, first), Err(Error::Closing));
+        assert_eq!(ledger.register(0, root(0x3000, 3, 6)), Err(Error::Occupied));
+        let reused = root(0x1000, 3, 8);
+        assert_eq!(ledger.register(2, reused), Err(Error::Duplicate));
+        let stale = Retirement {
+            slot: 0,
+            root: first,
+            generation: 10,
+        };
+        assert_eq!(ledger.commit_retirement(stale), Err(Error::StaleRetirement));
+        let foreign = Retirement {
+            slot: 1,
+            root: first,
+            generation: 11,
+        };
+        assert_eq!(ledger.commit_retirement(foreign), Err(Error::Mismatch));
+        assert_eq!(ledger.frames, 11);
+        // A distinct live reservation can continue while the first is closed.
+        let pin = ledger.pin(1, peer, 0, 12).unwrap();
+        ledger.unpin(pin, 0).unwrap();
+        ledger.commit_retirement(token).unwrap();
+        assert_eq!(ledger.frames, 4);
+        ledger.register(0, reused).unwrap();
+        let stale = Retirement {
+            slot: 0,
+            root: first,
+            generation: 11,
+        };
+        assert_eq!(ledger.commit_retirement(stale), Err(Error::Mismatch));
+        retire(&mut ledger, 0, reused);
+        retire(&mut ledger, 1, peer);
+        assert!(ledger.is_empty());
+    }
+
+    #[test]
+    fn uncertain_retirement_never_reopens_or_releases_the_reservation() {
+        let mut ledger = RootLedger::<_, usize, 2>::new();
+        let first = root(0x1000, 1, 7);
+        ledger.register(0, first).unwrap();
+        {
+            let _abandoned = ledger.begin_retirement(0, first).unwrap();
+        }
+        // A token may be abandoned when destruction cannot be verified. No
+        // automatic release occurs, and the closed charge remains reserved.
+        assert_eq!(ledger.frames, 7);
+        assert!(!ledger.is_empty());
+        assert_eq!(ledger.verify(0, first), Err(Error::Closing));
+        assert!(matches!(ledger.pin(0, first, 0, 1), Err(Error::Closing)));
+        assert_eq!(ledger.begin_retirement(0, first), Err(Error::Closing));
+        assert_eq!(
+            ledger.register(1, root(0x1000, 2, 4)),
+            Err(Error::Duplicate)
+        );
     }
 
     #[test]
@@ -394,16 +528,16 @@ mod tests {
         assert_eq!(ledger.verify(1, peer), Err(Error::Missing));
         // A corrupted aggregate must not withdraw even an exact entry.
         ledger.frames = usize::MAX - 1;
-        assert_eq!(ledger.retire(0, full), Err(Error::Underflow));
+        assert_eq!(ledger.begin_retirement(0, full), Err(Error::Underflow));
         assert_eq!(ledger.verify(0, full), Ok(()));
         assert_eq!(ledger.frames, usize::MAX - 1);
         ledger.frames = usize::MAX;
-        ledger.retire(0, full).unwrap();
+        retire(&mut ledger, 0, full);
         assert!(ledger.is_empty());
         ledger.register(0, root(0x1000, 3, 1)).unwrap();
         ledger.frames = 2;
         assert_eq!(
-            ledger.retire(0, root(0x1000, 3, 1)),
+            ledger.begin_retirement(0, root(0x1000, 3, 1)),
             Err(Error::Inconsistent)
         );
         assert_eq!(ledger.frames, 2);
