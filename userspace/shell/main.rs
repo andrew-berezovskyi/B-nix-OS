@@ -11,6 +11,9 @@ use bnix_runtime::{
 };
 use bnix_shell::{Command, CommandError, LineEvent, LineInput, MAX_COMMAND_BYTES, parse};
 
+#[cfg(feature = "storage-probe")]
+mod storage_probe;
+
 global_asm!(
     r#".section .text.entry,"ax""#,
     ".global _start",
@@ -111,6 +114,10 @@ fn interactive() -> u32 {
 }
 
 fn execute(line: &[u8]) -> Result<LineResult, WriteError> {
+    #[cfg(feature = "storage-probe")]
+    if let Some(status) = storage_probe::dispatch(line)? {
+        return Ok(LineResult::Continue(status));
+    }
     #[cfg(feature = "supervision-probe")]
     if line == b"fault-probe" {
         // SAFETY: This opt-in fixture intentionally faults in CPL3 so the

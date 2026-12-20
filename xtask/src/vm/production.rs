@@ -233,17 +233,21 @@ pub(crate) fn storage_service() -> Result {
 }
 
 fn storage_native_verdict(log: &str, case: StorageCase) -> Result {
+    let expected = (case == StorageCase::ReadOnly).then_some("BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=600 retired_open=0 descriptors=0");
+    mounted_owner_verdict(log, expected, case.marker())
+}
+
+fn mounted_owner_verdict(log: &str, expected: Option<&str>, release_marker: &str) -> Result {
     let mut lines = log
         .lines()
         .filter(|line| line.starts_with("BNIX_STORAGE_NATIVE_FILES "));
-    let expected = (case == StorageCase::ReadOnly).then_some("BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=600 descriptors=0");
     if lines.next() != expected || lines.next().is_some() {
         return Err("missing exact native mounted file descriptor ownership evidence".into());
     }
     if let Some(marker) = expected {
         let init = log.find("BNIX_INIT_READY abi=1 exit=0 frames=restored");
         let native = log.find(marker);
-        let release = log.find(case.marker());
+        let release = log.find(release_marker);
         if !matches!((init, native, release), (Some(a), Some(b), Some(c)) if a < b && b < c) {
             return Err("mounted owners must retire after init and before device release".into());
         }
@@ -387,7 +391,7 @@ fn service_verdict_requires_authorized_outcome_and_exact_readiness() {
 #[test]
 fn mounted_native_owners_retire_before_device_release() {
     let init = "BNIX_INIT_READY abi=1 exit=0 frames=restored";
-    let native = "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=600 descriptors=0";
+    let native = "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=600 retired_open=0 descriptors=0";
     let release = StorageCase::ReadOnly.marker();
     let complete = format!("{init}\n{native}\n{release}");
     assert!(storage_native_verdict(&complete, StorageCase::ReadOnly).is_ok());
@@ -412,41 +416,8 @@ fn mounted_native_owners_retire_before_device_release() {
 /// Run the ordinary kernel and init against a private shell ELF that can
 /// produce an attributable hardware user fault on a controlled request.
 pub(crate) fn supervision() -> Result {
-    image(Profile::Normal)?;
-    let normal = Profile::Normal.output();
     let output = std::path::PathBuf::from("target/bnix/supervision");
-    fs::create_dir_all(&output)?;
-    let target = output.join("cargo");
-    let workspace = std::env::current_dir()?;
-    let remap = format!("--remap-path-prefix={}=/bnix", workspace.display());
-    let rustflags = format!("target.{}.rustflags=[{remap:?}]", super::TARGET);
-    super::run(
-        std::process::Command::new("cargo")
-            .args([
-                "--config",
-                &rustflags,
-                "build",
-                "--locked",
-                "--release",
-                "-p",
-                "bnix-shell",
-                "--features",
-                "supervision-probe",
-                "--target",
-                super::TARGET,
-                "--target-dir",
-            ])
-            .arg(&target),
-    )?;
-    let init = fs::read(
-        normal
-            .join("cargo")
-            .join(super::TARGET)
-            .join("release/bnix-init"),
-    )?;
-    let shell = fs::read(target.join(super::TARGET).join("release/bnix-shell"))?;
-    let archive = initramfs::pack(&[(b"bin/shell", &shell), (b"sbin/init", &init)])?;
-    let iso = image_with_archive(&normal.join("iso/boot/bnix-kernel"), &output, &archive)?;
+    let iso = private_shell_image(Profile::Normal, &output, "supervision-probe", false)?;
     const INPUT: [(&str, &[u8]); 2] = [(BLOCKED, b"fault-probe\r"), (BLOCKED, b"exit 23\r")];
     for cpu in ["qemu64", "max"] {
         let id = format!("supervision-{cpu}");
@@ -466,6 +437,130 @@ pub(crate) fn supervision() -> Result {
         )?;
     }
     Ok(())
+}
+
+fn private_shell_image(
+    profile: Profile,
+    output: &Path,
+    feature: &str,
+    include_motd: bool,
+) -> Result<std::path::PathBuf> {
+    image(profile)?;
+    let base = profile.output();
+    fs::create_dir_all(output)?;
+    let target = output.join("cargo");
+    let workspace = std::env::current_dir()?;
+    let remap = format!("--remap-path-prefix={}=/bnix", workspace.display());
+    let rustflags = format!("target.{}.rustflags=[{remap:?}]", super::TARGET);
+    super::run(
+        std::process::Command::new("cargo")
+            .args([
+                "--config",
+                &rustflags,
+                "build",
+                "--locked",
+                "--release",
+                "-p",
+                "bnix-shell",
+                "--features",
+                feature,
+                "--target",
+                super::TARGET,
+                "--target-dir",
+            ])
+            .arg(&target),
+    )?;
+    let init = fs::read(
+        base.join("cargo")
+            .join(super::TARGET)
+            .join("release/bnix-init"),
+    )?;
+    let shell = fs::read(target.join(super::TARGET).join("release/bnix-shell"))?;
+    let mut files: Vec<(&[u8], &[u8])> = vec![(b"bin/shell", &shell)];
+    if include_motd {
+        files.push((b"etc/motd", b"B-nix OS archive file ready\n"));
+    }
+    files.push((b"sbin/init", &init));
+    let archive = initramfs::pack(&files)?;
+    image_with_archive(&base.join("iso/boot/bnix-kernel"), output, &archive)
+}
+
+/// Use real native syscalls to exhaust a mixed descriptor table, fault with
+/// all eight handles open, and verify a fresh shell has no old handles.
+pub(crate) fn storage_lifecycle() -> Result {
+    let output = std::path::PathBuf::from("target/bnix/storage-lifecycle");
+    let iso = private_shell_image(Profile::StorageService, &output, "storage-probe", true)?;
+    const INPUT: [(&str, &[u8]); 3] = [
+        (BLOCKED, b"fd-fault\r"),
+        (BLOCKED, b"fd-fresh\r"),
+        ("storage-fd-fresh-ok", b"exit 23\r"),
+    ];
+    for cpu in ["qemu64", "max"] {
+        let id = format!("storage-lifecycle-{cpu}");
+        let vars = copy_vars(&output, &id)?;
+        let disk = super::virtio_namespace::service_disk(&output)?;
+        let endpoint = super::pci_hotplug::Endpoint::create()?;
+        let mut command = qemu(&iso, &vars, 256, 1, true, cpu);
+        let path = disk.path().to_string_lossy().replace(',', ",,");
+        command.args(["-device", "pcie-root-port,id=p416rp,bus=pcie.0,addr=0x6,slot=6,chassis=6,bus-reserve=1,mem-reserve=1M,pref64-reserve=1M", "-drive", &format!("if=none,id=pci-probe,format=raw,readonly=on,file={path}"), "-qmp", &endpoint.qemu_argument()]);
+        let boot = boot_case_with_fault(
+            command,
+            &output,
+            &id,
+            &INPUT,
+            true,
+            Some(&endpoint),
+            |log| {
+                super::native_topology_verdict(log, 1)?;
+                ap_timer_verdict(log, 1, true)?;
+                storage_service_verdict(log, StorageCase::ReadOnly)?;
+                storage_lifecycle_verdict(
+                    log,
+                    cpu == "max",
+                    INPUT.iter().map(|(_, bytes)| bytes.len()).sum(),
+                )
+            },
+        );
+        disk.verify_committed()?;
+        boot?;
+        println!("PASS {id} whole disposable image unchanged");
+    }
+    Ok(())
+}
+
+fn storage_lifecycle_verdict(log: &str, expect_smap: bool, byte_count: usize) -> Result {
+    supervision_verdict_with_count(log, expect_smap, byte_count)?;
+    let lines: Vec<_> = log.lines().collect();
+    let fault_ready = lines
+        .iter()
+        .position(|&line| line == "storage-fd-fault-ready");
+    let fault = lines.iter().position(|line| user_invalid_opcode(line));
+    let restart = lines
+        .iter()
+        .position(|&line| line == "init: native child fault reaped; restarting");
+    let fresh = lines.iter().position(|&line| line == "storage-fd-fresh-ok");
+    if !matches!((fault_ready, fault, restart, fresh), (Some(a), Some(b), Some(c), Some(d)) if a < b && b < c && c < d)
+        || lines
+            .iter()
+            .filter(|&&line| line == "storage-fd-fault-ready")
+            .count()
+            != 1
+        || lines
+            .iter()
+            .filter(|&&line| line == "storage-fd-fresh-ok")
+            .count()
+            != 1
+        || lines.contains(&"storage-probe-failed")
+    {
+        return Err("missing ordered native descriptor fault and fresh-owner evidence".into());
+    }
+    mounted_owner_verdict(
+        log,
+        Some(
+            "BNIX_STORAGE_NATIVE_FILES owners=2 retired=2 archive_opens=8 persistent_opens=9 persistent_read_bytes=38 retired_open=8 descriptors=0",
+        ),
+        StorageCase::ReadOnly.marker(),
+    )
 }
 
 pub(crate) fn disk_smoke(disk: &Path, output: &Path) -> Result {
@@ -677,6 +772,10 @@ fn unexpected_exception(log: &str, allow_user_fault: bool) -> bool {
 }
 
 fn supervision_verdict(log: &str, expect_smap: bool) -> Result {
+    supervision_verdict_with_count(log, expect_smap, 20)
+}
+
+fn supervision_verdict_with_count(log: &str, expect_smap: bool, byte_count: usize) -> Result {
     let lines: Vec<_> = log.lines().collect();
     if unexpected_exception(log, true)
         || lines
@@ -716,12 +815,14 @@ fn supervision_verdict(log: &str, expect_smap: bool) -> Result {
             return Err(format!("missing ordered supervision diagnostic {expected:?}").into());
         }
     }
+    let console_prefix =
+        format!("BNIX_BOOT_CONSOLE reads={byte_count} bytes={byte_count} idle_ticks=");
     if !lines.iter().any(|line| {
         line.starts_with("BNIX_BOOT_SCHEDULER tasks=3 ") && line.ends_with("frames=restored")
-    }) || !lines
-        .iter()
-        .any(|line| line.starts_with("BNIX_BOOT_CONSOLE reads=20 bytes=20 idle_ticks="))
-    {
+    }) || !lines.iter().any(|line| {
+        line.strip_prefix(&console_prefix)
+            .is_some_and(|ticks| ticks.parse::<u64>().is_ok_and(|value| value > 0))
+    }) {
         return Err("supervision did not conserve process frames or UART input".into());
     }
     Ok(())

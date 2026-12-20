@@ -42,6 +42,7 @@ struct Owner<'archive> {
 struct Totals {
     registered: usize,
     retired: usize,
+    retired_open_handles: usize,
     archive_opens: usize,
     persistent_opens: usize,
     persistent_bytes: usize,
@@ -246,11 +247,20 @@ impl<D: BlockDevice> ExternalService for Service<'_, '_, '_, '_, D> {
             .iter()
             .position(|entry| entry.as_ref().is_some_and(|owner| owner.id == id))
         {
+            let open = self.owners[index]
+                .as_ref()
+                .unwrap()
+                .handles
+                .iter()
+                .flatten()
+                .count();
             self.volume
                 .remove(NonZeroU64::new(id.get()).unwrap())
                 .map_err(|_| Error::Control("persistent owner cleanup failed"))?;
             self.owners[index] = None;
             self.totals.retired = self.totals.retired.saturating_add(1);
+            self.totals.retired_open_handles =
+                self.totals.retired_open_handles.saturating_add(open);
         }
         Ok(())
     }
@@ -291,12 +301,13 @@ pub(crate) fn boot<'kernel, D: BlockDevice>(
     }
     let totals = &service.totals;
     crate::arch::serial::line(format_args!(
-        "BNIX_STORAGE_NATIVE_FILES owners={} retired={} archive_opens={} persistent_opens={} persistent_read_bytes={} descriptors=0",
+        "BNIX_STORAGE_NATIVE_FILES owners={} retired={} archive_opens={} persistent_opens={} persistent_read_bytes={} retired_open={} descriptors=0",
         totals.registered,
         totals.retired,
         totals.archive_opens,
         totals.persistent_opens,
         totals.persistent_bytes,
+        totals.retired_open_handles,
     ));
     Ok(())
 }

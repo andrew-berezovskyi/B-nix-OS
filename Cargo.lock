@@ -115,6 +115,7 @@ dependencies = [
 name = "bnix-shell"
 version = "0.1.0"
 dependencies = [
+ "bnix-abi",
  "bnix-runtime",
 ]
 

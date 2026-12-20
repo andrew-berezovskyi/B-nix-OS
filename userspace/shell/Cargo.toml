@@ -7,9 +7,11 @@ build = "../link-native.rs"
 
 [dependencies]
 bnix-runtime = { path = "../../crates/bnix-runtime" }
+bnix-abi = { path = "../../crates/bnix-abi", optional = true }
 
 [features]
 supervision-probe = []
+storage-probe = ["dep:bnix-abi"]
 
 [[bin]]
 name = "bnix-shell"
