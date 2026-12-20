@@ -46,13 +46,20 @@ pub(crate) struct PlatformMmioMapping<'a, 'map, A> {
     before: usize,
 }
 
-impl<A: HardwareMmioAuthority> PlatformMmioMapping<'_, '_, A> {
+impl<'map, A: HardwareMmioAuthority> PlatformMmioMapping<'_, 'map, A> {
     pub(crate) fn virtual_page(&self) -> u64 {
         PAGE
     }
 
     pub(crate) fn authority_mut(&mut self) -> &mut A {
         self.authority
+    }
+
+    /// Borrow the scoped device authority and the kernel root together for
+    /// a bounded BSP workload. Any address spaces borrowing this root must
+    /// be destroyed before the borrow ends and the mapping is revoked.
+    pub(crate) fn workload_parts(&mut self) -> (&mut A, &Tables, &mut FrameAllocator<'map>) {
+        (self.authority, self.tables, self.frames)
     }
 
     pub(crate) fn virtual_pages(&self) -> Option<[u64; GROUP_PAGES]> {

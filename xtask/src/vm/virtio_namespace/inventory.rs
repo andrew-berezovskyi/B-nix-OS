@@ -154,6 +154,18 @@ fn write_child(
 }
 
 pub(crate) fn check(lines: &[&str], exceptions: &[&str], alias: bool) -> Result {
+    let persistent = [
+        "BNIX_PERSISTENT_VFS_OK processes=3 roots=distinct file_returns=11 fd_isolation=1 bad_destinations=2 denied=1 denied_reads=0 cursor=unchanged data=verified seek=verified eof=verified retired=3 frames=restored",
+        "BNIX_PERSISTENT_VFS_DATA reads=2 exact=1",
+    ];
+    let evidence: Vec<_> = lines
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with("BNIX_PERSISTENT_VFS_"))
+        .collect();
+    if (alias && !evidence.is_empty()) || (!alias && evidence.as_slice() != persistent) {
+        return Err("persistent native descriptor evidence differs".into());
+    }
     let outcome = if alias {
         "outcome=refused error=overlap start=1700 end=1702 data_reads=0"
     } else {

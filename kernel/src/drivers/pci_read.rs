@@ -151,6 +151,33 @@ unsafe fn probe<T>(
     }
 }
 
+/// A read-only workload may execute bounded native tasks in the scoped root.
+/// Its return value cannot borrow the temporary mapping or allocator.
+///
+/// # Safety
+/// The exclusive fixture contract applies. Retire each task before returning.
+unsafe fn probe_with_context<T>(
+    tables: &mut Tables,
+    frames: &mut FrameAllocator<'_>,
+    operation: impl FnOnce(
+        &mut Reader<'_, ReadBus<'_>>,
+        &Tables,
+        &mut FrameAllocator<'_>,
+    ) -> Result<T, &'static str>,
+) -> (u8, Option<T>) {
+    // SAFETY: The caller establishes exclusive device and scoped task ownership.
+    unsafe {
+        probe_device_with_context(
+            tables,
+            frames,
+            Access::BusMaster,
+            |adapter, tables, frames| {
+                run_workload(adapter, |reader| operation(reader, tables, frames))
+            },
+        )
+    }
+}
+
 enum Access {
     MmioOnly,
     BusMaster,
@@ -166,6 +193,20 @@ unsafe fn probe_device<T>(
     frames: &mut FrameAllocator<'_>,
     access: Access,
     operation: impl FnOnce(&mut BlockConfiguration<ReadBus<'_>>) -> Result<T, &'static str>,
+) -> (u8, Option<T>) {
+    // SAFETY: The caller establishes the exclusive fixture contract.
+    unsafe { probe_device_with_context(tables, frames, access, |adapter, _, _| operation(adapter)) }
+}
+
+unsafe fn probe_device_with_context<T>(
+    tables: &mut Tables,
+    frames: &mut FrameAllocator<'_>,
+    access: Access,
+    operation: impl FnOnce(
+        &mut BlockConfiguration<ReadBus<'_>>,
+        &Tables,
+        &mut FrameAllocator<'_>,
+    ) -> Result<T, &'static str>,
 ) -> (u8, Option<T>) {
     // SAFETY: The caller establishes the exclusive late-insertion contract.
     let (bus, fixture) = unsafe { wait_hotplug(true) };
@@ -219,7 +260,11 @@ fn inspect<T>(
     dma: &mut DmaFrame,
     workload: (
         Access,
-        impl FnOnce(&mut BlockConfiguration<ReadBus<'_>>) -> Result<T, &'static str>,
+        impl FnOnce(
+            &mut BlockConfiguration<ReadBus<'_>>,
+            &Tables,
+            &mut FrameAllocator<'_>,
+        ) -> Result<T, &'static str>,
     ),
 ) -> Result<Result<T, &'static str>, &'static str> {
     let bars = placements.map(|entry| match entry {
@@ -259,12 +304,13 @@ fn inspect<T>(
         Err(_) => Err("checked VirtIO register layout refused"),
         Ok(mut adapter) => {
             let status = adapter.registers().common.device_status;
-            let lease = &mut mapping.authority_mut().lease;
+            let (authority, tables, frames) = mapping.workload_parts();
+            let lease = &mut authority.lease;
             match lease.with_decode(|| adapter.bus_mut().read_u8(status.bar(), status.offset())) {
                 Ok(Ok(0)) => {
                     let (access, operation) = workload;
                     let run = || {
-                        let result = operation(&mut adapter);
+                        let result = operation(&mut adapter, tables, frames);
                         adapter
                             .reset(RESET_ATTEMPTS)
                             .map_err(|_| "device reset unacknowledged")?;

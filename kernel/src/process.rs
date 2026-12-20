@@ -35,6 +35,8 @@ mod native_scheduler;
 #[cfg(feature = "vm-test")]
 pub(crate) mod nested_test;
 #[cfg(feature = "vm-test")]
+pub(crate) mod persistent_vfs_test;
+#[cfg(feature = "vm-test")]
 pub(crate) mod scheduled_test;
 pub(crate) mod scheduler;
 #[cfg(feature = "vm-test")]
@@ -106,6 +108,7 @@ struct Context<'space, 'kernel> {
     outcome: Cell<Option<Outcome>>,
     preemptible: bool,
     console_read: bool,
+    external_files: bool,
     blocking: Cell<Option<Blocking>>,
 }
 
@@ -189,6 +192,7 @@ fn run(space: &AddressSpace<'_>, entry: u64, stack: u64) -> Result<Outcome, Erro
         space,
         outcome: Cell::new(None),
         preemptible: false,
+        external_files: false,
         console_read: false,
         blocking: Cell::new(None),
     };
@@ -435,7 +439,8 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
             | bnix_abi::syscall::FILE_CLOSE
                 if context.preemptible
                     && (cfg!(not(feature = "vm-test"))
-                        || option_env!("BNIX_VFS_TEST") == Some("1")) =>
+                        || option_env!("BNIX_VFS_TEST") == Some("1")
+                        || context.external_files) =>
             {
                 match native_files::capture(context.space, frame) {
                     Ok(request) => {
@@ -632,13 +637,14 @@ fn run_scheduled(
     space: &AddressSpace<'_>,
     continuation: &mut user::UserContinuation,
 ) -> Result<Slice, Error> {
-    run_scheduled_with_console(space, continuation, false)
+    run_scheduled_with_console(space, continuation, false, false)
 }
 
 fn run_scheduled_with_console(
     space: &AddressSpace<'_>,
     continuation: &mut user::UserContinuation,
     console_read: bool,
+    external_files: bool,
 ) -> Result<Slice, Error> {
     let (ip, sp) = continuation.ip_sp();
     if !paging::interrupts_disabled() || !space.valid_return(ip, sp) {
@@ -649,6 +655,7 @@ fn run_scheduled_with_console(
         outcome: Cell::new(None),
         preemptible: true,
         console_read,
+        external_files,
         blocking: Cell::new(None),
     };
     let active = ContextPublication::new(&context)?;

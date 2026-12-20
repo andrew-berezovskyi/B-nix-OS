@@ -153,7 +153,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         &mut self,
         frames: &mut FrameAllocator<'_>,
     ) -> Result<Event, Error> {
-        self.step_inner(frames, None)
+        self.step_inner(frames, None, None)
     }
 
     pub(in crate::process) fn step_with_archive(
@@ -162,7 +162,18 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         tables: &'kernel crate::memory::paging::Tables,
         archive: &bnix_initramfs::Archive<'kernel>,
     ) -> Result<Event, Error> {
-        self.step_inner(frames, Some((tables, archive)))
+        self.step_inner(frames, Some((tables, archive)), None)
+    }
+
+    #[cfg(feature = "vm-test")]
+    pub(in crate::process) fn step_with_external(
+        &mut self,
+        frames: &mut FrameAllocator<'_>,
+        service: &mut dyn native_files::ExternalService,
+    ) -> Result<Event, Error> {
+        // The scoped storage fixture admits its own already registered tasks.
+        // It has no archive spawn authority.
+        self.step_inner(frames, None, Some(service))
     }
 
     fn step_inner(
@@ -172,6 +183,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             &'kernel crate::memory::paging::Tables,
             &bnix_initramfs::Archive<'kernel>,
         )>,
+        external: Option<&mut dyn native_files::ExternalService>,
     ) -> Result<Event, Error> {
         let id = self
             .ready
@@ -184,8 +196,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let can_read_console = self.console.may_read(id);
         #[cfg(feature = "vm-test")]
         let can_read_console = false;
-        let result =
-            run_scheduled_with_console(&task.space, &mut task.continuation, can_read_console);
+        let result = run_scheduled_with_console(
+            &task.space,
+            &mut task.continuation,
+            can_read_console,
+            external.is_some(),
+        );
         assert_eq!(paging::root(), root);
         assert!(paging::interrupts_disabled());
         match result {
@@ -230,7 +246,10 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 Ok(Event::SpawnReturned(id, result))
             }
             Ok(Slice::Blocked(Blocking::File(request))) => {
-                let result = if let Some((_, archive)) = images {
+                let result = if let Some(service) = external {
+                    let live = self.live[index].as_mut().unwrap();
+                    service.serve(id, &mut live.task.space, request)
+                } else if let Some((_, archive)) = images {
                     let live = self.live[index].as_mut().unwrap();
                     native_files::serve(&mut live.files, &mut live.task.space, archive, request)
                 } else {
@@ -251,6 +270,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     },
                     Outcome::InvalidReturn => ExitStatus::InvalidReturn,
                 };
+                if let Some(service) = external {
+                    service.retire(id)?;
+                }
                 self.live[index].take().unwrap().task.space.destroy(frames);
                 let notification = self
                     .identities

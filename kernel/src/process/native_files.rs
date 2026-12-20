@@ -72,19 +72,73 @@ pub(super) fn serve<'archive>(
     archive: &Archive<'archive>,
     request: Request,
 ) -> i64 {
-    execute(table, space, archive, request).unwrap_or_else(|error| error)
+    let mut files = ArchiveFiles { table, archive };
+    serve_with(&mut files, space, request)
 }
 
-fn execute<'archive>(
-    table: &mut Files<'archive>,
+/// Native file operations are resolved by the scheduler-selected owner. The
+/// shared user-copy path advances or rolls back that owner's cursor only.
+pub(super) trait FileOperations {
+    fn open(&mut self, path: &str) -> Result<usize, i64>;
+    /// On error preserve the descriptor position. A successful result counts
+    /// exactly the bytes copied into the bounded output buffer.
+    fn read(&mut self, slot: usize, output: &mut [u8]) -> Result<usize, i64>;
+    fn seek(&mut self, slot: usize, position: Seek) -> Result<u64, i64>;
+    fn close(&mut self, slot: usize) -> Result<(), i64>;
+}
+
+/// A scoped service receives identities selected by the scheduler, never a
+/// caller-supplied owner. Terminal process cleanup retires its descriptor set.
+pub(super) trait ExternalService {
+    fn serve(
+        &mut self,
+        owner: bnix_lifecycle::Pid,
+        space: &mut AddressSpace<'_>,
+        request: Request,
+    ) -> i64;
+    fn retire(&mut self, owner: bnix_lifecycle::Pid) -> Result<(), Error>;
+}
+
+struct ArchiveFiles<'a, 'archive> {
+    table: &'a mut Files<'archive>,
+    archive: &'a Archive<'archive>,
+}
+
+impl FileOperations for ArchiveFiles<'_, '_> {
+    fn open(&mut self, path: &str) -> Result<usize, i64> {
+        let file = ArchiveFile::open(self.archive, path).ok_or(MISSING_FILE)?;
+        self.table.insert(file).map_err(|_| TABLE_FULL)
+    }
+
+    fn read(&mut self, slot: usize, output: &mut [u8]) -> Result<usize, i64> {
+        self.table.read(slot, output).map_err(file_error)
+    }
+
+    fn seek(&mut self, slot: usize, position: Seek) -> Result<u64, i64> {
+        self.table.seek(slot, position).map_err(file_error)
+    }
+
+    fn close(&mut self, slot: usize) -> Result<(), i64> {
+        self.table.close(slot).map(|_| ()).ok_or(BAD_HANDLE)
+    }
+}
+
+pub(super) fn serve_with(
+    files: &mut impl FileOperations,
     space: &mut AddressSpace<'_>,
-    archive: &Archive<'archive>,
+    request: Request,
+) -> i64 {
+    execute(files, space, request).unwrap_or_else(|error| error)
+}
+
+fn execute(
+    files: &mut impl FileOperations,
+    space: &mut AddressSpace<'_>,
     request: Request,
 ) -> Result<i64, i64> {
     match request {
         Request::Open(path) => {
-            let file = ArchiveFile::open(archive, path.path()).ok_or(MISSING_FILE)?;
-            let slot = table.insert(file).map_err(|_| TABLE_FULL)?;
+            let slot = files.open(path.path())?;
             Ok((FIRST_FILE_DESCRIPTOR + slot as u64) as i64)
         }
         Request::Read {
@@ -92,11 +146,17 @@ fn execute<'archive>(
             address,
             length,
         } => {
-            let before = table.seek(slot, Seek::Current(0)).map_err(file_error)?;
+            let before = files.seek(slot, Seek::Current(0))?;
             let mut bytes = [0; MAX_FILE_READ_BYTES];
-            let count = table.read(slot, &mut bytes[..length]).map_err(file_error)?;
+            let count = files.read(slot, &mut bytes[..length])?;
+            if count > length {
+                files
+                    .seek(slot, Seek::Absolute(before))
+                    .expect("live file cursor rollback");
+                return Err(IO_ERROR);
+            }
             if let Err(error) = space.copy_to_user(address, &bytes[..count]) {
-                table
+                files
                     .seek(slot, Seek::Absolute(before))
                     .expect("live file cursor rollback");
                 return Err(user_error(error));
@@ -104,16 +164,16 @@ fn execute<'archive>(
             Ok(count as i64)
         }
         Request::Seek { slot, position } => {
-            let before = table.seek(slot, Seek::Current(0)).map_err(file_error)?;
-            let after = table.seek(slot, position).map_err(file_error)?;
+            let before = files.seek(slot, Seek::Current(0))?;
+            let after = files.seek(slot, position)?;
             i64::try_from(after).map_err(|_| {
-                table
+                files
                     .seek(slot, Seek::Absolute(before))
                     .expect("live file cursor rollback");
                 BAD_ARGUMENT
             })
         }
-        Request::Close(slot) => table.close(slot).map(|_| 0).ok_or(BAD_HANDLE),
+        Request::Close(slot) => files.close(slot).map(|()| 0),
     }
 }
 

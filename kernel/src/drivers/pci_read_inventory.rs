@@ -25,7 +25,7 @@ use core::{
 use super::{
     BYTES, FrameAllocator, ReadBus, Tables,
     blocks::{GptScratch, NativeBlocks},
-    probe, serial,
+    probe_with_context, serial,
 };
 
 const BLOCK_COUNT: u64 = 4096;
@@ -62,7 +62,11 @@ pub(crate) unsafe fn probe_hotplug_virtio_inventory(
         _ => panic!("unknown VirtIO inventory fixture profile"),
     };
     // SAFETY: The caller establishes exclusive ownership and read-only media.
-    let (bus, result) = unsafe { probe(tables, frames, |reader| read_fixture(reader, alias)) };
+    let (bus, result) = unsafe {
+        probe_with_context(tables, frames, |reader, tables, frames| {
+            read_fixture(reader, alias, tables, frames)
+        })
+    };
     let Some(outcome) = result else {
         serial::line(format_args!(
             "BNIX_VIRTIO_INVENTORY target=absent bus={bus:02x}"
@@ -77,6 +81,8 @@ pub(crate) unsafe fn probe_hotplug_virtio_inventory(
 fn read_fixture(
     reader: &mut VirtioReader<'_, ReadBus<'_>>,
     alias: bool,
+    tables: &Tables,
+    frames: &mut FrameAllocator<'_>,
 ) -> Result<&'static str, &'static str> {
     let attempted_data = Cell::new([0_usize; 2]);
     let total_reads = Cell::new(0_usize);
@@ -106,7 +112,7 @@ fn read_fixture(
     }
 
     let mut root = [0; BYTES];
-    let mounted = MountedVolume::<_, 2, 1>::mount(
+    let mounted = MountedVolume::<_, 3, 1>::mount(
         &mut partition,
         VOLUME,
         &mut root,
@@ -152,7 +158,7 @@ fn read_fixture(
     let peer = NonZeroU64::new(2).unwrap();
     let denied = NonZeroU64::new(3).unwrap();
     let mut index = scratch_vec(FILES + CHILDREN, None)?;
-    let mut open = |owner: &mut MountedVolume<'_, '_, _, 2, 1>, process, path| {
+    let mut open = |owner: &mut MountedVolume<'_, '_, _, 3, 1>, process, path| {
         owner.open(
             process,
             path,
@@ -202,7 +208,7 @@ fn read_fixture(
     {
         return Err("opening a full or invalid inventory descriptor read data");
     }
-    let read = |owner: &mut MountedVolume<'_, '_, _, 2, 1>, process, output: &mut [u8]| {
+    let read = |owner: &mut MountedVolume<'_, '_, _, 3, 1>, process, output: &mut [u8]| {
         owner.read(
             process,
             0,
@@ -238,6 +244,11 @@ fn read_fixture(
     {
         return Err("unexpected inventory peer payload, cleanup or data-sector trace");
     }
+    crate::process::persistent_vfs_test::run(tables, frames, &mut volume, &mut index, &total_reads);
+    if attempted_data.get() != [4, 0] {
+        return Err("persistent Ring 3 reads did not issue exactly two more physical data reads");
+    }
+    serial::line(format_args!("BNIX_PERSISTENT_VFS_DATA reads=2 exact=1"));
     Ok(
         "outcome=matched directories=41 files=1000 file_bytes=2 owned_blocks=1166 mounted=1 vfs_fds=2 nested_bytes=2 data_reads=2 denied=1 denied_reads=0 process_cleanup=1",
     )
