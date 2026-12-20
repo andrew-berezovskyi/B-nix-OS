@@ -27,6 +27,7 @@ const RMDIR_REOPEN_PROFILE: &str = "q35-rootfs-rmdir-reopen-v1";
 const NATIVE_REOPEN_PROFILE: &str = "q35-rootfs-native-reopen-v1";
 const NESTED_REOPEN_PROFILE: &str = "q35-rootfs-nested-reopen-v1";
 const NESTED_CREATE_REOPEN_PROFILE: &str = "q35-rootfs-nested-create-reopen-v1";
+const FIXED_RANGE_NESTED_REOPEN_PROFILE: &str = "q35-rootfs-nested-fixed-range-reopen-v1";
 const DIRECTORY_NESTED_REOPEN_PROFILE: &str = "q35-rootfs-native-nested-dir-reopen-v1";
 const GENERAL_NESTED_REOPEN_PROFILE: &str = "q35-rootfs-native-nested-reopen-v1";
 #[cfg(feature = "storage-write-service")]
@@ -47,6 +48,8 @@ const NATIVE_PROFILE: &str = "q35-rootfs-native-v1";
 const NESTED_PROFILE: &str = "q35-rootfs-nested-v1";
 #[cfg(feature = "storage-write-service")]
 const NESTED_CREATE_PROFILE: &str = "q35-rootfs-nested-create-v1";
+#[cfg(feature = "storage-write-service")]
+const FIXED_RANGE_NESTED_PROFILE: &str = "q35-rootfs-nested-fixed-range-v1";
 #[cfg(feature = "storage-write-service")]
 const DIRECTORY_NESTED_PROFILE: &str = "q35-rootfs-native-nested-dir-v1";
 #[cfg(feature = "storage-write-service")]
@@ -143,6 +146,11 @@ pub(crate) unsafe fn run_service<T>(
         {
             read::ReadProfile::NestedCreateReopen
         }
+        Some(FIXED_RANGE_NESTED_REOPEN_PROFILE)
+            if option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE").is_none() =>
+        {
+            read::ReadProfile::NestedFixedRangeReopen
+        }
         Some(DIRECTORY_NESTED_REOPEN_PROFILE)
             if option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE").is_none() =>
         {
@@ -228,6 +236,7 @@ pub(crate) unsafe fn run_service<T>(
                 read::ReadProfile::NestedCreateReopen => "nested-create-reopened",
                 read::ReadProfile::NestedGeneralReopen => "native-nested-reopened",
                 read::ReadProfile::NestedDirectoryReopen => "native-nested-dir-reopened",
+                read::ReadProfile::NestedFixedRangeReopen => "nested-fixed-range-reopened",
                 _ => panic!("invalid native reopen profile evidence"),
             };
             let state = evidence.state;
@@ -339,6 +348,10 @@ pub(crate) unsafe fn run_write_service<T>(
             read::WriteProfile::NestedCreate,
             "BNIX_STORAGE_NESTED_CREATE_SERVICE",
         ),
+        Some(FIXED_RANGE_NESTED_PROFILE) => (
+            read::WriteProfile::NestedFixedRange,
+            "BNIX_STORAGE_NESTED_FIXED_RANGE_SERVICE",
+        ),
         Some(DIRECTORY_NESTED_PROFILE) => (
             read::WriteProfile::NestedDirectory,
             "BNIX_STORAGE_NATIVE_NESTED_DIR_SERVICE",
@@ -410,6 +423,7 @@ pub(crate) unsafe fn run_write_service<T>(
                     | read::WriteProfile::NestedCreate
                     | read::WriteProfile::NestedGeneral
                     | read::WriteProfile::NestedDirectory
+                    | read::WriteProfile::NestedFixedRange
             ) =>
         {
             let native = evidence.native.expect("native publication evidence");

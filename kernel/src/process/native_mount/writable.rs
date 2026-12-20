@@ -27,6 +27,9 @@ const EMPTY: Extent = Extent { start: 0, end: 0 };
 const PAYLOAD_LIMIT: usize = 128 * SECTOR;
 const CROSS_DEVICE: i64 = -18;
 const UNSUPPORTED: i64 = -95;
+const FIXED_RANGE_REPORT: &str = "docs/notes/report";
+const FIXED_RANGE_OFFSET: u64 = 75;
+const FIXED_RANGE_PATCH: &[u8] = b"RANGE";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteMode {
@@ -36,6 +39,7 @@ pub(crate) enum WriteMode {
     NestedCreate,
     NestedGeneral,
     NestedDirectory,
+    NestedFixedRange,
 }
 
 struct FilesystemBuffers {
@@ -198,6 +202,12 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
         if self.mode == WriteMode::NestedDirectory && !matches!(access, Access::ReadOnly) {
             return Err(UNSUPPORTED);
         }
+        if self.mode == WriteMode::NestedFixedRange
+            && !matches!(access, Access::ReadOnly)
+            && path != FIXED_RANGE_REPORT
+        {
+            return Err(UNSUPPORTED);
+        }
         if self.mode == WriteMode::NestedGeneral && !matches!(access, Access::ReadOnly) {
             nested_general_child(path)?;
         }
@@ -207,6 +217,7 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
                 | WriteMode::NestedCreate
                 | WriteMode::NestedGeneral
                 | WriteMode::NestedDirectory
+                | WriteMode::NestedFixedRange
         ) {
             self.volume
                 .open_path(id, path, access, self.lookup.scratch())
@@ -253,6 +264,31 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
                 self.buffers.streaming(),
                 options,
             ),
+            WriteMode::NestedFixedRange => {
+                // The only writable open in this profile is the exact report.
+                // Reading the owner-bound current cursor with delta zero does
+                // not touch the device or advance it. The range writer then
+                // independently validates descriptor access, canonical path,
+                // full admitted checkpoint and inode before staging any bytes.
+                if self.volume.checkpoint().generation.get() != 12
+                    || input != FIXED_RANGE_PATCH
+                    || self
+                        .volume
+                        .seek(id, descriptor, Seek::Current(0), self.lookup.scratch())
+                        .map_err(mount_error)?
+                        != FIXED_RANGE_OFFSET
+                {
+                    return Err(UNSUPPORTED);
+                }
+                self.volume.write_streaming_range_path(
+                    id,
+                    descriptor,
+                    input,
+                    self.lookup.scratch(),
+                    self.buffers.streaming(),
+                    options,
+                )
+            }
             WriteMode::Native => self.volume.write_streaming(
                 id,
                 descriptor,
@@ -301,6 +337,7 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
                 | WriteMode::NestedCreate
                 | WriteMode::NestedGeneral
                 | WriteMode::NestedDirectory
+                | WriteMode::NestedFixedRange
         ) {
             return Err(UNSUPPORTED);
         }
@@ -361,6 +398,7 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
                 | WriteMode::NestedCreate
                 | WriteMode::NestedGeneral
                 | WriteMode::NestedDirectory
+                | WriteMode::NestedFixedRange
         ) {
             return Err(UNSUPPORTED);
         }
@@ -407,7 +445,7 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
                     .map(|_| ())
                     .map_err(mount_error);
             }
-            WriteMode::Nested => return Err(UNSUPPORTED),
+            WriteMode::Nested | WriteMode::NestedFixedRange => return Err(UNSUPPORTED),
             WriteMode::NestedCreate | WriteMode::NestedGeneral => {
                 if !matches!(kind, CreateKind::File) {
                     return Err(UNSUPPORTED);

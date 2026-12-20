@@ -131,6 +131,7 @@ pub(super) fn mount_and_read<T>(
         ReadProfile::NestedCreateReopen => Some(Scope::NestedCreate),
         ReadProfile::NestedGeneralReopen => Some(Scope::NestedGeneral),
         ReadProfile::NestedDirectoryReopen => Some(Scope::NestedDirectory),
+        ReadProfile::NestedFixedRangeReopen => Some(Scope::NestedFixedRange),
         _ => None,
     };
     let identity = |kind| {
@@ -191,7 +192,8 @@ pub(super) fn mount_and_read<T>(
         | ReadProfile::NestedReopen
         | ReadProfile::NestedCreateReopen
         | ReadProfile::NestedGeneralReopen
-        | ReadProfile::NestedDirectoryReopen => {
+        | ReadProfile::NestedDirectoryReopen
+        | ReadProfile::NestedFixedRangeReopen => {
             return Err("native-profile-dispatch");
         }
     };
@@ -542,6 +544,7 @@ fn mount_native<T, D: BlockDevice>(
     let state = storage_native::snapshot(device, scope)?;
     if state.current.generation.get() < 13
         || (scope == Scope::NestedDirectory && state.current.generation.get() != 14)
+        || (scope == Scope::NestedFixedRange && state.current.generation.get() != 13)
     {
         return Err("native-reopen-generation");
     }

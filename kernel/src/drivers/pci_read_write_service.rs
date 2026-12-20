@@ -137,7 +137,8 @@ impl WriteProfile {
             | Self::Nested
             | Self::NestedCreate
             | Self::NestedGeneral
-            | Self::NestedDirectory => &[],
+            | Self::NestedDirectory
+            | Self::NestedFixedRange => &[],
         }
     }
     pub(super) fn root(self) -> u64 {
@@ -151,7 +152,8 @@ impl WriteProfile {
             | Self::Nested
             | Self::NestedCreate
             | Self::NestedGeneral
-            | Self::NestedDirectory => 0,
+            | Self::NestedDirectory
+            | Self::NestedFixedRange => 0,
         }
     }
 }
@@ -178,6 +180,7 @@ impl StorageWritable<'_, '_> {
             WriteProfile::NestedCreate => Scope::NestedCreate.guid(3),
             WriteProfile::NestedGeneral => Scope::NestedGeneral.guid(3),
             WriteProfile::NestedDirectory => Scope::NestedDirectory.guid(3),
+            WriteProfile::NestedFixedRange => Scope::NestedFixedRange.guid(3),
             _ => guid(3),
         }
     }
@@ -191,6 +194,7 @@ impl StorageWritable<'_, '_> {
             || self.nested_create_profile()
             || self.nested_general_profile()
             || self.nested_directory_profile()
+            || self.nested_fixed_range_profile()
     }
 
     pub(crate) fn nested_create_profile(&self) -> bool {
@@ -203,6 +207,10 @@ impl StorageWritable<'_, '_> {
 
     pub(crate) fn nested_directory_profile(&self) -> bool {
         self.profile == WriteProfile::NestedDirectory
+    }
+
+    pub(crate) fn nested_fixed_range_profile(&self) -> bool {
+        self.profile == WriteProfile::NestedFixedRange
     }
 
     fn begin(&mut self, event: Mutation) -> Result<(), DeviceError> {
@@ -367,6 +375,7 @@ pub(super) fn mount_and_write<T>(
         WriteProfile::NestedCreate => Some(Scope::NestedCreate),
         WriteProfile::NestedGeneral => Some(Scope::NestedGeneral),
         WriteProfile::NestedDirectory => Some(Scope::NestedDirectory),
+        WriteProfile::NestedFixedRange => Some(Scope::NestedFixedRange),
         _ => None,
     };
     let identity = |kind| scope.map_or_else(|| guid(kind), |scope| scope.guid(kind));
@@ -445,7 +454,8 @@ pub(super) fn mount_and_write<T>(
             | WriteProfile::Nested
             | WriteProfile::NestedCreate
             | WriteProfile::NestedGeneral
-            | WriteProfile::NestedDirectory => {
+            | WriteProfile::NestedDirectory
+            | WriteProfile::NestedFixedRange => {
                 return Err("native-profile-dispatch");
             }
         }
@@ -886,7 +896,8 @@ impl NativeAuthority {
 
     fn flush(&mut self, disk: &mut WritableDisk<'_, '_>) -> Result<(), DeviceError> {
         if self.scope.fixed_nested() {
-            storage_nested::authorize_flush(self.guard.counts()).map_err(ReadError::Bus)?;
+            storage_nested::authorize_flush(self.scope, self.guard.counts())
+                .map_err(ReadError::Bus)?;
         }
         if self.scope == Scope::NestedDirectory {
             storage_nested::authorize_directory_flush(self.guard.counts())
@@ -917,10 +928,10 @@ impl NativeAuthority {
             .guard
             .finish()
             .map_err(|_| "native-publication-incomplete")?;
-        if self.scope.fixed_nested()
+        if let Some(stage_count) = self.scope.fixed_stage_count()
             && counts
                 != (Counts {
-                    writes: 6,
+                    writes: stage_count + 1,
                     flushes: 2,
                     commits: 1,
                 })
