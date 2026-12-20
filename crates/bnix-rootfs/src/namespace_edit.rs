@@ -44,6 +44,13 @@ pub enum Removal {
     Rmdir,
 }
 
+/// Creation with a fresh identity selected by the trusted writable owner.
+#[derive(Clone, Copy)]
+pub enum Creation {
+    File { mode: u16 },
+    Directory { mode: u16 },
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum GuardedTarget<'a> {
     Exact {
@@ -51,6 +58,7 @@ pub(crate) enum GuardedTarget<'a> {
         change: Change<'a>,
     },
     Remove(Removal),
+    Create(Creation),
 }
 
 impl<'a> GuardedTarget<'a> {
@@ -59,13 +67,15 @@ impl<'a> GuardedTarget<'a> {
             Self::Exact { change, .. } => change,
             Self::Remove(Removal::Unlink) => Change::Unlink,
             Self::Remove(Removal::Rmdir) => Change::Rmdir,
+            Self::Create(Creation::File { mode }) => Change::Create { mode },
+            Self::Create(Creation::Directory { mode }) => Change::Mkdir { mode },
         }
     }
 
     fn expected_inode(self) -> Option<NonZeroU64> {
         match self {
             Self::Exact { inode, .. } => Some(inode),
-            Self::Remove(_) => None,
+            Self::Remove(_) | Self::Create(_) => None,
         }
     }
 }
@@ -117,6 +127,9 @@ pub enum Error<E> {
     /// The serialized mount still owns a live dependent descriptor.
     Busy,
     InodeInUse(NonZeroU64),
+    /// The next monotonic generation cannot be represented in the native
+    /// creation identity range.
+    IdentityExhausted,
     NotFile,
     NotDirectory,
     NotEmpty,
@@ -243,10 +256,16 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
     let directory_operation = matches!(change, Change::Mkdir { .. } | Change::Rmdir);
     let target = entries.lookup(request.name);
     let inode = if creating {
-        let inode = expected_inode.ok_or(Error::Layout)?;
         if target.is_some() {
             return Err(Error::Exists);
         }
+        // Caller-supplied exact IDs remain supported for trusted imports. A
+        // native creation derives its candidate only after root authority and
+        // destination absence from the next committed generation.
+        let inode = match expected_inode {
+            Some(inode) => inode,
+            None => creation_inode(checkpoint.generation).ok_or(Error::IdentityExhausted)?,
+        };
         if inode == directory.inode || entries.entries().any(|entry| entry.inode == inode) {
             return Err(Error::InodeInUse(inode));
         }
@@ -447,6 +466,19 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
     commit::publish(device, new_root_lba, root_sector, transfer)
         .map(Outcome::Committed)
         .map_err(Error::Publish)
+}
+
+/// Native creation IDs are injective over representable next generations.
+/// Imported arbitrary IDs are still legal v1 records. Both inventories and
+/// the mount's live handle owner reject any collision without trying another
+/// identity. No persisted allocator field or wire format change is needed.
+fn creation_inode(generation: NonZeroU64) -> Option<NonZeroU64> {
+    const NATIVE_BASE: u64 = 1 << 63;
+    generation
+        .get()
+        .checked_add(1)
+        .and_then(|next| NATIVE_BASE.checked_add(next))
+        .and_then(NonZeroU64::new)
 }
 
 fn require_empty_child<D: BlockDevice>(

@@ -17,7 +17,7 @@ use crate::{
     file_write::{self, Outcome},
     inventory,
     mounted::{MountError, MountedVolume, ReadScratch},
-    namespace_edit::{self, Change, GuardedRequest, GuardedTarget, Removal},
+    namespace_edit::{self, Change, Creation, GuardedRequest, GuardedTarget, Removal},
     space::Extent,
     volume_read::{self, Limits, PathScratch, Reader},
 };
@@ -349,6 +349,30 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                 inode: handle.inode,
                 change: Change::Rename(new_name),
             },
+            pinned,
+            scratch,
+            inventory_budget,
+        )
+    }
+
+    /// Create an empty regular file or child directory using the trusted
+    /// next-generation identity policy. The registered process supplies
+    /// credentials through this mount, and any imported/live ID collision
+    /// is a refusal before mutation. The resulting entry may be reopened by
+    /// name after durable publication.
+    pub fn create_name(
+        &mut self,
+        id: NonZeroU64,
+        name: &str,
+        creation: Creation,
+        pinned: &[Extent],
+        scratch: namespace_edit::Scratch<'_>,
+        inventory_budget: u32,
+    ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+        self.mutate_namespace(
+            id,
+            name,
+            GuardedTarget::Create(creation),
             pinned,
             scratch,
             inventory_budget,
