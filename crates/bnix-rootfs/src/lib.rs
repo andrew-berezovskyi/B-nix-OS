@@ -19,6 +19,7 @@ pub mod inode_index;
 pub mod inventory;
 pub mod mounted;
 pub mod namespace_edit;
+pub mod publication_guard;
 pub mod replacement;
 pub mod volume;
 pub mod volume_read;
