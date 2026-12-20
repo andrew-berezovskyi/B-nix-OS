@@ -6,6 +6,8 @@ The exact current remote main and team-lead baseline was `fda17bdf3d5ef5b5d00db7
 
 RootFS v1 was integrated by `aa6368e`, optional host timing evidence by `5e42dbd`. The independently reproduced 40 ms delayed FLUSH class motivated the clock candidate `4ab8a58`. Retain the full interruption test verdicts and all disk byte expectations. The framebuffer slice is restricted to VM-test ownership, and ordinary display integration remains M5 work.
 
+`4d96389` passed exact CI and 205 local guest cases including high memory. `23fa97b` independently passed reproducibility and all eight ordinary CPU profiles, plus scoped mounted inventory, 32 MiB file, high memory and ordinary PCI discovery. `b3decc7` was published; the website workflow passed, but the main workflow reached the former 20-minute job limit while running RootFS interruption. The next candidate retains all guest checks and uses a measured 30-minute job allowance, plus separate mandatory replacement/create crash jobs. `48589b8` passed six AP native-context and eight normal contamination-control profiles. `7e415e2` binds scoped persistent native file calls to the actual scheduler; `f534288` integrates validated create and mutable interruption sources. These revisions remain on the owner-review lane and do not establish a complete production M4 milestone.
+
 ## Starting checkpoint
 
 The coordinator verified the protected `andrew-berezovskyi` account, fetched the stated origin and confirmed that `origin/main` and the active checkout matched at `0d2d8b73ae19566fd664e9be7716a696ce2f4ec2`. The existing main and branding worktrees were preserved. The three specialist branches started from that same baseline.

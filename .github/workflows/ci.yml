@@ -19,7 +19,9 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # The expanded normal/SMP matrix reached the former 20-minute job limit
+    # during RootFS recovery on run 50624730649. Guest deadlines stay unchanged.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Install host tools
@@ -168,3 +170,51 @@ jobs:
             target/bnix/normal/bnix.iso
             target/bnix/normal/initramfs.bnix
             target/bnix/normal/cargo/x86_64-unknown-none/release/bnix-kernel
+
+  mutable-storage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [replacement, create]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential binutils ca-certificates curl mtools ovmf qemu-system-x86 qemu-utils util-linux xorriso
+          rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy --target x86_64-unknown-none
+      - name: Verify and fetch locked dependencies
+        run: |
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path sdk/rust-cli/Cargo.toml
+          cargo fetch --locked --manifest-path sdk/ui-components/Cargo.toml
+          bash tools/qa/check-lock.sh --ref HEAD
+          cargo xtask fetch
+      - name: Native mutable file interruption and recovery
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          set -o pipefail
+          scratch=$(mktemp -d)
+          mkdir -p target/bnix
+          export evidence="$PWD/target/bnix/mutable-crash-evidence.tar"
+          trap '(cd "$scratch" && find . -type f \( -name "*.log" -o -name "*.jsonl" \) -print0 | tar --null -T - -cf "$evidence")' EXIT
+          python3 tools/qa/virtio_file_crash.py --profile "$PROFILE" --prepare-dir "$scratch/media"
+          python3 tools/qa/virtio_file_crash.py --profile "$PROFILE" \
+            --commit-iso "$scratch/media/commit.iso" \
+            --reopen-iso "$scratch/media/reopen.iso" \
+            --initial "$scratch/media/initial.raw" \
+            --published "$scratch/media/published.raw" \
+            --run-dir "$scratch/matrix" | tee target/bnix/mutable-crash.result.txt
+      - name: Upload interruption evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bnix-mutable-${{ matrix.profile }}-${{ github.sha }}
+          retention-days: 7
+          path: |
+            target/bnix/**/*.log
+            target/bnix/**/*.result.txt
+            target/bnix/mutable-crash-evidence.tar
