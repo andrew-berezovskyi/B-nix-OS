@@ -1,4 +1,4 @@
-//! x86 PCI configuration reads and dedicated VM fixture probes.
+//! x86 PCI configuration reads and exclusive synthetic storage attachment.
 
 #[path = "pci_inventory.rs"]
 mod inventory;
@@ -14,7 +14,7 @@ mod mmio;
 #[cfg(all(not(test), feature = "vm-test"))]
 pub(crate) use mmio::probe_hotplug_virtio_mmio;
 
-#[cfg(all(not(test), feature = "vm-test"))]
+#[cfg(all(not(test), any(feature = "vm-test", feature = "storage-service")))]
 #[path = "pci_read.rs"]
 mod read;
 #[cfg(all(not(test), feature = "vm-test"))]
@@ -24,12 +24,19 @@ pub(crate) use read::{
     probe_hotplug_virtio_read, probe_hotplug_virtio_replacement, probe_hotplug_virtio_root_commit,
     probe_hotplug_virtio_root_recovery, probe_hotplug_virtio_volume, probe_hotplug_virtio_write,
 };
+#[cfg(feature = "storage-service")]
+#[path = "pci_storage.rs"]
+mod storage;
+#[cfg(feature = "storage-service")]
+pub(crate) use read::StorageVolume;
+#[cfg(feature = "storage-service")]
+pub(crate) use storage::run_service;
 const ENABLE: u32 = 1 << 31;
 const NO_VENDOR: u16 = 0xffff;
 const MULTIFUNCTION: u8 = 1 << 7;
 #[cfg(any(test, feature = "vm-test"))]
 const CAPABILITY_LIST: u32 = 1 << 20;
-#[cfg(any(test, feature = "vm-test"))]
+#[cfg(any(test, feature = "vm-test", feature = "storage-service"))]
 const TARGET: Bdf = Bdf {
     bus: 0,
     device: 6,
@@ -291,13 +298,13 @@ mod tests {
     }
 }
 
-#[cfg(all(not(test), feature = "vm-test"))]
+#[cfg(all(not(test), any(feature = "vm-test", feature = "storage-service")))]
 struct SizingConfig<'a> {
     io: &'a mut Mechanism1,
     address: Bdf,
 }
 
-#[cfg(all(not(test), feature = "vm-test"))]
+#[cfg(all(not(test), any(feature = "vm-test", feature = "storage-service")))]
 impl bnix_virtio_pci::bar::SizingIo for SizingConfig<'_> {
     fn command(&mut self) -> u16 {
         self.io.read(self.address, 4) as u16
@@ -438,7 +445,7 @@ unsafe fn probe_hotplug_bar(assign: bool) {
     ));
 }
 
-#[cfg(all(not(test), feature = "vm-test"))]
+#[cfg(all(not(test), any(feature = "vm-test", feature = "storage-service")))]
 struct HotplugFixture {
     io: Mechanism1,
     address: Bdf,

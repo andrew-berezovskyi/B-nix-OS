@@ -29,7 +29,7 @@ pub(crate) fn strong_uc_pat_slot() -> bool {
     pat_low().is_some_and(|low| low >> 24 == 0)
 }
 
-#[cfg(feature = "vm-test")]
+#[cfg(any(feature = "vm-test", feature = "storage-service"))]
 pub(crate) fn write_back_pat_slot() -> bool {
     pat_low().is_some_and(|low| low & 0xff == 6)
 }

@@ -12,7 +12,7 @@ use super::{BYTES, ReadBus};
 
 const GPT_ARRAY_BYTES: usize = 128 * 128;
 
-pub(super) struct NativeBlocks<'borrow, 'configuration, 'dma> {
+pub(crate) struct NativeBlocks<'borrow, 'configuration, 'dma> {
     reader: &'borrow mut Reader<'configuration, ReadBus<'dma>>,
     geometry: Geometry,
     reads: u64,
@@ -45,11 +45,13 @@ impl<'borrow, 'configuration, 'dma> NativeBlocks<'borrow, 'configuration, 'dma> 
         self.attempt = Some(observe);
     }
 
+    #[cfg(feature = "vm-test")]
     pub(super) fn reads(&self) -> u64 {
         self.reads
     }
 
     /// Count the attempts even if a request fails before completion.
+    #[cfg(feature = "vm-test")]
     pub(super) fn read_attempts(&self) -> u64 {
         self.read_attempts
     }

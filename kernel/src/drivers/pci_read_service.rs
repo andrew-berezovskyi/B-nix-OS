@@ -1,0 +1,241 @@
+//! Read-only mount of the explicitly provisioned synthetic storage profile.
+
+use bnix_gpt::block::{Copies, partition::PartitionDevice};
+use bnix_rootfs::{
+    file::Credentials,
+    inventory,
+    mounted::{Error, MountedVolume, ReadScratch},
+    recover,
+    space::Extent,
+    volume_read::{self, Limits, PathScratch},
+};
+use bnix_vfs::Seek;
+use bnix_virtio_pci::read::Reader;
+use core::{
+    cell::Cell,
+    num::{NonZeroU32, NonZeroU64},
+};
+
+use super::{
+    BYTES, ReadBus,
+    blocks::{GptScratch, NativeBlocks},
+};
+
+use crate::memory::paging::Tables;
+use bnix_memory::FrameAllocator;
+
+/// The returned workload never owns the underlying fixture device or mount.
+pub(crate) type StorageVolume<'device, 'root, 'partition, 'blocks, 'configuration, 'dma> =
+    MountedVolume<
+        'device,
+        'root,
+        PartitionDevice<'partition, NativeBlocks<'blocks, 'configuration, 'dma>>,
+        8,
+        8,
+    >;
+const BLOCKS: u64 = 4096;
+const OWNER: Credentials = Credentials {
+    uid: 1001,
+    gid: 2002,
+};
+const EMPTY_EXTENT: Extent = Extent { start: 0, end: 0 };
+
+const fn guid(kind: u8) -> [u8; 16] {
+    [
+        kind, 0, 0x38, 0xb4, 0x69, 0x6e, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1,
+    ]
+}
+
+fn open_scratch<'a>(
+    extents: &'a mut [Extent],
+    index: &'a mut [Option<bnix_rootfs::inode_index::Entry>],
+    sector: &'a mut [u8],
+    inode: &'a mut [u8],
+) -> PathScratch<'a> {
+    PathScratch {
+        extents,
+        index,
+        sector,
+        inode,
+    }
+}
+
+fn limits() -> Limits {
+    Limits {
+        directory_blocks: NonZeroU32::MIN,
+        index_blocks: NonZeroU32::MIN,
+        data_transfer: NonZeroU32::MIN,
+    }
+}
+
+/// Run within the existing exclusive read-only transport lease. The selected
+/// disk, partition and volume IDs bind the approved fixture, not a general
+/// device or filesystem name. No handle outlives the returned mounted owner.
+pub(super) fn mount_and_read<T>(
+    reader: &mut Reader<'_, ReadBus<'_>>,
+    tables: &Tables,
+    frames: &mut FrameAllocator<'_>,
+    operation: impl FnOnce(
+        &mut StorageVolume<'_, '_, '_, '_, '_, '_>,
+        &Tables,
+        &mut FrameAllocator<'_>,
+    ) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    let mut disk = NativeBlocks::new(reader, BLOCKS).map_err(|_| "geometry")?;
+    let mut gpt = GptScratch::new().map_err(|_| "gpt-scratch")?;
+    let table = gpt.discover(&mut disk).map_err(|_| "gpt-invalid")?;
+    if !matches!(table.copies, Copies::Matched)
+        || table.header.disk_guid() != guid(0)
+        || table.header.usable_lbas() != (34..=4062)
+    {
+        return Err("gpt-identity");
+    }
+    let mut entries = table.table.iter();
+    let partition = entries.next().ok_or("partition-missing")?;
+    if partition.slot != 1
+        || partition.type_guid != guid(2)
+        || partition.unique_guid != guid(1)
+        || partition.lbas() != (64..=255)
+        || partition.attributes != 0
+        || entries.next().is_some()
+    {
+        return Err("partition-identity");
+    }
+    let reads = Cell::new(0_u64);
+    let trace = |_| reads.set(reads.get() + 1);
+    disk.trace_attempts(&trace);
+    let mut partition =
+        PartitionDevice::new(&mut disk, partition).map_err(|_| "partition-bounds")?;
+    let state = recover(&mut partition, &mut [0; BYTES]).map_err(|_| "checkpoint-recovery")?;
+    if state.slot != 1
+        || state.checkpoint.volume != guid(3)
+        || state.checkpoint.generation.get() != 12
+        || state.checkpoint.root_lba != 8
+        || !state.other.is_ok_and(|old| {
+            old.volume == guid(3) && old.generation.get() == 7 && old.root_lba == 2
+        })
+    {
+        return Err("checkpoint-identity");
+    }
+    let mut root = [0; BYTES];
+    let mut mounted = MountedVolume::<_, 8, 8>::mount(
+        &mut partition,
+        guid(3),
+        &mut root,
+        inventory::Scratch {
+            nodes: &mut [inventory::Node::default(); 1],
+            jobs: &mut [],
+            claims: &mut [EMPTY_EXTENT; 8],
+            root: &mut [0; BYTES],
+            leaf: &mut [0; BYTES],
+            inode: &mut [0; BYTES],
+        },
+        4,
+    )
+    .map_err(|_| "volume-inventory")?;
+    let summary = mounted.summary();
+    if mounted.checkpoint() != state.checkpoint
+        || summary.directories != 1
+        || summary.files != 1
+        || summary.file_bytes != 600
+        || summary.owned_blocks != 9
+    {
+        return Err("volume-summary");
+    }
+    let denied = NonZeroU64::MIN;
+    let owner = NonZeroU64::new(2).unwrap();
+    mounted
+        .register(
+            denied,
+            Credentials {
+                uid: 1002,
+                gid: 2003,
+            },
+        )
+        .map_err(|_| "caller-registration")?;
+    mounted
+        .register(owner, OWNER)
+        .map_err(|_| "caller-registration")?;
+    let before = reads.get();
+    if !matches!(
+        mounted.open(
+            denied,
+            "report",
+            open_scratch(
+                &mut [EMPTY_EXTENT; 1],
+                &mut [None; 1],
+                &mut [0; BYTES],
+                &mut [0; BYTES]
+            ),
+            limits()
+        ),
+        Err(Error::Lookup(volume_read::Error::Denied))
+    ) || reads.get() != before
+    {
+        return Err("volume-permission");
+    }
+    mounted.remove(denied).map_err(|_| "caller-removal")?;
+    let descriptor = mounted
+        .open(
+            owner,
+            "report",
+            open_scratch(
+                &mut [EMPTY_EXTENT; 1],
+                &mut [None; 1],
+                &mut [0; BYTES],
+                &mut [0; BYTES],
+            ),
+            limits(),
+        )
+        .map_err(|_| "file-open")?;
+    let mut payload = [0; 600];
+    if mounted
+        .read(
+            owner,
+            descriptor,
+            &mut payload,
+            ReadScratch {
+                inode: &mut [0; BYTES],
+                sector: &mut [0; BYTES],
+                limit: NonZeroU32::MIN,
+            },
+        )
+        .ok()
+        != Some(payload.len())
+        || !payload
+            .iter()
+            .enumerate()
+            .all(|(index, &byte)| byte == (index as u8).wrapping_mul(17).wrapping_add(0x42))
+        || mounted.seek(owner, descriptor, Seek::Current(0)).ok() != Some(600)
+    {
+        return Err("file-payload");
+    }
+    let before_eof = reads.get();
+    let mut eof = [0x23];
+    if mounted
+        .read(
+            owner,
+            descriptor,
+            &mut eof,
+            ReadScratch {
+                inode: &mut [0; BYTES],
+                sector: &mut [0; BYTES],
+                limit: NonZeroU32::MIN,
+            },
+        )
+        .ok()
+        != Some(0)
+        || eof != [0x23]
+        || reads.get() != before_eof
+    {
+        return Err("file-eof");
+    }
+    mounted.remove(owner).map_err(|_| "caller-removal")?;
+    if !matches!(
+        mounted.seek(owner, descriptor, Seek::Current(0)),
+        Err(Error::UnknownProcess)
+    ) {
+        return Err("caller-retirement");
+    }
+    operation(&mut mounted, tables, frames)
+}

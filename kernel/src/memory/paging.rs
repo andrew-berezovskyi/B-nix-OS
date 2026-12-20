@@ -10,9 +10,9 @@ use crate::{arch, boot};
 #[cfg(feature = "vm-test")]
 pub(crate) mod display;
 mod firmware;
-#[cfg(feature = "vm-test")]
+#[cfg(any(feature = "vm-test", feature = "storage-service"))]
 pub(crate) mod platform_dma;
-#[cfg(feature = "vm-test")]
+#[cfg(any(feature = "vm-test", feature = "storage-service"))]
 pub(crate) mod platform_mmio;
 pub(crate) mod space;
 #[cfg(feature = "vm-test")]
@@ -88,7 +88,7 @@ pub struct Tables {
     root: u64,
     hhdm: u64,
     physical_limit: u64,
-    #[cfg(feature = "vm-test")]
+    #[cfg(any(feature = "vm-test", feature = "storage-service"))]
     mmio_policy: Option<&'static boot::MmioPolicy>,
 }
 
@@ -117,7 +117,7 @@ impl Tables {
             root: 0,
             hhdm: info.hhdm,
             physical_limit: 1 << physical_bits,
-            #[cfg(feature = "vm-test")]
+            #[cfg(any(feature = "vm-test", feature = "storage-service"))]
             mmio_policy: if multiprocessor.cpus().len() == 1 {
                 // SAFETY: This unique BSP install still owns the Limine mappings.
                 unsafe { info.snapshot_mmio_policy() }

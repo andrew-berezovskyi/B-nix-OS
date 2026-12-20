@@ -5,12 +5,12 @@ use super::{Bdf, MULTIFUNCTION, NO_VENDOR};
 const MAX_BUSES: usize = 32;
 const MAX_STORAGE: usize = 64;
 const MAX_DEPTH: u8 = 8;
-const ROOT_HOST: Bdf = Bdf {
+pub(super) const ROOT_HOST: Bdf = Bdf {
     bus: 0,
     device: 0,
     function: 0,
 };
-const Q35_ID: u32 = 0x29c0_8086;
+pub(super) const Q35_ID: u32 = 0x29c0_8086;
 const CLASS_STORAGE: u8 = 1;
 const CLASS_PCI_BRIDGE: u16 = 0x0604;
 
@@ -273,7 +273,7 @@ mod native {
         }
     }
 
-    unsafe fn capture(boot: &Boot) -> Result<Inventory, Failure> {
+    fn check_platform(boot: &Boot) -> Result<(), Failure> {
         // SAFETY: The kernel already verified that the standard feature leaf exists.
         let cpu = unsafe { __cpuid(1) };
         if !arch::paging::interrupts_disabled() || cpu.ebx >> 24 != boot.cpus()[boot.bsp()] {
@@ -288,6 +288,17 @@ mod native {
         if hypervisor.eax < 0x4000_0001 || [hypervisor.ebx, hypervisor.ecx, hypervisor.edx] != tcg {
             return Err(Failure::UnsupportedCpu);
         }
+
+        Ok(())
+    }
+
+    #[cfg(feature = "storage-service")]
+    pub(crate) fn current_tcg_bsp(boot: &Boot) -> bool {
+        check_platform(boot).is_ok()
+    }
+
+    unsafe fn capture(boot: &Boot) -> Result<Inventory, Failure> {
+        check_platform(boot)?;
         // SAFETY: The boot caller serializes sole-BSP port access for this
         // entire transaction, and IF and live identity were checked above.
         let mut config = unsafe { Mechanism1::claim() };
@@ -299,6 +310,8 @@ mod native {
     }
 }
 
+#[cfg(all(not(test), feature = "storage-service"))]
+pub(super) use native::current_tcg_bsp;
 #[cfg(not(test))]
 pub(crate) use native::report_storage;
 
