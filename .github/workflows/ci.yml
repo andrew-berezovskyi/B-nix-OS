@@ -272,6 +272,7 @@ jobs:
           cargo xtask test --suite storage-nested-service | tee target/bnix/storage-native-nested.result.txt
           cargo xtask test --suite storage-nested-create-service | tee target/bnix/storage-native-nested-create.result.txt
           cargo xtask test --suite storage-native-nested-service | tee target/bnix/storage-native-nested-general.result.txt
+          cargo xtask test --suite storage-native-nested-rename-service | tee target/bnix/storage-native-nested-rename.result.txt
       - name: Upload ordinary storage evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -343,6 +344,11 @@ jobs:
             target/bnix/storage-native-nested-general/commit/bnix.iso
             target/bnix/storage-native-nested-general/reopen/bnix.iso
             target/bnix/storage-native-nested-general.result.txt
+            target/bnix/storage-native-nested-rename/*.log
+            target/bnix/storage-native-nested-rename/*.result.txt
+            target/bnix/storage-native-nested-rename/commit/bnix.iso
+            target/bnix/storage-native-nested-rename/reopen/bnix.iso
+            target/bnix/storage-native-nested-rename.result.txt
 
   large-storage:
     runs-on: ubuntu-24.04
