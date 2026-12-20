@@ -123,8 +123,10 @@ def check_cut(profile, result, boundary, ordinal):
     failure = exact_failure(profile, ordinal)
     require([line for line in lines if line.startswith(FAILURE)] == [failure]
             and not any(line.startswith(PREFIX) for line in lines), f"missing exact failure: {failure}")
-    panics = [line for line in lines if line.startswith("BNIX_PANIC ")]
-    require(len(panics) == 1 and "VirtIO fixture failed: write-at publication refused" in panics[0],
+    panics = [index for index, line in enumerate(lines) if line.startswith("BNIX_PANIC ")]
+    require(len(panics) == 1 and panics[0] + 1 < len(lines)
+            and lines[panics[0]].startswith("BNIX_PANIC panicked at kernel/src/drivers/pci_read.rs:")
+            and lines[panics[0] + 1] == "VirtIO fixture failed: write-at publication refused",
             "guest did not reach post-cleanup fixture failure")
     requests = [(item["operation"], item["offset"], item["length"])
                 for item in events if item["event"] == "request"]
