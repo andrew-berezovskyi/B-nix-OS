@@ -301,7 +301,24 @@ impl WritableBlockDevice for StorageWritable<'_, '_> {
             return result;
         }
         self.begin(Mutation::Flush)?;
-        self.disk.flush()?;
+        if let Err(error) = self.disk.flush() {
+            let completed = &self.profile.order()[..self.next];
+            let flushes = completed
+                .iter()
+                .filter(|&&event| event == Mutation::Flush)
+                .count();
+            let phase = if flushes == 0 { "root" } else { "checkpoint" };
+            crate::arch::serial::line(format_args!(
+                "BNIX_STORAGE_SCOPED_FLUSH_FAILURE phase={} completed_writes={} completed_flushes={} attempted_flushes={} poisoned={} error={:?}",
+                phase,
+                completed.len() - flushes,
+                flushes,
+                flushes + 1,
+                u8::from(self.poisoned),
+                error,
+            ));
+            return Err(error);
+        }
         self.complete();
         Ok(())
     }

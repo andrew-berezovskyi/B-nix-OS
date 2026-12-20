@@ -2168,6 +2168,26 @@ fn boot_case_with_fault(
 ) -> Result {
     let serial_path = output.join(format!("{id}.serial.log"));
     let stderr_path = output.join(format!("{id}.qemu.log"));
+    if hotplug.is_some()
+        && std::env::var_os("BNIX_STORAGE_QEMU_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        // Record notifications, file backend activity and used-ring publication
+        // without changing the storage device, guest deadline or verdict.
+        let events_path = output.join(format!("{id}.qemu.trace.events"));
+        fs::write(
+            &events_path,
+            concat!(
+                "virtio_queue_notify\nvirtio_blk_handle_read\nvirtio_blk_handle_write\n",
+                "virtio_blk_req_complete\nvirtqueue_fill\nvirtqueue_flush\n",
+                "file_paio_submit\nthread_pool_submit\nthread_pool_complete\n",
+                "file_flush_fdatasync_failed\n",
+            ),
+        )?;
+        let trace_path = output.join(format!("{id}.qemu.trace.log"));
+        let events = events_path.to_string_lossy().replace(',', ",,");
+        let trace = trace_path.to_string_lossy().replace(',', ",,");
+        command.args(["-trace", &format!("events={events},file={trace}")]);
+    }
     let mut guest = command
         .args(["-serial", "stdio"])
         .stdin(Stdio::piped())

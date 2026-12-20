@@ -257,6 +257,8 @@ jobs:
           BNIX_STORAGE_WRITE_SERVICE_PROFILE=q35-rootfs-native-nested-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-write-service -- -D warnings
           BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-native-nested-reopen-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
       - name: Verify ordinary storage ownership and native file access
+        env:
+          BNIX_STORAGE_QEMU_TRACE: '1'
         run: |
           set -o pipefail
           mkdir -p target/bnix
@@ -349,6 +351,7 @@ jobs:
             target/bnix/storage-native-nested-rename/commit/bnix.iso
             target/bnix/storage-native-nested-rename/reopen/bnix.iso
             target/bnix/storage-native-nested-rename.result.txt
+            target/bnix/storage-native-*/disk-*/write-probe.raw
 
   large-storage:
     runs-on: ubuntu-24.04
