@@ -259,6 +259,8 @@ jobs:
           BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-native-nested-reopen-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
           BNIX_STORAGE_WRITE_SERVICE_PROFILE=q35-rootfs-native-nested-dir-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-write-service -- -D warnings
           BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-native-nested-dir-reopen-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
+          BNIX_STORAGE_WRITE_SERVICE_PROFILE=q35-rootfs-nested-fixed-range-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-write-service -- -D warnings
+          BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-nested-fixed-range-reopen-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
       - name: Verify ordinary storage ownership and native file access
         env:
           BNIX_STORAGE_QEMU_TRACE: '1'
@@ -269,6 +271,16 @@ jobs:
           cargo xtask test --suite storage-inventory-service | tee target/bnix/storage-inventory-service.result.txt
           cargo xtask test --suite storage-lifecycle | tee target/bnix/storage-lifecycle.result.txt
           cargo xtask test --suite storage-write-service | tee target/bnix/storage-native-write.result.txt
+          (
+            scratch=$(mktemp -d)
+            evidence="$PWD/target/bnix/native-volume-release-failure-evidence.tar"
+            trap '(cd "$scratch" && tar -cf "$evidence" .)' EXIT
+            python3 -B tools/qa/native_volume_release_failure.py \
+              --write-iso target/bnix/storage-native-write/bnix.iso \
+              --read-iso target/bnix/storage-service/bnix.iso \
+              --initial-dir target/bnix/storage-native-write \
+              --run-dir "$scratch/run" | tee target/bnix/native-volume-release-failure.result.txt
+          )
           cargo xtask test --suite storage-rename-service | tee target/bnix/storage-native-rename.result.txt
           cargo xtask test --suite storage-unlink-service | tee target/bnix/storage-native-unlink.result.txt
           cargo xtask test --suite storage-create-service | tee target/bnix/storage-native-create.result.txt
@@ -281,6 +293,7 @@ jobs:
           cargo xtask test --suite storage-native-nested-service | tee target/bnix/storage-native-nested-general.result.txt
           cargo xtask test --suite storage-native-nested-rename-service | tee target/bnix/storage-native-nested-rename.result.txt
           cargo xtask test --suite storage-native-nested-dir-service | tee target/bnix/storage-native-nested-dir.result.txt
+          cargo xtask test --suite storage-nested-fixed-range-service | tee target/bnix/storage-native-nested-fixed-range.result.txt
       - name: Upload ordinary storage evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -308,6 +321,14 @@ jobs:
             target/bnix/storage-lifecycle/*.result.txt
             target/bnix/storage-lifecycle/bnix.iso
             target/bnix/storage-lifecycle.result.txt
+            target/bnix/native-volume-release-failure.result.txt
+            target/bnix/native-volume-release-failure-evidence.tar
+            target/bnix/storage-native-nested-fixed-range/*.log
+            target/bnix/storage-native-nested-fixed-range/*.result.txt
+            target/bnix/storage-native-nested-fixed-range/commit/bnix.iso
+            target/bnix/storage-native-nested-fixed-range/reopen/bnix.iso
+            target/bnix/storage-native-nested-fixed-range/disk-*/write-probe.raw
+            target/bnix/storage-native-nested-fixed-range.result.txt
             target/bnix/normal/stock-storage-probe-refusal-*.log
             target/bnix/normal/stock-storage-probe-refusal-*.result.txt
             target/bnix/storage-native-write/*.log

@@ -256,6 +256,21 @@ The sleep profile exercises experimental syscall 2. It checks two blocking calls
 
 `BNIX_STORAGE_QEMU_TRACE=1 cargo xtask test --suite storage-native-full-service` exercises ordinary full-disk refusal using the existing explicitly enrolled Q35 native and read-only reopen profiles. The host generates a fresh regular-file image with the independent `tools/qa/native_full_volume.py` wire oracle, pins the exact complete bytes, and verifies both retained checkpoints account for every partition block. Writable init must return ENOSPC for a changed file and create while retaining both live cursors and original data; a new read-only guest reopens the same image, and a separately created read-only-device refusal control follows. Both CPU models require unchanged whole images, zero writes and FLUSHes, and exact descriptor retirement. The traced CI profile additionally verifies every completed request is a data read and excludes status-only completions. The host suite also runs the independent five-test wire oracle.
 
+After the ordinary storage-write-service and storage-lifecycle builders have passed their existing tests, the ordinary-storage CI job runs the explicit controlled failed-FLUSH EIO replay on the same admitted Q35 fixture. It uses a new private short Linux directory for the UNIX sockets and disposable raw copies:
+
+```bash
+scratch=$(mktemp -d)
+python3 -B tools/qa/native_volume_release_failure.py \
+  --write-iso target/bnix/storage-native-write/bnix.iso \
+  --read-iso target/bnix/storage-service/bnix.iso \
+  --initial-dir target/bnix/storage-native-write \
+  --run-dir "$scratch/run"
+```
+
+The bounded input selector requires the known complete initial image SHA-256. The script requires one real guest FLUSH completion with I/O error, no timeout, logical release with recovery_required and actual zero owner tables, the original error, physical teardown and an ordinary panic with no healthy success. A separately launched readonly guest must reproduce the exact old raw image and report file. The retained host stop boundary distinguishes QEMU teardown-only rejected FLUSHs from guest I/O; it must prove no extra guest mutation and no durable change. Both CPU models are required. The ordinary CI job retains raw, serial, timing and trace evidence and propagates the original script exit status.
+
+`BNIX_STORAGE_QEMU_TRACE=1 cargo xtask test --suite storage-nested-fixed-range-service` verifies a separately enrolled ordinary fixed-length patch to an existing canonical `docs/notes/report` file. The issuing registered descriptor writes five bytes at offset 75, while the old second data sector and independent peer cursor remain unchanged. Both CPU models require exactly four staged sector writes, root FLUSH, inactive checkpoint write and checkpoint FLUSH, exact complete published media, fresh readonly reopen and separate feature refusal. This scoped existing-file update uses the native FILE_WRITE ABI and portable partial COW. General large mutable volume admission, arbitrary namespace mutations and production authentication remain separate gates.
+
 The production profile boots the ordinary image on `qemu64` and `max` with 256 MiB and one vCPU. The guest rejects pre-handshake console reads, reverse messages and a short receive buffer, then delivers the exact 13-byte startup message from init to the shell. The host waits for the blocked console marker and sends `echo tty-ok`, `help`, `cat /etc/motd`, `cat /missing` and `exit 23` in stages based on observed guest output. The verdict requires the real archive file output, the missing-file error, 54 UART bytes, at least one PIT wake from idle, one blocked parent wait, status 23 and recovered frames. The CPU-bound scheduler suite separately requires foreground preemption. The `max` CPU must have SMEP and SMAP active. The host stops the ready guest without a debug-exit device.
 
 Lifecycle and native wait run on both CPU models with 256 MiB. Lifecycle checks private roots, assigned PIDs, orphan adoption, reap authorization and post-fault parent progress. Wait uses the selected image's experimental syscall 3 to park a real Ring 3 parent and resume it with two child statuses. The host verifies a hardware CPL3 #UD, proper error returns, and exact frame recovery. Each positive guest must exit with code 33.
