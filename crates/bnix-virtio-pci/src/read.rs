@@ -78,6 +78,7 @@ pub struct FlushWaitTrace {
     pub begin: u64,
     pub end: Option<u64>,
     pub deadline: Option<u64>,
+    pub deadline_resampled: bool,
     pub polls: u32,
     pub used_start: u16,
     pub used_last: Option<u16>,
@@ -508,6 +509,7 @@ impl<B: RequestBus> QueueSession<'_, B> {
             begin,
             end: None,
             deadline,
+            deadline_resampled: false,
             polls: 0,
             used_start,
             used_last: None,
@@ -576,6 +578,7 @@ impl<B: RequestBus> QueueSession<'_, B> {
                         // notifying again or extending the wait deadline.
                         index = bus.used_index().map_err(Error::Bus)?;
                         if let Some(trace) = trace.as_deref_mut() {
+                            trace.deadline_resampled = true;
                             trace.used_last = Some(index);
                         }
                         match self.queue.state.next_used_slot(index) {

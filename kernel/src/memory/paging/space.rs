@@ -8,7 +8,7 @@ use super::{
     ADDRESS, ENTRIES, Error, FRAME_BYTES, FrameAllocator, PRESENT, Permissions, RO, RW, Tables,
     USER, WRITABLE,
 };
-use crate::arch::paging;
+use crate::arch::{mp, paging};
 
 pub(super) const USER_END: u64 = 0x0000_8000_0000_0000;
 const USER_SLOTS: usize = ENTRIES / 2;
@@ -53,9 +53,14 @@ impl<'kernel> AddressSpace<'kernel> {
     }
 
     fn require_kernel(kernel: &Tables) -> Result<(), Error> {
-        if paging::root() != kernel.root || !paging::interrupts_disabled() {
+        // APs also use the shared kernel root with local IRQs masked. Only
+        // the verified BSP owns frame allocation and direct-map mutation.
+        if mp::native_bsp_slot().is_none()
+            || paging::root() != kernel.root
+            || !paging::interrupts_disabled()
+        {
             return Err(Error::Control(
-                "changing process mappings requires the kernel root and disabled interrupts",
+                "changing process mappings requires the verified BSP, kernel root and disabled interrupts",
             ));
         }
         Ok(())
