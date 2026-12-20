@@ -1,4 +1,4 @@
-//! Scoped writable admission for the explicitly authorized range-write fixture.
+//! Scoped writable admission for the explicitly authorized range and rename fixtures.
 
 use bnix_gpt::{
     Geometry,
@@ -10,13 +10,16 @@ use bnix_rootfs::{
     file::Credentials,
     inventory, recover,
     space::Extent,
-    volume_read::{Limits, PathRequest, PathScratch, Reader},
+    volume_read::{self, Limits, PathRequest, PathScratch, Reader},
 };
 use bnix_virtio_pci::{block::BlockConfiguration, read::Error as ReadError};
 use core::{num::NonZeroU32, ops::Range};
 
 use super::{
-    BYTES, FrameAllocator, ReadBus, Tables, blocks::GptScratch, write_blocks::WritableDisk,
+    BYTES, FrameAllocator, ReadBus, Tables,
+    blocks::GptScratch,
+    storage_fixture::{self, WriteProfile},
+    write_blocks::WritableDisk,
 };
 
 const BLOCKS: u64 = 4096;
@@ -44,10 +47,16 @@ enum Snapshot {
 }
 
 impl Snapshot {
-    fn matches(self, slot: u8, current: Checkpoint, previous: Checkpoint) -> bool {
+    fn matches(
+        self,
+        profile: WriteProfile,
+        slot: u8,
+        current: Checkpoint,
+        previous: Checkpoint,
+    ) -> bool {
         let expected = match self {
             Self::Initial => (1, 12, 8, 7, 2),
-            Self::Published => (0, 13, 18, 12, 8),
+            Self::Published => (0, 13, profile.root(), 12, 8),
         };
         current.volume == guid(3)
             && previous.volume == guid(3)
@@ -66,7 +75,7 @@ enum Mutation {
     Block(u64),
     Flush,
 }
-const ORDER: &[Mutation] = &[
+const RANGE_ORDER: &[Mutation] = &[
     Mutation::Block(14),
     Mutation::Block(15),
     Mutation::Block(16),
@@ -76,6 +85,28 @@ const ORDER: &[Mutation] = &[
     Mutation::Block(0),
     Mutation::Flush,
 ];
+const RENAME_ORDER: &[Mutation] = &[
+    Mutation::Block(14),
+    Mutation::Block(15),
+    Mutation::Flush,
+    Mutation::Block(0),
+    Mutation::Flush,
+];
+
+impl WriteProfile {
+    fn order(self) -> &'static [Mutation] {
+        match self {
+            Self::Range => RANGE_ORDER,
+            Self::Rename => RENAME_ORDER,
+        }
+    }
+    pub(super) fn root(self) -> u64 {
+        match self {
+            Self::Range => 18,
+            Self::Rename => 15,
+        }
+    }
+}
 
 /// The trusted kernel workload may read only the checked partition and stage
 /// only the approved first COW publication. The adapter cannot outlive its
@@ -83,6 +114,7 @@ const ORDER: &[Mutation] = &[
 pub(crate) struct StorageWritable<'configuration, 'dma> {
     disk: WritableDisk<'configuration, 'dma>,
     geometry: Geometry,
+    profile: WriteProfile,
     initial: Snapshot,
     next: usize,
     poisoned: bool,
@@ -97,7 +129,7 @@ impl StorageWritable<'_, '_> {
     fn begin(&mut self, event: Mutation) -> Result<(), DeviceError> {
         if self.poisoned
             || self.initial != Snapshot::Initial
-            || ORDER.get(self.next) != Some(&event)
+            || self.profile.order().get(self.next) != Some(&event)
         {
             self.poisoned = true;
             return Err(ReadError::Bus("unapproved scoped storage mutation"));
@@ -130,7 +162,16 @@ impl BlockDevice for StorageWritable<'_, '_> {
 impl WritableBlockDevice for StorageWritable<'_, '_> {
     fn write_block(&mut self, lba: u64, sector: &[u8]) -> Result<usize, Self::Error> {
         self.begin(Mutation::Block(lba))?;
-        // ORDER and checked fixture geometry grant this exact LBA only.
+        // The checked profile order grants this exact LBA. Rename additionally
+        // admits only the exact authorized v1 leaf, root and checkpoint bytes.
+        if self.profile == WriteProfile::Rename {
+            let mut expected = [0; BYTES];
+            storage_fixture::rename_sector(self.geometry, lba, &mut expected)
+                .map_err(ReadError::Bus)?;
+            if sector != expected {
+                return Err(ReadError::Bus("unapproved rename sector contents"));
+            }
+        }
         let count = self.disk.write_sector(FIRST + lba, sector)?;
         if count != BYTES {
             return Err(ReadError::BufferLength);
@@ -161,6 +202,7 @@ pub(super) fn mount_and_write<T>(
     adapter: &mut BlockConfiguration<ReadBus<'_>>,
     tables: &Tables,
     frames: &mut FrameAllocator<'_>,
+    profile: WriteProfile,
     operation: impl FnOnce(
         &mut StorageWritable<'_, '_>,
         &Tables,
@@ -192,41 +234,55 @@ pub(super) fn mount_and_write<T>(
     let mut volume = StorageWritable {
         disk,
         geometry,
+        profile,
         initial: Snapshot::Published,
         next: 0,
         poisoned: false,
     };
-    volume.initial = validate(&mut volume)?;
+    volume.initial = validate(&mut volume, profile)?;
+    if profile == WriteProfile::Rename && volume.initial != Snapshot::Initial {
+        return Err("checkpoint-identity");
+    }
     let result = operation(&mut volume, tables, frames)?;
-    if volume.poisoned || !matches!(volume.next, 0 | 8) {
+    if volume.poisoned || (volume.next != 0 && volume.next != profile.order().len()) {
         return Err("write-sequence-uncertain");
     }
-    let published = volume.next == ORDER.len();
+    let published = volume.next == profile.order().len();
+    if profile == WriteProfile::Rename && !published {
+        return Err("rename-not-published");
+    }
     let expected = if published {
         Snapshot::Published
     } else {
         volume.initial
     };
-    if validate(&mut volume)? != expected {
+    if validate(&mut volume, profile)? != expected {
         return Err("post-checkpoint-identity");
     }
     Ok((
         result,
         Evidence {
             published: expected == Snapshot::Published,
-            writes: if published { 6 } else { 0 },
+            writes: if published {
+                profile.order().len() - 2
+            } else {
+                0
+            },
             flushes: if published { 2 } else { 0 },
         },
     ))
 }
 
-fn validate(device: &mut impl BlockDevice) -> Result<Snapshot, &'static str> {
+fn validate(
+    device: &mut impl BlockDevice,
+    profile: WriteProfile,
+) -> Result<Snapshot, &'static str> {
     let recovered = recover(device, &mut [0; BYTES]).map_err(|_| "checkpoint-recovery")?;
     let previous = recovered.other.map_err(|_| "checkpoint-peer")?;
     let current = recovered.checkpoint;
     let snapshot = [Snapshot::Initial, Snapshot::Published]
         .into_iter()
-        .find(|snapshot| snapshot.matches(recovered.slot, current, previous))
+        .find(|snapshot| snapshot.matches(profile, recovered.slot, current, previous))
         .ok_or("checkpoint-identity")?;
     for (tree, peer) in [(current, previous), (previous, current)] {
         let summary = inventory::scan(
@@ -252,16 +308,28 @@ fn validate(device: &mut impl BlockDevice) -> Result<Snapshot, &'static str> {
             return Err("volume-summary");
         }
     }
+    if profile == WriteProfile::Rename {
+        storage_fixture::verify_predecessors(device)?;
+        match snapshot {
+            Snapshot::Initial => storage_fixture::verify_unpublished(device)?,
+            Snapshot::Published => storage_fixture::verify_publication(device)?,
+        }
+    }
     // Verify the selected file name and complete expected content before
     // admitting an operation or acknowledging its durable publication.
     let mut root = [0; BYTES];
     let mut reader = Reader::open(device, guid(3), &mut root).map_err(|_| "file-volume")?;
     let mut payload = [0x23; 601];
+    let name = if profile == WriteProfile::Rename && snapshot == Snapshot::Published {
+        "renamed"
+    } else {
+        "report"
+    };
     let count = reader
         .read_path(
             PathRequest {
                 credentials: OWNER,
-                path: "report",
+                path: name,
                 offset: 0,
             },
             &mut payload,
@@ -281,7 +349,10 @@ fn validate(device: &mut impl BlockDevice) -> Result<Snapshot, &'static str> {
     if count != 600
         || payload[600] != 0x23
         || !payload[..count].iter().enumerate().all(|(i, &byte)| {
-            let expected = if snapshot == Snapshot::Published && (509..519).contains(&i) {
+            let expected = if profile == WriteProfile::Range
+                && snapshot == Snapshot::Published
+                && (509..519).contains(&i)
+            {
                 PATCH[i - 509]
             } else {
                 (i as u8).wrapping_mul(17).wrapping_add(0x42)
@@ -290,6 +361,37 @@ fn validate(device: &mut impl BlockDevice) -> Result<Snapshot, &'static str> {
         })
     {
         return Err("file-payload");
+    }
+    if profile == WriteProfile::Rename {
+        let absent = if snapshot == Snapshot::Published {
+            "report"
+        } else {
+            "renamed"
+        };
+        if !matches!(
+            reader.read_path(
+                PathRequest {
+                    credentials: OWNER,
+                    path: absent,
+                    offset: 0
+                },
+                &mut [],
+                PathScratch {
+                    extents: &mut [EMPTY; 1],
+                    index: &mut [None; 1],
+                    sector: &mut [0; BYTES],
+                    inode: &mut [0; BYTES]
+                },
+                Limits {
+                    directory_blocks: NonZeroU32::MIN,
+                    index_blocks: NonZeroU32::MIN,
+                    data_transfer: NonZeroU32::MIN
+                },
+            ),
+            Err(volume_read::Error::Missing)
+        ) {
+            return Err("rename-source-visibility");
+        }
     }
     Ok(snapshot)
 }
