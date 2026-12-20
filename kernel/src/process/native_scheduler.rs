@@ -58,6 +58,17 @@ impl<'kernel> Task<'kernel> {
         Ok(())
     }
 
+    #[cfg(not(feature = "vm-test"))]
+    fn verify_deferred_root(&self, expected: RootIdentity) -> Result<(), Error> {
+        self.verify_continuation_root()?;
+        if expected != self.continuation.root {
+            return Err(Error::Control(
+                "deferred destination belongs to a different root lifetime",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn run_with_console(
         &mut self,
         can_read: bool,

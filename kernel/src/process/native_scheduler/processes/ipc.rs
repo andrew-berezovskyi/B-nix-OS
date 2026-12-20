@@ -1,6 +1,8 @@
 //! One bounded sender-to-receiver mailbox, owned by the masked BSP scheduler.
 
 use super::{Disposition, Event, Pid, Processes, Run, Wake};
+#[cfg(not(feature = "vm-test"))]
+use crate::memory::paging::space::RootIdentity;
 use crate::{
     memory::paging::Error,
     process::{
@@ -39,7 +41,11 @@ impl<const N: usize> Processes<'_, N> {
             // Preflight the exact blocked generation before publishing even
             // the mailbox payload. On rejection the condition and all data
             // remain untouched; an unauthorized sender still gets IPC_ACCESS.
+            #[cfg(not(feature = "vm-test"))]
+            let root = mailbox.waiting.as_ref().unwrap().1.root;
             self.validate_wake(&grant);
+            #[cfg(not(feature = "vm-test"))]
+            self.verify_ipc_destination(grant.thread(), root);
         }
         let len = match self
             .mailbox
@@ -61,6 +67,8 @@ impl<const N: usize> Processes<'_, N> {
 
     pub(super) fn receive_ipc(&mut self, run: &Run, peer: u64, target: IpcReceive) -> Event {
         let receiver = run.thread();
+        #[cfg(not(feature = "vm-test"))]
+        self.verify_ipc_destination(receiver, target.root);
         let Some(mailbox) = self.mailbox.as_mut() else {
             return self.reply_running(run, IPC_ACCESS);
         };
@@ -77,6 +85,19 @@ impl<const N: usize> Processes<'_, N> {
             }
             Err(error) => self.reply_running(run, error),
         }
+    }
+
+    /// The scheduler holds the live task and mailbox exclusively through
+    /// the corresponding send, receive or retirement transaction.
+    #[cfg(not(feature = "vm-test"))]
+    fn verify_ipc_destination(&self, receiver: Pid, root: RootIdentity) {
+        let index = self.index(receiver).expect("live receiver");
+        self.live[index]
+            .as_ref()
+            .unwrap()
+            .task
+            .verify_deferred_root(root)
+            .expect("exact pending IPC destination root lifetime");
     }
 
     fn deliver_ipc(&mut self, receiver: Pid, target: IpcReceive) -> i64 {
@@ -124,10 +145,12 @@ impl<const N: usize> Processes<'_, N> {
     pub(super) fn retire_ipc(&mut self, id: Pid) {
         if let Some(mailbox) = self.mailbox.as_ref()
             && id == mailbox.slot.sender
-            && let Some((grant, _)) = mailbox.waiting.as_ref()
+            && let Some((grant, _target)) = mailbox.waiting.as_ref()
         {
             assert_eq!(grant.thread(), mailbox.slot.receiver);
             self.validate_wake(grant);
+            #[cfg(not(feature = "vm-test"))]
+            self.verify_ipc_destination(grant.thread(), _target.root);
         }
         let Some(mailbox) = self.mailbox.take() else {
             return;

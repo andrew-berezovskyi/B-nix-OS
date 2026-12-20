@@ -79,16 +79,24 @@ impl<const N: usize> Processes<'_, N> {
         if !self.console.waiting() || !serial::input_ready() {
             return;
         }
-        let grant = self.console.pending.as_ref().unwrap().0;
-        assert!(self.console.may_read(grant.thread()));
-        // Check the exact pending generation before consuming input. No
-        // other scheduler mutation can intervene on BSP.
-        self.validate_wake(&grant);
-        let (grant, read) = self.console.pending.take().unwrap();
+        let (grant, read) = self.console.pending.as_ref().unwrap();
+        let grant = *grant;
         let pid = grant.thread();
+        assert!(self.console.may_read(pid));
+        // Validate the wake and the original destination lifetime before
+        // removing the condition or consuming UART bytes. The BSP scheduler
+        // exclusively owns both the live task and pending condition.
+        self.validate_wake(&grant);
         let index = self
             .index(pid)
             .expect("blocked console reader owns a live process");
+        self.live[index]
+            .as_ref()
+            .unwrap()
+            .task
+            .verify_deferred_root(read.root)
+            .expect("exact pending console destination root lifetime");
+        let (grant, read) = self.console.pending.take().unwrap();
         let space = &mut self.live[index].as_mut().unwrap().task.space;
         let result = match space.validate_user_write(read.address, read.len) {
             Ok(()) => {

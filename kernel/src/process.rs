@@ -342,11 +342,15 @@ const SPAWN: u64 = 7;
 struct IpcReceive {
     address: u64,
     len: usize,
+    #[cfg(not(feature = "vm-test"))]
+    root: RootIdentity,
 }
 
 struct ConsoleRead {
     address: u64,
     len: usize,
+    #[cfg(not(feature = "vm-test"))]
+    root: RootIdentity,
 }
 
 pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
@@ -448,6 +452,8 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                             context.blocking.set(Some(Blocking::Read(ConsoleRead {
                                 address: frame.rsi,
                                 len,
+                                #[cfg(not(feature = "vm-test"))]
+                                root: context.root_identity,
                             })));
                             frame.rax = 0;
                             frame.enable_preemptible_return();
@@ -563,6 +569,8 @@ fn prepare_ipc(space: &AddressSpace<'_>, frame: &Frame) -> Result<Blocking, i64>
                 target: IpcReceive {
                     address: frame.rsi,
                     len,
+                    #[cfg(not(feature = "vm-test"))]
+                    root: space.identity(),
                 },
             }),
         _ => unreachable!(),
