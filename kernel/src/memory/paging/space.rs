@@ -35,7 +35,7 @@ pub(crate) struct AddressSpace<'kernel> {
     tables: Tables,
     owned_frames: usize,
     #[cfg(not(feature = "vm-test"))]
-    activity: RootActivity,
+    activity: RootActivity<RootIdentity, mp::NativeCpuSlot>,
     #[cfg(not(feature = "vm-test"))]
     root_lifetime: RootLifetime,
     bsp_only: PhantomData<*mut ()>,
@@ -84,7 +84,7 @@ impl<'kernel> AddressSpace<'kernel> {
             },
             owned_frames,
             #[cfg(not(feature = "vm-test"))]
-            activity: RootActivity::new(),
+            activity: RootActivity::new(root_lifetime.for_root(root)),
             #[cfg(not(feature = "vm-test"))]
             root_lifetime,
             bsp_only: PhantomData,
@@ -108,7 +108,7 @@ impl<'kernel> AddressSpace<'kernel> {
     fn require_inactive(&self) -> Result<(), Error> {
         Self::require_kernel(self.kernel)?;
         #[cfg(not(feature = "vm-test"))]
-        if !self.activity.inactive() {
+        if !self.activity.inactive(self.identity()) {
             return Err(Error::Control(
                 "changing process mappings requires an inactive root",
             ));
@@ -314,7 +314,7 @@ impl<'kernel> AddressSpace<'kernel> {
                 .ok_or(Error::Control("root activation requires the verified BSP"))?;
             let lease = self
                 .activity
-                .enter(switched)
+                .enter(self.identity(), slot, switched)
                 .ok_or(Error::Control("root activation scope is inconsistent"))?;
             (slot, lease)
         };
@@ -336,7 +336,7 @@ impl<'kernel> AddressSpace<'kernel> {
         #[cfg(not(feature = "vm-test"))]
         {
             Self::verify_activation(slot, previous);
-            lease.finish();
+            lease.finish(self.identity(), slot);
         }
         Ok(result)
     }
@@ -344,6 +344,11 @@ impl<'kernel> AddressSpace<'kernel> {
     pub(crate) fn destroy(self, frames: &mut impl FrameAccess) {
         self.require_inactive()
             .expect("destroy inactive process root");
+        #[cfg(not(feature = "vm-test"))]
+        assert!(
+            self.activity.retire(self.identity()),
+            "retire exact inactive root lifetime"
+        );
         let mut remaining = self.owned_frames;
         let mut frames = AccountedFrames::new(frames, &mut remaining);
         for slot in 0..USER_SLOTS {
@@ -409,14 +414,15 @@ impl<'kernel> AddressSpace<'kernel> {
 
     #[cfg(not(feature = "vm-test"))]
     pub(crate) fn active_identity(&self) -> Option<RootIdentity> {
-        if self.activity.inactive()
-            || mp::native_bsp_slot().is_none()
+        let slot = mp::native_bsp_slot()?;
+        let identity = self.identity();
+        if !self.activity.pinned(identity, slot)
             || !paging::interrupts_disabled()
             || paging::root() != self.tables.root
         {
             return None;
         }
-        Some(self.identity())
+        Some(identity)
     }
 
     pub(crate) fn valid_return(&self, ip: u64, sp: u64) -> bool {
