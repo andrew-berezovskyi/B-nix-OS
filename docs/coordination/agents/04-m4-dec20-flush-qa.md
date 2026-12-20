@@ -553,3 +553,22 @@ The scheduler heap marker is unique and ordered before terminal INIT_READY. The 
 ## Inactive native owner shutdown
 
 Independent source review of exact `f402bda4a0dcc3fc011145ef10aa7115fed5052d` (worker handoff `9461f3a`) found no blocker within the exclusive inactive BSP owner. Revocation validates the logical CPU and every outstanding migration reservation as well as all live entries: only Ready or Blocked owned by that exact CPU may be removed. Any different owner or active Run/Moving rejects before queue or record mutation. The generation remains unchanged, including at exhaustion, and previously copied Run/Wake tokens cannot revive a reused identity. The actual drain requires registered hardware BSP identity and masked interrupts, revokes the scheduler authority, discards all pending child conditions, IPC and console receive state, and completes external service retirement for every still-live identity before freeing a single remaining process root. Exceptional retirement refusal fail-stops and includes both original scheduler outcome and cleanup error. The original successful or error outcome survives a valid cleanup. Each process root's existing destruction function independently requires active kernel root, preserving the inactive-root check alongside the earlier dispatch restoration check. No synthetic terminal lifecycle results are added on abnormal owner shutdown. Existing VM persistent-file fixture separately retires all three external registered workers before abandoning its unregistered init root, so the fixture's shutdown with no external wrapper remains valid. Failure-injected external retirement and ordinary abnormal scheduler exit remain unexecuted; this is source-only QA with no new guest launch.
+
+## Per-generation full image oracle and portable clean restart
+
+The existing independent Python wire model was replayed with a separate non-mutating output step after each acknowledged publication. Its full ordered trace remained byte-identical to the earlier oracle, and each complete 2 MiB raw image was preserved in `target/qa/native-multi-evidence/phase-images/gen-13.raw` through `gen-20.raw` with separately calculated `gen-images.sha256`.
+
+| Generation | Root | SHA-256 of complete 4096-sector virtual image |
+| --- | --- | --- |
+| 13 | 17 | `78438914cb49bf34f752b66494669d2d01ad012a0b4678b78adf6f0910afdb0a` |
+| 14 | 5 | `4f8efec6d77b9e34867d5fdbfe936d774a7381660630c0ab09ed188d80d1d4d5` |
+| 15 | 9 | `aed47bd4c308d4e829967e78b66a42e0af41c8b59edf61a9cb99182af4a23871` |
+| 16 | 19 | `91b8a682ea0571c0c9a0016a3f6f3e970d793b76ef66506d3992d3109259633a` |
+| 17 | 5 | `9b169321680aa49a5732ae1477104b8681cb55175a831358f876e04c6eb34157` |
+| 18 | 23 | `41668c471de228fb50b96e6124f62cf5f2852a59a258aca332184806adf22d5f` |
+| 19 | 26 | `b47e8b0079399b5320bae5c5c6bdeaf8099426199e5fe87bb1e1d1adf4da044e` |
+| 20 | 4 | `4b6f498b823752e06fbdcf805d05679cfb73d17a218f672051ad613723739e4f` |
+
+Independent review of exact `ec1e52a2d7d803a83959bbc092e4c41a9e77db56` confirms the new clean-publish restart test separates active and stable RAM sector arrays. Every acknowledged FLUSH copies the complete active image to its stable backing. Each completed mutation drops its mounted owner, checks exact per-stage write/flush counts, compares the full retained-tree union sector bytes and current checkpoint slot against prior stable bytes, resets active from previously acknowledged stable bytes, recovers both checkpoints and rescans complete ownership. A newly registered mount owner verifies exact current generation/slot/root/peer, complete report and work/renamed content/EOF and directory/trash presence at the appropriate stage, with no additional write or flush. This is a finite 40-sector software clean restart model; it does not test interrupted writes or hardware-cache guarantees. The geometry-independent workload progression matches the separate full 1984-sector partition wire oracle above.
+
+A clean exact WSL archive at `/tmp/bnix-qa-clean-restart.ZJ5Nyq` independently passed root and SDK lock verification, the focused `completed_native_mutations_recover_after_each_clean_restart` test (1/1, 124 filtered, 0.02 seconds), full locked offline RootFS tests (125/125, 2.09 seconds), strict host/freestanding Clippy and freestanding release build, all exit zero. Logs are retained in `target/qa/ec1e52a-evidence/`. No actual restart VM was launched by QA in this checkpoint.
