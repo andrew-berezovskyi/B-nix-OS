@@ -274,6 +274,7 @@ jobs:
           cargo xtask test --suite storage-create-service | tee target/bnix/storage-native-create.result.txt
           cargo xtask test --suite storage-rmdir-service | tee target/bnix/storage-native-rmdir.result.txt
           cargo xtask test --suite storage-native-service | tee target/bnix/storage-native-multi.result.txt
+          cargo xtask test --suite storage-native-full-service | tee target/bnix/storage-native-full.result.txt
           cargo xtask test --suite storage-native-restarts | tee target/bnix/storage-native-restarts.result.txt
           cargo xtask test --suite storage-nested-service | tee target/bnix/storage-native-nested.result.txt
           cargo xtask test --suite storage-nested-create-service | tee target/bnix/storage-native-nested-create.result.txt
@@ -296,6 +297,13 @@ jobs:
             target/bnix/storage-inventory-service/private/bnix.iso
             target/bnix/storage-inventory-service/disk-*/write-probe.raw
             target/bnix/storage-inventory-service.result.txt
+            target/bnix/storage-native-full/*.log
+            target/bnix/storage-native-full/*.result.txt
+            target/bnix/storage-native-full/writable/bnix.iso
+            target/bnix/storage-native-full/reopen/bnix.iso
+            target/bnix/storage-native-full/reference-*.raw
+            target/bnix/storage-native-full/disk-*/write-probe.raw
+            target/bnix/storage-native-full.result.txt
             target/bnix/storage-lifecycle/*.log
             target/bnix/storage-lifecycle/*.result.txt
             target/bnix/storage-lifecycle/bnix.iso
