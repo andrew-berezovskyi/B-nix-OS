@@ -21,7 +21,7 @@ use super::{
     BYTES, ReadBus,
     blocks::{GptScratch, NativeBlocks},
     storage_fixture::{self, CreationFixture, ReadProfile},
-    storage_native::{self, Inventory},
+    storage_native::{self, Inventory, Scope},
 };
 
 use crate::memory::paging::Tables;
@@ -115,9 +115,17 @@ pub(super) fn mount_and_read<T>(
         &mut FrameAllocator<'_>,
     ) -> Result<T, &'static str>,
 ) -> Result<(T, Option<storage_native::Evidence>), &'static str> {
-    let native = profile == ReadProfile::NativeReopen;
-    let identity: fn(u8) -> [u8; 16] = if native { storage_native::guid } else { guid };
-    let last = if native { storage_native::LAST } else { 255 };
+    let scope = match profile {
+        ReadProfile::NativeReopen => Some(Scope::General),
+        ReadProfile::NestedReopen => Some(Scope::Nested),
+        _ => None,
+    };
+    let identity = |kind| scope.map_or_else(|| guid(kind), |scope| scope.guid(kind));
+    let last = if scope.is_some() {
+        storage_native::LAST
+    } else {
+        255
+    };
     let mut disk = NativeBlocks::new(reader, BLOCKS).map_err(|_| "geometry")?;
     let mut gpt = GptScratch::new().map_err(|_| "gpt-scratch")?;
     let table = gpt.discover(&mut disk).map_err(|_| "gpt-invalid")?;
@@ -143,8 +151,8 @@ pub(super) fn mount_and_read<T>(
     disk.trace_attempts(&trace);
     let mut partition =
         PartitionDevice::new(&mut disk, partition).map_err(|_| "partition-bounds")?;
-    if native {
-        return mount_native(&mut partition, tables, frames, operation);
+    if let Some(scope) = scope {
+        return mount_native(&mut partition, tables, frames, scope, operation);
     }
     let state = recover(&mut partition, &mut [0; BYTES]).map_err(|_| "checkpoint-recovery")?;
     let (slot, generation, root_lba, previous_generation, previous_root) = match profile {
@@ -154,7 +162,9 @@ pub(super) fn mount_and_read<T>(
         ReadProfile::UnlinkReopen => (0, 13, 16, 12, 8),
         ReadProfile::CreateReopen | ReadProfile::MkdirReopen => (0, 13, 17, 12, 8),
         ReadProfile::RmdirReopen => (1, 14, 4, 13, 17),
-        ReadProfile::NativeReopen => return Err("native-profile-dispatch"),
+        ReadProfile::NativeReopen | ReadProfile::NestedReopen => {
+            return Err("native-profile-dispatch");
+        }
     };
     let previous = state.other.map_err(|_| "checkpoint-identity")?;
     if state.slot != slot
@@ -475,6 +485,7 @@ fn prepare_native_mount<'device, 'root, D: BlockDevice>(
     device: &'device mut D,
     root: &'root mut [u8],
     inventory: &mut Inventory,
+    scope: Scope,
 ) -> Result<Vec<MountedVolume<'device, 'root, D, 8, 8>>, &'static str> {
     let mut owner = Vec::new();
     owner
@@ -482,10 +493,10 @@ fn prepare_native_mount<'device, 'root, D: BlockDevice>(
         .map_err(|_| "native-volume-allocation")?;
     let mounted = MountedVolume::mount(
         device,
-        storage_native::guid(3),
+        scope.guid(3),
         root,
         inventory.scratch(),
-        2,
+        scope.budget(),
     )
     .map_err(|_| "native-volume-inventory")?;
     owner.push(mounted);
@@ -497,22 +508,23 @@ fn mount_native<T, D: BlockDevice>(
     device: &mut D,
     tables: &Tables,
     frames: &mut FrameAllocator<'_>,
+    scope: Scope,
     operation: impl FnOnce(
         &mut MountedVolume<'_, '_, D, 8, 8>,
         &Tables,
         &mut FrameAllocator<'_>,
     ) -> Result<T, &'static str>,
 ) -> Result<(T, Option<storage_native::Evidence>), &'static str> {
-    let state = storage_native::snapshot(device)?;
+    let state = storage_native::snapshot(device, scope)?;
     if state.current.generation.get() < 13 {
         return Err("native-reopen-generation");
     }
     let mut inventory = Inventory::new()?;
-    inventory.scan(device, state.previous, state.current)?;
-    let summary = inventory.scan(device, state.current, state.previous)?;
+    inventory.scan(device, scope, state.previous, state.current)?;
+    let summary = inventory.scan(device, scope, state.current, state.previous)?;
     let evidence = storage_native::Evidence::new(state, &summary);
     let mut root = [0; BYTES];
-    let mut mount_owner = prepare_native_mount(device, &mut root, &mut inventory)?;
+    let mut mount_owner = prepare_native_mount(device, &mut root, &mut inventory, scope)?;
     let mounted = &mut mount_owner[0];
     if mounted.checkpoint() != state.current || *mounted.summary() != summary {
         return Err("native-reopen-mount");

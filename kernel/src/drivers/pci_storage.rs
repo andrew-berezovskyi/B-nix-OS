@@ -24,6 +24,7 @@ const CREATE_REOPEN_PROFILE: &str = "q35-rootfs-create-reopen-v1";
 const MKDIR_REOPEN_PROFILE: &str = "q35-rootfs-mkdir-reopen-v1";
 const RMDIR_REOPEN_PROFILE: &str = "q35-rootfs-rmdir-reopen-v1";
 const NATIVE_REOPEN_PROFILE: &str = "q35-rootfs-native-reopen-v1";
+const NESTED_REOPEN_PROFILE: &str = "q35-rootfs-nested-reopen-v1";
 #[cfg(feature = "storage-write-service")]
 const WRITE_PROFILE: &str = "q35-rootfs-rw-v1";
 #[cfg(feature = "storage-write-service")]
@@ -38,6 +39,8 @@ const MKDIR_PROFILE: &str = "q35-rootfs-mkdir-v1";
 const RMDIR_PROFILE: &str = "q35-rootfs-rmdir-v1";
 #[cfg(feature = "storage-write-service")]
 const NATIVE_PROFILE: &str = "q35-rootfs-native-v1";
+#[cfg(feature = "storage-write-service")]
+const NESTED_PROFILE: &str = "q35-rootfs-nested-v1";
 const ROOT_PORT: u32 = 0x000c_1b36;
 const MODERN_BLOCK: u32 = 0x1042_1af4;
 const WINDOW_BYTES: u64 = 1 << 20;
@@ -114,6 +117,11 @@ pub(crate) unsafe fn run_service<T>(
         {
             read::ReadProfile::NativeReopen
         }
+        Some(NESTED_REOPEN_PROFILE)
+            if option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE").is_none() =>
+        {
+            read::ReadProfile::NestedReopen
+        }
         _ => {
             serial::line(format_args!(
                 "BNIX_STORAGE_SERVICE outcome=skipped reason=profile config_writes=0"
@@ -169,10 +177,14 @@ pub(crate) unsafe fn run_service<T>(
     // restoration, scoped MMIO revocation and DMA frame reclamation.
     match outcome {
         Ok((value, Some(evidence))) => {
-            assert!(profile == read::ReadProfile::NativeReopen);
+            let outcome = match profile {
+                read::ReadProfile::NativeReopen => "native-reopened",
+                read::ReadProfile::NestedReopen => "nested-reopened",
+                _ => panic!("invalid native reopen profile evidence"),
+            };
             let state = evidence.state;
             serial::line(format_args!(
-                "BNIX_STORAGE_SERVICE outcome=native-reopened bdf={bus:02x}:00.0 generation={} slot={} previous_generation={} root_lba={} directories={} files={} file_bytes={} readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1",
+                "BNIX_STORAGE_SERVICE outcome={outcome} bdf={bus:02x}:00.0 generation={} slot={} previous_generation={} root_lba={} directories={} files={} file_bytes={} readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1",
                 state.current.generation,
                 state.slot,
                 state.previous.generation,
@@ -231,7 +243,13 @@ pub(crate) unsafe fn run_service<T>(
             ));
             None
         }
-        Err(reason) if started && profile == read::ReadProfile::NativeReopen => {
+        Err(reason)
+            if started
+                && matches!(
+                    profile,
+                    read::ReadProfile::NativeReopen | read::ReadProfile::NestedReopen
+                ) =>
+        {
             panic!("native storage reopen callback failed: {reason}");
         }
         Err(reason) => {
@@ -270,6 +288,7 @@ pub(crate) unsafe fn run_write_service<T>(
         Some(MKDIR_PROFILE) => (read::WriteProfile::Mkdir, "BNIX_STORAGE_MKDIR_SERVICE"),
         Some(RMDIR_PROFILE) => (read::WriteProfile::Rmdir, "BNIX_STORAGE_RMDIR_SERVICE"),
         Some(NATIVE_PROFILE) => (read::WriteProfile::Native, "BNIX_STORAGE_NATIVE_SERVICE"),
+        Some(NESTED_PROFILE) => (read::WriteProfile::Nested, "BNIX_STORAGE_NESTED_SERVICE"),
         _ => {
             serial::line(format_args!(
                 "BNIX_STORAGE_WRITE_SERVICE outcome=skipped reason=profile config_writes=0"
@@ -325,7 +344,12 @@ pub(crate) unsafe fn run_write_service<T>(
         "writable storage PCI selector restore failed"
     );
     match outcome {
-        Ok((value, evidence)) if profile == read::WriteProfile::Native => {
+        Ok((value, evidence))
+            if matches!(
+                profile,
+                read::WriteProfile::Native | read::WriteProfile::Nested
+            ) =>
+        {
             let native = evidence.native.expect("native publication evidence");
             let state = native.volume.state;
             serial::line(format_args!(
