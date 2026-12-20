@@ -281,10 +281,15 @@ impl Tables {
 
     fn new_table(&self, frames: &mut FrameAllocator<'_>) -> Result<u64, Error> {
         let frame = frames.allocate().ok_or(Error::OutOfFrames)?;
+        self.clear_new_table(frame);
+        Ok(frame)
+    }
+
+    /// The private callers hold an exclusively allocated, unpublished frame.
+    fn clear_new_table(&self, frame: u64) {
         // SAFETY: The frame was just allocated exclusively and is mapped RW
         // through the HHDM. A zero entry is the architectural empty entry.
         unsafe { self.entry(frame, 0).write_bytes(0, ENTRIES) };
-        Ok(frame)
     }
 
     fn parent(&self, entry: u64) -> Result<u64, Error> {
@@ -324,20 +329,20 @@ impl Tables {
                 table = self.parent(entry)?;
                 continue;
             }
-            // Allocate all missing tables before linking the branch. OOM leaves
-            // the original hierarchy intact and returns provisional frames.
-            let mut branch = [0; 3];
+            // Reserve all missing tables before clearing or linking them.
+            // OOM preserves both the original hierarchy and the allocator.
             let count = 3 - level;
-            for i in 0..count {
-                match self.new_table(frames) {
-                    Ok(frame) => branch[i] = frame,
-                    Err(error) => {
-                        for frame in &branch[..i] {
-                            frames.free(*frame).expect("provisional table is owned");
-                        }
-                        return Err(error);
-                    }
-                }
+            let branch = match count {
+                1 => frames.allocate_batch::<1>().map(|[first]| [first, 0, 0]),
+                2 => frames
+                    .allocate_batch::<2>()
+                    .map(|[first, second]| [first, second, 0]),
+                3 => frames.allocate_batch::<3>(),
+                _ => unreachable!("a leaf table has at most three missing parents"),
+            }
+            .ok_or(Error::OutOfFrames)?;
+            for &frame in &branch[..count] {
+                self.clear_new_table(frame);
             }
             for i in 0..count - 1 {
                 self.write(branch[i], indices[level + i + 1], branch[i + 1] | flags);
