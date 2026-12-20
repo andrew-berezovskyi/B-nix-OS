@@ -21,6 +21,8 @@ pub(crate) mod flush_clock;
 #[cfg(feature = "vm-test")]
 mod irq_lock;
 pub(crate) mod local_apic;
+#[cfg(not(feature = "vm-test"))]
+mod local_apic_timer;
 pub(crate) mod mp;
 pub mod paging;
 pub mod serial;

@@ -26,6 +26,11 @@ impl Hardware {
     pub(crate) const fn physical(&self) -> u64 {
         self.physical
     }
+
+    #[cfg(not(feature = "vm-test"))]
+    pub(super) const fn id(&self) -> u32 {
+        self.id
+    }
 }
 
 pub(crate) fn detect(bsp: bool) -> Result<Hardware, &'static str> {
