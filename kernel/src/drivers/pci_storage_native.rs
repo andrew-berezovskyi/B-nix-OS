@@ -27,6 +27,7 @@ pub(super) enum Scope {
     General,
     Nested,
     NestedCreate,
+    NestedGeneral,
 }
 
 impl Scope {
@@ -35,6 +36,7 @@ impl Scope {
             Self::General => 0x3a,
             Self::Nested => 0x3b,
             Self::NestedCreate => 0x3c,
+            Self::NestedGeneral => 0x3d,
         };
         [
             kind, 0, tag, 0xb4, 0x69, 0x6e, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1,
@@ -45,10 +47,14 @@ impl Scope {
         !matches!(self, Self::General)
     }
 
+    pub(super) const fn fixed_nested(self) -> bool {
+        matches!(self, Self::Nested | Self::NestedCreate)
+    }
+
     pub(super) const fn budget(self) -> u32 {
         match self {
             Self::General => 2,
-            Self::Nested | Self::NestedCreate => 4,
+            Self::Nested | Self::NestedCreate | Self::NestedGeneral => 4,
         }
     }
 }
@@ -107,19 +113,24 @@ impl Inventory {
             .map_err(|_| "native-volume-inventory")?;
         let descriptor = volume::Root::parse(device.geometry(), current.root_lba, &self.root)
             .map_err(|_| "native-root-format")?;
-        if descriptor.directory != OWNER
-            || !single(descriptor.directory_extents())
-            || !single(descriptor.index_extents())
-        {
+        let leaf = single(descriptor.directory_extents()).ok_or("native-root-shape")?;
+        let index = single(descriptor.index_extents()).ok_or("native-root-shape")?;
+        if descriptor.directory != OWNER {
             return Err("native-root-shape");
+        }
+        if scope == Scope::NestedGeneral {
+            if summary.directories != 3 {
+                return Err("native-nested-directory-shape");
+            }
+            storage_nested::verify_general_tree(device, leaf, index)?;
         }
         Ok(summary)
     }
 }
 
-fn single(mut extents: impl Iterator<Item = Extent>) -> bool {
-    matches!(extents.next(), Some(extent) if extent.end - extent.start == 1)
-        && extents.next().is_none()
+fn single(mut extents: impl Iterator<Item = Extent>) -> Option<u64> {
+    let extent = extents.next()?;
+    (extent.end - extent.start == 1 && extents.next().is_none()).then_some(extent.start)
 }
 
 pub(super) fn geometry() -> Geometry {
@@ -163,16 +174,19 @@ pub(super) fn snapshot(
     if current.volume != scope.guid(3) || previous.volume != scope.guid(3) {
         return Err("native-checkpoint-identity");
     }
-    if scope.is_nested() {
+    if scope.fixed_nested() {
         storage_nested::verify(device, scope, snapshot)?;
         return Ok(snapshot);
     }
     let generation = current.generation.get();
+    let initial_root = if scope == Scope::NestedGeneral { 3 } else { 8 };
     if generation < 12
         || state.slot != (1 ^ ((generation - 12) & 1) as u8)
         || current.root_lba == previous.root_lba
         || if generation == 12 {
-            current.root_lba != 8 || previous.generation.get() != 7 || previous.root_lba != 2
+            current.root_lba != initial_root
+                || previous.generation.get() != 7
+                || previous.root_lba != 2
         } else {
             previous.generation.get().checked_add(1) != Some(generation)
         }
@@ -180,7 +194,11 @@ pub(super) fn snapshot(
         return Err("native-checkpoint-identity");
     }
     if generation == 12 {
-        storage_fixture::verify_predecessors(device).map_err(|_| "native-initial-trees")?;
+        if scope == Scope::NestedGeneral {
+            storage_nested::verify(device, scope, snapshot)?;
+        } else {
+            storage_fixture::verify_predecessors(device).map_err(|_| "native-initial-trees")?;
+        }
     }
     Ok(Snapshot {
         slot: state.slot,
