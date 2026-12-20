@@ -7,7 +7,6 @@
 
 use core::num::NonZeroU64;
 
-#[cfg(any(feature = "vm-test", test))]
 pub(crate) mod ownership;
 
 pub(crate) type ThreadId = NonZeroU64;

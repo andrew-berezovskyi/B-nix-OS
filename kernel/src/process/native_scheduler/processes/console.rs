@@ -75,6 +75,10 @@ impl<const N: usize> Processes<'_, N> {
         if !self.console.waiting() || !serial::input_ready() {
             return;
         }
+        let pid = self.console.pending.as_ref().unwrap().0;
+        // Check the blocked owner and generation capacity before consuming
+        // pending input. No other scheduler mutation can intervene on BSP.
+        self.validate_wake(pid);
         let (pid, read) = self.console.pending.take().unwrap();
         let index = self
             .index(pid)
@@ -101,8 +105,6 @@ impl<const N: usize> Processes<'_, N> {
             Err(error) => panic!("console receive destination: {error:?}"),
         };
         self.set_parked_result(pid, result);
-        self.ready
-            .enqueue(pid)
-            .expect("ready slot for the console reader");
+        self.wake(pid);
     }
 }

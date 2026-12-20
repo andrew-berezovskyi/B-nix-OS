@@ -30,6 +30,7 @@ enum State {
         cpu: Cpu,
         order: u64,
     },
+    #[cfg(any(feature = "vm-test", test))]
     Moving {
         from: Cpu,
         to: Cpu,
@@ -40,7 +41,6 @@ enum State {
         cpu: Cpu,
         generation: u64,
     },
-    #[cfg(test)]
     Blocked,
 }
 
@@ -51,6 +51,7 @@ struct Thread {
     state: State,
 }
 
+#[cfg(any(feature = "vm-test", test))]
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Migration {
@@ -75,9 +76,7 @@ impl Run {
 }
 
 pub(crate) enum Disposition {
-    #[cfg(test)]
     Ready,
-    #[cfg(test)]
     Blocked,
     Retired,
 }
@@ -140,7 +139,9 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         let index = self
             .find(id)
             .expect("queued thread has an ownership record");
-        assert!(matches!(self.entry(index).state, State::Ready { cpu: owner, .. } if owner == cpu));
+        assert!(
+            matches!(self.entry(index).state, State::Ready { cpu: owner, order } if owner == cpu && order < generation)
+        );
         self.set_state(index, State::Running { cpu, generation });
         Ok(Some(Run {
             id,
@@ -169,9 +170,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
             return Err(Error::StaleGrant);
         }
         match disposition {
-            #[cfg(test)]
             Disposition::Ready => self.publish_ready(index, cpu),
-            #[cfg(test)]
             Disposition::Blocked => {
                 self.set_state(index, State::Blocked);
                 Ok(())
@@ -183,8 +182,23 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         }
     }
 
-    #[cfg(test)]
+    /// Validate a wake before the exclusive scheduler consumes pending input
+    /// or changes a wait condition. No queue state changes on rejection.
+    pub(crate) fn validate_wake(&self, id: ThreadId, cpu: Cpu) -> Result<(), Error> {
+        self.blocked_index(id, cpu)?;
+        self.require_room(cpu)?;
+        self.generation
+            .checked_add(1)
+            .ok_or(Error::GenerationExhausted)?;
+        Ok(())
+    }
+
     pub(crate) fn wake(&mut self, id: ThreadId, cpu: Cpu) -> Result<(), Error> {
+        let index = self.blocked_index(id, cpu)?;
+        self.publish_ready(index, cpu)
+    }
+
+    fn blocked_index(&self, id: ThreadId, cpu: Cpu) -> Result<usize, Error> {
         self.require_cpu(cpu)?;
         let index = self.find(id)?;
         let thread = self.entry(index);
@@ -192,9 +206,23 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         if thread.state != State::Blocked {
             return Err(Error::WrongState);
         }
-        self.publish_ready(index, cpu)
+        Ok(index)
     }
 
+    #[cfg(not(feature = "vm-test"))]
+    pub(crate) fn is_empty(&self, cpu: Cpu) -> Result<bool, Error> {
+        self.require_cpu(cpu)?;
+        Ok(self.ready[cpu].is_empty())
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    pub(crate) fn is_drained(&self) -> bool {
+        self.entries.iter().all(Option::is_none)
+            && self.ready.iter().all(ReadyQueue::is_empty)
+            && self.reservations.iter().all(|count| *count == 0)
+    }
+
+    #[cfg(any(feature = "vm-test", test))]
     pub(crate) fn begin_migration(
         &mut self,
         id: ThreadId,
@@ -235,6 +263,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         })
     }
 
+    #[cfg(any(feature = "vm-test", test))]
     pub(crate) fn accept(&mut self, cpu: Cpu, grant: &Migration) -> Result<(), Error> {
         self.require_cpu(cpu)?;
         if cpu != grant.to {
@@ -260,6 +289,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         Ok(())
     }
 
+    #[cfg(any(feature = "vm-test", test))]
     fn rollback(&mut self, index: usize, cpu: Cpu, order: u64) {
         let id = self.entry(index).id;
         self.reservations[cpu] -= 1;
@@ -282,6 +312,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         self.set_state(index, State::Ready { cpu, order });
     }
 
+    #[cfg(any(feature = "vm-test", test))]
     fn in_transit(&self, grant: &Migration) -> Result<(usize, u64), Error> {
         let index = self.find(grant.id)?;
         match self.entry(index).state {

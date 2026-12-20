@@ -5,13 +5,9 @@
 //! the caller must check for an already pending outcome or input. Wait entries
 //! contain identities, never borrowed user pointers or process roots.
 
-#[cfg(test)]
-#[path = "scheduler.rs"]
-mod scheduler;
-
-use self::scheduler::{EnqueueError, ReadyQueue, ThreadId};
-#[cfg(not(test))]
-use super::scheduler;
+use super::scheduler::ThreadId;
+#[cfg(any(feature = "vm-test", test))]
+use super::scheduler::{EnqueueError, ReadyQueue};
 #[cfg(test)]
 use core::num::NonZeroU64;
 
@@ -73,12 +69,23 @@ impl<const N: usize> WaitQueue<N> {
 
     /// Notify the oldest waiter observing this event. Its membership survives
     /// a failed ready-queue insertion so the caller can retry without loss.
+    #[cfg(test)]
     pub(crate) fn notify<const M: usize>(
         &mut self,
         event: Event,
         ready: &mut ReadyQueue<M>,
     ) -> Result<Option<ThreadId>, EnqueueError> {
-        self.wake(ready, |waiter| waiter.condition == Condition::Event(event))
+        self.notify_with(event, |thread| ready.enqueue(thread))
+    }
+
+    /// Publish the wake through the caller's authoritative scheduler owner.
+    /// If it rejects the transition, the original wait membership survives.
+    pub(crate) fn notify_with<E>(
+        &mut self,
+        event: Event,
+        wake: impl FnOnce(ThreadId) -> Result<(), E>,
+    ) -> Result<Option<ThreadId>, E> {
+        self.wake_with(wake, |waiter| waiter.condition == Condition::Event(event))
     }
 
     /// Wake the oldest expired waiter. Repeat until no expired entry remains.
@@ -90,13 +97,12 @@ impl<const N: usize> WaitQueue<N> {
         now: u64,
         ready: &mut ReadyQueue<M>,
     ) -> Result<Option<ThreadId>, EnqueueError> {
-        self.wake(
-            ready,
+        self.wake_with(
+            |thread| ready.enqueue(thread),
             |waiter| matches!(waiter.condition, Condition::Deadline(deadline) if now >= deadline),
         )
     }
 
-    #[cfg(test)]
     pub(crate) fn cancel(&mut self, thread: ThreadId) -> bool {
         let Some(index) = self.find(|waiter| waiter.thread == thread) else {
             return false;
@@ -117,16 +123,16 @@ impl<const N: usize> WaitQueue<N> {
         self.entries[self.len] = None;
     }
 
-    fn wake<const M: usize>(
+    fn wake_with<E>(
         &mut self,
-        ready: &mut ReadyQueue<M>,
+        wake: impl FnOnce(ThreadId) -> Result<(), E>,
         matches: impl Fn(Waiter) -> bool,
-    ) -> Result<Option<ThreadId>, EnqueueError> {
+    ) -> Result<Option<ThreadId>, E> {
         let Some(index) = self.find(matches) else {
             return Ok(None);
         };
         let thread = self.entries[index].expect("waiter in occupied span").thread;
-        ready.enqueue(thread)?;
+        wake(thread)?;
         self.remove(index);
         Ok(Some(thread))
     }
@@ -170,6 +176,42 @@ mod tests {
         assert_eq!(ready.dequeue(), Some(id(4)));
         assert_eq!(wait.notify(child, &mut ready), Ok(Some(id(1))));
         assert_eq!(wait.notify(child, &mut ready), Ok(None));
+    }
+
+    #[test]
+    fn blocked_membership_survives_rejected_authoritative_wake() {
+        use super::super::scheduler::ownership::{Disposition, Error, Owners};
+        let mut owners = Owners::<2, 1, 1>::new().unwrap();
+        owners.register(id(1), 1, 0).unwrap();
+        let run = owners.dispatch(0).unwrap().unwrap();
+        owners.finish(0, &run, Disposition::Blocked).unwrap();
+        let event = Event::ChildExited(id(3));
+        let mut waiting = WaitQueue::<1>::new();
+        waiting.block(id(1), Condition::Event(event)).unwrap();
+        owners.register(id(2), 1, 0).unwrap();
+        assert_eq!(
+            waiting.notify_with(event, |thread| owners.wake(thread, 0)),
+            Err(Error::QueueFull)
+        );
+        let sibling = owners.dispatch(0).unwrap().unwrap();
+        assert_eq!(sibling.thread(), id(2));
+        owners.finish(0, &sibling, Disposition::Retired).unwrap();
+        assert_eq!(
+            waiting.notify_with(event, |thread| owners.wake(thread, 0)),
+            Ok(Some(id(1)))
+        );
+        assert_eq!(
+            waiting.notify_with(event, |thread| owners.wake(thread, 0)),
+            Ok(None)
+        );
+        let renewed = owners.dispatch(0).unwrap().unwrap();
+        assert_eq!(renewed.thread(), id(1));
+        assert_eq!(
+            owners.finish(0, &run, Disposition::Retired),
+            Err(Error::StaleGrant)
+        );
+        owners.finish(0, &renewed, Disposition::Retired).unwrap();
+        assert!(owners.is_drained());
     }
 
     #[test]
