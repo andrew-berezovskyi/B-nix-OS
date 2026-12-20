@@ -74,6 +74,9 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
         .unwrap_or_else(|error| panic!("page table probe: {error:?}"));
     memory::heap::init(&mut tables, &mut frames)
         .unwrap_or_else(|error| panic!("heap initialization: {error:?}"));
+    if let Err(error) = tables.firmware_topology(&info, &multiprocessor) {
+        arch::serial::line(format_args!("BNIX_ACPI_UNAVAILABLE {error}"));
+    }
     let (smep, smap) = arch::paging::enable_user_protections();
     arch::serial::line(format_args!(
         "BNIX_USER_PROTECTIONS smep={} smap={}",

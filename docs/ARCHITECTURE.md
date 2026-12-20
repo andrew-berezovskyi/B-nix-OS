@@ -21,7 +21,7 @@ OVMF UEFI
       -> BNIX_BOOT_OK
 ```
 
-`kernel/src/boot.rs` owns the Limine ABI. It checks the negotiated revision, EFI64, virtual and physical bounds, the memory map, the higher-half direct map (HHDM), the kernel reservation, and the physical RSDP address. The trusted bootloader supplies the initial page tables and immutable response pages. ACPI table parsing remains future work.
+`kernel/src/boot.rs` owns the Limine ABI. It checks the negotiated revision, EFI64, virtual and physical bounds, the memory map, the higher-half direct map (HHDM), the kernel reservation, and the physical RSDP address. The M4 candidate snapshots only disjoint, aligned ACPI-reclaimable ranges under a bounded page budget before replacing the loader root. `kernel/src/memory/paging/firmware.rs` installs supervisor R/NX leaves and copies bounded RSDP, root table and MADT data through the independent root. The MADT's enabled CPU identities must agree with the Limine CPU set. The current PIC/APIC routing remains unchanged; firmware-derived interrupt routing requires separate device authority and IRQ validation.
 
 `crates/bnix-memory` plans allocator storage and manages frame ownership without heap allocation or unsafe code. It accepts only aligned usable ranges, rejects any overlap involving usable RAM, and excludes page zero and its own metadata. Its compact bitmap spans usable ranges without indexing physical holes. `kernel/src/memory.rs` initializes this metadata through the Limine HHDM. The allocator currently has a single BSP owner. The caller must retire mappings and references before freeing a frame.
 
@@ -34,6 +34,7 @@ OVMF UEFI
 | Lower canonical half | Unmapped in the kernel root. Owned user pages in each process root, with page zero reserved |
 | Limine HHDM offset plus usable physical ranges, excluding frame zero | RW/NX for allocator frames, allocator metadata, and page tables |
 | Limine HHDM offset plus checked initramfs module pages | Supervisor R/NX. Reserved physical pages, shared with process roots through kernel-only branches |
+| Limine HHDM offset plus admitted ACPI-reclaimable RAM | Supervisor R/NX. Outside allocator ownership, bounded and disjoint, with checked copies into kernel-owned snapshots |
 | Kernel-owned stacks and lower guard pages | RW/NX stacks, with unmapped lower guard pages |
 | `0xffff_fe00_0000_0000` through `0xffff_fe00_001f_ffff` | Initially absent. Reserved for owned kernel mappings with RW/NX, R/NX, or RX permissions |
 | `0xffff_fe80_0000_0000` through `0xffff_fe80_0003_ffff` | 256 KiB supervisor RW/NX kernel heap, with one unmapped page on each side |

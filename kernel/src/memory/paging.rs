@@ -9,6 +9,7 @@ use crate::{arch, boot};
 
 #[cfg(feature = "vm-test")]
 pub(crate) mod display;
+mod firmware;
 #[cfg(feature = "vm-test")]
 pub(crate) mod platform_dma;
 #[cfg(feature = "vm-test")]
@@ -152,6 +153,10 @@ impl Tables {
             if leaf & (ADDRESS | PRESENT | WRITABLE | NX | USER) != physical | PRESENT | NX {
                 return Err(Error::InvalidBootMapping);
             }
+        }
+
+        if let Ok(ranges) = &info.firmware {
+            tables.install_firmware(ranges, frames)?;
         }
 
         let kernel = addr_of!(__kernel_start).addr() as u64;

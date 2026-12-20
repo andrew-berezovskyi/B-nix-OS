@@ -6,6 +6,7 @@ use core::ptr::{addr_of, read_volatile};
 
 use bnix_memory::FRAME_BYTES;
 
+pub(crate) mod firmware;
 pub(crate) mod framebuffer;
 #[cfg(feature = "vm-test")]
 mod memory_map_policy;
@@ -184,6 +185,8 @@ pub struct Info {
     pub usable_bytes: u64,
     pub framebuffer: Result<Option<framebuffer::Framebuffer>, &'static str>,
     pub initramfs: Initramfs,
+    pub(crate) rsdp: u64,
+    pub(crate) firmware: Result<firmware::Ranges, &'static str>,
     map: MemoryMap,
 }
 
@@ -497,6 +500,8 @@ pub fn inspect(physical_bits: u8) -> Result<Info, &'static str> {
         usable_bytes,
         framebuffer: framebuffer::from_handoff(map, hhdm.value),
         initramfs,
+        rsdp: rsdp.value,
+        firmware: firmware::Ranges::inspect(map, rsdp.value),
         map,
     })
 }

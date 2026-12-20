@@ -29,9 +29,21 @@ pub(crate) fn smoke() -> Result {
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();
     for cpu in ["qemu64", "max"] {
-        let id = format!("production-{cpu}");
-        let vars = copy_vars(&output, &id)?;
-        shell_case(qemu(&iso, &vars, 256, 1, true, cpu), &output, &id, cpu)?;
+        for cpus in [1, 2, 4, 8] {
+            let id = if cpus == 1 {
+                format!("production-{cpu}")
+            } else {
+                format!("production-{cpu}-{cpus}vcpu")
+            };
+            let vars = copy_vars(&output, &id)?;
+            shell_case(
+                qemu(&iso, &vars, 256, cpus, true, cpu),
+                &output,
+                &id,
+                cpu,
+                cpus,
+            )?;
+        }
     }
     Ok(())
 }
@@ -57,7 +69,7 @@ pub(crate) fn disk_smoke(disk: &Path, output: &Path) -> Result {
             "-device",
             "virtio-blk-pci,drive=os,bootindex=1",
         ]);
-        shell_case(command, output, &id, cpu)?;
+        shell_case(command, output, &id, cpu, 1)?;
     }
     Ok(())
 }
@@ -117,8 +129,15 @@ pub(crate) fn sdk_smoke(executable: &Path, output: &Path, example: SdkExample) -
     Ok(())
 }
 
-fn shell_case(command: std::process::Command, output: &Path, id: &str, cpu: &str) -> Result {
+fn shell_case(
+    command: std::process::Command,
+    output: &Path,
+    id: &str,
+    cpu: &str,
+    cpus: u8,
+) -> Result {
     boot_case(command, output, id, &COMMANDS, |log| {
+        super::madt_verdict(log, cpus)?;
         ready_verdict(log, cpu == "max")
     })
 }

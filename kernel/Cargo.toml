@@ -8,6 +8,7 @@ publish = false
 vm-test = ["dep:bnix-fat32", "dep:bnix-gpt", "dep:bnix-rootfs", "dep:bnix-virtio-pci"]
 
 [dependencies]
+bnix-acpi = { path = "../crates/bnix-acpi" }
 bnix-abi = { path = "../crates/bnix-abi" }
 bnix-elf = { path = "../crates/bnix-elf" }
 bnix-initramfs = { path = "../crates/bnix-initramfs" }

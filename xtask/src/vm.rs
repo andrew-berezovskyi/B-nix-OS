@@ -951,18 +951,35 @@ pub fn test_smp() -> Result {
     let iso = image(Profile::Smp { hardened: false })?;
     for (cpu, hardened) in [("qemu64", false), ("max", true)] {
         let profile = Profile::Smp { hardened };
-        for cpus in [1, 2, 4] {
-            test_case(
-                profile,
-                &iso,
-                &format!("smp-{cpu}-{cpus}vcpu"),
-                cpus,
-                true,
-                256,
-            )?;
+        for cpus in [1, 2, 4, 8] {
+            let id = format!("smp-{cpu}-{cpus}vcpu");
+            test_case(profile, &iso, &id, cpus, true, 256)?;
+            let serial = fs::read_to_string(profile.output().join(format!("{id}.serial.log")))?;
+            madt_verdict(&serial, cpus)?;
         }
     }
     Ok(())
+}
+
+pub(super) fn madt_verdict(serial: &str, cpus: u8) -> Result {
+    let expected = format!(
+        "BNIX_ACPI_MADT cpus={cpus} ioapics=1 lapic=0xfee00000 pic=1 ro=1 nx=1 denied=2 routes=unchanged"
+    );
+    let mut evidence = serial.lines().filter(|line| line.starts_with("BNIX_ACPI_"));
+    if evidence.next() != Some(expected.as_str()) || evidence.next().is_some() {
+        return Err(format!("missing or conflicting ACPI MADT evidence {expected:?}").into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn madt_verdict_requires_one_matching_topology() {
+    let evidence = "BNIX_ACPI_MADT cpus=4 ioapics=1 lapic=0xfee00000 pic=1 ro=1 nx=1 denied=2 routes=unchanged";
+    assert!(madt_verdict(evidence, 4).is_ok());
+    assert!(madt_verdict(evidence, 2).is_err());
+    assert!(madt_verdict("BNIX_ACPI_UNAVAILABLE RSDP outside reclaimable ACPI RAM", 4).is_err());
+    assert!(madt_verdict(&format!("{evidence}\n{evidence}"), 4).is_err());
 }
 
 pub fn test_pci() -> Result {
