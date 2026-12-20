@@ -21,6 +21,7 @@ const EMPTY: Extent = Extent { start: 0, end: 0 };
 
 struct Disk {
     sectors: [[u8; WIDTH]; 40],
+    reads: usize,
     writes: usize,
     flushes: usize,
     fail_flush: bool,
@@ -32,6 +33,7 @@ impl BlockDevice for Disk {
         Geometry::new(WIDTH as u32, self.sectors.len() as u64).unwrap()
     }
     fn read_blocks(&mut self, range: Range<u64>, output: &mut [u8]) -> Result<usize, Self::Error> {
+        self.reads += 1;
         assert_eq!(output.len(), (range.end - range.start) as usize * WIDTH);
         for (lba, bytes) in range.zip(output.chunks_exact_mut(WIDTH)) {
             bytes.copy_from_slice(&self.sectors[lba as usize]);
@@ -66,6 +68,7 @@ fn extent(start: u64, end: u64) -> Extent {
 fn disk(mode: u16) -> Disk {
     let mut disk = Disk {
         sectors: [[0; WIDTH]; 40],
+        reads: 0,
         writes: 0,
         flushes: 0,
         fail_flush: false,
@@ -360,17 +363,54 @@ fn write_only_open_never_grants_read_and_full_or_empty_operations_keep_cursor() 
 #[test]
 fn uncertain_flush_poison_requires_recovery_but_retirement_remains_available() {
     let mut disk = disk(0o640);
+    let original = disk.sectors;
     disk.fail_flush = true;
     let mut owner = mount(&mut disk);
+    let initial = owner.checkpoint();
     owner.register(id(1), OWNER).unwrap();
+    owner.register(id(2), GROUP).unwrap();
     owner
         .open(id(1), "report", Access::ReadWrite, Lookup::new().scratch())
         .unwrap();
-    assert!(matches!(
+    owner
+        .open(id(2), "report", Access::ReadOnly, Lookup::new().scratch())
+        .unwrap();
+    owner
+        .seek(id(1), 0, Seek::Absolute(17), Lookup::new().scratch())
+        .unwrap();
+    owner
+        .seek(id(2), 0, Seek::Absolute(29), Lookup::new().scratch())
+        .unwrap();
+
+    assert_eq!(
         write(&mut owner, 1, 0, b"uncertain", &[]),
-        Err(Error::Write(file_write::Error::Publish(_)))
-    ));
+        Err(Error::Write(file_write::Error::Publish(
+            crate::commit::Error::Device {
+                phase: crate::commit::Phase::RootFlush,
+                error: "flush refused",
+            }
+        )))
+    );
     assert!(owner.requires_recovery());
+    assert_eq!(owner.checkpoint(), initial);
+    // The failed barrier never acknowledges the write or advances a cursor,
+    // and leaves the reachable checkpoint pair and file sectors untouched.
+    for (process, access, cursor) in [(1, Access::ReadWrite, 17), (2, Access::ReadOnly, 29)] {
+        let (_, _, handle) = owner.handle(id(process), 0).unwrap();
+        assert_eq!(
+            (handle.name(), handle.inode, handle.access, handle.cursor),
+            ("report", id(9), access, cursor)
+        );
+    }
+    assert_eq!(owner.device.flushes, 1);
+    assert_eq!(&owner.device.sectors[..9], &original[..9]);
+    let counts = (
+        owner.device.reads,
+        owner.device.writes,
+        owner.device.flushes,
+    );
+    let failed_image = owner.device.sectors;
+
     assert_eq!(
         write(&mut owner, 1, 0, b"retry", &[]),
         Err(Error::RecoveryRequired)
@@ -380,17 +420,34 @@ fn uncertain_flush_poison_requires_recovery_but_retirement_remains_available() {
         Err(Error::RecoveryRequired)
     );
     assert_eq!(
-        owner.seek(id(1), 0, Seek::Current(0), Lookup::new().scratch()),
+        owner.seek(id(2), 0, Seek::Current(0), Lookup::new().scratch()),
         Err(Error::RecoveryRequired)
     );
+    assert_eq!(owner.register(id(3), OWNER), Err(Error::RecoveryRequired));
     owner.close(id(1), 0).unwrap();
+    assert_eq!(owner.close(id(1), 0), Err(Error::InvalidDescriptor));
     owner.remove(id(1)).unwrap();
+    // A second process exits with its handle still open.
+    owner.remove(id(2)).unwrap();
+    assert_eq!(owner.close(id(2), 0), Err(Error::UnknownProcess));
+    assert_eq!(owner.remove(id(2)), Err(Error::UnknownProcess));
+    assert!(owner.processes.iter().all(Option::is_none));
+    assert!(owner.requires_recovery());
+    assert_eq!(owner.checkpoint(), initial);
+    assert_eq!(
+        (
+            owner.device.reads,
+            owner.device.writes,
+            owner.device.flushes
+        ),
+        counts
+    );
+    assert_eq!(owner.device.sectors, failed_image);
     assert_eq!(
         crate::recover(&mut disk, &mut [0; WIDTH])
             .unwrap()
-            .checkpoint
-            .generation,
-        id(8)
+            .checkpoint,
+        initial
     );
 }
 
