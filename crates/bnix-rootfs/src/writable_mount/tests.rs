@@ -139,7 +139,10 @@ fn disk(mode: u16) -> Disk {
 
 type Owner<'a> = WritableMount<'a, Disk, 3, 2>;
 
-fn mount(disk: &mut Disk) -> Owner<'_> {
+fn mount<D: WritableBlockDevice>(disk: &mut D) -> WritableMount<'_, D, 3, 2>
+where
+    D::Error: core::fmt::Debug,
+{
     WritableMount::mount(
         disk,
         VOLUME,
@@ -193,12 +196,12 @@ impl Lookup {
     }
 }
 
-fn read(
-    owner: &mut Owner<'_>,
+fn read<D: WritableBlockDevice>(
+    owner: &mut WritableMount<'_, D, 3, 2>,
     process: u64,
     descriptor: usize,
     bytes: &mut [u8],
-) -> Result<usize, Error<&'static str>> {
+) -> Result<usize, Error<D::Error>> {
     owner.read(
         id(process),
         descriptor,
@@ -892,13 +895,13 @@ fn descriptor_rename_uses_stored_source_and_parent_authority_without_widening_ac
     assert_eq!((owner.device.writes, owner.device.flushes), (3, 2));
 }
 
-fn remove_name(
-    owner: &mut Owner<'_>,
+fn remove_name<D: WritableBlockDevice>(
+    owner: &mut WritableMount<'_, D, 3, 2>,
     process: u64,
     name: &str,
     removal: Removal,
     pins: &[Extent],
-) -> Result<namespace_edit::Outcome, Error<&'static str>> {
+) -> Result<namespace_edit::Outcome, Error<D::Error>> {
     owner.remove_name(
         id(process),
         name,
@@ -1193,13 +1196,13 @@ fn path_removal_stale_and_uncertain_publication_poison_owner() {
     );
 }
 
-fn create_name(
-    owner: &mut Owner<'_>,
+fn create_name<D: WritableBlockDevice>(
+    owner: &mut WritableMount<'_, D, 3, 2>,
     process: u64,
     name: &str,
     creation: Creation,
     pins: &[Extent],
-) -> Result<namespace_edit::Outcome, Error<&'static str>> {
+) -> Result<namespace_edit::Outcome, Error<D::Error>> {
     owner.create_name(
         id(process),
         name,
@@ -1926,9 +1929,7 @@ fn streaming_mount_reopens_file_beyond_legacy_full_payload_limit() {
     assert_eq!(observed, [0, b'X', 0x23]);
 }
 
-#[test]
-fn repeated_native_profile_workload_reuses_only_unretained_sectors() {
-    extern crate std;
+fn native_workload_disk() -> Disk {
     let mut disk = disk(0o640);
     disk.sectors.fill([0; WIDTH]);
     let geometry = disk.geometry();
@@ -1994,6 +1995,13 @@ fn repeated_native_profile_workload_reuses_only_unretained_sectors() {
         .encode(geometry, &mut disk.sectors[slot])
         .unwrap();
     }
+    disk
+}
+
+#[test]
+fn repeated_native_profile_workload_reuses_only_unretained_sectors() {
+    extern crate std;
+    let mut disk = native_workload_disk();
     let mut owner = mount(&mut disk);
     owner.register(id(1), OWNER).unwrap();
     let mut trace = [(0_u64, 0_usize); 8];
@@ -2107,4 +2115,262 @@ fn repeated_native_profile_workload_reuses_only_unretained_sectors() {
             Err(Error::Lookup(volume_read::Error::Missing))
         );
     }
+}
+
+// A clean restart reopens only the acknowledged stable image. The model
+// deliberately makes no assertions about unacknowledged writes or hardware
+// caches, and is separate from native interruption tests.
+struct RestartDisk {
+    active: Disk,
+    stable: [[u8; WIDTH]; 40],
+}
+
+impl BlockDevice for RestartDisk {
+    type Error = &'static str;
+
+    fn geometry(&self) -> Geometry {
+        self.active.geometry()
+    }
+
+    fn read_blocks(&mut self, range: Range<u64>, output: &mut [u8]) -> Result<usize, Self::Error> {
+        self.active.read_blocks(range, output)
+    }
+}
+
+impl WritableBlockDevice for RestartDisk {
+    fn write_block(&mut self, lba: u64, bytes: &[u8]) -> Result<usize, Self::Error> {
+        self.active.write_block(lba, bytes)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.active.flush()?;
+        self.stable = self.active.sectors;
+        Ok(())
+    }
+}
+
+impl RestartDisk {
+    fn restart(&mut self) {
+        self.active.sectors = self.stable;
+    }
+}
+
+fn validate_retained(device: &mut RestartDisk) -> (crate::Recovered<&'static str>, [bool; 40]) {
+    let recovered = crate::recover(device, &mut [0; WIDTH]).unwrap();
+    let peer = *recovered.other.as_ref().unwrap();
+    let mut retained = [false; 40];
+    for (checkpoint, other) in [(recovered.checkpoint, peer), (peer, recovered.checkpoint)] {
+        let mut claims = [EMPTY; 16];
+        let summary = inventory::scan(
+            device,
+            checkpoint,
+            Some(other),
+            inventory::Scratch {
+                nodes: &mut [inventory::Node::default(); 4],
+                jobs: &mut [inventory::DirectoryJob::default(); 2],
+                claims: &mut claims,
+                root: &mut [0; WIDTH],
+                leaf: &mut [0; WIDTH],
+                inode: &mut [0; WIDTH],
+            },
+            8,
+        )
+        .unwrap();
+        for extent in &claims[..summary.extent_count] {
+            for lba in extent.start..extent.end {
+                retained[lba as usize] = true;
+            }
+        }
+    }
+    (recovered, retained)
+}
+
+#[test]
+fn completed_native_mutations_recover_after_each_clean_restart() {
+    let active = native_workload_disk();
+    let mut disk = RestartDisk {
+        stable: active.sectors,
+        active,
+    };
+    let steps = [
+        (17, 5),
+        (5, 5),
+        (9, 5),
+        (19, 6),
+        (5, 3),
+        (23, 5),
+        (26, 4),
+        (4, 4),
+    ];
+    for (step, (root_lba, expected_writes)) in steps.into_iter().enumerate() {
+        let (before, retained) = validate_retained(&mut disk);
+        let durable_before = disk.stable;
+        let writes = disk.active.writes;
+        let flushes = disk.active.flushes;
+        {
+            let mut owner = mount(&mut disk);
+            assert_eq!(owner.checkpoint(), before.checkpoint);
+            owner.register(id(1), OWNER).unwrap();
+            match step {
+                0 => {
+                    create_name(&mut owner, 1, "work", Creation::File { mode: 0o640 }, &[])
+                        .unwrap();
+                }
+                1 | 3 => {
+                    let fd = owner
+                        .open(id(1), "work", Access::ReadWrite, Lookup::new().scratch())
+                        .unwrap();
+                    if step == 3 {
+                        owner
+                            .seek(id(1), fd, Seek::Absolute(509), Lookup::new().scratch())
+                            .unwrap();
+                    }
+                    let bytes = if step == 1 { b"HELLO" } else { b"RANGE" };
+                    assert_eq!(stream_write(&mut owner, id(1), fd, bytes, &[]), Ok(5));
+                    owner.close(id(1), fd).unwrap();
+                }
+                2 => {
+                    create_name(
+                        &mut owner,
+                        1,
+                        "folder",
+                        Creation::Directory { mode: 0o750 },
+                        &[],
+                    )
+                    .unwrap();
+                }
+                4 => {
+                    let fd = owner
+                        .open(id(1), "work", Access::ReadWrite, Lookup::new().scratch())
+                        .unwrap();
+                    owner
+                        .rename_open(
+                            id(1),
+                            fd,
+                            "renamed",
+                            &[],
+                            namespace_edit::Scratch {
+                                nodes: &mut [inventory::Node::default(); 4],
+                                jobs: &mut [inventory::DirectoryJob::default(); 2],
+                                current_claims: &mut [EMPTY; 16],
+                                previous_claims: &mut [EMPTY; 16],
+                                root: &mut [0; WIDTH],
+                                leaf: &mut [0; WIDTH],
+                                index: &mut [0; WIDTH],
+                                new_leaf: &mut [0; WIDTH],
+                                new_index: &mut [0; WIDTH],
+                                transfer: &mut [0; WIDTH],
+                            },
+                            8,
+                        )
+                        .unwrap();
+                    owner.close(id(1), fd).unwrap();
+                }
+                5 => {
+                    create_name(&mut owner, 1, "trash", Creation::File { mode: 0o640 }, &[])
+                        .unwrap();
+                }
+                6 => {
+                    remove_name(&mut owner, 1, "trash", Removal::Unlink, &[]).unwrap();
+                }
+                7 => {
+                    remove_name(&mut owner, 1, "folder", Removal::Rmdir, &[]).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(owner.checkpoint().generation, id(13 + step as u64));
+            assert_eq!(owner.checkpoint().root_lba, root_lba);
+        }
+        assert_eq!(disk.active.writes - writes, expected_writes);
+        assert_eq!(disk.active.flushes - flushes, 2);
+        assert_eq!(disk.active.sectors, disk.stable);
+        for (lba, &pinned) in retained.iter().enumerate() {
+            if pinned {
+                assert_eq!(
+                    disk.stable[lba], durable_before[lba],
+                    "retained LBA {lba} changed during step {step}"
+                );
+            }
+        }
+        let active_slot = usize::from(before.slot);
+        assert_eq!(disk.stable[active_slot], durable_before[active_slot]);
+        disk.restart();
+        let (after, _) = validate_retained(&mut disk);
+        assert_eq!(after.slot, 1 - before.slot);
+        assert_eq!(after.checkpoint.generation, id(13 + step as u64));
+        assert_eq!(after.checkpoint.root_lba, root_lba);
+        assert_eq!(after.other, Ok(before.checkpoint));
+
+        let writes_before_read = disk.active.writes;
+        let flushes_before_read = disk.active.flushes;
+        let mut owner = mount(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        let report = owner
+            .open(id(1), "report", Access::ReadOnly, Lookup::new().scratch())
+            .unwrap();
+        let mut report_bytes = [0; 600];
+        assert_eq!(read(&mut owner, 1, report, &mut report_bytes), Ok(600));
+        assert!(
+            report_bytes
+                .iter()
+                .enumerate()
+                .all(|(i, &byte)| byte == (i as u8).wrapping_mul(17).wrapping_add(0x42))
+        );
+        owner.close(id(1), report).unwrap();
+        let (visible, missing) = if step < 4 {
+            ("work", "renamed")
+        } else {
+            ("renamed", "work")
+        };
+        let fd = owner
+            .open(id(1), visible, Access::ReadOnly, Lookup::new().scratch())
+            .unwrap();
+        let mut observed = [0x23; 515];
+        let length = match step {
+            0 => 0,
+            1 | 2 => 5,
+            _ => 514,
+        };
+        assert_eq!(read(&mut owner, 1, fd, &mut observed), Ok(length));
+        if length >= 5 {
+            assert_eq!(&observed[..5], b"HELLO");
+        }
+        if length == 514 {
+            assert!(observed[5..509].iter().all(|&byte| byte == 0));
+            assert_eq!(&observed[509..514], b"RANGE");
+        }
+        assert!(observed[length..].iter().all(|&byte| byte == 0x23));
+        let mut eof = [0x23];
+        assert_eq!(read(&mut owner, 1, fd, &mut eof), Ok(0));
+        assert_eq!(eof, [0x23]);
+        owner.close(id(1), fd).unwrap();
+        assert_eq!(
+            owner.open(id(1), missing, Access::ReadOnly, Lookup::new().scratch()),
+            Err(Error::Lookup(volume_read::Error::Missing))
+        );
+        let folder_error = if (2..7).contains(&step) {
+            volume_read::Error::NotFile
+        } else {
+            volume_read::Error::Missing
+        };
+        assert_eq!(
+            owner.open(id(1), "folder", Access::ReadOnly, Lookup::new().scratch()),
+            Err(Error::Lookup(folder_error))
+        );
+        if step == 5 {
+            let trash = owner
+                .open(id(1), "trash", Access::ReadOnly, Lookup::new().scratch())
+                .unwrap();
+            assert_eq!(read(&mut owner, 1, trash, &mut eof), Ok(0));
+            owner.close(id(1), trash).unwrap();
+        } else {
+            assert_eq!(
+                owner.open(id(1), "trash", Access::ReadOnly, Lookup::new().scratch()),
+                Err(Error::Lookup(volume_read::Error::Missing))
+            );
+        }
+        assert_eq!(owner.device.active.writes, writes_before_read);
+        assert_eq!(owner.device.active.flushes, flushes_before_read);
+    }
+    assert_eq!((disk.active.writes, disk.active.flushes), (37, 16));
 }
