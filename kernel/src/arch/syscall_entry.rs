@@ -17,7 +17,6 @@ pub(super) const RSP0: usize = offset_of!(EntryScratch, rsp0);
 pub(super) const SUPERVISOR_SP: usize = offset_of!(EntryScratch, supervisor_sp);
 #[cfg(feature = "vm-test")]
 pub(super) const SUPERVISOR_ROOT: usize = offset_of!(EntryScratch, supervisor_root);
-#[cfg(feature = "vm-test")]
 pub(super) const SELF_POINTER: usize = offset_of!(EntryScratch, self_pointer);
 
 const _: () = {
