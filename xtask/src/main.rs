@@ -140,6 +140,7 @@ fn dispatch() -> Result {
             vm::production::apic_refusal()?;
             vm::production::supervision()?;
             vm::production::native_sleep()?;
+            vm::production::native_sleep_cancel()?;
             vm::test_lifecycle()?;
             vm::test_wait()?;
             vm::test_console_read()?;

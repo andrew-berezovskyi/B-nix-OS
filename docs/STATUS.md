@@ -10,6 +10,8 @@ The resumed storage classification distinguishes recovery-required media from un
 
 The resumed scheduler slice adds native ABI 16 for bounded actual BSP scheduler ticks with exact generation-owned deadline waits. Independent ordinary private qemu64/max guests verify peer progress, true idle, invalid and legacy call refusal and complete retirement with three matching wakes. The existing VM-only call 2 remains unsupported in ordinary images. Production multicore acceptance remains open.
 
+The separate ordinary cancellation fixture verifies actual pending deadline cancellation when init terminates before reaping its child. Both CPU models show drained owners, no remaining roots or deadlines, retired init credentials, restored frames and heap, and the existing expected terminal init error. The positive sleep pair also passes; the normal image excludes the private fixtures and trace.
+
 The writable mount additionally latches terminal metadata and data transport failures after checkpoint preflight while preserving typed errors and handle retirement. Independent portable tests cover short transfers, backend errors and retryable ordinary refusals. Broader device ownership and native large namespace acceptance remain open.
 
 The separate ordinary read-only inventory profile validates both complete retained trees with 1,000 files and 41 directories on the same disposable 2 MiB image. Actual Ring 3 reads, independent cursors, permission and immutable-operation refusals, exact owner retirement and whole-image equality pass on both CPU models, including separately refused alias and writable device cases. Large ordinary mutable operations and general ownership remain open.
