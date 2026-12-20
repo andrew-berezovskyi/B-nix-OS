@@ -151,6 +151,34 @@ impl<const N: usize> ProcessTable<N> {
         })
     }
 
+    /// Retire the initial supervisor after its actual execution and resource
+    /// ownership end. Keep the reserved identity as a terminal sentinel so
+    /// it cannot authenticate an operation, admit a child or reap afterward.
+    /// The caller must end dispatch and reclaim any remaining children if
+    /// the supervisor terminated before its final reap.
+    pub fn retire_init(&mut self, outcome: ExitStatus) -> Result<(), Error> {
+        let index = self.index(INIT)?;
+        let init = self.slots[index].unwrap();
+        if init.outcome.is_some() {
+            return Err(Error::AlreadyExited);
+        }
+        self.slots[index] = Some(Process {
+            outcome: Some(outcome),
+            ..init
+        });
+        Ok(())
+    }
+
+    /// A clean native shutdown has a terminal supervisor and no remaining
+    /// child records, including unreaped zombies. An early supervisor exit
+    /// cannot satisfy this condition merely by retiring its own record.
+    pub fn shutdown_complete(&self) -> bool {
+        let Some(Some(init)) = self.slots.first() else {
+            return false;
+        };
+        init.id == INIT && init.outcome.is_some() && self.slots[1..].iter().all(Option::is_none)
+    }
+
     /// Return `None` for a live child. Consume a terminal outcome at most
     /// once, freeing a slot while retaining monotonic process identities.
     pub fn reap(&mut self, parent: Pid, child: Pid) -> Result<Option<ExitStatus>, Error> {
