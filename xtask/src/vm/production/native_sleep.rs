@@ -107,8 +107,9 @@ fn verdict(log: &str, expect_smap: bool) -> Result {
             let [pid, at] = fields(rest, ["pid", "at"])?;
             wakes.push((position, pid, at));
         } else if let Some(rest) = line.strip_prefix("BNIX_BOOT_SLEEP ") {
-            let [parked, woke, idle_ticks] = fields(rest, ["parked", "woke", "idle_ticks"])?;
-            summaries.push((position, parked, woke, idle_ticks));
+            let [parked, woke, cancelled, idle_ticks] =
+                fields(rest, ["parked", "woke", "cancelled", "idle_ticks"])?;
+            summaries.push((position, parked, woke, cancelled, idle_ticks));
         }
     }
     let [init_park, long_park, short_park] = [
@@ -129,7 +130,7 @@ fn verdict(log: &str, expect_smap: bool) -> Result {
     else {
         return Err("expected exactly three genuine sleep wakes".into());
     };
-    let [(summary_pos, parked, woke, idle_ticks)] = summaries.as_slice() else {
+    let [(summary_pos, parked, woke, cancelled, idle_ticks)] = summaries.as_slice() else {
         return Err("missing unique sleep aggregate".into());
     };
     let invalid = unique_line(log, INVALID)?;
@@ -157,7 +158,7 @@ fn verdict(log: &str, expect_smap: bool) -> Result {
         || *init_wake < init_park.3
         || *long_wake < long_park.3
         || *short_wake < short_park.3
-        || (*parked, *woke) != (3, 3)
+        || (*parked, *woke, *cancelled) != (3, 3, 0)
         || *idle_ticks == 0
         || schedulers.next().is_some()
         || init_started >= init_park.0
@@ -214,7 +215,7 @@ mod tests {
             "BNIX_BOOT_SLEEP_WAKE pid=2 at=74\n",
             "native-sleep: one tick returned\n",
             "native-sleep: child reaped status=23\n",
-            "BNIX_BOOT_SLEEP parked=3 woke=3 idle_ticks=30\n",
+            "BNIX_BOOT_SLEEP parked=3 woke=3 cancelled=0 idle_ticks=30\n",
             "BNIX_BOOT_HEAP_OWNER requested=8896 reserved=16384 live_before=0 live_held=16384 live_after=0 free_before=262144 free_after=262144 allocations_before=0 allocations_after=0 stable=1\n",
             "BNIX_BOOT_LIFECYCLE spawned=1 reaped=1\n",
             "BNIX_BOOT_WAIT parked=1\n",
@@ -230,6 +231,7 @@ mod tests {
             (PEER, "peer missing"),
             ("idle_ticks=30", "idle_ticks=0"),
             ("woke=3", "woke=2"),
+            ("cancelled=0", "cancelled=1"),
             ("reaped=1", "reaped=0"),
             ("frames=restored", "frames=lost"),
         ] {
