@@ -137,12 +137,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
     }
 
     pub(crate) fn register(&mut self, id: ThreadId, affinity: u64, cpu: Cpu) -> Result<(), Error> {
-        self.require_cpu(cpu)?;
-        Self::require_affinity_mask(affinity)?;
-        Self::require_affinity(affinity, cpu)?;
-        let index = self.vacant_admission_slot(id)?;
-        self.require_eligible(cpu)?;
-        self.require_room(cpu)?;
+        let index = self.registration_slot(id, affinity, cpu)?;
         let order = self.stamp()?;
         self.entries[index] = Some(Thread {
             id,
@@ -152,6 +147,35 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         self.ready[cpu]
             .enqueue(id)
             .expect("registered task owns one ready slot");
+        Ok(())
+    }
+
+    fn registration_slot(&self, id: ThreadId, affinity: u64, cpu: Cpu) -> Result<usize, Error> {
+        self.require_cpu(cpu)?;
+        Self::require_affinity_mask(affinity)?;
+        Self::require_affinity(affinity, cpu)?;
+        let index = self.vacant_admission_slot(id)?;
+        self.require_eligible(cpu)?;
+        self.require_room(cpu)?;
+        Ok(index)
+    }
+
+    /// Preflight the ordinary parent-first ready return and new child
+    /// admission under the same exclusive owner. The active parent already
+    /// reserves its continuation slot. Both publications need a fresh stamp.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn validate_child_after_return(
+        &self,
+        cpu: Cpu,
+        run: &Run,
+        child: ThreadId,
+        affinity: u64,
+    ) -> Result<(), Error> {
+        self.running_index(cpu, run)?;
+        self.registration_slot(child, affinity, cpu)?;
+        self.generation
+            .checked_add(2)
+            .ok_or(Error::GenerationExhausted)?;
         Ok(())
     }
 

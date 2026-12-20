@@ -736,3 +736,115 @@ fn logical_drain_is_terminal_and_preserves_exact_single_cpu_teardown() {
     assert_eq!(table.generation, u64::MAX);
     assert_eq!(table.admission[0], Admission::Drained);
 }
+
+#[test]
+fn child_preflight_preserves_the_actual_parent_first_fifo_and_generation() {
+    let mut table = Owners::<4, 1, 2>::new().unwrap();
+    table.register(id(1), 1, 0).unwrap();
+    let parent = table.dispatch(0).unwrap().unwrap();
+    let stamp = table.generation;
+    assert_eq!(
+        table.validate_child_after_return(0, &parent, id(2), 1),
+        Ok(())
+    );
+    assert_eq!(
+        table.validate_child_after_return(0, &parent, id(2), 1),
+        Ok(())
+    );
+    assert_eq!(table.generation, stamp);
+    assert_eq!(table.find(id(2)), Err(Error::UnknownThread));
+    table.finish(0, &parent, Disposition::Ready).unwrap();
+    table.register_balanced(id(2), 1).unwrap();
+    assert_eq!(table.generation, stamp + 2);
+    let resumed = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(resumed.thread(), id(1));
+    let stamp = table.generation;
+    assert_eq!(
+        table.validate_child_after_return(0, &parent, id(3), 1),
+        Err(Error::StaleGrant)
+    );
+    assert_eq!(table.generation, stamp);
+    table.finish(0, &resumed, Disposition::Retired).unwrap();
+    let child = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(child.thread(), id(2));
+    table.finish(0, &child, Disposition::Retired).unwrap();
+    assert!(table.is_drained());
+}
+
+#[test]
+fn child_preflight_rejects_capacity_affinity_and_wrong_owner_without_mutation() {
+    let mut table = Owners::<4, 2, 2>::new().unwrap();
+    table.register(id(1), 3, 0).unwrap();
+    table.register(id(2), 3, 0).unwrap();
+    table.register(id(3), 3, 1).unwrap();
+    let parent = table.dispatch(0).unwrap().unwrap();
+    let stamp = table.generation;
+    assert_eq!(
+        table.validate_child_after_return(1, &parent, id(4), 3),
+        Err(Error::NotOwner)
+    );
+    assert_eq!(
+        table.validate_child_after_return(0, &parent, id(2), 1),
+        Err(Error::Duplicate)
+    );
+    assert_eq!(
+        table.validate_child_after_return(0, &parent, id(4), 0),
+        Err(Error::InvalidAffinity)
+    );
+    assert_eq!(
+        table.validate_child_after_return(0, &parent, id(4), 2),
+        Err(Error::ForbiddenCpu)
+    );
+    assert_eq!(
+        table.validate_child_after_return(0, &parent, id(4), 3),
+        Err(Error::QueueFull)
+    );
+    assert_eq!(table.generation, stamp);
+    assert_eq!(table.find(id(4)), Err(Error::UnknownThread));
+    table.finish(0, &parent, Disposition::Ready).unwrap();
+    for (cpu, expected) in [(0, &[2, 1][..]), (1, &[3][..])] {
+        for &thread in expected {
+            let run = table.dispatch(cpu).unwrap().unwrap();
+            assert_eq!(run.thread(), id(thread));
+            table.finish(cpu, &run, Disposition::Retired).unwrap();
+        }
+    }
+    assert!(table.is_drained());
+}
+
+#[test]
+fn child_preflight_requires_both_publication_stamps_without_wrapping() {
+    let mut exhausted = Owners::<2, 1, 2>::new().unwrap();
+    exhausted.register(id(1), 1, 0).unwrap();
+    let parent = exhausted.dispatch(0).unwrap().unwrap();
+    exhausted.generation = u64::MAX - 1;
+    assert_eq!(
+        exhausted.validate_child_after_return(0, &parent, id(2), 1),
+        Err(Error::GenerationExhausted)
+    );
+    assert_eq!(exhausted.generation, u64::MAX - 1);
+    assert_eq!(exhausted.find(id(2)), Err(Error::UnknownThread));
+    // Returning the only current continuation uses its own remaining stamp.
+    exhausted.finish(0, &parent, Disposition::Ready).unwrap();
+    assert_eq!(exhausted.generation, u64::MAX);
+    exhausted.revoke_inactive(0).unwrap();
+    assert!(exhausted.is_drained());
+
+    let mut exact = Owners::<2, 1, 2>::new().unwrap();
+    exact.register(id(1), 1, 0).unwrap();
+    let parent = exact.dispatch(0).unwrap().unwrap();
+    exact.generation = u64::MAX - 2;
+    assert_eq!(
+        exact.validate_child_after_return(0, &parent, id(2), 1),
+        Ok(())
+    );
+    assert_eq!(exact.generation, u64::MAX - 2);
+    exact.finish(0, &parent, Disposition::Ready).unwrap();
+    exact.register_balanced(id(2), 1).unwrap();
+    assert_eq!(exact.generation, u64::MAX);
+    assert_eq!(exact.ready[0].len, 2);
+    assert_eq!(exact.ready[0].slots[exact.ready[0].index(0)], Some(id(1)));
+    assert_eq!(exact.ready[0].slots[exact.ready[0].index(1)], Some(id(2)));
+    exact.revoke_inactive(0).unwrap();
+    assert!(exact.is_drained());
+}

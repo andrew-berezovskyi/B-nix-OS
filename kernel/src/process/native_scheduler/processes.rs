@@ -61,6 +61,28 @@ pub(in crate::process) use crate::process::ipc_slot::{
 #[cfg(not(feature = "vm-test"))]
 use root_ledger::RootLedger;
 
+#[cfg(not(feature = "vm-test"))]
+enum SpawnAdmissionError {
+    Lifecycle(LifecycleError),
+    Owner(OwnershipError),
+}
+
+#[cfg(not(feature = "vm-test"))]
+impl SpawnAdmissionError {
+    fn result(self) -> i64 {
+        match self {
+            Self::Lifecycle(LifecycleError::Full | LifecycleError::IdExhausted)
+            | Self::Owner(
+                OwnershipError::TableFull
+                | OwnershipError::QueueFull
+                | OwnershipError::GenerationExhausted,
+            ) => -11, // EAGAIN
+            Self::Lifecycle(error) => panic!("active parent disappeared during spawn: {error:?}"),
+            Self::Owner(error) => panic!("active parent lost ready admission: {error:?}"),
+        }
+    }
+}
+
 struct Live<'kernel> {
     id: Pid,
     task: Task<'kernel>,
@@ -421,7 +443,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             Ok(Slice::Blocked(Blocking::Spawn(path))) => {
                 let result = match images {
                     Some((tables, archive)) => {
-                        self.spawn_from_archive(id, tables, archive, &path, frames)
+                        self.spawn_from_archive(&run, tables, archive, &path, frames)
                     }
                     None => super::super::NOT_IMPLEMENTED,
                 };
@@ -503,9 +525,21 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         }
     }
 
+    #[cfg(not(feature = "vm-test"))]
+    fn preflight_child(&self, run: &Run) -> Result<Pid, SpawnAdmissionError> {
+        let child = self
+            .identities
+            .preflight_spawn(run.thread())
+            .map_err(SpawnAdmissionError::Lifecycle)?;
+        self.owners
+            .validate_child_after_return(BSP_QUEUE, run, child, BSP_AFFINITY)
+            .map_err(SpawnAdmissionError::Owner)?;
+        Ok(child)
+    }
+
     fn spawn_from_archive(
         &mut self,
-        parent: Pid,
+        run: &Run,
         tables: &'kernel crate::memory::paging::Tables,
         archive: &bnix_initramfs::Archive<'_>,
         request: &crate::process::spawn_input::SpawnInput,
@@ -513,6 +547,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     ) -> i64 {
         use crate::process::{BAD_ARGUMENT, elf};
 
+        let parent = run.thread();
         let pathname = request.path();
         // The initial production image exposes a single boot supervisor
         // capability. Fixture profiles exercise general bounded admission.
@@ -530,6 +565,11 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         if interactive && self.console.has_owner() {
             return -16; // EBUSY
         }
+        #[cfg(not(feature = "vm-test"))]
+        let predicted = match self.preflight_child(run) {
+            Ok(child) => child,
+            Err(error) => return error.result(),
+        };
         let task = match elf::load(tables, frames, image, arguments.as_slice(), &[]) {
             Ok(loaded) => loaded.into_native_task(),
             Err(elf::LoadError::Format(_)) => return -8, // ENOEXEC
@@ -537,14 +577,30 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             Err(elf::LoadError::Memory(Error::OutOfFrames)) => return -12, // ENOMEM
             Err(elf::LoadError::Memory(other)) => panic!("archive spawn memory: {other:?}"),
         };
-        // Allocation publishes no PID. A full table rejects registration and
-        // spawn destroys every provisional mapping before returning EAGAIN.
+        // Allocation publishes no PID. Recheck the exact admission before
+        // publishing the child; any late refusal must retire the loaded root.
+        #[cfg(not(feature = "vm-test"))]
+        match self.preflight_child(run) {
+            Ok(child) if child == predicted => {}
+            Ok(_) => {
+                task.retire(frames);
+                panic!("native child identity changed during exclusive admission");
+            }
+            Err(error) => {
+                task.retire(frames);
+                return error.result();
+            }
+        }
+        // Registration remains canonical and rejects a failed admission by
+        // destroying all provisional mappings.
         #[cfg(not(feature = "vm-test"))]
         let credentials = Some(BOOT_SHELL_CREDENTIALS);
         #[cfg(feature = "vm-test")]
         let credentials = None;
         match self.register(parent, task, frames, credentials) {
             Ok(pid) => {
+                #[cfg(not(feature = "vm-test"))]
+                assert_eq!(pid, predicted, "preflighted native child identity");
                 #[cfg(not(feature = "vm-test"))]
                 if interactive {
                     self.console.grant(pid);
