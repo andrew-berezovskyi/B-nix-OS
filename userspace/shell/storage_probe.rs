@@ -4,6 +4,7 @@ use bnix_abi::{FIRST_FILE_DESCRIPTOR, file_access, file_create, file_remove, sys
 use bnix_runtime::{WriteError, exit, write_console};
 use core::arch::asm;
 
+mod fixed_range;
 mod full_volume;
 
 const REPORT: &str = "/mnt/rootfs/report";
@@ -820,6 +821,23 @@ pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
                 exit(1);
             }
             write_console(b"storage-inventory-ro-ok\n")?;
+            Ok(Some(0))
+        }
+        b"rw-nested-fixed-range" | b"rw-nested-fixed-range-refused" => {
+            let writable = line == b"rw-nested-fixed-range";
+            if !(if writable {
+                fixed_range::exercise()
+            } else {
+                fixed_range::exercise_refusal()
+            }) {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(if writable {
+                b"storage-rw-nested-fixed-range-ok\n"
+            } else {
+                b"storage-rw-nested-fixed-range-refused-ok\n"
+            })?;
             Ok(Some(0))
         }
         b"rw-nested-dir" | b"rw-nested-dir-refused" => {

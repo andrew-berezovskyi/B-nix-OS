@@ -858,7 +858,7 @@ fn stock_shell_refusal() -> Result {
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();
     const UNKNOWN: &str = "shell: unknown command";
-    const INPUT: [(&str, &[u8]); 36] = [
+    const INPUT: [(&str, &[u8]); 38] = [
         COMMANDS[0],
         COMMANDS[1],
         COMMANDS[2],
@@ -885,6 +885,8 @@ fn stock_shell_refusal() -> Result {
         (UNKNOWN, b"rw-nested-refused\r"),
         (UNKNOWN, b"rw-nested-create\r"),
         (UNKNOWN, b"rw-nested-create-refused\r"),
+        (UNKNOWN, b"rw-nested-fixed-range\r"),
+        (UNKNOWN, b"rw-nested-fixed-range-refused\r"),
         (UNKNOWN, b"rw-nested-general\r"),
         (UNKNOWN, b"rw-nested-general-refused\r"),
         (UNKNOWN, b"inventory-ro\r"),
@@ -936,6 +938,8 @@ fn stock_shell_refusal() -> Result {
                     || log.contains("storage-rw-nested-refused-ok")
                     || log.contains("storage-rw-nested-create-ok")
                     || log.contains("storage-rw-nested-create-refused-ok")
+                    || log.contains("storage-rw-nested-fixed-range-ok")
+                    || log.contains("storage-rw-nested-fixed-range-refused-ok")
                     || log.contains("storage-rw-nested-general-ok")
                     || log.contains("storage-rw-nested-general-refused-ok")
                     || log.contains("storage-inventory-ro-ok")
@@ -1045,6 +1049,9 @@ const NATIVE_REFUSED: &str = "BNIX_STORAGE_NATIVE_SERVICE outcome=refused reason
 const NESTED_PUBLISHED: &str = "BNIX_STORAGE_NESTED_SERVICE outcome=ready bdf=01:00.0 initial_generation=12 generation=13 slot=0 previous_generation=12 root_lba=19 directories=3 files=2 file_bytes=605 commits=1 writes=6 flushes=2 readonly=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
 const NESTED_REOPENED: &str = "BNIX_STORAGE_SERVICE outcome=nested-reopened bdf=01:00.0 generation=13 slot=0 previous_generation=12 root_lba=19 directories=3 files=2 file_bytes=605 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
 const NESTED_REFUSED: &str = "BNIX_STORAGE_NESTED_SERVICE outcome=refused reason=readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+const NESTED_FIXED_RANGE_PUBLISHED: &str = "BNIX_STORAGE_NESTED_FIXED_RANGE_SERVICE outcome=ready bdf=01:00.0 initial_generation=12 generation=13 slot=0 previous_generation=12 root_lba=18 directories=3 files=2 file_bytes=605 commits=1 writes=5 flushes=2 readonly=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+const NESTED_FIXED_RANGE_REOPENED: &str = "BNIX_STORAGE_SERVICE outcome=nested-fixed-range-reopened bdf=01:00.0 generation=13 slot=0 previous_generation=12 root_lba=18 directories=3 files=2 file_bytes=605 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+const NESTED_FIXED_RANGE_REFUSED: &str = "BNIX_STORAGE_NESTED_FIXED_RANGE_SERVICE outcome=refused reason=readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
 const NESTED_CREATE_PUBLISHED: &str = "BNIX_STORAGE_NESTED_CREATE_SERVICE outcome=ready bdf=01:00.0 initial_generation=12 generation=13 slot=0 previous_generation=12 root_lba=19 directories=3 files=3 file_bytes=605 commits=1 writes=6 flushes=2 readonly=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
 const NESTED_CREATE_REOPENED: &str = "BNIX_STORAGE_SERVICE outcome=nested-create-reopened bdf=01:00.0 generation=13 slot=0 previous_generation=12 root_lba=19 directories=3 files=3 file_bytes=605 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
 const NESTED_CREATE_REFUSED: &str = "BNIX_STORAGE_NESTED_CREATE_SERVICE outcome=refused reason=readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
@@ -1133,6 +1140,15 @@ const NESTED_MUTATION: NamespaceMutation = NamespaceMutation {
     refused: NESTED_REFUSED,
     owner: "BNIX_STORAGE_NATIVE_WRITE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=3 persistent_read_bytes=23 persistent_written_bytes=6 retired_open=0 descriptors=0",
 };
+const NESTED_FIXED_RANGE_MUTATION: NamespaceMutation = NamespaceMutation {
+    name: "nested-fixed-range",
+    command: b"rw-nested-fixed-range\r",
+    success: "storage-rw-nested-fixed-range-ok",
+    prefix: "BNIX_STORAGE_NESTED_FIXED_RANGE_SERVICE ",
+    published: NESTED_FIXED_RANGE_PUBLISHED,
+    refused: NESTED_FIXED_RANGE_REFUSED,
+    owner: "BNIX_STORAGE_NATIVE_WRITE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=3 persistent_read_bytes=22 persistent_written_bytes=5 retired_open=0 descriptors=0",
+};
 const NESTED_CREATE_MUTATION: NamespaceMutation = NamespaceMutation {
     name: "nested-create",
     command: b"rw-nested-create\r",
@@ -1181,6 +1197,7 @@ enum ReportReopen {
     Native,
     Nested,
     NestedCreate,
+    NestedFixedRange,
     NestedGeneral,
     NestedGeneralRename,
     NestedDirectory,
@@ -1446,6 +1463,21 @@ pub(crate) fn storage_native_nested_directory_service() -> Result {
     )
 }
 
+/// Publish one bounded fixed-range COW update, preserve the original suffix and
+/// both predecessor trees, and require the independent whole-image oracle.
+pub(crate) fn storage_nested_fixed_range_service() -> Result {
+    use super::virtio_namespace::nested_service::{
+        FIXED_RANGE_PUBLISHED_SHA256, create_fixed_range_disk,
+    };
+    native_nested_cases(
+        "storage-native-nested-fixed-range",
+        &NESTED_FIXED_RANGE_MUTATION,
+        ReportReopen::NestedFixedRange,
+        create_fixed_range_disk,
+        FIXED_RANGE_PUBLISHED_SHA256,
+    )
+}
+
 fn native_nested_cases(
     directory: &str,
     mutation: &NamespaceMutation,
@@ -1454,31 +1486,34 @@ fn native_nested_cases(
     published: &str,
 ) -> Result {
     use super::virtio_namespace::nested_service::{
-        DIRECTORY_INITIAL_SHA256, GENERAL_INITIAL_SHA256,
+        DIRECTORY_INITIAL_SHA256, FIXED_RANGE_INITIAL_SHA256, GENERAL_INITIAL_SHA256,
     };
-    let directory_profile = matches!(kind, ReportReopen::NestedDirectory);
-    let initial = if directory_profile {
-        DIRECTORY_INITIAL_SHA256
-    } else {
-        GENERAL_INITIAL_SHA256
+    let (initial, commit_profile, reopen_profile) = match kind {
+        ReportReopen::NestedDirectory => (
+            DIRECTORY_INITIAL_SHA256,
+            Profile::StorageNativeNestedDirectoryService,
+            Profile::StorageNativeNestedDirectoryReopenService,
+        ),
+        ReportReopen::NestedFixedRange => (
+            FIXED_RANGE_INITIAL_SHA256,
+            Profile::StorageNestedFixedRangeService,
+            Profile::StorageNestedFixedRangeReopenService,
+        ),
+        _ => (
+            GENERAL_INITIAL_SHA256,
+            Profile::StorageNativeNestedService,
+            Profile::StorageNativeNestedReopenService,
+        ),
     };
     let output = std::path::PathBuf::from("target/bnix").join(directory);
     let commit = private_shell_image(
-        if directory_profile {
-            Profile::StorageNativeNestedDirectoryService
-        } else {
-            Profile::StorageNativeNestedService
-        },
+        commit_profile,
         &output.join("commit"),
         "storage-probe",
         true,
     )?;
     let reopen = private_shell_image(
-        if directory_profile {
-            Profile::StorageNativeNestedDirectoryReopenService
-        } else {
-            Profile::StorageNativeNestedReopenService
-        },
+        reopen_profile,
         &output.join("reopen"),
         "storage-probe",
         true,
@@ -2004,6 +2039,13 @@ fn native_report_reopen(
             NESTED_CREATE_REOPENED,
             "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=3 persistent_read_bytes=605 retired_open=0 descriptors=0",
         ),
+        ReportReopen::NestedFixedRange => (
+            "nested-fixed-range",
+            b"rw-nested-fixed-range-refused\r".as_slice(),
+            "storage-rw-nested-fixed-range-refused-ok",
+            NESTED_FIXED_RANGE_REOPENED,
+            "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=3 persistent_read_bytes=1205 retired_open=0 descriptors=0",
+        ),
         ReportReopen::NestedGeneral => (
             "nested-general",
             b"rw-nested-general-refused\r".as_slice(),
@@ -2032,6 +2074,9 @@ fn native_report_reopen(
     if matches!(kind, ReportReopen::Nested | ReportReopen::NestedGeneral) {
         expected[510..516].copy_from_slice(b"nested");
     }
+    if matches!(kind, ReportReopen::NestedFixedRange) {
+        expected[75..80].copy_from_slice(b"RANGE");
+    }
     let cat = if matches!(kind, ReportReopen::NestedGeneralRename) {
         b"cat /mnt/rootfs/docs/notes/renamed\r".as_slice()
     } else if matches!(
@@ -2040,6 +2085,7 @@ fn native_report_reopen(
             | ReportReopen::NestedCreate
             | ReportReopen::NestedGeneral
             | ReportReopen::NestedDirectory
+            | ReportReopen::NestedFixedRange
     ) {
         b"cat /mnt/rootfs/docs/notes/report\r".as_slice()
     } else {
