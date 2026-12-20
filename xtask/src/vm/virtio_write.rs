@@ -35,7 +35,19 @@ impl Disk {
         original: &[u8],
         committed: Vec<u8>,
     ) -> Result<Self> {
-        if original.len() != DISK_SECTORS * SECTOR || original.len() != committed.len() {
+        Self::create_with_geometry(output, original, committed, DISK_SECTORS)
+    }
+
+    pub(super) fn create_with_geometry(
+        output: &Path,
+        original: &[u8],
+        committed: Vec<u8>,
+        sectors: usize,
+    ) -> Result<Self> {
+        if !matches!(sectors, DISK_SECTORS | 143_360)
+            || sectors.checked_mul(SECTOR) != Some(original.len())
+            || original.len() != committed.len()
+        {
             return Err("invalid disposable write fixture geometry".into());
         }
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
