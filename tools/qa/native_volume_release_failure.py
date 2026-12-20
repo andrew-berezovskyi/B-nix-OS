@@ -8,6 +8,8 @@ import argparse
 import errno
 import hashlib
 import json
+import os
+import stat
 import re
 import shutil
 import subprocess
@@ -47,6 +49,41 @@ def file_digest(path):
     require(path.is_file() and not path.is_symlink(), f"expected regular file {path}")
     with path.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def select_initial(directory):
+    """Select one verified pristine image from the standard generated output."""
+    metadata = directory.lstat()
+    require(stat.S_ISDIR(metadata.st_mode), "initial fixture output must be a real directory")
+    candidates = []
+    # The ordinary suite creates four disk-* directories. Permit a bounded
+    # number of retained local runs. Reject unsafe candidates before reading.
+    with os.scandir(directory) as entries:
+        for index, entry in enumerate(entries):
+            require(index < 512, "initial fixture output exceeds directory entry budget")
+            if not entry.name.startswith("disk-"):
+                continue
+            require(len(candidates) < 32, "initial fixture output exceeds disk candidate budget")
+            require(entry.is_dir(follow_symlinks=False), "initial fixture candidate must be a real directory")
+            raw = Path(entry.path) / "write-probe.raw"
+            info = raw.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_size == 4096 * SECTOR,
+                    f"unexpected regular-file candidate geometry: {raw}")
+            candidates.append(raw)
+    selected = None
+    pristine = None
+    matches = 0
+    for raw in sorted(candidates):
+        data = load_initial(raw)
+        require(len(data) == 4096 * SECTOR, "candidate geometry changed while selecting")
+        if digest(data) == ORIGINAL_SHA:
+            if pristine is not None:
+                require(data == pristine, "matching candidate bytes disagree")
+            else:
+                selected, pristine = raw, data
+            matches += 1
+    require(matches > 0, "no exact original tag0x38 raw image in fixture output")
+    return selected, pristine, len(candidates), matches
 
 
 def lines(raw):
@@ -306,7 +343,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write-iso", required=True, type=Path)
     parser.add_argument("--read-iso", required=True, type=Path)
-    parser.add_argument("--initial", required=True, type=Path)
+    initial = parser.add_mutually_exclusive_group(required=True)
+    initial.add_argument("--initial", type=Path, help="exact known original disposable raw file")
+    initial.add_argument("--initial-dir", type=Path, help="scan bounded generated storage-write-service fixture directories")
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--ovmf", type=Path, default=Path("/usr/share/OVMF"))
     parser.add_argument("--cpu", choices=("qemu64", "max"), action="append")
@@ -318,7 +357,10 @@ def main():
         require(len(str(args.run_dir).encode()) < 65, "use a short private Linux evidence path for UNIX sockets")
         for path in (args.write_iso, args.read_iso, args.ovmf, args.run_dir):
             require("," not in str(path) and "\n" not in str(path), "unsupported QEMU path characters")
-        source = load_initial(args.initial)
+        if args.initial_dir is not None:
+            selected, source, candidates, matches = select_initial(args.initial_dir)
+        else:
+            selected, source, candidates, matches = args.initial, load_initial(args.initial), 1, 1
         require(len(source) == 4096 * SECTOR and digest(source) == ORIGINAL_SHA,
                 "initial ordinary tag0x38 fixture identity differs")
         images = {args.write_iso: file_digest(args.write_iso), args.read_iso: file_digest(args.read_iso)}
@@ -328,6 +370,8 @@ def main():
             output.write(source)
         with (args.run_dir / "inputs.json").open("x") as output:
             json.dump({"initial_sha256": ORIGINAL_SHA,
+                       "initial_selected_path": str(selected), "initial_candidates": candidates,
+                       "initial_matching_candidates": matches,
                        "iso_sha256": {str(path): value for path, value in images.items()}}, output, indent=2)
             output.write("\n")
         for cpu in args.cpu or ("qemu64", "max"):
@@ -335,7 +379,8 @@ def main():
             launch(args, args.run_dir / f"{cpu}-reopen", durable, args.read_iso, cpu, True)
             print(f"PASS {cpu} explicit FLUSH EIO, poisoned retirement and immutable fresh reopen", flush=True)
         require(all(file_digest(path) == value for path, value in images.items())
-                and digest(load_initial(pristine)) == ORIGINAL_SHA,
+                and digest(load_initial(pristine)) == ORIGINAL_SHA
+                and digest(load_initial(selected)) == ORIGINAL_SHA,
                 "source ISO or pristine raw fixture changed")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"native-volume-release-failure: {error}", file=sys.stderr)
