@@ -211,6 +211,50 @@ class DurabilityTest(unittest.TestCase):
 
 
 class OrdinaryReleaseVerdictTest(unittest.TestCase):
+    def test_bounded_exact_initial_fixture_selection(self):
+        import hashlib
+        from unittest.mock import patch
+        import native_volume_release_failure as replay
+
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            data = bytes([0xa5]) * (4096 * SECTOR)
+            other = bytes([0x5a]) * len(data)
+            with patch.object(replay, "ORIGINAL_SHA", hashlib.sha256(data).hexdigest()):
+                for label, contents in (("disk-z", data), ("disk-a", data), ("disk-b", other)):
+                    child = root / label
+                    child.mkdir()
+                    (child / "write-probe.raw").write_bytes(contents)
+                selected, observed, candidates, matches = replay.select_initial(root)
+                self.assertEqual((selected.parent.name, observed, candidates, matches),
+                                 ("disk-a", data, 3, 2))
+                self.assertEqual((root / "disk-b/write-probe.raw").read_bytes(), other)
+                (root / "disk-link").symlink_to(root / "disk-a", target_is_directory=True)
+                with self.assertRaises(ValueError):
+                    replay.select_initial(root)
+                (root / "disk-link").unlink()
+                (root / "disk-b/write-probe.raw").write_bytes(b"truncated")
+                with self.assertRaises(ValueError):
+                    replay.select_initial(root)
+                (root / "disk-b/write-probe.raw").write_bytes(other)
+                (root / "disk-a/write-probe.raw").unlink()
+                (root / "disk-a/write-probe.raw").symlink_to(root / "disk-z/write-probe.raw")
+                with self.assertRaises(ValueError):
+                    replay.select_initial(root)
+                (root / "disk-a/write-probe.raw").unlink()
+                (root / "disk-a/write-probe.raw").write_bytes(other)
+                (root / "disk-z/write-probe.raw").write_bytes(other)
+                with self.assertRaises(ValueError):
+                    replay.select_initial(root)
+                (root / "disk-a/write-probe.raw").write_bytes(data)
+                for index in range(30):
+                    child = root / f"disk-extra-{index}"
+                    child.mkdir()
+                    with (child / "write-probe.raw").open("xb") as output:
+                        output.truncate(len(data))
+                with self.assertRaises(ValueError):
+                    replay.select_initial(root)
+
     def test_explicit_error_guest_requires_request_error_and_exact_teardown(self):
         from native_volume_release_failure import (
             check_failure, FAILED, INIT_RETIRED, PANIC_MESSAGE, PRIMARY, RELEASE,
