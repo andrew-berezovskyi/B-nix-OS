@@ -18,6 +18,8 @@ use crate::memory::paging::space::RootIdentity;
 #[cfg(not(feature = "vm-test"))]
 struct BoundContinuation {
     root: RootIdentity,
+    // Ordinary static ELF mappings are complete at task creation.
+    admitted_frames: usize,
     state: UserContinuation,
 }
 
@@ -35,6 +37,7 @@ impl<'kernel> Task<'kernel> {
         #[cfg(not(feature = "vm-test"))]
         let continuation = BoundContinuation {
             root: space.identity(),
+            admitted_frames: space.owned_frame_count(),
             state,
         };
         #[cfg(feature = "vm-test")]
@@ -80,6 +83,25 @@ impl<'kernel> Task<'kernel> {
         #[cfg(feature = "vm-test")]
         let continuation = &mut self.continuation;
         continuation.set_syscall_result(result);
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    pub(super) fn admitted_frames(&self) -> usize {
+        self.continuation.admitted_frames
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    pub(super) fn retire(self, frames: &mut impl FrameAccess) -> usize {
+        self.verify_continuation_root()
+            .expect("retire exact native root lifetime");
+        let count = self.admitted_frames();
+        assert_eq!(
+            self.space.owned_frame_count(),
+            count,
+            "static native frame reservation changed"
+        );
+        self.space.destroy(frames);
+        count
     }
 
     /// The current boot owner has one runnable task. Switch through real IRQ0

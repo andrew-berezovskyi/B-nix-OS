@@ -398,6 +398,11 @@ impl<'kernel> AddressSpace<'kernel> {
     }
 
     #[cfg(not(feature = "vm-test"))]
+    pub(crate) fn owned_frame_count(&self) -> usize {
+        self.owned_frames
+    }
+
+    #[cfg(not(feature = "vm-test"))]
     pub(crate) fn identity(&self) -> RootIdentity {
         self.root_lifetime.for_root(self.tables.root)
     }

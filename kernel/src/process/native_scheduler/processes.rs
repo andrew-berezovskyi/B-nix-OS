@@ -52,10 +52,14 @@ const TRACE_NATIVE_YIELD: bool = match option_env!("BNIX_NATIVE_YIELD_TRACE") {
 #[cfg(not(feature = "vm-test"))]
 mod console;
 mod ipc;
+#[cfg(not(feature = "vm-test"))]
+mod root_ledger;
 #[cfg(feature = "vm-test")]
 pub(in crate::process) use crate::process::ipc_slot::{
     IPC_ACCESS, IPC_BROKEN, IPC_FULL, IPC_SHORT,
 };
+#[cfg(not(feature = "vm-test"))]
+use root_ledger::RootLedger;
 
 struct Live<'kernel> {
     id: Pid,
@@ -71,6 +75,8 @@ pub(in crate::process) struct Processes<'kernel, const N: usize> {
     #[cfg(not(feature = "vm-test"))]
     console: console::Console,
     mailbox: Option<ipc::Mailbox>,
+    #[cfg(not(feature = "vm-test"))]
+    root_ledger: RootLedger,
     #[cfg(not(feature = "vm-test"))]
     spawned: u64,
     #[cfg(not(feature = "vm-test"))]
@@ -102,6 +108,10 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let mut live = [const { None }; N];
         let identities =
             ProcessTable::new(BOOT_INIT_CREDENTIALS).expect("scheduler capacity includes init");
+        #[cfg(not(feature = "vm-test"))]
+        let root_ledger = RootLedger::new()
+            .after_admission(init.admitted_frames())
+            .expect("initial native root reservation");
         live[0] = Some(Live {
             id: INIT,
             task: init,
@@ -123,6 +133,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             console: console::Console::default(),
             mailbox: None,
             #[cfg(not(feature = "vm-test"))]
+            root_ledger,
+            #[cfg(not(feature = "vm-test"))]
             spawned: 0,
             #[cfg(not(feature = "vm-test"))]
             reaped: 0,
@@ -140,7 +152,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     ) -> Result<alloc::vec::Vec<Self>, Error> {
         let mut owner = alloc::vec::Vec::new();
         if owner.try_reserve_exact(1).is_err() {
-            init.space.destroy(frames);
+            init.retire(frames);
             return Err(Error::Control(
                 "native scheduler owner heap allocation failed",
             ));
@@ -181,6 +193,14 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         frames: &mut impl FrameAccess,
         credentials: Option<Credentials>,
     ) -> Result<Pid, LifecycleError> {
+        #[cfg(not(feature = "vm-test"))]
+        let next_ledger = match self.root_ledger.after_admission(task.admitted_frames()) {
+            Ok(next) => next,
+            Err(error) => {
+                task.retire(frames);
+                panic!("native root reservation accounting: {error:?}");
+            }
+        };
         let admitted = match credentials {
             Some(assigned) => self.identities.spawn_with_credentials(parent, assigned),
             None => self.identities.spawn(parent),
@@ -188,7 +208,10 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let id = match admitted {
             Ok(id) => id,
             Err(error) => {
+                #[cfg(feature = "vm-test")]
                 task.space.destroy(frames);
+                #[cfg(not(feature = "vm-test"))]
+                task.retire(frames);
                 return Err(error);
             }
         };
@@ -201,6 +224,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         });
         #[cfg(not(feature = "vm-test"))]
         {
+            self.root_ledger = next_ledger;
             self.spawned += 1;
         }
         Ok(id)
@@ -432,7 +456,11 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 if let Some(service) = external {
                     service.retire(id)?;
                 }
-                self.live[index].take().unwrap().task.space.destroy(frames);
+                let task = self.live[index].take().unwrap().task;
+                #[cfg(feature = "vm-test")]
+                task.space.destroy(frames);
+                #[cfg(not(feature = "vm-test"))]
+                Self::retire_task(&mut self.root_ledger, task, frames);
                 let notification = self
                     .identities
                     .exit(id, exit_status)
@@ -449,7 +477,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 if let Some(service) = external {
                     service.retire(INIT)?;
                 }
-                self.live[index].take().unwrap().task.space.destroy(frames);
+                let task = self.live[index].take().unwrap().task;
+                Self::retire_task(&mut self.root_ledger, task, frames);
                 self.identities
                     .retire_init(lifecycle_status(&outcome))
                     .expect("one terminal result for the initial supervisor");
@@ -588,6 +617,16 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             .set_syscall_result(result);
     }
 
+    #[cfg(not(feature = "vm-test"))]
+    fn retire_task(ledger: &mut RootLedger, task: Task<'kernel>, frames: &mut impl FrameAccess) {
+        let count = task.admitted_frames();
+        let next = ledger
+            .after_retirement(count)
+            .expect("native root retirement accounting");
+        assert_eq!(task.retire(frames), count);
+        *ledger = next;
+    }
+
     /// Revoke the inactive owner and every pending condition before freeing
     /// any root. Only the exclusive, IRQ-masked BSP may abandon an owner.
     /// External descriptor ownership must also be removed before returning
@@ -619,8 +658,17 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         // fabricated terminal records for abandoned, inactive tasks.
         for slot in &mut self.live {
             if let Some(task) = slot.take() {
+                #[cfg(feature = "vm-test")]
                 task.task.space.destroy(frames);
+                #[cfg(not(feature = "vm-test"))]
+                Self::retire_task(&mut self.root_ledger, task.task, frames);
             }
+        }
+        #[cfg(not(feature = "vm-test"))]
+        if !self.root_ledger.is_empty() {
+            return Err(Error::Control(
+                "native root reservation accounting remained after shutdown",
+            ));
         }
         Ok(())
     }
