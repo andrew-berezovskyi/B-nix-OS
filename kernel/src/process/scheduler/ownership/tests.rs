@@ -498,3 +498,112 @@ fn balanced_admission_failures_leave_generation_and_fifo_unchanged() {
     full.finish(1, &run, Disposition::Retired).unwrap();
     assert!(full.is_drained());
 }
+
+#[test]
+fn active_capacity_reserves_exact_continuation_and_releases_on_park() {
+    let mut table = Owners::<3, 1, 1>::new().unwrap();
+    table.register(id(1), 1, 0).unwrap();
+    let original = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(table.runnable_load(0), 1);
+    let stamp = table.generation;
+    assert_eq!(table.register(id(2), 1, 0), Err(Error::QueueFull));
+    assert_eq!(table.register_balanced(id(2), 1), Err(Error::QueueFull));
+    assert_eq!(table.generation, stamp);
+    table.finish(0, &original, Disposition::Ready).unwrap();
+    assert_eq!(table.runnable_load(0), 1);
+    let running = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(running.thread(), id(1));
+    assert_eq!(
+        table.finish(0, &original, Disposition::Ready),
+        Err(Error::StaleGrant)
+    );
+    let wake = table.park(0, &running).unwrap();
+    assert_eq!(table.runnable_load(0), 0);
+
+    table.register_balanced(id(2), 1).unwrap();
+    let stamp = table.generation;
+    assert_eq!(table.validate_wake(0, &wake), Err(Error::QueueFull));
+    assert_eq!(table.wake(0, &wake), Err(Error::QueueFull));
+    assert_eq!(table.generation, stamp);
+    let peer = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(peer.thread(), id(2));
+    let stamp = table.generation;
+    assert_eq!(table.validate_wake(0, &wake), Err(Error::QueueFull));
+    assert_eq!(table.wake(0, &wake), Err(Error::QueueFull));
+    assert_eq!(table.generation, stamp);
+    table.finish(0, &peer, Disposition::Ready).unwrap();
+    let peer = table.dispatch(0).unwrap().unwrap();
+    table.finish(0, &peer, Disposition::Retired).unwrap();
+    table.validate_wake(0, &wake).unwrap();
+    table.wake(0, &wake).unwrap();
+    let resumed = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(resumed.thread(), id(1));
+    assert_eq!(table.wake(0, &wake), Err(Error::StaleGrant));
+    assert_eq!(
+        table.finish(0, &running, Disposition::Ready),
+        Err(Error::StaleGrant)
+    );
+    table.finish(0, &resumed, Disposition::Retired).unwrap();
+    assert!(table.is_drained());
+}
+
+#[test]
+fn migration_rollback_accept_and_cancel_preserve_active_capacity() {
+    let mut table = Owners::<5, 2, 2>::new().unwrap();
+    for (thread, cpu) in [(1, 0), (2, 0), (3, 1), (4, 1)] {
+        table.register(id(thread), 3, cpu).unwrap();
+    }
+    let source = table.dispatch(0).unwrap().unwrap();
+    let destination = table.dispatch(1).unwrap().unwrap();
+    let moving = table.begin_migration(id(2), 0, 1).unwrap();
+    assert_eq!(table.reservations, [1, 0]);
+    assert_eq!(table.runnable_load(0), 2);
+    let stamp = table.generation;
+    assert_eq!(table.register_balanced(id(5), 3), Err(Error::QueueFull));
+    assert_eq!(table.accept(1, &moving), Err(Error::QueueFull));
+    assert_eq!(table.generation, stamp);
+    assert_eq!(table.reservations, [0, 0]);
+    assert_eq!(table.runnable_load(0), 2);
+    assert_eq!(table.accept(1, &moving), Err(Error::StaleGrant));
+
+    let moving = table.begin_migration(id(2), 0, 1).unwrap();
+    table.cancel(0, &moving).unwrap();
+    assert_eq!(table.reservations, [0, 0]);
+    assert_eq!(table.cancel(0, &moving), Err(Error::StaleGrant));
+    table.finish(0, &source, Disposition::Ready).unwrap();
+    let returned = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(returned.thread(), id(2));
+    table.finish(0, &returned, Disposition::Ready).unwrap();
+
+    let moving = table.begin_migration(id(2), 0, 1).unwrap();
+    table.finish(1, &destination, Disposition::Retired).unwrap();
+    table.accept(1, &moving).unwrap();
+    assert_eq!(table.reservations, [0, 0]);
+    assert_eq!(table.runnable_load(0), 1);
+    assert_eq!(table.runnable_load(1), 2);
+    assert_eq!(table.accept(1, &moving), Err(Error::StaleGrant));
+    for (cpu, expected) in [(0, &[1][..]), (1, &[4, 2][..])] {
+        for &thread in expected {
+            let run = table.dispatch(cpu).unwrap().unwrap();
+            assert_eq!(run.thread(), id(thread));
+            table.finish(cpu, &run, Disposition::Retired).unwrap();
+        }
+    }
+    assert!(table.is_drained());
+}
+
+#[test]
+fn generation_exhaustion_does_not_consume_active_reserved_capacity() {
+    let mut table = Owners::<1, 1, 1>::new().unwrap();
+    table.register(id(1), 1, 0).unwrap();
+    let run = table.dispatch(0).unwrap().unwrap();
+    table.generation = u64::MAX;
+    assert_eq!(
+        table.finish(0, &run, Disposition::Ready),
+        Err(Error::GenerationExhausted)
+    );
+    assert_eq!(table.runnable_load(0), 1);
+    assert_eq!(table.dispatch(0), Err(Error::ActiveGrant));
+    table.finish(0, &run, Disposition::Retired).unwrap();
+    assert!(table.is_drained());
+}
