@@ -62,6 +62,9 @@ printf '%s\n' 'mod arch { pub(crate) mod irq_lock; }' 'mod memory { pub(crate) m
 rustc --edition 2024 --test -D warnings --extern bnix_memory=target/debug/libbnix_memory.rlib "$frame_dir/harness.rs" -o "$frame_dir/tests"
 "$frame_dir/tests"
 clippy-driver --edition 2024 --test -D warnings --extern bnix_memory=target/debug/libbnix_memory.rlib "$frame_dir/harness.rs" -o "$frame_dir/linted"
+rustc --edition 2024 --test -D warnings kernel/src/memory/paging/space/activity.rs -o target/root-activity-host-tests
+target/root-activity-host-tests
+clippy-driver --edition 2024 --test -D warnings kernel/src/memory/paging/space/activity.rs -o target/root-activity-linted-tests
 rustc --edition 2024 --test -D warnings kernel/src/arch/flush_clock/samples.rs -o target/flush-clock-samples-host-tests
 target/flush-clock-samples-host-tests
 clippy-driver --edition 2024 --test -D warnings kernel/src/arch/flush_clock/samples.rs -o target/flush-clock-samples-linted-tests
