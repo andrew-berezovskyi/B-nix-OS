@@ -6401,3 +6401,324 @@ fn multipage_root_rename_full_destination_leaf_refuses_without_publication() {
         Ok(namespace_edit::Outcome::Committed(_))
     ));
 }
+
+/// Observe even geometry queries, so a completed logical owner cannot hide
+/// further device work behind a seemingly pure validation call.
+struct ReleaseDisk<'a> {
+    inner: Disk,
+    activity: &'a core::cell::Cell<[usize; 4]>,
+}
+
+impl ReleaseDisk<'_> {
+    fn record(&self, kind: usize) {
+        let mut counts = self.activity.get();
+        counts[kind] += 1;
+        self.activity.set(counts);
+    }
+}
+
+impl BlockDevice for ReleaseDisk<'_> {
+    type Error = &'static str;
+
+    fn geometry(&self) -> Geometry {
+        self.record(0);
+        self.inner.geometry()
+    }
+
+    fn read_blocks(&mut self, range: Range<u64>, output: &mut [u8]) -> Result<usize, Self::Error> {
+        self.record(1);
+        self.inner.read_blocks(range, output)
+    }
+}
+
+impl WritableBlockDevice for ReleaseDisk<'_> {
+    fn write_block(&mut self, lba: u64, sector: &[u8]) -> Result<usize, Self::Error> {
+        self.record(2);
+        self.inner.write_block(lba, sector)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.record(3);
+        self.inner.flush()
+    }
+}
+
+fn readonly_lookup(lookup: &mut Lookup) -> (PathScratch<'_>, Limits) {
+    let scratch = lookup.scratch();
+    (scratch.path, scratch.limits)
+}
+
+#[test]
+fn read_only_release_counts_live_owners_and_is_idempotent_without_backend_calls() {
+    use crate::mounted::Error as ReadOnlyError;
+    let activity = core::cell::Cell::new([0; 4]);
+    let mut device = ReleaseDisk {
+        inner: disk(0o640),
+        activity: &activity,
+    };
+    let mut root = [0; WIDTH];
+    let mut owner = MountedVolume::<_, 3, 2>::mount(
+        &mut device,
+        VOLUME,
+        &mut root,
+        inventory::Scratch {
+            nodes: &mut [inventory::Node::default(); 8],
+            jobs: &mut [inventory::DirectoryJob::default(); 4],
+            claims: &mut [EMPTY; 24],
+            root: &mut [0; WIDTH],
+            leaf: &mut [0; WIDTH],
+            inode: &mut [0; WIDTH],
+        },
+        8,
+    )
+    .unwrap();
+    let checkpoint = owner.checkpoint();
+    assert_eq!(owner.ownership(), OwnershipSummary::default());
+    for (process, credentials) in [(id(1), OWNER), (id(2), GROUP)] {
+        owner.register(process, credentials).unwrap();
+        let mut lookup = Lookup::new();
+        let (scratch, limits) = readonly_lookup(&mut lookup);
+        assert_eq!(owner.open(process, "report", scratch, limits), Ok(0));
+    }
+    assert_eq!(owner.seek(id(1), 0, Seek::Absolute(7)), Ok(7));
+    let busy = OwnershipSummary {
+        registered_processes: 2,
+        open_descriptors: 2,
+    };
+    let before = activity.get();
+    assert_eq!(owner.finish_release(), Err(ReleaseError::Busy(busy)));
+    assert_eq!(owner.ownership(), busy);
+    assert_eq!(owner.seek(id(1), 0, Seek::Current(0)), Ok(7));
+    assert_eq!(owner.seek(id(2), 0, Seek::Current(0)), Ok(0));
+    assert_eq!(activity.get(), before);
+    owner.close(id(1), 0).unwrap();
+    owner.remove(id(2)).unwrap(); // Removes the still-open peer descriptor.
+    assert_eq!(
+        owner.finish_release(),
+        Err(ReleaseError::Busy(OwnershipSummary {
+            registered_processes: 1,
+            open_descriptors: 0,
+        }))
+    );
+    owner.remove(id(1)).unwrap();
+    let evidence = ReleaseEvidence {
+        last_verified_checkpoint: checkpoint,
+        recovery_required: false,
+    };
+    assert_eq!(owner.finish_release(), Ok(evidence));
+    assert_eq!(owner.finish_release(), Ok(evidence));
+    assert_eq!(owner.ownership(), OwnershipSummary::default());
+    assert_eq!(owner.checkpoint(), checkpoint);
+    assert_eq!(owner.register(id(1), OWNER), Err(ReadOnlyError::Released));
+    let mut lookup = Lookup::new();
+    let (scratch, limits) = readonly_lookup(&mut lookup);
+    assert_eq!(
+        owner.open(id(1), "report", scratch, limits),
+        Err(ReadOnlyError::Released)
+    );
+    let mut output = [0x23; 8];
+    assert_eq!(
+        owner.read(
+            id(1),
+            0,
+            &mut output,
+            ReadScratch {
+                inode: &mut [0; WIDTH],
+                sector: &mut [0; WIDTH],
+                limit: NonZeroU32::MIN,
+            }
+        ),
+        Err(ReadOnlyError::Released)
+    );
+    assert_eq!(output, [0x23; 8]);
+    assert_eq!(
+        owner.seek(id(1), 0, Seek::Current(0)),
+        Err(ReadOnlyError::Released)
+    );
+    assert_eq!(owner.close(id(1), 0), Err(ReadOnlyError::Released));
+    assert_eq!(owner.remove(id(1)), Err(ReadOnlyError::Released));
+    assert_eq!(activity.get(), before);
+    // Once the finished owner is no longer borrowed, a new independent mount
+    // can acquire the device; the completed owner itself cannot reopen.
+    let mut next_root = [0; WIDTH];
+    let mut fresh = MountedVolume::<_, 1, 1>::mount(
+        &mut device,
+        VOLUME,
+        &mut next_root,
+        inventory::Scratch {
+            nodes: &mut [inventory::Node::default(); 8],
+            jobs: &mut [inventory::DirectoryJob::default(); 4],
+            claims: &mut [EMPTY; 24],
+            root: &mut [0; WIDTH],
+            leaf: &mut [0; WIDTH],
+            inode: &mut [0; WIDTH],
+        },
+        8,
+    )
+    .unwrap();
+    assert_eq!(fresh.checkpoint(), checkpoint);
+    assert_eq!(fresh.finish_release(), Ok(evidence));
+}
+
+fn assert_released_write_operations(owner: &mut WritableMount<'_, ReleaseDisk<'_>, 3, 2>) {
+    assert_eq!(owner.register(id(1), OWNER), Err(Error::Released));
+    assert_eq!(
+        owner.open(id(1), "report", Access::ReadWrite, Lookup::new().scratch()),
+        Err(Error::Released)
+    );
+    assert_eq!(
+        owner.open_path(id(1), "report", Access::ReadOnly, Lookup::new().scratch()),
+        Err(Error::Released)
+    );
+    let mut output = [0x23; 8];
+    assert_eq!(read(owner, 1, 0, &mut output), Err(Error::Released));
+    assert_eq!(output, [0x23; 8]);
+    assert_eq!(
+        owner.seek(id(1), 0, Seek::Current(0), Lookup::new().scratch()),
+        Err(Error::Released)
+    );
+    assert_eq!(
+        stream_write(owner, id(1), 0, b"rejected", &[]),
+        Err(Error::Released)
+    );
+    assert_eq!(
+        create_name(owner, 1, "new", Creation::File { mode: 0o640 }, &[]),
+        Err(Error::Released)
+    );
+    assert_eq!(
+        remove_name(owner, 1, "report", Removal::Unlink, &[]),
+        Err(Error::Released)
+    );
+    assert_eq!(owner.close(id(1), 0), Err(Error::Released));
+    assert_eq!(owner.remove(id(1)), Err(Error::Released));
+}
+
+#[test]
+fn writable_release_waits_for_retirement_and_preserves_latest_verified_checkpoint() {
+    let activity = core::cell::Cell::new([0; 4]);
+    let mut device = ReleaseDisk {
+        inner: disk(0o640),
+        activity: &activity,
+    };
+    let mut owner = mount(&mut device);
+    owner.register(id(1), OWNER).unwrap();
+    owner.register(id(2), GROUP).unwrap();
+    assert_eq!(
+        owner.open(id(1), "report", Access::ReadWrite, Lookup::new().scratch()),
+        Ok(0)
+    );
+    assert_eq!(
+        owner.open(id(2), "report", Access::ReadOnly, Lookup::new().scratch()),
+        Ok(0)
+    );
+    assert_eq!(stream_write(&mut owner, id(1), 0, b"hello", &[]), Ok(5));
+    let checkpoint = owner.checkpoint();
+    assert_eq!(checkpoint.generation, id(9));
+    let busy = OwnershipSummary {
+        registered_processes: 2,
+        open_descriptors: 2,
+    };
+    let before = activity.get();
+    assert_eq!(owner.finish_release(), Err(ReleaseError::Busy(busy)));
+    assert_eq!(owner.ownership(), busy);
+    assert_eq!(owner.handle(id(1), 0).unwrap().2.cursor, 5);
+    assert_eq!(owner.handle(id(2), 0).unwrap().2.cursor, 0);
+    owner.remove(id(1)).unwrap(); // A process retirement closes its handles.
+    owner.close(id(2), 0).unwrap();
+    assert_eq!(
+        owner.finish_release(),
+        Err(ReleaseError::Busy(OwnershipSummary {
+            registered_processes: 1,
+            open_descriptors: 0,
+        }))
+    );
+    owner.remove(id(2)).unwrap();
+    let evidence = ReleaseEvidence {
+        last_verified_checkpoint: checkpoint,
+        recovery_required: false,
+    };
+    assert_eq!(owner.finish_release(), Ok(evidence));
+    assert_eq!(owner.finish_release(), Ok(evidence));
+    assert_eq!(owner.ownership(), OwnershipSummary::default());
+    assert!(!owner.requires_recovery());
+    assert_released_write_operations(&mut owner);
+    assert_eq!(activity.get(), before);
+    let mut fresh = mount(&mut device);
+    assert_eq!(fresh.checkpoint(), checkpoint);
+    assert_eq!(fresh.finish_release(), Ok(evidence));
+}
+
+#[test]
+fn writable_recovery_required_release_preserves_original_checkpoint_and_stops_all_io() {
+    let activity = core::cell::Cell::new([0; 4]);
+    let mut device = ReleaseDisk {
+        inner: disk(0o640),
+        activity: &activity,
+    };
+    device.inner.fail_flush = true;
+    let mut owner = mount(&mut device);
+    let initial = owner.checkpoint();
+    owner.register(id(1), OWNER).unwrap();
+    owner.register(id(2), GROUP).unwrap();
+    assert_eq!(
+        owner.open(id(1), "report", Access::ReadWrite, Lookup::new().scratch()),
+        Ok(0)
+    );
+    assert_eq!(
+        owner.open(id(2), "report", Access::ReadOnly, Lookup::new().scratch()),
+        Ok(0)
+    );
+    assert!(matches!(
+        stream_write(&mut owner, id(1), 0, b"hello", &[]),
+        Err(Error::StreamWrite(file_write::StreamError::AfterStage {
+            error: file_write::Error::Publish(crate::commit::Error::Device {
+                phase: crate::commit::Phase::RootFlush,
+                ..
+            }),
+            ..
+        }))
+    ));
+    assert!(owner.requires_recovery());
+    assert_eq!(owner.checkpoint(), initial);
+    let before = activity.get();
+    assert_eq!(
+        owner.finish_release(),
+        Err(ReleaseError::Busy(OwnershipSummary {
+            registered_processes: 2,
+            open_descriptors: 2,
+        }))
+    );
+    assert_eq!(owner.handle(id(1), 0).unwrap().2.cursor, 0);
+    assert_eq!(owner.handle(id(2), 0).unwrap().2.cursor, 0);
+    assert_eq!(owner.register(id(3), OWNER), Err(Error::RecoveryRequired));
+    owner.close(id(1), 0).unwrap();
+    owner.remove(id(1)).unwrap();
+    owner.remove(id(2)).unwrap();
+    let evidence = ReleaseEvidence {
+        last_verified_checkpoint: initial,
+        recovery_required: true,
+    };
+    assert_eq!(owner.finish_release(), Ok(evidence));
+    assert_eq!(owner.finish_release(), Ok(evidence));
+    assert!(owner.requires_recovery());
+    assert_released_write_operations(&mut owner);
+    assert_eq!(activity.get(), before);
+    let mut fresh = mount(&mut device);
+    assert_eq!(fresh.checkpoint(), initial);
+    fresh.register(id(1), OWNER).unwrap();
+    assert_eq!(
+        fresh.open(id(1), "report", Access::ReadOnly, Lookup::new().scratch()),
+        Ok(0)
+    );
+    let mut bytes = [0; 4];
+    assert_eq!(read(&mut fresh, 1, 0, &mut bytes), Ok(4));
+    assert_eq!(bytes, [0x42, 0x53, 0x64, 0x75]);
+    fresh.remove(id(1)).unwrap();
+    assert_eq!(
+        fresh.finish_release(),
+        Ok(ReleaseEvidence {
+            last_verified_checkpoint: initial,
+            recovery_required: false
+        })
+    );
+}
