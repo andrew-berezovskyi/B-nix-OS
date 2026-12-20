@@ -120,6 +120,18 @@ impl Lapic {
         self.write(TIMER_INITIAL, 0);
     }
 
+    pub(super) fn elf_timer_armed(&self) -> bool {
+        self.read(TIMER_LVT) & (MASKED | 0xff | 3 << 17) == u32::from(ELF_TIMER_VECTOR)
+            && self.read(TIMER_INITIAL) == 250_000
+            && self.read(TIMER_DIVIDE) == 3
+    }
+
+    pub(super) fn elf_timer_masked(&self) -> bool {
+        self.read(TIMER_LVT) & (MASKED | 0xff | 3 << 17) == MASKED | u32::from(ELF_TIMER_VECTOR)
+            && self.read(TIMER_INITIAL) == 0
+            && self.read(0x390) == 0
+    }
+
     pub(super) fn acknowledge_elf_timer(&self) -> bool {
         const ISR: usize = 0x100 + (ELF_TIMER_VECTOR as usize / 32) * 0x10;
         const BIT: u32 = 1 << (ELF_TIMER_VECTOR % 32);

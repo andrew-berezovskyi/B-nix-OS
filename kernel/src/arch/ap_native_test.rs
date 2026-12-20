@@ -32,8 +32,11 @@ const EXPECTED_FAULT: Option<Fault> = if cfg!(bnix_ap_native_fault_ud) {
 } else {
     None
 };
+mod timer;
+pub(super) const TIMER_ENABLED: bool = cfg!(bnix_ap_native_timer);
 pub(super) const FAULT_ENABLED: bool = EXPECTED_FAULT.is_some();
-pub(crate) const ENABLED: bool = FAULT_ENABLED
+pub(crate) const ENABLED: bool = TIMER_ENABLED
+    || FAULT_ENABLED
     || matches!(option_env!("BNIX_AP_NATIVE_CONTEXT_TEST"), Some(value) if matches!(value.as_bytes(), [b'1']));
 const WAIT: usize = 250_000_000;
 const PATH: &str = "/bin/shell";
@@ -64,6 +67,7 @@ struct Request {
     fault_vector: AtomicUsize,
     fault_code: AtomicU64,
     fault_address: AtomicU64,
+    tls: AtomicU8,
 }
 
 static REQUEST: Request = Request {
@@ -81,6 +85,7 @@ static REQUEST: Request = Request {
     fault_vector: AtomicUsize::new(usize::MAX),
     fault_code: AtomicU64::new(0),
     fault_address: AtomicU64::new(0),
+    tls: AtomicU8::new(0),
 };
 
 pub(super) fn run_ap(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64, bytes: u64) {
@@ -100,6 +105,9 @@ pub(super) fn run_ap(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64, by
     }
     let features = cpu::detect().expect("registered AP legacy FP and SYSCALL policy");
     user::init_extended_state(features.fsgsbase);
+    REQUEST
+        .tls
+        .store(u8::from(features.fsgsbase), Ordering::Release);
     ap_wake::run_jobs(lapic, top, bytes, ROUNDS, |generation| {
         execute(slot, lapic, root, rsp0, bytes, generation)
     });
@@ -156,7 +164,11 @@ fn execute(
         assert!(syscall::ap_native_slot().is_none());
     }
     let outcome = syscall::with_ap_entry(slot, lapic, rsp0, bytes, || {
-        process::run_ap_terminal(space, entry, stack)
+        if TIMER_ENABLED && generation == 1 {
+            timer::run(space, entry, stack, root, lapic)
+        } else {
+            process::run_ap_terminal(space, entry, stack)
+        }
     })?
     .map_err(|_| "ordinary native AP process failed")?;
     let (status, fault) = match outcome {
@@ -250,7 +262,15 @@ pub(crate) fn run_bsp(
         &[b"ap-native-page-fault-probe"],
     )
     .map_err(|_| Error::Control("ordinary AP page-fault ELF rejected"))?;
-    #[cfg(not(any(bnix_ap_native_fault_ud, bnix_ap_native_fault_pf)))]
+    #[cfg(bnix_ap_native_timer)]
+    let (first, first_ip, first_sp) = load_ap_probe(
+        tables,
+        frames,
+        include_bytes!(concat!(env!("OUT_DIR"), "/ap-native-timer-probe.elf")),
+        &[b"ap-native-timer-probe"],
+    )
+    .map_err(|_| Error::Control("ordinary AP timer ELF rejected"))?;
+    #[cfg(not(any(bnix_ap_native_fault_ud, bnix_ap_native_fault_pf, bnix_ap_native_timer)))]
     let (first, first_ip, first_sp) = load(frames, b"echo ap-native-forbidden-output")?;
     let (second, second_ip, second_sp) = match load(frames, b"exit 29") {
         Ok(task) => task,
@@ -282,7 +302,14 @@ pub(crate) fn run_bsp(
     // never escapes this stack frame on failure: panic aborts, without unwind.
     apic::with_bsp_lapic(boot, |device| {
         for (generation, space, root, ip, sp, exit) in [
-            (1, &first, first_root, first_ip, first_sp, 1),
+            (
+                1,
+                &first,
+                first_root,
+                first_ip,
+                first_sp,
+                if TIMER_ENABLED { 31 } else { 1 },
+            ),
             (2, &second, second_root, second_ip, second_sp, 29),
         ] {
             assert_eq!(REQUEST.acknowledged.load(Ordering::Acquire), generation - 1);
@@ -302,8 +329,12 @@ pub(crate) fn run_bsp(
                 Ordering::Release,
             );
             REQUEST.generation.store(generation, Ordering::Release);
-            ap_wake::send_generation(device, lapic, generation)
-                .expect("ordinary AP context loan timed out");
+            ap_wake::send_generation(device, lapic, generation).unwrap_or_else(|error| {
+                panic!(
+                    "ordinary AP context loan timed out: {error}, timer={:x?}",
+                    timer::failure()
+                )
+            });
             assert_eq!(REQUEST.generation.load(Ordering::Acquire), 0);
             assert_eq!(REQUEST.acknowledged.load(Ordering::Acquire), generation);
             assert_eq!(REQUEST.acknowledged_root.load(Ordering::Acquire), root);
@@ -343,7 +374,13 @@ pub(crate) fn run_bsp(
     assert_eq!(frames.available(), baseline);
     assert!(paging::interrupts_disabled());
     let cpus = boot.cpus().len();
-    if let Some(fault) = EXPECTED_FAULT {
+    if TIMER_ENABLED {
+        assert_eq!(timer::ticks(), 2);
+        let tls = REQUEST.tls.load(Ordering::Acquire);
+        serial::line(format_args!(
+            "BNIX_AP_NATIVE_TIMER_OK cpus={cpus} aps=1 tasks=2 preemptions=2 resumes=2 exits=31,29 denied=1 eoi=2 tls={tls} gpr=preserved fx=preserved if=preserved roots=restored frames=recovered"
+        ));
+    } else if let Some(fault) = EXPECTED_FAULT {
         serial::line(format_args!(
             "BNIX_AP_NATIVE_FAULT_OK cpus={cpus} aps=1 tasks=2 vector={} error={:#x} cr2={:#x} faults=1 healthy=29 generations=2 frames=recovered irq=masked",
             fault.vector, fault.code, fault.address

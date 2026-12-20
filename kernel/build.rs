@@ -37,6 +37,12 @@ fn main() {
     if private_fault || native_fault.as_deref() == Some("ud") {
         build_probe("ap-fault-probe", "bnix_ap_fault_probe");
     }
+    println!("cargo:rustc-check-cfg=cfg(bnix_ap_native_timer)");
+    println!("cargo:rerun-if-env-changed=BNIX_AP_NATIVE_TIMER_TEST");
+    if env::var_os("BNIX_AP_NATIVE_TIMER_TEST").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        println!("cargo:rustc-cfg=bnix_ap_native_timer");
+        build_probe("ap-native-timer-probe", "bnix_ap_native_timer_probe");
+    }
     println!("cargo:rustc-check-cfg=cfg(bnix_ap_elf_timer)");
     println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_TIMER_TEST");
     println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_DETACH_TEST");

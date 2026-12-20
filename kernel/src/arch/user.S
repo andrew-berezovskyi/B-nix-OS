@@ -195,6 +195,34 @@ bnix_preempt_user:
     out 0x20, al
     jmp bnix_resume_user_host
 
+.if {vm_gate}
+.global bnix_ap_native_timer_gate
+bnix_ap_native_timer_gate:
+    /* Only a genuine CPL3 hardware frame may suspend an ordinary AP owner. */
+    test byte ptr [rsp + 8], 3
+    jz .Linvalid_ap_timer_owner
+    .irp gpr,rax,rbx,rcx,rdx,rsi,rdi,rbp,r8,r9,r10,r11,r12,r13,r14,r15
+        push \gpr
+    .endr
+    cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
+    mov rdi, rsp
+    /* The kernel target uses no SIMD or FS/GS-relative code. The complete
+       GPR frame is already protected while Rust validates local ownership. */
+    call bnix_ap_native_timer_irq
+    test al, al
+    jz .Linvalid_ap_timer_owner
+    call .Lsave_scheduled_context
+    jmp bnix_resume_user_host
+.Linvalid_ap_timer_owner:
+    cli
+1:
+    hlt
+    jmp 1b
+.endif
+
 .global bnix_suspend_syscall
 bnix_suspend_syscall:
     /* FMASK cleared IF, DF and AC. Dispatch sanitized the complete frame. */

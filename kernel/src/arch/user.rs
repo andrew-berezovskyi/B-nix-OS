@@ -31,6 +31,8 @@ unsafe extern "C" {
     pub(crate) fn bnix_user_gate();
     #[cfg(feature = "vm-test")]
     pub(crate) fn bnix_enter_user(entry: u64, stack: u64, argument: u64);
+    #[cfg(feature = "vm-test")]
+    pub(crate) fn bnix_ap_native_timer_gate();
     pub(crate) fn bnix_resume_user_host() -> !;
     static bnix_rsp0_stack: u8;
     static bnix_rsp0_stack_top: u8;
@@ -151,6 +153,11 @@ impl UserContinuation {
     }
 
     #[cfg(feature = "vm-test")]
+    pub(crate) fn native_timer_probe_state(&self) -> (u64, u64, u64, u64) {
+        (self.frame[3], self.frame[1], self.frame[14], self.frame[0]) // R12, R14, RAX, R15.
+    }
+
+    #[cfg(feature = "vm-test")]
     pub(crate) fn complete_timer_probe(&mut self) {
         self.frame[14] = 2; // Ring 3 witness in RAX
     }
@@ -161,7 +168,7 @@ impl UserContinuation {
 
     /// # Safety
     /// IRQs must be disabled and the matching process root active. The IRET
-    /// registers must be validated and the IRQ0 handler must own CPL3 ticks.
+    /// registers must be validated and the local timer gate must own CPL3 ticks.
     pub(crate) unsafe fn run(&mut self) {
         unsafe extern "C" {
             fn bnix_enter_scheduled(frame: *mut u64, extended: *mut Extended);

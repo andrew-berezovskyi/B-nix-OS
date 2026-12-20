@@ -158,7 +158,12 @@ fn dispatch_ap_fault(vector: usize, code: u64, ip: u64, frame: usize, cs: u64, c
             && saved.ip == ip
             && saved.cs == cs
             && saved.ss == super::user::USER_SS
-            && saved.flags & ((1 << 9) | (3 << 12)) == 0
+            && saved.flags & ((1 << 9) | (3 << 12))
+                == if crate::process::ap_native_scheduler::current_preemptible() {
+                    1 << 9
+                } else {
+                    0
+                }
             && crate::process::record_fault(vector, code, cr2)
         {
             // SAFETY: The scoped AP's ordinary context recorded this exact
@@ -179,7 +184,9 @@ extern "C" fn bnix_exception(vector: usize, code: u64, ip: u64, frame: usize, cs
     // SAFETY: Reading CR2 at CPL0 is permitted and changes no machine state.
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags)) };
     #[cfg(feature = "vm-test")]
-    if super::ap_native_test::FAULT_ENABLED && super::mp::current_registered_ap() {
+    if (super::ap_native_test::FAULT_ENABLED || super::ap_native_test::TIMER_ENABLED)
+        && super::mp::current_registered_ap()
+    {
         dispatch_ap_fault(vector, code, ip, frame, cs, cr2);
     }
     let on_double_fault_stack = (core::ptr::addr_of!(bnix_df_stack).addr()

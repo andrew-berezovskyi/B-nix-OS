@@ -21,6 +21,8 @@ use crate::memory::paging::{Error, Tables, space::AddressSpace};
 use ipc_slot::{IPC_LIMIT, IpcMessage};
 
 #[cfg(feature = "vm-test")]
+pub(crate) mod ap_native_scheduler;
+#[cfg(feature = "vm-test")]
 pub(crate) mod console_read_test;
 pub(crate) mod elf;
 #[cfg(feature = "vm-test")]
@@ -337,9 +339,11 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
         }
         #[cfg(feature = "vm-test")]
         if arch::mp::native_bsp_slot().is_none() && frame.rax != EXIT {
-            assert!(!context.preemptible);
             arch::ap_native_test::record_denial(frame.rax);
             frame.rax = NOT_IMPLEMENTED as u64;
+            if context.preemptible {
+                frame.enable_preemptible_return();
+            }
             return Disposition::Resume;
         }
         frame.rax = match frame.rax {

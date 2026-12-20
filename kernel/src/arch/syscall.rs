@@ -271,6 +271,17 @@ fn exact_ap_rsp0(address: usize, frame_bytes: usize) -> bool {
         && address.checked_add(frame_bytes as u64) == Some(top)
 }
 
+#[cfg(feature = "vm-test")]
+pub(super) fn ap_entry_idle() -> bool {
+    let Some(slot) = ap_native_slot() else {
+        return false;
+    };
+    let scratch = AP_ENTRY[slot.index()].0.get();
+    // SAFETY: The current admitted AP returned to its supervisor dispatcher
+    // with IF masked. Its private scratch cannot be modified concurrently.
+    unsafe { (&*scratch).continuation_clear() }
+}
+
 /// Hardware exception entry already selected the private TSS RSP0. Resolve
 /// the same scoped ordinary AP owner and exact complete normalized frame.
 #[cfg(feature = "vm-test")]
