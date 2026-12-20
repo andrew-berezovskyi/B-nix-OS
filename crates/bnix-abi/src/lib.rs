@@ -12,6 +12,8 @@ pub const MAX_FILE_WRITE_BYTES: usize = 128;
 pub const FIRST_FILE_DESCRIPTOR: u64 = 16;
 pub const MAX_SPAWN_ARGS: usize = 4;
 pub const WAIT_KIND_SHIFT: u32 = 60;
+/// Maximum number of serviced scheduler PIT ticks accepted by SLEEP_TICKS.
+pub const MAX_SLEEP_TICKS: u64 = 32;
 
 pub mod file_access {
     pub const READ_ONLY: u64 = 0;
@@ -45,4 +47,5 @@ pub mod syscall {
     pub const FILE_RENAME: u64 = 13;
     pub const FILE_REMOVE: u64 = 14;
     pub const FILE_CREATE: u64 = 15;
+    pub const SLEEP_TICKS: u64 = 16;
 }

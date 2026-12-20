@@ -10,6 +10,9 @@ use super::{
     qemu_firmware,
 };
 
+mod native_sleep;
+pub(crate) use native_sleep::native_sleep;
+
 const BLOCKED: &str = "BNIX_BOOT_SESSION_READY console=blocked";
 const INIT_STARTED: &str = "init: native userspace started";
 const IPC_DELIVERED: &str = "BNIX_BOOT_IPC delivered=1 bytes=13";

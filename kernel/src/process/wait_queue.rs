@@ -21,7 +21,6 @@ pub(crate) enum Event {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Condition {
     Event(Event),
-    #[cfg(any(feature = "vm-test", test))]
     Deadline(u64),
 }
 
@@ -98,6 +97,33 @@ impl<const N: usize, W: WaitKey> WaitQueue<N, W> {
         self.wake_with(wake, |waiter| waiter.condition == Condition::Event(event))
     }
 
+    /// Expire one due member through the same authoritative wake operation
+    /// used for child waits. Failed publication preserves its deadline.
+    pub(crate) fn expire_with<E>(
+        &mut self,
+        now: u64,
+        wake: impl FnOnce(W) -> Result<(), E>,
+    ) -> Result<Option<W>, E> {
+        self.wake_with(
+            wake,
+            |waiter| matches!(waiter.condition, Condition::Deadline(deadline) if now >= deadline),
+        )
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    pub(crate) fn has_deadline(&self) -> bool {
+        self.deadline_count() != 0
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    pub(crate) fn deadline_count(&self) -> usize {
+        self.entries[..self.len]
+            .iter()
+            .flatten()
+            .filter(|waiter| matches!(waiter.condition, Condition::Deadline(_)))
+            .count()
+    }
+
     #[cfg(feature = "vm-test")]
     pub(crate) fn key_for(&self, thread: ThreadId) -> Option<W> {
         self.find(|waiter| waiter.key.thread() == thread)
@@ -159,10 +185,7 @@ impl<const N: usize> WaitQueue<N> {
         now: u64,
         ready: &mut ReadyQueue<M>,
     ) -> Result<Option<ThreadId>, EnqueueError> {
-        self.wake_with(
-            |thread| ready.enqueue(thread),
-            |waiter| matches!(waiter.condition, Condition::Deadline(deadline) if now >= deadline),
-        )
+        self.expire_with(now, |thread| ready.enqueue(thread))
     }
 }
 
@@ -172,6 +195,74 @@ mod tests {
 
     fn id(value: u64) -> NonZeroU64 {
         NonZeroU64::new(value).unwrap()
+    }
+
+    #[test]
+    fn typed_deadline_wake_is_exact_and_preserves_membership_on_rejection() {
+        use super::super::scheduler::ownership::{Disposition, Error, Owners};
+        let mut owners = Owners::<2, 1, 2>::new().unwrap();
+        let mut waiting = WaitQueue::<2, Wake>::new();
+        owners.register(id(1), 1, 0).unwrap();
+        owners.register(id(2), 1, 0).unwrap();
+        let sleeper = owners.dispatch(0).unwrap().unwrap();
+        let sleep = owners.park(0, &sleeper).unwrap();
+        waiting.block(sleep, Condition::Deadline(42)).unwrap();
+        let peer = owners.dispatch(0).unwrap().unwrap();
+        let event = Event::ChildExited(id(1));
+        let peer_wait = owners.park(0, &peer).unwrap();
+        waiting.block(peer_wait, Condition::Event(event)).unwrap();
+        assert!(waiting.has_deadline());
+        assert_eq!(
+            waiting.expire_with(41, |grant| owners.wake(0, &grant)),
+            Ok(None)
+        );
+        assert!(owners.is_empty(0).unwrap());
+        assert_eq!(
+            waiting.expire_with(42, |_| Err(Error::StaleGrant)),
+            Err(Error::StaleGrant)
+        );
+        assert!(waiting.has_deadline());
+        assert_eq!(
+            waiting.expire_with(42, |grant| owners.wake(0, &grant)),
+            Ok(Some(sleep))
+        );
+        assert!(!waiting.has_deadline());
+        assert_eq!(
+            waiting.expire_with(43, |grant| owners.wake(0, &grant)),
+            Ok(None)
+        );
+        let resumed = owners.dispatch(0).unwrap().unwrap();
+        assert_eq!(resumed.thread(), id(1));
+        assert_eq!(owners.wake(0, &sleep), Err(Error::StaleGrant));
+        owners.finish(0, &resumed, Disposition::Retired).unwrap();
+        assert_eq!(
+            waiting.notify_with(event, |grant| owners.wake(0, &grant)),
+            Ok(Some(peer_wait))
+        );
+        let resumed = owners.dispatch(0).unwrap().unwrap();
+        assert_eq!(resumed.thread(), id(2));
+        owners.finish(0, &resumed, Disposition::Retired).unwrap();
+        assert!(owners.is_drained());
+    }
+
+    #[test]
+    fn abandoned_deadline_cannot_wake_retired_owner() {
+        use super::super::scheduler::ownership::{Error, Owners};
+        let mut owners = Owners::<1, 1, 1>::new().unwrap();
+        let mut waiting = WaitQueue::<1, Wake>::new();
+        owners.register(id(1), 1, 0).unwrap();
+        let run = owners.dispatch(0).unwrap().unwrap();
+        let old = owners.park(0, &run).unwrap();
+        waiting.block(old, Condition::Deadline(7)).unwrap();
+        owners.revoke_inactive(0).unwrap();
+        assert_eq!(
+            waiting.expire_with(7, |grant| owners.wake(0, &grant)),
+            Err(Error::UnknownThread)
+        );
+        assert_eq!(waiting.deadline_count(), 1);
+        waiting = WaitQueue::new();
+        assert_eq!(waiting.deadline_count(), 0);
+        assert!(owners.is_drained());
     }
 
     #[test]

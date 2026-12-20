@@ -32,6 +32,12 @@ const BOOT_SHELL_CREDENTIALS: Credentials = Credentials {
 };
 
 #[cfg(not(feature = "vm-test"))]
+const TRACE_NATIVE_SLEEP: bool = match option_env!("BNIX_NATIVE_SLEEP_TRACE") {
+    Some(value) => matches!(value.as_bytes(), [b'1']),
+    None => false,
+};
+
+#[cfg(not(feature = "vm-test"))]
 mod console;
 mod ipc;
 #[cfg(feature = "vm-test")]
@@ -71,6 +77,8 @@ pub(in crate::process) enum Event {
     InitTerminal(Outcome),
     #[cfg(not(feature = "vm-test"))]
     ConsoleParked(Pid),
+    #[cfg(not(feature = "vm-test"))]
+    SleepParked(Pid, u64, u64),
     SpawnReturned(Pid, i64),
     FileReturned,
 }
@@ -323,6 +331,17 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             Ok(Slice::Preempted) => {
                 self.finish(&run, Disposition::Ready);
                 Ok(Event::Preempted(id))
+            }
+            #[cfg(not(feature = "vm-test"))]
+            Ok(Slice::Blocked(Blocking::NativeSleep { at, deadline })) => {
+                self.waiting
+                    .validate_block(id)
+                    .expect("one wait per live process");
+                let grant = self.park(&run);
+                self.waiting
+                    .block(grant, Condition::Deadline(deadline))
+                    .expect("preflight reserved the exact sleep membership");
+                Ok(Event::SleepParked(id, at, deadline))
             }
             Ok(Slice::Blocked(Blocking::Wait { child })) => {
                 let child = Pid::new(child).expect("syscall validated the child identity");
@@ -635,17 +654,49 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let timer = PreemptionTimer::unmask();
         let mut preemptions = 0;
         let mut parked_waits = 0;
-        let outcome = loop {
+        let mut sleep_parked = 0_u64;
+        let mut sleep_woke = 0_u64;
+        let mut sleep_idle_ticks = 0;
+        let outcome = 'schedule: loop {
+            let now = timer.ticks();
+            loop {
+                match self
+                    .waiting
+                    .expire_with(now, |grant| self.owners.wake(BSP_QUEUE, &grant))
+                {
+                    Ok(Some(grant)) => {
+                        sleep_woke += 1;
+                        if TRACE_NATIVE_SLEEP {
+                            crate::arch::serial::line(format_args!(
+                                "BNIX_BOOT_SLEEP_WAKE pid={} at={now}",
+                                grant.thread().get()
+                            ));
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        break 'schedule Err(Error::Control(
+                            "native deadline wake ownership failed",
+                        ));
+                    }
+                }
+            }
             self.poll_console();
             if self
                 .owners
                 .is_empty(BSP_QUEUE)
                 .expect("logical BSP ready queue")
-                && self.console.waiting()
+                && (self.console.waiting() || self.waiting.has_deadline())
             {
                 let before = timer.ticks();
                 let after = timer.idle_until_tick();
-                self.console.record_idle(after - before);
+                let elapsed = after - before;
+                if self.console.waiting() {
+                    self.console.record_idle(elapsed);
+                }
+                if self.waiting.has_deadline() {
+                    sleep_idle_ticks += elapsed;
+                }
                 continue;
             }
             let event = match external.as_mut() {
@@ -668,6 +719,16 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 }
                 Ok(Event::WaitResolved(id)) => assert!(self.space(id).is_some()),
                 Ok(Event::ConsoleParked(id)) => assert!(self.console.may_read(id)),
+                Ok(Event::SleepParked(id, at, deadline)) => {
+                    assert!(self.space(id).is_some());
+                    sleep_parked += 1;
+                    if TRACE_NATIVE_SLEEP {
+                        crate::arch::serial::line(format_args!(
+                            "BNIX_BOOT_SLEEP_PARK pid={} at={at} deadline={deadline}",
+                            id.get()
+                        ));
+                    }
+                }
                 Ok(Event::IpcParked(id)) => assert!(self.console.owned_by(id)),
                 Ok(Event::IpcResolved(id, status)) => {
                     assert!(self.space(id).is_some());
@@ -699,14 +760,26 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         drop(timer);
         let (spawned, reaped) = (self.spawned, self.reaped);
         let (console_reads, console_bytes, console_idle_ticks) = self.console.totals();
+        let sleep_cancelled = self.waiting.deadline_count() as u64;
         if let Err(cleanup) = self.drain_live(frames, external) {
             // A failed authority release must not make retained roots or
             // external handles available to a new owner. Preserve both the
             // original scheduler outcome and cleanup failure for diagnosis.
             panic!("native scheduler shutdown after {outcome:?}: {cleanup:?}");
         }
+        if self.waiting.deadline_count() != 0
+            || sleep_woke.checked_add(sleep_cancelled) != Some(sleep_parked)
+        {
+            panic!("native sleep membership cleanup failed after {outcome:?}");
+        }
+        let outcome = outcome?;
+        if TRACE_NATIVE_SLEEP && sleep_parked != 0 {
+            crate::arch::serial::line(format_args!(
+                "BNIX_BOOT_SLEEP parked={sleep_parked} woke={sleep_woke} cancelled={sleep_cancelled} idle_ticks={sleep_idle_ticks}"
+            ));
+        }
         Ok(BootReport {
-            outcome: outcome?,
+            outcome,
             preemptions,
             parked_waits,
             spawned,
