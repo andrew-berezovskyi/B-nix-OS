@@ -1,5 +1,6 @@
 //! Disposable storage images with known namespace ownership and payloads.
 
+pub(super) mod edit;
 pub(super) mod inventory;
 pub(super) mod replacement;
 

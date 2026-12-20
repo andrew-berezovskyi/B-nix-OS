@@ -248,7 +248,7 @@ fn read_fixture(reader: &mut Reader<'_, ReadBus<'_>>, phase: &str) -> Result<(),
     Ok(())
 }
 
-fn fixture_partition(
+pub(super) fn fixture_partition(
     disk: &mut impl BlockDevice<Error = DeviceError>,
 ) -> Result<Partition, &'static str> {
     let mut scratch = GptScratch::new()?;
@@ -311,9 +311,13 @@ fn verify_snapshot(
     }
     // Generation seven is no longer published after slot zero is replaced.
     // Its complete prior physical tree must remain byte-identical.
-    verify_old_tree(volume, OLDER)?;
-    verify_old_tree(volume, CURRENT)?;
+    verify_predecessor_trees(volume)?;
     Ok((recovered.checkpoint, other))
+}
+
+pub(super) fn verify_predecessor_trees(volume: &mut impl BlockDevice) -> Result<(), &'static str> {
+    verify_old_tree(volume, OLDER)?;
+    verify_old_tree(volume, CURRENT)
 }
 
 fn verify_old_tree(volume: &mut impl BlockDevice, tree: Tree) -> Result<(), &'static str> {
