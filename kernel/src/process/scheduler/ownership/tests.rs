@@ -240,3 +240,79 @@ fn blocked_token_rejects_wrong_cpu_and_old_lifetime_after_repark_and_reuse() {
     table.finish(0, &final_run, Disposition::Retired).unwrap();
     assert!(table.is_drained());
 }
+
+#[test]
+fn inactive_shutdown_rejects_live_run_then_revokes_ready_and_blocked_tokens() {
+    let mut table = Owners::<3, 1, 3>::new().unwrap();
+    for thread in 1..=3 {
+        table.register(id(thread), 1, 0).unwrap();
+    }
+    let first = table.dispatch(0).unwrap().unwrap();
+    let old = table.park(0, &first).unwrap();
+    let running = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(running.thread(), id(2));
+    assert_eq!(table.revoke_inactive(0), Err(Error::ActiveGrant));
+    table.validate_wake(0, &old).unwrap();
+    table.finish(0, &running, Disposition::Ready).unwrap();
+    let next = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(next.thread(), id(3));
+    table.finish(0, &next, Disposition::Ready).unwrap();
+    table.revoke_inactive(0).unwrap();
+    assert!(table.is_drained());
+    assert!(table.dispatch(0).unwrap().is_none());
+    assert_eq!(table.wake(0, &old), Err(Error::UnknownThread));
+    assert_eq!(
+        table.finish(0, &first, Disposition::Retired),
+        Err(Error::UnknownThread)
+    );
+
+    table.register(id(1), 1, 0).unwrap();
+    let reused = table.dispatch(0).unwrap().unwrap();
+    let new = table.park(0, &reused).unwrap();
+    assert_ne!(new, old);
+    assert_eq!(table.wake(0, &old), Err(Error::StaleGrant));
+    table.wake(0, &new).unwrap();
+    let final_run = table.dispatch(0).unwrap().unwrap();
+    table.finish(0, &final_run, Disposition::Retired).unwrap();
+    assert!(table.is_drained());
+}
+
+#[test]
+fn inactive_shutdown_preserves_foreign_cpu_and_inflight_migration() {
+    let mut table = Owners::<3, 2, 3>::new().unwrap();
+    for thread in 1..=2 {
+        table.register(id(thread), 3, 0).unwrap();
+    }
+    table.register(id(3), 3, 1).unwrap();
+    assert_eq!(table.revoke_inactive(2), Err(Error::InvalidCpu));
+    assert_eq!(table.revoke_inactive(0), Err(Error::NotOwner));
+    assert_eq!(table.revoke_inactive(1), Err(Error::NotOwner));
+    let moving = table.begin_migration(id(3), 1, 0).unwrap();
+    assert_eq!(table.revoke_inactive(0), Err(Error::ActiveGrant));
+    assert_eq!(table.revoke_inactive(1), Err(Error::ActiveGrant));
+    table.accept(0, &moving).unwrap();
+    for thread in 1..=3 {
+        let run = table.dispatch(0).unwrap().unwrap();
+        assert_eq!(run.thread(), id(thread));
+        table.finish(0, &run, Disposition::Ready).unwrap();
+    }
+    table.revoke_inactive(0).unwrap();
+    assert!(table.is_drained());
+    assert_eq!(table.accept(0, &moving), Err(Error::UnknownThread));
+    assert!(table.dispatch(0).unwrap().is_none());
+    assert!(table.dispatch(1).unwrap().is_none());
+}
+
+#[test]
+fn inactive_shutdown_does_not_require_a_new_generation() {
+    let mut table = Owners::<1, 1, 1>::new().unwrap();
+    table.register(id(1), 1, 0).unwrap();
+    let run = table.dispatch(0).unwrap().unwrap();
+    let old = table.park(0, &run).unwrap();
+    table.generation = u64::MAX;
+    table.revoke_inactive(0).unwrap();
+    assert!(table.is_drained());
+    assert_eq!(table.wake(0, &old), Err(Error::UnknownThread));
+    assert_eq!(table.register(id(1), 1, 0), Err(Error::GenerationExhausted));
+    assert!(table.is_drained());
+}
