@@ -837,6 +837,12 @@ impl NativeAuthority {
             .map_err(|_| "native-claims-allocation")?;
         current_claims.extend_from_slice(&inventory.claims[..current.extent_count]);
         let previous = inventory.scan(&mut partition, scope, state.previous, state.current)?;
+        // Reserve the sole owner before measuring guard creation so a logged
+        // successful creation has no remaining fallible admission step.
+        let mut owner = Vec::new();
+        owner
+            .try_reserve_exact(1)
+            .map_err(|_| "native-authority-allocation")?;
         #[cfg(not(feature = "vm-test"))]
         let before = crate::memory::heap::usage();
         let guard = HeapGuard::new_heap(
@@ -859,10 +865,6 @@ impl NativeAuthority {
             HeapError::Guard(_) => "native-retained-inventory",
             HeapError::Allocation => "native-guard-allocation",
         })?;
-        let mut owner = Vec::new();
-        owner
-            .try_reserve_exact(1)
-            .map_err(|_| "native-authority-allocation")?;
         owner.push(Self {
             scope,
             guard,
