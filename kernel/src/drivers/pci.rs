@@ -5,6 +5,10 @@ mod inventory;
 #[cfg(not(test))]
 pub(crate) use inventory::report_storage;
 
+#[cfg(test)]
+#[path = "pci_registry.rs"]
+mod registry;
+
 #[cfg(not(test))]
 use core::arch::asm;
 
