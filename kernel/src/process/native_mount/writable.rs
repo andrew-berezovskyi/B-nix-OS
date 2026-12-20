@@ -10,7 +10,9 @@ use bnix_rootfs::{
     namespace_edit,
     space::Extent,
     volume_read::{self, PathScratch},
-    writable_mount::{Error as MountError, LookupScratch, WritableMount, WriteOptions},
+    writable_mount::{
+        Error as MountError, LookupScratch, NestedCreation, WritableMount, WriteOptions,
+    },
 };
 use bnix_vfs::Seek;
 use core::num::{NonZeroU32, NonZeroU64};
@@ -30,6 +32,7 @@ pub(crate) enum WriteMode {
     Scoped,
     Native,
     Nested,
+    NestedCreate,
 }
 
 struct FilesystemBuffers {
@@ -186,7 +189,7 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
             OpenAccess::WriteOnly => Access::WriteOnly,
             OpenAccess::ReadWrite => Access::ReadWrite,
         };
-        let result = if self.mode == WriteMode::Nested {
+        let result = if matches!(self.mode, WriteMode::Nested | WriteMode::NestedCreate) {
             self.volume
                 .open_path(id, path, access, self.lookup.scratch())
         } else {
@@ -246,11 +249,12 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
                 self.buffers.buffered(&mut self.payload),
                 options,
             ),
+            WriteMode::NestedCreate => return Err(UNSUPPORTED),
         };
         result.map_err(mount_error)
     }
     fn rename(&mut self, id: NonZeroU64, descriptor: usize, destination: &str) -> Result<(), i64> {
-        if self.mode == WriteMode::Nested {
+        if matches!(self.mode, WriteMode::Nested | WriteMode::NestedCreate) {
             return Err(UNSUPPORTED);
         }
         // The scheduler has already captured one canonical absolute path and
@@ -263,7 +267,7 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
             .map_err(mount_error)
     }
     fn remove_entry(&mut self, id: NonZeroU64, path: &str, kind: RemoveKind) -> Result<(), i64> {
-        if self.mode == WriteMode::Nested {
+        if matches!(self.mode, WriteMode::Nested | WriteMode::NestedCreate) {
             return Err(UNSUPPORTED);
         }
         let removal = match kind {
@@ -283,8 +287,27 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
         kind: CreateKind,
         mode: u16,
     ) -> Result<(), i64> {
-        if self.mode == WriteMode::Nested {
-            return Err(UNSUPPORTED);
+        match self.mode {
+            WriteMode::Nested => return Err(UNSUPPORTED),
+            WriteMode::NestedCreate => {
+                if !matches!(kind, CreateKind::File) {
+                    return Err(UNSUPPORTED);
+                }
+                let (parent, name) = path.rsplit_once('/').ok_or(BAD_ARGUMENT)?;
+                return self
+                    .volume
+                    .create_file_in(
+                        id,
+                        NestedCreation { parent, name, mode },
+                        &[],
+                        self.lookup.scratch(),
+                        self.buffers.namespace(),
+                        8,
+                    )
+                    .map(|_| ())
+                    .map_err(mount_error);
+            }
+            _ => {}
         }
         let creation = match kind {
             CreateKind::File => namespace_edit::Creation::File { mode },
