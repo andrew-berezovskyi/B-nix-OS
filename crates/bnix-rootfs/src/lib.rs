@@ -22,6 +22,7 @@ pub mod namespace_edit;
 pub mod replacement;
 pub mod volume;
 pub mod volume_read;
+pub mod writable_mount;
 
 const MAGIC: &[u8; 8] = b"BNIXROOT";
 const VERSION: u16 = 1;

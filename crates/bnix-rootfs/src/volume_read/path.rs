@@ -1,6 +1,6 @@
 //! Traverse a bounded canonical path through the stable inode index.
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 
 use super::{
     BlockDevice, Checkpoint, Credentials, Error, Extent, Geometry, Kind, Limits, Reader,
@@ -35,6 +35,7 @@ pub struct OpenFile {
     checkpoint: Checkpoint,
     geometry: Geometry,
     credentials: Credentials,
+    access: file::Access,
     lba: u64,
     inode: inode::Metadata,
     checksum: u32,
@@ -43,6 +44,10 @@ pub struct OpenFile {
 impl OpenFile {
     pub fn len_bytes(&self) -> u64 {
         self.inode.len_bytes
+    }
+
+    pub fn inode_id(&self) -> NonZeroU64 {
+        self.inode.inode
     }
 }
 
@@ -87,15 +92,31 @@ impl<D: BlockDevice> Reader<'_, '_, D> {
         scratch: PathScratch<'_>,
         limits: Limits,
     ) -> Result<OpenFile, Error<D::Error>> {
+        self.open_path_access(path, credentials, file::Access::ReadOnly, scratch, limits)
+    }
+
+    /// Authorize a requested access mode without reading file payload bytes.
+    /// The immutable handle cannot read unless its granted mode permits it.
+    pub(crate) fn open_path_access(
+        &mut self,
+        path: &str,
+        credentials: Credentials,
+        access: file::Access,
+        scratch: PathScratch<'_>,
+        limits: Limits,
+    ) -> Result<OpenFile, Error<D::Error>> {
         let resolved = self.resolve_path(path, credentials, scratch, &limits)?;
         let inode = resolved.inode.metadata();
-        if !file::may_read(inode, credentials) {
+        if (access.permits_read() && !file::may_read(inode, credentials))
+            || (access.permits_write() && !file::may_write(inode, credentials))
+        {
             return Err(Error::Denied);
         }
         Ok(OpenFile {
             checkpoint: self.checkpoint,
             geometry: self.geometry,
             credentials,
+            access,
             lba: resolved.lba,
             inode,
             checksum: resolved.inode.checksum(),
@@ -126,6 +147,9 @@ impl<D: BlockDevice> Reader<'_, '_, D> {
         transfer_sector: &mut [u8],
         limit: NonZeroU32,
     ) -> Result<usize, Error<D::Error>> {
+        if !handle.access.permits_read() {
+            return Err(Error::Denied);
+        }
         self.open_length(handle)?;
         let sector = inode_sector
             .get_mut(..self.geometry.block_bytes() as usize)

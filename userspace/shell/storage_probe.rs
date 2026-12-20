@@ -1,6 +1,6 @@
-//! Opt-in native syscall regression for the ordinary read-only mounted service.
+//! Opt-in native syscall regressions for the ordinary mounted services.
 
-use bnix_abi::{FIRST_FILE_DESCRIPTOR, syscall};
+use bnix_abi::{FIRST_FILE_DESCRIPTOR, file_access, syscall};
 use bnix_runtime::{WriteError, exit, write_console};
 use core::arch::asm;
 
@@ -20,11 +20,15 @@ fn call(number: u64, a: u64, b: u64, c: u64) -> i64 {
 }
 
 fn open(path: &str) -> i64 {
+    open_access(path, file_access::READ_ONLY)
+}
+
+fn open_access(path: &str, access: u64) -> i64 {
     call(
         syscall::FILE_OPEN,
         path.as_ptr() as u64,
         path.len() as u64,
-        0,
+        access,
     )
 }
 
@@ -114,6 +118,46 @@ fn fresh() -> bool {
     (first..first + SLOTS).all(|descriptor| close(descriptor) == 0) && stale_descriptors_rejected()
 }
 
+fn write(descriptor: u64, input: &[u8]) -> i64 {
+    call(
+        syscall::FILE_WRITE,
+        descriptor,
+        input.as_ptr() as u64,
+        input.len() as u64,
+    )
+}
+
+fn exercise_write() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let peer = first + 1;
+    let patch = b"BNIX-RANGE";
+    let mut before = [0; 10];
+    let mut after = [0; 10];
+    let mut observed = [0; 10];
+    open_access(MOTD, file_access::WRITE_ONLY) == -30
+        && open_access(REPORT, 3) == -22
+        && open_access(REPORT, file_access::READ_WRITE) == first as i64
+        && open(REPORT) == peer as i64
+        && seek(first, 509, 0) == 509
+        && read(first, &mut before) == 10
+        && payload_matches(&before, 509)
+        && seek(first, 509, 0) == 509
+        && seek(peer, 509, 0) == 509
+        && write(peer, patch) == -9
+        && call(syscall::FILE_WRITE, first, 0xffff_8000_0000_0000, 10) == -14
+        && seek(first, 0, 1) == 509
+        && write(first, patch) == 10
+        && seek(first, 0, 1) == 519
+        && seek(first, 509, 0) == 509
+        && read(first, &mut after) == 10
+        && &after == patch
+        && read(peer, &mut observed) == 10
+        && &observed == patch
+        && close(first) == 0
+        && write(first, patch) == -9
+        && close(peer) == 0
+}
+
 pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
     match line {
         b"fd-fault" => {
@@ -132,6 +176,14 @@ pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
                 exit(1);
             }
             write_console(b"storage-fd-fresh-ok\n")?;
+            Ok(Some(0))
+        }
+        b"rw-write" => {
+            if !exercise_write() {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(b"storage-rw-write-ok\n")?;
             Ok(Some(0))
         }
         _ => Ok(None),

@@ -1,4 +1,4 @@
-//! A scoped read-only RootFS mount for the ordinary boot supervisor.
+//! Scoped RootFS mounts for the ordinary boot supervisor.
 //!
 //! The opt-in platform owner supplies the validated volume for the entire
 //! process run. Native file descriptors retain the existing eight-slot ABI
@@ -21,6 +21,10 @@ use super::{
     AddressSpace, BAD_ARGUMENT, BAD_HANDLE, Error, FrameAllocator, IO_ERROR, Tables, elf,
     native_files::{self, ArchiveFiles, ExternalService, FileOperations, Files, Request},
 };
+use native_files::{OpenAccess, READ_ONLY_FS};
+
+#[cfg(feature = "storage-write-service")]
+mod writable;
 
 const CAPACITY: usize = 8;
 const SECTOR: usize = 512;
@@ -46,25 +50,101 @@ struct Totals {
     archive_opens: usize,
     persistent_opens: usize,
     persistent_bytes: usize,
+    persistent_written: usize,
 }
 
-struct Service<'a, 'device, 'root, 'archive, D: BlockDevice> {
+trait MountBackend {
+    fn register(&mut self, id: NonZeroU64, credentials: Credentials) -> Result<(), i64>;
+    fn remove(&mut self, id: NonZeroU64) -> Result<(), i64>;
+    fn open(&mut self, id: NonZeroU64, path: &str, access: OpenAccess) -> Result<usize, i64>;
+    fn read(&mut self, id: NonZeroU64, descriptor: usize, output: &mut [u8]) -> Result<usize, i64>;
+    fn seek(&mut self, id: NonZeroU64, descriptor: usize, position: Seek) -> Result<u64, i64>;
+    fn close(&mut self, id: NonZeroU64, descriptor: usize) -> Result<(), i64>;
+    fn write(&mut self, _id: NonZeroU64, _descriptor: usize, _input: &[u8]) -> Result<usize, i64> {
+        Err(BAD_HANDLE)
+    }
+    fn requires_recovery(&self) -> bool {
+        false
+    }
+}
+
+struct ReadOnlyBackend<'a, 'device, 'root, D: BlockDevice> {
     volume: &'a mut MountedVolume<'device, 'root, D, CAPACITY, CAPACITY>,
+    index: [Option<inode_index::Entry>; 64],
+}
+
+impl<D: BlockDevice> MountBackend for ReadOnlyBackend<'_, '_, '_, D> {
+    fn register(&mut self, id: NonZeroU64, credentials: Credentials) -> Result<(), i64> {
+        self.volume.register(id, credentials).map_err(mount_error)
+    }
+    fn remove(&mut self, id: NonZeroU64) -> Result<(), i64> {
+        self.volume.remove(id).map_err(mount_error)
+    }
+    fn open(&mut self, id: NonZeroU64, path: &str, access: OpenAccess) -> Result<usize, i64> {
+        if access != OpenAccess::ReadOnly {
+            return Err(READ_ONLY_FS);
+        }
+        self.volume
+            .open(
+                id,
+                path,
+                PathScratch {
+                    extents: &mut [Extent { start: 0, end: 0 }; 8],
+                    index: &mut self.index,
+                    sector: &mut [0; SECTOR],
+                    inode: &mut [0; SECTOR],
+                },
+                limits(),
+            )
+            .map_err(mount_error)
+    }
+    fn read(&mut self, id: NonZeroU64, descriptor: usize, output: &mut [u8]) -> Result<usize, i64> {
+        self.volume
+            .read(
+                id,
+                descriptor,
+                output,
+                ReadScratch {
+                    inode: &mut [0; SECTOR],
+                    sector: &mut [0; SECTOR],
+                    limit: NonZeroU32::MIN,
+                },
+            )
+            .map_err(mount_error)
+    }
+    fn seek(&mut self, id: NonZeroU64, descriptor: usize, position: Seek) -> Result<u64, i64> {
+        self.volume
+            .seek(id, descriptor, position)
+            .map_err(mount_error)
+    }
+    fn close(&mut self, id: NonZeroU64, descriptor: usize) -> Result<(), i64> {
+        self.volume.close(id, descriptor).map_err(mount_error)
+    }
+}
+
+fn limits() -> Limits {
+    Limits {
+        directory_blocks: NonZeroU32::new(4).unwrap(),
+        index_blocks: NonZeroU32::new(38).unwrap(),
+        data_transfer: NonZeroU32::MIN,
+    }
+}
+
+struct Service<'a, 'archive, M: MountBackend> {
+    volume: &'a mut M,
     archive: &'a Archive<'archive>,
     owners: [Option<Owner<'archive>>; CAPACITY],
-    index: [Option<inode_index::Entry>; 64],
     totals: Totals,
 }
 
-struct Operations<'a, 'device, 'root, 'archive, D: BlockDevice> {
-    volume: &'a mut MountedVolume<'device, 'root, D, CAPACITY, CAPACITY>,
+struct Operations<'a, 'archive, M: MountBackend> {
+    volume: &'a mut M,
     archive: &'a Archive<'archive>,
     owner: &'a mut Owner<'archive>,
-    index: &'a mut [Option<inode_index::Entry>],
     totals: &'a mut Totals,
 }
 
-impl<'archive, D: BlockDevice> Operations<'_, '_, '_, 'archive, D> {
+impl<'archive, M: MountBackend> Operations<'_, 'archive, M> {
     fn owner_id(&self) -> NonZeroU64 {
         NonZeroU64::new(self.owner.id.get()).expect("live process identity")
     }
@@ -86,8 +166,12 @@ impl<'archive, D: BlockDevice> Operations<'_, '_, '_, 'archive, D> {
     }
 }
 
-impl<D: BlockDevice> FileOperations for Operations<'_, '_, '_, '_, D> {
+impl<M: MountBackend> FileOperations for Operations<'_, '_, M> {
     fn open(&mut self, path: &str) -> Result<usize, i64> {
+        self.open_with_access(path, OpenAccess::ReadOnly)
+    }
+
+    fn open_with_access(&mut self, path: &str, access: OpenAccess) -> Result<usize, i64> {
         let slot = self
             .owner
             .handles
@@ -96,28 +180,11 @@ impl<D: BlockDevice> FileOperations for Operations<'_, '_, '_, '_, D> {
             .ok_or(-24)?;
         let handle = if let Some(relative) = path.strip_prefix(MOUNT_PREFIX) {
             let owner = self.owner_id();
-            let descriptor = self
-                .volume
-                .open(
-                    owner,
-                    relative,
-                    PathScratch {
-                        extents: &mut [Extent { start: 0, end: 0 }; 8],
-                        index: self.index,
-                        sector: &mut [0; SECTOR],
-                        inode: &mut [0; SECTOR],
-                    },
-                    Limits {
-                        directory_blocks: NonZeroU32::new(4).unwrap(),
-                        index_blocks: NonZeroU32::new(38).unwrap(),
-                        data_transfer: NonZeroU32::MIN,
-                    },
-                )
-                .map_err(mount_error)?;
+            let descriptor = self.volume.open(owner, relative, access)?;
             self.totals.persistent_opens = self.totals.persistent_opens.saturating_add(1);
             Handle::Persistent(descriptor)
         } else {
-            let descriptor = self.archive().open(path)?;
+            let descriptor = self.archive().open_with_access(path, access)?;
             self.totals.archive_opens = self.totals.archive_opens.saturating_add(1);
             Handle::Archive(descriptor)
         };
@@ -130,19 +197,7 @@ impl<D: BlockDevice> FileOperations for Operations<'_, '_, '_, '_, D> {
             Handle::Archive(descriptor) => self.archive().read(descriptor, output),
             Handle::Persistent(descriptor) => {
                 let owner = self.owner_id();
-                let count = self
-                    .volume
-                    .read(
-                        owner,
-                        descriptor,
-                        output,
-                        ReadScratch {
-                            inode: &mut [0; SECTOR],
-                            sector: &mut [0; SECTOR],
-                            limit: NonZeroU32::MIN,
-                        },
-                    )
-                    .map_err(mount_error)?;
+                let count = self.volume.read(owner, descriptor, output)?;
                 self.totals.persistent_bytes = self.totals.persistent_bytes.saturating_add(count);
                 Ok(count)
             }
@@ -153,10 +208,7 @@ impl<D: BlockDevice> FileOperations for Operations<'_, '_, '_, '_, D> {
         let owner = self.owner_id();
         match self.handle(slot)? {
             Handle::Archive(descriptor) => self.archive().seek(descriptor, position),
-            Handle::Persistent(descriptor) => self
-                .volume
-                .seek(owner, descriptor, position)
-                .map_err(mount_error),
+            Handle::Persistent(descriptor) => self.volume.seek(owner, descriptor, position),
         }
     }
 
@@ -164,12 +216,20 @@ impl<D: BlockDevice> FileOperations for Operations<'_, '_, '_, '_, D> {
         let owner = self.owner_id();
         match self.handle(slot)? {
             Handle::Archive(descriptor) => self.archive().close(descriptor)?,
-            Handle::Persistent(descriptor) => {
-                self.volume.close(owner, descriptor).map_err(mount_error)?
-            }
+            Handle::Persistent(descriptor) => self.volume.close(owner, descriptor)?,
         }
         self.owner.handles[slot] = None;
         Ok(())
+    }
+
+    fn write(&mut self, slot: usize, input: &[u8]) -> Result<usize, i64> {
+        let Handle::Persistent(descriptor) = self.handle(slot)? else {
+            return Err(BAD_HANDLE);
+        };
+        let owner = self.owner_id();
+        let count = self.volume.write(owner, descriptor, input)?;
+        self.totals.persistent_written = self.totals.persistent_written.saturating_add(count);
+        Ok(count)
     }
 }
 
@@ -189,7 +249,7 @@ fn mount_error<E>(error: MountError<E>) -> i64 {
     }
 }
 
-impl<D: BlockDevice> Service<'_, '_, '_, '_, D> {
+impl<M: MountBackend> Service<'_, '_, M> {
     fn ensure_owner(&mut self, id: Pid) -> Result<usize, i64> {
         if let Some(index) = self
             .owners
@@ -213,8 +273,7 @@ impl<D: BlockDevice> Service<'_, '_, '_, '_, D> {
             }
         };
         self.volume
-            .register(NonZeroU64::new(id.get()).unwrap(), credentials)
-            .map_err(mount_error)?;
+            .register(NonZeroU64::new(id.get()).unwrap(), credentials)?;
         self.owners[index] = Some(Owner {
             id,
             archive: Files::new(),
@@ -225,7 +284,7 @@ impl<D: BlockDevice> Service<'_, '_, '_, '_, D> {
     }
 }
 
-impl<D: BlockDevice> ExternalService for Service<'_, '_, '_, '_, D> {
+impl<M: MountBackend> ExternalService for Service<'_, '_, M> {
     fn serve(&mut self, id: Pid, space: &mut AddressSpace<'_>, request: Request) -> i64 {
         let index = match self.ensure_owner(id) {
             Ok(index) => index,
@@ -235,7 +294,6 @@ impl<D: BlockDevice> ExternalService for Service<'_, '_, '_, '_, D> {
             volume: self.volume,
             archive: self.archive,
             owner: self.owners[index].as_mut().unwrap(),
-            index: &mut self.index,
             totals: &mut self.totals,
         };
         native_files::serve_with(&mut operations, space, request)
@@ -266,7 +324,7 @@ impl<D: BlockDevice> ExternalService for Service<'_, '_, '_, '_, D> {
     }
 }
 
-impl<D: BlockDevice> Drop for Service<'_, '_, '_, '_, D> {
+impl<M: MountBackend> Drop for Service<'_, '_, M> {
     fn drop(&mut self) {
         for owner in self.owners.iter().flatten() {
             assert!(
@@ -286,20 +344,48 @@ pub(crate) fn boot<'kernel, D: BlockDevice>(
     archive: &Archive<'kernel>,
     volume: &mut MountedVolume<'_, '_, D, CAPACITY, CAPACITY>,
 ) -> Result<(), elf::LoadError> {
+    let mut backend = ReadOnlyBackend {
+        volume,
+        index: [None; 64],
+    };
+    boot_backend(tables, frames, executable, archive, &mut backend, false)
+}
+
+fn boot_backend<'kernel, M: MountBackend>(
+    tables: &'kernel Tables,
+    frames: &mut FrameAllocator<'_>,
+    executable: &[u8],
+    archive: &Archive<'kernel>,
+    volume: &mut M,
+    writable: bool,
+) -> Result<(), elf::LoadError> {
     let mut service = Service {
         volume,
         archive,
         owners: [const { None }; CAPACITY],
-        index: [None; 64],
         totals: Totals::default(),
     };
     super::boot_init_inner(tables, frames, executable, archive, Some(&mut service))?;
-    if service.owners.iter().any(Option::is_some)
+    if service.volume.requires_recovery()
+        || service.owners.iter().any(Option::is_some)
         || service.totals.registered != service.totals.retired
     {
         return Err(Error::Control("native file owners remained after normal init exit").into());
     }
     let totals = &service.totals;
+    if writable {
+        crate::arch::serial::line(format_args!(
+            "BNIX_STORAGE_NATIVE_WRITE_FILES owners={} retired={} archive_opens={} persistent_opens={} persistent_read_bytes={} persistent_written_bytes={} retired_open={} descriptors=0",
+            totals.registered,
+            totals.retired,
+            totals.archive_opens,
+            totals.persistent_opens,
+            totals.persistent_bytes,
+            totals.persistent_written,
+            totals.retired_open_handles
+        ));
+        return Ok(());
+    }
     crate::arch::serial::line(format_args!(
         "BNIX_STORAGE_NATIVE_FILES owners={} retired={} archive_opens={} persistent_opens={} persistent_read_bytes={} retired_open={} descriptors=0",
         totals.registered,
@@ -311,3 +397,6 @@ pub(crate) fn boot<'kernel, D: BlockDevice>(
     ));
     Ok(())
 }
+
+#[cfg(feature = "storage-write-service")]
+pub(crate) use writable::boot as boot_writable;

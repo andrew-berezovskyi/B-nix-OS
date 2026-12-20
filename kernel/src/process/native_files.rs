@@ -1,6 +1,8 @@
-//! Scheduler-owned read-only file requests from native processes.
+//! Scheduler-owned file requests from native processes.
 
-use bnix_abi::{FIRST_FILE_DESCRIPTOR, MAX_FILE_READ_BYTES, syscall};
+use bnix_abi::{
+    FIRST_FILE_DESCRIPTOR, MAX_FILE_READ_BYTES, MAX_FILE_WRITE_BYTES, file_access, syscall,
+};
 use bnix_initramfs::Archive;
 use bnix_vfs::{Descriptors, Error as FileError, Seek, initramfs::ArchiveFile};
 use core::convert::Infallible;
@@ -11,11 +13,15 @@ use super::{
 
 const MISSING_FILE: i64 = -2;
 const TABLE_FULL: i64 = -24;
+pub(super) const READ_ONLY_FS: i64 = -30;
 
 pub(super) type Files<'a> = Descriptors<ArchiveFile<'a>, 8>;
 
 pub(super) enum Request {
-    Open(spawn_input::SpawnInput),
+    Open {
+        path: spawn_input::SpawnInput,
+        access: OpenAccess,
+    },
     Read {
         slot: usize,
         address: u64,
@@ -26,14 +32,30 @@ pub(super) enum Request {
         position: Seek,
     },
     Close(usize),
+    Write {
+        slot: usize,
+        bytes: [u8; MAX_FILE_WRITE_BYTES],
+        length: usize,
+    },
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum OpenAccess {
+    ReadOnly,
+    WriteOnly,
+    ReadWrite,
 }
 
 pub(super) fn capture(space: &AddressSpace<'_>, frame: &Frame) -> Result<Request, i64> {
     if frame.rax == syscall::FILE_OPEN {
-        if frame.rdx != 0 {
-            return Err(BAD_ARGUMENT);
-        }
-        return spawn_input::capture(space, frame.rdi, frame.rsi, 0, 0).map(Request::Open);
+        let access = match frame.rdx {
+            file_access::READ_ONLY => OpenAccess::ReadOnly,
+            file_access::WRITE_ONLY => OpenAccess::WriteOnly,
+            file_access::READ_WRITE => OpenAccess::ReadWrite,
+            _ => return Err(BAD_ARGUMENT),
+        };
+        let path = spawn_input::capture(space, frame.rdi, frame.rsi, 0, 0)?;
+        return Ok(Request::Open { path, access });
     }
     let slot = frame
         .rdi
@@ -62,6 +84,18 @@ pub(super) fn capture(space: &AddressSpace<'_>, frame: &Frame) -> Result<Request
             Ok(Request::Seek { slot, position })
         }
         syscall::FILE_CLOSE => Ok(Request::Close(slot)),
+        syscall::FILE_WRITE if frame.rdx <= MAX_FILE_WRITE_BYTES as u64 => {
+            let length = frame.rdx as usize;
+            let mut bytes = [0; MAX_FILE_WRITE_BYTES];
+            space
+                .copy_from_user(frame.rsi, &mut bytes[..length])
+                .map_err(user_error)?;
+            Ok(Request::Write {
+                slot,
+                bytes,
+                length,
+            })
+        }
         _ => Err(BAD_ARGUMENT),
     }
 }
@@ -80,11 +114,22 @@ pub(super) fn serve<'archive>(
 /// shared user-copy path advances or rolls back that owner's cursor only.
 pub(super) trait FileOperations {
     fn open(&mut self, path: &str) -> Result<usize, i64>;
+    fn open_with_access(&mut self, path: &str, access: OpenAccess) -> Result<usize, i64> {
+        if access != OpenAccess::ReadOnly {
+            return Err(READ_ONLY_FS);
+        }
+        self.open(path)
+    }
     /// On error preserve the descriptor position. A successful result counts
     /// exactly the bytes copied into the bounded output buffer.
     fn read(&mut self, slot: usize, output: &mut [u8]) -> Result<usize, i64>;
     fn seek(&mut self, slot: usize, position: Seek) -> Result<u64, i64>;
     fn close(&mut self, slot: usize) -> Result<(), i64>;
+    /// Only an admitted writable descriptor may commit the captured source.
+    /// On uncertainty, the owner must refuse further mutations until recovery.
+    fn write(&mut self, _slot: usize, _input: &[u8]) -> Result<usize, i64> {
+        Err(BAD_HANDLE)
+    }
 }
 
 /// A scoped service receives identities selected by the scheduler, never a
@@ -137,8 +182,8 @@ fn execute(
     request: Request,
 ) -> Result<i64, i64> {
     match request {
-        Request::Open(path) => {
-            let slot = files.open(path.path())?;
+        Request::Open { path, access } => {
+            let slot = files.open_with_access(path.path(), access)?;
             Ok((FIRST_FILE_DESCRIPTOR + slot as u64) as i64)
         }
         Request::Read {
@@ -174,6 +219,17 @@ fn execute(
             })
         }
         Request::Close(slot) => files.close(slot).map(|()| 0),
+        Request::Write {
+            slot,
+            bytes,
+            length,
+        } => {
+            let count = files.write(slot, &bytes[..length])?;
+            if count > length {
+                return Err(IO_ERROR);
+            }
+            Ok(count as i64)
+        }
     }
 }
 

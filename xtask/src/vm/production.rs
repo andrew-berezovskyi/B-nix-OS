@@ -238,9 +238,16 @@ fn storage_native_verdict(log: &str, case: StorageCase) -> Result {
 }
 
 fn mounted_owner_verdict(log: &str, expected: Option<&str>, release_marker: &str) -> Result {
-    let mut lines = log
-        .lines()
-        .filter(|line| line.starts_with("BNIX_STORAGE_NATIVE_FILES "));
+    native_owner_verdict(log, "BNIX_STORAGE_NATIVE_FILES ", expected, release_marker)
+}
+
+fn native_owner_verdict(
+    log: &str,
+    prefix: &str,
+    expected: Option<&str>,
+    release_marker: &str,
+) -> Result {
+    let mut lines = log.lines().filter(|line| line.starts_with(prefix));
     if lines.next() != expected || lines.next().is_some() {
         return Err("missing exact native mounted file descriptor ownership evidence".into());
     }
@@ -358,17 +365,24 @@ impl StorageCase {
 }
 
 fn storage_service_verdict(log: &str, case: StorageCase) -> Result {
-    let mut evidence = log
-        .lines()
-        .filter(|line| line.starts_with("BNIX_STORAGE_SERVICE "));
-    if evidence.next() != Some(case.marker()) || evidence.next().is_some() {
-        return Err(format!("missing exact storage service evidence {:?}", case.marker()).into());
+    storage_result_verdict(
+        log,
+        "BNIX_STORAGE_SERVICE ",
+        case.marker(),
+        case.late_device() || case == StorageCase::TargetAbsent,
+    )
+}
+
+fn storage_result_verdict(log: &str, prefix: &str, marker: &str, expect_ready: bool) -> Result {
+    let mut evidence = log.lines().filter(|line| line.starts_with(prefix));
+    if evidence.next() != Some(marker) || evidence.next().is_some() {
+        return Err(format!("missing exact storage service evidence {marker:?}").into());
     }
     let mut hotplug_ready = log
         .lines()
         .filter(|line| line.starts_with("BNIX_PCI_HOTPLUG_READY "));
-    let expected = (case.late_device() || case == StorageCase::TargetAbsent)
-        .then_some("BNIX_PCI_HOTPLUG_READY bridge=00:06.0 bus=01 target=01:00.0");
+    let expected =
+        expect_ready.then_some("BNIX_PCI_HOTPLUG_READY bridge=00:06.0 bus=01 target=01:00.0");
     if hotplug_ready.next() != expected || hotplug_ready.next().is_some() {
         return Err("unexpected storage service hotplug readiness".into());
     }
@@ -381,7 +395,7 @@ fn storage_service_verdict(log: &str, case: StorageCase) -> Result {
         return Err("missing exact reserved PCI route evidence".into());
     }
     if let (Some(route), Some(ready)) = (expected_route, expected) {
-        if !matches!((log.find(route), log.find(ready), log.find(case.marker())), (Some(a), Some(b), Some(c)) if a < b && b < c)
+        if !matches!((log.find(route), log.find(ready), log.find(marker)), (Some(a), Some(b), Some(c)) if a < b && b < c)
         {
             return Err(
                 "reserved route, hotplug readiness, and storage result out of order".into(),
@@ -579,13 +593,14 @@ fn stock_shell_refusal() -> Result {
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();
     const UNKNOWN: &str = "shell: unknown command";
-    const INPUT: [(&str, &[u8]); 7] = [
+    const INPUT: [(&str, &[u8]); 8] = [
         COMMANDS[0],
         COMMANDS[1],
         COMMANDS[2],
         COMMANDS[3],
         (MISSING, b"fd-fault\r"),
         (UNKNOWN, b"fd-fresh\r"),
+        (UNKNOWN, b"rw-write\r"),
         (UNKNOWN, b"exit 23\r"),
     ];
     let byte_count = INPUT.iter().map(|(_, bytes)| bytes.len()).sum();
@@ -600,9 +615,10 @@ fn stock_shell_refusal() -> Result {
             |log| {
                 super::native_topology_verdict(log, 1)?;
                 ap_timer_verdict(log, 1, true)?;
-                if log.lines().filter(|&line| line == UNKNOWN).count() != 2
+                if log.lines().filter(|&line| line == UNKNOWN).count() != 3
                     || log.contains("storage-fd-fault-ready")
                     || log.contains("storage-fd-fresh-ok")
+                    || log.contains("storage-rw-write-ok")
                     || log.contains("storage-probe-failed")
                 {
                     return Err(
@@ -650,6 +666,203 @@ fn storage_lifecycle_verdict(log: &str, expect_smap: bool, byte_count: usize) ->
         ),
         StorageCase::ReadOnly.marker(),
     )
+}
+
+const WRITE_PUBLISHED: &str = "BNIX_STORAGE_WRITE_SERVICE outcome=ready bdf=01:00.0 generation=13 slot=0 root_lba=18 previous_generation=12 file_bytes=600 writes=6 flushes=2 readonly=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+const WRITE_REFUSED: &str = "BNIX_STORAGE_WRITE_SERVICE outcome=refused reason=readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+const WRITE_REOPENED: &str = "BNIX_STORAGE_SERVICE outcome=reopened bdf=01:00.0 generation=13 slot=0 root_lba=18 previous_generation=12 previous_root=8 file_bytes=600 range_bytes=10 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+
+/// Execute a real native write and a fresh read-only ordinary boot on the
+/// same disposable image, plus a read-only-feature refusal.
+pub(crate) fn storage_write_service() -> Result {
+    let output = std::path::PathBuf::from("target/bnix/storage-native-write");
+    let write_iso =
+        private_shell_image(Profile::StorageWriteService, &output, "storage-probe", true)?;
+    let reopen_iso = image(Profile::StorageReopenService)?;
+    for cpu in ["qemu64", "max"] {
+        let disk = super::virtio_namespace::write_at::create_disk(
+            &output,
+            super::virtio_namespace::write_at::Operation::Partial,
+        )?;
+        native_storage_write(&write_iso, &output, &disk, cpu)?;
+        native_storage_reopen(&reopen_iso, &output, &disk, cpu)?;
+        native_storage_refusal(&write_iso, &output, cpu)?;
+    }
+    Ok(())
+}
+
+fn native_storage_write(
+    iso: &Path,
+    output: &Path,
+    disk: &super::virtio_write::Disk,
+    cpu: &str,
+) -> Result {
+    const INPUT: [(&str, &[u8]); 6] = [
+        COMMANDS[0],
+        COMMANDS[1],
+        COMMANDS[2],
+        COMMANDS[3],
+        (MISSING, b"rw-write\r"),
+        ("storage-rw-write-ok", b"exit 23\r"),
+    ];
+    let id = format!("native-write-{cpu}");
+    let vars = copy_vars(output, &id)?;
+    let (command, endpoint) = late_storage_command(iso, &vars, disk.path(), false, cpu)?;
+    let boot = boot_case_with_fault(
+        command,
+        output,
+        &id,
+        &INPUT,
+        false,
+        Some(&endpoint),
+        |log| {
+            super::native_topology_verdict(log, 1)?;
+            ap_timer_verdict(log, 1, true)?;
+            storage_result_verdict(log, "BNIX_STORAGE_WRITE_SERVICE ", WRITE_PUBLISHED, true)?;
+            native_owner_verdict(
+                log,
+                "BNIX_STORAGE_NATIVE_WRITE_FILES ",
+                Some(
+                    "BNIX_STORAGE_NATIVE_WRITE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=2 persistent_read_bytes=30 persistent_written_bytes=10 retired_open=0 descriptors=0",
+                ),
+                WRITE_PUBLISHED,
+            )?;
+            if log
+                .lines()
+                .filter(|&line| line == "storage-rw-write-ok")
+                .count()
+                != 1
+                || log.contains("storage-probe-failed")
+            {
+                return Err("missing native write syscall evidence".into());
+            }
+            ready_verdict_with_count(
+                log,
+                cpu == "max",
+                INPUT.iter().map(|(_, bytes)| bytes.len()).sum(),
+            )
+        },
+    );
+    disk.verify_committed()?;
+    boot?;
+    println!("PASS {id} exact committed whole image");
+    Ok(())
+}
+
+fn native_storage_reopen(
+    iso: &Path,
+    output: &Path,
+    disk: &super::virtio_write::Disk,
+    cpu: &str,
+) -> Result {
+    let mut expected: Vec<u8> = (0..600)
+        .map(|index| (index as u8).wrapping_mul(17).wrapping_add(0x42))
+        .collect();
+    expected[509..519].copy_from_slice(b"BNIX-RANGE");
+    let last_line = expected
+        .rsplit(|&byte| byte == b'\n')
+        .next()
+        .expect("fixture payload");
+    let prompt = format!("{}bnix> ", String::from_utf8_lossy(last_line));
+    let input: [(&str, &[u8]); 6] = [
+        COMMANDS[0],
+        COMMANDS[1],
+        COMMANDS[2],
+        COMMANDS[3],
+        (MISSING, b"cat /mnt/rootfs/report\r"),
+        (&prompt, b"exit 23\r"),
+    ];
+    let id = format!("native-write-reopen-{cpu}");
+    let vars = copy_vars(output, &id)?;
+    let (command, endpoint) = late_storage_command(iso, &vars, disk.path(), true, cpu)?;
+    let boot = boot_case_with_fault(
+        command,
+        output,
+        &id,
+        &input,
+        false,
+        Some(&endpoint),
+        |log| {
+            super::native_topology_verdict(log, 1)?;
+            ap_timer_verdict(log, 1, true)?;
+            storage_result_verdict(log, "BNIX_STORAGE_SERVICE ", WRITE_REOPENED, true)?;
+            mounted_owner_verdict(
+                log,
+                Some(
+                    "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=1 persistent_read_bytes=600 retired_open=0 descriptors=0",
+                ),
+                WRITE_REOPENED,
+            )?;
+            let raw = fs::read(output.join(format!("{id}.serial.log")))?;
+            if raw
+                .windows(expected.len())
+                .filter(|window| *window == expected)
+                .count()
+                != 1
+            {
+                return Err(
+                    "reopened native file bytes did not match the durable publication".into(),
+                );
+            }
+            ready_verdict_with_count(
+                log,
+                cpu == "max",
+                input.iter().map(|(_, bytes)| bytes.len()).sum(),
+            )
+        },
+    );
+    disk.verify_committed()?;
+    boot?;
+    println!("PASS {id} exact durable whole image unchanged");
+    Ok(())
+}
+
+fn native_storage_refusal(iso: &Path, output: &Path, cpu: &str) -> Result {
+    let disk = super::virtio_namespace::service_disk(
+        output,
+        super::virtio_namespace::ServiceMedia::Healthy,
+    )?;
+    let id = format!("native-write-readonly-refused-{cpu}");
+    let vars = copy_vars(output, &id)?;
+    let (command, endpoint) = late_storage_command(iso, &vars, disk.path(), true, cpu)?;
+    let boot = boot_case_with_fault(
+        command,
+        output,
+        &id,
+        &COMMANDS,
+        false,
+        Some(&endpoint),
+        |log| {
+            super::native_topology_verdict(log, 1)?;
+            ap_timer_verdict(log, 1, true)?;
+            storage_result_verdict(log, "BNIX_STORAGE_WRITE_SERVICE ", WRITE_REFUSED, true)?;
+            native_owner_verdict(log, "BNIX_STORAGE_NATIVE_WRITE_FILES ", None, WRITE_REFUSED)?;
+            ready_verdict(log, cpu == "max")
+        },
+    );
+    disk.verify_committed()?;
+    boot?;
+    println!("PASS {id} whole disposable image unchanged");
+    Ok(())
+}
+
+fn late_storage_command(
+    iso: &Path,
+    vars: &Path,
+    disk: &Path,
+    readonly: bool,
+    cpu: &str,
+) -> Result<(std::process::Command, super::pci_hotplug::Endpoint)> {
+    let endpoint = super::pci_hotplug::Endpoint::create()?;
+    let mut command = qemu(iso, vars, 256, 1, true, cpu);
+    let path = disk.to_string_lossy().replace(',', ",,");
+    let media = if readonly {
+        "readonly=on,cache=writeback,werror=report,rerror=report"
+    } else {
+        "cache=writeback,werror=report,rerror=report"
+    };
+    command.args(["-device", "pcie-root-port,id=p416rp,bus=pcie.0,addr=0x6,slot=6,chassis=6,bus-reserve=1,mem-reserve=1M,pref64-reserve=1M", "-drive", &format!("if=none,id=pci-probe,format=raw,{media},file={path}"), "-qmp", &endpoint.qemu_argument()]);
+    Ok((command, endpoint))
 }
 
 pub(crate) fn disk_smoke(disk: &Path, output: &Path) -> Result {

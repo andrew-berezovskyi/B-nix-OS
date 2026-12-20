@@ -13,6 +13,24 @@ pub struct Credentials {
     pub gid: u32,
 }
 
+/// Access granted when a native filesystem owner opens an existing file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Access {
+    ReadOnly,
+    WriteOnly,
+    ReadWrite,
+}
+
+impl Access {
+    pub const fn permits_read(self) -> bool {
+        matches!(self, Self::ReadOnly | Self::ReadWrite)
+    }
+
+    pub const fn permits_write(self) -> bool {
+        matches!(self, Self::WriteOnly | Self::ReadWrite)
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error<E> {
     Denied,

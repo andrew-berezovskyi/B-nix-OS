@@ -59,6 +59,14 @@ pub enum ProcessError {
 pub struct ReadOnlyFile(u64);
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SeekFrom {
+    Start(u64),
+    Current(i64),
+    End(i64),
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 impl ReadOnlyFile {
     pub fn open(path: &str) -> Result<Self, ProcessError> {
         let result: i64;
@@ -89,6 +97,85 @@ impl ReadOnlyFile {
             Ok(read) if read <= count => Ok(read),
             Ok(_) => Err(ProcessError::InvalidResult),
             Err(_) => Err(ProcessError::Kernel(result)),
+        }
+    }
+
+    pub fn seek(&mut self, position: SeekFrom) -> Result<u64, ProcessError> {
+        seek_file(self.0, position)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn seek_file(descriptor: u64, position: SeekFrom) -> Result<u64, ProcessError> {
+    let (offset, origin) = match position {
+        SeekFrom::Start(offset) if offset <= i64::MAX as u64 => (offset, 0),
+        SeekFrom::Start(_) => return Err(ProcessError::InvalidResult),
+        SeekFrom::Current(offset) => (offset.cast_unsigned(), 1),
+        SeekFrom::End(offset) => (offset.cast_unsigned(), 2),
+    };
+    let result: i64;
+    // SAFETY: This native call carries only the live descriptor and fixed-width
+    // offset; the kernel validates its owner and checks the new cursor.
+    unsafe {
+        asm!("syscall", inlateout("rax") bnix_abi::syscall::FILE_SEEK => result,
+            in("rdi") descriptor, in("rsi") offset, in("rdx") origin,
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    u64::try_from(result).map_err(|_| ProcessError::Kernel(result))
+}
+
+/// A native writable file descriptor. Opening an immutable mount fails.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub struct WritableFile(u64);
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+impl WritableFile {
+    pub fn open(path: &str) -> Result<Self, ProcessError> {
+        let result: i64;
+        // SAFETY: The native kernel snapshots the immutable pathname and
+        // grants only the write-only access requested here.
+        unsafe {
+            asm!("syscall", inlateout("rax") bnix_abi::syscall::FILE_OPEN => result,
+                in("rdi") path.as_ptr(), in("rsi") path.len(), in("rdx") bnix_abi::file_access::WRITE_ONLY,
+                lateout("rcx") _, lateout("r11") _, options(nostack));
+        }
+        match u64::try_from(result) {
+            Ok(descriptor) if descriptor >= bnix_abi::FIRST_FILE_DESCRIPTOR => Ok(Self(descriptor)),
+            Ok(_) => Err(ProcessError::InvalidResult),
+            Err(_) => Err(ProcessError::Kernel(result)),
+        }
+    }
+
+    /// Submit at most one ABI-sized slice; a positive result is durable for
+    /// the native writable RootFS service. A caller can advance by that count.
+    pub fn write(&mut self, input: &[u8]) -> Result<usize, ProcessError> {
+        let count = input.len().min(bnix_abi::MAX_FILE_WRITE_BYTES);
+        let result: i64;
+        // SAFETY: The slice remains immutable until the kernel snapshots it.
+        unsafe {
+            asm!("syscall", inlateout("rax") bnix_abi::syscall::FILE_WRITE => result,
+                in("rdi") self.0, in("rsi") input.as_ptr(), in("rdx") count,
+                lateout("rcx") _, lateout("r11") _, options(nostack));
+        }
+        match usize::try_from(result) {
+            Ok(written) if written <= count => Ok(written),
+            Ok(_) => Err(ProcessError::InvalidResult),
+            Err(_) => Err(ProcessError::Kernel(result)),
+        }
+    }
+
+    pub fn seek(&mut self, position: SeekFrom) -> Result<u64, ProcessError> {
+        seek_file(self.0, position)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+impl Drop for WritableFile {
+    fn drop(&mut self) {
+        // SAFETY: The process owns the descriptor until this one close.
+        unsafe {
+            asm!("syscall", inlateout("rax") bnix_abi::syscall::FILE_CLOSE => _,
+                in("rdi") self.0, lateout("rcx") _, lateout("r11") _, options(nostack));
         }
     }
 }

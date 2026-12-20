@@ -36,6 +36,8 @@ const TIMEOUT: Duration = Duration::from_secs(25);
 pub enum Profile {
     Normal,
     StorageService,
+    StorageWriteService,
+    StorageReopenService,
     Boot,
     Fault(&'static str, u8),
     Memory,
@@ -201,6 +203,8 @@ impl Profile {
         match self {
             Self::Normal => "normal",
             Self::StorageService => "storage-service",
+            Self::StorageWriteService => "storage-write-service",
+            Self::StorageReopenService => "storage-reopen-service",
             Self::Boot => "boot",
             Self::Fault(name, _) => name,
             Self::Memory => "memory",
@@ -352,7 +356,14 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_SMP_LOCK_TEST")
         .env_remove("BNIX_HEAP_TEST")
         .env_remove("BNIX_STORAGE_SERVICE_PROFILE");
-    if !matches!(profile, Profile::Normal | Profile::StorageService) {
+    cargo.env_remove("BNIX_STORAGE_WRITE_SERVICE_PROFILE");
+    if !matches!(
+        profile,
+        Profile::Normal
+            | Profile::StorageService
+            | Profile::StorageWriteService
+            | Profile::StorageReopenService
+    ) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
     } else {
         cargo.args(["--features", "bnix-init/supervisor"]);
@@ -361,6 +372,16 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         cargo
             .args(["--features", "bnix-kernel/storage-service"])
             .env("BNIX_STORAGE_SERVICE_PROFILE", "q35-rootfs-ro-v1");
+    }
+    if matches!(profile, Profile::StorageWriteService) {
+        cargo
+            .args(["--features", "bnix-kernel/storage-write-service"])
+            .env("BNIX_STORAGE_WRITE_SERVICE_PROFILE", "q35-rootfs-rw-v1");
+    }
+    if matches!(profile, Profile::StorageReopenService) {
+        cargo
+            .args(["--features", "bnix-kernel/storage-service"])
+            .env("BNIX_STORAGE_SERVICE_PROFILE", "q35-rootfs-ro-reopen-v1");
     }
     if let Profile::Fault(name, _) = profile {
         cargo.env("BNIX_FAULT", name);

@@ -105,21 +105,49 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     let ticks = arch::timer::probe().unwrap_or_else(|error| panic!("{error}"));
     arch::serial::line(format_args!("BNIX_PIT ticks={ticks}"));
     #[cfg(all(feature = "storage-service", not(feature = "vm-test")))]
-    // SAFETY: The opt-in image's explicit Q35 fixture contract reserves the
-    // sole late endpoint. The service checks that contract before access.
-    let mounted_boot = unsafe {
-        drivers::pci::run_service(
-            &mut tables,
-            &mut frames,
-            &multiprocessor,
-            |volume, tables, frames| {
-                // Keep a started native run's result even on failure so fallback
-                // cannot launch another init after an already executed process.
-                Ok(process::native_mount::boot(
-                    tables, frames, init, &archive, volume,
-                ))
-            },
-        )
+    let mounted_boot = {
+        let read_only = |tables: &mut memory::paging::Tables,
+                         frames: &mut bnix_memory::FrameAllocator<'_>| {
+            // SAFETY: The explicit Q35 profile reserves the sole late virtual
+            // endpoint. Admission checks every part of that contract.
+            unsafe {
+                drivers::pci::run_service(
+                    tables,
+                    frames,
+                    &multiprocessor,
+                    |volume, tables, frames| {
+                        Ok(process::native_mount::boot(
+                            tables, frames, init, &archive, volume,
+                        ))
+                    },
+                )
+            }
+        };
+        #[cfg(feature = "storage-write-service")]
+        {
+            if option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE").is_some() {
+                // SAFETY: This explicit writable profile is reserved for the
+                // trusted disposable Q35 image. No callback outlives the device.
+                unsafe {
+                    drivers::pci::run_write_service(
+                        &mut tables,
+                        &mut frames,
+                        &multiprocessor,
+                        |device, tables, frames| {
+                            let identity = device.volume_id();
+                            Ok(process::native_mount::boot_writable(
+                                tables, frames, init, &archive, device, identity,
+                            ))
+                        },
+                    )
+                }
+                .unwrap_or_else(|error| panic!("writable storage after admission: {error}"))
+            } else {
+                read_only(&mut tables, &mut frames)
+            }
+        }
+        #[cfg(not(feature = "storage-write-service"))]
+        read_only(&mut tables, &mut frames)
     };
     #[cfg(all(feature = "storage-service", not(feature = "vm-test")))]
     let native_result =

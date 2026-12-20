@@ -7,9 +7,17 @@ pub const VERSION: u32 = 1;
 pub const CONSOLE: u64 = 1;
 pub const MAX_WRITE_BYTES: usize = 256;
 pub const MAX_FILE_READ_BYTES: usize = 256;
+/// Bound captured writes below the existing scheduler request size.
+pub const MAX_FILE_WRITE_BYTES: usize = 128;
 pub const FIRST_FILE_DESCRIPTOR: u64 = 16;
 pub const MAX_SPAWN_ARGS: usize = 4;
 pub const WAIT_KIND_SHIFT: u32 = 60;
+
+pub mod file_access {
+    pub const READ_ONLY: u64 = 0;
+    pub const WRITE_ONLY: u64 = 1;
+    pub const READ_WRITE: u64 = 2;
+}
 
 pub mod syscall {
     pub const EXIT: u64 = 0;
@@ -23,4 +31,5 @@ pub mod syscall {
     pub const FILE_READ: u64 = 9;
     pub const FILE_SEEK: u64 = 10;
     pub const FILE_CLOSE: u64 = 11;
+    pub const FILE_WRITE: u64 = 12;
 }
