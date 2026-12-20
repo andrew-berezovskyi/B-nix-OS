@@ -24,6 +24,7 @@ The owner resumed M4 from `fda17bd`; unrelated higher-level features are deferre
 | Range-write interruption | Storage / QA | Separate `4bec779` retains eight passing selected publication-barrier pairs, one failed clock calibration, and 26 unexecuted pairs. Independent source review complete. |
 | K433–K436 AP deferred ownership | Kernel / QA | Separate experimental lane. K433 initial wake timeout remains unclassified; K434 and K435 verified deferred syscall/owned slot proofs. K436 validates overlapping scoped AP ownership, cancellation, finite wake authorization and identity reuse. Ordinary production AP placement remains open. |
 | K437 permanent table owner | Kernel / QA | Separate verified default owner integrated for normal-image testing, with strict ordered root and reclamation witness. Storage profiles retain scoped mutable lease. General concurrent mapping ownership remains open. |
+| Native namespace rename | Lead / Kernel / Storage / QA | Ordinary descriptor-bound syscall 13 and exact single-rename Q35 profile passed six native guest cases. Both read-only reopens verified old path absence, rejected further rename and returned the exact original file. General native namespace and device owner remain open. |
 | Firmware and PCI | Lead / Storage | Live MADT matched 1/2/4/8 CPU profiles and ordinary PCI observational inventory at `35e23c1`; no device owner or IRQ routing claim. |
 | Display aperture | Lead | Six isolated display guests and two normal-image boots at `5595c65`; compositor and user ownership remain open. |
 

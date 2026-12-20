@@ -52,6 +52,11 @@ pub(super) fn service_disk(
 /// Independently encode the expected ordinary rename publication. The new
 /// root reuses the current inode index and both predecessor trees remain exact.
 pub(super) fn rename_service_disk(output: &std::path::Path) -> Result<super::virtio_write::Disk> {
+    let (original, committed) = rename_service_images()?;
+    super::virtio_write::Disk::create_with_images(output, &original, committed)
+}
+
+fn rename_service_images() -> Result<(Vec<u8>, Vec<u8>)> {
     use bnix_rootfs::{
         directory::{self, Entry, Kind},
         space::Extent,
@@ -86,7 +91,28 @@ pub(super) fn rename_service_disk(output: &std::path::Path) -> Result<super::vir
     )
     .map_err(|error| format!("rename fixture root: {error:?}"))?;
     checkpoint(&mut committed, geometry, guid(0x38, 3), 0, 13, 15)?;
-    super::virtio_write::Disk::create_with_images(output, &original, committed)
+    Ok((original, committed))
+}
+
+#[cfg(test)]
+#[test]
+fn rename_service_oracle_changes_only_new_leaf_root_and_checkpoint() {
+    let (original, committed) = rename_service_images().unwrap();
+    assert_eq!(original.len(), 4096 * SECTOR);
+    assert_eq!(committed.len(), original.len());
+    let changed: Vec<_> = original
+        .chunks_exact(SECTOR)
+        .zip(committed.chunks_exact(SECTOR))
+        .enumerate()
+        .filter_map(|(lba, (old, new))| (old != new).then_some(lba))
+        .collect();
+    assert_eq!(changed, [64, 78, 79]);
+    let leaf =
+        bnix_rootfs::directory::Directory::parse(&committed[78 * SECTOR..79 * SECTOR]).unwrap();
+    assert!(leaf.lookup("report").is_none());
+    let entry = leaf.lookup("renamed").unwrap();
+    assert_eq!(entry.inode, id(9));
+    assert_eq!(entry.kind, bnix_rootfs::directory::Kind::File);
 }
 
 fn partition_image(id: u8, last: u64) -> Vec<u8> {
