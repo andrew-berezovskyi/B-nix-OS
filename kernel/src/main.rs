@@ -108,8 +108,13 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     arch::serial::line(format_args!("BNIX_PIT ticks={ticks}"));
     #[cfg(all(feature = "storage-service", not(feature = "vm-test")))]
     let mounted_boot = {
+        // The ordinary private storage profile owns the sole boot-scoped
+        // registry. Neither endpoint observations nor a raw PCI identity
+        // independently authorize an exclusive claim.
+        let mut registry = drivers::pci::Registry::<1>::new(core::num::NonZeroU64::MIN);
         let read_only = |tables: &mut memory::paging::Tables,
-                         frames: &mut bnix_memory::FrameAllocator<'_>| {
+                         frames: &mut bnix_memory::FrameAllocator<'_>,
+                         registry: &mut drivers::pci::Registry<1>| {
             // SAFETY: The explicit Q35 profile reserves the sole late virtual
             // endpoint. Admission checks every part of that contract.
             unsafe {
@@ -118,6 +123,7 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
                     frames,
                     &multiprocessor,
                     boot_inventory.as_ref(),
+                    registry,
                     |volume, tables, frames| {
                         let result =
                             process::native_mount::boot(tables, frames, init, &archive, volume);
@@ -132,55 +138,64 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
                 )
             }
         };
-        #[cfg(feature = "storage-write-service")]
-        {
-            if option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE").is_some() {
-                // SAFETY: This explicit writable profile is reserved for the
-                // trusted disposable Q35 image. No callback outlives the device.
-                unsafe {
-                    drivers::pci::run_write_service(
-                        &mut tables,
-                        &mut frames,
-                        &multiprocessor,
-                        boot_inventory.as_ref(),
-                        |device, tables, frames| {
-                            let identity = device.volume_id();
-                            use process::native_mount::WriteMode;
-                            let mode = if device.nested_fixed_range_profile() {
-                                WriteMode::NestedFixedRange
-                            } else if device.nested_directory_profile() {
-                                WriteMode::NestedDirectory
-                            } else if device.nested_general_profile() {
-                                WriteMode::NestedGeneral
-                            } else if device.nested_create_profile() {
-                                WriteMode::NestedCreate
-                            } else if device.nested_profile() {
-                                WriteMode::Nested
-                            } else if device.native_profile() {
-                                WriteMode::Native
-                            } else {
-                                WriteMode::Scoped
-                            };
-                            let result = process::native_mount::boot_writable(
-                                tables, frames, init, &archive, device, identity, mode,
-                            );
-                            if let Err(error) = &result {
-                                arch::serial::line(format_args!(
-                                    "BNIX_STORAGE_NATIVE_BOOT_FAILURE {error:?}"
-                                ));
-                                return Err("native-writable-boot");
-                            }
-                            Ok(result)
-                        },
-                    )
+        let result = {
+            #[cfg(feature = "storage-write-service")]
+            {
+                if option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE").is_some() {
+                    // SAFETY: This explicit writable profile is reserved for the
+                    // trusted disposable Q35 image. No callback outlives the device.
+                    unsafe {
+                        drivers::pci::run_write_service(
+                            &mut tables,
+                            &mut frames,
+                            &multiprocessor,
+                            boot_inventory.as_ref(),
+                            &mut registry,
+                            |device, tables, frames| {
+                                let identity = device.volume_id();
+                                use process::native_mount::WriteMode;
+                                let mode = if device.nested_fixed_range_profile() {
+                                    WriteMode::NestedFixedRange
+                                } else if device.nested_directory_profile() {
+                                    WriteMode::NestedDirectory
+                                } else if device.nested_general_profile() {
+                                    WriteMode::NestedGeneral
+                                } else if device.nested_create_profile() {
+                                    WriteMode::NestedCreate
+                                } else if device.nested_profile() {
+                                    WriteMode::Nested
+                                } else if device.native_profile() {
+                                    WriteMode::Native
+                                } else {
+                                    WriteMode::Scoped
+                                };
+                                let result = process::native_mount::boot_writable(
+                                    tables, frames, init, &archive, device, identity, mode,
+                                );
+                                if let Err(error) = &result {
+                                    arch::serial::line(format_args!(
+                                        "BNIX_STORAGE_NATIVE_BOOT_FAILURE {error:?}"
+                                    ));
+                                    return Err("native-writable-boot");
+                                }
+                                Ok(result)
+                            },
+                        )
+                    }
+                    .unwrap_or_else(|error| panic!("writable storage after admission: {error}"))
+                } else {
+                    read_only(&mut tables, &mut frames, &mut registry)
                 }
-                .unwrap_or_else(|error| panic!("writable storage after admission: {error}"))
-            } else {
-                read_only(&mut tables, &mut frames)
             }
-        }
-        #[cfg(not(feature = "storage-write-service"))]
-        read_only(&mut tables, &mut frames)
+            #[cfg(not(feature = "storage-write-service"))]
+            read_only(&mut tables, &mut frames, &mut registry)
+        };
+        assert_eq!(
+            registry.active_count(),
+            0,
+            "ordinary PCI registry still active"
+        );
+        result
     };
     #[cfg(all(feature = "storage-service", not(feature = "vm-test")))]
     let native_result =

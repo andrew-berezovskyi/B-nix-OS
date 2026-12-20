@@ -14,7 +14,10 @@ use crate::{
 
 #[cfg(feature = "storage-write-service")]
 use super::StorageWritable;
-use super::{Bdf, HotplugFixture, Mechanism1, NO_VENDOR, StorageVolume, TARGET, inventory, read};
+use super::{
+    Bdf, HotplugFixture, Mechanism1, NO_VENDOR, Registry, StorageVolume, TARGET, inventory, read,
+    registry::{Claim, ExclusiveRoute, Identity, MemoryRange, Resources},
+};
 
 const PROFILE: &str = "q35-rootfs-ro-v1";
 const INVENTORY_PROFILE: &str = "q35-rootfs-inventory-ro-v1";
@@ -90,6 +93,7 @@ pub(crate) unsafe fn run_service<T>(
     frames: &mut FrameAllocator<'_>,
     boot: &Boot,
     boot_inventory: Option<&inventory::Inventory>,
+    registry: &mut Registry<1>,
     operation: impl FnOnce(
         &mut StorageVolume<'_, '_, '_, '_, '_, '_>,
         &Tables,
@@ -184,8 +188,8 @@ pub(crate) unsafe fn run_service<T>(
     // consumer exists. IRQs are masked for each selector/data access and
     // restore. Timer and user slices may run only between transactions; no
     // interrupt path may access the PCI configuration or queue.
-    let fixture = unsafe { acquire_late_endpoint(boot_inventory) };
-    let mut fixture = match fixture {
+    let fixture = unsafe { acquire_late_endpoint(boot_inventory, registry) };
+    let (mut fixture, claim) = match fixture {
         Ok(fixture) => fixture,
         Err(failure) => {
             serial::line(format_args!(
@@ -212,6 +216,7 @@ pub(crate) unsafe fn run_service<T>(
         fixture.io.restore_verified(),
         "storage PCI selector restore failed"
     );
+    retire_device_claim(registry, claim, bus);
     // The generic lease returned only after reset, exact PCI Command/BAR
     // restoration, scoped MMIO revocation and DMA frame reclamation.
     match outcome {
@@ -329,6 +334,7 @@ pub(crate) unsafe fn run_write_service<T>(
     frames: &mut FrameAllocator<'_>,
     boot: &Boot,
     boot_inventory: Option<&inventory::Inventory>,
+    registry: &mut Registry<1>,
     operation: impl FnOnce(
         &mut StorageWritable<'_, '_>,
         &Tables,
@@ -387,7 +393,7 @@ pub(crate) unsafe fn run_write_service<T>(
     }
     // SAFETY: The identical sole-BSP and explicit synthetic reservation gates
     // were verified. IRQ handlers never access this PCI device or selector.
-    let mut fixture = match unsafe { acquire_late_endpoint(boot_inventory) } {
+    let (mut fixture, claim) = match unsafe { acquire_late_endpoint(boot_inventory, registry) } {
         Ok(fixture) => fixture,
         Err(failure) => {
             serial::line(format_args!(
@@ -414,6 +420,7 @@ pub(crate) unsafe fn run_write_service<T>(
         fixture.io.restore_verified(),
         "writable storage PCI selector restore failed"
     );
+    retire_device_claim(registry, claim, bus);
     match outcome {
         Ok((value, evidence))
             if matches!(
@@ -660,13 +667,107 @@ fn restore<T>(io: Mechanism1, result: Result<T, &'static str>) -> Result<T, Refu
     })
 }
 
+/// Register the already-validated exclusive synthetic reservation before
+/// the returned fixture can size BARs or allocate device-visible frames.
+fn claim_device(
+    registry: &mut Registry<1>,
+    address: Bdf,
+    snapshot: &[u8; 256],
+    route: Route,
+) -> Result<Claim, &'static str> {
+    let memory = route
+        .windows
+        .non_prefetchable
+        .expect("validated bridge window")
+        .range();
+    let prefetch = route
+        .windows
+        .prefetchable
+        .expect("validated bridge window")
+        .range();
+    let endpoint = Identity {
+        address,
+        vendor: u16::from_le_bytes([snapshot[0], snapshot[1]]),
+        device: u16::from_le_bytes([snapshot[2], snapshot[3]]),
+    };
+    let resources = Resources {
+        endpoint,
+        route: Some(ExclusiveRoute {
+            first: route.bus,
+            last: route.last_bus,
+        }),
+        memory: [
+            Some(MemoryRange {
+                start: memory.start,
+                end: memory.end,
+            }),
+            Some(MemoryRange {
+                start: prefetch.start,
+                end: prefetch.end,
+            }),
+            None,
+            None,
+            None,
+            None,
+        ],
+    };
+    let claim = registry
+        .claim(resources)
+        .map_err(|_| "device-registry-claim")?;
+    serial::line(format_args!(
+        "BNIX_STORAGE_DEVICE_CLAIM generation={} bdf={:02x}:{:02x}.{} vendor={:04x} device={:04x} first={:02x} last={:02x} memory_start={:016x} memory_end={:016x} prefetch_start={:016x} prefetch_end={:016x} active={}",
+        claim.generation(),
+        address.bus,
+        address.device,
+        address.function,
+        endpoint.vendor,
+        endpoint.device,
+        route.bus,
+        route.last_bus,
+        memory.start,
+        memory.end,
+        prefetch.start,
+        prefetch.end,
+        registry.active_count(),
+    ));
+    Ok(claim)
+}
+
+/// The existing admitted-device operation has independently returned all
+/// physical resources and the caller has verified selector restoration.
+/// An uncertain physical teardown panics before reaching this function.
+fn retire_device_claim(registry: &mut Registry<1>, claim: Claim, bus: u8) {
+    let resources = registry
+        .retire(claim)
+        .expect("exact admitted PCI device claim");
+    let address = resources.endpoint.address;
+    assert_eq!(
+        address,
+        Bdf {
+            bus,
+            device: 0,
+            function: 0
+        }
+    );
+    assert_eq!(registry.active_count(), 0, "ordinary PCI claim leaked");
+    serial::line(format_args!(
+        "BNIX_STORAGE_DEVICE_RELEASE generation={} bdf={:02x}:{:02x}.{} selector_restored=1 active={}",
+        claim.generation(),
+        address.bus,
+        address.device,
+        address.function,
+        registry.active_count(),
+    ));
+}
+
 /// # Safety
 /// The caller has verified the sole live BSP, masked IRQs, TCG platform and
 /// exclusive externally reserved fixture lifetime. Each wait releases the
 /// configuration guard before enabling the timer interrupt.
 unsafe fn acquire_late_endpoint(
     boot_inventory: Option<&inventory::Inventory>,
-) -> Result<HotplugFixture, Refusal> {
+    registry: &mut Registry<1>,
+) -> Result<(HotplugFixture, Claim), Refusal> {
     // SAFETY: The caller established exclusive configuration-port ownership.
     let mut io = unsafe { Mechanism1::claim() };
     let mut read = |address, offset| io.read(address, offset);
@@ -725,12 +826,18 @@ unsafe fn acquire_late_endpoint(
             });
             drop(timer);
             return match result {
-                Ok(snapshot) => Ok(HotplugFixture {
-                    io,
-                    address,
-                    snapshot,
-                    windows: Some(route.windows),
-                }),
+                Ok(snapshot) => match claim_device(registry, address, &snapshot, route) {
+                    Ok(claim) => Ok((
+                        HotplugFixture {
+                            io,
+                            address,
+                            snapshot,
+                            windows: Some(route.windows),
+                        },
+                        claim,
+                    )),
+                    Err(reason) => restore(io, Err(reason)),
+                },
                 Err(reason) => restore(io, Err(reason)),
             };
         }
