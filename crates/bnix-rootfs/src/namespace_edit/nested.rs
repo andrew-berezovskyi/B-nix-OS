@@ -2,9 +2,15 @@ use super::*;
 use crate::volume_read::ParentGrant;
 
 #[derive(Clone, Copy)]
-pub(crate) enum NestedChange {
-    Create { mode: u16 },
+pub(crate) enum NestedChange<'a> {
+    Create {
+        mode: u16,
+    },
     Unlink,
+    Rename {
+        inode: NonZeroU64,
+        destination: &'a str,
+    },
 }
 
 pub(crate) struct NestedEdit<'a> {
@@ -12,10 +18,10 @@ pub(crate) struct NestedEdit<'a> {
     pub credentials: Credentials,
     pub parent: &'a ParentGrant,
     pub name: &'a str,
-    pub change: NestedChange,
+    pub change: NestedChange<'a>,
 }
 
-/// Create or unlink a regular file in the already-authorized existing child.
+/// Create, unlink or rename a regular file in the authorized existing child.
 /// A one-page index permits relocating that child's descriptor without
 /// changing any ancestor directory leaf: references use stable inode IDs.
 /// Each replacement block is reserved outside both complete trees.
@@ -29,8 +35,12 @@ pub(crate) fn edit_file<D: WritableBlockDevice>(
 ) -> Result<Outcome, Error<D::Error>> {
     directory::validate_name(request.name).map_err(|_| Error::BadName)?;
     let creating = matches!(request.change, NestedChange::Create { .. });
-    if let NestedChange::Create { mode } = request.change {
-        inode::validate_mode(mode).map_err(Error::Inode)?;
+    match request.change {
+        NestedChange::Create { mode } => inode::validate_mode(mode).map_err(Error::Inode)?,
+        NestedChange::Rename { destination, .. } => {
+            directory::validate_name(destination).map_err(|_| Error::BadName)?
+        }
+        NestedChange::Unlink => {}
     }
 
     let geometry = device.geometry();
@@ -128,6 +138,39 @@ pub(crate) fn edit_file<D: WritableBlockDevice>(
                     .map_err(Error::Directory)?;
             }
             (target.inode, keep_leaf)
+        }
+        NestedChange::Rename { inode, destination } => {
+            let leaf = old_leaf.ok_or(Error::Stale)?;
+            let target = leaf.lookup(request.name).ok_or(Error::Stale)?;
+            if target.inode != inode || target.kind != Kind::File || index.lookup(inode).is_none() {
+                return Err(Error::Stale);
+            }
+            if destination != request.name && leaf.lookup(destination).is_some() {
+                return Err(Error::Exists);
+            }
+            guard(inode)?;
+            if destination == request.name {
+                return Ok(Outcome::Unchanged);
+            }
+            if checkpoint.generation.get() == u64::MAX {
+                return Err(Error::Publish(commit::Error::GenerationExhausted));
+            }
+            let remaining = leaf.entries().filter(|entry| entry.name != request.name);
+            let earlier = remaining
+                .clone()
+                .take_while(|entry| entry.name < destination);
+            let later = remaining.skip_while(|entry| entry.name < destination);
+            let entry = Entry {
+                name: destination,
+                ..target
+            };
+            directory::encode_entries(
+                parent.directory.inode,
+                earlier.chain(core::iter::once(entry)).chain(later),
+                new_leaf,
+            )
+            .map_err(Error::Directory)?;
+            (inode, true)
         }
     };
 
@@ -228,6 +271,10 @@ pub(crate) fn edit_file<D: WritableBlockDevice>(
                 new_index,
             )
             .map_err(Error::Index)?;
+        }
+        NestedChange::Rename { .. } => {
+            inode_index::encode_entries(geometry, new_index_lba, relocated, new_index)
+                .map_err(Error::Index)?;
         }
     }
     verify_parent(device, geometry, request.parent, transfer)?;
