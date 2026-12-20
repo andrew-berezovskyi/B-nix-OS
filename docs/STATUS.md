@@ -16,6 +16,8 @@ The writable mount additionally latches terminal metadata and data transport fai
 
 The separate ordinary read-only inventory profile validates both complete retained trees with 1,000 files and 41 directories on the same disposable 2 MiB image. Actual Ring 3 reads, independent cursors, permission and immutable-operation refusals, exact owner retirement and whole-image equality pass on both CPU models, including separately refused alias and writable device cases. Large ordinary mutable operations and general ownership remain open.
 
+The exact `23db4d5` checkpoint passed all six Rust and UEFI CI jobs after two initial host-package installation failures, and two independent clean builds matched the ISO, initramfs and kernel ELF byte for byte. Eight ordinary boot replays also passed on 1, 2, 4 and 8 vCPUs. The portable existing-file writer at `a78d13a` extends copy-on-write to one selected page in a multi-page global index, retaining every directory extent and unaffected index page across both snapshots. Independent QA repeated all 158 RootFS tests and both strict lint targets. The independent full-volume fixture at `eb808fd` verifies exact regular-file bytes and complete allocation (no free sectors), with five Python tests added to the host suite. Native multi-page write and native ENOSPC operation remain unverified. See the [task board](coordination/BOARD.md#current-rotation-and-critical-path) for the next integration dependencies.
+
 | Milestone | State | Evidence or next check |
 |---|---|---|
 | M0 | VERIFIED | Preserved legacy refs and reproduced both clean C builds to QEMU login. Verified the pinned Rust target and Limine inputs. |

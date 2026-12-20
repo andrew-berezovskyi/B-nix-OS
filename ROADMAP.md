@@ -21,6 +21,8 @@ The December 20 owner-directed cycle resumes M4 on a dedicated integration branc
 
 The resumed M4 work verifies ordinary BSP deadline sleep, independently exercises safe retirement after terminal mounted I/O failures, and verifies an ordinary read-only inventory of 1,000 files and 41 directories. General production multicore dispatch, general device/volume ownership and large mutable namespace acceptance remain required before the M4 review gate.
 
+The portable RootFS writer now supports replacement of an existing file's global index page while retaining other pages and directory extents. An independently generated fully occupied volume and byte oracle prepare an ordinary full-disk regression. Native multi-page writable and full-disk behavior remain under validation. The exact preceding candidate is reproducible and passed its six CI jobs; see the [M4 task rotation](docs/coordination/BOARD.md#current-rotation-and-critical-path) for the remaining critical dependencies.
+
 The [owner's parallel development plan](docs/coordination/M5_M7_M8_M10_PARALLEL_DEVELOPMENT.md) adds independent M8 installer planning and [M10 SDK work](sdk/README.md) to this cycle. Native milestones keep their acceptance order.
 
 Resume from the [December 20 M4 checkpoint](docs/checkpoints/2026-12-20.md) and the [December 17 historical checkpoint](docs/checkpoints/2026-12-17.md). The [M4 handoff](docs/M4_RESUME_AND_INTEGRATION.md) and [native integration master plan](docs/NATIVE_INTEGRATION_MASTER_PLAN.md) describe the dependency order and acceptance tests. The owner reviews the verified candidate before main integration.

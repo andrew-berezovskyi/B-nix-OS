@@ -32,6 +32,8 @@ BNIX_NATIVE_SLEEP_TRACE=1 cargo clippy --locked -p bnix-kernel --target x86_64-u
 cargo clippy --locked -p bnix-init -p bnix-shell --features bnix-init/sleep-probe,bnix-shell/sleep-probe --target x86_64-unknown-none -- -D warnings
 BNIX_NATIVE_SLEEP_TRACE=1 BNIX_NATIVE_SLEEP_CANCEL_TRACE=1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none -- -D warnings
 cargo clippy --locked -p bnix-init -p bnix-shell --features bnix-init/sleep-cancel-probe,bnix-shell/sleep-probe --target x86_64-unknown-none -- -D warnings
+BNIX_NATIVE_YIELD_TRACE=1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none -- -D warnings
+cargo clippy --locked -p bnix-init -p bnix-shell --features bnix-init/yield-probe,bnix-shell/yield-probe --target x86_64-unknown-none -- -D warnings
 cargo test --locked -p bnix-acpi -p bnix-fat32 -p bnix-memory -p bnix-elf -p bnix-initramfs -p bnix-render -p bnix-gpt -p bnix-gui-protocol -p bnix-abi -p bnix-runtime -p bnix-shell -p xtask
 cargo test --locked -p bnix-calculator -p bnix-ui-focus -p bnix-ui-theme -p bnix-virtio-block
 cargo test --locked -p bnix-task-monitor -p bnix-terminal-model -p bnix-virtio-pci
