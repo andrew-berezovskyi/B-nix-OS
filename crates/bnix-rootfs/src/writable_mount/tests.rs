@@ -808,3 +808,86 @@ fn rename_refuses_inconsistent_live_destination_without_mutation() {
     assert_eq!(owner.device.sectors, old);
     assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
 }
+
+#[test]
+fn descriptor_rename_uses_stored_source_and_parent_authority_without_widening_access() {
+    fn rename(
+        owner: &mut Owner<'_>,
+        process: u64,
+        descriptor: usize,
+        name: &str,
+    ) -> Result<namespace_edit::Outcome, Error<&'static str>> {
+        owner.rename_open(
+            id(process),
+            descriptor,
+            name,
+            &[],
+            namespace_edit::Scratch {
+                nodes: &mut [inventory::Node::default(); 2],
+                jobs: &mut [],
+                current_claims: &mut [EMPTY; 12],
+                previous_claims: &mut [EMPTY; 12],
+                root: &mut [0; WIDTH],
+                leaf: &mut [0; WIDTH],
+                index: &mut [0; WIDTH],
+                new_leaf: &mut [0; WIDTH],
+                new_index: &mut [0; WIDTH],
+                transfer: &mut [0; WIDTH],
+            },
+            4,
+        )
+    }
+    let mut disk = disk(0o640);
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    owner.register(id(2), GROUP).unwrap();
+    let source = owner
+        .open(id(1), "report", Access::ReadOnly, Lookup::new().scratch())
+        .unwrap();
+    let peer = owner
+        .open(id(2), "report", Access::ReadOnly, Lookup::new().scratch())
+        .unwrap();
+    assert_eq!(
+        rename(&mut owner, 2, peer, "renamed"),
+        Err(Error::Namespace(namespace_edit::Error::Denied))
+    );
+    assert_eq!(
+        rename(&mut owner, 9, source, "renamed"),
+        Err(Error::UnknownProcess)
+    );
+    assert_eq!(
+        rename(&mut owner, 1, 7, "renamed"),
+        Err(Error::InvalidDescriptor)
+    );
+    assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+    owner
+        .seek(id(1), source, Seek::Absolute(99), Lookup::new().scratch())
+        .unwrap();
+    assert!(
+        matches!(rename(&mut owner, 1, source, "renamed"), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(9))
+    );
+    let source_handle = owner.handle(id(1), source).unwrap().2;
+    let peer_handle = owner.handle(id(2), peer).unwrap().2;
+    assert_eq!(
+        (
+            source_handle.name(),
+            source_handle.inode,
+            source_handle.access,
+            source_handle.cursor
+        ),
+        ("renamed", id(9), Access::ReadOnly, 99)
+    );
+    assert_eq!(
+        (peer_handle.name(), peer_handle.inode, peer_handle.access),
+        ("renamed", id(9), Access::ReadOnly)
+    );
+    assert_eq!(
+        write(&mut owner, 1, source, b"denied", &[]),
+        Err(Error::Access)
+    );
+    assert_eq!(
+        rename(&mut owner, 1, source, "renamed"),
+        Ok(namespace_edit::Outcome::Unchanged)
+    );
+    assert_eq!((owner.device.writes, owner.device.flushes), (3, 2));
+}
