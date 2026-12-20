@@ -7,10 +7,12 @@ use core::{
 
 use super::{AddressSpace, FrameAllocator, Outcome, paging, user};
 use crate::process::ap_native_scheduler::{self, DeferredSlice, DeferredWrite};
+use bnix_lifecycle::Pid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Job {
     generation: u64,
+    pid: Pid,
     slot: usize,
     lapic: u32,
     kernel_root: u64,
@@ -24,6 +26,16 @@ pub(super) struct RequestToken {
 }
 
 impl RequestToken {
+    pub(super) fn proves_reuse(self, newer: Self) -> bool {
+        self.job.slot == newer.job.slot
+            && self.job.lapic == newer.job.lapic
+            && self.job.root == newer.job.root
+            && self.job.kernel_root == newer.job.kernel_root
+            && self.job.generation.checked_add(1) == Some(newer.job.generation)
+            && self.job.pid != newer.job.pid
+            && self.epoch == newer.epoch
+    }
+
     pub(super) fn wrong_generation(self) -> Self {
         Self {
             job: Job {
@@ -92,6 +104,7 @@ struct Task<'kernel> {
 pub(super) struct Slot {
     state: AtomicU64,
     target: AtomicUsize,
+    pid: AtomicU64,
     lapic: AtomicU32,
     kernel_root: AtomicU64,
     root: AtomicU64,
@@ -148,6 +161,7 @@ impl Slot {
         Self {
             state: AtomicU64::new(0),
             target: AtomicUsize::new(usize::MAX),
+            pid: AtomicU64::new(0),
             lapic: AtomicU32::new(u32::MAX),
             kernel_root: AtomicU64::new(0),
             root: AtomicU64::new(0),
@@ -157,6 +171,7 @@ impl Slot {
 
     fn identity_matches(&self, job: Job) -> bool {
         self.target.load(Ordering::Acquire) == job.slot
+            && self.pid.load(Ordering::Acquire) == job.pid.get()
             && self.lapic.load(Ordering::Acquire) == job.lapic
             && self.kernel_root.load(Ordering::Acquire) == job.kernel_root
             && self.root.load(Ordering::Acquire) == job.root
@@ -194,6 +209,7 @@ impl Slot {
         &self,
         target: usize,
         lapic: u32,
+        pid: Pid,
         space: AddressSpace<'_>,
         continuation: user::UserContinuation,
         run: impl FnOnce(Job),
@@ -240,11 +256,13 @@ impl Slot {
             terminal: None,
         });
         self.target.store(target, Ordering::Relaxed);
+        self.pid.store(pid.get(), Ordering::Relaxed);
         self.lapic.store(lapic, Ordering::Relaxed);
         self.kernel_root.store(kernel_root, Ordering::Relaxed);
         self.root.store(root, Ordering::Relaxed);
         let job = Job {
             generation,
+            pid,
             slot: target,
             lapic,
             kernel_root,
@@ -262,6 +280,7 @@ impl Slot {
         let observed = self.state.load(Ordering::Acquire);
         let job = Job {
             generation: observed >> PHASE_BITS,
+            pid: Pid::new(self.pid.load(Ordering::Acquire))?,
             slot: target,
             lapic,
             kernel_root,
