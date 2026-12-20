@@ -207,3 +207,104 @@ fn relocate_one_index_page_preserves_logical_extent_order_and_capacity() {
     );
     assert_eq!(output, [0x29; 512]);
 }
+
+#[test]
+fn relocate_two_directory_pages_preserves_logical_and_physical_ownership() {
+    let geometry = Geometry::new(512, 200).unwrap();
+    let mut original = [0; 512];
+    let mut output = [0x29; 512];
+    let leaves = [Extent { start: 10, end: 15 }, Extent { start: 8, end: 10 }];
+    let index = [Extent { start: 75, end: 80 }];
+    encode(geometry, 5, DIRECTORY, &leaves, &index, &mut original).unwrap();
+    let root = Root::parse(geometry, 5, &original).unwrap();
+    root.encode_replaced_directory_pages(
+        geometry,
+        6,
+        PageReplacement {
+            old_page: 13,
+            new_page: 80,
+        },
+        Some(PageReplacement {
+            old_page: 11,
+            new_page: 81,
+        }),
+        &mut output,
+    )
+    .unwrap();
+    let relocated = Root::parse(geometry, 6, &output).unwrap();
+    assert!(relocated.directory_extents().eq([
+        Extent { start: 10, end: 11 },
+        Extent { start: 81, end: 82 },
+        Extent { start: 12, end: 13 },
+        Extent { start: 80, end: 81 },
+        Extent { start: 14, end: 15 },
+        leaves[1],
+    ]));
+    assert!(relocated.index_extents().eq(index));
+    output.fill(0x29);
+    for second in [
+        PageReplacement {
+            old_page: 13,
+            new_page: 81,
+        },
+        PageReplacement {
+            old_page: 11,
+            new_page: 80,
+        },
+        PageReplacement {
+            old_page: 11,
+            new_page: 75,
+        },
+        PageReplacement {
+            old_page: 50,
+            new_page: 81,
+        },
+    ] {
+        assert_eq!(
+            root.encode_replaced_directory_pages(
+                geometry,
+                6,
+                PageReplacement {
+                    old_page: 13,
+                    new_page: 80
+                },
+                Some(second),
+                &mut output
+            ),
+            Err(Error::Extent)
+        );
+        assert_eq!(output, [0x29; 512]);
+    }
+    let mut leaves = core::array::from_fn::<_, 27, _>(|i| Extent {
+        start: 10 + i as u64 * 2,
+        end: 11 + i as u64 * 2,
+    });
+    leaves[0] = Extent { start: 90, end: 93 };
+    encode(
+        geometry,
+        5,
+        DIRECTORY,
+        &leaves,
+        &[Extent {
+            start: 100,
+            end: 101,
+        }],
+        &mut original,
+    )
+    .unwrap();
+    let root = Root::parse(geometry, 5, &original).unwrap();
+    assert_eq!(
+        root.encode_replaced_directory_pages(
+            geometry,
+            6,
+            PageReplacement {
+                old_page: 91,
+                new_page: 120
+            },
+            None,
+            &mut output
+        ),
+        Err(Error::Full)
+    );
+    assert_eq!(output, [0x29; 512]);
+}

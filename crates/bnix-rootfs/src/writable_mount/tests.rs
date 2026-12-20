@@ -5846,3 +5846,558 @@ fn nested_directory_uncertain_mkdir_stage_and_rmdir_flush_require_recovery() {
     );
     assert!(edit_nested_directory(&mut owner, id(1), "docs/notes", "folder", None, &[]).is_ok());
 }
+
+fn multipage_root_rename_disk() -> Disk {
+    let mut disk = disk(0o640);
+    let geometry = disk.geometry();
+    let root = volume::Root::parse(geometry, 3, &disk.sectors[3])
+        .unwrap()
+        .directory;
+    for (lba, records) in [
+        (
+            16,
+            &[Entry {
+                name: "apple",
+                kind: Kind::File,
+                inode: id(10),
+            }][..],
+        ),
+        (
+            4,
+            &[
+                Entry {
+                    name: "report",
+                    kind: Kind::File,
+                    inode: id(9),
+                },
+                Entry {
+                    name: "spare",
+                    kind: Kind::File,
+                    inode: id(11),
+                },
+            ],
+        ),
+        (
+            15,
+            &[Entry {
+                name: "zulu",
+                kind: Kind::File,
+                inode: id(12),
+            }],
+        ),
+    ] {
+        directory::encode(id(1), records, &mut disk.sectors[lba]).unwrap();
+    }
+    for (lba, records) in [
+        (
+            10,
+            &[
+                inode_index::Entry {
+                    inode: id(9),
+                    metadata_lba: 6,
+                },
+                inode_index::Entry {
+                    inode: id(10),
+                    metadata_lba: 17,
+                },
+            ][..],
+        ),
+        (
+            11,
+            &[
+                inode_index::Entry {
+                    inode: id(11),
+                    metadata_lba: 18,
+                },
+                inode_index::Entry {
+                    inode: id(12),
+                    metadata_lba: 19,
+                },
+            ],
+        ),
+    ] {
+        inode_index::encode(geometry, lba as u64, records, &mut disk.sectors[lba]).unwrap();
+    }
+    for (lba, inode) in [(17, 10), (18, 11), (19, 12)] {
+        inode::encode(
+            geometry,
+            lba,
+            inode::Metadata {
+                inode: id(inode),
+                len_bytes: 0,
+                uid: OWNER.uid,
+                gid: OWNER.gid,
+                mode: 0o640,
+            },
+            &[],
+            &mut disk.sectors[lba as usize],
+        )
+        .unwrap();
+    }
+    for (slot, lba) in [(0, 2), (1, 3)] {
+        volume::encode(
+            geometry,
+            lba,
+            root,
+            &[extent(16, 17), extent(4, 5), extent(15, 16)],
+            &[extent(10, 12)],
+            &mut disk.sectors[lba as usize],
+        )
+        .unwrap();
+        Checkpoint {
+            volume: VOLUME,
+            generation: id(7 + slot as u64),
+            root_lba: lba,
+            root_checksum: root_checksum(&disk.sectors[lba as usize]),
+        }
+        .encode(geometry, &mut disk.sectors[slot])
+        .unwrap();
+    }
+    disk
+}
+
+fn root_rename_multipage<D: WritableBlockDevice>(
+    owner: &mut WritableMount<'_, D, 3, 2>,
+    process: NonZeroU64,
+    descriptor: usize,
+    destination: &str,
+    pins: &[Extent],
+    budget: u32,
+) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+    owner.rename_open(
+        process,
+        descriptor,
+        destination,
+        pins,
+        namespace_edit::Scratch {
+            nodes: &mut [inventory::Node::default(); 8],
+            jobs: &mut [inventory::DirectoryJob::default(); 2],
+            current_claims: &mut [EMPTY; 24],
+            previous_claims: &mut [EMPTY; 24],
+            root: &mut [0; WIDTH],
+            leaf: &mut [0; WIDTH],
+            index: &mut [0; WIDTH],
+            new_leaf: &mut [0; WIDTH],
+            new_index: &mut [0; WIDTH],
+            transfer: &mut [0; WIDTH],
+        },
+        budget,
+    )
+}
+
+#[test]
+fn multipage_root_rename_moves_files_in_logical_order_and_reopens() {
+    for (source, destination, identity, pages, root_lba) in [
+        ("report", "ribbon", 9, [16, 12, 15], 13),
+        ("report", "aardvark", 9, [13, 12, 15], 14),
+        ("report", "zzzz", 9, [16, 12, 13], 14),
+        ("apple", "zzzz", 10, [12, 4, 13], 14),
+    ] {
+        let mut disk = multipage_root_rename_disk();
+        let original = disk.sectors;
+        let checkpoint;
+        {
+            let mut owner = mount(&mut disk);
+            owner.register(id(1), OWNER).unwrap();
+            owner.register(id(2), OWNER).unwrap();
+            owner.register(id(3), GROUP).unwrap();
+            let reader = owner
+                .open(
+                    id(1),
+                    source,
+                    Access::ReadOnly,
+                    multipage_lookup(&mut Lookup::new()),
+                )
+                .unwrap();
+            let writer = owner
+                .open(
+                    id(2),
+                    source,
+                    Access::WriteOnly,
+                    multipage_lookup(&mut Lookup::new()),
+                )
+                .unwrap();
+            let group = owner
+                .open(
+                    id(3),
+                    source,
+                    Access::ReadOnly,
+                    multipage_lookup(&mut Lookup::new()),
+                )
+                .unwrap();
+            owner
+                .seek(
+                    id(1),
+                    reader,
+                    Seek::Absolute(75),
+                    multipage_lookup(&mut Lookup::new()),
+                )
+                .unwrap();
+            owner
+                .seek(
+                    id(2),
+                    writer,
+                    Seek::Absolute(510),
+                    multipage_lookup(&mut Lookup::new()),
+                )
+                .unwrap();
+            assert_eq!(
+                root_rename_multipage(&mut owner, id(3), group, destination, &[], 8),
+                Err(Error::Namespace(namespace_edit::Error::Denied))
+            );
+            assert_eq!(
+                root_rename_multipage(&mut owner, id(1), reader, "spare", &[], 8),
+                Err(Error::Namespace(namespace_edit::Error::Exists))
+            );
+            assert_eq!(
+                root_rename_multipage(&mut owner, id(1), reader, source, &[], 8),
+                Ok(namespace_edit::Outcome::Unchanged)
+            );
+            assert_eq!(
+                root_rename_multipage(
+                    &mut owner,
+                    id(1),
+                    reader,
+                    destination,
+                    &[extent(12, 15), extent(20, 40)],
+                    8
+                ),
+                Err(Error::Namespace(namespace_edit::Error::Full))
+            );
+            assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+            assert_eq!(owner.device.sectors, original);
+            assert!(!owner.requires_recovery());
+            assert!(
+                matches!(root_rename_multipage(&mut owner, id(1), reader, destination, &[], 8),
+                Ok(namespace_edit::Outcome::Committed(commit))
+                    if commit.slot == 0 && commit.checkpoint.generation == id(9)
+                        && commit.checkpoint.root_lba == root_lba)
+            );
+            checkpoint = owner.checkpoint();
+            assert_eq!(
+                (owner.device.writes, owner.device.flushes),
+                (if root_lba == 13 { 3 } else { 4 }, 2)
+            );
+            for lba in (1..40).filter(|&lba| !(12..=root_lba as usize).contains(&lba)) {
+                assert_eq!(owner.device.sectors[lba], original[lba]);
+            }
+            for (process, descriptor, access, cursor) in [
+                (id(1), reader, Access::ReadOnly, 75),
+                (id(2), writer, Access::WriteOnly, 510),
+                (id(3), group, Access::ReadOnly, 0),
+            ] {
+                let handle = owner.handle(process, descriptor).unwrap().2;
+                assert_eq!(
+                    (handle.name(), handle.inode, handle.access, handle.cursor),
+                    (destination, id(identity), access, cursor)
+                );
+            }
+            let root = volume::Root::parse(
+                owner.geometry,
+                root_lba,
+                &owner.device.sectors[root_lba as usize],
+            )
+            .unwrap();
+            assert!(
+                root.directory_extents()
+                    .flat_map(|extent| extent.start..extent.end)
+                    .eq(pages)
+            );
+            assert!(root.index_extents().eq([extent(10, 12)]));
+            if source == "apple" {
+                assert!(
+                    directory::Directory::parse(&owner.device.sectors[12])
+                        .unwrap()
+                        .entries()
+                        .next()
+                        .is_none()
+                );
+            }
+        }
+        let recovered = crate::recover(&mut disk, &mut [0; WIDTH]).unwrap();
+        assert_eq!(recovered.checkpoint, checkpoint);
+        assert_eq!(recovered.other.unwrap().generation, id(8));
+        let mut owner = mount(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        assert_eq!(
+            owner.open(
+                id(1),
+                source,
+                Access::ReadOnly,
+                multipage_lookup(&mut Lookup::new())
+            ),
+            Err(Error::Lookup(volume_read::Error::Missing))
+        );
+        let renamed = owner
+            .open(
+                id(1),
+                destination,
+                Access::ReadOnly,
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        let mut bytes = [0x23; 601];
+        let expected_length = if source == "report" { 600 } else { 0 };
+        assert_eq!(
+            owner.read(
+                id(1),
+                renamed,
+                &mut bytes,
+                multipage_lookup(&mut Lookup::new()),
+                ReadScratch {
+                    inode: &mut [0; WIDTH],
+                    sector: &mut [0; WIDTH],
+                    limit: NonZeroU32::MIN
+                }
+            ),
+            Ok(expected_length)
+        );
+        assert!(
+            bytes[..expected_length]
+                .iter()
+                .enumerate()
+                .all(|(i, &byte)| byte == (i as u8).wrapping_mul(17).wrapping_add(0x42))
+        );
+        assert!(bytes[expected_length..].iter().all(|&byte| byte == 0x23));
+        owner.close(id(1), renamed).unwrap();
+        let spare = owner
+            .open(
+                id(1),
+                "spare",
+                Access::ReadOnly,
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        assert_eq!(
+            owner.seek(
+                id(1),
+                spare,
+                Seek::End(0),
+                multipage_lookup(&mut Lookup::new())
+            ),
+            Ok(0)
+        );
+    }
+}
+
+#[test]
+fn multipage_root_rename_budget_and_uncertain_commit_keep_previous_tree() {
+    for (budget, fail_flush) in [(2, false), (8, true)] {
+        let mut disk = multipage_root_rename_disk();
+        let original = disk.sectors;
+        disk.fail_flush = fail_flush;
+        let mut owner = mount(&mut disk);
+        let initial = owner.checkpoint();
+        owner.register(id(1), OWNER).unwrap();
+        let descriptor = owner
+            .open(
+                id(1),
+                "report",
+                Access::ReadOnly,
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        owner
+            .seek(
+                id(1),
+                descriptor,
+                Seek::Absolute(75),
+                multipage_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+        let result = root_rename_multipage(&mut owner, id(1), descriptor, "aardvark", &[], budget);
+        if fail_flush {
+            assert_eq!(
+                result,
+                Err(Error::Namespace(namespace_edit::Error::Publish(
+                    crate::commit::Error::Device {
+                        phase: crate::commit::Phase::RootFlush,
+                        error: "flush refused"
+                    }
+                )))
+            );
+            assert_eq!((owner.device.writes, owner.device.flushes), (3, 1));
+            for lba in (0..40).filter(|&lba| !(12..15).contains(&lba)) {
+                assert_eq!(owner.device.sectors[lba], original[lba]);
+            }
+        } else {
+            assert_eq!(
+                result,
+                Err(Error::Namespace(namespace_edit::Error::Inventory(
+                    inventory::Error::Budget
+                )))
+            );
+            assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+            assert_eq!(owner.device.sectors, original);
+        }
+        assert!(owner.requires_recovery());
+        assert_eq!(owner.checkpoint(), initial);
+        let handle = owner.handle(id(1), descriptor).unwrap().2;
+        assert_eq!(
+            (handle.name(), handle.inode, handle.access, handle.cursor),
+            ("report", id(9), Access::ReadOnly, 75)
+        );
+        owner.remove(id(1)).unwrap();
+        assert_eq!(
+            crate::recover(&mut disk, &mut [0; WIDTH])
+                .unwrap()
+                .checkpoint,
+            initial
+        );
+    }
+}
+
+#[test]
+fn multipage_root_rename_short_stage_retains_old_checkpoints_and_name() {
+    let mut disk = ShortDisk(multipage_root_rename_disk());
+    let original = disk.0.sectors;
+    let mut owner = mount(&mut disk);
+    let initial = owner.checkpoint();
+    owner.register(id(1), OWNER).unwrap();
+    let descriptor = owner
+        .open(
+            id(1),
+            "report",
+            Access::ReadOnly,
+            multipage_lookup(&mut Lookup::new()),
+        )
+        .unwrap();
+    assert_eq!(
+        root_rename_multipage(&mut owner, id(1), descriptor, "aardvark", &[], 8),
+        Err(Error::Namespace(
+            namespace_edit::Error::UncertainShortWrite {
+                lba: 12,
+                actual: WIDTH - 1
+            }
+        ))
+    );
+    assert_eq!((owner.device.0.writes, owner.device.0.flushes), (1, 0));
+    assert!(owner.requires_recovery());
+    assert_eq!(owner.checkpoint(), initial);
+    assert_eq!(owner.handle(id(1), descriptor).unwrap().2.name(), "report");
+    for lba in (0..40).filter(|&lba| lba != 12) {
+        assert_eq!(owner.device.0.sectors[lba], original[lba]);
+    }
+    owner.remove(id(1)).unwrap();
+    assert_eq!(
+        crate::recover(&mut disk, &mut [0; WIDTH])
+            .unwrap()
+            .checkpoint,
+        initial
+    );
+}
+
+#[test]
+fn multipage_root_rename_full_destination_leaf_refuses_without_publication() {
+    let mut disk = multipage_root_rename_disk();
+    let geometry = disk.geometry();
+    let b = [b'b'; 120];
+    let c = [b'c'; 120];
+    let d = [b'd'; 120];
+    directory::encode(
+        id(1),
+        &[
+            Entry {
+                inode: id(10),
+                kind: Kind::File,
+                name: "apple",
+            },
+            Entry {
+                inode: id(13),
+                kind: Kind::File,
+                name: core::str::from_utf8(&b).unwrap(),
+            },
+            Entry {
+                inode: id(14),
+                kind: Kind::File,
+                name: core::str::from_utf8(&c).unwrap(),
+            },
+            Entry {
+                inode: id(15),
+                kind: Kind::File,
+                name: core::str::from_utf8(&d).unwrap(),
+            },
+        ],
+        &mut disk.sectors[16],
+    )
+    .unwrap();
+    inode_index::encode(
+        geometry,
+        11,
+        &[
+            inode_index::Entry {
+                inode: id(11),
+                metadata_lba: 18,
+            },
+            inode_index::Entry {
+                inode: id(12),
+                metadata_lba: 19,
+            },
+            inode_index::Entry {
+                inode: id(13),
+                metadata_lba: 20,
+            },
+            inode_index::Entry {
+                inode: id(14),
+                metadata_lba: 21,
+            },
+            inode_index::Entry {
+                inode: id(15),
+                metadata_lba: 22,
+            },
+        ],
+        &mut disk.sectors[11],
+    )
+    .unwrap();
+    for (lba, inode) in [(20, 13), (21, 14), (22, 15)] {
+        inode::encode(
+            geometry,
+            lba,
+            inode::Metadata {
+                inode: id(inode),
+                len_bytes: 0,
+                uid: OWNER.uid,
+                gid: OWNER.gid,
+                mode: 0o640,
+            },
+            &[],
+            &mut disk.sectors[lba as usize],
+        )
+        .unwrap();
+    }
+    let original = disk.sectors;
+    let mut owner = mount(&mut disk);
+    let initial = owner.checkpoint();
+    owner.register(id(1), OWNER).unwrap();
+    let descriptor = owner
+        .open(
+            id(1),
+            "report",
+            Access::ReadOnly,
+            multipage_lookup(&mut Lookup::new()),
+        )
+        .unwrap();
+    let destination = [b'a'; 100];
+    assert_eq!(
+        root_rename_multipage(
+            &mut owner,
+            id(1),
+            descriptor,
+            core::str::from_utf8(&destination).unwrap(),
+            &[],
+            8
+        ),
+        Err(Error::Namespace(namespace_edit::Error::Directory(
+            directory::Error::Full
+        )))
+    );
+    assert_eq!(owner.checkpoint(), initial);
+    assert_eq!(owner.handle(id(1), descriptor).unwrap().2.name(), "report");
+    assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+    assert_eq!(owner.device.sectors, original);
+    assert!(!owner.requires_recovery());
+    assert!(matches!(
+        root_rename_multipage(&mut owner, id(1), descriptor, "aardvark", &[], 8),
+        Ok(namespace_edit::Outcome::Committed(_))
+    ));
+}

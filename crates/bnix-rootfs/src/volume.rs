@@ -114,6 +114,12 @@ fn encode_extents(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PageReplacement {
+    pub old_page: u64,
+    pub new_page: u64,
+}
+
 pub struct Root<'a> {
     pub directory: RootDirectory,
     leaves: &'a [u8],
@@ -223,6 +229,82 @@ impl<'a> Root<'a> {
             self.directory,
             self.directory_extents(),
             replacement,
+            output,
+        )
+    }
+
+    /// Relocate one or two directory pages while keeping every other page,
+    /// all index extents, and the original logical order. Both new pages
+    /// must already be reserved outside both retained inventories.
+    pub(crate) fn encode_replaced_directory_pages(
+        &self,
+        geometry: Geometry,
+        root_lba: u64,
+        first: PageReplacement,
+        second: Option<PageReplacement>,
+        output: &mut [u8],
+    ) -> Result<(), Error> {
+        if second.is_some_and(|replacement| {
+            replacement.old_page == first.old_page || replacement.new_page == first.new_page
+        }) {
+            return Err(Error::Extent);
+        }
+        let ordered = if second.is_some_and(|replacement| replacement.old_page < first.old_page) {
+            [second, Some(first)]
+        } else {
+            [Some(first), second]
+        };
+        for replacement in ordered.into_iter().flatten() {
+            if !self
+                .directory_extents()
+                .any(|extent| (extent.start..extent.end).contains(&replacement.old_page))
+                || self
+                    .directory_extents()
+                    .chain(self.index_extents())
+                    .any(|extent| (extent.start..extent.end).contains(&replacement.new_page))
+                || replacement.new_page.checked_add(1).is_none()
+            {
+                return Err(Error::Extent);
+            }
+        }
+        let relocated =
+            self.directory_extents().flat_map(|extent| {
+                // Two replacements in one extent can produce at most five
+                // disjoint pieces: prefix, page, middle, page, suffix.
+                let mut pieces = [None; 5];
+                let mut used = 0;
+                let mut start = extent.start;
+                for replacement in ordered.into_iter().flatten().filter(|replacement| {
+                    (extent.start..extent.end).contains(&replacement.old_page)
+                }) {
+                    if start < replacement.old_page {
+                        pieces[used] = Some(Extent {
+                            start,
+                            end: replacement.old_page,
+                        });
+                        used += 1;
+                    }
+                    pieces[used] = Some(Extent {
+                        start: replacement.new_page,
+                        end: replacement.new_page + 1,
+                    });
+                    used += 1;
+                    start = replacement.old_page + 1;
+                }
+                if start < extent.end {
+                    pieces[used] = Some(Extent {
+                        start,
+                        end: extent.end,
+                    });
+                }
+                pieces.into_iter().flatten()
+            });
+        encode_extents(
+            geometry,
+            root_lba,
+            self.directory,
+            relocated,
+            self.index_extents(),
             output,
         )
     }
