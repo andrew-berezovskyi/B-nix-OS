@@ -374,14 +374,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 Ok(Event::FileReturned)
             }
             Ok(Slice::Terminated(outcome)) if id != INIT => {
-                let exit_status = match outcome {
-                    Outcome::Exited(status) => ExitStatus::Exited(status),
-                    Outcome::Fault { vector, code, .. } => ExitStatus::Fault {
-                        vector: u8::try_from(vector).expect("hardware exception vector fits u8"),
-                        error: code,
-                    },
-                    Outcome::InvalidReturn => ExitStatus::InvalidReturn,
-                };
+                let exit_status = lifecycle_status(&outcome);
                 self.finish(&run, Disposition::Retired);
                 if let Some(service) = external {
                     service.retire(id)?;
@@ -404,7 +397,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     service.retire(INIT)?;
                 }
                 self.live[index].take().unwrap().task.space.destroy(frames);
-                self.retire_ipc(INIT);
+                self.identities
+                    .retire_init(lifecycle_status(&outcome))
+                    .expect("one terminal result for the initial supervisor");
+                // This owner will end immediately. The shutdown path cancels
+                // any remaining mailbox and wait authority before reclaiming
+                // children; there is no peer that should be resumed here.
                 Ok(Event::InitTerminal(outcome))
             }
             #[cfg(feature = "vm-test")]
@@ -590,6 +588,17 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     }
 }
 
+fn lifecycle_status(outcome: &Outcome) -> ExitStatus {
+    match outcome {
+        Outcome::Exited(status) => ExitStatus::Exited(*status),
+        Outcome::Fault { vector, code, .. } => ExitStatus::Fault {
+            vector: u8::try_from(*vector).expect("hardware exception vector fits u8"),
+            error: *code,
+        },
+        Outcome::InvalidReturn => ExitStatus::InvalidReturn,
+    }
+}
+
 fn encode_wait_status(status: ExitStatus) -> i64 {
     match status {
         ExitStatus::Exited(code) => i64::from(code),
@@ -672,7 +681,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 }
                 Ok(Event::FileReturned) => {}
                 Ok(Event::InitTerminal(outcome)) => {
-                    if self.spawned != self.reaped {
+                    if self.spawned != self.reaped || !self.identities.shutdown_complete() {
                         break Err(Error::Control(
                             "boot init exited before reaping every child",
                         ));
