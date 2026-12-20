@@ -18,7 +18,7 @@ use core::{num::NonZeroU32, ops::Range};
 use super::{
     BYTES, FrameAllocator, ReadBus, Tables,
     blocks::GptScratch,
-    storage_fixture::{self, WriteProfile},
+    storage_fixture::{self, CreationFixture, WriteProfile},
     write_blocks::WritableDisk,
 };
 
@@ -100,6 +100,15 @@ const UNLINK_ORDER: &[Mutation] = &[
     Mutation::Block(0),
     Mutation::Flush,
 ];
+const CREATION_ORDER: &[Mutation] = &[
+    Mutation::Block(16),
+    Mutation::Block(14),
+    Mutation::Block(15),
+    Mutation::Block(17),
+    Mutation::Flush,
+    Mutation::Block(0),
+    Mutation::Flush,
+];
 
 impl WriteProfile {
     fn order(self) -> &'static [Mutation] {
@@ -107,6 +116,7 @@ impl WriteProfile {
             Self::Range => RANGE_ORDER,
             Self::Rename => RENAME_ORDER,
             Self::Unlink => UNLINK_ORDER,
+            Self::Create | Self::Mkdir => CREATION_ORDER,
         }
     }
     pub(super) fn root(self) -> u64 {
@@ -114,6 +124,7 @@ impl WriteProfile {
             Self::Range => 18,
             Self::Rename => 15,
             Self::Unlink => 16,
+            Self::Create | Self::Mkdir => 17,
         }
     }
 }
@@ -188,6 +199,14 @@ impl WritableBlockDevice for StorageWritable<'_, '_> {
                 .map_err(ReadError::Bus)?;
             if sector != expected {
                 return Err(ReadError::Bus("unapproved unlink sector contents"));
+            }
+        }
+        if let Some(fixture) = self.profile.creation() {
+            let mut expected = [0; BYTES];
+            storage_fixture::creation_sector(self.geometry, fixture, lba, &mut expected)
+                .map_err(ReadError::Bus)?;
+            if sector != expected {
+                return Err(ReadError::Bus("unapproved creation sector contents"));
             }
         }
         let count = self.disk.write_sector(FIRST + lba, sector)?;
@@ -271,6 +290,8 @@ pub(super) fn mount_and_write<T>(
             WriteProfile::Range => {}
             WriteProfile::Rename => return Err("rename-not-published"),
             WriteProfile::Unlink => return Err("unlink-not-published"),
+            WriteProfile::Create => return Err("create-not-published"),
+            WriteProfile::Mkdir => return Err("mkdir-not-published"),
         }
     }
     let expected = if published {
@@ -312,9 +333,9 @@ fn validate(
             tree,
             Some(peer),
             inventory::Scratch {
-                nodes: &mut [inventory::Node::default(); 1],
-                jobs: &mut [],
-                claims: &mut [EMPTY; 8],
+                nodes: &mut [inventory::Node::default(); 2],
+                jobs: &mut [inventory::DirectoryJob::default(); 1],
+                claims: &mut [EMPTY; 12],
                 root: &mut [0; BYTES],
                 leaf: &mut [0; BYTES],
                 inode: &mut [0; BYTES],
@@ -322,15 +343,20 @@ fn validate(
             4,
         )
         .map_err(|_| "volume-inventory")?;
-        let (files, bytes, owned_blocks) = if profile == WriteProfile::Unlink
-            && snapshot == Snapshot::Published
-            && tree == current
-        {
-            (0, 0, 6)
-        } else {
-            (1, 600, 9)
-        };
-        if summary.directories != 1
+        let (directories, files, bytes, owned_blocks) =
+            if snapshot == Snapshot::Published && tree == current {
+                if profile == WriteProfile::Unlink {
+                    (1, 0, 0, 6)
+                } else if let Some(fixture) = profile.creation() {
+                    let (directories, files) = fixture.counts();
+                    (directories, files, 600, 10)
+                } else {
+                    (1, 1, 600, 9)
+                }
+            } else {
+                (1, 1, 600, 9)
+            };
+        if summary.directories != directories
             || summary.files != files
             || summary.file_bytes != bytes
             || summary.owned_blocks != owned_blocks
@@ -352,6 +378,13 @@ fn validate(
             Snapshot::Published => storage_fixture::verify_unlink_publication(device)?,
         }
     }
+    if let Some(fixture) = profile.creation() {
+        storage_fixture::verify_predecessors(device).map_err(|_| "creation-predecessor-bytes")?;
+        match snapshot {
+            Snapshot::Initial => storage_fixture::verify_creation_unpublished(device)?,
+            Snapshot::Published => storage_fixture::verify_creation_publication(device, fixture)?,
+        }
+    }
     // Verify the selected file name and complete expected content before
     // admitting an operation or acknowledging its durable publication.
     let mut root = [0; BYTES];
@@ -368,7 +401,7 @@ fn validate(
                 &mut untouched,
                 PathScratch {
                     extents: &mut [EMPTY; 1],
-                    index: &mut [None; 1],
+                    index: &mut [None; 2],
                     sector: &mut [0; BYTES],
                     inode: &mut [0; BYTES]
                 },
@@ -401,7 +434,7 @@ fn validate(
             &mut payload,
             PathScratch {
                 extents: &mut [EMPTY; 1],
-                index: &mut [None; 1],
+                index: &mut [None; 2],
                 sector: &mut [0; BYTES],
                 inode: &mut [0; BYTES],
             },
@@ -444,7 +477,7 @@ fn validate(
                 &mut [],
                 PathScratch {
                     extents: &mut [EMPTY; 1],
-                    index: &mut [None; 1],
+                    index: &mut [None; 2],
                     sector: &mut [0; BYTES],
                     inode: &mut [0; BYTES]
                 },
@@ -459,5 +492,49 @@ fn validate(
             return Err("rename-source-visibility");
         }
     }
+    if let Some(fixture) = profile.creation() {
+        verify_creation_visibility(&mut reader, fixture, snapshot == Snapshot::Published)?;
+    }
     Ok(snapshot)
+}
+
+fn verify_creation_visibility<D: BlockDevice>(
+    reader: &mut Reader<'_, '_, D>,
+    fixture: CreationFixture,
+    published: bool,
+) -> Result<(), &'static str> {
+    let mut output = [0x23];
+    let mut read = |name| {
+        reader.read_path(
+            PathRequest {
+                credentials: OWNER,
+                path: name,
+                offset: 0,
+            },
+            &mut output,
+            PathScratch {
+                extents: &mut [EMPTY; 2],
+                index: &mut [None; 2],
+                sector: &mut [0; BYTES],
+                inode: &mut [0; BYTES],
+            },
+            Limits {
+                directory_blocks: NonZeroU32::new(2).unwrap(),
+                index_blocks: NonZeroU32::MIN,
+                data_transfer: NonZeroU32::MIN,
+            },
+        )
+    };
+    let valid = if !published {
+        matches!(read(fixture.name()), Err(volume_read::Error::Missing))
+    } else if fixture == CreationFixture::File {
+        matches!(read(fixture.name()), Ok(0))
+    } else {
+        matches!(read(fixture.name()), Err(volume_read::Error::NotFile))
+            && matches!(read("folder/missing"), Err(volume_read::Error::Missing))
+    };
+    if !valid || output != [0x23] {
+        return Err("creation-entry-visibility");
+    }
+    Ok(())
 }
