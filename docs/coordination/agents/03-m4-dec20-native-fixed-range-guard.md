@@ -54,3 +54,33 @@ The complete source passed these checks in the same WSL pinned environment (`CAR
 - `git diff --check`
 
 Logs: `target/bnix/native-fixed-range-guard-host/final-*.log`. Actual native QEMU validation remains pending the exclusive VM window. Keep the branch isolated until the actual six guests and stock refusal regression pass.
+
+## Exact ordinary QEMU evidence
+
+Tested source: `e2fd20bc10ad6e33c2ede9ff44506b1bc7fea045` (no source changes between the first guest and the last). In WSL with the pinned toolchain, `CARGO_BUILD_JOBS=1`, `CARGO_INCREMENTAL=0`, `CARGO_NET_OFFLINE=true` and `BNIX_STORAGE_QEMU_TRACE=1`:
+
+- `cargo xtask test --suite storage-nested-fixed-range-service` exited 0. All six guests passed on the first run.
+- `cargo xtask test --suite storage-lifecycle` exited 0. Both mounted retirement guests and both stock-shell private command refusal guests passed. The stock shell emitted exactly 33 unknown-command verdicts on each CPU, including the new fixed-range commands and the QA EIO command, with no private success marker.
+
+| Profile | qemu64 | max |
+| --- | --- | --- |
+| Fixed-range commit, full final image | 11.62 s | 10.98 s |
+| Fresh immutable reopen, full final image | 11.48 s | 10.06 s |
+| Read-only device refusal, original image | 9.91 s | 9.70 s |
+| Mounted lifecycle and whole immutable image | 10.92 s | 10.04 s |
+| Stock private-command refusal | 6.99 s | 6.69 s |
+
+Both commit traces independently showed 443 completed data reads, five single-sector writes in absolute order 79, 80, 81, 82, 64, and exactly two status-only completions consistent with the reported FLUSH barriers, one before and one after write 64. Each write/status-only used length was one, all request statuses were zero. Each reopened guest performed 186 data reads and no write or status-only completion. The pre-queue read-only-device refusal generated zero block completions. Trace classification is observational; the guest's exact admitted order and final durable whole image provide the authoritative fixture checks.
+
+Both commit and reopen guests emitted `BNIX_STORAGE_VOLUME_RELEASE generation=13 root_lba=18 root_crc=efe95309 recovery_required=0 owners=0 descriptors=0` before the exact owner retirement and device teardown marker. Both writable owners returned three persistent opens, 22 read bytes, five written bytes, no live descriptors; both read-only owners returned three persistent opens, 1205 read bytes, no live descriptors. The refused device reported BME and queue inactive and complete teardown.
+
+Retained 2 MiB regular-file media were independently hashed after all guests. The committed files are `disk-394-1797800165464559165/write-probe.raw` and `disk-394-1797800197915284824/write-probe.raw`, both final SHA-256 `c697091c0679cd54513845d27c52c0ad10f870c68f328966f3388b383d9a55cd`; the two refusal files `disk-394-1797800187930258933/write-probe.raw` and `disk-394-1797800218184058608/write-probe.raw` retained initial SHA-256 `b264ab35f770510066550c6885221cb4d5a691667e5f869f4093ec2bd36410f5`.
+
+Evidence in this specialist worktree:
+
+- `target/bnix/native-fixed-range-guard-host/qemu-fixed-range-initial.log` and `qemu-lifecycle.log`.
+- `target/bnix/storage-native-nested-fixed-range/` contains all six serial logs, verdicts, QEMU traces, fresh OVMF variable files and all four raw images.
+- `target/bnix/storage-lifecycle/` and `target/bnix/normal/` contain the four lifecycle/stock serial and verdict logs.
+- Private commit ISO SHA-256 `693ecb2981c9dd8ed99b71a9285ce6b0a789eeb49ddb09cdca386829e5aeb7c5`, private reopen ISO `6728207a1b3fddf17c481f5397837ff3519985b35ccda0f9ca0569485aa992d2`.
+
+The exact controlled ordinary fixed-range fixture is now verified. It remains a single targeted 600-byte file operation within a dedicated explicit synthetic scope. General device authorization, normal 32 MiB native range writes, multipage mutable namespace admission and full M4 acceptance remain open. No QEMU source or timing policy was changed during the verification.
