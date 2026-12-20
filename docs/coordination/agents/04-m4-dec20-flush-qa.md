@@ -285,3 +285,40 @@ Windows QA evidence is under `target/qa/f181a8c-evidence/`. The exact ordinary I
 - AP invalid opcode: `fd902d5079aa96bea6649957ca344c2ae7e2e894079748d75b221565c183a442`
 - AP page fault: `95e345a25aa61fa0b02963ac7cc7ce2761912e3367de7ed1ebd02daceeeb9d69`
 - Supervision: `47b8485ac7dca6c09abd9def43ffa9646809e3ff8888e83930be6e2545559a29`
+
+## Native mounted descriptor lifecycle and private command exclusion
+
+Independent QA tested exact `ae128cf5f4ce8583740e392b0da9bd5442f08388` in a fresh WSL2 ext4 archive (SHA-256 `8dba3d761706c92a3ade31ff854f954c3a4d7beb563c6a23a6e8e80eb33087e3`) with Rust 1.88.0 and QEMU 8.2.2. The root and both SDK workspace lock checks and doctor passed. The root lock change adds the existing optional ABI dependency of the privately featured shell.
+
+The `storage-lifecycle` suite passed both qemu64 and max real guests. The first stock-compatible private-feature shell opened eight mixed archive and persistent descriptors, rejected overflow of either backend with -24, verified independent cursors, crossed the sector boundary, rejected a supervisor destination with -14 without cursor movement, checked EOF and untouched tail bytes, closed one descriptor and rejected its stale numeric handle with -9, and reopened the same slot. It left eight live handles before a real CPL3 invalid opcode at RIP 0x410c3c. Init reaped it and restarted the shell. The fresh process rejected every prior descriptor with -9 before opening its own fresh eight handles, read verified bytes, then closed every handle and repeated the stale checks. Both guests reported:
+
+```text
+BNIX_STORAGE_NATIVE_FILES owners=2 retired=2 archive_opens=8 persistent_opens=9 persistent_read_bytes=38 retired_open=8 descriptors=0
+```
+
+The exact aggregate count of eight open handles is computed by the kernel from the live handle table before successful owner removal. Both guests emitted one fault-ready and one fresh-success marker, exactly one user exception, two reaped children, 26 UART bytes, restored frames and complete transport cleanup before `BNIX_BOOT_OK`. Both disposable images matched all pristine bytes.
+
+The `storage-service` suite passed 12 real guests (matched read-only, writable-refused, cold-refused, missing bridge, missing endpoint, and multiple CPUs, each on both CPU models). The matched cases emitted exactly 600 mounted raw file bytes once and required one archive open, one mounted open, retired_open=0 and zero descriptors after the normal shell exit. All twelve image comparisons passed, including the writable-refusal inputs. The supervision suite also passed both CPU models. These sixteen live guests were intentionally stopped by the host after the complete verdict.
+
+Two additional independent actual ordinary ISO boots received `fd-fault` and `fd-fresh`. Both returned exactly two unknown-command responses, no exception or probe marker, one ordinary child exit 23 and restored frames. The normal and storage-service stock shell binaries were byte-identical (SHA-256 `ac67efb5ca3c2cb7dcfd79d7c51b6e9e3c7dd1b15a7a2dff330c1e20b0431ac8`). The separately built private shell differed (SHA-256 `d7ba52839204ea862cab5226665b99692eeeec0f3a692fa011f9d55cfd511256`). This confirms the private commands are absent from the tested stock execution. All eighteen actual guests passed without unexpected failure.
+
+Durable QA evidence is under `target/qa/ae128cf-evidence/`, including the exact disposable stock-refusal script, all serial and QEMU logs, media and ELF manifests, and command exit statuses. The fourteen virtual storage images had the common pristine SHA-256 `084f456c1b64e466ca2fea39c20dbb8789f928e71477b91fcc6c6d2c1cb7faa8`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Ordinary ISO | `f726b7830e7bbe7c4231052f88e944b9cec33a401a6979007150dee57a534cc2` |
+| Storage lifecycle ISO | `44b5be935c6763855b51ed54a7c7f5c41582c647c155ab2232369797af44d551` |
+| Storage-service ISO | `1ae02ab70abccff0cb561f2a8a500f471b29ca9825f37220adf3d854e1b45ed6` |
+| Supervision ISO | `6d0b73625ce681d3fe4053d7867e14625c2d728a7fc9abb027f2f6017270436b` |
+| Storage lifecycle log | `ae6709227018488c98f9689cdf5581d45e9dda7de425096501a4e567a2a3394e` |
+| Storage-service log | `78440bd267828671d9eeafdd66405e214fdb4864d3af7f7fdf62bfc3c82e526c` |
+| Supervision log | `2b8e706db67e5cf6441ab23f6e83f427b805a4a7623b89cddb4471d79db71bd0` |
+| Stock command refusal log | `6c1d7fdcd01c85290ecf4138302f935a4cb44732e80d0a1a551ddc18ab652ddd` |
+
+The current native storage service is still limited to the explicit read-only Q35/TCG single-BSP fixture and its reserved root port.
+
+## Portable bounded regular-file write
+
+Independent exact `5a6f93f6c5f5fd791b748fea42c7bfb675daa915` archive checks passed all 86 `bnix-rootfs` tests, strict host all-targets Clippy, strict freestanding Clippy and release freestanding build. Logs are in `target/qa/5a6f93f-evidence/`. The source archive digest is `c6835a4470b4efc57bd7d8ba424f18d3b8e2d873a690d85b10533e8d0ccce377`.
+
+Review verified canonical names, selected volume/generation/inode identity and permission before any mutation. A zero-length authorized write leaves the length unchanged. Every nonempty write publishes even if bytes equal old content. The bounded replacement planner checks current and previous checkpoint inventories plus external pins before staging. It preserves untouched bytes and zero-fills dense extensions, with a maximum of 128 data blocks. The old inode metadata/checksum and index location are reread before the first mutation. The privileged filesystem owner reconstructs old payload bytes even for a write-only caller in private scratch and clears all used payload, transfer and stage slices after data attempts, including uncertain failures. The successful result reports only committed bytes and length. Stage, index and publication errors preserve their distinct uncertainty semantics and require recovery before retry. This is portable component evidence only. Native writable file handles, device durability across arbitrary power loss and general production mount support remain open.
