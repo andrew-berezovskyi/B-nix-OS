@@ -152,8 +152,14 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     #[cfg(all(feature = "storage-service", not(feature = "vm-test")))]
     let native_result =
         mounted_boot.unwrap_or_else(|| process::boot_init(&tables, &mut frames, init, &archive));
-    #[cfg(not(all(feature = "storage-service", not(feature = "vm-test"))))]
+    #[cfg(feature = "vm-test")]
     let native_result = process::boot_init(&tables, &mut frames, init, &archive);
+    #[cfg(not(any(feature = "vm-test", feature = "storage-service")))]
+    let native_result = {
+        let kernel = memory::paging::frozen::seal(tables, &mut frames)
+            .unwrap_or_else(|error| panic!("frozen kernel tables: {error:?}"));
+        process::boot_init(kernel, &mut frames, init, &archive)
+    };
     native_result.unwrap_or_else(|error| panic!("native init: {error:?}"));
     arch::serial::line(format_args!("BNIX_PMM_FREE frames={}", frames.available()));
     arch::serial::line(format_args!("BNIX_BOOT_OK"));

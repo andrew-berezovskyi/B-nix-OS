@@ -10,6 +10,8 @@ use crate::{arch, boot};
 #[cfg(feature = "vm-test")]
 pub(crate) mod display;
 mod firmware;
+#[cfg(not(any(feature = "vm-test", feature = "storage-service")))]
+pub(crate) mod frozen;
 #[cfg(any(feature = "vm-test", feature = "storage-service"))]
 pub(crate) mod platform_dma;
 #[cfg(any(feature = "vm-test", feature = "storage-service"))]
