@@ -399,3 +399,102 @@ fn competing_dispatch_requests_can_mint_only_one_run_on_one_cpu() {
     table.finish(0, &second, Disposition::Retired).unwrap();
     assert!(table.is_drained());
 }
+
+#[test]
+fn balanced_admission_counts_live_run_and_respects_affinity_and_fifo() {
+    let mut table = Owners::<6, 3, 3>::new().unwrap();
+    assert_eq!(table.register_balanced(id(1), 0b111), Ok(0));
+    assert_eq!(table.register_balanced(id(2), 0b111), Ok(1));
+    let first = table.dispatch(0).unwrap().unwrap();
+    // CPU 0 has no ready work but its actual Run still counts as load.
+    assert_eq!(table.register_balanced(id(3), 0b111), Ok(2));
+    assert_eq!(table.register_balanced(id(4), 0b011), Ok(0));
+    assert_eq!(table.register_balanced(id(5), 0b011), Ok(1));
+    let remote = table.dispatch(1).unwrap().unwrap();
+    assert_eq!(remote.thread(), id(2));
+    let wake = table.park(1, &remote).unwrap();
+    // A blocked task remains owned but is no longer runnable load.
+    assert_eq!(table.register_balanced(id(6), 0b110), Ok(1));
+    table.wake(1, &wake).unwrap();
+    table.finish(0, &first, Disposition::Retired).unwrap();
+    for (cpu, expected) in [(0, &[4][..]), (1, &[5, 6, 2][..]), (2, &[3][..])] {
+        for &thread in expected {
+            let run = table.dispatch(cpu).unwrap().unwrap();
+            assert_eq!(run.thread(), id(thread));
+            table.finish(cpu, &run, Disposition::Retired).unwrap();
+        }
+        assert!(table.dispatch(cpu).unwrap().is_none());
+    }
+    assert!(table.is_drained());
+}
+
+#[test]
+fn balanced_admission_accounts_for_inflight_rollback_without_moving_existing_work() {
+    let mut table = Owners::<7, 2, 3>::new().unwrap();
+    table.register(id(1), 3, 0).unwrap();
+    table.register(id(2), 3, 0).unwrap();
+    table.register(id(3), 3, 1).unwrap();
+    let moving = table.begin_migration(id(1), 0, 1).unwrap();
+    // Reservation preserves the original source's effective load and space.
+    assert_eq!(table.runnable_load(0), 2);
+    assert_eq!(table.register_balanced(id(4), 3), Ok(1));
+    assert_eq!(table.register_balanced(id(5), 2), Ok(1));
+    assert_eq!(table.register_balanced(id(6), 1), Ok(0));
+    let stamp = table.generation;
+    assert_eq!(table.register_balanced(id(7), 1), Err(Error::QueueFull));
+    assert_eq!(table.generation, stamp);
+    assert_eq!(table.reservations, [1, 0]);
+    assert_eq!(table.accept(1, &moving), Err(Error::QueueFull));
+    assert_eq!(table.reservations, [0, 0]);
+    for (cpu, expected) in [(0, [1, 2, 6]), (1, [3, 4, 5])] {
+        for thread in expected {
+            let run = table.dispatch(cpu).unwrap().unwrap();
+            assert_eq!(run.thread(), id(thread));
+            table.finish(cpu, &run, Disposition::Retired).unwrap();
+        }
+    }
+    assert!(table.is_drained());
+}
+
+#[test]
+fn balanced_admission_failures_leave_generation_and_fifo_unchanged() {
+    let mut table = Owners::<3, 2, 1>::new().unwrap();
+    assert_eq!(table.register_balanced(id(1), 3), Ok(0));
+    assert_eq!(table.register_balanced(id(2), 3), Ok(1));
+    let stamp = table.generation;
+    assert_eq!(
+        table.register_balanced(id(3), 0),
+        Err(Error::InvalidAffinity)
+    );
+    assert_eq!(
+        table.register_balanced(id(3), 4),
+        Err(Error::InvalidAffinity)
+    );
+    assert_eq!(table.register_balanced(id(1), 3), Err(Error::Duplicate));
+    assert_eq!(table.register_balanced(id(3), 3), Err(Error::QueueFull));
+    assert_eq!(table.generation, stamp);
+    assert_eq!(table.find(id(3)), Err(Error::UnknownThread));
+    let first = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(first.thread(), id(1));
+    table.finish(0, &first, Disposition::Retired).unwrap();
+    let next = table.dispatch(1).unwrap().unwrap();
+    assert_eq!(next.thread(), id(2));
+    table.finish(1, &next, Disposition::Retired).unwrap();
+    table.generation = u64::MAX;
+    assert_eq!(
+        table.register_balanced(id(3), 3),
+        Err(Error::GenerationExhausted)
+    );
+    assert!(table.is_drained());
+    assert_eq!(table.generation, u64::MAX);
+
+    let mut full = Owners::<1, 2, 2>::new().unwrap();
+    assert_eq!(full.register_balanced(id(1), 2), Ok(1));
+    let stamp = full.generation;
+    assert_eq!(full.register_balanced(id(2), 1), Err(Error::TableFull));
+    assert_eq!(full.generation, stamp);
+    let run = full.dispatch(1).unwrap().unwrap();
+    assert_eq!(run.thread(), id(1));
+    full.finish(1, &run, Disposition::Retired).unwrap();
+    assert!(full.is_drained());
+}
