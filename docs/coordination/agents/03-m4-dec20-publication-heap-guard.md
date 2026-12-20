@@ -1,0 +1,27 @@
+# M4 portable heap-backed publication guard
+
+Base `06fb1ca4e5869a69c5999fd72ac39e9379f4d28d`. The prior independent test-only 36 MiB fixture needs 69,632 partition blocks. The existing inline `Guard<31>` supports only 1,984 blocks. A large fixed array and its value temporaries would be unsuitable for the guarded native kernel stack. This portable prerequisite changes no device, kernel, runner, enrollment or mount policy.
+
+The existing public `Guard<const WORDS: usize>::new` and its error and operation APIs remain available with inline zero-allocation backing. The optional `bnix-rootfs` feature `alloc` exposes `HeapGuard::new_heap(geometry, snapshot, current, previous, max_blocks)` and `HeapError::{Guard(Error), Allocation}`. It checks the trusted caller's explicit cap and snapshot before allocation, converts block count to `usize`, computes ceiling words without overflow, and uses four separate fallible reservations sized to the exact geometry. At 69,632 blocks this is 1,088 words per bank, 34,816 bytes of bitmap storage in total. No dependency was added. The default crate remains `no_std` and does not import `alloc`. The heap option also remains `no_std`, with the caller providing the allocator.
+
+Both backings use one state machine. Current and previous inventory banks protect every retained physical block, staged records exact acknowledged new writes, pending is preallocated prospective-only scratch. A rejected candidate may partially populate only pending scratch and terminally poisons the guard, preserving current/previous/staged, snapshot and counts. No storage is allocated during operations. A successful candidate must have exactly the newly reachable acknowledged staged blocks, then actual checkpoint write and both ordered FLUSH acknowledgments. The exact recovered final snapshot must match before banks rotate: previous receives old current, current receives candidate, abandoned old previous is cleared for later pending scratch, staged is cleared, and the candidate flag is removed. A mismatched final observation never rotates ownership and poisons further activity. The guard still depends on the exclusive transport owner's exact inventory validation and honest successful durable transport acknowledgments.
+
+The alloc-feature differential suite uses the provisional large geometry and publication layout plus test-only owned blocks at the bit 63/64 boundary. Inline and heap states, all bitmaps and errors match through two commits, including old-root reuse only after its generation retires. Separate invalid prospective inventory after partial scratch fill and extra unstaged reachability tests verify all three authoritative banks and exact snapshot/counts remain intact. A wrong final recovery observation likewise preserves authority. All four backing pointer/capacity pairs remain unchanged as a set through these successes and rejections. Capacity, invalid initial snapshots/inventory, protected extents, duplicate stages, last in-bounds sector, and rounded bitmap padding are tested. Actual allocator exhaustion was not induced; each `try_reserve_exact` failure is mapped to typed `Allocation`, with prior partial reservations dropped by ownership.
+
+## Verification
+
+Pinned WSL toolchain, offline, `CARGO_BUILD_JOBS=1`, `CARGO_INCREMENTAL=0`. All following commands exit 0:
+
+- `cargo fmt --all -- --check`.
+- `cargo test --locked -p bnix-rootfs publication_guard` — 7 initial legacy cases passed.
+- `cargo test --locked -p bnix-rootfs --features alloc publication_guard` — 11 initial cases passed. The fifth new case for partial final bitmap word was then added.
+- `cargo test --locked -p bnix-rootfs` — 197/197 passed in 8.93 seconds, including the old 32 MiB and regular-file mounted scale cases.
+- `cargo test --locked -p bnix-rootfs --features alloc` — 202/202 passed in 7.90 seconds, including all five new cases.
+- `cargo clippy --locked -p bnix-rootfs --all-targets -- -D warnings` and matching `--features alloc` — strict host passed for both.
+- `cargo clippy --locked -p bnix-rootfs --target x86_64-unknown-none -- -D warnings` and matching `--features alloc` — strict freestanding passed for both.
+
+Logs `target/bnix/publication-heap-guard-host/`. Exact focused/full replay binaries in this isolated worktree: `target/debug/deps/bnix_rootfs-623c87e6d1d00a47` (default, SHA-256 `aac9cb6d126de9c7a9eaa3677903560b38161570f2c77cff175a9e1537db4056`, 40,756,080 bytes) and `target/debug/deps/bnix_rootfs-284f439c98f61dff` (alloc, SHA-256 `4beacbe33276785db33660bd650c96e6c2a9da7f67674df3db3f24ad22d04b0f`, 41,226,816 bytes).
+
+## Next bounded dependency
+
+Independently review this portable implementation, then explicitly opt the existing kernel storage-service dependency into `alloc` only as part of a separately reviewed native fixture candidate. Preserve the old inline small-profile and exact transport behavior, do not admit any new media or write scope here. A new provisional tag 0x42 enrollment requires matching GPT/partition and precise current/previous tree and staged-sector verification from the host-only oracle, with no change to the exclusive late Q35 route or credentials. The fresh ordinary read-only full-file test must use current Ring 3 ABI, with exact byte/CRC stream and verified teardown. Native kernel compile/stack measurement, guest tests, media oracle, and existing-profile regression remain pending. No native or M4 acceptance is claimed.
