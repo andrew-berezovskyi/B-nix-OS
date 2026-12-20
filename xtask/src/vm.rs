@@ -958,7 +958,13 @@ fn test_disk_restart(
 
 pub fn test_virtio_root() -> Result {
     use virtio_root::Copies;
-    for copies in [Copies::Matched, Copies::Fallback, Copies::Reject] {
+    for copies in [
+        Copies::Matched,
+        Copies::Fallback,
+        Copies::TypedFallback,
+        Copies::Reject,
+        Copies::Legacy,
+    ] {
         let profile = Profile::VirtioRoot(copies);
         let iso = image(profile)?;
         test_case(

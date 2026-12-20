@@ -3,9 +3,11 @@
 use super::{
     Result, pci_hotplug,
     virtio_gpt::{SECTOR, partitioned_image, put_u32},
+    virtio_volume,
 };
+use bnix_gpt::Geometry;
 use bnix_initramfs::crc32;
-use bnix_rootfs::root_checksum;
+use bnix_rootfs::{root_checksum, volume::Root};
 use std::{fs, path::Path};
 
 const FIRST: u64 = 64;
@@ -15,7 +17,9 @@ const LAST: u64 = 255;
 pub(crate) enum Copies {
     Matched,
     Fallback,
+    TypedFallback,
     Reject,
+    Legacy,
 }
 
 impl Copies {
@@ -23,7 +27,9 @@ impl Copies {
         match self {
             Self::Matched => "matched",
             Self::Fallback => "fallback",
+            Self::TypedFallback => "typed-fallback",
             Self::Reject => "reject",
+            Self::Legacy => "legacy",
         }
     }
 }
@@ -44,15 +50,49 @@ pub(super) fn write_image(path: &Path, copies: Copies) -> Result {
         for (index, byte) in root_bytes.iter_mut().enumerate() {
             *byte = (index as u8).wrapping_mul(step).wrapping_add(offset);
         }
-        let root_crc = root_checksum(root_bytes);
+        let root_crc = match copies {
+            Copies::TypedFallback if slot == 1 => alternate_typed_root(root as u64, root_bytes)?,
+            Copies::Legacy => crc32(root_bytes),
+            _ => root_checksum(root_bytes),
+        };
         if matches!(copies, Copies::Reject) || matches!(copies, Copies::Fallback) && slot == 1 {
             root_bytes[0] ^= 1;
         }
-        let record = checkpoint_record(guid(0x28, 3), generation, root as u64, root_crc);
+        let mut record = checkpoint_record(guid(0x28, 3), generation, root as u64, root_crc);
+        if matches!(copies, Copies::Legacy) {
+            record[8..10].copy_from_slice(&0_u16.to_le_bytes());
+            let checksum = crc32(&record[..60]);
+            put_u32(&mut record, 60, checksum);
+        }
         volume[slot * SECTOR..(slot + 1) * SECTOR].copy_from_slice(&record);
     }
     fs::write(path, disk)?;
     Ok(())
+}
+
+fn alternate_typed_root(lba: u64, output: &mut [u8]) -> Result<u32> {
+    let geometry = Geometry::new(SECTOR as u32, LAST - FIRST + 1)
+        .map_err(|error| format!("typed fixture geometry: {error:?}"))?;
+    let mut expected = [0; SECTOR];
+    virtio_volume::encode_root(&mut expected, lba);
+    output.copy_from_slice(&expected);
+    // Replace the inode-index extent with a different valid extent and reseal
+    // the root's inner IEEE CRC without changing its layout or location.
+    output[64..72].copy_from_slice(&9_u64.to_le_bytes());
+    output[72..80].copy_from_slice(&11_u64.to_le_bytes());
+    let checksum = crc32(&output[..80]);
+    put_u32(output, 80, checksum);
+    for sector in [&expected[..], &output[..]] {
+        Root::parse(geometry, lba, sector)
+            .map_err(|error| format!("typed fixture root invalid: {error:?}"))?;
+    }
+    if expected == output
+        || crc32(&expected) != crc32(output)
+        || root_checksum(&expected) == root_checksum(output)
+    {
+        return Err("typed fixture did not reproduce the same-layout IEEE CRC residue".into());
+    }
+    Ok(root_checksum(&expected))
 }
 
 pub(super) fn checkpoint_record(
@@ -91,7 +131,13 @@ pub(super) fn verdict(lines: &[&str], exceptions: &[&str], copies: Copies) -> Re
         Copies::Fallback => {
             "outcome=fallback slot=0 generation=7 root_lba=8 bytes=512 root_match=1 newer=root-checksum"
         }
+        Copies::TypedFallback => {
+            "outcome=typed-fallback slot=0 generation=7 root_lba=8 bytes=512 root_match=1 newer=root-checksum typed_root_valid=1"
+        }
         Copies::Reject => "outcome=refused slot0=root-checksum slot1=root-checksum",
+        Copies::Legacy => {
+            "outcome=legacy-refused slot0=unsupported-version-0 slot1=unsupported-version-0"
+        }
     };
     let expected = format!(
         "{PREFIX}bdf={target} gpt=matched partition=1 first={FIRST} last={LAST} {outcome} status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"

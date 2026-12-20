@@ -42,7 +42,7 @@ fn block(volume: &mut [u8], lba: usize) -> &mut [u8] {
     &mut volume[lba * SECTOR..(lba + 1) * SECTOR]
 }
 
-fn encode_root(root: &mut [u8], lba: u64) {
+pub(super) fn encode_root(root: &mut [u8], lba: u64) {
     root[..8].copy_from_slice(b"BNIXVOL0");
     put_u32(root, 8, SECTOR as u32);
     root[12..14].copy_from_slice(&0o710_u16.to_le_bytes());
