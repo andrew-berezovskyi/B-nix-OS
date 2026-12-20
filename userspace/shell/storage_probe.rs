@@ -169,6 +169,31 @@ fn exercise_write() -> bool {
         && close(peer) == 0
 }
 
+fn exercise_flush_failure() -> bool {
+    let first = FIRST_FILE_DESCRIPTOR;
+    let peer = first + 1;
+    let patch = b"BNIX-RANGE";
+    let mut original = [0; 10];
+    let mut denied = [0xa5; 10];
+    open_access(REPORT, file_access::READ_WRITE) == first as i64
+        && open(REPORT) == peer as i64
+        && seek(first, 509, 0) == 509
+        && read(first, &mut original) == 10
+        && payload_matches(&original, 509)
+        && seek(first, 509, 0) == 509
+        && seek(peer, 509, 0) == 509
+        && write(first, patch) == -5
+        && seek(first, 0, 1) == -5
+        && read(peer, &mut denied) == -5
+        && denied == [0xa5; 10]
+        && open(REPORT) == -5
+        && write(first, patch) == -5
+        && close(first) == 0
+        && close(first) == -9
+    // The other descriptor is deliberately retired by the ordinary process
+    // owner after this probe exits, without additional storage operations.
+}
+
 fn rename(descriptor: u64, destination: &str) -> i64 {
     call(
         syscall::FILE_RENAME,
@@ -924,6 +949,14 @@ pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
             }
             write_console(b"storage-rw-write-ok\n")?;
             Ok(Some(0))
+        }
+        b"rw-flush-failure" => {
+            if !exercise_flush_failure() {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(b"storage-rw-flush-failure-ok\n")?;
+            exit(23);
         }
         b"rw-rename" => {
             if !exercise_rename() {

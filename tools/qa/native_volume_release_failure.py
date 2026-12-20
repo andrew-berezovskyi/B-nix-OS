@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Replay an explicit ordinary RootFS FLUSH error and fresh read-only boot.
+
+The source images must come from the ordinary storage-service and
+storage-write-service builds. This test never addresses a host block device.
+"""
+import argparse
+import errno
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from durability_nbd import load_initial
+
+TOOLS = Path(__file__).resolve().parent
+SECTOR = 512
+ORIGINAL_SHA = "084f456c1b64e466ca2fea39c20dbb8789f928e71477b91fcc6c6d2c1cb7faa8"
+ORIGINAL = bytes((i * 17 + 0x42) % 256 for i in range(600))
+INITIAL_READY = b"BNIX_BOOT_SESSION_READY console=blocked"
+INIT_RETIRED = b"BNIX_INIT_READY abi=1 exit=0 frames=restored"
+RELEASE = b"BNIX_STORAGE_VOLUME_RELEASE generation=12 root_lba=8 root_crc=98ad1176 recovery_required="
+TEARDOWN = b"status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+FAILED = b"BNIX_STORAGE_WRITE_SERVICE outcome=failed reason=native-writable-boot callback_started=1 " + TEARDOWN
+REOPENED = (b"BNIX_STORAGE_SERVICE outcome=ready bdf=01:00.0 generation=12 directories=1 "
+            b"files=1 bytes=600 denied_reads=0 readonly=1 " + TEARDOWN)
+PRIMARY = b'BNIX_STORAGE_NATIVE_BOOT_FAILURE Memory(Control("native mounted volume requires recovery after normal init exit"))'
+PANIC_MESSAGE = b"writable storage after admission: native-writable-boot"
+TIMEOUT = 25  # The existing ordinary per-guest host deadline.
+LIMIT = 256 * 1024
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def file_digest(path):
+    require(path.is_file() and not path.is_symlink(), f"expected regular file {path}")
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def lines(raw):
+    return [line.removesuffix(b"\r") for line in raw.split(b"\n")[:-1]]
+
+
+def ordered(records, markers):
+    previous = -1
+    for marker in markers:
+        require(records.count(marker) == 1, f"missing or duplicate diagnostic: {marker!r}")
+        position = records.index(marker)
+        require(position > previous, f"out-of-order diagnostic: {marker!r}")
+        previous = position
+
+
+def check_failure(raw):
+    records = lines(raw)
+    marker = b"BNIX_STORAGE_SCOPED_FLUSH_FAILURE phase=root completed_writes=5 completed_flushes=0 attempted_flushes=1 poisoned=1 error=Request(Io)"
+    flush = [line for line in records if line.startswith(b"BNIX_VIRTIO_FLUSH_TIMING ")]
+    require(len(flush) == 1, "expected exactly one actual terminal FLUSH observation")
+    completion = re.search(rb" used_start=(\d+) used_last=Some\((\d+)\) status=Some\(1\) result=RequestError ", flush[0])
+    require(completion is not None
+            and int(completion[2]) == (int(completion[1]) + 1) % 65536,
+            "FLUSH must report a completed device I/O error (not a timeout)")
+    panics = [line for line in records if line.startswith(b"BNIX_PANIC ")]
+    require(len(panics) == 1
+            and re.fullmatch(rb"BNIX_PANIC panicked at kernel/src/main\.rs:\d+:\d+:", panics[0]) is not None
+            and records.index(panics[0]) + 1 < len(records)
+            and records[records.index(panics[0]) + 1] == PANIC_MESSAGE,
+            "missing exact terminal ordinary storage panic")
+    require(sum(line.startswith(b"BNIX_STORAGE_VOLUME_RELEASE") for line in records) == 1,
+            "expected one logical volume retirement")
+    ordered(records, [
+        flush[0], marker, b"storage-rw-flush-failure-ok",
+        b"init: native child reaped status=23", INIT_RETIRED,
+        b"BNIX_STORAGE_NATIVE_EXIT_FAILURE recovery_required=1 owners=1 retired=1 live_owners=0 live_descriptors=0 retired_open=1",
+        RELEASE + b"1 owners=0 descriptors=0", PRIMARY, FAILED, panics[0], PANIC_MESSAGE,
+    ])
+    require(not any(line.startswith((b"BNIX_STORAGE_NATIVE_FILES ", b"BNIX_STORAGE_NATIVE_WRITE_FILES ",
+                                    b"BNIX_STORAGE_VOLUME_RELEASE_FAILURE ",
+                                    b"BNIX_STORAGE_NATIVE_PRIMARY_FAILURE ",
+                                    b"BNIX_STORAGE_WRITE_SERVICE outcome=ready"))
+                    for line in records), "failed callback reported successful mounted owner")
+    require(b"BNIX_BOOT_OK" not in records and b"storage-probe-failed" not in records
+            and b"BNIX_EXCEPTION " not in raw, "unexpected success or exception in the failed guest")
+
+
+def check_reopen(raw):
+    records = lines(raw)
+    require(sum(line.startswith(b"BNIX_STORAGE_VOLUME_RELEASE") for line in records) == 1,
+            "expected one fresh logical volume retirement")
+    ordered(records, [
+        b"init: native child reaped status=23", INIT_RETIRED,
+        RELEASE + b"0 owners=0 descriptors=0",
+        b"BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=0 persistent_opens=1 persistent_read_bytes=600 retired_open=0 descriptors=0",
+        REOPENED, b"BNIX_BOOT_OK",
+    ])
+    require(raw.count(ORIGINAL) == 1, "read-only reboot did not emit the complete original report once")
+    require(not any(line.startswith((b"BNIX_PANIC ", b"BNIX_EXCEPTION ",
+                                    b"BNIX_STORAGE_NATIVE_EXIT_FAILURE ",
+                                    b"BNIX_STORAGE_NATIVE_BOOT_FAILURE ",
+                                    b"BNIX_STORAGE_VOLUME_RELEASE_FAILURE "))
+                    for line in records), "unexpected reopened guest failure")
+
+
+def check_requests(trace, readonly, timing=(), qemu_trace="", host_stop_ns=None):
+    requested = [event for event in trace if event["event"] == "request"]
+    if readonly:
+        require(not requested and not any(event["event"] in ("applied", "reply", "error_reply", "write_refused")
+                                            for event in trace),
+                "read-only restart issued a mutation request")
+        require(any(event["event"] == "read" for event in trace), "read-only reboot had no actual device I/O")
+        return
+    expected = [("write", (64 + lba) * SECTOR, SECTOR) for lba in range(14, 19)]
+    expected.append(("flush", 0, 0))
+    require([(e["operation"], e["offset"], e["length"]) for e in requested[:6]] == expected,
+            "unexpected guest staged writes or failing barrier")
+    require([e["ordinal"] for e in trace if e["event"] == "applied"] == [1, 2, 3, 4, 5],
+            "the failed barrier must never apply staged data")
+    require([e["ordinal"] for e in trace if e["event"] == "reply"] == [1, 2, 3, 4, 5],
+            "unexpected successful mutation reply")
+    errors = [e for e in trace if e["event"] == "error_reply"]
+    require(errors == [
+        {"event": "error_reply", "ordinal": ordinal, "operation": "flush",
+         "errno": errno.EIO, "first_flush": int(ordinal == 6)}
+        for ordinal in (6, 7, 8)
+    ], "missing exact explicit guest and host-teardown FLUSH EIO replies")
+    require(not any(e["event"] == "cut" for e in trace), "unexpected connection-cut fault")
+    require(trace[-1]["event"] == "end" and trace[-1]["mutations"] == 8,
+            "missing bounded completed session trace")
+
+    # In this QEMU runtime the graceful host stop sends two backend FLUSH
+    # requests after the device's only failed request has completed. Prove
+    # those exact requests occurred after our host-stop boundary and produced
+    # no device notification, completion, successful flush or write.
+    require(len(requested) == 8 and all(e["operation"] == "flush"
+            and e["offset"] == e["length"] == 0 for e in requested[6:]),
+            "unexpected backend teardown mutation shape")
+    require(host_stop_ns is not None and isinstance(host_stop_ns, int) and host_stop_ns > 0,
+            "missing host-stop monotonic boundary")
+    requests = [e for e in timing if e["event"] == "request"]
+    require([e["ordinal"] for e in requests] == list(range(1, 9)),
+            "missing one timing observation per NBD mutation")
+    require(all(e["mono_ns"] < host_stop_ns for e in requests[:6])
+            and all(e["mono_ns"] >= host_stop_ns for e in requests[6:]),
+            "extra FLUSH not proven to occur after host stop")
+    replies = [e for e in timing if e["event"] == "error_reply_end"]
+    require([e["ordinal"] for e in replies] == [6, 7, 8]
+            and replies[0]["mono_ns"] < host_stop_ns
+            and all(e["mono_ns"] >= host_stop_ns for e in replies[1:])
+            and all(reply["mono_ns"] >= requests[reply["ordinal"] - 1]["mono_ns"]
+                    and reply["handle"] == requests[reply["ordinal"] - 1]["handle"]
+                    and reply["errno"] == errno.EIO for reply in replies),
+            "NBD EIO reply timing does not match the proven stop boundary")
+
+    qemu = qemu_trace.splitlines()
+    completions = [i for i, line in enumerate(qemu) if line.startswith("virtio_blk_req_complete ")]
+    require(completions and qemu[completions[-1]].endswith(" status 1")
+            and sum(qemu[i].endswith(" status 1") for i in completions) == 1,
+            "missing one final actual guest device error completion")
+    prefix, suffix = qemu[:completions[-1]], qemu[completions[-1] + 1:]
+    require(sum(" .type = 3 (flush)" in line for line in prefix) == 1
+            and sum(" .error = 5 (EIO)" in line for line in prefix) == 1,
+            "unexpected guest FLUSH trace before final device completion")
+    require(not any(line.startswith(("virtio_queue_notify ", "virtio_blk_req_complete ")) for line in suffix),
+            "guest queued or completed a request after its terminal error")
+    sends = [line for line in suffix if line.startswith("nbd_send_request ")]
+    replies = [line for line in suffix if line.startswith("nbd_receive_simple_reply ")]
+    require(len(sends) == 3 and all(" .type = 3 (flush)" in line for line in sends[:2])
+            and " .type = 2 (disconnect)" in sends[2]
+            and len(replies) == 2 and all(" .error = 5 (EIO)" in line for line in replies),
+            "backend teardown must contain only two rejected FLUSHs and disconnect")
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def launch(args, folder, source, iso, cpu, readonly):
+    folder.mkdir(mode=0o700)
+    export = folder / "nbd"
+    serial = folder / "guest.serial.log"
+    qmp = folder / "qmp.sock"
+    variables = folder / "vars.fd"
+    shutil.copyfile(args.ovmf / "OVMF_VARS_4M.fd", variables)
+    commands = [sys.executable, str(TOOLS / "durability_nbd.py"), "--initial", str(source),
+                "--run-dir", str(export), "--timing",
+                "--readonly" if readonly else "--fail-first-flush"]
+    with ((folder / "nbd.log").open("xb") as nbd_log,
+          (folder / "qemu.log").open("xb") as qemu_log,
+          (folder / "qmp.log").open("xb") as qmp_log,
+          serial.open("xb") as serial_log):
+        server = subprocess.Popen(commands, stdout=nbd_log, stderr=nbd_log)
+        guest = None
+        started = None
+        observed = False
+        sent = 0
+        try:
+            deadline = time.monotonic() + 5
+            while not (export / "export.sock").is_socket():
+                require(server.poll() is None and time.monotonic() < deadline,
+                        "NBD private socket did not become ready")
+                time.sleep(0.01)
+            drive = ("if=none,id=pci-probe,format=raw,cache=writeback,werror=report,rerror=report,"
+                     f"{'readonly=on,' if readonly else ''}file=nbd:unix:{export / 'export.sock'}")
+            events = folder / "qemu-trace-events.txt"
+            events.write_text("virtio_queue_notify\nvirtio_blk_req_complete\n"
+                              "nbd_send_request\nnbd_receive_simple_reply\nnbd_co_request_fail\n")
+            qemu = [args.qemu, "-machine", "q35", "-accel", "tcg", "-cpu", cpu,
+                    "-m", "256", "-smp", "1", "-nic", "none", "-display", "none",
+                    "-monitor", "none", "-no-reboot", "-vga", "std",
+                    "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={args.ovmf / 'OVMF_CODE_4M.fd'}",
+                    "-drive", f"if=pflash,format=raw,unit=1,file={variables}",
+                    "-cdrom", str(iso),
+                    "-device", "pcie-root-port,id=p416rp,bus=pcie.0,addr=0x6,slot=6,chassis=6,bus-reserve=1,mem-reserve=1M,pref64-reserve=1M",
+                    "-drive", drive, "-qmp", f"unix:{qmp},server=on,wait=off",
+                    "-trace", f"events={events},file={folder / 'qemu.trace'}",
+                    "-serial", "stdio"]
+            started = time.monotonic()
+            guest = subprocess.Popen(qemu, stdin=subprocess.PIPE, stdout=serial_log, stderr=qemu_log)
+            helper = subprocess.run(
+                [sys.executable, str(TOOLS / "pci-hotplug.py"), "--socket", str(qmp),
+                 "--serial", str(serial), "--attach", "true", "--queue-size", "8", "--timeout", "20"],
+                stdout=qmp_log, stderr=qmp_log, timeout=22,
+            )
+            require(helper.returncode == 0, f"ordinary QMP attach exit={helper.returncode}")
+            inputs = ([(INITIAL_READY, b"cat /mnt/rootfs/report\r"),
+                       (ORIGINAL.rsplit(b"\n", 1)[-1] + b"bnix> ", b"exit 23\r")]
+                      if readonly else [(INITIAL_READY, b"rw-flush-failure\r")])
+            next_line = 0
+            while time.monotonic() - started < TIMEOUT:
+                require(guest.poll() is None, f"unexpected autonomous ordinary guest exit={guest.returncode}")
+                with serial.open("rb") as source_log:
+                    raw = source_log.read(LIMIT + 1)
+                require(len(raw) <= LIMIT, "guest serial exceeds finite test budget")
+                records = lines(raw)
+                if sent < len(inputs):
+                    required, command = inputs[sent]
+                    # The interactive prompt is intentionally unterminated
+                    # until the next input. Complete diagnostics below still
+                    # require newline-terminated records.
+                    input_records = records + [raw.rsplit(b"\n", 1)[-1].removesuffix(b"\r")]
+                    try:
+                        index = input_records.index(required, next_line)
+                    except ValueError:
+                        pass
+                    else:
+                        guest.stdin.write(command)
+                        guest.stdin.flush()
+                        sent += 1
+                        next_line = index + 1
+                if b"storage-probe-failed" in records or b"BNIX_EXCEPTION " in raw:
+                    raise ValueError("ordinary probe or CPU fault")
+                terminal = any(line.startswith(b"BNIX_PANIC ") for line in records[:-1])
+                ready = b"BNIX_BOOT_OK" in records
+                if terminal or ready:
+                    require(sent == len(inputs), "guest terminated before expected input")
+                    (check_reopen if readonly else check_failure)(raw)
+                    observed = True
+                    break
+                time.sleep(0.05)
+            require(observed, "ordinary guest did not reach exact terminal verdict before existing deadline")
+            require(guest.poll() is None, "ordinary guest exited instead of waiting for host stop")
+        finally:
+            host_stopped = guest is not None and guest.poll() is None
+            host_stop_ns = time.monotonic_ns() if host_stopped else None
+            if guest is not None:
+                stop(guest)
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                stop(server)
+            with (folder / "host-stop.json").open("x", encoding="utf-8") as record:
+                json.dump({"terminal_observed": observed, "host_stopped": host_stopped,
+                           "before_stop_mono_ns": host_stop_ns}, record)
+                record.write("\n")
+            with (folder / "result.txt").open("x", encoding="utf-8") as result:
+                print(f"terminal_observed={int(observed)} host_stopped={int(host_stopped)} qemu_exit={guest.returncode if guest else None} "
+                      f"nbd_exit={server.returncode} inputs={sent} elapsed={time.monotonic() - started:.2f}s"
+                      if started is not None else "guest_not_started", file=result)
+        require(server.returncode == 0, "NBD export did not end cleanly")
+    trace = [json.loads(line) for line in (export / "trace.jsonl").read_text().splitlines()]
+    timing = [json.loads(line) for line in (export / "timing.jsonl").read_text().splitlines()]
+    check_requests(trace, readonly, timing, (folder / "qemu.trace").read_text(), host_stop_ns)
+    durable = export / "durable.raw"
+    require(digest(load_initial(durable)) == ORIGINAL_SHA, "durable image changed after FLUSH failure/reopen")
+    return durable
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--write-iso", required=True, type=Path)
+    parser.add_argument("--read-iso", required=True, type=Path)
+    parser.add_argument("--initial", required=True, type=Path)
+    parser.add_argument("--run-dir", required=True, type=Path)
+    parser.add_argument("--ovmf", type=Path, default=Path("/usr/share/OVMF"))
+    parser.add_argument("--cpu", choices=("qemu64", "max"), action="append")
+    args = parser.parse_args()
+    try:
+        args.qemu = shutil.which("qemu-system-x86_64")
+        require(args.qemu, "QEMU is required")
+        args.run_dir = args.run_dir.absolute()
+        require(len(str(args.run_dir).encode()) < 65, "use a short private Linux evidence path for UNIX sockets")
+        for path in (args.write_iso, args.read_iso, args.ovmf, args.run_dir):
+            require("," not in str(path) and "\n" not in str(path), "unsupported QEMU path characters")
+        source = load_initial(args.initial)
+        require(len(source) == 4096 * SECTOR and digest(source) == ORIGINAL_SHA,
+                "initial ordinary tag0x38 fixture identity differs")
+        images = {args.write_iso: file_digest(args.write_iso), args.read_iso: file_digest(args.read_iso)}
+        args.run_dir.mkdir(mode=0o700)
+        pristine = args.run_dir / "initial.raw"
+        with pristine.open("xb") as output:
+            output.write(source)
+        with (args.run_dir / "inputs.json").open("x") as output:
+            json.dump({"initial_sha256": ORIGINAL_SHA,
+                       "iso_sha256": {str(path): value for path, value in images.items()}}, output, indent=2)
+            output.write("\n")
+        for cpu in args.cpu or ("qemu64", "max"):
+            durable = launch(args, args.run_dir / f"{cpu}-failure", pristine, args.write_iso, cpu, False)
+            launch(args, args.run_dir / f"{cpu}-reopen", durable, args.read_iso, cpu, True)
+            print(f"PASS {cpu} explicit FLUSH EIO, poisoned retirement and immutable fresh reopen", flush=True)
+        require(all(file_digest(path) == value for path, value in images.items())
+                and digest(load_initial(pristine)) == ORIGINAL_SHA,
+                "source ISO or pristine raw fixture changed")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"native-volume-release-failure: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

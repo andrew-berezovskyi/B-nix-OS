@@ -84,7 +84,7 @@ def negotiate(channel, size, readonly):
 
 
 class Export:
-    def __init__(self, data, durable, trace, readonly, cut_before, cut_after, timing=None):
+    def __init__(self, data, durable, trace, readonly, cut_before, cut_after, timing=None, fail_first_flush=False):
         self.staged = data
         self.durable = durable
         self.trace = trace
@@ -93,6 +93,8 @@ class Export:
         self.cut_after = cut_after
         self.mutations = 0
         self.timing = timing
+        self.fail_first_flush = fail_first_flush
+        self.failed_flush = False
 
     def record(self, event, **fields):
         print(json.dumps({"event": event, **fields}), file=self.trace, flush=True)
@@ -143,6 +145,20 @@ class Export:
                 self.record_timing("request", **timing_key)
             else:
                 timing_key = {}
+            if self.fail_first_flush and (self.failed_flush or command == FLUSH):
+                # Explicit I/O rejection, distinct from a power cut. Keep
+                # the channel live but refuse every subsequent mutation so
+                # a later automatic flush cannot publish the staged cache.
+                first_failure = not self.failed_flush
+                self.failed_flush = True
+                if timing_key:
+                    self.record_timing("error_reply_start", errno=errno.EIO, **timing_key)
+                self.reply(channel, handle, errno.EIO)
+                if timing_key:
+                    self.record_timing("error_reply_end", errno=errno.EIO, **timing_key)
+                self.record("error_reply", ordinal=ordinal, operation=operation,
+                            errno=errno.EIO, first_flush=int(first_failure))
+                continue
             if ordinal == self.cut_before:
                 self.record("cut", ordinal=ordinal, operation=operation, boundary="before")
                 if timing_key:
@@ -205,7 +221,7 @@ def run(args):
         durable.write(staged)
         durable.flush()
         os.fsync(durable.fileno())
-        export = Export(staged, durable, trace, args.readonly, args.cut_before, args.cut_after, timing)
+        export = Export(staged, durable, trace, args.readonly, args.cut_before, args.cut_after, timing, args.fail_first_flush)
         listener.bind(os.fspath(socket_path))
         listener.listen(1)
         try:
@@ -226,6 +242,8 @@ def run(args):
             export.record("end", result=result, mutations=export.mutations)
             if (args.cut_before or args.cut_after) and result != "cut":
                 raise ValueError("session ended before requested cut")
+            if args.fail_first_flush and not export.failed_flush:
+                raise ValueError("session ended before requested FLUSH error")
         finally:
             socket_path.unlink()
 
@@ -248,9 +266,11 @@ def main():
     cut = parser.add_mutually_exclusive_group()
     cut.add_argument("--cut-before", type=positive)
     cut.add_argument("--cut-after", type=positive)
+    cut.add_argument("--fail-first-flush", action="store_true",
+                     help="reply EIO before applying the first FLUSH and refuse later mutations")
     args = parser.parse_args()
-    if args.readonly and (args.cut_before or args.cut_after):
-        parser.error("cuts require a writable export")
+    if args.readonly and (args.cut_before or args.cut_after or args.fail_first_flush):
+        parser.error("fault modes require a writable export")
     try:
         run(args)
     except (ValueError, OSError) as error:
