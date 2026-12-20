@@ -281,6 +281,22 @@ jobs:
               --initial-dir target/bnix/storage-native-write \
               --run-dir "$scratch/run" | tee target/bnix/native-volume-release-failure.result.txt
           )
+          (
+            scratch=$(mktemp -d)
+            evidence="$PWD/target/bnix/native-volume-timeout-evidence.tar"
+            trap '
+              status=$?
+              archive_status=0
+              (cd "$scratch" && tar -cf "$evidence" .) || archive_status=$?
+              if [ "$status" -eq 0 ]; then status=$archive_status; fi
+              exit "$status"
+            ' EXIT
+            python3 -B tools/qa/native_volume_release_failure.py \
+              --write-iso target/bnix/storage-native-write/bnix.iso \
+              --read-iso target/bnix/storage-service/bnix.iso \
+              --initial-dir target/bnix/storage-native-write \
+              --run-dir "$scratch/run" --expect-timeout | tee target/bnix/native-volume-timeout.result.txt
+          )
           cargo xtask test --suite storage-rename-service | tee target/bnix/storage-native-rename.result.txt
           cargo xtask test --suite storage-unlink-service | tee target/bnix/storage-native-unlink.result.txt
           cargo xtask test --suite storage-create-service | tee target/bnix/storage-native-create.result.txt
@@ -324,6 +340,8 @@ jobs:
             target/bnix/storage-lifecycle.result.txt
             target/bnix/native-volume-release-failure.result.txt
             target/bnix/native-volume-release-failure-evidence.tar
+            target/bnix/native-volume-timeout.result.txt
+            target/bnix/native-volume-timeout-evidence.tar
             target/bnix/storage-native-nested-fixed-range/*.log
             target/bnix/storage-native-nested-fixed-range/*.result.txt
             target/bnix/storage-native-nested-fixed-range/commit/bnix.iso
