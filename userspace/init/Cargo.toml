@@ -8,6 +8,7 @@ build = "../link-native.rs"
 [features]
 supervisor = []
 sleep-probe = []
+sleep-cancel-probe = []
 
 [dependencies]
 bnix-runtime = { path = "../../crates/bnix-runtime" }

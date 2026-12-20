@@ -637,6 +637,16 @@ fn boot_init_inner<'kernel>(
         {
             return Err(Error::Control("native scheduler owner cleanup failed").into());
         }
+        if option_env!("BNIX_NATIVE_SLEEP_CANCEL_TRACE") == Some("1") && result.is_err() {
+            arch::serial::line(format_args!(
+                "BNIX_BOOT_SLEEP_CANCEL_RESOURCES frames_before={before} frames_after={} live_before={} live_after={} allocations_before={} allocations_after={}",
+                frames.available(),
+                heap_before.live_bytes,
+                heap_after.live_bytes,
+                heap_before.allocations,
+                heap_after.allocations
+            ));
+        }
         let (report, held) = result?;
         let reserved = held
             .live_bytes

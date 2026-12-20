@@ -78,6 +78,7 @@ pub enum Profile {
     },
     Sleep,
     NativeSleep,
+    NativeSleepCancel,
     Lifecycle {
         hardened: bool,
         syscall: bool,
@@ -269,6 +270,7 @@ impl Profile {
             Self::Wakeup { idle: true } => "idle-wake",
             Self::Sleep => "sleep",
             Self::NativeSleep => "native-sleep",
+            Self::NativeSleepCancel => "native-sleep-cancel",
             Self::Lifecycle { syscall: false, .. } => "lifecycle",
             Self::Lifecycle { syscall: true, .. } => "wait",
             Self::ConsoleRead { .. } => "console-read",
@@ -356,6 +358,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_IDLE_WAKE_TEST")
         .env_remove("BNIX_SLEEP_TEST")
         .env_remove("BNIX_NATIVE_SLEEP_TRACE")
+        .env_remove("BNIX_NATIVE_SLEEP_CANCEL_TRACE")
         .env_remove("BNIX_LIFECYCLE_TEST")
         .env_remove("BNIX_WAIT_TEST")
         .env_remove("BNIX_CONSOLE_READ_TEST")
@@ -413,6 +416,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         profile,
         Profile::Normal
             | Profile::NativeSleep
+            | Profile::NativeSleepCancel
             | Profile::StorageService
             | Profile::StorageInventoryService
             | Profile::StorageWriteService
@@ -439,6 +443,14 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             | Profile::StorageNativeNestedDirectoryReopenService
     ) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
+    } else if matches!(profile, Profile::NativeSleepCancel) {
+        cargo
+            .args([
+                "--features",
+                "bnix-init/sleep-cancel-probe,bnix-shell/sleep-probe",
+            ])
+            .env("BNIX_NATIVE_SLEEP_TRACE", "1")
+            .env("BNIX_NATIVE_SLEEP_CANCEL_TRACE", "1");
     } else if matches!(profile, Profile::NativeSleep) {
         cargo
             .args(["--features", "bnix-init/sleep-probe,bnix-shell/sleep-probe"])

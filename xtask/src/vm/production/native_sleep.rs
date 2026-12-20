@@ -61,7 +61,7 @@ pub(crate) fn native_sleep() -> Result {
     Ok(())
 }
 
-fn unique_line(log: &str, expected: &str) -> Result<usize> {
+pub(super) fn unique_line(log: &str, expected: &str) -> Result<usize> {
     let mut matches = log
         .lines()
         .enumerate()
@@ -73,7 +73,7 @@ fn unique_line(log: &str, expected: &str) -> Result<usize> {
     Ok(position)
 }
 
-fn fields<const N: usize>(line: &str, names: [&str; N]) -> Result<[u64; N]> {
+pub(super) fn fields<const N: usize>(line: &str, names: [&str; N]) -> Result<[u64; N]> {
     let mut entries = line.split_ascii_whitespace();
     let mut values = [0; N];
     for (name, value) in names.into_iter().zip(&mut values) {

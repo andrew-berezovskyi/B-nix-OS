@@ -12,6 +12,8 @@ use super::{
 
 mod native_sleep;
 pub(crate) use native_sleep::native_sleep;
+mod native_sleep_cancel;
+pub(crate) use native_sleep_cancel::native_sleep_cancel;
 
 const BLOCKED: &str = "BNIX_BOOT_SESSION_READY console=blocked";
 const INIT_STARTED: &str = "init: native userspace started";
