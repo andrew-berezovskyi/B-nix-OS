@@ -246,6 +246,8 @@ jobs:
           BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-create-reopen-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
           BNIX_STORAGE_WRITE_SERVICE_PROFILE=q35-rootfs-mkdir-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-write-service -- -D warnings
           BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-mkdir-reopen-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
+          BNIX_STORAGE_WRITE_SERVICE_PROFILE=q35-rootfs-rmdir-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-write-service -- -D warnings
+          BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-rmdir-reopen-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
       - name: Verify ordinary storage ownership and native file access
         run: |
           set -o pipefail
@@ -256,6 +258,7 @@ jobs:
           cargo xtask test --suite storage-rename-service | tee target/bnix/storage-native-rename.result.txt
           cargo xtask test --suite storage-unlink-service | tee target/bnix/storage-native-unlink.result.txt
           cargo xtask test --suite storage-create-service | tee target/bnix/storage-native-create.result.txt
+          cargo xtask test --suite storage-rmdir-service | tee target/bnix/storage-native-rmdir.result.txt
       - name: Upload ordinary storage evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -297,6 +300,11 @@ jobs:
             target/bnix/storage-native-mkdir/*.result.txt
             target/bnix/storage-native-mkdir/commit/bnix.iso
             target/bnix/storage-native-mkdir/reopen/bnix.iso
+            target/bnix/storage-native-rmdir/*.log
+            target/bnix/storage-native-rmdir/*.result.txt
+            target/bnix/storage-native-rmdir/commit/bnix.iso
+            target/bnix/storage-native-rmdir/reopen/bnix.iso
+            target/bnix/storage-native-rmdir.result.txt
 
   large-storage:
     runs-on: ubuntu-24.04

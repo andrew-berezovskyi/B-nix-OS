@@ -135,9 +135,16 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
                         &multiprocessor,
                         |device, tables, frames| {
                             let identity = device.volume_id();
-                            Ok(process::native_mount::boot_writable(
+                            let result = process::native_mount::boot_writable(
                                 tables, frames, init, &archive, device, identity,
-                            ))
+                            );
+                            if let Err(error) = &result {
+                                arch::serial::line(format_args!(
+                                    "BNIX_STORAGE_NATIVE_BOOT_FAILURE {error:?}"
+                                ));
+                                return Err("native-writable-boot");
+                            }
+                            Ok(result)
                         },
                     )
                 }

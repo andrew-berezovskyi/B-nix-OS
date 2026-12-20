@@ -293,13 +293,13 @@ fn prepare_backend<'device, D: WritableBlockDevice>(
         &mut [0; SECTOR],
         inventory::Scratch {
             nodes: &mut [inventory::Node::default(); 2],
-            jobs: &mut [],
+            jobs: &mut [inventory::DirectoryJob::default(); 1],
             claims: &mut [EMPTY; 12],
             root: &mut [0; SECTOR],
             leaf: &mut [0; SECTOR],
             inode: &mut [0; SECTOR],
         },
-        4,
+        8,
     )
     .map_err(|_| Error::Control("writable RootFS mount validation failed"))?;
     let mut payload = Vec::new();
