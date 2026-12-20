@@ -17,6 +17,7 @@ use crate::{
     file_write::{self, Outcome},
     inventory,
     mounted::{MountError, MountedVolume, ReadScratch},
+    namespace_edit::{self, Change},
     space::Extent,
     volume_read::{self, Limits, PathScratch, Reader},
 };
@@ -28,6 +29,7 @@ pub enum Error<E> {
     Mount(MountError<E>),
     Lookup(volume_read::Error<E>),
     Write(file_write::Error<E>),
+    Namespace(namespace_edit::Error<E>),
     RecoveryRequired,
     Stale,
     InvalidPath,
@@ -67,6 +69,14 @@ pub struct LookupScratch<'a> {
     pub limits: Limits,
 }
 
+/// The trusted caller supplies an existing target identity or a fresh inode
+/// for creation. Credentials and checkpoint authority come from this mount.
+pub struct NamespaceRequest<'a> {
+    pub name: &'a str,
+    pub inode: NonZeroU64,
+    pub change: Change<'a>,
+}
+
 pub struct WriteOptions<'a> {
     pub pinned: &'a [Extent],
     pub inventory_budget: u32,
@@ -75,8 +85,9 @@ pub struct WriteOptions<'a> {
 
 /// The caller provides one exclusive writable partition and owns the complete
 /// reservation list for any externally pinned snapshots. This owner exposes
-/// existing shallow file reads, writes and cursor operations. Namespace edits
-/// must coordinate their open-handle lifetimes before they are admitted.
+/// existing shallow file reads, writes, cursor operations and bounded namespace
+/// edits. Rename rebinds live handles only after durable publication. Removal
+/// requires that dependent handles have been closed or their owners retired.
 pub struct WritableMount<'device, D, const PROCESSES: usize, const FILES: usize> {
     device: &'device mut D,
     geometry: Geometry,
@@ -250,6 +261,15 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
             .cursor
             .checked_add(u64::try_from(bytes.len()).map_err(|_| Error::Offset)?)
             .ok_or(Error::Offset)?;
+        if scratch.root.len() < self.geometry.block_bytes() as usize {
+            return Err(Error::Write(file_write::Error::Scratch));
+        }
+        // The range publisher checks the expected volume and generation. Bind
+        // those values to the entire mounted checkpoint before any mutation,
+        // including a checksum-valid replacement root at the same generation.
+        {
+            let _verified = self.reader(&mut *scratch.root)?;
+        }
         let result = file_write::write_at(
             self.device,
             file_write::Request {
@@ -304,6 +324,131 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                     self.healthy = false;
                 }
                 Err(Error::Write(error))
+            }
+        }
+    }
+
+    /// Apply one authorized shallow namespace change through the existing
+    /// two-barrier publisher. Root directory permission and target identity
+    /// must succeed before the mount inspects other processes' live handles.
+    /// The caller owns the ID allocation policy and any external extent pins.
+    pub fn edit_namespace(
+        &mut self,
+        id: NonZeroU64,
+        request: NamespaceRequest<'_>,
+        pinned: &[Extent],
+        scratch: namespace_edit::Scratch<'_>,
+        inventory_budget: u32,
+    ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+        self.check_healthy()?;
+        let process = self.process_index(id)?;
+        let credentials = self.processes[process].as_ref().unwrap().credentials;
+        let destination = match request.change {
+            Change::Rename(name) => Some(name),
+            _ => None,
+        };
+        if directory::validate_name(request.name).is_err()
+            || request.name.len() > MAX_NAME
+            || destination.is_some_and(|name| {
+                directory::validate_name(name).is_err() || name.len() > MAX_NAME
+            })
+        {
+            return Err(Error::InvalidPath);
+        }
+        let processes = &self.processes;
+        let guard = || {
+            let creating = matches!(request.change, Change::Create { .. } | Change::Mkdir { .. });
+            let removing = matches!(request.change, Change::Unlink | Change::Rmdir);
+            for handle in processes
+                .iter()
+                .flatten()
+                .flat_map(|process| process.handles.iter().flatten())
+            {
+                if creating && handle.inode == request.inode {
+                    return Err(namespace_edit::Error::InodeInUse(request.inode));
+                }
+                let same_inode = handle.inode == request.inode;
+                let same_name = handle.name() == request.name;
+                if same_inode != same_name
+                    || destination.is_some_and(|name| name != request.name && handle.name() == name)
+                {
+                    return Err(namespace_edit::Error::Stale);
+                }
+                if removing && same_inode {
+                    return Err(namespace_edit::Error::Busy);
+                }
+            }
+            Ok(())
+        };
+        let result = namespace_edit::apply_guarded(
+            self.device,
+            namespace_edit::Request {
+                volume: self.checkpoint.volume,
+                generation: self.checkpoint.generation,
+                credentials,
+                name: request.name,
+                inode: request.inode,
+                change: request.change,
+            },
+            pinned,
+            scratch,
+            inventory_budget,
+            Some(self.checkpoint),
+            guard,
+        );
+        match result {
+            Ok(namespace_edit::Outcome::Unchanged) if destination == Some(request.name) => {
+                Ok(namespace_edit::Outcome::Unchanged)
+            }
+            Ok(namespace_edit::Outcome::Committed(commit))
+                if commit.checkpoint.volume == self.checkpoint.volume
+                    && self.checkpoint.generation.get().checked_add(1)
+                        == Some(commit.checkpoint.generation.get()) =>
+            {
+                // All dependent handles and the destination length were
+                // validated before staging. The in-memory rebind is infallible.
+                if let Some(name) = destination {
+                    for handle in self
+                        .processes
+                        .iter_mut()
+                        .flatten()
+                        .flat_map(|process| process.handles.iter_mut().flatten())
+                        .filter(|handle| handle.inode == request.inode)
+                    {
+                        handle.name.fill(0);
+                        handle.name[..name.len()].copy_from_slice(name.as_bytes());
+                        handle.name_len = name.len() as u8;
+                    }
+                }
+                self.checkpoint = commit.checkpoint;
+                Ok(namespace_edit::Outcome::Committed(commit))
+            }
+            Ok(_) => {
+                self.healthy = false;
+                Err(Error::RecoveryRequired)
+            }
+            Err(error) => {
+                // Routine refusal is retryable. A stale or inconclusive
+                // snapshot, transport failure or uncertain mutation requires
+                // closing the mount and recovering before any further I/O.
+                if matches!(
+                    error,
+                    namespace_edit::Error::Stale
+                        | namespace_edit::Error::Layout
+                        | namespace_edit::Error::Geometry
+                        | namespace_edit::Error::Recovery(_)
+                        | namespace_edit::Error::AlternateUnverified
+                        | namespace_edit::Error::RootChecksum
+                        | namespace_edit::Error::Inventory(_)
+                        | namespace_edit::Error::Read { .. }
+                        | namespace_edit::Error::ShortRead { .. }
+                        | namespace_edit::Error::UncertainWrite { .. }
+                        | namespace_edit::Error::UncertainShortWrite { .. }
+                        | namespace_edit::Error::Publish(_)
+                ) {
+                    self.healthy = false;
+                }
+                Err(Error::Namespace(error))
             }
         }
     }

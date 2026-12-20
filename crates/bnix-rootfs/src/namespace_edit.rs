@@ -4,7 +4,7 @@ use bnix_gpt::{Geometry, block::BlockDevice};
 use core::num::NonZeroU64;
 
 use crate::{
-    RecoveryError,
+    Checkpoint, RecoveryError,
     commit::{self, Committed, WritableBlockDevice},
     directory::{self, Directory, Entry, Kind},
     file::Credentials,
@@ -16,6 +16,7 @@ use crate::{
     volume::{self, Root, RootDirectory, child},
 };
 
+#[derive(Clone, Copy)]
 pub enum Change<'a> {
     Rename(&'a str),
     Unlink,
@@ -56,6 +57,8 @@ pub enum Error<E> {
     AlternateUnverified,
     Denied,
     Exists,
+    /// The serialized mount still owns a live dependent descriptor.
+    Busy,
     InodeInUse(NonZeroU64),
     NotFile,
     NotDirectory,
@@ -73,10 +76,22 @@ pub enum Error<E> {
     Inode(inode::Error),
     Inventory(inventory::Error<E>),
     Space(space::Error),
-    Read { lba: u64, error: E },
-    ShortRead { lba: u64, actual: usize },
-    UncertainWrite { lba: u64, error: E },
-    UncertainShortWrite { lba: u64, actual: usize },
+    Read {
+        lba: u64,
+        error: E,
+    },
+    ShortRead {
+        lba: u64,
+        actual: usize,
+    },
+    UncertainWrite {
+        lba: u64,
+        error: E,
+    },
+    UncertainShortWrite {
+        lba: u64,
+        actual: usize,
+    },
     Publish(commit::Error<E>),
 }
 
@@ -100,6 +115,29 @@ pub fn apply<D: WritableBlockDevice>(
     scratch: Scratch<'_>,
     inventory_budget: u32,
 ) -> Result<Outcome, Error<D::Error>> {
+    apply_guarded(
+        device,
+        request,
+        pinned,
+        scratch,
+        inventory_budget,
+        None,
+        || Ok(()),
+    )
+}
+
+/// The writable mount supplies the complete admitted checkpoint and a live
+/// descriptor check. The guard executes only after parent permission and
+/// exact target validation, before staging or generation advancement.
+pub(crate) fn apply_guarded<D: WritableBlockDevice>(
+    device: &mut D,
+    request: Request<'_>,
+    pinned: &[Extent],
+    scratch: Scratch<'_>,
+    inventory_budget: u32,
+    expected_checkpoint: Option<Checkpoint>,
+    guard: impl FnOnce() -> Result<(), Error<D::Error>>,
+) -> Result<Outcome, Error<D::Error>> {
     directory::validate_name(request.name).map_err(|_| Error::BadName)?;
     match request.change {
         Change::Rename(name) => directory::validate_name(name).map_err(|_| Error::BadName)?,
@@ -118,7 +156,10 @@ pub fn apply<D: WritableBlockDevice>(
 
     let recovered = recover(device, root_sector).map_err(Error::Recovery)?;
     let checkpoint = recovered.checkpoint;
-    if checkpoint.volume != request.volume || checkpoint.generation != request.generation {
+    if checkpoint.volume != request.volume
+        || checkpoint.generation != request.generation
+        || expected_checkpoint.is_some_and(|expected| checkpoint != expected)
+    {
         return Err(Error::Stale);
     }
     let previous = recovered.other.map_err(|_| Error::AlternateUnverified)?;
@@ -174,6 +215,7 @@ pub fn apply<D: WritableBlockDevice>(
             _ => {}
         }
     }
+    guard()?;
     if checkpoint.generation.get() == u64::MAX {
         return Err(Error::Publish(commit::Error::GenerationExhausted));
     }

@@ -380,3 +380,431 @@ fn uncertain_flush_poison_requires_recovery_but_retirement_remains_available() {
         id(8)
     );
 }
+
+fn edit_namespace(
+    owner: &mut Owner<'_>,
+    process: u64,
+    name: &str,
+    inode_id: u64,
+    change: Change<'_>,
+    pins: &[Extent],
+) -> Result<namespace_edit::Outcome, Error<&'static str>> {
+    owner.edit_namespace(
+        id(process),
+        NamespaceRequest {
+            name,
+            inode: id(inode_id),
+            change,
+        },
+        pins,
+        namespace_edit::Scratch {
+            nodes: &mut [inventory::Node::default(); 4],
+            jobs: &mut [inventory::DirectoryJob::default(); 2],
+            current_claims: &mut [EMPTY; 16],
+            previous_claims: &mut [EMPTY; 16],
+            root: &mut [0; WIDTH],
+            leaf: &mut [0; WIDTH],
+            index: &mut [0; WIDTH],
+            new_leaf: &mut [0; WIDTH],
+            new_index: &mut [0; WIDTH],
+            transfer: &mut [0; WIDTH],
+        },
+        8,
+    )
+}
+
+#[test]
+fn authorized_rename_rebinds_open_handles_across_processes_after_commit() {
+    let mut disk = disk(0o640);
+    let old = disk.sectors;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    owner.register(id(2), GROUP).unwrap();
+    let writer = owner
+        .open(id(1), "report", Access::ReadWrite, Lookup::new().scratch())
+        .unwrap();
+    let reader = owner
+        .open(id(2), "report", Access::ReadOnly, Lookup::new().scratch())
+        .unwrap();
+    owner
+        .seek(id(1), writer, Seek::Absolute(509), Lookup::new().scratch())
+        .unwrap();
+    owner
+        .seek(id(2), reader, Seek::Absolute(37), Lookup::new().scratch())
+        .unwrap();
+    assert_eq!(
+        edit_namespace(&mut owner, 2, "report", 9, Change::Rename("summary"), &[]),
+        Err(Error::Namespace(namespace_edit::Error::Denied))
+    );
+    assert_eq!(
+        edit_namespace(&mut owner, 1, "report", 9, Change::Rename("report"), &[]),
+        Ok(namespace_edit::Outcome::Unchanged)
+    );
+    assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+    assert_eq!(owner.checkpoint().generation, id(8));
+    assert!(
+        matches!(edit_namespace(&mut owner, 1, "report", 9, Change::Rename("summary"), &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(9))
+    );
+    assert_eq!(owner.checkpoint().generation, id(9));
+    let (_, _, writer_handle) = owner.handle(id(1), writer).unwrap();
+    let (_, _, reader_handle) = owner.handle(id(2), reader).unwrap();
+    assert_eq!(
+        (
+            writer_handle.name(),
+            writer_handle.inode,
+            writer_handle.access,
+            writer_handle.cursor
+        ),
+        ("summary", id(9), Access::ReadWrite, 509)
+    );
+    assert_eq!(
+        (
+            reader_handle.name(),
+            reader_handle.inode,
+            reader_handle.access,
+            reader_handle.cursor
+        ),
+        ("summary", id(9), Access::ReadOnly, 37)
+    );
+    assert_eq!(
+        owner.open(id(1), "report", Access::ReadOnly, Lookup::new().scratch()),
+        Err(Error::Lookup(volume_read::Error::Missing))
+    );
+    assert_eq!(
+        write(&mut owner, 2, reader, b"denied", &[]),
+        Err(Error::Access)
+    );
+    let mut observed = [0; 4];
+    assert_eq!(read(&mut owner, 1, writer, &mut observed), Ok(4));
+    assert_eq!(
+        observed,
+        core::array::from_fn(|i| ((i + 509) as u8).wrapping_mul(17).wrapping_add(0x42))
+    );
+    assert_eq!(read(&mut owner, 2, reader, &mut observed), Ok(4));
+    assert_eq!(
+        observed,
+        core::array::from_fn(|i| ((i + 37) as u8).wrapping_mul(17).wrapping_add(0x42))
+    );
+    assert_eq!((owner.device.writes, owner.device.flushes), (3, 2));
+    assert_eq!(&owner.device.sectors[2..9], &old[2..9]);
+}
+
+#[test]
+fn removal_requires_all_handles_retired_and_creation_cannot_reuse_retained_identity() {
+    let mut disk = disk(0o640);
+    let old = disk.sectors;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    owner.register(id(2), GROUP).unwrap();
+    let writer = owner
+        .open(id(1), "report", Access::ReadWrite, Lookup::new().scratch())
+        .unwrap();
+    let reader = owner
+        .open(id(2), "report", Access::ReadOnly, Lookup::new().scratch())
+        .unwrap();
+    assert_eq!(
+        edit_namespace(&mut owner, 2, "report", 9, Change::Unlink, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Denied))
+    );
+    assert_eq!(
+        edit_namespace(&mut owner, 1, "report", 9, Change::Unlink, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Busy))
+    );
+    assert_eq!(
+        edit_namespace(
+            &mut owner,
+            1,
+            "other",
+            9,
+            Change::Create { mode: 0o640 },
+            &[]
+        ),
+        Err(Error::Namespace(namespace_edit::Error::InodeInUse(id(9))))
+    );
+    owner.close(id(1), writer).unwrap();
+    assert_eq!(
+        edit_namespace(&mut owner, 1, "report", 9, Change::Unlink, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Busy))
+    );
+    assert_eq!(owner.device.sectors, old);
+    assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+    owner.close(id(2), reader).unwrap();
+    assert!(
+        matches!(edit_namespace(&mut owner, 1, "report", 9, Change::Unlink, &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(9))
+    );
+    let after_unlink = owner.device.sectors;
+    let counts = (owner.device.writes, owner.device.flushes);
+    assert_eq!(
+        edit_namespace(
+            &mut owner,
+            1,
+            "report",
+            9,
+            Change::Create { mode: 0o640 },
+            &[]
+        ),
+        Err(Error::Namespace(namespace_edit::Error::InodeInUse(id(9))))
+    );
+    assert_eq!(owner.device.sectors, after_unlink);
+    assert_eq!((owner.device.writes, owner.device.flushes), counts);
+    // Model an inconsistent local handle retained by a future caller. Even an
+    // identity no longer reachable from disk must not be granted to creation.
+    let mut name = [0; MAX_NAME];
+    name[..5].copy_from_slice(b"stale");
+    owner.processes[0].as_mut().unwrap().handles[0] = Some(Handle {
+        name,
+        name_len: 5,
+        inode: id(10),
+        access: Access::ReadOnly,
+        cursor: 0,
+    });
+    assert_eq!(
+        edit_namespace(
+            &mut owner,
+            1,
+            "report",
+            10,
+            Change::Create { mode: 0o640 },
+            &[]
+        ),
+        Err(Error::Namespace(namespace_edit::Error::InodeInUse(id(10))))
+    );
+    owner.close(id(1), 0).unwrap();
+    assert!(
+        matches!(edit_namespace(&mut owner, 1, "report", 10, Change::Create { mode: 0o640 }, &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(10))
+    );
+    assert!(!owner.requires_recovery());
+    let created = owner
+        .open(id(1), "report", Access::ReadWrite, Lookup::new().scratch())
+        .unwrap();
+    assert_eq!(owner.handle(id(1), created).unwrap().2.inode, id(10));
+    assert_eq!(read(&mut owner, 1, created, &mut [0x23; 4]), Ok(0));
+    assert!(
+        owner
+            .open(id(2), "report", Access::ReadOnly, Lookup::new().scratch())
+            .is_ok()
+    );
+    assert_eq!(
+        owner.open(id(2), "report", Access::WriteOnly, Lookup::new().scratch()),
+        Err(Error::Lookup(volume_read::Error::Denied))
+    );
+    assert_eq!(&owner.device.sectors[2..9], &old[2..9]);
+    assert_eq!((owner.device.writes, owner.device.flushes), (9, 4));
+}
+
+#[test]
+fn directory_creation_and_removal_keep_full_and_retained_id_refusals_retryable() {
+    let mut disk = disk(0o640);
+    let old = disk.sectors;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    owner.register(id(2), GROUP).unwrap();
+    assert_eq!(
+        edit_namespace(
+            &mut owner,
+            2,
+            "folder",
+            10,
+            Change::Mkdir { mode: 0o750 },
+            &[]
+        ),
+        Err(Error::Namespace(namespace_edit::Error::Denied))
+    );
+    assert_eq!(
+        edit_namespace(
+            &mut owner,
+            1,
+            "folder",
+            10,
+            Change::Mkdir { mode: 0o750 },
+            &[extent(9, 40)]
+        ),
+        Err(Error::Namespace(namespace_edit::Error::Full))
+    );
+    assert_eq!(owner.device.sectors, old);
+    assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+    assert!(
+        matches!(edit_namespace(&mut owner, 1, "folder", 10, Change::Mkdir { mode: 0o750 }, &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(9))
+    );
+    assert_eq!(
+        owner.open(id(1), "folder", Access::ReadOnly, Lookup::new().scratch()),
+        Err(Error::Lookup(volume_read::Error::NotFile))
+    );
+    assert_eq!(
+        edit_namespace(&mut owner, 2, "folder", 10, Change::Rmdir, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Denied))
+    );
+    assert!(
+        matches!(edit_namespace(&mut owner, 1, "folder", 10, Change::Rmdir, &[]), Ok(namespace_edit::Outcome::Committed(commit)) if commit.checkpoint.generation == id(10))
+    );
+    assert_eq!(
+        owner.open(id(1), "folder", Access::ReadOnly, Lookup::new().scratch()),
+        Err(Error::Lookup(volume_read::Error::Missing))
+    );
+    assert_eq!(
+        edit_namespace(
+            &mut owner,
+            1,
+            "other",
+            10,
+            Change::Mkdir { mode: 0o750 },
+            &[]
+        ),
+        Err(Error::Namespace(namespace_edit::Error::InodeInUse(id(10))))
+    );
+    assert!(!owner.requires_recovery());
+    assert_eq!((owner.device.writes, owner.device.flushes), (9, 4));
+}
+
+#[test]
+fn uncertain_namespace_publication_keeps_handle_fields_and_poison_blocks_retry() {
+    let mut disk = disk(0o640);
+    disk.fail_flush = true;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    let descriptor = owner
+        .open(id(1), "report", Access::ReadWrite, Lookup::new().scratch())
+        .unwrap();
+    owner
+        .seek(
+            id(1),
+            descriptor,
+            Seek::Absolute(51),
+            Lookup::new().scratch(),
+        )
+        .unwrap();
+    assert!(matches!(
+        edit_namespace(&mut owner, 1, "report", 9, Change::Rename("summary"), &[]),
+        Err(Error::Namespace(namespace_edit::Error::Publish(_)))
+    ));
+    assert!(owner.requires_recovery());
+    assert_eq!(owner.checkpoint().generation, id(8));
+    let (_, _, handle) = owner.handle(id(1), descriptor).unwrap();
+    assert_eq!(
+        (handle.name(), handle.inode, handle.access, handle.cursor),
+        ("report", id(9), Access::ReadWrite, 51)
+    );
+    assert_eq!(
+        edit_namespace(&mut owner, 1, "report", 9, Change::Rename("retry"), &[]),
+        Err(Error::RecoveryRequired)
+    );
+    assert_eq!(
+        read(&mut owner, 1, descriptor, &mut [0; 1]),
+        Err(Error::RecoveryRequired)
+    );
+    owner.close(id(1), descriptor).unwrap();
+    owner.remove(id(1)).unwrap();
+    assert_eq!((owner.device.writes, owner.device.flushes), (2, 1));
+    assert_eq!(
+        crate::recover(owner.device, &mut [0; WIDTH])
+            .unwrap()
+            .checkpoint
+            .generation,
+        id(8)
+    );
+}
+
+fn replace_same_generation_checkpoint(owner: &mut Owner<'_>) {
+    let disk = &mut *owner.device;
+    let geometry = disk.geometry();
+    let root = 10;
+    volume::encode(
+        geometry,
+        root,
+        RootDirectory {
+            inode: id(1),
+            uid: OWNER.uid,
+            gid: OWNER.gid,
+            mode: 0o750,
+        },
+        &[extent(4, 5)],
+        &[extent(5, 6)],
+        &mut disk.sectors[root as usize],
+    )
+    .unwrap();
+    Checkpoint {
+        volume: VOLUME,
+        generation: id(8),
+        root_lba: root,
+        root_checksum: root_checksum(&disk.sectors[root as usize]),
+    }
+    .encode(geometry, &mut disk.sectors[1])
+    .unwrap();
+}
+
+#[test]
+fn checksum_valid_same_generation_replacement_rejects_both_mutation_apis() {
+    for namespace in [false, true] {
+        let mut disk = disk(0o640);
+        let mut owner = mount(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        let descriptor = owner
+            .open(id(1), "report", Access::ReadWrite, Lookup::new().scratch())
+            .unwrap();
+        owner
+            .seek(
+                id(1),
+                descriptor,
+                Seek::Absolute(7),
+                Lookup::new().scratch(),
+            )
+            .unwrap();
+        replace_same_generation_checkpoint(&mut owner);
+        assert_eq!(
+            crate::recover(owner.device, &mut [0; WIDTH])
+                .unwrap()
+                .checkpoint
+                .generation,
+            id(8)
+        );
+        let changed = owner.device.sectors;
+        if namespace {
+            assert_eq!(
+                edit_namespace(&mut owner, 1, "report", 9, Change::Rename("summary"), &[]),
+                Err(Error::Namespace(namespace_edit::Error::Stale))
+            );
+        } else {
+            assert_eq!(
+                write(&mut owner, 1, descriptor, b"stale", &[]),
+                Err(Error::Stale)
+            );
+        }
+        assert!(owner.requires_recovery());
+        assert_eq!(owner.handle(id(1), descriptor).unwrap().2.cursor, 7);
+        assert_eq!(owner.handle(id(1), descriptor).unwrap().2.name(), "report");
+        assert_eq!(owner.checkpoint().root_lba, 3);
+        assert_eq!(owner.device.sectors, changed);
+        assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+        owner.close(id(1), descriptor).unwrap();
+    }
+}
+
+#[test]
+fn rename_refuses_inconsistent_live_destination_without_mutation() {
+    let mut disk = disk(0o640);
+    let old = disk.sectors;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    owner.register(id(2), GROUP).unwrap();
+    let mut name = [0; MAX_NAME];
+    name[..7].copy_from_slice(b"summary");
+    owner.processes[1].as_mut().unwrap().handles[0] = Some(Handle {
+        name,
+        name_len: 7,
+        inode: id(11),
+        access: Access::ReadOnly,
+        cursor: 13,
+    });
+    assert_eq!(
+        edit_namespace(&mut owner, 1, "report", 9, Change::Rename("summary"), &[]),
+        Err(Error::Namespace(namespace_edit::Error::Stale))
+    );
+    assert!(owner.requires_recovery());
+    let (_, _, handle) = owner.handle(id(2), 0).unwrap();
+    assert_eq!(
+        (handle.name(), handle.inode, handle.cursor),
+        ("summary", id(11), 13)
+    );
+    assert_eq!(owner.device.sectors, old);
+    assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+}
