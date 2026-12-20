@@ -9,7 +9,7 @@ use super::paging::{Error, HEAP_START, Tables};
 use crate::arch::serial;
 
 type HeapArena = Arena<8192>;
-pub(super) const CAPACITY: usize = HeapArena::CAPACITY;
+pub(crate) const CAPACITY: usize = HeapArena::CAPACITY;
 
 struct KernelHeap {
     ready: AtomicBool,
@@ -59,6 +59,13 @@ unsafe impl GlobalAlloc for KernelHeap {
         // The GlobalAlloc caller supplies the original pointer and layout.
         self.with_arena(|arena| arena.release(ptr.addr(), layout));
     }
+}
+
+/// The snapshot releases the heap lock before returning to the scheduler.
+#[cfg(not(feature = "vm-test"))]
+pub(crate) fn usage() -> bnix_memory::heap::Usage {
+    assert!(HEAP.ready.load(Ordering::Acquire));
+    HEAP.with_arena(|arena| arena.usage())
 }
 
 pub fn init(tables: &mut Tables, frames: &mut FrameAllocator<'_>) -> Result<(), Error> {
