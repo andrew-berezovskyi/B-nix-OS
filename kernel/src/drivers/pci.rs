@@ -22,8 +22,8 @@ pub(crate) use read::{
     probe_hotplug_virtio_fat32, probe_hotplug_virtio_file_read, probe_hotplug_virtio_flush,
     probe_hotplug_virtio_gpt, probe_hotplug_virtio_inventory, probe_hotplug_virtio_namespace_edit,
     probe_hotplug_virtio_read, probe_hotplug_virtio_replacement, probe_hotplug_virtio_root_commit,
-    probe_hotplug_virtio_root_recovery, probe_hotplug_virtio_volume, probe_hotplug_virtio_write,
-    probe_hotplug_virtio_write_at,
+    probe_hotplug_virtio_root_recovery, probe_hotplug_virtio_streaming,
+    probe_hotplug_virtio_volume, probe_hotplug_virtio_write, probe_hotplug_virtio_write_at,
 };
 #[cfg(feature = "storage-service")]
 #[path = "pci_storage.rs"]

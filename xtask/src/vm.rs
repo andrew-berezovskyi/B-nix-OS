@@ -156,6 +156,9 @@ pub enum Profile {
     VirtioReplacement(virtio_namespace::replacement::Phase),
     VirtioNamespaceEdit(virtio_namespace::edit::Phase),
     VirtioWriteAt(virtio_namespace::write_at::Phase),
+    VirtioStreaming {
+        reopen: bool,
+    },
     ScopedMmio {
         hardened: bool,
     },
@@ -259,6 +262,7 @@ impl Profile {
             Self::VirtioReplacement(_) => "virtio-replacement",
             Self::VirtioNamespaceEdit(phase) => phase.operation.directory(),
             Self::VirtioWriteAt(phase) => phase.operation.directory(),
+            Self::VirtioStreaming { .. } => "virtio-streaming-write",
             Self::ScopedMmio { .. } => "scoped-mmio",
             Self::Display { .. } => "display",
         }
@@ -328,6 +332,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_VIRTIO_REPLACEMENT_TEST")
         .env_remove("BNIX_VIRTIO_NAMESPACE_EDIT_TEST")
         .env_remove("BNIX_VIRTIO_WRITE_AT_TEST")
+        .env_remove("BNIX_VIRTIO_STREAMING_TEST")
         .env_remove("BNIX_VIRTIO_FILE_TEST")
         .env_remove("BNIX_VFS_TEST")
         .env_remove("BNIX_SCOPED_MMIO_TEST")
@@ -500,6 +505,12 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     }
     if let Profile::VirtioWriteAt(phase) = profile {
         cargo.env("BNIX_VIRTIO_WRITE_AT_TEST", phase.name());
+    }
+    if let Profile::VirtioStreaming { reopen } = profile {
+        cargo.env(
+            "BNIX_VIRTIO_STREAMING_TEST",
+            if reopen { "reopen" } else { "commit" },
+        );
     }
     if matches!(profile, Profile::ScopedMmio { .. }) {
         cargo.env("BNIX_SCOPED_MMIO_TEST", "1");
@@ -1298,6 +1309,14 @@ pub fn test_virtio_write_at() -> Result {
     Ok(())
 }
 
+pub fn test_virtio_streaming() -> Result {
+    test_disk_restart(
+        Profile::VirtioStreaming { reopen: false },
+        Profile::VirtioStreaming { reopen: true },
+        virtio_namespace::streaming::create_disk,
+    )
+}
+
 pub fn test_virtio_replacement() -> Result {
     use virtio_namespace::replacement::{Phase, create_disk};
     test_disk_restart(
@@ -1604,6 +1623,7 @@ fn test_case_with_disk(
             | Profile::VirtioReplacement(_)
             | Profile::VirtioNamespaceEdit(_)
             | Profile::VirtioWriteAt(_)
+            | Profile::VirtioStreaming { .. }
     ) {
         let reserve = match profile {
             Profile::PciAssign { open: true }
@@ -1620,7 +1640,8 @@ fn test_case_with_disk(
             | Profile::VirtioInventory { .. }
             | Profile::VirtioReplacement(_)
             | Profile::VirtioNamespaceEdit(_)
-            | Profile::VirtioWriteAt(_) => ",mem-reserve=1M,pref64-reserve=1M",
+            | Profile::VirtioWriteAt(_)
+            | Profile::VirtioStreaming { .. } => ",mem-reserve=1M,pref64-reserve=1M",
             Profile::PciAssign { open: false } => ",mem-reserve=0,pref64-reserve=0",
             _ => "",
         };
@@ -1701,6 +1722,11 @@ fn test_case_with_disk(
         } else {
             WRITEBACK
         }),
+        Profile::VirtioStreaming { reopen } => Some(if reopen {
+            READONLY_WRITEBACK
+        } else {
+            WRITEBACK
+        }),
         Profile::VirtioReplacement(phase) => Some(if phase.readonly() {
             READONLY_WRITEBACK
         } else {
@@ -1735,6 +1761,7 @@ fn test_case_with_disk(
             | Profile::VirtioReplacement(_)
             | Profile::VirtioNamespaceEdit(_)
             | Profile::VirtioWriteAt(_)
+            | Profile::VirtioStreaming { .. }
     ) {
         let endpoint = pci_hotplug::Endpoint::create()?;
         qemu.args(["-qmp", &endpoint.qemu_argument()]);
@@ -1778,6 +1805,7 @@ fn test_case_with_disk(
                     | Profile::VirtioReplacement(_)
                     | Profile::VirtioNamespaceEdit(_)
                     | Profile::VirtioWriteAt(_)
+                    | Profile::VirtioStreaming { .. }
             ),
         ) {
             Ok(pci_hotplug::AttachReply::Confirmed) => {}
@@ -1794,11 +1822,19 @@ fn test_case_with_disk(
             }
         }
     }
+    // The 32 MiB case performs 65,536 data-sector writes and rereads both
+    // complete trees. The initial 120-second measurement allowance applies
+    // only to this distinct host workload; all guest I/O deadlines stay fixed.
+    let timeout = if matches!(profile, Profile::VirtioStreaming { .. }) {
+        Duration::from_secs(120)
+    } else {
+        TIMEOUT
+    };
     let mut input_sent = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() < TIMEOUT => {
+            Ok(None) if start.elapsed() < timeout => {
                 if console_read && !input_sent {
                     let input = child.stdin.as_mut().expect("piped guest input");
                     match console_input::respond_when_armed(&serial_path, input) {
@@ -1816,7 +1852,7 @@ fn test_case_with_disk(
                 let _ = child.kill();
                 let _ = child.wait();
                 result?;
-                let report = format!("timeout after {TIMEOUT:?}");
+                let report = format!("timeout after {timeout:?}");
                 fs::write(output.join(format!("{id}.result.txt")), &report)?;
                 return Err(format!("{id}: {report}, see {}", serial_path.display()).into());
             }
@@ -2290,6 +2326,9 @@ fn verdict(profile: Profile, serial: &str, status: Option<i32>, vga: bool, memor
     }
     if let Profile::VirtioWriteAt(phase) = profile {
         return virtio_namespace::write_at::check(after_ready, &exceptions, phase);
+    }
+    if let Profile::VirtioStreaming { reopen } = profile {
+        return virtio_namespace::streaming::check(after_ready, &exceptions, reopen);
     }
     if matches!(profile, Profile::Vfs { .. }) {
         let mut evidence = after_ready

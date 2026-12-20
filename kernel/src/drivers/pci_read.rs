@@ -111,6 +111,12 @@ mod write_at;
 pub(crate) use write_at::probe_hotplug_virtio_write_at;
 
 #[cfg(feature = "vm-test")]
+#[path = "pci_read_streaming.rs"]
+mod streaming;
+#[cfg(feature = "vm-test")]
+pub(crate) use streaming::probe_hotplug_virtio_streaming;
+
+#[cfg(feature = "vm-test")]
 const LBA: u64 = 7;
 #[cfg(feature = "vm-test")]
 const SECTOR_FIXTURE_BLOCKS: u64 = 4096;
