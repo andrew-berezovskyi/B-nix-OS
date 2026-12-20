@@ -40,7 +40,47 @@ The exact host independent wire digest test, strict xtask Clippy
 freestanding ordinary storage-service profile Clippy each exited zero
 under pinned WSL Rust. Logs are in
 `target/bnix/ordinary-inventory-host/{oracle,xtask-clippy,shell-clippy,kernel-clippy}.log`.
-No QEMU run has been performed for this source yet. The lead owns
-`cargo xtask test --suite storage-inventory-service` and stock shell
-refusal verification. General mutable multipage RootFS, 32 MiB ordinary
-user I/O, and arbitrary-device storage remain separate milestones.
+Actual source checkpoint `e9facb609f1d161fb1539144d9418acaab9e09a8`
+was tested after independent QA source review. The first inventory command
+exited nonzero before VM creation because the isolated target lacked its
+pinned Limine cache. The existing three verified regular boot assets were
+copied from the lead's exact cache and xtask confirmed the pinned Limine
+hash. The initial preflight transcript remains in
+`target/bnix/ordinary-inventory-host/inventory-qemu-preflight-failed.log`.
+The same command, with `BNIX_STORAGE_QEMU_TRACE=1`, then completed exit 0.
+All six actual q35/TCG, OVMF, 256 MiB, one-BSP guests produced the strict
+expected result and reached normal boot readiness:
+
+| CPU | Matched | Alias refused | Writable backend refused |
+| --- | ---: | ---: | ---: |
+| qemu64 | 14.37 s | 9.92 s | 9.91 s |
+| max | 13.78 s | 9.20 s | 9.31 s |
+
+The host stopped each ordinary guest normally. All six complete images
+equaled their independently encoded initial hashes. Both admitted guests
+reported the exact 41-directory, 1000-file, 1166-owned-block inventory
+and zero backend commands on denied root search. Actual native owner
+evidence was `owners=1 retired=1 archive_opens=1 persistent_opens=3
+persistent_read_bytes=2 retired_open=1 descriptors=0`. Alias refusal
+was `inventory-overlap`; the writable attachment refusal was
+`not-readonly` with bus mastering and queue inactive. Every result
+included verified device reset, PCI Command/BAR restoration, MMIO
+unmapping and frame reclamation. The private ISO SHA-256 was
+`d486c3ef107bbc2acb864fe92b65fa6718173fca0638437dc6aa671546e9f987`.
+
+The exact `cargo xtask test --suite storage-lifecycle` with the same
+observational trace also exited 0. Both native lifecycle guests passed
+(qemu64 10.18 s, max 9.85 s) and both entire images were unchanged.
+Both stock refusal guests passed (qemu64 7.11 s, max 6.64 s), each
+reporting precisely 28 unknown commands and no private probe success.
+Their respective private and stock ISO hashes were
+`f6b24089e84456ef447c7a0369c0d5d2810d5b63b377a6ced94060483065f823`
+and `bd0f46ffe79fbdd235e32951c85e08a692e255828dd75c07340de0c1125f188b`.
+
+The exact run logs and exit files are in
+`target/bnix/ordinary-inventory-host/{inventory-qemu,lifecycle-qemu}.{log,exit}`.
+Raw images, serial, observational QEMU traces and result files reside in
+`target/bnix/{storage-inventory-service,storage-lifecycle,normal}`.
+These are controlled immutable inventory-scale and owner-lifecycle proofs.
+General mutable multipage RootFS, 32 MiB ordinary user I/O, and
+arbitrary-device storage remain separate milestones.
