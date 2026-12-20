@@ -9,6 +9,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 const READY: u64 = 1;
 const RUNNING: u64 = 2;
 const RETIRED: u64 = 3;
+#[cfg(any(not(feature = "vm-test"), test))]
+const CANCELLED: u64 = 4;
 const MAX_GENERATION: u64 = u64::MAX >> 16;
 
 pub(super) struct Queue(AtomicU64);
@@ -67,6 +69,23 @@ impl Queue {
             .is_ok()
     }
 
+    /// Cancel only an unclaimed grant. Cancellation is terminal for this
+    /// boot queue and cannot be mistaken for executed retirement.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(super) fn cancel_unclaimed(&self, owner: usize, generation: u64) -> bool {
+        let Some(ready) = Self::state(owner, generation, READY) else {
+            return false;
+        };
+        self.0
+            .compare_exchange(
+                ready,
+                ready + CANCELLED - READY,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+
     pub(super) fn running(&self, owner: usize, generation: u64) -> bool {
         Self::state(owner, generation, RUNNING)
             .is_some_and(|expected| self.0.load(Ordering::Acquire) == expected)
@@ -116,6 +135,25 @@ mod tests {
         assert!(q.claim(2, 2));
         assert!(q.retire(2, 2));
         assert!(q.retired(2, 2));
+    }
+
+    #[test]
+    fn cancellation_cannot_retire_or_reanimate_an_unclaimed_generation() {
+        let q = Queue::new();
+        assert!(q.publish(1, 1));
+        assert!(!q.cancel_unclaimed(2, 1));
+        assert!(!q.cancel_unclaimed(1, 2));
+        assert!(q.claim(1, 1));
+        assert!(!q.cancel_unclaimed(1, 1));
+        assert!(q.retire(1, 1));
+        assert!(q.publish(1, 2));
+        assert!(q.cancel_unclaimed(1, 2));
+        assert!(!q.claim(1, 2));
+        assert!(!q.running(1, 2));
+        assert!(!q.retired(1, 2));
+        assert!(!q.retire(1, 2));
+        assert!(!q.cancel_unclaimed(1, 2));
+        assert!(!q.publish(1, 3));
     }
 
     #[test]

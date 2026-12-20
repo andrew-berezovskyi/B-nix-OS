@@ -557,9 +557,16 @@ pub(crate) fn complete_timer_boot(boot: &Boot) -> Result<(), &'static str> {
         }
         return Ok(());
     }
-    if !owners().all(|slot| CONTROL[slot].publish(slot, TIMER_CONTROL)) {
-        TIMER_RESOLUTION.store(RESOLVE_UNAVAILABLE, Ordering::Release);
-        return Err("AP timer control publication failed");
+    for slot in owners() {
+        if !CONTROL[slot].publish(slot, TIMER_CONTROL) {
+            // No AP can claim before the global release. Cancel every grant
+            // already queued by this failed publication before parking APs.
+            for prior in owners().take_while(|&prior| prior != slot) {
+                assert!(CONTROL[prior].cancel_unclaimed(prior, TIMER_CONTROL));
+            }
+            TIMER_RESOLUTION.store(RESOLVE_UNAVAILABLE, Ordering::Release);
+            return Err("AP timer control publication failed");
+        }
     }
     TIMER_RESOLUTION.store(RESOLVE_AVAILABLE, Ordering::Release);
     let mut delivered = 0;
@@ -567,7 +574,7 @@ pub(crate) fn complete_timer_boot(boot: &Boot) -> Result<(), &'static str> {
         match wait_timer_outcome(slot)? {
             TIMER_DELIVERED if CONTROL[slot].retired(slot, TIMER_CONTROL) => delivered += 1,
             TIMER_UNAVAILABLE if CONTROL[slot].retired(slot, TIMER_CONTROL) => {}
-            TIMER_TIMEOUT => {} // Timed out before accepting any MMIO owner.
+            TIMER_TIMEOUT if CONTROL[slot].cancel_unclaimed(slot, TIMER_CONTROL) => {}
             _ => return Err("AP timer control retired with inconsistent ownership"),
         }
     }
@@ -610,6 +617,7 @@ fn run_timer_control(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64) {
         || !queue.claim(slot, TIMER_CONTROL)
         || queue.claim(slot, TIMER_CONTROL)
         || queue.claim(slot, RETIRE_BOOT)
+        || queue.cancel_unclaimed(slot, TIMER_CONTROL)
         || !timer_control_owned(slot, lapic)
     {
         super::halt();
