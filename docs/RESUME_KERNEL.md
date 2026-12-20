@@ -4,6 +4,8 @@
 
 The owner resumed low-level M4 implementation on December 20; the dedicated candidate requires owner review before integration into main. Read the [December 20 checkpoint](checkpoints/2026-12-20.md) and [M4 resume and integration record](M4_RESUME_AND_INTEGRATION.md) for exact refs, independent RootFS integrity and `RootFlush` findings, and ordered prerequisites for native graphics and storage. The [December 17 checkpoint](checkpoints/2026-12-17.md) preserves the preceding Git and CI evidence.
 
+Exact `50559e4` integrates ordinary AP control registration and hardware-approved LAPIC mapping, shallow `mkdir`/`rmdir` and bounded real shell fault supervision. Independent QA passed nested syscalls, extended state, ordinary 1/2/4/8-vCPU boots, supervision and the 6 GiB high-memory case. Continue K431 local timer ownership, then establish attributable AP fault and deferred syscall/preemption paths before ordinary user admission. The storage lane must establish an explicitly authorized late-attached read-only device service in an ordinary kernel build, then bind the real file service to the scheduler and verify persistent mutable operations. The ordinary default kernel still uses initramfs and one native owner.
+
 M0 through M3 are verified. M3 acceptance tested `7163ee1`. Normal init uses a resumable process table to launch, authorize, wait for and reap a separately loaded Ring 3 shell. QEMU exercises blocking serial input and a real boot mailbox in the normal image. Separate profiles cover 16 concurrent process roots, hardware preemption, nested IRQs, timer wakeup, controlled faults and extended register state. M4 starts with AP rendezvous and PCI discovery. See [STATUS.md](STATUS.md) for the gate record.
 
 | Completed work | Source and decisions |
