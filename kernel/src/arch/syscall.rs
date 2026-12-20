@@ -257,15 +257,27 @@ fn valid_ap_frame(raw: *mut Frame, scratch: *const EntryScratch) -> bool {
     let Some(slot) = ap_native_slot() else {
         return false;
     };
-    let top = AP_TOP.load(Ordering::Relaxed);
-    let bytes = AP_BYTES.load(Ordering::Relaxed);
-    let address = raw.addr() as u64;
     core::ptr::eq(scratch, AP_ENTRY[slot.index()].0.get())
         && raw.is_aligned()
-        && top.checked_sub(bytes).is_some_and(|low| address >= low)
-        && address
-            .checked_add(size_of::<Frame>() as u64)
-            .is_some_and(|last| last == top)
+        && exact_ap_rsp0(raw.addr(), size_of::<Frame>())
+}
+
+#[cfg(feature = "vm-test")]
+fn exact_ap_rsp0(address: usize, frame_bytes: usize) -> bool {
+    let top = AP_TOP.load(Ordering::Relaxed);
+    let bytes = AP_BYTES.load(Ordering::Relaxed);
+    let address = address as u64;
+    top.checked_sub(bytes).is_some_and(|low| address >= low)
+        && address.checked_add(frame_bytes as u64) == Some(top)
+}
+
+/// Hardware exception entry already selected the private TSS RSP0. Resolve
+/// the same scoped ordinary AP owner and exact complete normalized frame.
+#[cfg(feature = "vm-test")]
+pub(super) fn ap_exception_frame(address: usize, bytes: usize) -> bool {
+    ap_native_slot().is_some()
+        && address.is_multiple_of(size_of::<u64>())
+        && exact_ap_rsp0(address, bytes)
 }
 
 #[unsafe(no_mangle)]

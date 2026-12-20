@@ -118,15 +118,73 @@ pub fn init() {
     }
 }
 
+/// Install the same normalized architectural exception stubs in a scoped
+/// AP IDT. Critical vectors retain that AP's private IST selection.
+#[cfg(feature = "vm-test")]
+pub(super) fn ap_process_gate(vector: usize) -> Gate {
+    let ist = match vector {
+        DOUBLE_FAULT => 1,
+        2 => 2,
+        18 => 3,
+        _ => 0,
+    };
+    // SAFETY: Assembly exports all 32 immutable architectural stubs.
+    Gate::interrupt(unsafe { bnix_exception_vectors[vector] }, ist, 0)
+}
+
+#[cfg(feature = "vm-test")]
+#[repr(C)]
+struct NormalizedFaultFrame {
+    vector: u64,
+    code: u64,
+    ip: u64,
+    cs: u64,
+    flags: u64,
+    sp: u64,
+    ss: u64,
+}
+
+#[cfg(feature = "vm-test")]
+fn dispatch_ap_fault(vector: usize, code: u64, ip: u64, frame: usize, cs: u64, cr2: u64) -> ! {
+    if cs == super::user::USER_CS
+        && super::syscall::ap_exception_frame(frame, size_of::<NormalizedFaultFrame>())
+    {
+        // SAFETY: The current hardware AP owns the complete, aligned,
+        // normalized exception frame on its exact guarded TSS RSP0. The
+        // captured user SP is only a value and is never dereferenced here.
+        let saved = unsafe { &*core::ptr::with_exposed_provenance::<NormalizedFaultFrame>(frame) };
+        if saved.vector == vector as u64
+            && saved.code == code
+            && saved.ip == ip
+            && saved.cs == cs
+            && saved.ss == super::user::USER_SS
+            && saved.flags & ((1 << 9) | (3 << 12)) == 0
+            && crate::process::record_fault(vector, code, cr2)
+        {
+            // SAFETY: The scoped AP's ordinary context recorded this exact
+            // synchronous fault. Its alternate-GS scratch owns the suspended
+            // supervisor caller and the shared terminal entry clears it.
+            unsafe { super::user::bnix_resume_user_host() };
+        }
+    }
+    // A supervisor, foreign, critical, or unowned fault cannot release any
+    // ordinary context or signal successful hardware completion.
+    super::halt()
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn bnix_exception(vector: usize, code: u64, ip: u64, frame: usize, cs: u64) -> ! {
     super::paging::clear_user_access();
-    let on_double_fault_stack = (core::ptr::addr_of!(bnix_df_stack).addr()
-        ..core::ptr::addr_of!(bnix_df_stack_top).addr())
-        .contains(&frame);
     let cr2: u64;
     // SAFETY: Reading CR2 at CPL0 is permitted and changes no machine state.
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags)) };
+    #[cfg(feature = "vm-test")]
+    if super::ap_native_test::FAULT_ENABLED && super::mp::current_registered_ap() {
+        dispatch_ap_fault(vector, code, ip, frame, cs, cr2);
+    }
+    let on_double_fault_stack = (core::ptr::addr_of!(bnix_df_stack).addr()
+        ..core::ptr::addr_of!(bnix_df_stack_top).addr())
+        .contains(&frame);
     serial::line(format_args!(
         "BNIX_EXCEPTION vector={vector} error={code:#x} rip={ip:#x} cs={cs:#x} frame={frame:#x} df_ist={on_double_fault_stack} cr2={cr2:#x}"
     ));

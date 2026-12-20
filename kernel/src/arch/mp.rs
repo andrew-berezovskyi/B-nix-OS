@@ -94,6 +94,15 @@ pub(super) fn native_ap_slot(slot: usize, lapic_id: u32) -> Option<NativeCpuSlot
     registered_ap(slot, lapic_id).then_some(NativeCpuSlot(slot))
 }
 
+/// Classify a registered AP by the immutable descriptor identity even if
+/// its ordinary entry scope is absent. Fatal AP exceptions stay local.
+#[cfg(feature = "vm-test")]
+pub(super) fn current_registered_ap() -> bool {
+    let bsp = NATIVE_BSP.load(Ordering::Acquire);
+    let gdt = current_gdtr().base;
+    (0..MAX_CPUS).any(|slot| slot != bsp && IDENTITIES.active(slot, gdt))
+}
+
 /// Recover the already registered hardware TSS RSP0 and guard bounds; callers
 /// cannot install an ordinary native entry stack from a supplied address alone.
 pub(super) fn registered_ap_rsp0(slot: usize, lapic_id: u32) -> Option<(u64, u64)> {
@@ -299,6 +308,11 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
         // SAFETY: The BSP finishes all gates before releasing any AP.
         unsafe {
             *probe = core::array::from_fn(parked_gate);
+            if super::ap_native_test::FAULT_ENABLED {
+                for vector in 0..32 {
+                    (*probe)[vector] = super::exceptions::ap_process_gate(vector);
+                }
+            }
             if super::ap_ring3::ENABLED {
                 (*probe)[super::ap_ring3::VECTOR] =
                     Gate::interrupt(super::ap_ring3::bnix_ap_ring3_gate, 0, 3);
