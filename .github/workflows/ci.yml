@@ -305,6 +305,7 @@ jobs:
             target/bnix/storage-service/*.result.txt
             target/bnix/ordinary-storage.result.txt
             target/bnix/storage-service/bnix.iso
+            target/bnix/storage-service/disk-*/write-probe.raw
             target/bnix/storage-inventory-service/*.log
             target/bnix/storage-inventory-service/*.result.txt
             target/bnix/storage-inventory-service/private/bnix.iso
