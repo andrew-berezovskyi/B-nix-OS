@@ -133,7 +133,7 @@ impl WriteProfile {
             Self::Unlink => UNLINK_ORDER,
             Self::Create | Self::Mkdir => CREATION_ORDER,
             Self::Rmdir => RMDIR_ORDER,
-            Self::Native | Self::Nested => &[],
+            Self::Native | Self::Nested | Self::NestedCreate => &[],
         }
     }
     pub(super) fn root(self) -> u64 {
@@ -143,7 +143,7 @@ impl WriteProfile {
             Self::Unlink => 16,
             Self::Create | Self::Mkdir => 17,
             Self::Rmdir => 4,
-            Self::Native | Self::Nested => 0,
+            Self::Native | Self::Nested | Self::NestedCreate => 0,
         }
     }
 }
@@ -167,6 +167,7 @@ impl StorageWritable<'_, '_> {
         match self.profile {
             WriteProfile::Native => Scope::General.guid(3),
             WriteProfile::Nested => Scope::Nested.guid(3),
+            WriteProfile::NestedCreate => Scope::NestedCreate.guid(3),
             _ => guid(3),
         }
     }
@@ -176,7 +177,11 @@ impl StorageWritable<'_, '_> {
     }
 
     pub(crate) fn nested_profile(&self) -> bool {
-        self.profile == WriteProfile::Nested
+        self.profile == WriteProfile::Nested || self.nested_create_profile()
+    }
+
+    pub(crate) fn nested_create_profile(&self) -> bool {
+        self.profile == WriteProfile::NestedCreate
     }
 
     fn begin(&mut self, event: Mutation) -> Result<(), DeviceError> {
@@ -321,6 +326,7 @@ pub(super) fn mount_and_write<T>(
     let scope = match profile {
         WriteProfile::Native => Some(Scope::General),
         WriteProfile::Nested => Some(Scope::Nested),
+        WriteProfile::NestedCreate => Some(Scope::NestedCreate),
         _ => None,
     };
     let identity = |kind| scope.map_or_else(|| guid(kind), |scope| scope.guid(kind));
@@ -395,7 +401,9 @@ pub(super) fn mount_and_write<T>(
             WriteProfile::Create => return Err("create-not-published"),
             WriteProfile::Mkdir => return Err("mkdir-not-published"),
             WriteProfile::Rmdir => return Err("rmdir-not-published"),
-            WriteProfile::Native | WriteProfile::Nested => return Err("native-profile-dispatch"),
+            WriteProfile::Native | WriteProfile::Nested | WriteProfile::NestedCreate => {
+                return Err("native-profile-dispatch");
+            }
         }
     }
     let expected = if published {
@@ -739,7 +747,7 @@ impl NativeAuthority {
     fn prepare(disk: &mut WritableDisk<'_, '_>, scope: Scope) -> Result<Vec<Self>, &'static str> {
         let mut partition = NativePartition(disk);
         let state = storage_native::snapshot(&mut partition, scope)?;
-        if scope == Scope::Nested && state.current.generation.get() != 12 {
+        if scope.is_nested() && state.current.generation.get() != 12 {
             return Err("nested-initial-generation");
         }
         let mut inventory = Inventory::new()?;
@@ -779,9 +787,10 @@ impl NativeAuthority {
         if sector.len() != BYTES {
             return Err(ReadError::BufferLength);
         }
-        if self.scope == Scope::Nested {
+        if self.scope.is_nested() {
             storage_nested::authorize_write(
                 storage_native::geometry(),
+                self.scope,
                 self.guard.counts(),
                 lba,
                 sector,
@@ -821,7 +830,7 @@ impl NativeAuthority {
     }
 
     fn flush(&mut self, disk: &mut WritableDisk<'_, '_>) -> Result<(), DeviceError> {
-        if self.scope == Scope::Nested {
+        if self.scope.is_nested() {
             storage_nested::authorize_flush(self.guard.counts()).map_err(ReadError::Bus)?;
         }
         let kind = self
@@ -849,7 +858,7 @@ impl NativeAuthority {
             .guard
             .finish()
             .map_err(|_| "native-publication-incomplete")?;
-        if self.scope == Scope::Nested
+        if self.scope.is_nested()
             && counts
                 != (Counts {
                     writes: 6,

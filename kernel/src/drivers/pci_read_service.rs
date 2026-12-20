@@ -118,6 +118,7 @@ pub(super) fn mount_and_read<T>(
     let scope = match profile {
         ReadProfile::NativeReopen => Some(Scope::General),
         ReadProfile::NestedReopen => Some(Scope::Nested),
+        ReadProfile::NestedCreateReopen => Some(Scope::NestedCreate),
         _ => None,
     };
     let identity = |kind| scope.map_or_else(|| guid(kind), |scope| scope.guid(kind));
@@ -162,7 +163,7 @@ pub(super) fn mount_and_read<T>(
         ReadProfile::UnlinkReopen => (0, 13, 16, 12, 8),
         ReadProfile::CreateReopen | ReadProfile::MkdirReopen => (0, 13, 17, 12, 8),
         ReadProfile::RmdirReopen => (1, 14, 4, 13, 17),
-        ReadProfile::NativeReopen | ReadProfile::NestedReopen => {
+        ReadProfile::NativeReopen | ReadProfile::NestedReopen | ReadProfile::NestedCreateReopen => {
             return Err("native-profile-dispatch");
         }
     };
