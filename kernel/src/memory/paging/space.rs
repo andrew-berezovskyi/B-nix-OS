@@ -402,6 +402,18 @@ impl<'kernel> AddressSpace<'kernel> {
         self.root_lifetime.for_root(self.tables.root)
     }
 
+    #[cfg(not(feature = "vm-test"))]
+    pub(crate) fn active_identity(&self) -> Option<RootIdentity> {
+        if self.activity.inactive()
+            || mp::native_bsp_slot().is_none()
+            || !paging::interrupts_disabled()
+            || paging::root() != self.tables.root
+        {
+            return None;
+        }
+        Some(self.identity())
+    }
+
     pub(crate) fn valid_return(&self, ip: u64, sp: u64) -> bool {
         Self::user_range(ip, 1).is_ok()
             && Self::user_range(sp, 0).is_ok()
