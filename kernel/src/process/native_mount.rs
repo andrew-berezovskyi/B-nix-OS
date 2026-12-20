@@ -11,7 +11,7 @@ use bnix_lifecycle::{Credentials as ProcessCredentials, Pid};
 use bnix_rootfs::{
     file::Credentials,
     inode_index,
-    mounted::{Error as MountError, MountedVolume, ReadScratch},
+    mounted::{Error as MountError, MountedVolume, ReadScratch, ReleaseError, ReleaseEvidence},
     space::Extent,
     volume_read::{self, Limits, PathScratch},
 };
@@ -44,7 +44,7 @@ struct Owner<'archive> {
     handles: [Option<Handle>; CAPACITY],
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Totals {
     registered: usize,
     retired: usize,
@@ -56,6 +56,7 @@ struct Totals {
 }
 
 trait MountBackend {
+    fn finish_release(&mut self) -> Result<ReleaseEvidence, ReleaseError>;
     fn register(&mut self, id: NonZeroU64, credentials: Credentials) -> Result<(), i64>;
     fn remove(&mut self, id: NonZeroU64) -> Result<(), i64>;
     fn open(&mut self, id: NonZeroU64, path: &str, access: OpenAccess) -> Result<usize, i64>;
@@ -92,6 +93,9 @@ struct ReadOnlyBackend<'a, 'device, 'root, D: BlockDevice> {
 }
 
 impl<D: BlockDevice> MountBackend for ReadOnlyBackend<'_, '_, '_, D> {
+    fn finish_release(&mut self) -> Result<ReleaseEvidence, ReleaseError> {
+        self.volume.finish_release()
+    }
     fn register(&mut self, id: NonZeroU64, credentials: Credentials) -> Result<(), i64> {
         self.volume.register(id, credentials).map_err(mount_error)
     }
@@ -420,22 +424,35 @@ fn boot_backend<'kernel, M: MountBackend>(
     volume: &mut M,
     writable: bool,
 ) -> Result<(), elf::LoadError> {
-    let mut service = Service {
-        volume,
-        archive,
-        owners: [const { None }; CAPACITY],
-        totals: Totals::default(),
+    // Retain the scheduler's outcome and its exact ownership accounting
+    // before Drop retires residual service owners on an abnormal exit.
+    let (boot_result, totals, live_owners, live_descriptors, recovery_required) = {
+        let mut service = Service {
+            volume,
+            archive,
+            owners: [const { None }; CAPACITY],
+            totals: Totals::default(),
+        };
+        let result =
+            super::boot_init_inner(tables, frames, executable, archive, Some(&mut service));
+        if let Err(error) = &result {
+            crate::arch::serial::line(format_args!(
+                "BNIX_STORAGE_NATIVE_PRIMARY_FAILURE {error:?}"
+            ));
+        }
+        (
+            result,
+            service.totals,
+            service.owners.iter().flatten().count(),
+            service
+                .owners
+                .iter()
+                .flatten()
+                .map(|owner| owner.handles.iter().flatten().count())
+                .sum::<usize>(),
+            service.volume.requires_recovery(),
+        )
     };
-    super::boot_init_inner(tables, frames, executable, archive, Some(&mut service))?;
-    let recovery_required = service.volume.requires_recovery();
-    let live_owners = service.owners.iter().flatten().count();
-    let live_descriptors = service
-        .owners
-        .iter()
-        .flatten()
-        .map(|owner| owner.handles.iter().flatten().count())
-        .sum::<usize>();
-    let totals = &service.totals;
     let owners_remain = live_owners != 0 || totals.registered != totals.retired;
     if recovery_required || owners_remain {
         crate::arch::serial::line(format_args!(
@@ -448,6 +465,34 @@ fn boot_backend<'kernel, M: MountBackend>(
             totals.retired_open_handles,
         ));
     }
+
+    // This attests only to retirement of the mounted owner. Its device
+    // remains borrowed until the caller drops it, before transport reset.
+    let release_ok = match volume.finish_release() {
+        Ok(evidence) => {
+            let checkpoint = evidence.last_verified_checkpoint;
+            crate::arch::serial::line(format_args!(
+                "BNIX_STORAGE_VOLUME_RELEASE generation={} root_lba={} root_crc={:08x} recovery_required={} owners=0 descriptors=0",
+                checkpoint.generation,
+                checkpoint.root_lba,
+                checkpoint.root_checksum,
+                u8::from(evidence.recovery_required),
+            ));
+            evidence.recovery_required == recovery_required
+        }
+        Err(ReleaseError::Busy(summary)) => {
+            crate::arch::serial::line(format_args!(
+                "BNIX_STORAGE_VOLUME_RELEASE_FAILURE owners={} descriptors={} recovery_required={}",
+                summary.registered_processes,
+                summary.open_descriptors,
+                u8::from(recovery_required),
+            ));
+            false
+        }
+    };
+
+    // Preserve the original failure when cleanup also detects a problem.
+    boot_result?;
     if owners_remain {
         return Err(Error::Control("native file owners remained after normal init exit").into());
     }
@@ -456,6 +501,9 @@ fn boot_backend<'kernel, M: MountBackend>(
             "native mounted volume requires recovery after normal init exit",
         )
         .into());
+    }
+    if !release_ok {
+        return Err(Error::Control("native mounted volume release failed").into());
     }
     if writable {
         crate::arch::serial::line(format_args!(
