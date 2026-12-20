@@ -1,7 +1,8 @@
 //! Local IRQ masking combined with cross-CPU acquire/release synchronization.
 //!
 //! Lock ordering is caller-owned. The current SMP fixture uses one leaf lock.
-//! No blocking, allocation, device I/O, or nested acquisition while held.
+//! No blocking, nested allocator calls, device I/O, or nested acquisition.
+//! A guard may protect leaf frame bookkeeping that takes no other lock.
 //! NMI, machine-check, and double-fault paths must never acquire this lock.
 
 use core::cell::UnsafeCell;

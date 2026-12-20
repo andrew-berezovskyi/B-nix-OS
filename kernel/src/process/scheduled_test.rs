@@ -106,3 +106,55 @@ pub(crate) fn run(tables: &Tables, frames: &mut FrameAllocator<'_>) {
         frames.available()
     ));
 }
+
+pub(crate) fn run_concurrent(
+    space: &AddressSpace<'_>,
+    entry: u64,
+    stack: u64,
+) -> Result<(), &'static str> {
+    use arch::ap_syscall::elf::{
+        TIMER_PROBE_TEXT_WINDOW, bsp_irq_observed, concurrent_ap_progress, wait_for_ap_user,
+    };
+
+    if !wait_for_ap_user() {
+        return Err("AP did not reach its first Ring 3 timer frame");
+    }
+    let root = paging::root();
+    let timer = arch::timer::PreemptionTimer::unmask();
+    let mut task = user::UserContinuation::new(entry, stack);
+    let mut first_progress = None;
+    let mut authorized = false;
+    for _ in 0..128 {
+        let before = timer.ticks();
+        let outcome = run_slice(space, &mut task).map_err(|_| "BSP native dispatch failed")?;
+        if paging::root() != root || !paging::interrupts_disabled() {
+            return Err("BSP did not regain kernel ownership");
+        }
+        match outcome {
+            None if timer.ticks() == before + 1 => {
+                let (ip, sp) = task.ip_sp();
+                let (sentinel, progress) = task.timer_probe_registers();
+                if !(entry..entry + TIMER_PROBE_TEXT_WINDOW).contains(&ip)
+                    || (!authorized && sp != stack)
+                {
+                    return Err("BSP PIT return left the native probe");
+                }
+                if sentinel != 0x1357_9bdf || progress == 0 {
+                    continue;
+                }
+                if let Some(first) = first_progress {
+                    if !authorized && progress > first && concurrent_ap_progress() {
+                        task.complete_timer_probe();
+                        authorized = true;
+                    }
+                } else {
+                    first_progress = Some(progress);
+                    bsp_irq_observed();
+                }
+            }
+            Some(Outcome::Exited(31)) if authorized => return Ok(()),
+            _ => return Err("BSP ELF terminal or PIT witness did not match"),
+        }
+    }
+    Err("BSP ELF exceeded the bounded preemption window")
+}

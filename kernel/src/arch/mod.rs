@@ -22,6 +22,10 @@ pub(crate) mod mp;
 pub mod paging;
 pub mod serial;
 #[cfg(feature = "vm-test")]
+pub(crate) mod smp_alloc_test;
+#[cfg(feature = "vm-test")]
+pub(crate) mod smp_ipc_test;
+#[cfg(feature = "vm-test")]
 pub(crate) mod smp_lock_test;
 pub(crate) mod syscall;
 mod syscall_entry;

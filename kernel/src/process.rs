@@ -18,12 +18,14 @@ use crate::arch::{self, paging, syscall::Frame, user};
 #[cfg(feature = "vm-test")]
 use crate::memory::paging::Permissions;
 use crate::memory::paging::{Error, Tables, space::AddressSpace};
+use ipc_slot::{IPC_LIMIT, IpcMessage};
 
 #[cfg(feature = "vm-test")]
 pub(crate) mod console_read_test;
 pub(crate) mod elf;
 #[cfg(feature = "vm-test")]
 pub(crate) mod extended_test;
+pub(crate) mod ipc_slot;
 #[cfg(feature = "vm-test")]
 pub(crate) mod ipc_test;
 #[cfg(feature = "vm-test")]
@@ -291,13 +293,6 @@ const READ_LIMIT: usize = 64;
 const IPC_SEND: u64 = 5;
 const IPC_RECEIVE: u64 = 6;
 const SPAWN: u64 = 7;
-const IPC_LIMIT: usize = 32;
-
-struct IpcMessage {
-    bytes: [u8; IPC_LIMIT],
-    len: usize,
-}
-
 struct IpcReceive {
     address: u64,
     len: usize,

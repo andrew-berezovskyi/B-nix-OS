@@ -198,6 +198,11 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
             drivers::pci::probe();
             arch::finish(true);
         }
+        if arch::ap_syscall::ipc::ENABLED {
+            arch::ap_syscall::ipc::run_bsp(&tables, &mut frames, &multiprocessor)
+                .unwrap_or_else(|error| panic!("AP native IPC: {error:?}"));
+            arch::finish(true);
+        }
         if arch::ap_syscall::elf::WAKE_ENABLED {
             arch::ap_syscall::elf::run_wake_bsp(&tables, &mut frames, &multiprocessor, &archive)
                 .unwrap_or_else(|error| panic!("AP ELF wake: {error:?}"));
@@ -226,6 +231,16 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
         if memory::paging::platform_mmio::PROBE {
             memory::paging::platform_mmio::run_probe(&mut tables, &mut frames, &multiprocessor)
                 .unwrap_or_else(|error| panic!("scoped MMIO: {error:?}"));
+            arch::finish(true);
+        }
+        if arch::smp_ipc_test::ENABLED {
+            arch::smp_ipc_test::run_bsp(&multiprocessor)
+                .unwrap_or_else(|error| panic!("SMP IPC: {error}"));
+            arch::finish(true);
+        }
+        if arch::smp_alloc_test::ENABLED {
+            arch::smp_alloc_test::run_bsp(&multiprocessor, &mut frames, info.hhdm)
+                .unwrap_or_else(|error| panic!("SMP allocator: {error}"));
             arch::finish(true);
         }
         if arch::smp_lock_test::ENABLED {

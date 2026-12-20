@@ -16,6 +16,7 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 pub(crate) mod elf;
+pub(crate) mod ipc;
 
 pub(crate) const ENABLED: bool = match option_env!("BNIX_AP_SYSCALL_TEST") {
     Some(value) => matches!(value.as_bytes(), [b'1']),
@@ -71,6 +72,7 @@ static FIRST_ARRIVED: AtomicU8 = AtomicU8::new(0);
 global_asm!(
     include_str!("syscall_frame.S"),
     include_str!("ap_syscall.S"),
+    ipc_enabled = const ipc::ENABLED as u8,
     call_one = const FIRST,
     call_two = const LAST,
     reply = const REPLY,
@@ -327,6 +329,7 @@ unsafe fn rdmsr(register: u32) -> u64 {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Frame {
     registers: [u64; 15],
     ip: u64,
@@ -352,8 +355,11 @@ extern "C" fn bnix_ap_sys_check(
     if live_flags & (USER_DF_AC | (1 << 9)) != 0 {
         return 2;
     }
+    if ipc::ENABLED {
+        return ipc::dispatch(frame, scratch, saved_fs, saved_gs);
+    }
     if elf::ENABLED || elf::WAKE_ENABLED {
-        return elf::check_exit(frame, scratch, saved_fs, saved_gs);
+        return elf::check_exit(frame, scratch, saved_fs, saved_gs, xmm);
     }
     let Some((index, slot)) = SLOTS
         .iter()

@@ -35,6 +35,25 @@ bnix_ap_sys_enter:
     xor r15d, r15d
     iretq
 
+.global bnix_ap_sys_resume
+bnix_ap_sys_resume:
+    /* RDI points to the checked, AP-owned full return frame. RDX
+       points to the same AP scratch before the private root is restored. */
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov [rdx + {supervisor_sp}], rsp
+    mov rax, cr3
+    mov [rdx + {supervisor_root}], rax
+    fxrstor64 [rip + BNIX_AP_DETACHED_FX]
+    mov cr3, rsi
+    mov rsp, rdi
+    bnix_syscall_pop_gprs
+    iretq
+
 .global bnix_ap_syscall_entry
 bnix_ap_syscall_entry:
     /* FMASK cleared IF, DF and AC. Select the privileged GS base before
@@ -58,12 +77,27 @@ bnix_ap_syscall_entry:
     or rax, rdx
     mov rcx, rax
     mov rdx, r10
+    .if {ipc_enabled}
+    sub rsp, 512
+    fxsave64 [rsp]
+    .endif
     call bnix_ap_sys_check
+    .if {ipc_enabled}
+    fxrstor64 [rsp]
+    add rsp, 512
+    .endif
+    cmp eax, 5
+    je .Lap_sys_park
     test eax, eax
     jnz .Lap_sys_terminal
     bnix_syscall_pop_gprs
     swapgs
     iretq
+
+.Lap_sys_park:
+    /* An attributed private receive owns the saved frame and FP image. */
+    fxsave64 [rip + BNIX_AP_DETACHED_FX]
+    jmp .Lap_sys_terminal
 
 .global bnix_ap_elf_timer_gate
 bnix_ap_elf_timer_gate:
@@ -78,14 +112,28 @@ bnix_ap_elf_timer_gate:
     .irp gpr,rax,rbx,rcx,rdx,rsi,rdi,rbp,r8,r9,r10,r11,r12,r13,r14,r15
         push \gpr
     .endr
-    mov rdi, rsp
+    /* Save legacy hardware FP state before entering Rust. The 160-byte
+       frame starts at aligned RSP0-160, so the full 512-byte save area
+       remains aligned and entirely on the guarded stack. */
+    sub rsp, 512
+    fxsave64 [rsp]
+    lea rdi, [rsp + 512]
     mov rsi, gs:[{self_pointer}]
     call bnix_ap_elf_timer_tick
     test eax, eax
     jz bnix_mp_stop
+    fxrstor64 [rsp]
+    add rsp, 512
+    cmp eax, 2
+    je .Lap_timer_detach
     bnix_syscall_pop_gprs
     swapgs
     iretq
+.Lap_timer_detach:
+    /* Only Rust's exact owner check can select this AP-owned save area. */
+    fxsave64 [rip + BNIX_AP_DETACHED_FX]
+    mov eax, 4
+    jmp .Lap_sys_terminal
 
 .global bnix_ap_elf_ud_gate
 bnix_ap_elf_ud_gate:

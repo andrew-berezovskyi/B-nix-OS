@@ -3,18 +3,14 @@
 use super::{Event, Pid, Processes};
 use crate::{
     memory::paging::Error,
-    process::{BAD_ADDRESS, IpcMessage, IpcReceive},
+    process::{
+        BAD_ADDRESS, IpcMessage, IpcReceive,
+        ipc_slot::{IPC_ACCESS, IPC_BROKEN, IPC_SHORT, IpcSlot},
+    },
 };
 
-pub(in crate::process) const IPC_ACCESS: i64 = -13;
-pub(in crate::process) const IPC_FULL: i64 = -11;
-pub(in crate::process) const IPC_SHORT: i64 = -90;
-pub(in crate::process) const IPC_BROKEN: i64 = -32;
-
 pub(super) struct Mailbox {
-    sender: Pid,
-    receiver: Pid,
-    queued: Option<IpcMessage>,
+    slot: IpcSlot,
     waiting: Option<IpcReceive>,
 }
 
@@ -24,57 +20,51 @@ impl<const N: usize> Processes<'_, N> {
         assert_ne!(sender, receiver);
         assert!(self.index(sender).is_some() && self.index(receiver).is_some());
         self.mailbox = Some(Mailbox {
-            sender,
-            receiver,
-            queued: None,
+            slot: IpcSlot::new(sender, receiver),
             waiting: None,
         });
     }
 
     pub(super) fn send_ipc(&mut self, sender: Pid, peer: u64, message: IpcMessage) -> Event {
-        let Some(mailbox) = self
-            .mailbox
-            .as_mut()
-            .filter(|m| m.sender == sender && m.receiver.get() == peer)
-        else {
+        let Some(mailbox) = self.mailbox.as_mut() else {
             return self.reply_ipc(sender, IPC_ACCESS);
         };
-        if mailbox.queued.is_some() {
-            return self.reply_ipc(sender, IPC_FULL);
-        }
-        let len = message.len as i64;
-        mailbox.queued = Some(message);
+        let len = match mailbox.slot.send(sender, peer, message) {
+            Ok(len) => len as i64,
+            Err(error) => return self.reply_ipc(sender, error),
+        };
         if let Some(target) = mailbox.waiting.take() {
-            let receiver = mailbox.receiver;
+            let receiver = mailbox.slot.receiver;
             self.deliver_ipc(receiver, target);
         }
         self.reply_ipc(sender, len)
     }
 
     pub(super) fn receive_ipc(&mut self, receiver: Pid, peer: u64, target: IpcReceive) -> Event {
-        let Some(mailbox) = self
-            .mailbox
-            .as_mut()
-            .filter(|m| m.receiver == receiver && m.sender.get() == peer)
-        else {
+        let Some(mailbox) = self.mailbox.as_mut() else {
             return self.reply_ipc(receiver, IPC_ACCESS);
         };
-        if mailbox.queued.is_some() {
-            self.deliver_ipc(receiver, target)
-        } else {
-            assert!(mailbox.waiting.replace(target).is_none());
-            Event::IpcParked(receiver)
+        match mailbox.slot.payload_for(receiver, peer) {
+            Ok(Some(_)) => self.deliver_ipc(receiver, target),
+            Ok(None) => {
+                assert!(mailbox.waiting.replace(target).is_none());
+                Event::IpcParked(receiver)
+            }
+            Err(error) => self.reply_ipc(receiver, error),
         }
     }
 
     fn deliver_ipc(&mut self, receiver: Pid, target: IpcReceive) -> Event {
         let index = self.index(receiver).expect("live receiver");
         let mailbox = self.mailbox.as_mut().expect("authorized mailbox");
-        let message = mailbox.queued.as_ref().expect("message present");
-        if target.len < message.len {
+        let source = mailbox
+            .slot
+            .payload_for(receiver, mailbox.slot.sender.get())
+            .expect("authorized receiver")
+            .expect("message present");
+        if target.len < source.len() {
             return self.reply_ipc(receiver, IPC_SHORT);
         }
-        let source = &message.bytes[..message.len];
         let space = &mut self.live[index].as_mut().unwrap().task.space;
         // A blocked destination belongs to the still-inactive receiver
         // address space. The checked copy validates the full supplied payload.
@@ -86,7 +76,7 @@ impl<const N: usize> Processes<'_, N> {
             Err(error) => panic!("IPC mailbox destination: {error:?}"),
         }
         let len = source.len() as i64;
-        mailbox.queued = None;
+        mailbox.slot.consume();
         #[cfg(not(feature = "vm-test"))]
         if self.console.enable_after_ipc(receiver) {
             crate::arch::serial::line(format_args!("BNIX_BOOT_IPC delivered=1 bytes={len}"));
@@ -104,11 +94,11 @@ impl<const N: usize> Processes<'_, N> {
         let Some(mailbox) = self.mailbox.take() else {
             return;
         };
-        if id == mailbox.sender {
+        if id == mailbox.slot.sender {
             if mailbox.waiting.is_some() {
-                self.reply_ipc(mailbox.receiver, IPC_BROKEN);
+                self.reply_ipc(mailbox.slot.receiver, IPC_BROKEN);
             }
-        } else if id != mailbox.receiver {
+        } else if id != mailbox.slot.receiver {
             self.mailbox = Some(mailbox);
         }
     }

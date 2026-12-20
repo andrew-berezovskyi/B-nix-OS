@@ -139,6 +139,16 @@ impl UserContinuation {
         self.frame[14] = result as u64;
     }
 
+    #[cfg(feature = "vm-test")]
+    pub(crate) fn timer_probe_registers(&self) -> (u64, u64) {
+        (self.frame[3], self.frame[1]) // R12 and R14
+    }
+
+    #[cfg(feature = "vm-test")]
+    pub(crate) fn complete_timer_probe(&mut self) {
+        self.frame[14] = 2; // Ring 3 witness in RAX
+    }
+
     pub(crate) fn ip_sp(&self) -> (u64, u64) {
         (self.frame[15], self.frame[18])
     }

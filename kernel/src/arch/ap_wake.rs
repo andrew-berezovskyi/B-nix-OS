@@ -97,29 +97,62 @@ pub(super) fn send_generation(
     id: u32,
     generation: u8,
 ) -> Result<(), &'static str> {
+    send_generation_during(lapic, id, generation, || Ok(()))
+}
+
+pub(super) fn send_generation_during(
+    lapic: &apic::Lapic,
+    id: u32,
+    generation: u8,
+    during: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    send_generation_armed(lapic, id, generation, || Ok(()), during)
+}
+
+pub(super) fn send_generation_armed(
+    lapic: &apic::Lapic,
+    id: u32,
+    generation: u8,
+    when_armed: impl FnOnce() -> Result<(), &'static str>,
+    during: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let mailbox = &MAIL[id as usize];
     mailbox
         .payload
         .store(payload(id, generation), Ordering::Relaxed);
     mailbox.published.store(generation, Ordering::Release);
     wait(&mailbox.armed, generation, WAIT_SPINS)?;
+    when_armed()?;
     lapic.send(id)?;
     mailbox.sent.store(generation, Ordering::Release);
+    during()?;
     wait(&mailbox.ack, generation, WAIT_SPINS)
 }
 
 pub(crate) fn run_ap(id: u32, stack_top: u64, stack_bytes: u64) {
-    run_jobs(id, stack_top, stack_bytes, |_| Ok(()));
+    run_jobs(id, stack_top, stack_bytes, ROUNDS, |_| Ok(()));
 }
 
 pub(super) fn run_jobs(
     id: u32,
     stack_top: u64,
     stack_bytes: u64,
+    rounds: u8,
+    job: impl FnMut(u8) -> Result<(), &'static str>,
+) {
+    run_jobs_armed(id, stack_top, stack_bytes, rounds, |_| Ok(()), job);
+}
+
+pub(super) fn run_jobs_armed(
+    id: u32,
+    stack_top: u64,
+    stack_bytes: u64,
+    rounds: u8,
+    arm: impl FnMut(u8) -> Result<(), &'static str>,
     job: impl FnMut(u8) -> Result<(), &'static str>,
 ) {
     let mailbox = &MAIL[id as usize];
-    if run_generations(id, mailbox, stack_top, stack_bytes, job).is_err() {
+    if run_generations(id, mailbox, stack_top, stack_bytes, rounds, arm, job).is_err() {
         mailbox.armed.store(FAILED, Ordering::Release);
         mailbox.ack.store(FAILED, Ordering::Release);
     }
@@ -130,6 +163,8 @@ fn run_generations(
     mailbox: &Mailbox,
     top: u64,
     bytes: u64,
+    rounds: u8,
+    mut arm: impl FnMut(u8) -> Result<(), &'static str>,
     mut job: impl FnMut(u8) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let lapic = apic::local_ap(id)?;
@@ -138,8 +173,9 @@ fn run_generations(
     }
     mailbox.top.store(top, Ordering::Relaxed);
     mailbox.bytes.store(bytes, Ordering::Relaxed);
-    for generation in 1..=ROUNDS {
+    for generation in 1..=rounds {
         wait(&mailbox.published, generation, REQUEST_SPINS)?;
+        arm(generation)?;
         mailbox.armed.store(generation, Ordering::Release);
         if generation == 1 {
             // Force the sender ahead of STI while IF is clear. The interrupt
