@@ -1,4 +1,4 @@
-//! Scoped writable admission for the explicitly authorized range and rename fixtures.
+//! Scoped writable admission for explicitly authorized range and namespace fixtures.
 
 use bnix_gpt::{
     Geometry,
@@ -92,18 +92,28 @@ const RENAME_ORDER: &[Mutation] = &[
     Mutation::Block(0),
     Mutation::Flush,
 ];
+const UNLINK_ORDER: &[Mutation] = &[
+    Mutation::Block(14),
+    Mutation::Block(15),
+    Mutation::Block(16),
+    Mutation::Flush,
+    Mutation::Block(0),
+    Mutation::Flush,
+];
 
 impl WriteProfile {
     fn order(self) -> &'static [Mutation] {
         match self {
             Self::Range => RANGE_ORDER,
             Self::Rename => RENAME_ORDER,
+            Self::Unlink => UNLINK_ORDER,
         }
     }
     pub(super) fn root(self) -> u64 {
         match self {
             Self::Range => 18,
             Self::Rename => 15,
+            Self::Unlink => 16,
         }
     }
 }
@@ -162,14 +172,22 @@ impl BlockDevice for StorageWritable<'_, '_> {
 impl WritableBlockDevice for StorageWritable<'_, '_> {
     fn write_block(&mut self, lba: u64, sector: &[u8]) -> Result<usize, Self::Error> {
         self.begin(Mutation::Block(lba))?;
-        // The checked profile order grants this exact LBA. Rename additionally
-        // admits only the exact authorized v1 leaf, root and checkpoint bytes.
+        // The checked profile order grants this exact LBA. Namespace profiles
+        // additionally admit only the exact authorized v1 metadata bytes.
         if self.profile == WriteProfile::Rename {
             let mut expected = [0; BYTES];
             storage_fixture::rename_sector(self.geometry, lba, &mut expected)
                 .map_err(ReadError::Bus)?;
             if sector != expected {
                 return Err(ReadError::Bus("unapproved rename sector contents"));
+            }
+        }
+        if self.profile == WriteProfile::Unlink {
+            let mut expected = [0; BYTES];
+            storage_fixture::unlink_sector(self.geometry, lba, &mut expected)
+                .map_err(ReadError::Bus)?;
+            if sector != expected {
+                return Err(ReadError::Bus("unapproved unlink sector contents"));
             }
         }
         let count = self.disk.write_sector(FIRST + lba, sector)?;
@@ -240,7 +258,7 @@ pub(super) fn mount_and_write<T>(
         poisoned: false,
     };
     volume.initial = validate(&mut volume, profile)?;
-    if profile == WriteProfile::Rename && volume.initial != Snapshot::Initial {
+    if profile != WriteProfile::Range && volume.initial != Snapshot::Initial {
         return Err("checkpoint-identity");
     }
     let result = operation(&mut volume, tables, frames)?;
@@ -248,8 +266,12 @@ pub(super) fn mount_and_write<T>(
         return Err("write-sequence-uncertain");
     }
     let published = volume.next == profile.order().len();
-    if profile == WriteProfile::Rename && !published {
-        return Err("rename-not-published");
+    if !published {
+        match profile {
+            WriteProfile::Range => {}
+            WriteProfile::Rename => return Err("rename-not-published"),
+            WriteProfile::Unlink => return Err("unlink-not-published"),
+        }
     }
     let expected = if published {
         Snapshot::Published
@@ -300,10 +322,18 @@ fn validate(
             4,
         )
         .map_err(|_| "volume-inventory")?;
+        let (files, bytes, owned_blocks) = if profile == WriteProfile::Unlink
+            && snapshot == Snapshot::Published
+            && tree == current
+        {
+            (0, 0, 6)
+        } else {
+            (1, 600, 9)
+        };
         if summary.directories != 1
-            || summary.files != 1
-            || summary.file_bytes != 600
-            || summary.owned_blocks != 9
+            || summary.files != files
+            || summary.file_bytes != bytes
+            || summary.owned_blocks != owned_blocks
         {
             return Err("volume-summary");
         }
@@ -315,10 +345,46 @@ fn validate(
             Snapshot::Published => storage_fixture::verify_publication(device)?,
         }
     }
+    if profile == WriteProfile::Unlink {
+        storage_fixture::verify_predecessors(device).map_err(|_| "unlink-predecessor-bytes")?;
+        match snapshot {
+            Snapshot::Initial => storage_fixture::verify_unlink_unpublished(device)?,
+            Snapshot::Published => storage_fixture::verify_unlink_publication(device)?,
+        }
+    }
     // Verify the selected file name and complete expected content before
     // admitting an operation or acknowledging its durable publication.
     let mut root = [0; BYTES];
     let mut reader = Reader::open(device, guid(3), &mut root).map_err(|_| "file-volume")?;
+    if profile == WriteProfile::Unlink && snapshot == Snapshot::Published {
+        let mut untouched = [0x23];
+        if !matches!(
+            reader.read_path(
+                PathRequest {
+                    credentials: OWNER,
+                    path: "report",
+                    offset: 0
+                },
+                &mut untouched,
+                PathScratch {
+                    extents: &mut [EMPTY; 1],
+                    index: &mut [None; 1],
+                    sector: &mut [0; BYTES],
+                    inode: &mut [0; BYTES]
+                },
+                Limits {
+                    directory_blocks: NonZeroU32::MIN,
+                    index_blocks: NonZeroU32::MIN,
+                    data_transfer: NonZeroU32::MIN
+                },
+            ),
+            Err(volume_read::Error::Missing)
+        ) || untouched != [0x23]
+        {
+            return Err("unlink-source-visibility");
+        }
+        return Ok(snapshot);
+    }
     let mut payload = [0x23; 601];
     let name = if profile == WriteProfile::Rename && snapshot == Snapshot::Published {
         "renamed"

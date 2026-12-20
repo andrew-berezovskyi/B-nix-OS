@@ -113,6 +113,7 @@ pub(super) fn mount_and_read<T>(
         ReadProfile::Initial => (1, 12, 8, 7, 2),
         ReadProfile::RangeReopen => (0, 13, 18, 12, 8),
         ReadProfile::RenameReopen => (0, 13, 15, 12, 8),
+        ReadProfile::UnlinkReopen => (0, 13, 16, 12, 8),
     };
     let previous = state.other.map_err(|_| "checkpoint-identity")?;
     if state.slot != slot
@@ -153,6 +154,11 @@ pub(super) fn mount_and_read<T>(
         storage_fixture::verify_predecessors(&mut partition)?;
         storage_fixture::verify_publication(&mut partition)?;
     }
+    if profile == ReadProfile::UnlinkReopen {
+        storage_fixture::verify_predecessors(&mut partition)
+            .map_err(|_| "unlink-predecessor-bytes")?;
+        storage_fixture::verify_unlink_publication(&mut partition)?;
+    }
     let name = if profile == ReadProfile::RenameReopen {
         "renamed"
     } else {
@@ -175,11 +181,16 @@ pub(super) fn mount_and_read<T>(
     )
     .map_err(|_| "volume-inventory")?;
     let summary = mounted.summary();
+    let (files, bytes, owned_blocks) = if profile == ReadProfile::UnlinkReopen {
+        (0, 0, 6)
+    } else {
+        (1, 600, 9)
+    };
     if mounted.checkpoint() != state.checkpoint
         || summary.directories != 1
-        || summary.files != 1
-        || summary.file_bytes != 600
-        || summary.owned_blocks != 9
+        || summary.files != files
+        || summary.file_bytes != bytes
+        || summary.owned_blocks != owned_blocks
     {
         return Err("volume-summary");
     }
@@ -216,6 +227,26 @@ pub(super) fn mount_and_read<T>(
         return Err("volume-permission");
     }
     mounted.remove(denied).map_err(|_| "caller-removal")?;
+    if profile == ReadProfile::UnlinkReopen {
+        if !matches!(
+            mounted.open(
+                owner,
+                "report",
+                open_scratch(
+                    &mut [EMPTY_EXTENT; 1],
+                    &mut [None; 1],
+                    &mut [0; BYTES],
+                    &mut [0; BYTES]
+                ),
+                limits()
+            ),
+            Err(Error::Lookup(volume_read::Error::Missing))
+        ) {
+            return Err("unlink-source-visibility");
+        }
+        mounted.remove(owner).map_err(|_| "caller-removal")?;
+        return operation(&mut mounted, tables, frames);
+    }
     if profile == ReadProfile::RenameReopen
         && !matches!(
             mounted.open(
