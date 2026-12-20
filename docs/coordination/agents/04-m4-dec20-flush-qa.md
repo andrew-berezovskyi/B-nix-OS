@@ -161,3 +161,22 @@ ACPI source review verified that the boot memory map first checks full endpoints
 PCI source review verified the q35 and TCG identity checks and sole bootstrap BSP/IF exclusion before AP release. The mechanism writes only the selector, reads configuration data, and restores and verifies the exact previous selector. Bounded bus/depth/storage counts, disjoint child routes and stable storage IDs are checked before emitting observations. The firmware command register is reported rather than changed. No configuration write, driver attachment or DMA access is inferred from the inventory.
 
 Durable Windows evidence includes `target/qa/23fa97b-evidence/repro-result.log` (SHA-256 `f67a69f166ad352e0210a68b2cb0bd57871b74ac44becb3f505230f40ab086a5`), `production.log` (SHA-256 `e7cdcfc0308912b66b269292dd412eca95c6afdc13dec0d6c2d01d6950066599`), both lock/build logs and the eight individual serial files. No other native suites were duplicated by independent QA for this revision.
+
+## Scoped Ring 3 persistent VFS bridge
+
+Independent QA rebuilt exact `7e415e2f3ee4358f9130600a39362c8535ae7a6f` from a clean WSL2 archive with Rust 1.88.0, QEMU 8.2.2 and verified existing Limine inputs. The commands `cargo xtask doctor`, `cargo metadata --locked --offline --format-version 1`, `cargo xtask test --suite virtio-inventory`, `cargo xtask test --suite vfs`, and `cargo xtask test --suite production` each exited zero. All 12 guest scenarios passed.
+
+The inventory matched guest exited through QEMU status 33 in 3.72 seconds and emitted:
+
+```text
+BNIX_PERSISTENT_VFS_OK processes=3 roots=distinct file_returns=11 fd_isolation=1 bad_destinations=2 denied=1 denied_reads=0 cursor=unchanged data=verified seek=verified eof=verified retired=3 frames=restored
+BNIX_PERSISTENT_VFS_DATA reads=2 exact=1
+```
+
+The alias guest exited 33 in 4.52 seconds after reporting the exact overlap at partition-relative blocks 1700..1702 with zero data reads. It emitted no persistent process marker. Both guests verified reset, BME and MEM disabled, restored BARs, revoked MMIO and full frame recovery. Both disposable raw images passed the complete byte-for-byte comparison with their pristine fixture. The final raw hashes are retained in `readonly-media.sha256`.
+
+Source review confirms current scheduler PID ownership, captured canonical names and complete writable user ranges before backend dispatch, private descriptor tables, checked seek arithmetic, no cursor advance on transfer failure, and owner retirement before root teardown and exit publication. The upper-half MMIO branch borrowed by the process roots retains supervisor-only mappings. All process roots are destroyed before device reset and lease revocation. The denied root lookup and invalid-pointer preflight cannot issue backend I/O. The fixture remains a single-BSP read-only mount of a fixed virtual volume, with three registered workers and an inert init task. General mount discovery, production storage integration and generalized exceptional teardown remain open.
+
+The old initramfs VFS profile passed both CPU models with QEMU exit 33, exact 16 file returns, isolated descriptors and restored frames. All eight ordinary production profiles (qemu64 and max, 1/2/4/8 vCPUs each) passed the live serial verdict and were stopped by the host. No persistent probe marker appeared in the ordinary logs. The normal ISO SHA-256 is `e536907206d59a694c47ed63a67d9a2b8374e0573fa538e5259c9ca5d28a0a9d`.
+
+Durable evidence is in the independent Windows QA worktree `target/qa/7e415e2-evidence/` (command results, per-guest serial logs, ISO and media hashes). The tested source archive is retained alongside it.
