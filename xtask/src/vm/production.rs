@@ -97,7 +97,7 @@ pub(crate) fn supervision() -> Result {
             &INPUT,
             true,
             |log| {
-                super::madt_verdict(log, 1)?;
+                super::native_topology_verdict(log, 1)?;
                 supervision_verdict(log, cpu == "max")
             },
         )?;
@@ -194,7 +194,7 @@ fn shell_case(
     cpus: u8,
 ) -> Result {
     boot_case(command, output, id, &COMMANDS, |log| {
-        super::madt_verdict(log, cpus)?;
+        super::native_topology_verdict(log, cpus)?;
         ready_verdict(log, cpu == "max")
     })
 }

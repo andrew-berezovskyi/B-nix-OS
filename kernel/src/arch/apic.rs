@@ -1,13 +1,14 @@
 //! Disposable fixed-vector xAPIC probe. Production AP interrupts stay masked.
+use super::local_apic::{self, VIRTUAL_PAGE};
 use crate::{
     arch,
     boot::mp::Boot,
     memory::paging::{TLB_NEW, TLB_OLD, TLB_PAGE},
 };
-use core::arch::{asm, global_asm, x86_64::__cpuid};
+use core::arch::{asm, global_asm};
 use core::hint::spin_loop;
 use core::ptr::{read_volatile, with_exposed_provenance_mut, write_volatile};
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 
 global_asm!(include_str!("apic_probe.S"));
 pub(crate) const TLB_TEST: bool = super::tlb_shootdown::ENABLED
@@ -26,7 +27,6 @@ pub(crate) const ENABLED: bool = super::ap_native_test::ENABLED
         Some(value) => matches!(value.as_bytes(), [b'1']),
         None => false,
     };
-pub(crate) const VIRTUAL_PAGE: u64 = 0xffff_fd80_0000_0000;
 pub(crate) const VECTOR: u8 = 0xf1;
 pub(crate) const SPURIOUS_VECTOR: u8 = 0xff;
 pub(super) const ELF_TIMER_VECTOR: u8 = 0xf2;
@@ -51,7 +51,6 @@ const ARMED: u8 = 2;
 const DELIVERED: u8 = 3;
 const COMPLETE: u8 = 4;
 const FAILED: u8 = 5;
-static BASE: AtomicU64 = AtomicU64::new(0);
 static STATE: [AtomicU8; u8::MAX as usize] = [const { AtomicU8::new(0) }; u8::MAX as usize];
 
 unsafe extern "C" {
@@ -59,42 +58,13 @@ unsafe extern "C" {
     pub(crate) fn bnix_apic_spurious_gate();
 }
 
-fn read_msr(register: u32) -> u64 {
-    let low: u32;
-    let high: u32;
-    // SAFETY: Executing at CPL0 and the caller checked the register's CPUID feature.
-    unsafe {
-        asm!("rdmsr", in("ecx") register, out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
-    }
-    u64::from(high) << 32 | u64::from(low)
-}
-
 fn local_base(bsp: bool) -> Result<u64, &'static str> {
-    const FEATURES: u32 = (1 << 9) | (1 << 16);
-    const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
-    // SAFETY: Long-mode CPUs expose CPUID leaf 1.
-    if unsafe { __cpuid(1).edx } & FEATURES != FEATURES {
-        return Err("xAPIC or PAT unavailable");
-    }
-    let apic = read_msr(0x1b);
-    let enabled = (1 << 11) | if bsp { 1 << 8 } else { 0 };
-    let physical = apic & ADDRESS;
-    if apic & !ADDRESS != enabled || physical == 0 {
-        return Err("unexpected xAPIC base or processor mode");
-    }
-    // PAT index 3 is PCD=1, PWT=1, PAT=0. Type zero is strong UC.
-    if ((read_msr(0x277) >> 24) & 0xff) != 0 {
-        return Err("PAT slot 3 is not uncacheable");
-    }
-    Ok(physical)
+    local_apic::detect(bsp).map(|hardware| hardware.physical())
 }
 
+// The scoped MMIO VM fixture borrows this exact page temporarily.
 pub(crate) fn bsp_base() -> Result<u64, &'static str> {
     local_base(true)
-}
-
-pub(crate) fn publish_base(physical: u64) {
-    BASE.store(physical, Ordering::Release);
 }
 
 pub(super) struct Lapic;
@@ -177,11 +147,11 @@ pub(super) fn with_bsp_lapic(
     boot: &Boot,
     run: impl FnOnce(&Lapic) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
-    let base = BASE.load(Ordering::Acquire);
+    let base = local_apic::mapped_physical();
     if base == 0 || local_base(true)? != base || !arch::paging::interrupts_disabled() {
         return Err("xAPIC boot mapping or BSP interrupt state unavailable");
     }
-    // SAFETY: Paging checked this mapping before publishing BASE. The BSP is
+    // SAFETY: Paging checked this mapping before publishing the hardware base. The BSP is
     // on the same kernel root and has checked its local xAPIC/PAT state.
     let lapic = unsafe { Lapic::new() };
     if lapic.id() != boot.cpus()[boot.bsp()] {
@@ -311,7 +281,7 @@ fn wait_for_request(state: &AtomicU8) -> bool {
 }
 
 pub(super) fn local_ap(id: u32) -> Result<Lapic, &'static str> {
-    let physical = BASE.load(Ordering::Acquire);
+    let physical = local_apic::mapped_physical();
     if physical == 0 || local_base(false) != Ok(physical) {
         return Err("xAPIC AP physical base or PAT changed");
     }

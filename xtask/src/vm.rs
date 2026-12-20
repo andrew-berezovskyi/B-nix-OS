@@ -953,7 +953,7 @@ pub fn test_smp() -> Result {
             let id = format!("smp-{cpu}-{cpus}vcpu");
             test_case(profile, &iso, &id, cpus, true, 256)?;
             let serial = fs::read_to_string(profile.output().join(format!("{id}.serial.log")))?;
-            madt_verdict(&serial, cpus)?;
+            native_topology_verdict(&serial, cpus)?;
         }
     }
     Ok(())
@@ -970,6 +970,37 @@ pub(super) fn madt_verdict(serial: &str, cpus: u8) -> Result {
     Ok(())
 }
 
+pub(super) fn ap_entry_registry_verdict(serial: &str, cpus: u8) -> Result {
+    let aps = cpus.checked_sub(1).ok_or("invalid CPU count")?;
+    let jobs = u16::from(aps) * 2;
+    let generations = if aps == 0 { 0 } else { 2 };
+    let expected = format!(
+        "BNIX_AP_ENTRY_REGISTRY_OK cpus={cpus} aps={aps} registered={aps} jobs={jobs} generations={generations} retired={jobs} native_owners=1 irq=masked"
+    );
+    let mut markers = serial
+        .lines()
+        .filter(|line| line.starts_with("BNIX_AP_ENTRY_REGISTRY_OK "));
+    if markers.next() != Some(expected.as_str()) || markers.next().is_some() {
+        return Err(format!("missing exact registered AP control evidence {expected:?}").into());
+    }
+    Ok(())
+}
+
+pub(super) fn native_topology_verdict(serial: &str, cpus: u8) -> Result {
+    madt_verdict(serial, cpus)?;
+    ap_entry_registry_verdict(serial, cpus)?;
+    let expected = format!(
+        "BNIX_LAPIC_AUTHORITY cpus={cpus} base=0xfee00000 mapped=1 uc=1 nx=1 supervisor=1 alias=0 madt=1 cpu_agreement={cpus} routes=unchanged"
+    );
+    let mut markers = serial
+        .lines()
+        .filter(|line| line.starts_with("BNIX_LAPIC_AUTHORITY"));
+    if markers.next() != Some(expected.as_str()) || markers.next().is_some() {
+        return Err(format!("missing exact local APIC mapping authority {expected:?}").into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 fn madt_verdict_requires_one_matching_topology() {
@@ -978,6 +1009,21 @@ fn madt_verdict_requires_one_matching_topology() {
     assert!(madt_verdict(evidence, 2).is_err());
     assert!(madt_verdict("BNIX_ACPI_UNAVAILABLE RSDP outside reclaimable ACPI RAM", 4).is_err());
     assert!(madt_verdict(&format!("{evidence}\n{evidence}"), 4).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn native_topology_verdict_requires_unique_agreement_and_ap_retirement() {
+    let madt = "BNIX_ACPI_MADT cpus=4 ioapics=1 lapic=0xfee00000 pic=1 ro=1 nx=1 denied=2 routes=unchanged";
+    let registry = "BNIX_AP_ENTRY_REGISTRY_OK cpus=4 aps=3 registered=3 jobs=6 generations=2 retired=6 native_owners=1 irq=masked";
+    let authority = "BNIX_LAPIC_AUTHORITY cpus=4 base=0xfee00000 mapped=1 uc=1 nx=1 supervisor=1 alias=0 madt=1 cpu_agreement=4 routes=unchanged";
+    let valid = format!("{madt}\n{registry}\n{authority}");
+    assert!(native_topology_verdict(&valid, 4).is_ok());
+    assert!(native_topology_verdict(&valid, 2).is_err());
+    assert!(native_topology_verdict(&format!("{madt}\n{authority}"), 4).is_err());
+    assert!(native_topology_verdict(&valid.replace("retired=6", "retired=5"), 4).is_err());
+    assert!(native_topology_verdict(&valid.replace("alias=0", "alias=1"), 4).is_err());
+    assert!(native_topology_verdict(&format!("{valid}\n{authority}"), 4).is_err());
 }
 
 pub fn test_pci() -> Result {

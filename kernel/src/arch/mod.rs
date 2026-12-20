@@ -20,6 +20,7 @@ pub mod exceptions;
 pub(crate) mod flush_clock;
 #[cfg(feature = "vm-test")]
 mod irq_lock;
+pub(crate) mod local_apic;
 pub(crate) mod mp;
 pub mod paging;
 pub mod serial;

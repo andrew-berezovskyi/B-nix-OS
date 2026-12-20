@@ -25,7 +25,6 @@ pub fn root() -> u64 {
     value & !0xfff
 }
 
-#[cfg(feature = "vm-test")]
 pub(crate) fn strong_uc_pat_slot() -> bool {
     pat_low().is_some_and(|low| low >> 24 == 0)
 }
@@ -35,10 +34,10 @@ pub(crate) fn write_back_pat_slot() -> bool {
     pat_low().is_some_and(|low| low & 0xff == 6)
 }
 
-#[cfg(feature = "vm-test")]
 fn pat_low() -> Option<u32> {
     // SAFETY: Long mode provides leaf 1. PAT CPUID support is required before RDMSR.
-    if unsafe { __cpuid(1).edx } & (1 << 16) == 0 {
+    const MSR_PAT: u32 = (1 << 5) | (1 << 16);
+    if unsafe { __cpuid(1).edx } & MSR_PAT != MSR_PAT {
         return None;
     }
     let low: u32;

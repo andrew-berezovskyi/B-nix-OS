@@ -3,8 +3,9 @@
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "vm-test")]
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
 
 use super::{
     syscall_entry::{self, EntryScratch},
@@ -31,9 +32,10 @@ unsafe impl Sync for CpuEntry {}
 #[unsafe(export_name = "bnix_bsp_entry_scratch")]
 static BSP_ENTRY: CpuEntry = CpuEntry(UnsafeCell::new(EntryScratch::new(0, 0)));
 
-#[cfg(feature = "vm-test")]
 static AP_ENTRY: [CpuEntry; crate::boot::mp::MAX_CPUS] =
     [const { CpuEntry(UnsafeCell::new(EntryScratch::new(0, 0))) }; crate::boot::mp::MAX_CPUS];
+static AP_PREPARED: [AtomicBool; crate::boot::mp::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; crate::boot::mp::MAX_CPUS];
 #[cfg(feature = "vm-test")]
 static AP_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
 #[cfg(feature = "vm-test")]
@@ -139,6 +141,53 @@ fn install_entry(scratch: *mut EntryScratch) {
     write_msr(EFER, read_msr(EFER) | u64::from(SYS_ENABLE));
 }
 
+/// Reserve the ordinary CPU entry scratch during real boot control admission.
+/// This records only a dormant AP owner; native user entry is still BSP-only.
+/// No LSTAR, STAR, FMASK or EFER bit is changed on this path.
+pub(super) fn register_parked_ap(slot: usize, lapic: u32, rsp0: u64, bytes: u64) -> bool {
+    if !super::paging::interrupts_disabled()
+        || super::mp::registered_ap_rsp0(slot, lapic) != Some((rsp0, bytes))
+        || AP_PREPARED[slot].load(Ordering::Acquire)
+    {
+        return false;
+    }
+    let scratch = AP_ENTRY[slot].0.get();
+    let unchanged = [STAR, LSTAR, FMASK, EFER].map(read_msr);
+    // SAFETY: The actual local AP claimed its first control generation under
+    // its registered guarded TSS, with IRQs masked. This disjoint scratch
+    // is stable and no user entry can access it before ordinary admission.
+    unsafe { scratch.write(EntryScratch::new(rsp0, scratch.addr() as u64)) };
+    write_msr(KERNEL_GS_BASE, scratch.addr() as u64);
+    if read_msr(KERNEL_GS_BASE) != scratch.addr() as u64
+        || [STAR, LSTAR, FMASK, EFER].map(read_msr) != unchanged
+    {
+        return false;
+    }
+    AP_PREPARED[slot].store(true, Ordering::Release);
+    true
+}
+
+pub(super) fn parked_ap_entry_valid(slot: usize, lapic: u32, rsp0: u64, bytes: u64) -> bool {
+    if !super::paging::interrupts_disabled()
+        || super::mp::registered_ap_rsp0(slot, lapic) != Some((rsp0, bytes))
+        || !AP_PREPARED[slot].load(Ordering::Acquire)
+    {
+        return false;
+    }
+    let scratch = AP_ENTRY[slot].0.get();
+    // SAFETY: The verified local owner alone initialized its immutable scratch.
+    // A parked AP observes this only with IRQs masked outside every user slice.
+    let matches = unsafe { (&*scratch).parked_matches(rsp0, scratch.addr() as u64) };
+    matches && read_msr(KERNEL_GS_BASE) == scratch.addr() as u64
+}
+
+pub(super) fn parked_ap_entries() -> usize {
+    AP_PREPARED
+        .iter()
+        .filter(|entry| entry.load(Ordering::Acquire))
+        .count()
+}
+
 /// Resolve only a currently admitted registered AP. No other AP receives
 /// ordinary native context authority even in this disposable profile.
 #[cfg(feature = "vm-test")]
@@ -164,7 +213,7 @@ pub(super) fn with_ap_entry<T>(
 ) -> Result<T, &'static str> {
     if !super::ap_native_test::ENABLED
         || !super::paging::interrupts_disabled()
-        || super::mp::registered_ap_rsp0(slot, lapic) != Some((rsp0, bytes))
+        || !parked_ap_entry_valid(slot, lapic, rsp0, bytes)
         || !rsp0.is_multiple_of(16)
         || AP_SLOT
             .compare_exchange(
@@ -179,9 +228,8 @@ pub(super) fn with_ap_entry<T>(
     }
     let scratch = AP_ENTRY[slot].0.get();
     let saved = [KERNEL_GS_BASE, STAR, LSTAR, FMASK, EFER].map(read_msr);
-    // SAFETY: This profile selects a single AP, and only its local dispatcher
-    // may initialize this disjoint supervisor scratch. No user entry exists yet.
-    unsafe { scratch.write(EntryScratch::new(rsp0, scratch.addr() as u64)) };
+    // The real boot control queue already initialized and verified this
+    // CPU-owned scratch. Only this scoped VM owner may now enable user entry.
     install_entry(scratch);
     AP_LAPIC.store(lapic, Ordering::Relaxed);
     AP_TOP.store(rsp0, Ordering::Relaxed);

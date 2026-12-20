@@ -203,15 +203,7 @@ impl Tables {
             return Err(Error::InvalidBootMapping);
         }
 
-        #[cfg(feature = "vm-test")]
-        if arch::apic::ENABLED {
-            let physical = arch::apic::bsp_base().map_err(Error::Control)?;
-            let aperture = info
-                .mmio_page(physical, tables.physical_limit)
-                .ok_or(Error::InvalidBootMapping)?;
-            tables.map_uc_mmio_page(arch::apic::VIRTUAL_PAGE, aperture, frames)?;
-            arch::apic::publish_base(physical);
-        }
+        tables.install_local_apic(info, frames)?;
 
         #[cfg(feature = "vm-test")]
         if display::ENABLED {
@@ -364,7 +356,62 @@ impl Tables {
         self.map_boot_leaf(page, physical, permissions.leaf(physical)?, frames)
     }
 
-    #[cfg(feature = "vm-test")]
+    /// Install only an independently hardware-identified classic xAPIC page.
+    /// Unsupported mode, PAT, or excluded memory keeps the ordinary parked
+    /// PIC policy; an explicit APIC VM profile still requires its mapping.
+    fn install_local_apic(
+        &self,
+        info: &boot::Info,
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<(), Error> {
+        #[cfg(feature = "vm-test")]
+        let required = arch::apic::ENABLED;
+        #[cfg(not(feature = "vm-test"))]
+        let required = false;
+        #[cfg(feature = "vm-test")]
+        if platform_mmio::PROBE {
+            if required {
+                return Err(Error::Control(
+                    "scoped and permanent xAPIC mapping profiles conflict",
+                ));
+            }
+            // This isolated VM proves the same hardware page's temporary
+            // mapping lifetime. A permanent alias would invalidate its test.
+            return Ok(());
+        }
+        let candidate = (|| {
+            let hardware = arch::local_apic::detect(true)?;
+            let physical = hardware.physical();
+            let aperture = info
+                .mmio_page(physical, self.physical_limit)
+                .ok_or("xAPIC page excluded by boot memory authority")?;
+            let direct = self
+                .direct(physical)
+                .map_err(|_| "xAPIC direct alias address invalid")?;
+            if direct == arch::local_apic::VIRTUAL_PAGE
+                || self.lookup(direct) != Err(Error::NotMapped)
+                || self.lookup(arch::local_apic::VIRTUAL_PAGE) != Err(Error::NotMapped)
+            {
+                return Err("xAPIC mapping would alias existing boot mapping");
+            }
+            Ok((hardware, aperture))
+        })();
+        let (hardware, aperture) = match candidate {
+            Ok(candidate) => candidate,
+            Err(reason) if required => return Err(Error::Control(reason)),
+            Err(reason) => {
+                arch::serial::line(format_args!("BNIX_LAPIC_MAPPING_UNAVAILABLE {reason}"));
+                return Ok(());
+            }
+        };
+        self.map_uc_mmio_page(arch::local_apic::VIRTUAL_PAGE, aperture, frames)?;
+        // SAFETY: The exact hardware-selected physical page passed boot MMIO
+        // exclusion, allocation-independent alias checks, PTE readback and
+        // PAT validation. It remains permanently shared in all kernel roots.
+        unsafe { arch::local_apic::publish_mapping(hardware, self.root) };
+        Ok(())
+    }
+
     fn map_uc_mmio_page(
         &self,
         page: u64,
@@ -372,14 +419,22 @@ impl Tables {
         frames: &mut FrameAllocator<'_>,
     ) -> Result<(), Error> {
         const PWT_PCD: u64 = (1 << 3) | (1 << 4);
-        const PAT: u64 = 1 << 7;
         let physical = aperture.physical();
         if self.lookup(self.direct(physical)?) != Err(Error::NotMapped) {
             return Err(Error::InvalidBootMapping);
         }
         let leaf = RW.leaf(physical)? | PWT_PCD;
         self.map_boot_leaf(page, physical, leaf, frames)?;
-        if self.lookup(page)?.1 & (ADDRESS | PRESENT | WRITABLE | USER | NX | PAT | PWT_PCD) != leaf
+        self.verify_uc_mmio_page(page, physical)
+    }
+
+    fn verify_uc_mmio_page(&self, page: u64, physical: u64) -> Result<(), Error> {
+        const PWT_PCD: u64 = (1 << 3) | (1 << 4);
+        const PAT: u64 = 1 << 7;
+        let leaf = RW.leaf(physical)? | PWT_PCD;
+        if self.lookup(self.direct(physical)?) != Err(Error::NotMapped)
+            || self.lookup(page)?.1 & (ADDRESS | PRESENT | WRITABLE | USER | NX | PAT | PWT_PCD)
+                != leaf
         {
             return Err(Error::InvalidBootMapping);
         }

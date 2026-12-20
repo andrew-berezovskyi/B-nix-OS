@@ -61,6 +61,16 @@ cp kernel/src/arch/mp/registry.rs "$scheduler_dir/cpu_registry.rs"
 printf 'mod cpu_registry;\n' > "$scheduler_dir/cpu_registry_harness.rs"
 rustc --edition 2024 --test -D warnings "$scheduler_dir/cpu_registry_harness.rs" -o "$scheduler_dir/cpu-registry-tests"
 "$scheduler_dir/cpu-registry-tests"
+cp kernel/src/arch/mp/control.rs "$scheduler_dir/ap_control.rs"
+printf 'mod ap_control;\n' > "$scheduler_dir/ap_control_harness.rs"
+rustc --edition 2024 --test -D warnings "$scheduler_dir/ap_control_harness.rs" -o "$scheduler_dir/ap-control-tests"
+"$scheduler_dir/ap-control-tests"
+clippy-driver --edition 2024 --test -D warnings "$scheduler_dir/ap_control_harness.rs" -o "$scheduler_dir/ap-control-linted"
+cp kernel/src/arch/local_apic/policy.rs "$scheduler_dir/apic_policy.rs"
+printf 'mod apic_policy;\n' > "$scheduler_dir/apic_policy_harness.rs"
+rustc --edition 2024 --test -D warnings "$scheduler_dir/apic_policy_harness.rs" -o "$scheduler_dir/apic-policy-tests"
+"$scheduler_dir/apic-policy-tests"
+clippy-driver --edition 2024 --test -D warnings "$scheduler_dir/apic_policy_harness.rs" -o "$scheduler_dir/apic-policy-linted"
 bash tools/qa/compare-images.test.sh
 bash tools/qa/portable-boundaries.sh . .
 python3 -m unittest discover -s tools/qa -p test_boot_summary.py

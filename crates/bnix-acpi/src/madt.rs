@@ -1,5 +1,7 @@
 use crate::{Error, Table, read_u32, read_u64};
 
+pub mod routing;
+
 pub const MAX_MADT_RECORDS: usize = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
