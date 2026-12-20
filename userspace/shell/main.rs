@@ -111,6 +111,12 @@ fn interactive() -> u32 {
 }
 
 fn execute(line: &[u8]) -> Result<LineResult, WriteError> {
+    #[cfg(feature = "supervision-probe")]
+    if line == b"fault-probe" {
+        // SAFETY: This opt-in fixture intentionally faults in CPL3 so the
+        // normal init supervisor must reap it and start a fresh process.
+        unsafe { core::arch::asm!("ud2", options(noreturn)) };
+    }
     let status = match parse(line) {
         Ok(Command::Empty) => 0,
         Ok(Command::Help) => {

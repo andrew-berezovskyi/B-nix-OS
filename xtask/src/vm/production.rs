@@ -48,6 +48,63 @@ pub(crate) fn smoke() -> Result {
     Ok(())
 }
 
+/// Run the ordinary kernel and init against a private shell ELF that can
+/// produce an attributable hardware user fault on a controlled request.
+pub(crate) fn supervision() -> Result {
+    image(Profile::Normal)?;
+    let normal = Profile::Normal.output();
+    let output = std::path::PathBuf::from("target/bnix/supervision");
+    fs::create_dir_all(&output)?;
+    let target = output.join("cargo");
+    let workspace = std::env::current_dir()?;
+    let remap = format!("--remap-path-prefix={}=/bnix", workspace.display());
+    let rustflags = format!("target.{}.rustflags=[{remap:?}]", super::TARGET);
+    super::run(
+        std::process::Command::new("cargo")
+            .args([
+                "--config",
+                &rustflags,
+                "build",
+                "--locked",
+                "--release",
+                "-p",
+                "bnix-shell",
+                "--features",
+                "supervision-probe",
+                "--target",
+                super::TARGET,
+                "--target-dir",
+            ])
+            .arg(&target),
+    )?;
+    let init = fs::read(
+        normal
+            .join("cargo")
+            .join(super::TARGET)
+            .join("release/bnix-init"),
+    )?;
+    let shell = fs::read(target.join(super::TARGET).join("release/bnix-shell"))?;
+    let archive = initramfs::pack(&[(b"bin/shell", &shell), (b"sbin/init", &init)])?;
+    let iso = image_with_archive(&normal.join("iso/boot/bnix-kernel"), &output, &archive)?;
+    const INPUT: [(&str, &[u8]); 2] = [(BLOCKED, b"fault-probe\r"), (BLOCKED, b"exit 23\r")];
+    for cpu in ["qemu64", "max"] {
+        let id = format!("supervision-{cpu}");
+        let vars = copy_vars(&output, &id)?;
+        boot_case_with_fault(
+            qemu(&iso, &vars, 256, 1, true, cpu),
+            &output,
+            &id,
+            &INPUT,
+            true,
+            |log| {
+                super::madt_verdict(log, 1)?;
+                supervision_verdict(log, cpu == "max")
+            },
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn disk_smoke(disk: &Path, output: &Path) -> Result {
     if !fs::symlink_metadata(disk)?.is_file() {
         return Err("UEFI disk smoke requires a regular raw image file".into());
@@ -143,10 +200,21 @@ fn shell_case(
 }
 
 fn boot_case(
+    command: std::process::Command,
+    output: &Path,
+    id: &str,
+    commands: &[(&str, &[u8])],
+    verdict: impl FnOnce(&str) -> Result,
+) -> Result {
+    boot_case_with_fault(command, output, id, commands, false, verdict)
+}
+
+fn boot_case_with_fault(
     mut command: std::process::Command,
     output: &Path,
     id: &str,
     commands: &[(&str, &[u8])],
+    allow_user_fault: bool,
     verdict: impl FnOnce(&str) -> Result,
 ) -> Result {
     let serial_path = output.join(format!("{id}.serial.log"));
@@ -164,10 +232,11 @@ fn boot_case(
             .take()
             .ok_or("missing production serial input")?;
         let mut sent = 0;
+        let mut next_line = 0;
         loop {
             let bytes = fs::read(&serial_path)?;
             let log = String::from_utf8_lossy(&bytes);
-            if log.contains("BNIX_PANIC") || log.contains("BNIX_EXCEPTION ") {
+            if log.contains("BNIX_PANIC") || unexpected_exception(&log, allow_user_fault) {
                 return Err("fatal diagnostic during production boot".into());
             }
             if let Some(status) = guest.try_wait()? {
@@ -176,10 +245,16 @@ fn boot_case(
                 );
             }
             if let Some((required, command)) = commands.get(sent) {
-                if log.lines().any(|line| line == *required) {
+                if let Some((number, _)) = log
+                    .lines()
+                    .enumerate()
+                    .skip(next_line)
+                    .find(|(_, line)| *line == *required)
+                {
                     input.write_all(command)?;
                     input.flush()?;
                     sent += 1;
+                    next_line = number + 1;
                 }
             }
             if log.lines().any(|line| line == READY) {
@@ -206,6 +281,77 @@ fn boot_case(
     result.map_err(|error: Box<dyn std::error::Error>| {
         format!("{id}: {error}; see {}", serial_path.display()).into()
     })
+}
+
+fn user_invalid_opcode(line: &str) -> bool {
+    line.starts_with("BNIX_EXCEPTION vector=6 error=0x0 ")
+        && line.contains(" cs=0x23 ")
+        && line.contains(" df_ist=false ")
+}
+
+fn unexpected_exception(log: &str, allow_user_fault: bool) -> bool {
+    if !allow_user_fault {
+        return log.contains("BNIX_EXCEPTION ");
+    }
+    // Do not interpret an incomplete UART line as a complete fault record.
+    let mut faults = log
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n') && line.starts_with("BNIX_EXCEPTION "));
+    match faults.next() {
+        None => false,
+        Some(line) => !user_invalid_opcode(line) || faults.next().is_some(),
+    }
+}
+
+fn supervision_verdict(log: &str, expect_smap: bool) -> Result {
+    let lines: Vec<_> = log.lines().collect();
+    if unexpected_exception(log, true)
+        || lines
+            .iter()
+            .filter(|line| user_invalid_opcode(line))
+            .count()
+            != 1
+        || lines.iter().filter(|&&line| line == BLOCKED).count() != 2
+        || lines.iter().filter(|&&line| line == IPC_DELIVERED).count() != 2
+        || (expect_smap && !lines.contains(&"BNIX_USER_PROTECTIONS smep=1 smap=1"))
+    {
+        return Err("incorrect fault attribution or repeated session readiness".into());
+    }
+    let mut remaining = lines.iter().copied();
+    let first_block = lines.iter().position(|&line| line == BLOCKED);
+    let fault = lines.iter().position(|line| user_invalid_opcode(line));
+    let restart = lines
+        .iter()
+        .position(|&line| line == "init: native child fault reaped; restarting");
+    if !matches!((first_block, fault, restart), (Some(block), Some(fault), Some(restart)) if block < fault && fault < restart)
+    {
+        return Err("user fault was not between original readiness and restart".into());
+    }
+    for expected in [
+        IPC_DELIVERED,
+        BLOCKED,
+        "init: native child fault reaped; restarting",
+        IPC_DELIVERED,
+        BLOCKED,
+        "init: native child reaped status=23",
+        "BNIX_BOOT_LIFECYCLE spawned=2 reaped=2",
+        "BNIX_BOOT_WAIT parked=2",
+        "BNIX_INIT_READY abi=1 exit=0 frames=restored",
+        READY,
+    ] {
+        if !remaining.any(|line| line == expected) {
+            return Err(format!("missing ordered supervision diagnostic {expected:?}").into());
+        }
+    }
+    if !lines.iter().any(|line| {
+        line.starts_with("BNIX_BOOT_SCHEDULER tasks=3 ") && line.ends_with("frames=restored")
+    }) || !lines
+        .iter()
+        .any(|line| line.starts_with("BNIX_BOOT_CONSOLE reads=20 bytes=20 idle_ticks="))
+    {
+        return Err("supervision did not conserve process frames or UART input".into());
+    }
+    Ok(())
 }
 
 fn sdk_verdict(log: &str, expect_smap: bool, example: SdkExample) -> Result {
@@ -300,6 +446,16 @@ fn ready_verdict(log: &str, expect_smap: bool) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supervision_requires_exact_user_fault_and_fresh_session() {
+        let log = "BNIX_USER_PROTECTIONS smep=1 smap=1\nBNIX_BOOT_IPC delivered=1 bytes=13\nBNIX_BOOT_SESSION_READY console=blocked\nBNIX_EXCEPTION vector=6 error=0x0 rip=0x400000 cs=0x23 frame=0x123 df_ist=false cr2=0x0\ninit: native child fault reaped; restarting\nBNIX_BOOT_IPC delivered=1 bytes=13\nBNIX_BOOT_SESSION_READY console=blocked\ninit: native child reaped status=23\nBNIX_BOOT_LIFECYCLE spawned=2 reaped=2\nBNIX_BOOT_WAIT parked=2\nBNIX_BOOT_CONSOLE reads=20 bytes=20 idle_ticks=5\nBNIX_BOOT_SCHEDULER tasks=3 preemptions=1 frames=restored\nBNIX_INIT_READY abi=1 exit=0 frames=restored\nBNIX_BOOT_OK\n";
+        assert!(supervision_verdict(log, true).is_ok());
+        assert!(unexpected_exception(log, false));
+        assert!(supervision_verdict(&log.replace("cs=0x23", "cs=0x08"), true).is_err());
+        assert!(supervision_verdict(&log.replace("reaped=2", "reaped=1"), true).is_err());
+        assert!(supervision_verdict(&log.replacen(BLOCKED, "missing", 1), true).is_err());
+    }
 
     #[test]
     fn sdk_ready_requires_example_output_and_native_frame_recovery() {

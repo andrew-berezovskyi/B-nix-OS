@@ -37,6 +37,7 @@ impl Console {
 
     pub(super) fn grant(&mut self, pid: Pid) {
         assert!(self.owner.replace(pid).is_none());
+        self.ready_reported = false;
     }
 
     pub(super) fn park(&mut self, pid: Pid, read: ConsoleRead) {

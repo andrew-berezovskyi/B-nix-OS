@@ -53,18 +53,43 @@ fn supervise() {
     if read_console_byte() != Err(ProcessError::Kernel(-13)) {
         exit(9);
     }
-    let Ok(child) = spawn(b"/bin/shell", &[b"--interactive"]) else {
-        exit(5);
-    };
-    if send_message(child, b"console-ready").is_err() {
-        exit(10);
+    // Reap an attributable fault before granting fresh process, mailbox and
+    // console ownership. The restart budget contains repeated failure.
+    for attempt in 0..2 {
+        let Ok(child) = spawn(b"/bin/shell", &[b"--interactive"]) else {
+            exit(5);
+        };
+        if send_message(child, b"console-ready").is_err() {
+            exit(10);
+        }
+        let Ok(status) = wait(child) else {
+            exit(6);
+        };
+        if wait(child) != Err(ProcessError::Kernel(-10)) {
+            exit(6);
+        }
+        match status {
+            ChildStatus::Exited(status) => {
+                report_exit(status);
+                return;
+            }
+            ChildStatus::Fault { .. } | ChildStatus::InvalidReturn if attempt == 0 => {
+                if write_console(b"init: native child fault reaped; restarting\n").is_err() {
+                    exit(7);
+                }
+            }
+            ChildStatus::Fault { .. } | ChildStatus::InvalidReturn => {
+                let _ =
+                    write_console(b"init: native child fault reaped; restart budget exhausted\n");
+                exit(6);
+            }
+        }
     }
-    let Ok(ChildStatus::Exited(status)) = wait(child) else {
-        exit(6);
-    };
-    if wait(child) != Err(ProcessError::Kernel(-10)) {
-        exit(6);
-    }
+    unreachable!();
+}
+
+#[cfg(feature = "supervisor")]
+fn report_exit(status: u32) {
     let mut decimal = [0u8; 10];
     let mut first = decimal.len();
     let mut remainder = status;
