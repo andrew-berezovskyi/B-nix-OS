@@ -250,6 +250,8 @@ jobs:
           BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-rmdir-reopen-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
           BNIX_STORAGE_WRITE_SERVICE_PROFILE=q35-rootfs-native-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-write-service -- -D warnings
           BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-native-reopen-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
+          BNIX_STORAGE_WRITE_SERVICE_PROFILE=q35-rootfs-nested-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-write-service -- -D warnings
+          BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-nested-reopen-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
       - name: Verify ordinary storage ownership and native file access
         run: |
           set -o pipefail
@@ -263,6 +265,7 @@ jobs:
           cargo xtask test --suite storage-rmdir-service | tee target/bnix/storage-native-rmdir.result.txt
           cargo xtask test --suite storage-native-service | tee target/bnix/storage-native-multi.result.txt
           cargo xtask test --suite storage-native-restarts | tee target/bnix/storage-native-restarts.result.txt
+          cargo xtask test --suite storage-nested-service | tee target/bnix/storage-native-nested.result.txt
       - name: Upload ordinary storage evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -319,6 +322,11 @@ jobs:
             target/bnix/storage-native-restarts/commit/bnix.iso
             target/bnix/storage-native-restarts/reopen/bnix.iso
             target/bnix/storage-native-restarts.result.txt
+            target/bnix/storage-native-nested/*.log
+            target/bnix/storage-native-nested/*.result.txt
+            target/bnix/storage-native-nested/commit/bnix.iso
+            target/bnix/storage-native-nested/reopen/bnix.iso
+            target/bnix/storage-native-nested.result.txt
 
   large-storage:
     runs-on: ubuntu-24.04
