@@ -1,6 +1,6 @@
 //! BSP-only capability for the supervised interactive shell's COM1 receive path.
 
-use super::{Error, Pid, Processes};
+use super::{Error, Pid, Processes, Wake};
 use crate::{
     arch::serial,
     process::{BAD_ADDRESS, ConsoleRead, READ_LIMIT},
@@ -9,7 +9,7 @@ use crate::{
 #[derive(Default)]
 pub(super) struct Console {
     owner: Option<Pid>,
-    pending: Option<(Pid, ConsoleRead)>,
+    pending: Option<(Wake, ConsoleRead)>,
     ready_reported: bool,
     ipc_delivered: bool,
     reads: u64,
@@ -40,9 +40,9 @@ impl Console {
         self.ready_reported = false;
     }
 
-    pub(super) fn park(&mut self, pid: Pid, read: ConsoleRead) {
-        assert!(self.may_read(pid));
-        assert!(self.pending.replace((pid, read)).is_none());
+    pub(super) fn park(&mut self, grant: Wake, read: ConsoleRead) {
+        assert!(self.may_read(grant.thread()));
+        assert!(self.pending.replace((grant, read)).is_none());
         if !self.ready_reported {
             self.ready_reported = true;
             serial::line(format_args!("\nBNIX_BOOT_SESSION_READY console=blocked"));
@@ -75,11 +75,13 @@ impl<const N: usize> Processes<'_, N> {
         if !self.console.waiting() || !serial::input_ready() {
             return;
         }
-        let pid = self.console.pending.as_ref().unwrap().0;
-        // Check the blocked owner and generation capacity before consuming
-        // pending input. No other scheduler mutation can intervene on BSP.
-        self.validate_wake(pid);
-        let (pid, read) = self.console.pending.take().unwrap();
+        let grant = self.console.pending.as_ref().unwrap().0;
+        assert!(self.console.may_read(grant.thread()));
+        // Check the exact pending generation before consuming input. No
+        // other scheduler mutation can intervene on BSP.
+        self.validate_wake(&grant);
+        let (grant, read) = self.console.pending.take().unwrap();
+        let pid = grant.thread();
         let index = self
             .index(pid)
             .expect("blocked console reader owns a live process");
@@ -89,7 +91,7 @@ impl<const N: usize> Processes<'_, N> {
                 let mut bytes = [0; READ_LIMIT];
                 let count = serial::read_available(&mut bytes[..read.len]);
                 if count == 0 {
-                    self.console.pending = Some((pid, read));
+                    self.console.pending = Some((grant, read));
                     return;
                 }
                 // The suspended root cannot change between this owner-only
@@ -105,6 +107,6 @@ impl<const N: usize> Processes<'_, N> {
             Err(error) => panic!("console receive destination: {error:?}"),
         };
         self.set_parked_result(pid, result);
-        self.wake(pid);
+        self.wake(&grant);
     }
 }

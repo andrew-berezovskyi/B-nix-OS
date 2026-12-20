@@ -7,7 +7,7 @@ use bnix_lifecycle::{
 use super::*;
 use crate::process::{
     Blocking, native_files,
-    scheduler::ownership::{Disposition, Owners, Run},
+    scheduler::ownership::{Disposition, Error as OwnershipError, Owners, Run, Wake},
     wait_queue::{Condition, Event as WaitEvent, WaitQueue},
 };
 
@@ -37,7 +37,7 @@ pub(in crate::process) struct Processes<'kernel, const N: usize> {
     live: [Option<Live<'kernel>>; N],
     identities: ProcessTable<N>,
     owners: Owners<N, 1, N>,
-    waiting: WaitQueue<N>,
+    waiting: WaitQueue<N, Wake>,
     #[cfg(not(feature = "vm-test"))]
     console: console::Console,
     mailbox: Option<ipc::Mailbox>,
@@ -142,16 +142,39 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             .expect("exact native dispatch grant");
     }
 
-    fn validate_wake(&self, id: Pid) {
+    fn park(&mut self, run: &Run) -> Wake {
         self.owners
-            .validate_wake(id, BSP_QUEUE)
-            .expect("blocked native process can wake");
+            .park(BSP_QUEUE, run)
+            .expect("exact native park grant")
     }
 
-    fn wake(&mut self, id: Pid) {
+    fn validate_wake(&self, grant: &Wake) {
         self.owners
-            .wake(id, BSP_QUEUE)
-            .expect("exact blocked native owner");
+            .validate_wake(BSP_QUEUE, grant)
+            .expect("exact blocked native process can wake")
+    }
+
+    fn wake(&mut self, grant: &Wake) {
+        self.owners
+            .wake(BSP_QUEUE, grant)
+            .expect("exact blocked native owner")
+    }
+
+    #[cfg(feature = "vm-test")]
+    pub(in crate::process) fn pending_wait_grant(&self, id: Pid) -> Option<Wake> {
+        self.waiting.key_for(id)
+    }
+
+    /// A disposable actual wait fixture replays a previously consumed grant
+    /// against the same process's newer block. Both owner checks must reject.
+    #[cfg(feature = "vm-test")]
+    pub(in crate::process) fn replay_wait_grant(
+        &mut self,
+        grant: &Wake,
+    ) -> (Result<(), OwnershipError>, Result<(), OwnershipError>) {
+        let preflight = self.owners.validate_wake(BSP_QUEUE, grant);
+        let attempt = self.owners.wake(BSP_QUEUE, grant);
+        (preflight, attempt)
     }
 
     pub(in crate::process) fn space(&self, id: Pid) -> Option<&AddressSpace<'kernel>> {
@@ -259,8 +282,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             #[cfg(not(feature = "vm-test"))]
             Ok(Slice::Blocked(Blocking::Read(request))) => {
                 assert!(self.console.may_read(id) && !self.console.waiting());
-                self.finish(&run, Disposition::Blocked);
-                self.console.park(id, request);
+                let grant = self.park(&run);
+                self.console.park(grant, request);
                 Ok(Event::ConsoleParked(id))
             }
             Ok(Slice::Blocked(Blocking::Spawn(path))) => {
@@ -402,12 +425,14 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 // The lifecycle check and wait registration run under the
                 // same IRQ-masked owner, so a child cannot exit between them.
                 self.waiting
-                    .block(parent, Condition::Event(WaitEvent::ChildExited(child)))
+                    .validate_block(parent)
                     .expect("one wait per live process");
-                if let Err(error) = self.owners.finish(BSP_QUEUE, run, Disposition::Blocked) {
-                    assert!(self.waiting.cancel(parent));
-                    panic!("native wait lost its dispatch owner: {error:?}");
-                }
+                let grant = self.park(run);
+                // The same owner is exclusive between preflight and record;
+                // no condition change can intervene while parking the Run.
+                self.waiting
+                    .block(grant, Condition::Event(WaitEvent::ChildExited(child)))
+                    .expect("preflight reserved the exact wait membership");
                 return Event::WaitParked(parent, child);
             }
             Err(LifecycleError::NotChild | LifecycleError::Missing) => WAIT_NO_CHILD,
@@ -419,16 +444,19 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     }
 
     fn wake_parent(&mut self, child: Pid, parent: Pid) {
-        let Some(waiter) = self
+        let Some(grant) = self
             .waiting
-            .notify_with(WaitEvent::ChildExited(child), |id| {
-                self.owners.wake(id, BSP_QUEUE)
+            .notify_with(WaitEvent::ChildExited(child), |grant| {
+                if grant.thread() != parent {
+                    return Err(OwnershipError::NotOwner);
+                }
+                self.owners.wake(BSP_QUEUE, &grant)
             })
             .expect("ready slot for blocked parent")
         else {
             return;
         };
-        assert_eq!(waiter, parent);
+        let parent = grant.thread();
         let status = self
             .reap(parent, child)
             .expect("wake carries an authorized child")
