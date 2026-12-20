@@ -2,7 +2,7 @@
 
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use super::{AddressSpace, FrameAllocator, Outcome, paging, user};
@@ -11,8 +11,10 @@ use crate::process::ap_native_scheduler::{self, DeferredSlice, DeferredWrite};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Job {
     generation: u64,
-    pub(super) slot: usize,
-    pub(super) root: u64,
+    slot: usize,
+    lapic: u32,
+    kernel_root: u64,
+    root: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +92,8 @@ struct Task<'kernel> {
 pub(super) struct Slot {
     state: AtomicU64,
     target: AtomicUsize,
+    lapic: AtomicU32,
+    kernel_root: AtomicU64,
     root: AtomicU64,
     task: UnsafeCell<Option<Task<'static>>>,
 }
@@ -144,6 +148,8 @@ impl Slot {
         Self {
             state: AtomicU64::new(0),
             target: AtomicUsize::new(usize::MAX),
+            lapic: AtomicU32::new(u32::MAX),
+            kernel_root: AtomicU64::new(0),
             root: AtomicU64::new(0),
             task: UnsafeCell::new(None),
         }
@@ -151,6 +157,8 @@ impl Slot {
 
     fn identity_matches(&self, job: Job) -> bool {
         self.target.load(Ordering::Acquire) == job.slot
+            && self.lapic.load(Ordering::Acquire) == job.lapic
+            && self.kernel_root.load(Ordering::Acquire) == job.kernel_root
             && self.root.load(Ordering::Acquire) == job.root
     }
 
@@ -174,8 +182,10 @@ impl Slot {
         })
     }
 
-    fn bsp_owned() -> bool {
-        super::mp::native_bsp_slot().is_some() && paging::interrupts_disabled()
+    fn bsp_owned(kernel_root: u64) -> bool {
+        super::mp::native_bsp_slot().is_some()
+            && paging::interrupts_disabled()
+            && paging::root() == kernel_root
     }
 
     /// Own the task values in the static slot for this synchronous BSP scope.
@@ -183,11 +193,13 @@ impl Slot {
     pub(super) fn with_owned(
         &self,
         target: usize,
+        lapic: u32,
         space: AddressSpace<'_>,
         continuation: user::UserContinuation,
         run: impl FnOnce(Job),
     ) {
-        assert!(Self::bsp_owned());
+        let kernel_root = paging::root();
+        assert!(Self::bsp_owned(kernel_root));
         let old = self.state.load(Ordering::Acquire);
         assert_eq!(old & PHASE_MASK, Phase::Vacant as u64);
         let generation = (old >> PHASE_BITS)
@@ -209,6 +221,7 @@ impl Slot {
             released: false,
         };
         let root = space.root();
+        assert_ne!(root, kernel_root);
         let task = exclusive.task();
         assert!(task.is_none());
         // SAFETY: AddressSpace contains a reference to the caller's kernel
@@ -227,10 +240,14 @@ impl Slot {
             terminal: None,
         });
         self.target.store(target, Ordering::Relaxed);
+        self.lapic.store(lapic, Ordering::Relaxed);
+        self.kernel_root.store(kernel_root, Ordering::Relaxed);
         self.root.store(root, Ordering::Relaxed);
         let job = Job {
             generation,
             slot: target,
+            lapic,
+            kernel_root,
             root,
         };
         exclusive.release(Phase::ReadyFirst);
@@ -241,11 +258,13 @@ impl Slot {
         );
     }
 
-    pub(super) fn current_job(&self, target: usize) -> Option<Job> {
+    pub(super) fn current_job(&self, target: usize, lapic: u32, kernel_root: u64) -> Option<Job> {
         let observed = self.state.load(Ordering::Acquire);
         let job = Job {
             generation: observed >> PHASE_BITS,
             slot: target,
+            lapic,
+            kernel_root,
             root: self.root.load(Ordering::Acquire),
         };
         if self.identity_matches(job) && observed == stamp(job.generation, Phase::ReadyFirst) {
@@ -259,13 +278,16 @@ impl Slot {
         &self,
         job: Job,
         generation: u8,
-        root: u64,
         dispatch: impl FnOnce(
             &AddressSpace<'_>,
             &mut user::UserContinuation,
         ) -> Result<DeferredSlice, &'static str>,
     ) -> Result<(), &'static str> {
-        if !paging::interrupts_disabled() || paging::root() != root || job.root == root {
+        if !super::mp::registered_ap(job.slot, job.lapic)
+            || !paging::interrupts_disabled()
+            || paging::root() != job.kernel_root
+            || job.root == job.kernel_root
+        {
             return Err("deferred AP kernel owner invalid");
         }
         // Cancelled work only performs a real AP control acknowledgement;
@@ -294,7 +316,7 @@ impl Slot {
         assert!(task.pending.is_none() && task.terminal.is_none());
         let outcome =
             dispatch(&task.space, &mut task.continuation).expect("deferred AP dispatch failed");
-        assert!(paging::interrupts_disabled() && paging::root() == root);
+        assert!(paging::interrupts_disabled() && paging::root() == job.kernel_root);
         let next = match (generation, outcome) {
             (1, DeferredSlice::Parked(request)) => {
                 let (ip, sp) = task.continuation.ip_sp();
@@ -314,7 +336,7 @@ impl Slot {
 
     /// The caller first observes the exact hardware wake acknowledgement.
     pub(super) fn parked_token(&self, job: Job) -> RequestToken {
-        assert!(Self::bsp_owned() && self.identity_matches(job));
+        assert!(Self::bsp_owned(job.kernel_root) && self.identity_matches(job));
         assert_eq!(
             self.state.load(Ordering::Acquire),
             stamp(job.generation, Phase::Parked)
@@ -326,7 +348,7 @@ impl Slot {
     }
 
     fn claim_request(&self, token: RequestToken, next: Phase) -> Option<Exclusive<'_>> {
-        if !Self::bsp_owned() || token.epoch != REQUEST_EPOCH {
+        if !Self::bsp_owned(token.job.kernel_root) || token.epoch != REQUEST_EPOCH {
             return None;
         }
         self.claim(token.job, Phase::Parked, next)
@@ -335,7 +357,6 @@ impl Slot {
     pub(super) fn service(
         &self,
         token: RequestToken,
-        kernel_root: u64,
         expected_handle: u64,
         expected_null: bool,
         expected_count: u64,
@@ -349,8 +370,12 @@ impl Slot {
         assert_eq!(request.handle, expected_handle);
         assert_eq!(request.address == 0, expected_null);
         assert_eq!(request.count, expected_count);
-        let result = ap_native_scheduler::execute_deferred_write(&task.space, kernel_root, request)
-            .expect("BSP deferred service failed");
+        let result = ap_native_scheduler::execute_deferred_write(
+            &task.space,
+            token.job.kernel_root,
+            request,
+        )
+        .expect("BSP deferred service failed");
         task.continuation.set_syscall_result(result);
         exclusive.release(Phase::ReadyResume);
         Some(result)
@@ -374,7 +399,7 @@ impl Slot {
     /// The caller has observed the terminal hardware acknowledgement. Only the
     /// BSP owns the allocator. Retire takes the whole task, then frees its root.
     pub(super) fn retire(&self, job: Job, frames: &mut FrameAllocator<'_>) -> Terminal {
-        assert!(Self::bsp_owned());
+        assert!(Self::bsp_owned(job.kernel_root));
         let mut exclusive = self
             .claim(job, Phase::Terminal, Phase::RetiringBsp)
             .expect("retirement before terminal acknowledgement");
