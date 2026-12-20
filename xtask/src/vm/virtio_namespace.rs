@@ -28,12 +28,18 @@ pub(super) enum ServiceMedia {
     BadCheckpoints,
     BadActiveRoot,
     BadDirectory,
+    BadPayload,
 }
 
 pub(super) fn service_disk(
     output: &std::path::Path,
     media: ServiceMedia,
 ) -> Result<super::virtio_write::Disk> {
+    let image = service_image(media)?;
+    super::virtio_write::Disk::create_with_images(output, &image, image.clone())
+}
+
+fn service_image(media: ServiceMedia) -> Result<Vec<u8>> {
     let mut image = replacement::original_image(geometry(255))?;
     match media {
         ServiceMedia::Healthy => {}
@@ -47,8 +53,27 @@ pub(super) fn service_disk(
         }
         ServiceMedia::BadActiveRoot => sector(&mut image, 8)[0] ^= 1,
         ServiceMedia::BadDirectory => sector(&mut image, 9)[0] ^= 1,
+        // A fully valid RootFS layout whose immutable report contains a
+        // different byte than the enrolled private fixture's expectation.
+        ServiceMedia::BadPayload => sector(&mut image, 12)[17] ^= 0x80,
     }
-    super::virtio_write::Disk::create_with_images(output, &image, image.clone())
+    Ok(image)
+}
+
+pub(super) const BAD_PAYLOAD_SHA256: &str =
+    "980b8f6dd1e50932e8b72cc63b05f5f8195fc9a5f2e493fae7be72ea15a48ae3";
+
+#[cfg(test)]
+#[test]
+fn service_payload_mismatch_changes_only_one_existing_file_byte() {
+    let original = service_image(ServiceMedia::Healthy).unwrap();
+    let altered = service_image(ServiceMedia::BadPayload).unwrap();
+    let offset = ((FIRST + 12) as usize) * SECTOR + 17;
+    assert_eq!(original.len(), altered.len());
+    assert_eq!(original[offset], 0x63);
+    assert_eq!(altered[offset], 0xe3);
+    assert_eq!(&original[..offset], &altered[..offset]);
+    assert_eq!(&original[offset + 1..], &altered[offset + 1..]);
 }
 
 /// Independently encode the expected ordinary rename publication. The new

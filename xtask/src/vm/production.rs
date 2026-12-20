@@ -176,6 +176,11 @@ pub(crate) fn storage_service() -> Result {
             let id = format!("storage-service-{cpu}-{}", case.name());
             let vars = copy_vars(&output, &id)?;
             let disk = super::virtio_namespace::service_disk(&output, case.media())?;
+            if case == StorageCase::BadPayload
+                && !crate::matches_hash(disk.path(), super::virtio_namespace::BAD_PAYLOAD_SHA256)?
+            {
+                return Err("report mismatch fixture independent initial SHA differs".into());
+            }
             let mut command = qemu(&iso, &vars, 256, cpus, true, cpu);
             if case != StorageCase::BridgeAbsent {
                 command.args(["-device", "pcie-root-port,id=p416rp,bus=pcie.0,addr=0x6,slot=6,chassis=6,bus-reserve=1,mem-reserve=1M,pref64-reserve=1M"]);
@@ -237,6 +242,13 @@ pub(crate) fn storage_service() -> Result {
             );
             // Evaluate the media oracle even when the boot verdict is negative.
             verify_guest_media(boot, disk.verify_committed())?;
+            if case == StorageCase::BadPayload {
+                let digest = super::virtio_namespace::BAD_PAYLOAD_SHA256;
+                if !crate::matches_hash(disk.path(), digest)? {
+                    return Err("report mismatch fixture independent final SHA differs".into());
+                }
+                println!("PASS {id} independent immutable report mismatch sha256={digest}");
+            }
             println!("PASS {id} whole disposable image unchanged");
         }
     }
@@ -493,10 +505,11 @@ enum StorageCase {
     BadCheckpoints,
     BadActiveRoot,
     BadDirectory,
+    BadPayload,
 }
 
 impl StorageCase {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::ReadOnly,
         Self::Writable,
         Self::ColdPresent,
@@ -507,6 +520,7 @@ impl StorageCase {
         Self::BadCheckpoints,
         Self::BadActiveRoot,
         Self::BadDirectory,
+        Self::BadPayload,
     ];
 
     fn late_device(self) -> bool {
@@ -518,6 +532,7 @@ impl StorageCase {
                 | Self::BadCheckpoints
                 | Self::BadActiveRoot
                 | Self::BadDirectory
+                | Self::BadPayload
         )
     }
 
@@ -528,6 +543,7 @@ impl StorageCase {
             Self::BadCheckpoints => ServiceMedia::BadCheckpoints,
             Self::BadActiveRoot => ServiceMedia::BadActiveRoot,
             Self::BadDirectory => ServiceMedia::BadDirectory,
+            Self::BadPayload => ServiceMedia::BadPayload,
             _ => ServiceMedia::Healthy,
         }
     }
@@ -544,6 +560,7 @@ impl StorageCase {
             Self::BadCheckpoints => "bad-checkpoints",
             Self::BadActiveRoot => "bad-active-root",
             Self::BadDirectory => "bad-directory",
+            Self::BadPayload => "bad-payload",
         }
     }
 
@@ -579,6 +596,9 @@ impl StorageCase {
             Self::BadDirectory => {
                 "BNIX_STORAGE_SERVICE outcome=refused reason=volume-inventory status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
             }
+            Self::BadPayload => {
+                "BNIX_STORAGE_SERVICE outcome=refused reason=file-payload status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1"
+            }
         }
     }
 }
@@ -589,7 +609,41 @@ fn storage_service_verdict(log: &str, case: StorageCase) -> Result {
         "BNIX_STORAGE_SERVICE ",
         case.marker(),
         case.late_device() || case == StorageCase::TargetAbsent,
-    )
+    )?;
+    storage_preflight_verdict(log, case)
+}
+
+const PREFLIGHT_FAILURE: &str =
+    "BNIX_STORAGE_VOLUME_PREFLIGHT_FAILURE reason=file-payload owners=1 descriptors=1";
+const PREFLIGHT_RELEASE: &str = "BNIX_STORAGE_VOLUME_PREFLIGHT_RELEASE reason=file-payload generation=12 root_lba=8 root_crc=98ad1176 recovery_required=0 retired_callers=1 retired_descriptors=1 owners=0 descriptors=0";
+
+fn storage_preflight_verdict(log: &str, case: StorageCase) -> Result {
+    let mut failures = log
+        .lines()
+        .filter(|line| line.starts_with("BNIX_STORAGE_VOLUME_PREFLIGHT_FAILURE"));
+    let mut releases = log
+        .lines()
+        .filter(|line| line.starts_with("BNIX_STORAGE_VOLUME_PREFLIGHT_RELEASE"));
+    let expected = case == StorageCase::BadPayload;
+    if failures.next() != expected.then_some(PREFLIGHT_FAILURE)
+        || failures.next().is_some()
+        || releases.next() != expected.then_some(PREFLIGHT_RELEASE)
+        || releases.next().is_some()
+    {
+        return Err("unexpected or missing exact preflight mounted-owner retirement".into());
+    }
+    if expected
+        && !matches!(
+            (log.find(DEVICE_CLAIM_PREFIX), log.find(PREFLIGHT_FAILURE), log.find(PREFLIGHT_RELEASE),
+             log.find(DEVICE_RELEASE), log.find(case.marker()), log.find(INIT_STARTED)),
+            (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) if a < b && b < c && c < d && d < e && e < f
+        )
+    {
+        return Err(
+            "preflight owner must retire before device release and archive fallback".into(),
+        );
+    }
+    Ok(())
 }
 
 /// Recover the exact half-open bridge aperture emitted before readiness.
@@ -687,6 +741,12 @@ fn device_registry_verdict(
 }
 
 fn storage_result_verdict(log: &str, prefix: &str, marker: &str, expect_ready: bool) -> Result {
+    if log
+        .lines()
+        .any(|line| line.starts_with("BNIX_STORAGE_READ_OWNER_FAILURE_RELEASE"))
+    {
+        return Err("unexpected failed native read owner callback".into());
+    }
     let mut evidence = log.lines().filter(|line| line.starts_with(prefix));
     if evidence.next() != Some(marker) || evidence.next().is_some() {
         return Err(format!("missing exact storage service evidence {marker:?}").into());
@@ -743,6 +803,40 @@ fn service_verdict_requires_authorized_outcome_and_exact_readiness() {
     let waiting = format!("{registry}\n{route}\n{memory}\n{prefetch}\n{ready}");
     let acquired = format!("{waiting}\n{claim}\n{DEVICE_RELEASE}");
     let valid = format!("{acquired}\n{success}");
+    let rejected = StorageCase::BadPayload.marker();
+    let payload_mismatch = format!(
+        "{waiting}\n{claim}\n{PREFLIGHT_FAILURE}\n{PREFLIGHT_RELEASE}\n{DEVICE_RELEASE}\n{rejected}\n{INIT_STARTED}"
+    );
+    assert!(storage_service_verdict(&payload_mismatch, StorageCase::BadPayload).is_ok());
+    assert!(
+        storage_service_verdict(
+            &payload_mismatch.replace(PREFLIGHT_RELEASE, ""),
+            StorageCase::BadPayload
+        )
+        .is_err()
+    );
+    assert!(
+        storage_service_verdict(
+            &payload_mismatch.replace("retired_descriptors=1", "retired_descriptors=0"),
+            StorageCase::BadPayload
+        )
+        .is_err()
+    );
+    assert!(
+        storage_service_verdict(
+            &format!("{payload_mismatch}\n{PREFLIGHT_RELEASE}"),
+            StorageCase::BadPayload
+        )
+        .is_err()
+    );
+    assert!(storage_service_verdict(&format!("{waiting}\n{claim}\n{PREFLIGHT_FAILURE}\n{DEVICE_RELEASE}\n{PREFLIGHT_RELEASE}\n{rejected}\n{INIT_STARTED}"), StorageCase::BadPayload).is_err());
+    assert!(
+        storage_service_verdict(
+            &format!("{valid}\n{PREFLIGHT_RELEASE}"),
+            StorageCase::ReadOnly
+        )
+        .is_err()
+    );
     assert!(storage_service_verdict(&valid, StorageCase::ReadOnly).is_ok());
     let refused = StorageCase::Writable.marker();
     let missing = StorageCase::TargetAbsent.marker();

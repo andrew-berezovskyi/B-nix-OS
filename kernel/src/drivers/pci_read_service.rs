@@ -3,9 +3,10 @@
 use alloc::vec::Vec;
 use bnix_gpt::block::{BlockDevice, Copies, partition::PartitionDevice};
 use bnix_rootfs::{
+    Checkpoint,
     file::Credentials,
     inventory,
-    mounted::{Error, MountedVolume, ReadScratch},
+    mounted::{Error, MountedVolume, OwnershipSummary, ReadScratch},
     publication_guard::Snapshot,
     recover,
     space::Extent,
@@ -52,6 +53,8 @@ const OWNER: Credentials = Credentials {
     gid: 2002,
 };
 const EMPTY_EXTENT: Extent = Extent { start: 0, end: 0 };
+const VALIDATION_DENIED: NonZeroU64 = NonZeroU64::MIN;
+const VALIDATION_OWNER: NonZeroU64 = NonZeroU64::new(2).unwrap();
 
 const fn guid(kind: u8) -> [u8; 16] {
     [
@@ -263,6 +266,111 @@ pub(super) fn mount_and_read<T>(
     let mut root = [0; BYTES];
     let mut mount_owner = prepare_mount(&mut partition, &mut root)?;
     let mounted = &mut mount_owner[0];
+    let mut registered = [false; 2];
+    if let Err(reason) = validate_shallow_mount(
+        mounted,
+        state.checkpoint,
+        profile,
+        name,
+        &reads,
+        &mut registered,
+    ) {
+        return release_rejected_mount(mounted, registered, reason);
+    }
+    assert_eq!(registered, [false; 2]);
+    assert_eq!(mounted.ownership(), OwnershipSummary::default());
+    run_read_callback(mounted, tables, frames, operation).map(|value| (value, None))
+}
+
+/// Retire exactly the validation callers actually registered before a
+/// pre-callback rejection. Their descriptor tables own their remaining
+/// handles. This release performs no storage read, write or flush.
+#[inline(never)]
+fn release_rejected_mount<T, D: BlockDevice>(
+    mounted: &mut MountedVolume<'_, '_, D, 8, 8>,
+    registered: [bool; 2],
+    reason: &'static str,
+) -> Result<T, &'static str> {
+    let before = mounted.ownership();
+    crate::arch::serial::line(format_args!(
+        "BNIX_STORAGE_VOLUME_PREFLIGHT_FAILURE reason={reason} owners={} descriptors={}",
+        before.registered_processes, before.open_descriptors,
+    ));
+    assert_eq!(
+        before.registered_processes,
+        registered.into_iter().filter(|&active| active).count(),
+        "read-only validation caller ownership changed"
+    );
+    for (id, active) in [VALIDATION_DENIED, VALIDATION_OWNER]
+        .into_iter()
+        .zip(registered)
+    {
+        if active {
+            assert!(
+                mounted.remove(id).is_ok(),
+                "retire admitted validation caller"
+            );
+        }
+    }
+    let checkpoint = mounted.checkpoint();
+    let evidence = mounted
+        .finish_release()
+        .expect("release rejected read-only mount");
+    assert_eq!(evidence.last_verified_checkpoint, checkpoint);
+    assert!(!evidence.recovery_required);
+    crate::arch::serial::line(format_args!(
+        "BNIX_STORAGE_VOLUME_PREFLIGHT_RELEASE reason={reason} generation={} root_lba={} root_crc={:08x} recovery_required=0 retired_callers={} retired_descriptors={} owners=0 descriptors=0",
+        checkpoint.generation,
+        checkpoint.root_lba,
+        checkpoint.root_checksum,
+        before.registered_processes,
+        before.open_descriptors,
+    ));
+    Err(reason)
+}
+
+/// Confirm explicit logical retirement even if native callback setup failed
+/// before a Service was constructed. Already finished owners return the
+/// same evidence without additional I/O.
+#[inline(never)]
+fn run_read_callback<T, D: BlockDevice>(
+    mounted: &mut MountedVolume<'_, '_, D, 8, 8>,
+    tables: &Tables,
+    frames: &mut FrameAllocator<'_>,
+    operation: impl FnOnce(
+        &mut MountedVolume<'_, '_, D, 8, 8>,
+        &Tables,
+        &mut FrameAllocator<'_>,
+    ) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    let result = operation(mounted, tables, frames);
+    let checkpoint = mounted.checkpoint();
+    let evidence = mounted.finish_release().unwrap_or_else(|failure| {
+        panic!(
+            "read-only mount release after callback {:?}: {failure:?}",
+            result.as_ref().err()
+        )
+    });
+    assert_eq!(evidence.last_verified_checkpoint, checkpoint);
+    assert!(!evidence.recovery_required);
+    if let Err(reason) = &result {
+        crate::arch::serial::line(format_args!(
+            "BNIX_STORAGE_READ_OWNER_FAILURE_RELEASE reason={reason} generation={} root_lba={} root_crc={:08x} recovery_required=0 owners=0 descriptors=0",
+            checkpoint.generation, checkpoint.root_lba, checkpoint.root_checksum,
+        ));
+    }
+    result
+}
+
+#[inline(never)]
+fn validate_shallow_mount<D: BlockDevice>(
+    mounted: &mut MountedVolume<'_, '_, D, 8, 8>,
+    expected_checkpoint: Checkpoint,
+    profile: ReadProfile,
+    name: &str,
+    reads: &Cell<u64>,
+    registered: &mut [bool; 2],
+) -> Result<(), &'static str> {
     let summary = mounted.summary();
     let (directories, files, bytes, owned_blocks) = if profile == ReadProfile::UnlinkReopen {
         (1, 0, 0, 6)
@@ -272,7 +380,7 @@ pub(super) fn mount_and_read<T>(
     } else {
         (1, 1, 600, 9)
     };
-    if mounted.checkpoint() != state.checkpoint
+    if mounted.checkpoint() != expected_checkpoint
         || summary.directories != directories
         || summary.files != files
         || summary.file_bytes != bytes
@@ -280,8 +388,8 @@ pub(super) fn mount_and_read<T>(
     {
         return Err("volume-summary");
     }
-    let denied = NonZeroU64::MIN;
-    let owner = NonZeroU64::new(2).unwrap();
+    let denied = VALIDATION_DENIED;
+    let owner = VALIDATION_OWNER;
     mounted
         .register(
             denied,
@@ -291,9 +399,11 @@ pub(super) fn mount_and_read<T>(
             },
         )
         .map_err(|_| "caller-registration")?;
+    registered[0] = true;
     mounted
         .register(owner, OWNER)
         .map_err(|_| "caller-registration")?;
+    registered[1] = true;
     let before = reads.get();
     if !matches!(
         mounted.open(
@@ -313,6 +423,7 @@ pub(super) fn mount_and_read<T>(
         return Err("volume-permission");
     }
     mounted.remove(denied).map_err(|_| "caller-removal")?;
+    registered[0] = false;
     if profile == ReadProfile::UnlinkReopen {
         if !matches!(
             mounted.open(
@@ -331,7 +442,8 @@ pub(super) fn mount_and_read<T>(
             return Err("unlink-source-visibility");
         }
         mounted.remove(owner).map_err(|_| "caller-removal")?;
-        return operation(mounted, tables, frames).map(|value| (value, None));
+        registered[1] = false;
+        return Ok(());
     }
     if profile == ReadProfile::RenameReopen
         && !matches!(
@@ -417,13 +529,14 @@ pub(super) fn mount_and_read<T>(
         verify_removed_mounted(mounted, owner)?;
     }
     mounted.remove(owner).map_err(|_| "caller-removal")?;
+    registered[1] = false;
     if !matches!(
         mounted.seek(owner, descriptor, Seek::Current(0)),
         Err(Error::UnknownProcess)
     ) {
         return Err("caller-retirement");
     }
-    operation(mounted, tables, frames).map(|value| (value, None))
+    Ok(())
 }
 
 // Keep the small new-entry lookup/EOF scratch outside the active native
@@ -562,9 +675,9 @@ fn mount_native<T, D: BlockDevice>(
     )?;
     let mounted = &mut mount_owner[0];
     if mounted.checkpoint() != state.current || *mounted.summary() != summary {
-        return Err("native-reopen-mount");
+        return release_rejected_mount(mounted, [false; 2], "native-reopen-mount");
     }
-    let result = operation(mounted, tables, frames)?;
+    let result = run_read_callback(mounted, tables, frames, operation)?;
     Ok((result, Some(evidence)))
 }
 
@@ -658,11 +771,15 @@ fn mount_inventory<T, D: BlockDevice>(
     )?;
     let mounted = &mut owner[0];
     if mounted.checkpoint() != state.current || *mounted.summary() != summary {
-        return Err("inventory-reopen-mount");
+        return release_rejected_mount(mounted, [false; 2], "inventory-reopen-mount");
     }
 
-    verify_inventory_denied(mounted, reads)?;
-    let result = operation(mounted, tables, frames)?;
+    let mut registered = false;
+    if let Err(reason) = verify_inventory_denied(mounted, reads, &mut registered) {
+        return release_rejected_mount(mounted, [registered, false], reason);
+    }
+    assert!(!registered);
+    let result = run_read_callback(mounted, tables, frames, operation)?;
     Ok((result, Some(storage_native::Evidence::new(state, &summary))))
 }
 
@@ -670,8 +787,9 @@ fn mount_inventory<T, D: BlockDevice>(
 fn verify_inventory_denied<D: BlockDevice>(
     mounted: &mut MountedVolume<'_, '_, D, 8, 8>,
     reads: &Cell<u64>,
+    registered: &mut bool,
 ) -> Result<(), &'static str> {
-    let caller = NonZeroU64::MIN;
+    let caller = VALIDATION_DENIED;
     mounted
         .register(
             caller,
@@ -681,6 +799,7 @@ fn verify_inventory_denied<D: BlockDevice>(
             },
         )
         .map_err(|_| "inventory-caller")?;
+    *registered = true;
     let before = reads.get();
     let result = mounted.open(
         caller,
@@ -696,6 +815,7 @@ fn verify_inventory_denied<D: BlockDevice>(
     mounted
         .remove(caller)
         .map_err(|_| "inventory-caller-cleanup")?;
+    *registered = false;
     if !matches!(result, Err(Error::Lookup(volume_read::Error::Denied))) || before != reads.get() {
         return Err("inventory-denied-read");
     }

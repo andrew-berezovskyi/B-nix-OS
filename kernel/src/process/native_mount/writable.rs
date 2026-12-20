@@ -570,8 +570,6 @@ fn prepare_backend<'device, D: WritableBlockDevice>(
 ) -> Result<Vec<Backend<'device, D>>, elf::LoadError> {
     let native = mode != WriteMode::Scoped;
     let mut buffers = FilesystemBuffers::new(native)?;
-    let volume = WritableMount::mount(device, volume_id, &mut [0; SECTOR], buffers.inventory(), 8)
-        .map_err(|_| Error::Control("writable RootFS mount validation failed"))?;
     let payload = if native {
         Vec::new()
     } else {
@@ -581,6 +579,10 @@ fn prepare_backend<'device, D: WritableBlockDevice>(
     backend
         .try_reserve_exact(1)
         .map_err(|_| Error::Control("writable RootFS owner allocation failed"))?;
+    // Allocate every fallible owner buffer before a mount exists. Once
+    // mounted, the normal backend owns its explicit release boundary.
+    let volume = WritableMount::mount(device, volume_id, &mut [0; SECTOR], buffers.inventory(), 8)
+        .map_err(|_| Error::Control("writable RootFS mount validation failed"))?;
     backend.push(Backend {
         volume,
         lookup: LookupBuffers::new(),
