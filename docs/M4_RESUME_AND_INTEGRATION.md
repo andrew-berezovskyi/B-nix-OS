@@ -68,7 +68,7 @@ M4 closes after the full [specification matrix](SPEC.md#m4--smp-synchronization-
 
 ### Downstream dependencies
 
-The approved high-level cycle can continue on separate branches with portable models, real Rust host sessions and independent fixtures under the [parallel plan](coordination/M5_M7_M8_M10_PARALLEL_DEVELOPMENT.md). Align acceptance with [the native gate register](NATIVE_HIGH_LEVEL_INTEGRATION.md).
+The approved high-level cycle remains preserved on main and the archived branches. The December 20 owner-directed M4 cycle defers new unrelated high-level features. Resume later under the [parallel plan](coordination/M5_M7_M8_M10_PARALLEL_DEVELOPMENT.md) and align acceptance with [the native gate register](NATIVE_HIGH_LEVEL_INTEGRATION.md).
 
 - **M5** can advance host Desktop, Toolkit and application behavior. Native acceptance depends on safe framebuffer handoff, authenticated input and shared surfaces, a Ring 3 compositor and trusted session ownership. Files, Terminal and Settings also need real VFS, clipboard, process/terminal and preference services.
 - **M7** can advance signed catalogue, package verification and portable transaction lifecycle. Native activation depends on trusted provisioning and time, exact installed state, granted reservations and durable install/rollback/reconciliation plus authorized launch.

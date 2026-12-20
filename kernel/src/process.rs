@@ -118,7 +118,10 @@ fn current_native_slot() -> Option<arch::mp::NativeCpuSlot> {
     if !paging::interrupts_disabled() {
         return None;
     }
-    arch::mp::native_bsp_slot()
+    let bsp = arch::mp::native_bsp_slot();
+    #[cfg(feature = "vm-test")]
+    let bsp = bsp.or_else(arch::syscall::ap_native_slot);
+    bsp
 }
 
 struct ContextPublication<'context> {
@@ -191,8 +194,8 @@ fn run(space: &AddressSpace<'_>, entry: u64, stack: u64) -> Result<Outcome, Erro
     };
     let active = ContextPublication::new(&context)?;
     // SAFETY: The loader initialized the RX entry and guarded RW/NX
-    // stack. The syscall MSRs and exception handlers are active. This single
-    // BSP runs one process with IRQs masked. Its exit or fault
+    // stack. The syscall MSRs and local exception handlers are active. The
+    // authorized CPU runs one process with IRQs masked. Its terminal return
     // resumes this call before the process root and context can be released.
     let execution = unsafe { space.with_active(|| user::bnix_enter_user(entry, stack, 0)) };
     drop(active);
@@ -201,6 +204,29 @@ fn run(space: &AddressSpace<'_>, entry: u64, stack: u64) -> Result<Outcome, Erro
         .outcome
         .take()
         .ok_or(Error::Control("process returned without an outcome"))
+}
+
+/// Ordinary native, nonpreemptible context activation on a scoped VM-only AP.
+#[cfg(feature = "vm-test")]
+pub(crate) fn run_ap_terminal(
+    space: &AddressSpace<'_>,
+    entry: u64,
+    stack: u64,
+) -> Result<Outcome, Error> {
+    let slot = arch::syscall::ap_native_slot()
+        .ok_or(Error::Control("missing scoped ordinary AP entry"))?;
+    assert!(
+        NATIVE_ACTIVE[slot.index()]
+            .load(Ordering::Acquire)
+            .is_null()
+    );
+    let result = run(space, entry, stack);
+    assert!(
+        NATIVE_ACTIVE[slot.index()]
+            .load(Ordering::Acquire)
+            .is_null()
+    );
+    result
 }
 
 #[cfg(feature = "vm-test")]
@@ -308,6 +334,13 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
         if !context.space.valid_return(frame.ip, frame.sp) {
             context.outcome.set(Some(Outcome::InvalidReturn));
             return Disposition::Terminate;
+        }
+        #[cfg(feature = "vm-test")]
+        if arch::mp::native_bsp_slot().is_none() && frame.rax != EXIT {
+            assert!(!context.preemptible);
+            arch::ap_native_test::record_denial(frame.rax);
+            frame.rax = NOT_IMPLEMENTED as u64;
+            return Disposition::Resume;
         }
         frame.rax = match frame.rax {
             EXIT => {

@@ -18,7 +18,8 @@ global_asm!(include_str!("mp.S"));
 
 const AP_COUNT: usize = MAX_CPUS - 1;
 #[cfg(feature = "vm-test")]
-const AP_RING3: bool = super::ap_ring3::ENABLED
+const AP_RING3: bool = super::ap_native_test::ENABLED
+    || super::ap_ring3::ENABLED
     || super::ap_syscall::ENABLED
     || super::ap_syscall::elf::ENABLED
     || super::ap_syscall::elf::WAKE_ENABLED
@@ -64,6 +65,52 @@ pub(super) fn registered_ap(slot: usize, lapic_id: u32) -> bool {
     slot != NATIVE_BSP.load(Ordering::Acquire)
         && local_xapic_id(false) == Some(lapic_id)
         && IDENTITIES.active(slot, current_gdtr().base)
+}
+
+#[cfg(feature = "vm-test")]
+pub(super) fn native_ap_slot(slot: usize, lapic_id: u32) -> Option<NativeCpuSlot> {
+    registered_ap(slot, lapic_id).then_some(NativeCpuSlot(slot))
+}
+
+/// Recover the already registered hardware TSS RSP0 and guard bounds; callers
+/// cannot install an ordinary native entry stack from a supplied address alone.
+#[cfg(feature = "vm-test")]
+pub(super) fn registered_ap_rsp0(slot: usize, lapic_id: u32) -> Option<(u64, u64)> {
+    native_ap_slot(slot, lapic_id)?;
+    let bsp = NATIVE_BSP.load(Ordering::Acquire);
+    let ap_index = slot - usize::from(slot > bsp);
+    if ap_index >= AP_COUNT {
+        return None;
+    }
+    let (guard, top) = guarded_stacks()[ap_index * STACKS_PER_AP + STACKS_PER_AP - 1];
+    let cpu = CPUS.0.get().cast::<Cpu>().wrapping_add(ap_index);
+    // SAFETY: Registration acquired this AP's immutable provisioned descriptor
+    // identity. These fields belong to the uniquely matched dense AP record;
+    // the BSP never mutates them after AP publication.
+    let (record_slot, record_id, rsp0, tss_rsp0, gdt) = unsafe {
+        (
+            (*cpu).topology_slot,
+            (*cpu).lapic_id,
+            (*cpu).rsp0,
+            addr_of!((*cpu).tss)
+                .cast::<u8>()
+                .add(TSS_RSP0_OFFSET)
+                .cast::<u64>()
+                .read_unaligned(),
+            addr_of!((*cpu).gdt).addr() as u64,
+        )
+    };
+    let tr: u16;
+    // SAFETY: STR reads the local task register without changing CPU state.
+    unsafe { asm!("str {0:x}", out(reg) tr, options(nomem, nostack, preserves_flags)) };
+    (record_slot == slot
+        && record_id == lapic_id
+        && tr == TSS_SELECTOR
+        && current_gdtr().base == gdt
+        && rsp0 == top
+        && tss_rsp0 == top
+        && top.checked_sub(guard) == Some((PAGE_BYTES + STACK_BYTES) as u64))
+    .then_some((top, STACK_BYTES as u64))
 }
 
 fn current_gdtr() -> DescriptorPointer {
@@ -215,7 +262,8 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
                     Gate::interrupt(super::ap_ring3::bnix_ap_ring3_gate, 0, 3);
             }
             if super::apic::ENABLED {
-                let gate = if super::ap_wake::ENABLED
+                let gate = if super::ap_native_test::ENABLED
+                    || super::ap_wake::ENABLED
                     || super::ap_syscall::elf::WAKE_ENABLED
                     || super::smp_ipc_test::ENABLED
                     || super::ap_syscall::ipc::ENABLED
@@ -436,7 +484,17 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
         }
         phase.store(READY, Ordering::Release);
         #[cfg(feature = "vm-test")]
-        if super::ap_syscall::ipc::ENABLED {
+        if super::ap_native_test::ENABLED {
+            super::ap_native_test::run_ap(
+                topology_slot,
+                lapic_id,
+                root,
+                rsp0,
+                stack_top,
+                STACK_BYTES as u64,
+            );
+            super::halt();
+        } else if super::ap_syscall::ipc::ENABLED {
             super::ap_syscall::ipc::run_ap(
                 topology_slot,
                 lapic_id,

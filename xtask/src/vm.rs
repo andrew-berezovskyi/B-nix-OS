@@ -171,6 +171,7 @@ pub(crate) enum ApElfMode {
     Interleave,
     Concurrent,
     IpcReceive,
+    NativeContext,
 }
 
 impl ApElfMode {
@@ -184,6 +185,7 @@ impl ApElfMode {
             Self::Interleave => "ap-elf-interleave",
             Self::Concurrent => "ap-elf-concurrent",
             Self::IpcReceive => "ap-elf-ipc",
+            Self::NativeContext => "ap-native-context",
         }
     }
 }
@@ -340,6 +342,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_AP_ELF_INTERLEAVE_TEST")
         .env_remove("BNIX_AP_ELF_CONCURRENT_TEST")
         .env_remove("BNIX_AP_ELF_IPC_TEST")
+        .env_remove("BNIX_AP_NATIVE_CONTEXT_TEST")
         .env_remove("BNIX_SMP_ALLOC_TEST")
         .env_remove("BNIX_SMP_IPC_TEST")
         .env_remove("BNIX_SMP_LOCK_TEST")
@@ -508,6 +511,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
                 ApElfMode::Interleave => "BNIX_AP_ELF_INTERLEAVE_TEST",
                 ApElfMode::Concurrent => "BNIX_AP_ELF_CONCURRENT_TEST",
                 ApElfMode::IpcReceive => "BNIX_AP_ELF_IPC_TEST",
+                ApElfMode::NativeContext => "BNIX_AP_NATIVE_CONTEXT_TEST",
             },
             "1",
         );
@@ -1359,6 +1363,10 @@ fn test_apic_pair(baseline: Profile, hardened: Profile) -> Result {
             | Profile::ApWake { .. }
             | Profile::ApOwner { .. }
             | Profile::ApicTlbRange { .. }
+            | Profile::ApElf {
+                mode: ApElfMode::NativeContext,
+                ..
+            }
     ) {
         &[2, 4, 8]
     } else {
@@ -1880,6 +1888,16 @@ fn hardware_bootstrap_verdict(profile: Profile, serial: &str, cpus: u8) -> Resul
                     format!("BNIX_AP_ELF_IPC_OK cpus={cpus} ap_slot=1 wakes=2 parked=1 delivered=24 bad_address=1 exit=37 roots=restored frames=restored"),
                     false,
                 ),
+                ApElfMode::NativeContext => {
+                    if serial.contains("ap-native-forbidden-output") {
+                        return Err("ordinary AP fixture emitted denied console output".into());
+                    }
+                    (
+                        "BNIX_AP_NATIVE_CONTEXT_OK ",
+                        format!("BNIX_AP_NATIVE_CONTEXT_OK cpus={cpus} aps=1 tasks=2 exits=2 generations=2 denied=1 frames=recovered irq=masked"),
+                        false,
+                    )
+                }
             }
         }
         Profile::SmpAllocator { hardened } => {
@@ -2663,6 +2681,13 @@ mod tests {
                 "BNIX_AP_ELF_IPC_OK cpus=4 ap_slot=1 wakes=2 parked=1 delivered=24 bad_address=1 exit=37 roots=restored frames=restored",
             ),
             (
+                Profile::ApElf {
+                    hardened: true,
+                    mode: ApElfMode::NativeContext,
+                },
+                "BNIX_AP_NATIVE_CONTEXT_OK cpus=4 aps=1 tasks=2 exits=2 generations=2 denied=1 frames=recovered irq=masked",
+            ),
+            (
                 Profile::SmpAllocator { hardened: true },
                 "BNIX_SMP_ALLOC_OK cpus=4 workers=4 rounds=64 frames=32 allocs=2048 frees=2048 exhausted=64 contention=3 irq=verified conserved=1",
             ),
@@ -2682,6 +2707,25 @@ mod tests {
                 hardware_bootstrap_verdict(profile, &exact.replace("cpus=4", "cpus=2"), 4).is_err()
             );
         }
+    }
+
+    #[test]
+    fn native_ap_context_rejects_denied_console_output() {
+        let profile = Profile::ApElf {
+            hardened: true,
+            mode: ApElfMode::NativeContext,
+        };
+        let log = concat!(
+            "BNIX_CPU_REGISTRY_OK cpus=4 bsp_slot=0 registered=4 ap_rsp0=3 native_owners=1\n",
+            "BNIX_SMP_ONLINE cpus=4 aps=3 work=3 guards=4\n",
+            "BNIX_BOOT_OK\n",
+            "BNIX_AP_NATIVE_CONTEXT_OK cpus=4 aps=1 tasks=2 exits=2 generations=2 denied=1 frames=recovered irq=masked\n",
+        );
+        assert!(hardware_bootstrap_verdict(profile, log, 4).is_ok());
+        assert!(
+            hardware_bootstrap_verdict(profile, &format!("{log}ap-native-forbidden-output\n"), 4)
+                .is_err()
+        );
     }
 
     const BOOT: &str = "B-nix OS 2.0.0-dev x86_64\nBNIX_METADATA uefi64 fixture\nBNIX_VMM_READY root=0x2000 previous=0x1000 nxe=1 wp=1\nBNIX_STACKS_READY guards=5 limine=unmapped\nBNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144\nBNIX_INITRAMFS_READY path=/sbin/init mapping=ro-nx\ninit: native userspace started\nBNIX_INIT_READY abi=1 exit=0 frames=restored\nBNIX_PIT ticks=2\nBNIX_FB_OK 800x600\nBNIX_BOOT_OK\n";

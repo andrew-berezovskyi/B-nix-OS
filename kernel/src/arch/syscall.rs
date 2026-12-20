@@ -3,6 +3,8 @@
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::mem::size_of;
+#[cfg(feature = "vm-test")]
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use super::{
     syscall_entry::{self, EntryScratch},
@@ -20,14 +22,26 @@ global_asm!(
 );
 
 #[repr(transparent)]
-struct BspEntry(UnsafeCell<EntryScratch>);
+struct CpuEntry(UnsafeCell<EntryScratch>);
 
-// SAFETY: Initialization requires the verified BSP with IRQs masked. Only
-// the same BSP's native entry assembly writes the user RSP after publication.
-unsafe impl Sync for BspEntry {}
+// SAFETY: Initialization requires the verified hardware owner with IRQs masked.
+// Only that CPU's entry and continuation assembly may mutate its disjoint scratch.
+unsafe impl Sync for CpuEntry {}
 
 #[unsafe(export_name = "bnix_bsp_entry_scratch")]
-static BSP_ENTRY: BspEntry = BspEntry(UnsafeCell::new(EntryScratch::new(0, 0)));
+static BSP_ENTRY: CpuEntry = CpuEntry(UnsafeCell::new(EntryScratch::new(0, 0)));
+
+#[cfg(feature = "vm-test")]
+static AP_ENTRY: [CpuEntry; crate::boot::mp::MAX_CPUS] =
+    [const { CpuEntry(UnsafeCell::new(EntryScratch::new(0, 0))) }; crate::boot::mp::MAX_CPUS];
+#[cfg(feature = "vm-test")]
+static AP_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
+#[cfg(feature = "vm-test")]
+static AP_LAPIC: AtomicU32 = AtomicU32::new(u32::MAX);
+#[cfg(feature = "vm-test")]
+static AP_TOP: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "vm-test")]
+static AP_BYTES: AtomicU64 = AtomicU64::new(0);
 
 const EFER: u32 = 0xc000_0080;
 const STAR: u32 = 0xc000_0081;
@@ -109,6 +123,10 @@ pub fn init() {
     unsafe {
         scratch.write(EntryScratch::new(rsp0 as u64, scratch.addr() as u64));
     }
+    install_entry(scratch);
+}
+
+fn install_entry(scratch: *mut EntryScratch) {
     write_msr(KERNEL_GS_BASE, scratch.addr() as u64);
     assert_eq!(read_msr(KERNEL_GS_BASE), scratch.addr() as u64);
     let entry = bnix_syscall_entry as *const ();
@@ -121,12 +139,100 @@ pub fn init() {
     write_msr(EFER, read_msr(EFER) | u64::from(SYS_ENABLE));
 }
 
+/// Resolve only a currently admitted registered AP. No other AP receives
+/// ordinary native context authority even in this disposable profile.
+#[cfg(feature = "vm-test")]
+pub(crate) fn ap_native_slot() -> Option<super::mp::NativeCpuSlot> {
+    if !super::ap_native_test::ENABLED || !super::paging::interrupts_disabled() {
+        return None;
+    }
+    let slot = AP_SLOT.load(Ordering::Acquire);
+    let entry = AP_ENTRY.get(slot)?;
+    let owner = super::mp::native_ap_slot(slot, AP_LAPIC.load(Ordering::Relaxed))?;
+    (read_msr(KERNEL_GS_BASE) == entry.0.get().addr() as u64).then_some(owner)
+}
+
+/// Install a short-lived ordinary entry owner on the checked private AP.
+/// The caller is the AP dispatcher that validated this TSS RSP0 at rendezvous.
+#[cfg(feature = "vm-test")]
+pub(super) fn with_ap_entry<T>(
+    slot: usize,
+    lapic: u32,
+    rsp0: u64,
+    bytes: u64,
+    operation: impl FnOnce() -> T,
+) -> Result<T, &'static str> {
+    if !super::ap_native_test::ENABLED
+        || !super::paging::interrupts_disabled()
+        || super::mp::registered_ap_rsp0(slot, lapic) != Some((rsp0, bytes))
+        || !rsp0.is_multiple_of(16)
+        || AP_SLOT
+            .compare_exchange(
+                usize::MAX,
+                usize::MAX - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+    {
+        return Err("ordinary AP entry requires its registered private stack");
+    }
+    let scratch = AP_ENTRY[slot].0.get();
+    let saved = [KERNEL_GS_BASE, STAR, LSTAR, FMASK, EFER].map(read_msr);
+    // SAFETY: This profile selects a single AP, and only its local dispatcher
+    // may initialize this disjoint supervisor scratch. No user entry exists yet.
+    unsafe { scratch.write(EntryScratch::new(rsp0, scratch.addr() as u64)) };
+    install_entry(scratch);
+    AP_LAPIC.store(lapic, Ordering::Relaxed);
+    AP_TOP.store(rsp0, Ordering::Relaxed);
+    AP_BYTES.store(bytes, Ordering::Relaxed);
+    AP_SLOT.store(slot, Ordering::Release);
+    let result = operation();
+    // SAFETY: This same owner just returned from the ordinary continuation
+    // with masked IRQs. No user entry or later access can run concurrently.
+    let clear = unsafe { (&*scratch).continuation_clear() };
+    assert!(clear && ap_native_slot().is_some());
+    assert_eq!(AP_SLOT.swap(usize::MAX - 1, Ordering::AcqRel), slot);
+    for (register, previous) in [KERNEL_GS_BASE, STAR, LSTAR, FMASK, EFER]
+        .into_iter()
+        .zip(saved)
+    {
+        write_msr(register, previous);
+        assert_eq!(read_msr(register), previous);
+    }
+    AP_SLOT.store(usize::MAX, Ordering::Release);
+    Ok(result)
+}
+
+#[cfg(feature = "vm-test")]
+fn valid_ap_frame(raw: *mut Frame, scratch: *const EntryScratch) -> bool {
+    let Some(slot) = ap_native_slot() else {
+        return false;
+    };
+    let top = AP_TOP.load(Ordering::Relaxed);
+    let bytes = AP_BYTES.load(Ordering::Relaxed);
+    let address = raw.addr() as u64;
+    core::ptr::eq(scratch, AP_ENTRY[slot.index()].0.get())
+        && raw.is_aligned()
+        && top.checked_sub(bytes).is_some_and(|low| address >= low)
+        && address
+            .checked_add(size_of::<Frame>() as u64)
+            .is_some_and(|last| last == top)
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn bnix_syscall_dispatch(raw: *mut Frame, scratch: *const EntryScratch) -> u64 {
     assert!(super::paging::interrupts_disabled());
-    assert!(super::mp::native_bsp_slot().is_some());
-    assert!(core::ptr::eq(scratch, BSP_ENTRY.0.get()));
-    assert!(raw.is_aligned() && user::on_rsp0(raw.addr(), size_of::<Frame>()));
+    let bsp = super::mp::native_bsp_slot().is_some();
+    if bsp {
+        assert!(core::ptr::eq(scratch, BSP_ENTRY.0.get()));
+        assert!(raw.is_aligned() && user::on_rsp0(raw.addr(), size_of::<Frame>()));
+    } else {
+        #[cfg(feature = "vm-test")]
+        assert!(valid_ap_frame(raw, scratch));
+        #[cfg(not(feature = "vm-test"))]
+        panic!("ordinary native syscall on an unauthorized CPU");
+    }
     // SAFETY: Entry assembly owns the complete aligned frame on the guarded
     // RSP0 stack. The mutable borrow ends before assembly restores it.
     let frame = unsafe { &mut *raw };

@@ -211,6 +211,11 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
             drivers::pci::probe();
             arch::finish(true);
         }
+        if arch::ap_native_test::ENABLED {
+            arch::ap_native_test::run_bsp(&tables, &mut frames, &multiprocessor, &archive)
+                .unwrap_or_else(|error| panic!("AP native context: {error:?}"));
+            arch::finish(true);
+        }
         if arch::ap_syscall::ipc::ENABLED {
             arch::ap_syscall::ipc::run_bsp(&tables, &mut frames, &multiprocessor)
                 .unwrap_or_else(|error| panic!("AP native IPC: {error:?}"));
