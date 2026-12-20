@@ -8,6 +8,8 @@ Portable evidence covers a library or freestanding build. Host evidence covers t
 
 The restored M4 lane now has a separately authorized ordinary writable file service on the disposable Q35 layout. Existing high-level Files and package adapters still require production namespace mutation, authenticated process credentials, descriptor and volume lifetime across application launches, persistent preferences, and a general device owner. The isolated AP deferred-syscall and streaming-file probes remain independent prerequisites. Reuse their checked interfaces after the exact integrated native acceptance matrix passes and the owner approves main integration.
 
+The separate native rename and unlink profiles validate live descriptor rebinding, checked path-derived removal, busy rejection and persistence after restart. These contracts can support future native Files and package operations. Create/mkdir, positive native rmdir, general directory traversal and shared/multicore service ownership remain required. One-time default frozen kernel table ownership is verified in ordinary guests and the production queue integration is under focused validation. A Ring 3 compositor still requires the independent native display/input/shared-memory and authenticated session gates.
+
 The final component integration is `94b60a15be4ed357afb19deb66032324fd2bb177`. The [reference inventory](checkpoints/2026-12-17-refs.md) maps the component and archived branch names to their full SHAs. Read the [stabilization checkpoint](checkpoints/2026-12-17.md) for the published branch and CI evidence.
 
 ## Integrated checkpoints and evidence

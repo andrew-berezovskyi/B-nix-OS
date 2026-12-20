@@ -1,6 +1,7 @@
 //! Read-only mount of the explicitly provisioned synthetic storage profile.
 
-use bnix_gpt::block::{Copies, partition::PartitionDevice};
+use alloc::vec::Vec;
+use bnix_gpt::block::{BlockDevice, Copies, partition::PartitionDevice};
 use bnix_rootfs::{
     file::Credentials,
     inventory,
@@ -67,6 +68,36 @@ fn limits() -> Limits {
         index_blocks: NonZeroU32::MIN,
         data_transfer: NonZeroU32::MIN,
     }
+}
+
+// Construct the fixed descriptor inventory in a separate call. Its large
+// temporaries leave the guarded BSP stack before native scheduling begins.
+#[inline(never)]
+fn prepare_mount<'device, 'root, D: BlockDevice>(
+    device: &'device mut D,
+    root: &'root mut [u8],
+) -> Result<Vec<MountedVolume<'device, 'root, D, 8, 8>>, &'static str> {
+    let mut owner = Vec::new();
+    owner
+        .try_reserve_exact(1)
+        .map_err(|_| "volume-owner-allocation")?;
+    let mounted = MountedVolume::mount(
+        device,
+        guid(3),
+        root,
+        inventory::Scratch {
+            nodes: &mut [inventory::Node::default(); 1],
+            jobs: &mut [],
+            claims: &mut [EMPTY_EXTENT; 8],
+            root: &mut [0; BYTES],
+            leaf: &mut [0; BYTES],
+            inode: &mut [0; BYTES],
+        },
+        4,
+    )
+    .map_err(|_| "volume-inventory")?;
+    owner.push(mounted);
+    Ok(owner)
 }
 
 /// Run within the existing exclusive read-only transport lease. The selected
@@ -165,21 +196,8 @@ pub(super) fn mount_and_read<T>(
         "report"
     };
     let mut root = [0; BYTES];
-    let mut mounted = MountedVolume::<_, 8, 8>::mount(
-        &mut partition,
-        guid(3),
-        &mut root,
-        inventory::Scratch {
-            nodes: &mut [inventory::Node::default(); 1],
-            jobs: &mut [],
-            claims: &mut [EMPTY_EXTENT; 8],
-            root: &mut [0; BYTES],
-            leaf: &mut [0; BYTES],
-            inode: &mut [0; BYTES],
-        },
-        4,
-    )
-    .map_err(|_| "volume-inventory")?;
+    let mut mount_owner = prepare_mount(&mut partition, &mut root)?;
+    let mounted = &mut mount_owner[0];
     let summary = mounted.summary();
     let (files, bytes, owned_blocks) = if profile == ReadProfile::UnlinkReopen {
         (0, 0, 6)
@@ -245,7 +263,7 @@ pub(super) fn mount_and_read<T>(
             return Err("unlink-source-visibility");
         }
         mounted.remove(owner).map_err(|_| "caller-removal")?;
-        return operation(&mut mounted, tables, frames);
+        return operation(mounted, tables, frames);
     }
     if profile == ReadProfile::RenameReopen
         && !matches!(
@@ -331,5 +349,5 @@ pub(super) fn mount_and_read<T>(
     ) {
         return Err("caller-retirement");
     }
-    operation(&mut mounted, tables, frames)
+    operation(mounted, tables, frames)
 }
