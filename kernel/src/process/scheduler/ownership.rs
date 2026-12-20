@@ -6,6 +6,7 @@
 //! Running contexts must return to their owner before any migration.
 //! Ready entries, active Runs and source rollback reservations together
 //! occupy at most Q slots per CPU. Blocking releases the active slot.
+//! Logical draining closes admission before withdrawing an empty owner.
 
 use super::{ReadyQueue, ThreadId};
 
@@ -14,6 +15,7 @@ pub(crate) type Cpu = usize;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Error {
     InvalidCpu,
+    CpuUnavailable,
     InvalidAffinity,
     Duplicate,
     UnknownThread,
@@ -26,6 +28,15 @@ pub(crate) enum Error {
     TableFull,
     QueueFull,
     GenerationExhausted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admission {
+    Eligible,
+    #[cfg(test)]
+    Draining,
+    #[cfg(test)]
+    Drained,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +118,7 @@ pub(crate) struct Owners<const N: usize, const C: usize, const Q: usize> {
     entries: [Option<Thread>; N],
     ready: [ReadyQueue<Q>; C],
     reservations: [usize; C],
+    admission: [Admission; C],
     generation: u64,
 }
 
@@ -119,6 +131,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
             entries: [None; N],
             ready: [const { ReadyQueue::new() }; C],
             reservations: [0; C],
+            admission: [Admission::Eligible; C],
             generation: 0,
         })
     }
@@ -128,6 +141,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         Self::require_affinity_mask(affinity)?;
         Self::require_affinity(affinity, cpu)?;
         let index = self.vacant_admission_slot(id)?;
+        self.require_eligible(cpu)?;
         self.require_room(cpu)?;
         let order = self.stamp()?;
         self.entries[index] = Some(Thread {
@@ -149,10 +163,14 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
     pub(crate) fn register_balanced(&mut self, id: ThreadId, affinity: u64) -> Result<Cpu, Error> {
         Self::require_affinity_mask(affinity)?;
         self.vacant_admission_slot(id)?;
-        let cpu = (0..C)
-            .filter(|&cpu| {
-                Self::require_affinity(affinity, cpu).is_ok() && self.require_room(cpu).is_ok()
-            })
+        let candidates = (0..C).filter(|&cpu| {
+            Self::require_affinity(affinity, cpu).is_ok() && self.require_eligible(cpu).is_ok()
+        });
+        if candidates.clone().next().is_none() {
+            return Err(Error::CpuUnavailable);
+        }
+        let cpu = candidates
+            .filter(|&cpu| self.require_room(cpu).is_ok())
             .min_by_key(|&cpu| (self.runnable_load(cpu), cpu))
             .ok_or(Error::QueueFull)?;
         self.register(id, affinity, cpu)?;
@@ -321,6 +339,44 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
             && self.reservations.iter().all(|count| *count == 0)
     }
 
+    /// Close new admission while existing exact owners can finish or transfer
+    /// ready work away. Repeat requests are refused without changing state.
+    /// This logical model does not stop or reconfigure hardware.
+    #[cfg(test)]
+    pub(crate) fn begin_drain(&mut self, cpu: Cpu) -> Result<(), Error> {
+        self.require_cpu(cpu)?;
+        self.require_eligible(cpu)?;
+        self.admission[cpu] = Admission::Draining;
+        Ok(())
+    }
+
+    /// Make a draining owner terminal only after every local record and
+    /// related migration grant has resolved. A drained slot cannot reopen.
+    #[cfg(test)]
+    pub(crate) fn complete_drain(&mut self, cpu: Cpu) -> Result<(), Error> {
+        self.require_cpu(cpu)?;
+        if self.admission[cpu] != Admission::Draining {
+            return Err(Error::WrongState);
+        }
+        if !self.ready[cpu].is_empty()
+            || self.reservations[cpu] != 0
+            || self
+                .entries
+                .iter()
+                .flatten()
+                .any(|entry| match entry.state {
+                    State::Ready { cpu: owner, .. }
+                    | State::Running { cpu: owner, .. }
+                    | State::Blocked { cpu: owner, .. } => owner == cpu,
+                    State::Moving { from, to, .. } => from == cpu || to == cpu,
+                })
+        {
+            return Err(Error::ActiveGrant);
+        }
+        self.admission[cpu] = Admission::Drained;
+        Ok(())
+    }
+
     #[cfg(any(feature = "vm-test", test))]
     pub(crate) fn begin_migration(
         &mut self,
@@ -342,6 +398,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         if cpu != from {
             return Err(Error::NotOwner);
         }
+        self.require_eligible(to)?;
         let generation = self.stamp()?;
         assert!(self.ready[from].remove(id));
         self.reservations[from] += 1;
@@ -369,7 +426,10 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
             return Err(Error::NotOwner);
         }
         let (index, order) = self.in_transit(grant)?;
-        if let Err(error) = self.publish_ready(index, cpu) {
+        if let Err(error) = self
+            .require_eligible(cpu)
+            .and_then(|()| self.publish_ready(index, cpu))
+        {
             self.rollback(index, grant.from, order);
             return Err(error);
         }
@@ -458,6 +518,14 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
             Ok(())
         } else {
             Err(Error::InvalidCpu)
+        }
+    }
+
+    fn require_eligible(&self, cpu: Cpu) -> Result<(), Error> {
+        if self.admission[cpu] == Admission::Eligible {
+            Ok(())
+        } else {
+            Err(Error::CpuUnavailable)
         }
     }
 
