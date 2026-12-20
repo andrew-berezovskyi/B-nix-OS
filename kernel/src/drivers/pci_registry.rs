@@ -148,7 +148,7 @@ pub(super) enum ReleaseError {
     Stale,
 }
 
-pub(super) struct Registry<const N: usize> {
+pub(crate) struct Registry<const N: usize> {
     identity: NonZeroU64,
     next_generation: NonZeroU64,
     entries: [Option<Entry>; N],
@@ -157,7 +157,7 @@ pub(super) struct Registry<const N: usize> {
 impl<const N: usize> Registry<N> {
     /// The trusted lifecycle owner supplies a distinct registry identity for
     /// each live authority. Tokens remain internal to that owner/boot.
-    pub(super) fn new(identity: NonZeroU64) -> Self {
+    pub(crate) fn new(identity: NonZeroU64) -> Self {
         Self {
             identity,
             next_generation: NonZeroU64::MIN,
@@ -165,7 +165,7 @@ impl<const N: usize> Registry<N> {
         }
     }
 
-    pub(super) fn active_count(&self) -> usize {
+    pub(crate) fn active_count(&self) -> usize {
         self.entries.iter().flatten().count()
     }
 
