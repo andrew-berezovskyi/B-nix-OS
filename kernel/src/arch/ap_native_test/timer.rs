@@ -17,32 +17,6 @@ const SENTINEL: u64 = 0x1357_9bdf;
 const FX_SENTINEL: u64 = 0x2468_ace0;
 static STATE: AtomicU8 = AtomicU8::new(IDLE);
 static TICKS: AtomicU64 = AtomicU64::new(0);
-static FAILURE: AtomicU8 = AtomicU8::new(0);
-static DEBUG_IP: AtomicU64 = AtomicU64::new(0);
-static DEBUG_SP: AtomicU64 = AtomicU64::new(0);
-static DEBUG_RAX: AtomicU64 = AtomicU64::new(0);
-static DEBUG_PROGRESS: AtomicU64 = AtomicU64::new(0);
-static DEBUG_R15: AtomicU64 = AtomicU64::new(0);
-static DEBUG_FRAME: AtomicU64 = AtomicU64::new(0);
-static DEBUG_FLAGS: AtomicU64 = AtomicU64::new(0);
-static DEBUG_R12: AtomicU64 = AtomicU64::new(0);
-
-pub(super) fn failure() -> impl core::fmt::Debug {
-    (
-        FAILURE.load(Ordering::Acquire),
-        STATE.load(Ordering::Acquire),
-        TICKS.load(Ordering::Acquire),
-        DEBUG_IP.load(Ordering::Relaxed),
-        DEBUG_SP.load(Ordering::Relaxed),
-        DEBUG_RAX.load(Ordering::Relaxed),
-        DEBUG_PROGRESS.load(Ordering::Relaxed),
-        DEBUG_R15.load(Ordering::Relaxed),
-        DEBUG_FRAME.load(Ordering::Relaxed),
-        DEBUG_FLAGS.load(Ordering::Relaxed),
-        DEBUG_R12.load(Ordering::Relaxed),
-    )
-}
-
 pub(super) fn ticks() -> u64 {
     TICKS.load(Ordering::Acquire)
 }
@@ -139,7 +113,6 @@ const _: () = assert!(size_of::<HardwareFrame>() == 20 * size_of::<u64>());
 
 #[unsafe(no_mangle)]
 extern "C" fn bnix_ap_native_timer_irq(frame: *const HardwareFrame) -> bool {
-    FAILURE.store(1, Ordering::Release);
     if !TIMER_ENABLED || !paging::interrupts_disabled() {
         return false;
     }
@@ -147,8 +120,6 @@ extern "C" fn bnix_ap_native_timer_irq(frame: *const HardwareFrame) -> bool {
     let lapic = REQUEST.lapic.load(Ordering::Relaxed);
     let root = REQUEST.root.load(Ordering::Relaxed);
     let delivered = TICKS.load(Ordering::Relaxed);
-    DEBUG_FRAME.store(frame.addr() as u64, Ordering::Relaxed);
-    FAILURE.store(2, Ordering::Release);
     if !mp::registered_ap(slot, lapic)
         || syscall::ap_native_slot().map(mp::NativeCpuSlot::index) != Some(slot)
         || paging::root() != root
@@ -164,14 +135,6 @@ extern "C" fn bnix_ap_native_timer_irq(frame: *const HardwareFrame) -> bool {
     // SAFETY: The active ordinary AP owner and complete aligned GPR/hardware
     // frame were verified in this registered AP's actual TSS RSP0 stack.
     let frame = unsafe { &*frame };
-    DEBUG_IP.store(frame.ip, Ordering::Relaxed);
-    DEBUG_SP.store(frame.sp, Ordering::Relaxed);
-    DEBUG_RAX.store(frame.registers[14], Ordering::Relaxed);
-    DEBUG_PROGRESS.store(frame.registers[1], Ordering::Relaxed);
-    DEBUG_R15.store(frame.registers[0], Ordering::Relaxed);
-    DEBUG_FLAGS.store(frame.flags, Ordering::Relaxed);
-    DEBUG_R12.store(frame.registers[3], Ordering::Relaxed);
-    FAILURE.store(3, Ordering::Release);
     let entry = REQUEST.entry.load(Ordering::Relaxed);
     let frame_valid = frame.cs == user::USER_CS
         && frame.ss == user::USER_SS
@@ -189,19 +152,8 @@ extern "C" fn bnix_ap_native_timer_irq(frame: *const HardwareFrame) -> bool {
     device.mask_elf_timer();
     let acknowledged = device.acknowledge_elf_timer();
     if !frame_valid || !device.elf_timer_masked() || !acknowledged {
-        FAILURE.store(
-            if !frame_valid {
-                4
-            } else if !device.elf_timer_masked() {
-                5
-            } else {
-                6
-            },
-            Ordering::Release,
-        );
         return false;
     }
-    FAILURE.store(7, Ordering::Release);
     if TICKS
         .compare_exchange(
             delivered,

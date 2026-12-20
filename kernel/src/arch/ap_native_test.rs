@@ -329,12 +329,8 @@ pub(crate) fn run_bsp(
                 Ordering::Release,
             );
             REQUEST.generation.store(generation, Ordering::Release);
-            ap_wake::send_generation(device, lapic, generation).unwrap_or_else(|error| {
-                panic!(
-                    "ordinary AP context loan timed out: {error}, timer={:x?}",
-                    timer::failure()
-                )
-            });
+            ap_wake::send_generation(device, lapic, generation)
+                .expect("ordinary AP context loan timed out");
             assert_eq!(REQUEST.generation.load(Ordering::Acquire), 0);
             assert_eq!(REQUEST.acknowledged.load(Ordering::Acquire), generation);
             assert_eq!(REQUEST.acknowledged_root.load(Ordering::Acquire), root);
