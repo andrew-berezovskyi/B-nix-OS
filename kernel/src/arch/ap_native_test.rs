@@ -10,7 +10,31 @@ use crate::boot::mp::Boot;
 use crate::memory::paging::{Error, Tables, space::AddressSpace};
 use crate::process::{self, Outcome, elf::load_ap_probe};
 
-pub(crate) const ENABLED: bool = matches!(option_env!("BNIX_AP_NATIVE_CONTEXT_TEST"), Some(value) if matches!(value.as_bytes(), [b'1']));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fault {
+    vector: usize,
+    code: u64,
+    address: u64,
+}
+
+const EXPECTED_FAULT: Option<Fault> = if cfg!(bnix_ap_native_fault_ud) {
+    Some(Fault {
+        vector: 6,
+        code: 0,
+        address: 0,
+    })
+} else if cfg!(bnix_ap_native_fault_pf) {
+    Some(Fault {
+        vector: 14,
+        code: 4,
+        address: 0,
+    })
+} else {
+    None
+};
+pub(super) const FAULT_ENABLED: bool = EXPECTED_FAULT.is_some();
+pub(crate) const ENABLED: bool = FAULT_ENABLED
+    || matches!(option_env!("BNIX_AP_NATIVE_CONTEXT_TEST"), Some(value) if matches!(value.as_bytes(), [b'1']));
 const WAIT: usize = 250_000_000;
 const PATH: &str = "/bin/shell";
 const ROUNDS: u8 = 2;
@@ -37,6 +61,9 @@ struct Request {
     acknowledged: AtomicU8,
     acknowledged_root: AtomicU64,
     status: AtomicU32,
+    fault_vector: AtomicUsize,
+    fault_code: AtomicU64,
+    fault_address: AtomicU64,
 }
 
 static REQUEST: Request = Request {
@@ -51,6 +78,9 @@ static REQUEST: Request = Request {
     acknowledged: AtomicU8::new(0),
     acknowledged_root: AtomicU64::new(0),
     status: AtomicU32::new(u32::MAX),
+    fault_vector: AtomicUsize::new(usize::MAX),
+    fault_code: AtomicU64::new(0),
+    fault_address: AtomicU64::new(0),
 };
 
 pub(super) fn run_ap(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64, bytes: u64) {
@@ -129,8 +159,24 @@ fn execute(
         process::run_ap_terminal(space, entry, stack)
     })?
     .map_err(|_| "ordinary native AP process failed")?;
-    let Outcome::Exited(status) = outcome else {
-        return Err("ordinary native AP process did not exit");
+    let (status, fault) = match outcome {
+        Outcome::Exited(status) if generation == 2 || !FAULT_ENABLED => (status, None),
+        Outcome::Fault {
+            vector,
+            code,
+            address,
+        } if generation == 1 => {
+            let fault = Fault {
+                vector,
+                code,
+                address,
+            };
+            if Some(fault) != EXPECTED_FAULT {
+                return Err("ordinary AP fault did not match selected hardware witness");
+            }
+            (u32::MAX, Some(fault))
+        }
+        _ => return Err("ordinary native AP process returned an unexpected outcome"),
     };
     if paging::root() != root
         || !paging::interrupts_disabled()
@@ -141,6 +187,16 @@ fn execute(
     // No borrow of the loan is used after the release. The wake transport
     // additionally acknowledges this generation after this function returns.
     REQUEST.status.store(status, Ordering::Relaxed);
+    REQUEST.fault_vector.store(
+        fault.map_or(usize::MAX, |fault| fault.vector),
+        Ordering::Relaxed,
+    );
+    REQUEST
+        .fault_code
+        .store(fault.map_or(0, |fault| fault.code), Ordering::Relaxed);
+    REQUEST
+        .fault_address
+        .store(fault.map_or(0, |fault| fault.address), Ordering::Relaxed);
     REQUEST
         .acknowledged_root
         .store(user_root, Ordering::Relaxed);
@@ -178,6 +234,23 @@ pub(crate) fn run_bsp(
         load_ap_probe(tables, frames, file, &[PATH.as_bytes(), b"-c", command])
             .map_err(|_| Error::Control("ordinary AP context shell ELF rejected"))
     };
+    #[cfg(bnix_ap_native_fault_ud)]
+    let (first, first_ip, first_sp) = load_ap_probe(
+        tables,
+        frames,
+        include_bytes!(concat!(env!("OUT_DIR"), "/ap-fault-probe.elf")),
+        &[b"ap-fault-probe"],
+    )
+    .map_err(|_| Error::Control("ordinary AP invalid-opcode ELF rejected"))?;
+    #[cfg(bnix_ap_native_fault_pf)]
+    let (first, first_ip, first_sp) = load_ap_probe(
+        tables,
+        frames,
+        include_bytes!(concat!(env!("OUT_DIR"), "/ap-native-page-fault-probe.elf")),
+        &[b"ap-native-page-fault-probe"],
+    )
+    .map_err(|_| Error::Control("ordinary AP page-fault ELF rejected"))?;
+    #[cfg(not(any(bnix_ap_native_fault_ud, bnix_ap_native_fault_pf)))]
     let (first, first_ip, first_sp) = load(frames, b"echo ap-native-forbidden-output")?;
     let (second, second_ip, second_sp) = match load(frames, b"exit 29") {
         Ok(task) => task,
@@ -218,6 +291,9 @@ pub(crate) fn run_bsp(
             REQUEST.entry.store(ip, Ordering::Relaxed);
             REQUEST.stack.store(sp, Ordering::Relaxed);
             REQUEST.status.store(u32::MAX, Ordering::Relaxed);
+            REQUEST.fault_vector.store(usize::MAX, Ordering::Relaxed);
+            REQUEST.fault_code.store(0, Ordering::Relaxed);
+            REQUEST.fault_address.store(0, Ordering::Relaxed);
             REQUEST.acknowledged_root.store(0, Ordering::Relaxed);
             REQUEST.space.store(
                 ptr::from_ref(space)
@@ -231,9 +307,30 @@ pub(crate) fn run_bsp(
             assert_eq!(REQUEST.generation.load(Ordering::Acquire), 0);
             assert_eq!(REQUEST.acknowledged.load(Ordering::Acquire), generation);
             assert_eq!(REQUEST.acknowledged_root.load(Ordering::Acquire), root);
-            assert_eq!(REQUEST.status.load(Ordering::Acquire), exit);
-            assert_eq!(DENIED.load(Ordering::Acquire), 1);
-            assert_eq!(DENIED_WRITE.load(Ordering::Acquire), 1);
+            let fault = if generation == 1 {
+                EXPECTED_FAULT
+            } else {
+                None
+            };
+            assert_eq!(
+                REQUEST.status.load(Ordering::Acquire),
+                if fault.is_some() { u32::MAX } else { exit }
+            );
+            assert_eq!(
+                REQUEST.fault_vector.load(Ordering::Acquire),
+                fault.map_or(usize::MAX, |fault| fault.vector)
+            );
+            assert_eq!(
+                REQUEST.fault_code.load(Ordering::Acquire),
+                fault.map_or(0, |fault| fault.code)
+            );
+            assert_eq!(
+                REQUEST.fault_address.load(Ordering::Acquire),
+                fault.map_or(0, |fault| fault.address)
+            );
+            let expected_denials = usize::from(!FAULT_ENABLED);
+            assert_eq!(DENIED.load(Ordering::Acquire), expected_denials);
+            assert_eq!(DENIED_WRITE.load(Ordering::Acquire), expected_denials);
             assert!(REQUEST.space.load(Ordering::Acquire).is_null());
             assert_eq!(paging::root(), kernel_root);
             assert_eq!(frames.available(), retained);
@@ -246,8 +343,15 @@ pub(crate) fn run_bsp(
     assert_eq!(frames.available(), baseline);
     assert!(paging::interrupts_disabled());
     let cpus = boot.cpus().len();
-    serial::line(format_args!(
-        "BNIX_AP_NATIVE_CONTEXT_OK cpus={cpus} aps=1 tasks=2 exits=2 generations=2 denied=1 frames=recovered irq=masked"
-    ));
+    if let Some(fault) = EXPECTED_FAULT {
+        serial::line(format_args!(
+            "BNIX_AP_NATIVE_FAULT_OK cpus={cpus} aps=1 tasks=2 vector={} error={:#x} cr2={:#x} faults=1 healthy=29 generations=2 frames=recovered irq=masked",
+            fault.vector, fault.code, fault.address
+        ));
+    } else {
+        serial::line(format_args!(
+            "BNIX_AP_NATIVE_CONTEXT_OK cpus={cpus} aps=1 tasks=2 exits=2 generations=2 denied=1 frames=recovered irq=masked"
+        ));
+    }
     Ok(())
 }

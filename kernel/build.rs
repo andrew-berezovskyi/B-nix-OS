@@ -11,12 +11,32 @@ fn main() {
         return;
     }
     println!("cargo:rustc-check-cfg=cfg(bnix_ap_elf_fault)");
+    println!("cargo:rustc-check-cfg=cfg(bnix_ap_native_fault_ud)");
+    println!("cargo:rustc-check-cfg=cfg(bnix_ap_native_fault_pf)");
+    println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_FAULT_TEST");
+    println!("cargo:rerun-if-env-changed=BNIX_AP_NATIVE_FAULT_TEST");
     build_probe("elf-probe", "bnix_elf_probe");
-    if env::var_os("BNIX_AP_ELF_FAULT_TEST").as_deref() == Some(std::ffi::OsStr::new("1")) {
+    let private_fault =
+        env::var_os("BNIX_AP_ELF_FAULT_TEST").as_deref() == Some(std::ffi::OsStr::new("1"));
+    if private_fault {
         println!("cargo:rustc-cfg=bnix_ap_elf_fault");
+    }
+    let native_fault = env::var("BNIX_AP_NATIVE_FAULT_TEST").ok();
+    match native_fault.as_deref() {
+        Some("ud") => println!("cargo:rustc-cfg=bnix_ap_native_fault_ud"),
+        Some("pf") => {
+            println!("cargo:rustc-cfg=bnix_ap_native_fault_pf");
+            build_probe(
+                "ap-native-page-fault-probe",
+                "bnix_ap_native_page_fault_probe",
+            );
+        }
+        None => {}
+        Some(_) => panic!("unsupported ordinary AP fault profile"),
+    }
+    if private_fault || native_fault.as_deref() == Some("ud") {
         build_probe("ap-fault-probe", "bnix_ap_fault_probe");
     }
-    println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_FAULT_TEST");
     println!("cargo:rustc-check-cfg=cfg(bnix_ap_elf_timer)");
     println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_TIMER_TEST");
     println!("cargo:rerun-if-env-changed=BNIX_AP_ELF_DETACH_TEST");
