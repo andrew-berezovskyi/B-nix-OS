@@ -23,6 +23,7 @@ pub enum MountError<E> {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error<E> {
+    Released,
     DuplicateProcess,
     ProcessLimit,
     UnknownProcess,
@@ -30,6 +31,68 @@ pub enum Error<E> {
     InvalidDescriptor,
     Lookup(volume_read::Error<E>),
     Descriptor(bnix_vfs::Error<volume_read::Error<E>>),
+}
+
+/// Actual live ownership, derived from the volume's own process tables.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OwnershipSummary {
+    pub registered_processes: usize,
+    pub open_descriptors: usize,
+}
+
+/// A logical owner has finished. The checkpoint records its last verified
+/// identity; if recovery is required, do not assume it is still selected on
+/// the device. This record does not attest to device reset or new durability.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReleaseEvidence {
+    pub last_verified_checkpoint: Checkpoint,
+    pub recovery_required: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReleaseError {
+    Busy(OwnershipSummary),
+}
+
+/// Shared logical state of the read-only and writable owners. Writable
+/// terminal I/O failures preserve the recovery distinction after release.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Lifecycle {
+    Active,
+    RecoveryRequired,
+    Released { recovery_required: bool },
+}
+
+impl Lifecycle {
+    pub(crate) fn is_released(self) -> bool {
+        matches!(self, Self::Released { .. })
+    }
+
+    pub(crate) fn requires_recovery(self) -> bool {
+        matches!(
+            self,
+            Self::RecoveryRequired
+                | Self::Released {
+                    recovery_required: true
+                }
+        )
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        checkpoint: Checkpoint,
+        ownership: OwnershipSummary,
+    ) -> Result<ReleaseEvidence, ReleaseError> {
+        if ownership != OwnershipSummary::default() {
+            return Err(ReleaseError::Busy(ownership));
+        }
+        let recovery_required = self.requires_recovery();
+        *self = Self::Released { recovery_required };
+        Ok(ReleaseEvidence {
+            last_verified_checkpoint: checkpoint,
+            recovery_required,
+        })
+    }
 }
 
 struct Process<const FILES: usize> {
@@ -42,10 +105,14 @@ struct Process<const FILES: usize> {
 /// The caller must guarantee media stability and pass authenticated process
 /// identities and credentials from its scheduler or service boundary.
 /// Dropping this owner closes all handles before its exclusive borrow ends.
+/// To verify orderly shutdown, explicitly finish after retiring all callers.
+/// Finishing disables the logical owner but retains the Rust device borrow
+/// until the caller drops it; the transport owner still owes its own teardown.
 pub struct MountedVolume<'device, 'root, D, const PROCESSES: usize, const FILES: usize> {
     processes: [Option<Process<FILES>>; PROCESSES],
     reader: Reader<'device, 'root, D>,
     summary: inventory::Summary,
+    lifecycle: Lifecycle,
 }
 
 pub struct ReadScratch<'a> {
@@ -100,6 +167,7 @@ impl<'device, 'root, D: BlockDevice, const PROCESSES: usize, const FILES: usize>
             processes: [const { None }; PROCESSES],
             reader,
             summary,
+            lifecycle: Lifecycle::Active,
         })
     }
 
@@ -111,6 +179,35 @@ impl<'device, 'root, D: BlockDevice, const PROCESSES: usize, const FILES: usize>
         &self.summary
     }
 
+    pub fn ownership(&self) -> OwnershipSummary {
+        OwnershipSummary {
+            registered_processes: self.processes.iter().flatten().count(),
+            open_descriptors: self
+                .processes
+                .iter()
+                .flatten()
+                .map(|process| process.descriptors.open_count())
+                .sum(),
+        }
+    }
+
+    /// Finish an already-drained logical owner without backend access.
+    /// Busy leaves processes, descriptors and cursors intact. Repeating a
+    /// successful finish returns the same evidence and cannot reopen it.
+    pub fn finish_release(&mut self) -> Result<ReleaseEvidence, ReleaseError> {
+        let checkpoint = self.checkpoint();
+        let ownership = self.ownership();
+        self.lifecycle.finish(checkpoint, ownership)
+    }
+
+    fn check_not_released(&self) -> Result<(), Error<D::Error>> {
+        if self.lifecycle.is_released() {
+            Err(Error::Released)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Register one live caller identity. Its credentials stay fixed until
     /// removal. The service must not reuse an identity while stale calls exist.
     pub fn register(
@@ -118,6 +215,7 @@ impl<'device, 'root, D: BlockDevice, const PROCESSES: usize, const FILES: usize>
         id: NonZeroU64,
         credentials: Credentials,
     ) -> Result<(), Error<D::Error>> {
+        self.check_not_released()?;
         if self
             .processes
             .iter()
@@ -141,6 +239,7 @@ impl<'device, 'root, D: BlockDevice, const PROCESSES: usize, const FILES: usize>
 
     /// Remove a caller and drop all its open handles and cursors together.
     pub fn remove(&mut self, id: NonZeroU64) -> Result<(), Error<D::Error>> {
+        self.check_not_released()?;
         let slot = self
             .processes
             .iter_mut()
@@ -157,6 +256,7 @@ impl<'device, 'root, D: BlockDevice, const PROCESSES: usize, const FILES: usize>
         scratch: PathScratch<'_>,
         limits: Limits,
     ) -> Result<usize, Error<D::Error>> {
+        self.check_not_released()?;
         let process = process(&mut self.processes, id).ok_or(Error::UnknownProcess)?;
         if process.descriptors.is_full() {
             return Err(Error::DescriptorLimit);
@@ -178,6 +278,7 @@ impl<'device, 'root, D: BlockDevice, const PROCESSES: usize, const FILES: usize>
         output: &mut [u8],
         scratch: ReadScratch<'_>,
     ) -> Result<usize, Error<D::Error>> {
+        self.check_not_released()?;
         let process = process(&mut self.processes, id).ok_or(Error::UnknownProcess)?;
         process
             .descriptors
@@ -198,6 +299,7 @@ impl<'device, 'root, D: BlockDevice, const PROCESSES: usize, const FILES: usize>
         descriptor: usize,
         seek: Seek,
     ) -> Result<u64, Error<D::Error>> {
+        self.check_not_released()?;
         let process = process(&mut self.processes, id).ok_or(Error::UnknownProcess)?;
         process
             .descriptors
@@ -218,6 +320,7 @@ impl<'device, 'root, D: BlockDevice, const PROCESSES: usize, const FILES: usize>
     }
 
     pub fn close(&mut self, id: NonZeroU64, descriptor: usize) -> Result<(), Error<D::Error>> {
+        self.check_not_released()?;
         let process = process(&mut self.processes, id).ok_or(Error::UnknownProcess)?;
         process
             .descriptors

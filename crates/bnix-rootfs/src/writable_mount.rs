@@ -20,7 +20,10 @@ use crate::{
     file::{Access, Credentials},
     file_write::{self, Outcome},
     inventory,
-    mounted::{MountError, MountedVolume, ReadScratch},
+    mounted::{
+        Lifecycle, MountError, MountedVolume, OwnershipSummary, ReadScratch, ReleaseError,
+        ReleaseEvidence,
+    },
     namespace_edit::{self, Change, Creation, GuardedRequest, GuardedTarget, Removal},
     space::Extent,
     volume_read::{self, Limits, PathScratch, Reader},
@@ -30,6 +33,7 @@ const MAX_NAME: usize = 128;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error<E> {
+    Released,
     Mount(MountError<E>),
     Lookup(volume_read::Error<E>),
     Write(file_write::Error<E>),
@@ -154,7 +158,7 @@ pub struct WritableMount<'device, D, const PROCESSES: usize, const FILES: usize>
     device: &'device mut D,
     geometry: Geometry,
     checkpoint: Checkpoint,
-    healthy: bool,
+    lifecycle: Lifecycle,
     processes: [Option<Process<FILES>>; PROCESSES],
 }
 
@@ -180,7 +184,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
             device,
             geometry,
             checkpoint,
-            healthy: true,
+            lifecycle: Lifecycle::Active,
             processes: [const { None }; PROCESSES],
         })
     }
@@ -190,7 +194,28 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
     }
 
     pub fn requires_recovery(&self) -> bool {
-        !self.healthy
+        self.lifecycle.requires_recovery()
+    }
+
+    pub fn ownership(&self) -> OwnershipSummary {
+        OwnershipSummary {
+            registered_processes: self.processes.iter().flatten().count(),
+            open_descriptors: self
+                .processes
+                .iter()
+                .flatten()
+                .map(|process| process.handles.iter().flatten().count())
+                .sum(),
+        }
+    }
+
+    /// Finish only after all callers retire. Closing/removing remains valid
+    /// while recovery is required. Finishing does no I/O, preserves the
+    /// last verified checkpoint and recovery status, and is idempotent.
+    /// The exclusive device borrow and transport reset remain separate.
+    pub fn finish_release(&mut self) -> Result<ReleaseEvidence, ReleaseError> {
+        let ownership = self.ownership();
+        self.lifecycle.finish(self.checkpoint, ownership)
     }
 
     pub fn register(
@@ -424,7 +449,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                 )
                 .map_err(|error| self.lookup_failure(error))?;
             if file.inode_id() != handle.inode {
-                self.healthy = false;
+                self.lifecycle = Lifecycle::RecoveryRequired;
                 return Err(Error::Stale);
             }
             Some(file)
@@ -458,14 +483,14 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                 // These preflight errors may indicate an exhausted or stale
                 // transport even though no new sector has been submitted.
                 if matches!(error, file_write::Error::Layout) {
-                    self.healthy = false;
+                    self.lifecycle = Lifecycle::RecoveryRequired;
                 }
                 self.write_failure(error)
             }
             Err(error) => {
                 // A source or old-data read failure can follow earlier staged
                 // writes. Preserve the exact stream evidence and fail closed.
-                self.healthy = false;
+                self.lifecycle = Lifecycle::RecoveryRequired;
                 Err(Error::StreamWrite(error))
             }
         }
@@ -522,7 +547,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                 Ok(count)
             }
             _ => {
-                self.healthy = false;
+                self.lifecycle = Lifecycle::RecoveryRequired;
                 Err(Error::RecoveryRequired)
             }
         }
@@ -554,7 +579,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                 | file_write::Error::UncertainIndexTransfer { .. }
                 | file_write::Error::Publish(_)
         ) {
-            self.healthy = false;
+            self.lifecycle = Lifecycle::RecoveryRequired;
         }
         Err(Error::Write(error))
     }
@@ -932,7 +957,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                 Ok(namespace_edit::Outcome::Committed(commit))
             }
             Ok(_) => {
-                self.healthy = false;
+                self.lifecycle = Lifecycle::RecoveryRequired;
                 Err(Error::RecoveryRequired)
             }
             Err(error) => self.namespace_failure(error),
@@ -1082,7 +1107,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                 Ok(namespace_edit::Outcome::Committed(commit))
             }
             Ok(_) => {
-                self.healthy = false;
+                self.lifecycle = Lifecycle::RecoveryRequired;
                 Err(Error::RecoveryRequired)
             }
             Err(error) => self.namespace_failure(error),
@@ -1110,7 +1135,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                 | namespace_edit::Error::UncertainShortWrite { .. }
                 | namespace_edit::Error::Publish(_)
         ) {
-            self.healthy = false;
+            self.lifecycle = Lifecycle::RecoveryRequired;
         }
         Err(Error::Namespace(error))
     }
@@ -1176,14 +1201,15 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                         | crate::file::Error::GeometryChanged
                 )
         ) {
-            self.healthy = false;
+            self.lifecycle = Lifecycle::RecoveryRequired;
         }
         Error::Lookup(error)
     }
 
     fn check_healthy(&mut self) -> Result<(), Error<D::Error>> {
-        if !self.healthy || self.device.geometry() != self.geometry {
-            self.healthy = false;
+        self.check_not_released()?;
+        if self.lifecycle.requires_recovery() || self.device.geometry() != self.geometry {
+            self.lifecycle = Lifecycle::RecoveryRequired;
             return Err(Error::RecoveryRequired);
         }
         Ok(())
@@ -1196,18 +1222,27 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         let reader = match Reader::open(self.device, self.checkpoint.volume, root) {
             Ok(reader) => reader,
             Err(error) => {
-                self.healthy = false;
+                self.lifecycle = Lifecycle::RecoveryRequired;
                 return Err(Error::Lookup(error));
             }
         };
         if reader.checkpoint() != self.checkpoint {
-            self.healthy = false;
+            self.lifecycle = Lifecycle::RecoveryRequired;
             return Err(Error::Stale);
         }
         Ok(reader)
     }
 
+    fn check_not_released(&self) -> Result<(), Error<D::Error>> {
+        if self.lifecycle.is_released() {
+            Err(Error::Released)
+        } else {
+            Ok(())
+        }
+    }
+
     fn process_index(&self, id: NonZeroU64) -> Result<usize, Error<D::Error>> {
+        self.check_not_released()?;
         self.processes
             .iter()
             .position(|entry| entry.as_ref().is_some_and(|process| process.id == id))
