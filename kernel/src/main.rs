@@ -189,7 +189,9 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     let native_result = {
         let kernel = memory::paging::frozen::seal(tables, &mut frames)
             .unwrap_or_else(|error| panic!("frozen kernel tables: {error:?}"));
-        process::boot_init(kernel, &mut frames, init, &archive)
+        let owner = memory::frame_access::SharedFrames::new(&mut frames);
+        let mut handle = &owner;
+        process::boot_init(kernel, &mut handle, init, &archive)
     };
     native_result.unwrap_or_else(|error| panic!("native init: {error:?}"));
     arch::serial::line(format_args!("BNIX_PMM_FREE frames={}", frames.available()));

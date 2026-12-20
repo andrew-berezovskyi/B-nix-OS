@@ -2,12 +2,17 @@
 
 use core::fmt;
 
-use bnix_memory::{FRAME_BYTES, FrameAllocator};
+use bnix_memory::FRAME_BYTES;
+#[cfg(feature = "vm-test")]
+use bnix_memory::FrameAllocator;
 
 use super::native_scheduler::Task;
 #[cfg(feature = "vm-test")]
 use super::{Outcome, run_address_space};
-use crate::memory::paging::{Error, Permissions, Tables, space::AddressSpace};
+use crate::memory::{
+    frame_access::FrameAccess,
+    paging::{Error, Permissions, Tables, space::AddressSpace},
+};
 
 pub(crate) const STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
 const STACK_BOTTOM: u64 = STACK_TOP - 4 * FRAME_BYTES;
@@ -64,7 +69,7 @@ impl<'kernel> Loaded<'kernel> {
 
 pub(super) fn load<'kernel>(
     kernel: &'kernel Tables,
-    frames: &mut FrameAllocator<'_>,
+    frames: &mut impl FrameAccess,
     file: &[u8],
     args: &[&[u8]],
     env: &[&[u8]],
@@ -99,7 +104,7 @@ pub(crate) fn load_ap_probe<'kernel>(
 
 fn initialize(
     space: &mut AddressSpace<'_>,
-    frames: &mut FrameAllocator<'_>,
+    frames: &mut impl FrameAccess,
     image: &bnix_elf::Image<'_>,
     args: &[&[u8]],
     env: &[&[u8]],

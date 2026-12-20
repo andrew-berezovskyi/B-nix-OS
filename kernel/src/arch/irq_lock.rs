@@ -1,6 +1,6 @@
 //! Local IRQ masking combined with cross-CPU acquire/release synchronization.
 //!
-//! Lock ordering is caller-owned. The current SMP fixture uses one leaf lock.
+//! Lock ordering is caller-owned. Physical frame bookkeeping uses a leaf lock.
 //! No blocking, nested allocator calls, device I/O, or nested acquisition.
 //! A guard may protect leaf frame bookkeeping that takes no other lock.
 //! NMI, machine-check, and double-fault paths must never acquire this lock.
@@ -122,6 +122,11 @@ std::thread_local! {
 }
 
 #[cfg(test)]
+pub(crate) fn test_interrupts_enabled() -> bool {
+    IF.get()
+}
+
+#[cfg(test)]
 fn mask_local() -> bool {
     IF.replace(false)
 }
@@ -138,21 +143,21 @@ mod tests {
     fn failed_try_and_timeout_restore_local_state() {
         let lock = IrqLock::new(0);
         assert!(lock.lock_bounded(0).is_none());
-        assert!(IF.get());
+        assert!(test_interrupts_enabled());
         let owner = lock.try_lock().unwrap();
-        assert!(!IF.get());
+        assert!(!test_interrupts_enabled());
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 assert!(lock.lock_bounded(8).is_none());
-                assert!(IF.get());
+                assert!(test_interrupts_enabled());
                 IF.set(false);
                 assert!(lock.try_lock().is_none());
-                assert!(!IF.get());
+                assert!(!test_interrupts_enabled());
             });
         });
-        assert!(!IF.get());
+        assert!(!test_interrupts_enabled());
         drop(owner);
-        assert!(IF.get());
+        assert!(test_interrupts_enabled());
     }
 
     #[test]
@@ -164,13 +169,13 @@ mod tests {
                     for _ in 0..128 {
                         loop {
                             if let Some(mut count) = lock.try_lock() {
-                                assert!(!IF.get());
+                                assert!(!test_interrupts_enabled());
                                 *count += 1;
                                 break;
                             }
                             std::thread::yield_now();
                         }
-                        assert!(IF.get());
+                        assert!(test_interrupts_enabled());
                     }
                 });
             }

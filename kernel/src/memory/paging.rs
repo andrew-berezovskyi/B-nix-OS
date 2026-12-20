@@ -7,6 +7,8 @@ use bnix_memory::{FRAME_BYTES, FrameAllocator};
 
 use crate::{arch, boot};
 
+use super::frame_access::FrameAccess;
+
 #[cfg(feature = "vm-test")]
 pub(crate) mod display;
 mod firmware;
@@ -279,7 +281,7 @@ impl Tables {
         unsafe { write_volatile(self.entry(table, slot), value) };
     }
 
-    fn new_table(&self, frames: &mut FrameAllocator<'_>) -> Result<u64, Error> {
+    fn new_table(&self, frames: &mut impl FrameAccess) -> Result<u64, Error> {
         let frame = frames.allocate().ok_or(Error::OutOfFrames)?;
         self.clear_new_table(frame);
         Ok(frame)
@@ -315,7 +317,7 @@ impl Tables {
     fn leaf_table(
         &self,
         indices: [usize; 4],
-        frames: &mut FrameAllocator<'_>,
+        frames: &mut impl FrameAccess,
         user: bool,
     ) -> Result<u64, Error> {
         let flags = PRESENT | WRITABLE | if user { USER } else { 0 };
@@ -510,7 +512,7 @@ impl Tables {
         page: u64,
         indices: [usize; 4],
         permissions: Permissions,
-        frames: &mut FrameAllocator<'_>,
+        frames: &mut impl FrameAccess,
         user: bool,
     ) -> Result<u64, Error> {
         if user && (page == 0 || page >= 0x0000_8000_0000_0000) {
@@ -568,7 +570,7 @@ impl Tables {
         &mut self,
         page: u64,
         indices: [usize; 4],
-        frames: &mut FrameAllocator<'_>,
+        frames: &mut impl FrameAccess,
     ) -> Result<(), Error> {
         let path = self.path(indices)?;
         let entry = self.read(path[3], indices[3]);
@@ -601,7 +603,7 @@ impl Tables {
         direct: u64,
         table: u64,
         slot: usize,
-        frames: &mut FrameAllocator<'_>,
+        frames: &mut impl FrameAccess,
     ) {
         self.write(
             table,
