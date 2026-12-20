@@ -195,16 +195,17 @@ impl<'kernel> AddressSpace<'kernel> {
     }
 
     /// # Safety
-    /// The callback must stay on this BSP with interrupts disabled and
-    /// return with the same root active. The borrowed kernel mappings and
-    /// the process root must stay installed for the duration of the callback.
+    /// The callback must stay on its authorized CPU with interrupts disabled
+    /// and return with the same root active. The borrowed kernel mappings and
+    /// the process root must stay installed and unchanged for the duration of
+    /// the callback. Production process activation remains on the BSP.
     pub(crate) unsafe fn with_active<T>(&self, operation: impl FnOnce() -> T) -> Result<T, Error> {
         let previous = paging::root();
         if !paging::interrupts_disabled()
             || (previous != self.kernel.root && previous != self.tables.root)
         {
             return Err(Error::Control(
-                "process access requires the BSP with interrupts disabled",
+                "process access requires its kernel root with interrupts disabled",
             ));
         }
         let switched = previous != self.tables.root;

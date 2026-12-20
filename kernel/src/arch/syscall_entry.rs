@@ -35,6 +35,11 @@ const _: () = {
 };
 
 impl EntryScratch {
+    #[cfg(feature = "vm-test")]
+    pub(super) fn continuation_clear(&self) -> bool {
+        self.supervisor_sp == 0 && self.scheduled_frame == 0 && self.scheduled_extended == 0
+    }
+
     pub(super) const fn new(rsp0: u64, self_pointer: u64) -> Self {
         Self {
             user_sp: 0,

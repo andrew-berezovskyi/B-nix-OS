@@ -18,7 +18,8 @@ global_asm!(include_str!("mp.S"));
 
 const AP_COUNT: usize = MAX_CPUS - 1;
 #[cfg(feature = "vm-test")]
-const AP_RING3: bool = super::ap_ring3::ENABLED
+const AP_RING3: bool = super::ap_native_test::ENABLED
+    || super::ap_ring3::ENABLED
     || super::ap_syscall::ENABLED
     || super::ap_syscall::elf::ENABLED
     || super::ap_syscall::elf::WAKE_ENABLED
@@ -64,6 +65,11 @@ pub(super) fn registered_ap(slot: usize, lapic_id: u32) -> bool {
     slot != NATIVE_BSP.load(Ordering::Acquire)
         && local_xapic_id(false) == Some(lapic_id)
         && IDENTITIES.active(slot, current_gdtr().base)
+}
+
+#[cfg(feature = "vm-test")]
+pub(super) fn native_ap_slot(slot: usize, lapic_id: u32) -> Option<NativeCpuSlot> {
+    registered_ap(slot, lapic_id).then_some(NativeCpuSlot(slot))
 }
 
 fn current_gdtr() -> DescriptorPointer {
@@ -215,7 +221,8 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
                     Gate::interrupt(super::ap_ring3::bnix_ap_ring3_gate, 0, 3);
             }
             if super::apic::ENABLED {
-                let gate = if super::ap_wake::ENABLED
+                let gate = if super::ap_native_test::ENABLED
+                    || super::ap_wake::ENABLED
                     || super::ap_syscall::elf::WAKE_ENABLED
                     || super::smp_ipc_test::ENABLED
                     || super::ap_syscall::ipc::ENABLED
@@ -436,7 +443,17 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
         }
         phase.store(READY, Ordering::Release);
         #[cfg(feature = "vm-test")]
-        if super::ap_syscall::ipc::ENABLED {
+        if super::ap_native_test::ENABLED {
+            super::ap_native_test::run_ap(
+                topology_slot,
+                lapic_id,
+                root,
+                rsp0,
+                stack_top,
+                STACK_BYTES as u64,
+            );
+            super::halt();
+        } else if super::ap_syscall::ipc::ENABLED {
             super::ap_syscall::ipc::run_ap(
                 topology_slot,
                 lapic_id,

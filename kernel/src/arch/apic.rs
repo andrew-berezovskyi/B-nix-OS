@@ -15,7 +15,8 @@ pub(crate) const TLB_TEST: bool = super::tlb_shootdown::ENABLED
         Some(value) => matches!(value.as_bytes(), [b'1']),
         None => false,
     };
-pub(crate) const ENABLED: bool = super::ap_wake::ENABLED
+pub(crate) const ENABLED: bool = super::ap_native_test::ENABLED
+    || super::ap_wake::ENABLED
     || super::smp_ipc_test::ENABLED
     || super::ap_syscall::ipc::ENABLED
     || super::ap_syscall::elf::WAKE_ENABLED
