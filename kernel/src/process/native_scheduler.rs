@@ -12,18 +12,74 @@ use crate::{
 #[cfg(feature = "vm-test")]
 use super::run_scheduled;
 use super::{Outcome, Slice, run_scheduled_with_console};
+#[cfg(not(feature = "vm-test"))]
+use crate::memory::paging::space::RootIdentity;
+
+#[cfg(not(feature = "vm-test"))]
+struct BoundContinuation {
+    root: RootIdentity,
+    state: UserContinuation,
+}
 
 pub(super) struct Task<'kernel> {
     pub(super) space: AddressSpace<'kernel>,
+    #[cfg(feature = "vm-test")]
     pub(super) continuation: UserContinuation,
+    #[cfg(not(feature = "vm-test"))]
+    continuation: BoundContinuation,
 }
 
 impl<'kernel> Task<'kernel> {
     pub(super) fn new(space: AddressSpace<'kernel>, entry: u64, stack: u64) -> Self {
+        let state = UserContinuation::new(entry, stack);
+        #[cfg(not(feature = "vm-test"))]
+        let continuation = BoundContinuation {
+            root: space.identity(),
+            state,
+        };
+        #[cfg(feature = "vm-test")]
+        let continuation = state;
         Self {
             space,
-            continuation: UserContinuation::new(entry, stack),
+            continuation,
         }
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    fn verify_continuation_root(&self) -> Result<(), Error> {
+        if self.continuation.root != self.space.identity() {
+            return Err(Error::Control(
+                "native continuation belongs to a different root lifetime",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn run_with_console(
+        &mut self,
+        can_read: bool,
+        external_files: bool,
+    ) -> Result<Slice, Error> {
+        #[cfg(not(feature = "vm-test"))]
+        let continuation = {
+            self.verify_continuation_root()?;
+            &mut self.continuation.state
+        };
+        #[cfg(feature = "vm-test")]
+        let continuation = &mut self.continuation;
+        run_scheduled_with_console(&self.space, continuation, can_read, external_files)
+    }
+
+    pub(super) fn set_syscall_result(&mut self, result: i64) {
+        #[cfg(not(feature = "vm-test"))]
+        let continuation = {
+            self.verify_continuation_root()
+                .expect("exact parked continuation root lifetime");
+            &mut self.continuation.state
+        };
+        #[cfg(feature = "vm-test")]
+        let continuation = &mut self.continuation;
+        continuation.set_syscall_result(result);
     }
 
     /// The current boot owner has one runnable task. Switch through real IRQ0

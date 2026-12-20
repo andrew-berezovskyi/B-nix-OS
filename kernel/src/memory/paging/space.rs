@@ -17,6 +17,12 @@ use crate::{
 mod activity;
 #[cfg(not(feature = "vm-test"))]
 use activity::RootActivity;
+#[cfg(not(feature = "vm-test"))]
+mod identity;
+#[cfg(not(feature = "vm-test"))]
+pub(crate) use identity::RootIdentity;
+#[cfg(not(feature = "vm-test"))]
+use identity::RootLifetime;
 
 pub(super) const USER_END: u64 = 0x0000_8000_0000_0000;
 const USER_SLOTS: usize = ENTRIES / 2;
@@ -30,6 +36,8 @@ pub(crate) struct AddressSpace<'kernel> {
     owned_frames: usize,
     #[cfg(not(feature = "vm-test"))]
     activity: RootActivity,
+    #[cfg(not(feature = "vm-test"))]
+    root_lifetime: RootLifetime,
     bsp_only: PhantomData<*mut ()>,
 }
 
@@ -53,6 +61,17 @@ impl<'kernel> AddressSpace<'kernel> {
             }
             kernel.write(root, slot, entry);
         }
+        #[cfg(not(feature = "vm-test"))]
+        let root_lifetime = match RootLifetime::issue() {
+            Some(lifetime) => lifetime,
+            None => {
+                frames
+                    .free(root)
+                    .expect("unpublished process root is owned");
+                assert_eq!(owned_frames, 0);
+                return Err(Error::Control("process root lifetime exhausted"));
+            }
+        };
         assert_eq!(owned_frames, 1);
         Ok(Self {
             kernel,
@@ -66,6 +85,8 @@ impl<'kernel> AddressSpace<'kernel> {
             owned_frames,
             #[cfg(not(feature = "vm-test"))]
             activity: RootActivity::new(),
+            #[cfg(not(feature = "vm-test"))]
+            root_lifetime,
             bsp_only: PhantomData,
         })
     }
@@ -374,6 +395,11 @@ impl<'kernel> AddressSpace<'kernel> {
 
     pub(crate) fn root(&self) -> u64 {
         self.tables.root
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    pub(crate) fn identity(&self) -> RootIdentity {
+        self.root_lifetime.for_root(self.tables.root)
     }
 
     pub(crate) fn valid_return(&self, ip: u64, sp: u64) -> bool {
