@@ -587,8 +587,60 @@ fn boot_init_inner<'kernel>(
     };
     #[cfg(not(feature = "vm-test"))]
     let (outcome, preemptions, tasks, spawned, reaped, parked_waits, reads, bytes, idle_ticks) = {
-        let report = native_scheduler::processes::Processes::<8>::new(task)
-            .run_boot(kernel, frames, archive, external)?;
+        use crate::memory::heap;
+        use native_scheduler::processes::Processes;
+
+        let heap_before = heap::usage();
+        let requested = core::mem::size_of::<Processes<'_, 8>>();
+        let result = match Processes::<8>::try_heap(task, frames) {
+            Ok(mut owner) => {
+                let held = heap::usage();
+                let address = owner.as_ptr().addr();
+                // The vector is never resized and the entire real scheduler
+                // borrows its single live element at this stable heap address.
+                let result = owner[0].run_boot(kernel, frames, archive, external);
+                let stable = owner.as_ptr().addr() == address && owner.len() == 1;
+                // Even an error drains the task roots inside run_boot. Drop
+                // the scheduler allocation before measuring conservation.
+                drop(owner);
+                if stable {
+                    result.map(|report| (report, held))
+                } else {
+                    Err(Error::Control("native scheduler owner moved"))
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let heap_after = heap::usage();
+        if heap_after.live_bytes != heap_before.live_bytes
+            || heap_after.allocations != heap_before.allocations
+            || frames.available() != before
+        {
+            return Err(Error::Control("native scheduler owner cleanup failed").into());
+        }
+        let (report, held) = result?;
+        let reserved = held
+            .live_bytes
+            .checked_sub(heap_before.live_bytes)
+            .filter(|bytes| *bytes >= requested)
+            .ok_or(Error::Control(
+                "native scheduler heap reservation accounting failed",
+            ))?;
+        if held.allocations != heap_before.allocations + 1 {
+            return Err(
+                Error::Control("native scheduler heap owner allocation count failed").into(),
+            );
+        }
+        arch::serial::line(format_args!(
+            "BNIX_BOOT_HEAP_OWNER requested={requested} reserved={reserved} live_before={} live_held={} live_after={} free_before={} free_after={} allocations_before={} allocations_after={} stable=1",
+            heap_before.live_bytes,
+            held.live_bytes,
+            heap_after.live_bytes,
+            heap::CAPACITY - heap_before.live_bytes,
+            heap::CAPACITY - heap_after.live_bytes,
+            heap_before.allocations,
+            heap_after.allocations,
+        ));
         (
             report.outcome,
             report.preemptions,

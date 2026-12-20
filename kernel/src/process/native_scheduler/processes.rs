@@ -91,6 +91,26 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         }
     }
 
+    /// Reserve the complete ordinary owner before admitting its initial
+    /// task. Keep construction temporaries in this short-lived frame; the
+    /// returned one-element allocation will not grow or move during boot.
+    #[cfg(not(feature = "vm-test"))]
+    #[inline(never)]
+    pub(in crate::process) fn try_heap(
+        init: Task<'kernel>,
+        frames: &mut FrameAllocator<'_>,
+    ) -> Result<alloc::vec::Vec<Self>, Error> {
+        let mut owner = alloc::vec::Vec::new();
+        if owner.try_reserve_exact(1).is_err() {
+            init.space.destroy(frames);
+            return Err(Error::Control(
+                "native scheduler owner heap allocation failed",
+            ));
+        }
+        owner.push(Self::new(init));
+        Ok(owner)
+    }
+
     #[cfg(feature = "vm-test")]
     pub(in crate::process) fn spawn(
         &mut self,
@@ -478,12 +498,21 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             .set_syscall_result(result);
     }
 
+    /// Return every retained root without moving the live table onto the
+    /// call stack. The exclusive owner is retired or discarded by its caller.
+    fn drain_live(&mut self, frames: &mut FrameAllocator<'_>) {
+        for slot in &mut self.live {
+            if let Some(task) = slot.take() {
+                task.task.space.destroy(frames);
+            }
+        }
+    }
+
     /// Shutdown the disposable fixture after its last reap. This does not
     /// publish a terminal status for init.
-    pub(in crate::process) fn shutdown(self, frames: &mut FrameAllocator<'_>) {
-        for task in self.live.into_iter().flatten() {
-            task.task.space.destroy(frames);
-        }
+    #[cfg(feature = "vm-test")]
+    pub(in crate::process) fn shutdown(mut self, frames: &mut FrameAllocator<'_>) {
+        self.drain_live(frames);
     }
 
     fn index(&self, id: Pid) -> Option<usize> {
@@ -519,12 +548,13 @@ pub(in crate::process) struct BootReport {
 #[cfg(not(feature = "vm-test"))]
 impl<'kernel, const N: usize> Processes<'kernel, N> {
     pub(in crate::process) fn run_boot(
-        mut self,
+        &mut self,
         tables: &'kernel crate::memory::paging::Tables,
         frames: &mut FrameAllocator<'_>,
         archive: &bnix_initramfs::Archive<'kernel>,
         mut external: Option<&mut dyn native_files::ExternalService>,
     ) -> Result<BootReport, Error> {
+        assert!(self.index(INIT).is_some());
         let timer = PreemptionTimer::unmask();
         let mut preemptions = 0;
         let mut parked_waits = 0;
@@ -592,7 +622,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         drop(timer);
         let (spawned, reaped) = (self.spawned, self.reaped);
         let (console_reads, console_bytes, console_idle_ticks) = self.console.totals();
-        self.shutdown(frames);
+        self.drain_live(frames);
         Ok(BootReport {
             outcome: outcome?,
             preemptions,
