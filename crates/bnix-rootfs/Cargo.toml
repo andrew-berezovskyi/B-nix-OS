@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+alloc = []
+
 [dependencies]
 bnix-gpt = { path = "../bnix-gpt" }
 bnix-initramfs = { path = "../bnix-initramfs" }
