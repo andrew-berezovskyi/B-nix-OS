@@ -149,8 +149,19 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         Ok(())
     }
 
+    /// A CPU may hold only one current execution grant. Inspect the same
+    /// authoritative entries used by finish/park before touching the FIFO
+    /// or its sequence; no second context can become Running on that CPU.
     pub(crate) fn dispatch(&mut self, cpu: Cpu) -> Result<Option<Run>, Error> {
         self.require_cpu(cpu)?;
+        if self
+            .entries
+            .iter()
+            .flatten()
+            .any(|entry| matches!(entry.state, State::Running { cpu: owner, .. } if owner == cpu))
+        {
+            return Err(Error::ActiveGrant);
+        }
         if self.ready[cpu].is_empty() {
             return Ok(None);
         }
