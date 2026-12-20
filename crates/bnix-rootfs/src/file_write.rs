@@ -12,7 +12,7 @@ use crate::{
     inode_index::{self, Index},
     inventory::{self, DirectoryJob, Node},
     recover,
-    replacement::{self, OccupiedGeneration, Plan, Snapshot},
+    replacement::{self, OccupiedGeneration, Placement, Plan, Snapshot, Staged, StreamStageError},
     root_checksum,
     space::Extent,
     volume::{self, Root},
@@ -46,6 +46,78 @@ pub struct Scratch<'a> {
     pub stage: &'a mut [u8],
     /// The entire new logical file, bounded by the replacement plan limit.
     pub payload: &'a mut [u8],
+}
+
+/// A bounded source supplies only the new range, relative to offset zero.
+#[derive(Clone, Copy)]
+pub struct StreamRequest<'a> {
+    pub volume: [u8; 16],
+    pub generation: NonZeroU64,
+    pub credentials: Credentials,
+    pub name: &'a str,
+    pub inode: NonZeroU64,
+    pub offset: u64,
+    pub length: u64,
+}
+
+/// A trusted source writes exactly the requested private span. Each span is
+/// at most one logical sector. No device or preserved old bytes are exposed.
+pub trait Source {
+    type Error;
+
+    fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, Self::Error>;
+}
+
+/// The streaming operation needs the same metadata buffers, one logical
+/// sector for old data reads and two logical sectors for staging. All scratch
+/// is private to the trusted filesystem owner.
+pub struct StreamScratch<'a> {
+    pub nodes: &'a mut [Node],
+    pub jobs: &'a mut [DirectoryJob],
+    pub current_claims: &'a mut [Extent],
+    pub previous_claims: &'a mut [Extent],
+    pub root: &'a mut [u8],
+    pub leaf: &'a mut [u8],
+    pub index: &'a mut [u8],
+    pub inode: &'a mut [u8],
+    pub new_index: &'a mut [u8],
+    pub transfer: &'a mut [u8],
+    pub stage: &'a mut [u8],
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum StreamError<E, S> {
+    File(Error<E>),
+    Stage {
+        error: replacement::StageError<E>,
+        completed_data_blocks: u64,
+    },
+    AfterStage {
+        error: Error<E>,
+        completed_data_blocks: u64,
+    },
+    Source {
+        offset: u64,
+        completed_data_blocks: u64,
+        error: S,
+    },
+    ShortSource {
+        offset: u64,
+        completed_data_blocks: u64,
+        expected: usize,
+        actual: usize,
+    },
+    OldRead {
+        logical_offset: u64,
+        completed_data_blocks: u64,
+        error: file::Error<E>,
+    },
+    ShortOldRead {
+        logical_offset: u64,
+        completed_data_blocks: u64,
+        expected: usize,
+        actual: usize,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -115,8 +187,323 @@ pub fn write_at<D: WritableBlockDevice>(
     inventory_budget: u32,
     max_blocks_per_transfer: NonZeroU32,
 ) -> Result<Outcome, Error<D::Error>> {
+    let Scratch {
+        nodes,
+        jobs,
+        current_claims,
+        previous_claims,
+        root,
+        leaf,
+        index,
+        inode,
+        new_index,
+        transfer,
+        stage,
+        payload,
+    } = scratch;
     directory::validate_name(request.name).map_err(|_| Error::BadName)?;
-    let count = u64::try_from(request.bytes.len()).map_err(|_| Error::OffsetOverflow)?;
+    let length = u64::try_from(request.bytes.len()).map_err(|_| Error::OffsetOverflow)?;
+    let stream = StreamRequest {
+        volume: request.volume,
+        generation: request.generation,
+        credentials: request.credentials,
+        name: request.name,
+        inode: request.inode,
+        offset: request.offset,
+        length,
+    };
+    let preparation = prepare(
+        device,
+        stream,
+        pinned,
+        StreamScratch {
+            nodes,
+            jobs,
+            current_claims,
+            previous_claims,
+            root,
+            leaf,
+            index,
+            inode,
+            new_index,
+            transfer,
+            stage,
+        },
+        inventory_budget,
+        Some(payload.len()),
+    )?;
+    let Prepared {
+        plan,
+        old_inode,
+        stage,
+        mut publication,
+    } = match preparation {
+        Preparation::Unchanged(length) => return Ok(Outcome::Unchanged { length }),
+        Preparation::Ready(prepared) => prepared,
+    };
+    let payload = &mut payload[..publication.length_usize];
+    let old_length = old_inode.metadata().len_bytes as usize;
+    let offset = request.offset as usize;
+
+    let result = (|| {
+        // Preserve the original bounded API and its full private staging.
+        payload.fill(0);
+        let old_read = file::read_at_authorized(
+            device,
+            &old_inode,
+            0,
+            &mut payload[..old_length],
+            publication.transfer,
+            max_blocks_per_transfer,
+        )
+        .map_err(Error::OldPayload)?;
+        if old_read != old_length {
+            return Err(Error::OldPayloadLength);
+        }
+        payload[offset..offset + request.bytes.len()].copy_from_slice(request.bytes);
+        let staged = plan.stage(device, payload, stage).map_err(Error::Stage)?;
+        publication.publish(device, staged)
+    })();
+    payload.fill(0);
+    publication.transfer.fill(0);
+    stage.fill(0);
+    result
+}
+
+/// Write a bounded range while streaming the full resulting file one sector
+/// at a time. The resulting logical file may be at most 32 MiB. Empty writes
+/// retain the existing no-op policy. Nonempty writes always publish.
+/// Source offsets are relative to the supplied range; input is never a
+/// borrowed view of preserved file contents or a device authority.
+///
+/// As for the bounded writer, the device and all snapshot/pin reservations
+/// remain exclusively owned through publication or recovery. After a staging
+/// failure with possible mutations, no reuse or retry is valid until recovery.
+/// Completed data block counts exclude the next attempted or uncertain write;
+/// device errors retain its exact LBA. No full-file scratch is required.
+pub fn write_at_streaming<D: WritableBlockDevice, S: Source>(
+    device: &mut D,
+    request: StreamRequest<'_>,
+    source: &mut S,
+    pinned: &[Extent],
+    scratch: StreamScratch<'_>,
+    inventory_budget: u32,
+    max_blocks_per_transfer: NonZeroU32,
+) -> Result<Outcome, StreamError<D::Error, S::Error>> {
+    let preparation = prepare(device, request, pinned, scratch, inventory_budget, None)
+        .map_err(StreamError::File)?;
+    let Prepared {
+        plan,
+        old_inode,
+        stage,
+        mut publication,
+    } = match preparation {
+        Preparation::Unchanged(length) => return Ok(Outcome::Unchanged { length }),
+        Preparation::Ready(prepared) => prepared,
+    };
+    let source_end = request.offset + request.length;
+    let old_end = old_inode.metadata().len_bytes;
+    let result = (|| {
+        let staged = plan
+            .stage_from(device, stage, |device, logical_offset, output| {
+                let block_end = logical_offset + output.len() as u64;
+                let overlap_start = request.offset.max(logical_offset);
+                let overlap_end = source_end.min(block_end);
+                // Preserve the old logical prefix and suffix in trusted scratch.
+                // The independently zeroed sector handles bytes beyond old EOF.
+                let old_count = old_end
+                    .saturating_sub(logical_offset)
+                    .min(output.len() as u64) as usize;
+                let old_fully_replaced = overlap_start == logical_offset
+                    && overlap_end >= logical_offset + old_count as u64;
+                if old_count != 0 && !old_fully_replaced {
+                    let count = file::read_at_authorized(
+                        device,
+                        &old_inode,
+                        logical_offset,
+                        &mut output[..old_count],
+                        publication.transfer,
+                        max_blocks_per_transfer,
+                    )
+                    .map_err(StreamFillError::Old)?;
+                    if count != old_count {
+                        return Err(StreamFillError::ShortOld {
+                            expected: old_count,
+                            actual: count,
+                        });
+                    }
+                }
+                if overlap_start < overlap_end {
+                    let offset = overlap_start - request.offset;
+                    let start = (overlap_start - logical_offset) as usize;
+                    let count = (overlap_end - overlap_start) as usize;
+                    // Source may see only its own range, never preserved old bytes.
+                    let input = &mut output[start..start + count];
+                    input.fill(0);
+                    let actual = source
+                        .read_at(offset, input)
+                        .map_err(|error| StreamFillError::Source { offset, error })?;
+                    if actual != count {
+                        return Err(StreamFillError::ShortSource {
+                            offset,
+                            expected: count,
+                            actual,
+                        });
+                    }
+                }
+                Ok(())
+            })
+            .map_err(stream_stage_error)?;
+        let completed_data_blocks = publication
+            .length
+            .div_ceil(u64::from(publication.geometry.block_bytes()));
+        publication
+            .publish(device, staged)
+            .map_err(|error| StreamError::AfterStage {
+                error,
+                completed_data_blocks,
+            })
+    })();
+    publication.transfer.fill(0);
+    stage.fill(0);
+    result
+}
+
+enum StreamFillError<E, S> {
+    Old(file::Error<E>),
+    ShortOld {
+        expected: usize,
+        actual: usize,
+    },
+    Source {
+        offset: u64,
+        error: S,
+    },
+    ShortSource {
+        offset: u64,
+        expected: usize,
+        actual: usize,
+    },
+}
+
+fn stream_stage_error<E, S>(
+    error: StreamStageError<E, StreamFillError<E, S>>,
+) -> StreamError<E, S> {
+    match error {
+        StreamStageError::Stage {
+            error,
+            completed_data_blocks,
+        } => StreamError::Stage {
+            error,
+            completed_data_blocks,
+        },
+        StreamStageError::Source {
+            logical_offset,
+            completed_data_blocks,
+            error,
+        } => match error {
+            StreamFillError::Old(error) => StreamError::OldRead {
+                logical_offset,
+                completed_data_blocks,
+                error,
+            },
+            StreamFillError::ShortOld { expected, actual } => StreamError::ShortOldRead {
+                logical_offset,
+                completed_data_blocks,
+                expected,
+                actual,
+            },
+            StreamFillError::Source { offset, error } => StreamError::Source {
+                offset,
+                completed_data_blocks,
+                error,
+            },
+            StreamFillError::ShortSource {
+                offset,
+                expected,
+                actual,
+            } => StreamError::ShortSource {
+                offset,
+                completed_data_blocks,
+                expected,
+                actual,
+            },
+        },
+    }
+}
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "The bounded prepared state remains on the stack; RootFS does not require heap allocation."
+)]
+enum Preparation<'a> {
+    Unchanged(u64),
+    Ready(Prepared<'a>),
+}
+
+struct Prepared<'a> {
+    plan: Plan,
+    old_inode: Inode<'a>,
+    stage: &'a mut [u8],
+    publication: Publication<'a>,
+}
+
+struct Publication<'a> {
+    geometry: Geometry,
+    slot: u8,
+    placement: Placement,
+    root: &'a mut [u8],
+    index: &'a mut [u8],
+    transfer: &'a mut [u8],
+    count: usize,
+    length: u64,
+    length_usize: usize,
+}
+
+impl Publication<'_> {
+    fn publish<D: WritableBlockDevice>(
+        &mut self,
+        device: &mut D,
+        staged: Staged,
+    ) -> Result<Outcome, Error<D::Error>> {
+        if staged.placement() != self.placement || staged.inactive_slot() != (self.slot ^ 1) {
+            return Err(Error::UncertainStagedIdentity);
+        }
+        if device.geometry() != self.geometry {
+            return Err(Error::UncertainGeometry);
+        }
+        let written = device
+            .write_block(self.placement.index_lba, self.index)
+            .map_err(|error| Error::UncertainIndexWrite {
+                lba: self.placement.index_lba,
+                error,
+            })?;
+        if written != self.index.len() {
+            return Err(Error::UncertainIndexTransfer {
+                lba: self.placement.index_lba,
+                actual: written,
+            });
+        }
+        let commit = commit::publish(device, self.placement.root_lba, self.root, self.transfer)
+            .map_err(Error::Publish)?;
+        Ok(Outcome::Committed {
+            commit,
+            bytes: self.count,
+            length: self.length,
+        })
+    }
+}
+
+fn prepare<'a, D: WritableBlockDevice>(
+    device: &mut D,
+    request: StreamRequest<'_>,
+    pinned: &[Extent],
+    scratch: StreamScratch<'a>,
+    inventory_budget: u32,
+    payload_capacity: Option<usize>,
+) -> Result<Preparation<'a>, Error<D::Error>> {
+    directory::validate_name(request.name).map_err(|_| Error::BadName)?;
+    let count = request.length;
     let end = request
         .offset
         .checked_add(count)
@@ -170,9 +557,7 @@ pub fn write_at<D: WritableBlockDevice>(
         return Err(Error::Denied);
     }
     if count == 0 {
-        return Ok(Outcome::Unchanged {
-            length: metadata.len_bytes,
-        });
+        return Ok(Preparation::Unchanged(metadata.len_bytes));
     }
     let length = metadata.len_bytes.max(end);
     let new_index = sector(scratch.new_index, width)?;
@@ -199,7 +584,12 @@ pub fn write_at<D: WritableBlockDevice>(
     };
     let current_count = scan(checkpoint, previous, scratch.current_claims)?;
     let previous_count = scan(previous, checkpoint, scratch.previous_claims)?;
-    let plan = Plan::new(
+    let plan_fn = if payload_capacity.is_some() {
+        Plan::new
+    } else {
+        Plan::new_streaming
+    };
+    let plan = plan_fn(
         geometry,
         Snapshot {
             current_slot: state.slot,
@@ -225,12 +615,12 @@ pub fn write_at<D: WritableBlockDevice>(
     })?;
     let placement = plan.placement();
     let length_usize = usize::try_from(length).map_err(|_| Error::TooLarge)?;
-    let old_length = usize::try_from(metadata.len_bytes).map_err(|_| Error::TooLarge)?;
-    let offset = usize::try_from(request.offset).map_err(|_| Error::TooLarge)?;
-    let payload = scratch
-        .payload
-        .get_mut(..length_usize)
-        .ok_or(Error::Scratch)?;
+    let _ = usize::try_from(metadata.len_bytes).map_err(|_| Error::TooLarge)?;
+    let _ = usize::try_from(request.offset).map_err(|_| Error::TooLarge)?;
+    let count = usize::try_from(count).map_err(|_| Error::TooLarge)?;
+    if payload_capacity.is_some_and(|capacity| capacity < length_usize) {
+        return Err(Error::Scratch);
+    }
 
     // Finalize the new metadata and revalidate the exact old file before any
     // byte reaches the device. The exclusive snapshot remains borrowed.
@@ -270,54 +660,22 @@ pub fn write_at<D: WritableBlockDevice>(
         return Err(Error::Stale);
     }
 
-    let result = (|| {
-        // Reconstruct the full old payload inside private writer scratch even
-        // when the caller has write permission but no read permission.
-        payload.fill(0);
-        let old_read = file::read_at_authorized(
-            device,
-            &old_inode,
-            0,
-            &mut payload[..old_length],
+    Ok(Preparation::Ready(Prepared {
+        plan,
+        old_inode,
+        stage,
+        publication: Publication {
+            geometry,
+            slot: state.slot,
+            placement,
+            root: root_sector,
+            index: new_index,
             transfer,
-            max_blocks_per_transfer,
-        )
-        .map_err(Error::OldPayload)?;
-        if old_read != old_length {
-            return Err(Error::OldPayloadLength);
-        }
-        payload[offset..offset + request.bytes.len()].copy_from_slice(request.bytes);
-        let staged = plan.stage(device, payload, stage).map_err(Error::Stage)?;
-        if staged.placement() != placement || staged.inactive_slot() != (state.slot ^ 1) {
-            return Err(Error::UncertainStagedIdentity);
-        }
-        if device.geometry() != geometry {
-            return Err(Error::UncertainGeometry);
-        }
-        let written = device
-            .write_block(placement.index_lba, new_index)
-            .map_err(|error| Error::UncertainIndexWrite {
-                lba: placement.index_lba,
-                error,
-            })?;
-        if written != width {
-            return Err(Error::UncertainIndexTransfer {
-                lba: placement.index_lba,
-                actual: written,
-            });
-        }
-        let commit = commit::publish(device, placement.root_lba, root_sector, transfer)
-            .map_err(Error::Publish)?;
-        Ok(Outcome::Committed {
-            commit,
-            bytes: request.bytes.len(),
+            count,
             length,
-        })
-    })();
-    payload.fill(0);
-    transfer.fill(0);
-    stage.fill(0);
-    result
+            length_usize,
+        },
+    }))
 }
 
 fn single_block(mut extents: impl ExactSizeIterator<Item = Extent>) -> Option<u64> {
