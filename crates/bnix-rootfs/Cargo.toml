@@ -7,3 +7,4 @@ publish = false
 [dependencies]
 bnix-gpt = { path = "../bnix-gpt" }
 bnix-initramfs = { path = "../bnix-initramfs" }
+bnix-vfs = { path = "../bnix-vfs" }

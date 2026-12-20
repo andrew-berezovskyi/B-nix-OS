@@ -86,6 +86,10 @@ impl<F, const CAPACITY: usize> Descriptors<F, CAPACITY> {
         }
     }
 
+    pub fn is_full(&self) -> bool {
+        self.open.iter().all(Option::is_some)
+    }
+
     pub fn insert(&mut self, file: F) -> Result<usize, F> {
         let Some(index) = self.open.iter().position(Option::is_none) else {
             return Err(file);

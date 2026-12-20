@@ -101,6 +101,7 @@ version = "0.1.0"
 dependencies = [
  "bnix-gpt",
  "bnix-initramfs",
+ "bnix-vfs",
 ]
 
 [[package]]

@@ -3,19 +3,24 @@
 use alloc::vec::Vec;
 use bnix_gpt::{
     Partition,
-    block::{BlockDevice, Copies, partition::PartitionDevice},
+    block::{Copies, partition::PartitionDevice},
 };
 use bnix_rootfs::{
     Checkpoint,
     file::Credentials,
-    inventory, recover,
+    inventory,
+    mounted::{Error as MountOperationError, MountError, MountedVolume, ReadScratch},
+    recover,
     space::Extent,
     volume_read,
-    volume_read::{Limits, OpenFile, PathScratch, Reader},
+    volume_read::{Limits, PathScratch},
 };
-use bnix_vfs::{Descriptors, Error, ReadBackend, Seek};
+use bnix_vfs::{Error, Seek};
 use bnix_virtio_pci::read::Reader as VirtioReader;
-use core::{cell::Cell, num::NonZeroU32};
+use core::{
+    cell::Cell,
+    num::{NonZeroU32, NonZeroU64},
+};
 
 use super::{
     BYTES, FrameAllocator, ReadBus, Tables,
@@ -74,7 +79,9 @@ fn read_fixture(
     alias: bool,
 ) -> Result<&'static str, &'static str> {
     let attempted_data = Cell::new([0_usize; 2]);
+    let total_reads = Cell::new(0_usize);
     let observe = |lba| {
+        total_reads.set(total_reads.get() + 1);
         if (DATA..DATA + 2).contains(&lba) {
             let mut counts = attempted_data.get();
             counts[(lba - DATA) as usize] += 1;
@@ -98,10 +105,11 @@ fn read_fixture(
         return Err("unexpected inventory checkpoint identity");
     }
 
-    let scan = inventory::scan(
+    let mut root = [0; BYTES];
+    let mounted = MountedVolume::<_, 2, 1>::mount(
         &mut partition,
-        checkpoint,
-        Some(peer),
+        VOLUME,
+        &mut root,
         inventory::Scratch {
             nodes: &mut scratch_vec(FILES + CHILDREN, inventory::Node::default())?,
             jobs: &mut scratch_vec(CHILDREN, inventory::DirectoryJob::default())?,
@@ -113,44 +121,41 @@ fn read_fixture(
         LEAF_BUDGET,
     );
     if attempted_data.get() != [0, 0] {
-        return Err("inventory scan issued a data-sector read");
+        return Err("inventory mount issued a data-sector read");
     }
-    match (alias, scan) {
+    let mut volume = match (alias, mounted) {
         (
             true,
-            Err(inventory::Error::Overlap(Extent {
+            Err(MountError::Inventory(inventory::Error::Overlap(Extent {
                 start: 1700,
                 end: 1702,
-            })),
-        ) => {
-            return Ok("outcome=refused error=overlap start=1700 end=1702 data_reads=0");
+            }))),
+        ) => return Ok("outcome=refused error=overlap start=1700 end=1702 data_reads=0"),
+        (false, Ok(volume)) => volume,
+        (_, Err(error)) => {
+            serial::line(format_args!("Inventory fixture mount: {error:?}"));
+            return Err("unexpected inventory mount failure");
         }
-        (false, Ok(summary))
-            if summary.directories == CHILDREN + 1
-                && summary.files == FILES
-                && summary.file_bytes == 2
-                && summary.owned_blocks == OWNED_BLOCKS => {}
-        (_, outcome) => {
-            serial::line(format_args!("Inventory fixture scan: {outcome:?}"));
-            return Err("unexpected inventory scan result");
-        }
+        (true, Ok(_)) => return Err("overlapping inventory was mounted"),
+    };
+    let summary = volume.summary();
+    if volume.checkpoint() != checkpoint
+        || summary.directories != CHILDREN + 1
+        || summary.files != FILES
+        || summary.file_bytes != 2
+        || summary.owned_blocks != OWNED_BLOCKS
+    {
+        return Err("unexpected mounted inventory identity or summary");
     }
 
-    // The scan's temporary heap vectors ended at its call above. The nested
-    // request now owns just its separately bounded index scratch.
-    let mut root = [0; BYTES];
-    let mut volume = Reader::open(&mut partition, VOLUME, &mut root).map_err(|error| {
-        serial::line(format_args!("Inventory nested open: {error:?}"));
-        "inventory nested reader refused"
-    })?;
-    if volume.checkpoint() != checkpoint {
-        return Err("inventory selected checkpoint changed");
-    }
+    let first = NonZeroU64::new(1).unwrap();
+    let peer = NonZeroU64::new(2).unwrap();
+    let denied = NonZeroU64::new(3).unwrap();
     let mut index = scratch_vec(FILES + CHILDREN, None)?;
-    let mut open = || {
-        volume.open_path(
-            "dir-00/dir-00",
-            Credentials { uid: 0, gid: 0 },
+    let mut open = |owner: &mut MountedVolume<'_, '_, _, 2, 1>, process, path| {
+        owner.open(
+            process,
+            path,
             PathScratch {
                 extents: &mut [Extent { start: 0, end: 0 }; 2],
                 index: &mut index,
@@ -164,80 +169,79 @@ fn read_fixture(
             },
         )
     };
-    let mut first = Descriptors::<OpenFile, 1>::new();
-    let mut peer = Descriptors::<OpenFile, 1>::new();
-    for descriptors in [&mut first, &mut peer] {
-        let file = open().map_err(|error| {
-            serial::line(format_args!("Inventory nested path: {error:?}"));
-            "inventory nested path lookup failed"
-        })?;
-        descriptors
-            .insert(file)
-            .map_err(|_| "inventory descriptor table full")?;
+    volume
+        .register(
+            denied,
+            Credentials {
+                uid: 1000,
+                gid: 1000,
+            },
+        )
+        .map_err(|_| "inventory denied caller registration failed")?;
+    let before_denial = total_reads.get();
+    if open(&mut volume, denied, "dir-00/dir-00")
+        != Err(MountOperationError::Lookup(volume_read::Error::Denied))
+        || open(&mut volume, peer, "dir-00/dir-00") != Err(MountOperationError::UnknownProcess)
+        || total_reads.get() != before_denial
+        || volume.remove(denied).is_err()
+    {
+        return Err("inventory denied or unknown caller performed a read");
     }
-    if attempted_data.get() != [0, 0] {
-        return Err("opening an inventory descriptor read file data");
+    for process in [first, peer] {
+        volume
+            .register(process, Credentials { uid: 0, gid: 0 })
+            .map_err(|_| "inventory caller registration failed")?;
+        if open(&mut volume, process, "dir-00/dir-00") != Ok(0) {
+            return Err("inventory nested path lookup failed");
+        }
     }
-    let mut backend = VolumeBackend {
-        volume: &mut volume,
-        inode: [0; BYTES],
-        sector: [0; BYTES],
+    let before_full = total_reads.get();
+    if open(&mut volume, first, "dir-00/dir-00") != Err(MountOperationError::DescriptorLimit)
+        || total_reads.get() != before_full
+        || attempted_data.get() != [0, 0]
+    {
+        return Err("opening a full or invalid inventory descriptor read data");
+    }
+    let read = |owner: &mut MountedVolume<'_, '_, _, 2, 1>, process, output: &mut [u8]| {
+        owner.read(
+            process,
+            0,
+            output,
+            ReadScratch {
+                inode: &mut [0; BYTES],
+                sector: &mut [0; BYTES],
+                limit: NonZeroU32::MIN,
+            },
+        )
     };
     let mut output = [0x23; 2];
-    if first.read_with(0, &mut output, &mut backend) != Ok(1)
+    if read(&mut volume, first, &mut output) != Ok(1)
         || output != [0xa5, 0x23]
-        || first.seek_with(0, Seek::Current(0), &mut backend) != Ok(1)
-        || peer.seek_with(0, Seek::Current(0), &mut backend) != Ok(0)
-        || first.read_with(0, &mut output, &mut backend) != Ok(0)
-        || first.close(0).is_none()
-        || first.read_with(0, &mut output, &mut backend) != Err(Error::InvalidDescriptor)
+        || volume.seek(first, 0, Seek::Current(0)) != Ok(1)
+        || volume.seek(peer, 0, Seek::Current(0)) != Ok(0)
+        || read(&mut volume, first, &mut output) != Ok(0)
+        || volume.close(first, 0).is_err()
+        || read(&mut volume, first, &mut output)
+            != Err(MountOperationError::Descriptor(Error::InvalidDescriptor))
+        || volume.remove(first).is_err()
+        || read(&mut volume, first, &mut output) != Err(MountOperationError::UnknownProcess)
     {
-        return Err("inventory first descriptor did not preserve seek or close isolation");
+        return Err("inventory first caller did not preserve seek or close isolation");
     }
     output.fill(0x23);
-    if peer.seek_with(0, Seek::End(-1), &mut backend) != Ok(0)
-        || peer.read_with(0, &mut output, &mut backend) != Ok(1)
+    if volume.seek(peer, 0, Seek::End(-1)) != Ok(0)
+        || read(&mut volume, peer, &mut output) != Ok(1)
         || output != [0xa5, 0x23]
-        || peer.close(0).is_none()
+        || volume.remove(peer).is_err()
+        || read(&mut volume, peer, &mut output) != Err(MountOperationError::UnknownProcess)
         || attempted_data.get() != [2, 0]
     {
-        return Err("unexpected inventory peer payload or data-sector trace");
+        return Err("unexpected inventory peer payload, cleanup or data-sector trace");
     }
     Ok(
-        "outcome=matched directories=41 files=1000 file_bytes=2 owned_blocks=1166 vfs_fds=2 nested_bytes=2 data_reads=2",
+        "outcome=matched directories=41 files=1000 file_bytes=2 owned_blocks=1166 mounted=1 vfs_fds=2 nested_bytes=2 data_reads=2 denied=1 denied_reads=0 process_cleanup=1",
     )
 }
-
-struct VolumeBackend<'a, 'device, 'root, D> {
-    volume: &'a mut Reader<'device, 'root, D>,
-    inode: [u8; BYTES],
-    sector: [u8; BYTES],
-}
-
-impl<D: BlockDevice> ReadBackend<OpenFile> for VolumeBackend<'_, '_, '_, D> {
-    type Error = volume_read::Error<D::Error>;
-
-    fn length(&mut self, file: &mut OpenFile) -> Result<u64, Self::Error> {
-        self.volume.open_length(file)
-    }
-
-    fn read_at(
-        &mut self,
-        file: &mut OpenFile,
-        offset: u64,
-        output: &mut [u8],
-    ) -> Result<usize, Self::Error> {
-        self.volume.read_open(
-            file,
-            offset,
-            output,
-            &mut self.inode,
-            &mut self.sector,
-            NonZeroU32::MIN,
-        )
-    }
-}
-
 fn matched_partition(disk: &mut NativeBlocks<'_, '_, '_>) -> Result<Partition, &'static str> {
     let mut gpt = GptScratch::new()?;
     let table = gpt.discover(disk).map_err(|error| {

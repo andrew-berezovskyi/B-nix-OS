@@ -489,3 +489,194 @@ fn bounded_index_and_leaf_budgets_are_cumulative_per_request() {
     );
     denied(&mut disk, "absent", ALLOWED, (3, 2), Error::Missing, &[4]);
 }
+
+fn clean_inventory_disk() -> Disk {
+    let mut disk = disk();
+    disk.update_index(&[index_entry(3, 9), index_entry(4, 11)]);
+    disk
+}
+
+fn mount_fixture<'device, 'root>(
+    disk: &'device mut Disk,
+    root: &'root mut [u8; LBS],
+) -> Result<crate::mounted::MountedVolume<'device, 'root, Disk, 2, 1>, crate::mounted::MountError<()>>
+{
+    use crate::{inventory, mounted::MountedVolume};
+    MountedVolume::mount(
+        disk,
+        VOLUME,
+        root,
+        inventory::Scratch {
+            nodes: &mut [inventory::Node::default(); 3],
+            jobs: &mut [inventory::DirectoryJob::default(); 2],
+            claims: &mut [Extent { start: 0, end: 0 }; 16],
+            root: &mut [0; LBS],
+            leaf: &mut [0; LBS],
+            inode: &mut [0; LBS],
+        },
+        10,
+    )
+}
+
+#[test]
+fn mounted_owner_rejects_denied_and_invalid_requests_without_additional_reads() {
+    use crate::mounted::{Error as MountedError, ReadScratch};
+    let mut disk = clean_inventory_disk();
+    let mut root = [0; LBS];
+    {
+        let mount = mount_fixture(&mut disk, &mut root).unwrap();
+        assert_eq!(mount.summary().files, 1);
+    }
+    let mount_reads = disk.reads.clone();
+    disk.reads.clear();
+    let mut mount = mount_fixture(&mut disk, &mut root).unwrap();
+    mount
+        .register(id(1), Credentials { uid: 999, gid: 999 })
+        .unwrap();
+    assert_eq!(
+        mount.register(id(1), ALLOWED),
+        Err(MountedError::DuplicateProcess)
+    );
+    mount.register(id(2), ALLOWED).unwrap();
+    assert_eq!(
+        mount.register(id(3), ALLOWED),
+        Err(MountedError::ProcessLimit)
+    );
+    let mut open = |process, path| {
+        mount.open(
+            process,
+            path,
+            PathScratch {
+                extents: &mut [Extent { start: 0, end: 0 }; 3],
+                index: &mut [None; 3],
+                sector: &mut [0; LBS],
+                inode: &mut [0; LBS],
+            },
+            Limits {
+                directory_blocks: NonZeroU32::new(3).unwrap(),
+                index_blocks: NonZeroU32::new(2).unwrap(),
+                data_transfer: NonZeroU32::MIN,
+            },
+        )
+    };
+    assert_eq!(open(id(3), NAME), Err(MountedError::UnknownProcess));
+    assert_eq!(
+        open(id(2), "../report"),
+        Err(MountedError::Lookup(Error::InvalidPath))
+    );
+    assert_eq!(open(id(1), NAME), Err(MountedError::Lookup(Error::Denied)));
+    let mut output = UNCHANGED;
+    assert_eq!(
+        mount.read(
+            id(2),
+            0,
+            &mut output,
+            ReadScratch {
+                inode: &mut [0; LBS],
+                sector: &mut [0; LBS],
+                limit: NonZeroU32::MIN
+            }
+        ),
+        Err(MountedError::Descriptor(bnix_vfs::Error::InvalidDescriptor))
+    );
+    assert_eq!(output, UNCHANGED);
+    mount.remove(id(1)).unwrap();
+    assert_eq!(mount.close(id(1), 0), Err(MountedError::UnknownProcess));
+    assert_eq!(disk.reads, mount_reads);
+}
+
+#[test]
+fn mounted_owner_keeps_process_credentials_offsets_and_cleanup_isolated() {
+    use crate::mounted::{Error as MountedError, ReadScratch};
+    use bnix_vfs::Seek;
+    let mut disk = clean_inventory_disk();
+    let mut root = [0; LBS];
+    let mut volume = mount_fixture(&mut disk, &mut root).unwrap();
+    volume.register(id(11), ALLOWED).unwrap();
+    volume.register(id(12), ALLOWED).unwrap();
+    let mut open = |process| {
+        volume.open(
+            process,
+            NAME,
+            PathScratch {
+                extents: &mut [Extent { start: 0, end: 0 }; 3],
+                index: &mut [None; 3],
+                sector: &mut [0; LBS],
+                inode: &mut [0; LBS],
+            },
+            Limits {
+                directory_blocks: NonZeroU32::new(3).unwrap(),
+                index_blocks: NonZeroU32::new(2).unwrap(),
+                data_transfer: NonZeroU32::MIN,
+            },
+        )
+    };
+    assert_eq!(open(id(11)), Ok(0));
+    assert_eq!(open(id(11)), Err(MountedError::DescriptorLimit));
+    assert_eq!(open(id(12)), Ok(0));
+    assert_eq!(volume.seek(id(11), 0, Seek::Absolute(510)), Ok(510));
+    assert_eq!(volume.seek(id(12), 0, Seek::Current(0)), Ok(0));
+    let mut output = UNCHANGED;
+    assert_eq!(
+        volume.read(
+            id(11),
+            0,
+            &mut output,
+            ReadScratch {
+                inode: &mut [0; LBS],
+                sector: &mut [0; LBS],
+                limit: NonZeroU32::MIN
+            }
+        ),
+        Ok(12)
+    );
+    assert_eq!(&output[..2], &[0x33; 2]);
+    assert_eq!(&output[2..], &[0xb7; 10]);
+    volume.remove(id(11)).unwrap();
+    assert_eq!(
+        volume.seek(id(11), 0, Seek::Current(0)),
+        Err(MountedError::UnknownProcess)
+    );
+    assert_eq!(volume.seek(id(12), 0, Seek::End(-1)), Ok(599));
+    assert_eq!(
+        volume.read(
+            id(12),
+            0,
+            &mut output,
+            ReadScratch {
+                inode: &mut [0; LBS],
+                sector: &mut [0; LBS],
+                limit: NonZeroU32::MIN
+            }
+        ),
+        Ok(1)
+    );
+    assert_eq!(output[0], 0xb7);
+    volume.close(id(12), 0).unwrap();
+    volume.remove(id(12)).unwrap();
+    assert_eq!(volume.register(id(13), ALLOWED), Ok(()));
+    assert_eq!(
+        volume.seek(id(13), 0, Seek::Absolute(0)),
+        Err(MountedError::Descriptor(bnix_vfs::Error::InvalidDescriptor))
+    );
+    assert_eq!(disk.reads.iter().filter(|&&lba| lba == 15).count(), 1);
+    assert_eq!(disk.reads.iter().filter(|&&lba| lba == 14).count(), 2);
+}
+
+#[test]
+fn mounted_owner_fails_closed_on_orphan_and_degraded_peer() {
+    use crate::mounted::MountError;
+    let mut disk = disk();
+    let mut root = [0; LBS];
+    assert!(matches!(
+        mount_fixture(&mut disk, &mut root),
+        Err(MountError::Inventory(_))
+    ));
+    let mut disk = clean_inventory_disk();
+    disk.data[0][0] ^= 1;
+    assert!(matches!(
+        mount_fixture(&mut disk, &mut root),
+        Err(MountError::Peer(_))
+    ));
+    assert!(!disk.reads.contains(&14) && !disk.reads.contains(&15));
+}

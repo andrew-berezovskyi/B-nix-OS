@@ -89,6 +89,19 @@ impl<'device, 'root, D: BlockDevice> Reader<'device, 'root, D> {
             .get_mut(..geometry.block_bytes() as usize)
             .ok_or(Error::ScratchSize)?;
         let recovered = recover(device, sector).map_err(Error::Recovery)?;
+        Self::open_recovered(device, geometry, expected_volume, root_sector, recovered)
+    }
+
+    pub(crate) fn open_recovered(
+        device: &'device mut D,
+        geometry: Geometry,
+        expected_volume: [u8; 16],
+        root_sector: &'root mut [u8],
+        recovered: crate::Recovered<D::Error>,
+    ) -> Result<Self, Error<D::Error>> {
+        let sector = root_sector
+            .get_mut(..geometry.block_bytes() as usize)
+            .ok_or(Error::ScratchSize)?;
         let checkpoint = recovered.checkpoint;
         let previous_root = recovered.other.ok().map(|other| other.root_lba);
         if checkpoint.volume != expected_volume {

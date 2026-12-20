@@ -157,7 +157,7 @@ pub(crate) fn check(lines: &[&str], exceptions: &[&str], alias: bool) -> Result 
     let outcome = if alias {
         "outcome=refused error=overlap start=1700 end=1702 data_reads=0"
     } else {
-        "outcome=matched directories=41 files=1000 file_bytes=2 owned_blocks=1166 vfs_fds=2 nested_bytes=2 data_reads=2"
+        "outcome=matched directories=41 files=1000 file_bytes=2 owned_blocks=1166 mounted=1 vfs_fds=2 nested_bytes=2 data_reads=2 denied=1 denied_reads=0 process_cleanup=1"
     };
     super::verdict(
         lines,

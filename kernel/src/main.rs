@@ -5,7 +5,6 @@ extern crate alloc;
 
 mod arch;
 mod boot;
-#[cfg(feature = "vm-test")]
 mod drivers;
 mod memory;
 mod process;
@@ -25,6 +24,9 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     let cpu = arch::cpu::detect().unwrap_or_else(|error| panic!("{error}"));
     let info = boot::inspect(cpu.physical_bits).unwrap_or_else(|error| panic!("{error}"));
     let multiprocessor = boot::mp::Boot::inspect().unwrap_or_else(|error| panic!("{error}"));
+    // SAFETY: APs have not been released. The BSP retains PCI selector
+    // access with IF clear until the read-only scan restores it.
+    unsafe { drivers::pci::report_storage(&multiprocessor) };
     arch::serial::line(format_args!(
         "BNIX_METADATA uefi64 revision={} hhdm={:#x} regions={} usable={} phys_bits={} virt_bits={} sse2={} xsave={}",
         boot::BASE_REVISION,
