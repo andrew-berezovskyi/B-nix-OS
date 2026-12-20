@@ -14,6 +14,8 @@ mod native_sleep;
 pub(crate) use native_sleep::native_sleep;
 mod native_sleep_cancel;
 pub(crate) use native_sleep_cancel::native_sleep_cancel;
+mod native_yield;
+pub(crate) use native_yield::native_yield;
 
 const BLOCKED: &str = "BNIX_BOOT_SESSION_READY console=blocked";
 const INIT_STARTED: &str = "init: native userspace started";

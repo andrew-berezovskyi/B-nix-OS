@@ -48,4 +48,5 @@ pub mod syscall {
     pub const FILE_REMOVE: u64 = 14;
     pub const FILE_CREATE: u64 = 15;
     pub const SLEEP_TICKS: u64 = 16;
+    pub const YIELD: u64 = 17;
 }

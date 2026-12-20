@@ -393,6 +393,22 @@ pub fn sleep_ticks(ticks: u64) -> Result<(), ProcessError> {
     }
 }
 
+/// Voluntarily return the current process to the ordinary scheduler FIFO.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn yield_cpu() -> Result<(), ProcessError> {
+    let result: i64;
+    // SAFETY: The call takes no arguments and preserves the user stack.
+    unsafe {
+        asm!("syscall", inlateout("rax") bnix_abi::syscall::YIELD => result,
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    match result {
+        0 => Ok(()),
+        ..0 => Err(ProcessError::Kernel(result)),
+        _ => Err(ProcessError::InvalidResult),
+    }
+}
+
 /// Wait for and reap one child of the calling process.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn wait(pid: u64) -> Result<ChildStatus, ProcessError> {
