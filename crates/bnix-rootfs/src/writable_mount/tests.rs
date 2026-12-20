@@ -1925,3 +1925,186 @@ fn streaming_mount_reopens_file_beyond_legacy_full_payload_limit() {
     );
     assert_eq!(observed, [0, b'X', 0x23]);
 }
+
+#[test]
+fn repeated_native_profile_workload_reuses_only_unretained_sectors() {
+    extern crate std;
+    let mut disk = disk(0o640);
+    disk.sectors.fill([0; WIDTH]);
+    let geometry = disk.geometry();
+    for (slot, generation, root, step, bias) in [(0, 7, 2, 11, 0x65), (1, 12, 8, 17, 0x42)] {
+        volume::encode(
+            geometry,
+            root,
+            RootDirectory {
+                inode: id(1),
+                uid: OWNER.uid,
+                gid: OWNER.gid,
+                mode: 0o750,
+            },
+            &[extent(root + 1, root + 2)],
+            &[extent(root + 2, root + 3)],
+            &mut disk.sectors[root as usize],
+        )
+        .unwrap();
+        directory::encode(
+            id(1),
+            &[Entry {
+                inode: id(9),
+                kind: Kind::File,
+                name: "report",
+            }],
+            &mut disk.sectors[root as usize + 1],
+        )
+        .unwrap();
+        inode_index::encode(
+            geometry,
+            root + 2,
+            &[inode_index::Entry {
+                inode: id(9),
+                metadata_lba: root + 3,
+            }],
+            &mut disk.sectors[root as usize + 2],
+        )
+        .unwrap();
+        inode::encode(
+            geometry,
+            root + 3,
+            inode::Metadata {
+                inode: id(9),
+                len_bytes: 600,
+                uid: OWNER.uid,
+                gid: OWNER.gid,
+                mode: 0o640,
+            },
+            &[extent(root + 4, root + 6)],
+            &mut disk.sectors[root as usize + 3],
+        )
+        .unwrap();
+        for index in 0..600 {
+            disk.sectors[root as usize + 4 + index / WIDTH][index % WIDTH] =
+                (index as u8).wrapping_mul(step).wrapping_add(bias);
+        }
+        Checkpoint {
+            volume: VOLUME,
+            generation: id(generation),
+            root_lba: root,
+            root_checksum: root_checksum(&disk.sectors[root as usize]),
+        }
+        .encode(geometry, &mut disk.sectors[slot])
+        .unwrap();
+    }
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    let mut trace = [(0_u64, 0_usize); 8];
+    create_name(&mut owner, 1, "work", Creation::File { mode: 0o640 }, &[]).unwrap();
+    trace[0] = (owner.checkpoint().root_lba, owner.device.writes);
+    let work = owner
+        .open(id(1), "work", Access::ReadWrite, Lookup::new().scratch())
+        .unwrap();
+    assert_eq!(stream_write(&mut owner, id(1), work, b"HELLO", &[]), Ok(5));
+    trace[1] = (owner.checkpoint().root_lba, owner.device.writes);
+    create_name(
+        &mut owner,
+        1,
+        "folder",
+        Creation::Directory { mode: 0o750 },
+        &[],
+    )
+    .unwrap();
+    trace[2] = (owner.checkpoint().root_lba, owner.device.writes);
+    owner
+        .seek(id(1), work, Seek::Absolute(509), Lookup::new().scratch())
+        .unwrap();
+    assert_eq!(stream_write(&mut owner, id(1), work, b"RANGE", &[]), Ok(5));
+    trace[3] = (owner.checkpoint().root_lba, owner.device.writes);
+    owner
+        .rename_open(
+            id(1),
+            work,
+            "renamed",
+            &[],
+            namespace_edit::Scratch {
+                nodes: &mut [inventory::Node::default(); 4],
+                jobs: &mut [inventory::DirectoryJob::default(); 2],
+                current_claims: &mut [EMPTY; 16],
+                previous_claims: &mut [EMPTY; 16],
+                root: &mut [0; WIDTH],
+                leaf: &mut [0; WIDTH],
+                index: &mut [0; WIDTH],
+                new_leaf: &mut [0; WIDTH],
+                new_index: &mut [0; WIDTH],
+                transfer: &mut [0; WIDTH],
+            },
+            8,
+        )
+        .unwrap();
+    trace[4] = (owner.checkpoint().root_lba, owner.device.writes);
+    owner.close(id(1), work).unwrap();
+    create_name(&mut owner, 1, "trash", Creation::File { mode: 0o640 }, &[]).unwrap();
+    trace[5] = (owner.checkpoint().root_lba, owner.device.writes);
+    let trash = owner
+        .open(id(1), "trash", Access::ReadOnly, Lookup::new().scratch())
+        .unwrap();
+    assert_eq!(
+        remove_name(&mut owner, 1, "trash", Removal::Unlink, &[]),
+        Err(Error::Namespace(namespace_edit::Error::Busy))
+    );
+    assert_eq!(owner.device.writes, trace[5].1);
+    owner.close(id(1), trash).unwrap();
+    remove_name(&mut owner, 1, "trash", Removal::Unlink, &[]).unwrap();
+    trace[6] = (owner.checkpoint().root_lba, owner.device.writes);
+    remove_name(&mut owner, 1, "folder", Removal::Rmdir, &[]).unwrap();
+    trace[7] = (owner.checkpoint().root_lba, owner.device.writes);
+    std::println!("workload root LBAs and cumulative writes: {trace:?}");
+    assert_eq!(
+        trace,
+        [
+            (17, 5),
+            (5, 10),
+            (9, 15),
+            (19, 21),
+            (5, 24),
+            (23, 29),
+            (26, 33),
+            (4, 37)
+        ]
+    );
+    assert_eq!(
+        (owner.checkpoint().generation, owner.checkpoint().root_lba),
+        (id(20), 4)
+    );
+    assert_eq!((owner.device.writes, owner.device.flushes), (37, 16));
+    let state = crate::recover(owner.device, &mut [0; WIDTH]).unwrap();
+    assert_eq!(state.slot, 1);
+    assert_eq!(state.other.unwrap().generation, id(19));
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    let renamed = owner
+        .open(id(1), "renamed", Access::ReadOnly, Lookup::new().scratch())
+        .unwrap();
+    let mut bytes = [0x23; 515];
+    assert_eq!(read(&mut owner, 1, renamed, &mut bytes), Ok(514));
+    assert_eq!(&bytes[..5], b"HELLO");
+    assert!(bytes[5..509].iter().all(|&byte| byte == 0));
+    assert_eq!(&bytes[509..], b"RANGE#");
+    let report = owner
+        .open(id(1), "report", Access::ReadOnly, Lookup::new().scratch())
+        .unwrap();
+    let mut payload = [0; 600];
+    assert_eq!(read(&mut owner, 1, report, &mut payload), Ok(600));
+    assert!(
+        payload
+            .iter()
+            .enumerate()
+            .all(|(index, &byte)| byte == (index as u8).wrapping_mul(17).wrapping_add(0x42))
+    );
+    owner.close(id(1), renamed).unwrap();
+    owner.close(id(1), report).unwrap();
+    for name in ["work", "trash", "folder"] {
+        assert_eq!(
+            owner.open(id(1), name, Access::ReadOnly, Lookup::new().scratch()),
+            Err(Error::Lookup(volume_read::Error::Missing))
+        );
+    }
+}
