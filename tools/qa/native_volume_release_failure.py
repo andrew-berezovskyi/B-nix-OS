@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay an explicit ordinary RootFS FLUSH error and fresh read-only boot.
+"""Replay an explicit ordinary RootFS FLUSH error or deadline timeout and fresh read-only boot.
 
 The source images must come from the ordinary storage-service and
 storage-write-service builds. This test never addresses a host block device.
@@ -17,7 +17,7 @@ import sys
 import time
 from pathlib import Path
 
-from durability_nbd import load_initial
+from durability_nbd import FLUSH_HOLD_NS, load_initial, timeout_marker
 
 TOOLS = Path(__file__).resolve().parent
 SECTOR = 512
@@ -126,16 +126,33 @@ def device_claim(records):
     return claim
 
 
-def check_failure(raw):
+def check_failure(raw, expect_timeout=False):
     records = lines(raw)
     claim = device_claim(records)
-    marker = b"BNIX_STORAGE_SCOPED_FLUSH_FAILURE phase=root completed_writes=5 completed_flushes=0 attempted_flushes=1 poisoned=1 error=Request(Io)"
+    error = b"Timeout" if expect_timeout else b"Request(Io)"
+    marker = b"BNIX_STORAGE_SCOPED_FLUSH_FAILURE phase=root completed_writes=5 completed_flushes=0 attempted_flushes=1 poisoned=1 error=" + error
     flush = [line for line in records if line.startswith(b"BNIX_VIRTIO_FLUSH_TIMING ")]
     require(len(flush) == 1, "expected exactly one actual terminal FLUSH observation")
-    completion = re.search(rb" used_start=(\d+) used_last=Some\((\d+)\) status=Some\(1\) result=RequestError ", flush[0])
-    require(completion is not None
-            and int(completion[2]) == (int(completion[1]) + 1) % 65536,
-            "FLUSH must report a completed device I/O error (not a timeout)")
+    if expect_timeout:
+        require(timeout_marker(raw) == flush[0], "FLUSH must report the exact outstanding deadline timeout")
+        clocks = [line for line in records if line.startswith(b"BNIX_VIRTIO_FLUSH_CLOCK ")]
+        require(len(clocks) == 1 and records.index(clocks[0]) < records.index(flush[0]),
+                "expected one accepted clock calibration before the terminal deadline")
+        clock = re.fullmatch(rb"BNIX_VIRTIO_FLUSH_CLOCK pit_divisor=11932 samples=(\d+),(\d+) deadline_ticks=(\d+)",
+                             clocks[0])
+        require(clock is not None, "invalid calibrated clock evidence")
+        first, second, budget = map(int, clock.groups())
+        small, large = sorted((first, second))
+        begin = int(re.search(rb" begin_tsc=(\d+)", flush[0])[1])
+        deadline = int(re.search(rb" deadline_tsc=Some\((\d+)\)", flush[0])[1])
+        require(1_000_000 <= small <= 200_000_000 and large <= small + small // 4
+                and budget == 25 * small and 0 < deadline - begin <= budget,
+                "terminal deadline does not match the existing calibrated 250 ms budget")
+    else:
+        completion = re.search(rb" used_start=(\d+) used_last=Some\((\d+)\) status=Some\(1\) result=RequestError ", flush[0])
+        require(completion is not None
+                and int(completion[2]) == (int(completion[1]) + 1) % 65536,
+                "FLUSH must report a completed device I/O error (not a timeout)")
     panics = [line for line in records if line.startswith(b"BNIX_PANIC ")]
     require(len(panics) == 1
             and re.fullmatch(rb"BNIX_PANIC panicked at kernel/src/main\.rs:\d+:\d+:", panics[0]) is not None
@@ -178,13 +195,15 @@ def check_reopen(raw):
                     for line in records), "unexpected reopened guest failure")
 
 
-def check_requests(trace, readonly, timing=(), qemu_trace="", host_stop_ns=None):
+def check_requests(trace, readonly, timing=(), qemu_trace="", host_stop_ns=None, observed_timeout=None):
     requested = [event for event in trace if event["event"] == "request"]
     if readonly:
         require(not requested and not any(event["event"] in ("applied", "reply", "error_reply", "write_refused")
                                             for event in trace),
                 "read-only restart issued a mutation request")
         require(any(event["event"] == "read" for event in trace), "read-only reboot had no actual device I/O")
+        require(observed_timeout is None and not any(event["event"] in ("flush_hold_start", "flush_timeout_observed")
+                                                    for event in timing), "unexpected timeout hold in read-only restart")
         return
     expected = [("write", (64 + lba) * SECTOR, SECTOR) for lba in range(14, 19)]
     expected.append(("flush", 0, 0))
@@ -228,7 +247,31 @@ def check_requests(trace, readonly, timing=(), qemu_trace="", host_stop_ns=None)
                     and reply["errno"] == errno.EIO for reply in replies),
             "NBD EIO reply timing does not match the proven stop boundary")
 
+    holds = [e for e in timing if e["event"] == "flush_hold_start"]
+    observations = [e for e in timing if e["event"] == "flush_timeout_observed"]
+    if observed_timeout is None:
+        require(not holds and not observations, "unexpected delayed FLUSH in the explicit EIO mode")
+    else:
+        require(timeout_marker(observed_timeout + b"\n") == observed_timeout,
+                "invalid guest timeout supplied to request oracle")
+        require(len(holds) == len(observations) == 1, "expected one held FLUSH and observed timeout")
+        hold, observation = holds[0], observations[0]
+        start = [e for e in timing if e["event"] == "error_reply_start" and e["ordinal"] == 6]
+        require(len(start) == 1 and all(e["ordinal"] == 6 and e["operation"] == "flush"
+                and e["handle"] == requests[5]["handle"] for e in (hold, observation, start[0])),
+                "timeout hold and release must identify the same first FLUSH request")
+        require(observation["marker"] == observed_timeout.decode("ascii")
+                and requests[5]["mono_ns"] <= hold["mono_ns"] < observation["mono_ns"]
+                <= start[0]["mono_ns"] <= replies[0]["mono_ns"] < host_stop_ns
+                and observation["mono_ns"] - hold["mono_ns"] <= FLUSH_HOLD_NS,
+                "terminal guest timeout was not observed before releasing the held request")
+
     qemu = qemu_trace.splitlines()
+    if observed_timeout is not None:
+        sent = [i for i, line in enumerate(qemu) if line.startswith("nbd_send_request ")
+                and " .type = 3 (flush)" in line]
+        require(sent and not any(line.startswith("virtio_queue_notify ") for line in qemu[sent[0] + 1:]),
+                "guest issued another queue notification after its held FLUSH")
     completions = [i for i, line in enumerate(qemu) if line.startswith("virtio_blk_req_complete ")]
     require(completions and qemu[completions[-1]].endswith(" status 1")
             and sum(qemu[i].endswith(" status 1") for i in completions) == 1,
@@ -265,8 +308,14 @@ def launch(args, folder, source, iso, cpu, readonly):
     variables = folder / "vars.fd"
     shutil.copyfile(args.ovmf / "OVMF_VARS_4M.fd", variables)
     commands = [sys.executable, str(TOOLS / "durability_nbd.py"), "--initial", str(source),
-                "--run-dir", str(export), "--timing",
-                "--readonly" if readonly else "--fail-first-flush"]
+                "--run-dir", str(export), "--timing"]
+    if readonly:
+        commands.append("--readonly")
+    elif args.expect_timeout:
+        commands.extend(["--fail-first-flush-after-timeout", str(serial)])
+    else:
+        commands.append("--fail-first-flush")
+    observed_timeout = None
     with ((folder / "nbd.log").open("xb") as nbd_log,
           (folder / "qemu.log").open("xb") as qemu_log,
           (folder / "qmp.log").open("xb") as qmp_log,
@@ -336,7 +385,12 @@ def launch(args, folder, source, iso, cpu, readonly):
                 ready = b"BNIX_BOOT_OK" in records
                 if terminal or ready:
                     require(sent == len(inputs), "guest terminated before expected input")
-                    (check_reopen if readonly else check_failure)(raw)
+                    if readonly:
+                        check_reopen(raw)
+                    else:
+                        check_failure(raw, args.expect_timeout)
+                        if args.expect_timeout:
+                            observed_timeout = timeout_marker(raw)
                     observed = True
                     break
                 time.sleep(0.05)
@@ -362,7 +416,7 @@ def launch(args, folder, source, iso, cpu, readonly):
         require(server.returncode == 0, "NBD export did not end cleanly")
     trace = [json.loads(line) for line in (export / "trace.jsonl").read_text().splitlines()]
     timing = [json.loads(line) for line in (export / "timing.jsonl").read_text().splitlines()]
-    check_requests(trace, readonly, timing, (folder / "qemu.trace").read_text(), host_stop_ns)
+    check_requests(trace, readonly, timing, (folder / "qemu.trace").read_text(), host_stop_ns, observed_timeout)
     durable = export / "durable.raw"
     require(digest(load_initial(durable)) == ORIGINAL_SHA, "durable image changed after FLUSH failure/reopen")
     return durable
@@ -378,6 +432,8 @@ def main():
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--ovmf", type=Path, default=Path("/usr/share/OVMF"))
     parser.add_argument("--cpu", choices=("qemu64", "max"), action="append")
+    parser.add_argument("--expect-timeout", action="store_true",
+                        help="hold the first FLUSH reply until the ordinary guest observes its existing deadline")
     args = parser.parse_args()
     try:
         args.qemu = shutil.which("qemu-system-x86_64")
@@ -398,7 +454,7 @@ def main():
         with pristine.open("xb") as output:
             output.write(source)
         with (args.run_dir / "inputs.json").open("x") as output:
-            json.dump({"initial_sha256": ORIGINAL_SHA,
+            json.dump({"initial_sha256": ORIGINAL_SHA, "expected_failure": "deadline" if args.expect_timeout else "eio",
                        "initial_selected_path": str(selected), "initial_candidates": candidates,
                        "initial_matching_candidates": matches,
                        "iso_sha256": {str(path): value for path, value in images.items()}}, output, indent=2)
@@ -406,7 +462,8 @@ def main():
         for cpu in args.cpu or ("qemu64", "max"):
             durable = launch(args, args.run_dir / f"{cpu}-failure", pristine, args.write_iso, cpu, False)
             launch(args, args.run_dir / f"{cpu}-reopen", durable, args.read_iso, cpu, True)
-            print(f"PASS {cpu} explicit FLUSH EIO, poisoned retirement and immutable fresh reopen", flush=True)
+            failure = "outstanding FLUSH deadline timeout" if args.expect_timeout else "explicit FLUSH EIO"
+            print(f"PASS {cpu} {failure}, poisoned retirement and immutable fresh reopen", flush=True)
         require(all(file_digest(path) == value for path, value in images.items())
                 and digest(load_initial(pristine)) == ORIGINAL_SHA
                 and digest(load_initial(selected)) == ORIGINAL_SHA,

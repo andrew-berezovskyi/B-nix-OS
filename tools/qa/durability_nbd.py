@@ -5,12 +5,13 @@ import argparse
 import errno
 import json
 import os
+import re
 import socket
 import stat
 import struct
 import sys
 from contextlib import nullcontext
-from time import monotonic_ns
+from time import monotonic_ns, sleep
 from pathlib import Path
 
 NBD_MAGIC = 0x4E42444D41474943
@@ -30,6 +31,8 @@ MAX_IMAGE = 128 * 1024 * 1024
 MAX_REQUEST = 1024 * 1024
 MAX_OPTIONS = 32
 MAX_REQUESTS = 250_000
+MAX_TIMEOUT_SERIAL = 256 * 1024
+FLUSH_HOLD_NS = 5_000_000_000  # Host-only watchdog; the guest deadline is unchanged.
 
 
 def read_exact(channel, length):
@@ -83,8 +86,54 @@ def negotiate(channel, size, readonly):
     raise ValueError("too many NBD options")
 
 
+def timeout_marker(raw):
+    """Return a genuine complete terminal observation, never a prompt fragment."""
+    if len(raw) > MAX_TIMEOUT_SERIAL:
+        raise ValueError("timeout observation exceeds serial budget")
+    records = [line.removesuffix(b"\r") for line in raw.split(b"\n")[:-1]
+               if line.startswith(b"BNIX_VIRTIO_FLUSH_TIMING ")]
+    if not records:
+        return None
+    if len(records) != 1:
+        raise ValueError("expected exactly one terminal FLUSH observation")
+    match = re.fullmatch(
+        rb"BNIX_VIRTIO_FLUSH_TIMING begin_tsc=(\d+) end_tsc=Some\((\d+)\) polls=(\d+) "
+        rb"used_start=(\d+) used_last=Some\((\d+)\) status=None result=Timeout "
+        rb"deadline_tsc=Some\((\d+)\) timeout=Some\(Deadline\) deadline_resampled=1", records[0])
+    if match is None:
+        raise ValueError("expected the exact guest deadline timeout observation")
+    begin, end, polls, used_start, used_last, deadline = map(int, match.groups())
+    if not (0 < begin < deadline <= end < 2**64 and polls > 0 and 0 <= used_start == used_last < 65536):
+        raise ValueError("invalid exact guest deadline or used-index observation")
+    return records[0]
+
+
+def open_timeout_serial(path):
+    # Pin only the initially empty regular log created by the private runner.
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size:
+            raise ValueError("timeout observation requires a fresh empty regular serial log")
+        return open(f"/proc/self/fd/{fd}", "rb")
+    finally:
+        os.close(fd)
+
+
+def await_timeout(serial, watchdog_ns=FLUSH_HOLD_NS):
+    deadline = monotonic_ns() + watchdog_ns
+    while monotonic_ns() < deadline:
+        serial.seek(0)
+        marker = timeout_marker(serial.read(MAX_TIMEOUT_SERIAL + 1))
+        if marker is not None:
+            return marker
+        sleep(0.01)
+    raise ValueError("host watchdog expired waiting for the guest terminal FLUSH timeout")
+
+
 class Export:
-    def __init__(self, data, durable, trace, readonly, cut_before, cut_after, timing=None, fail_first_flush=False):
+    def __init__(self, data, durable, trace, readonly, cut_before, cut_after, timing=None,
+                 fail_first_flush=False, timeout_serial=None):
         self.staged = data
         self.durable = durable
         self.trace = trace
@@ -93,7 +142,8 @@ class Export:
         self.cut_after = cut_after
         self.mutations = 0
         self.timing = timing
-        self.fail_first_flush = fail_first_flush
+        self.fail_first_flush = fail_first_flush or timeout_serial is not None
+        self.timeout_serial = timeout_serial
         self.failed_flush = False
 
     def record(self, event, **fields):
@@ -151,6 +201,10 @@ class Export:
                 # a later automatic flush cannot publish the staged cache.
                 first_failure = not self.failed_flush
                 self.failed_flush = True
+                if first_failure and self.timeout_serial is not None:
+                    self.record_timing("flush_hold_start", **timing_key)
+                    marker = await_timeout(self.timeout_serial)
+                    self.record_timing("flush_timeout_observed", marker=marker.decode("ascii"), **timing_key)
                 if timing_key:
                     self.record_timing("error_reply_start", errno=errno.EIO, **timing_key)
                 self.reply(channel, handle, errno.EIO)
@@ -217,11 +271,14 @@ def run(args):
         socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
         ((args.run_dir / "timing.jsonl").open("x", encoding="utf-8")
          if args.timing else nullcontext()) as timing,
+        (open_timeout_serial(args.fail_first_flush_after_timeout)
+         if args.fail_first_flush_after_timeout is not None else nullcontext()) as timeout_serial,
     ):
         durable.write(staged)
         durable.flush()
         os.fsync(durable.fileno())
-        export = Export(staged, durable, trace, args.readonly, args.cut_before, args.cut_after, timing, args.fail_first_flush)
+        export = Export(staged, durable, trace, args.readonly, args.cut_before, args.cut_after,
+                        timing, args.fail_first_flush, timeout_serial)
         listener.bind(os.fspath(socket_path))
         listener.listen(1)
         try:
@@ -242,7 +299,7 @@ def run(args):
             export.record("end", result=result, mutations=export.mutations)
             if (args.cut_before or args.cut_after) and result != "cut":
                 raise ValueError("session ended before requested cut")
-            if args.fail_first_flush and not export.failed_flush:
+            if (args.fail_first_flush or args.fail_first_flush_after_timeout) and not export.failed_flush:
                 raise ValueError("session ended before requested FLUSH error")
         finally:
             socket_path.unlink()
@@ -268,9 +325,14 @@ def main():
     cut.add_argument("--cut-after", type=positive)
     cut.add_argument("--fail-first-flush", action="store_true",
                      help="reply EIO before applying the first FLUSH and refuse later mutations")
+    cut.add_argument("--fail-first-flush-after-timeout", type=Path, metavar="FRESH_SERIAL_LOG",
+                     help="hold first FLUSH until its guest deadline timeout, then reject it and later mutations")
     args = parser.parse_args()
-    if args.readonly and (args.cut_before or args.cut_after or args.fail_first_flush):
+    if args.readonly and (args.cut_before or args.cut_after or args.fail_first_flush
+                          or args.fail_first_flush_after_timeout):
         parser.error("fault modes require a writable export")
+    if args.fail_first_flush_after_timeout and not args.timing:
+        parser.error("timeout mode requires monotonic timing evidence")
     try:
         run(args)
     except (ValueError, OSError) as error:
