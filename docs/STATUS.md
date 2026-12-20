@@ -2,9 +2,9 @@
 
 The multi-agent kernel work extends the initramfs baseline `0d2d8b7`. The [kernel handoff](RESUME_KERNEL.md) and [team task board](coordination/BOARD.md) record implementation and acceptance. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
 
-The current owner-directed cycle prioritizes native-ready M5 components and advances independent M7, M8 and M10 work while low-level implementation is paused. The [high-level handoff](RESUME_HIGH_LEVEL.md) records verified components, host previews and preserved low-level worktrees. Native acceptance for these milestones and M4 remains open.
+The current owner-directed cycle resumes M4 implementation and stabilization on `codex/m4-dec20-integration`. The prior M5, M7, M8 and M10 work is preserved while unrelated new features are deferred. The [high-level handoff](RESUME_HIGH_LEVEL.md) records verified components and host previews. Native acceptance for these milestones and M4 remains open.
 
-Active development is paused at the [December 17 checkpoint](checkpoints/2026-12-17.md). See the [M4 resume record](M4_RESUME_AND_INTEGRATION.md) for experimental storage, SMP and display and the [master integration plan](NATIVE_INTEGRATION_MASTER_PLAN.md) for native service dependencies.
+The [December 20 checkpoint](checkpoints/2026-12-20.md) records the exact M4 integration candidate and evidence. See the [December 17 checkpoint](checkpoints/2026-12-17.md), [M4 resume record](M4_RESUME_AND_INTEGRATION.md) and [master integration plan](NATIVE_INTEGRATION_MASTER_PLAN.md) for prior evidence and native service dependencies.
 
 | Milestone | State | Evidence or next check |
 |---|---|---|

@@ -2,13 +2,19 @@
 
 ## Stabilization checkpoint
 
-Source revision `26b5bf22dfd66e65903402680325d08eca385226`. The owner paused new low-level implementation in the current cycle. M5, M7, M8 and M10 remain in progress. The [master specification](SPEC.md) sets milestone acceptance, the [parallel plan](coordination/M5_M7_M8_M10_PARALLEL_DEVELOPMENT.md) defines current scope, and the [high-level handoff](RESUME_HIGH_LEVEL.md) records component and test history. The [kernel handoff](RESUME_KERNEL.md) owns M4 recovery and persistent-root evidence. The [architecture decisions](DECISIONS.md) define process-owned roots, checked user copies, syscall entry, static ELF startup and initramfs.
+The December 17 source revision was `26b5bf22dfd66e65903402680325d08eca385226`. On December 20 the owner reopened M4 from `fda17bdf3d5ef5b5d00db7f872969c0537825eff`, with unrelated high-level features deferred. M5, M7, M8 and M10 remain in progress. The [master specification](SPEC.md) sets milestone acceptance, the [parallel plan](coordination/M5_M7_M8_M10_PARALLEL_DEVELOPMENT.md) preserves the high-level scope, and the [high-level handoff](RESUME_HIGH_LEVEL.md) records component and test history. The [kernel handoff](RESUME_KERNEL.md) owns M4 recovery and persistent-root evidence. The [architecture decisions](DECISIONS.md) define process-owned roots, checked user copies, syscall entry, static ELF startup and initramfs. See the [December 20 checkpoint](checkpoints/2026-12-20.md) for the dedicated candidate and owner review gate.
 
 Portable evidence covers a library or freestanding build. Host evidence covers the CLI or Rust desktop and its fixture adapters. Private QEMU evidence covers a named sample and its guest verdict. Normal-image evidence identifies the exact artifact, input medium and guest verdict. Milestone acceptance requires the corresponding normal-image workflows in the specification.
 
 The final component integration is `94b60a15be4ed357afb19deb66032324fd2bb177`. The [reference inventory](checkpoints/2026-12-17-refs.md) maps the component and archived branch names to their full SHAs. Read the [stabilization checkpoint](checkpoints/2026-12-17.md) for the published branch and CI evidence.
 
 ## Integrated checkpoints and evidence
+
+### December 20 high-level reference comparison
+
+The current `fda17bd` main contains the portable higher-level implementations listed below. The 28 December 17 high-level archived tips were compared using `git cherry origin/main`: 24 are entirely patch-equivalent. Four have unmatched hashes due to integration changes; each source module is present in main. The Store snapshot `0202f24` corresponds to `7c7f795` and the expanded `83c8518`; `4a4b48a`, `134b94b` and `fa8fec7` have byte-identical module and test paths at `811ffba`, `40eb372` and `f9205ca` respectively. The remote `codex/team-apps` tip `74c3150` has three patch-equivalent commits. No unmatched high-level functionality was established from these archived tips. Retain them for provenance; do not merge their historical ancestors back into the M4 lane.
+
+Native dependencies remain ordered: M4 process and device ownership, persistent VFS and recovery; then M5 authenticated GUI session and presentation, real services for applications; M7 transactional activation with trusted catalogues and time; M8 authorized installer and boot/first-run persistence; M10 ordinary runtime and installed SDK application launch. The detailed component contracts below remain applicable.
 
 | Track | Paths and exact checkpoints | Verified scope |
 | --- | --- | --- |

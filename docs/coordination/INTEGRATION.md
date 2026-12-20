@@ -1,5 +1,11 @@
 # Integration record
 
+## December 20 M4 resumption
+
+The exact current remote main and team-lead baseline was `fda17bdf3d5ef5b5d00db7f872969c0537825eff`. The lead created `codex/m4-dec20-integration`; the kernel, storage and QA workers have independent branches. The four prescribed baseline commands passed. The [current checkpoint](../checkpoints/2026-12-20.md) records phase evidence and branches. Merge tested subsystem slices only into the dedicated candidate. Preserve the owner's review requirement before any main integration.
+
+RootFS v1 was integrated by `aa6368e`, optional host timing evidence by `5e42dbd`. The independently reproduced 40 ms delayed FLUSH class motivated the clock candidate `4ab8a58`. Retain the full interruption test verdicts and all disk byte expectations. The framebuffer slice is restricted to VM-test ownership, and ordinary display integration remains M5 work.
+
 ## Starting checkpoint
 
 The coordinator verified the protected `andrew-berezovskyi` account, fetched the stated origin and confirmed that `origin/main` and the active checkout matched at `0d2d8b73ae19566fd664e9be7716a696ce2f4ec2`. The existing main and branding worktrees were preserved. The three specialist branches started from that same baseline.

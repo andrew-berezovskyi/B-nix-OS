@@ -17,11 +17,11 @@
 
 M0 through M3 are verified in QEMU. M4 includes hardware AP ELF execution, range shootdown, a read-only archive VFS, and native root checkpoint publication, name-based reads and interruption recovery on disposable VirtIO images. Its remaining gates include production SMP scheduling, persistent mounts, full file operations and fault-injected recovery of mutable files. The normal image runs a native interactive shell with a directional startup mailbox. Portable M5 renderer and application work continues while native desktop acceptance remains pending. See the [kernel handoff](docs/RESUME_KERNEL.md) for the verification sequence.
 
-The current cycle temporarily pauses low-level implementation and prioritizes M5 components that can be integrated into the native desktop. The shared Rust renderer and Toolkit also drive the host preview used for regression checks. See the [high-level handoff](docs/RESUME_HIGH_LEVEL.md) for component evidence and remaining native dependencies.
+The December 20 owner-directed cycle resumes M4 on a dedicated integration branch, with higher-level feature development deferred until the native foundation is ready. The shared Rust renderer and Toolkit continue to be preserved. See the [high-level handoff](docs/RESUME_HIGH_LEVEL.md) for component evidence and remaining native dependencies.
 
 The [owner's parallel development plan](docs/coordination/M5_M7_M8_M10_PARALLEL_DEVELOPMENT.md) adds independent M8 installer planning and [M10 SDK work](sdk/README.md) to this cycle. Native milestones keep their acceptance order.
 
-Resume from the [December 17 checkpoint](docs/checkpoints/2026-12-17.md). The [M4 handoff](docs/M4_RESUME_AND_INTEGRATION.md) and [native integration master plan](docs/NATIVE_INTEGRATION_MASTER_PLAN.md) describe the dependency order and acceptance tests.
+Resume from the [December 20 M4 checkpoint](docs/checkpoints/2026-12-20.md) and the [December 17 historical checkpoint](docs/checkpoints/2026-12-17.md). The [M4 handoff](docs/M4_RESUME_AND_INTEGRATION.md) and [native integration master plan](docs/NATIVE_INTEGRATION_MASTER_PLAN.md) describe the dependency order and acceptance tests. The owner reviews the verified candidate before main integration.
 
 The current QEMU baseline independently verifies read-only UEFI boot from
 prepared GPT/FAT32 media and Silver Birch Toolkit pixel checks inside a

@@ -1,6 +1,6 @@
 # M4 resumption and native integration
 
-M4 remains in progress. The owner paused low-level implementation and requested an end-of-day checkpoint. This record preserves the order of work for when that pause is lifted. It grants no new integration, device access, release, or milestone acceptance.
+M4 remains in progress. On December 20 the owner authorized resuming M4 implementation and testing in the repository and controlled QEMU guests. The integration candidate starts at verified `fda17bdf3d5ef5b5d00db7f872969c0537825eff` on `codex/m4-dec20-integration`. Present the exact verified candidate for owner review before merging main. Preserve current high-level progress and defer unrelated features. Read the [December 20 checkpoint](checkpoints/2026-12-20.md) for new test evidence and current retained refs.
 
 ## Baseline and release boundary
 
@@ -33,7 +33,7 @@ The exact local `d90df47` matrix completed all eight pairs. Its `after-2` reopen
 
 On the later `94b60a1` exact local media, independent QA passed three `before-2`, three `after-2` and two `before-3` pairs, all with fresh run directories and unchanged captured inputs. The complete cut and reopen byte oracle passed. These local repeats did not reproduce the timing failure. Keep it as a priority M4 blocker. The guest's 65,535 polling iterations do not establish an elapsed-time latency, and no measured latency budget changes are authorized during stabilization.
 
-When authorized, reuse the same captured commit/reopen ISOs and immutable initial fixture for focused `before-2` and `after-2` pairs. Record monotonic host timing around fsync, the backend cut and QEMU exit, plus serial diagnostics and completion trace if available. Keep the exact expected guest I/O error, write/flush prefix, apply and reply ordinals, unforced exit, byte oracle and reopen checks. A failed pair remains a failed pair.
+The December 20 independent diagnosis added optional monotonic host and raw guest timing without changing the oracle. Its controlled 40 ms reply delay in `before-3` reproduced the historical timeout class: 65,535 polls, unchanged used index 78, no status, and a raw TSC delta of 58,562,482. NBD completed a real 10.190971 ms fsync before a 40.373882 ms intentional delay, then replied to request 2; request 3 was never delivered. Eight of ten delay pairs passed. One unrelated QEMU startup abort coincided with the environment's package update and remains a failed infrastructure run. See [the independent QA record](coordination/agents/04-m4-dec20-flush-qa.md). This reproduces sensitivity to elapsed completion delay; the historical delay itself remains unmeasured. Retain the exact guest I/O error, write/flush prefix, apply and reply ordinals, unforced exit, byte oracle and reopen checks.
 
 ## Preserved implementation and branch order
 

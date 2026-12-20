@@ -553,6 +553,9 @@ impl<B: RequestBus> QueueSession<'_, B> {
             let slot = match self.queue.state.next_used_slot(index) {
                 Ok(slot) => slot,
                 Err(QueueError::Empty) => {
+                    // An observed completion wins over checking the clock.
+                    // This keeps a valid completion when the polling CPU
+                    // resumes after its deadline with a completed ring.
                     if let Some(deadline) = deadline
                         && bus.flush_deadline_expired(deadline).map_err(Error::Bus)?
                     {

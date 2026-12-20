@@ -2,6 +2,20 @@
 
 The starting baseline is `0d2d8b7`. M0–M3 are verified. Native M4 work and later portable preparation run in parallel under the [owner's execution plan](EXECUTION_PLAN.md). Milestone acceptance follows [the master specification](../SPEC.md) and [the M5 specification](../M5_DESKTOP_SPEC.md).
 
+## December 20 M4 lane
+
+The owner resumed M4 from `fda17bd`; unrelated higher-level features are deferred. The lead owns `codex/m4-dec20-integration`. Preserve the owner review gate before main merge. See the [current checkpoint](../checkpoints/2026-12-20.md).
+
+| Work | Role | Current focused state |
+| --- | --- | --- |
+| Baseline / integration | Lead | Required baseline checks passed; combined regression and owner review pending. |
+| K420–K425 | Kernel | Retained isolated SMP/AP tests replayed at `46443e0`, production scheduler remains incomplete. |
+| K426 | Kernel | BSP alternate GS entry stack candidate, focused regression in progress. |
+| Q-650/Q-651 | Storage / QA | RootFS v1 portable/native and crash/restart verified at `68dfba8` and `14d5122`. |
+| RootFlush | Lead / QA | Timeout class reproduced with intentional delayed completion; calibrated VM fixture clock candidate `4ab8a58`, independent delayed-response replay pending. |
+| Namespace and descriptors | Storage | Shallow rename/unlink native at `38e348a`; portable snapshot handles at `90cdf3c`; persistent mounting and ordinary descriptors remain open. |
+| Display aperture | Lead | Six isolated display guests and two normal-image boots at `5595c65`; compositor and user ownership remain open. |
+
 | Task | Owner | State | Writable paths and acceptance |
 | --- | --- | --- | --- |
 | I-301 | 01 | VERIFIED SLICE | Coordination docs, shared workspace, CI and VM runner. The combined implementation at `ae82e1c` passed 45 host tests, 43 distinct QEMU cases and clean-source reproducibility. |
