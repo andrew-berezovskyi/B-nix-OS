@@ -49,6 +49,17 @@ impl Stage {
             INITIAL_SHA256
         }
     }
+    // The preserved first run completed only 57,344 of 69,632 exact media
+    // sectors in 25.03 seconds. A fresh reopen also reads the entire report
+    // through the existing 256-byte ABI. These are absolute host budgets,
+    // independent of guest timing and never extended by progress markers.
+    fn timeout(self) -> Duration {
+        match self {
+            Self::Write => Duration::from_secs(60),
+            Self::Reopen => Duration::from_secs(300),
+            Self::DeviceRefusal => TIMEOUT,
+        }
+    }
     fn final_digest(self) -> &'static str {
         if self == Self::DeviceRefusal {
             INITIAL_SHA256
@@ -271,7 +282,12 @@ fn run_case(
     let vars = copy_vars(output, &id)?;
     let (command, endpoint) =
         late_storage_command(iso, &vars, disk.path(), stage != Stage::Write, cpu)?;
-    let boot = boot_case_with_fault(command, output, &id, input, false, Some(&endpoint), |log| {
+    let gate = BootGate {
+        allow_user_fault: false,
+        hotplug: Some(&endpoint),
+        timeout: stage.timeout(),
+    };
+    let boot = boot_case_with_budget(command, output, &id, input, gate, |log| {
         super::super::native_topology_verdict(log, 1)?;
         ap_timer_verdict(log, 1, true)?;
         let (prefix, result) = stage.result();
@@ -308,4 +324,13 @@ fn run_case(
         stage.final_digest()
     );
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn large_profile_keeps_distinct_host_budget_and_default_refusal() {
+    assert_eq!(TIMEOUT, Duration::from_secs(25));
+    assert_eq!(Stage::Write.timeout(), Duration::from_secs(60));
+    assert_eq!(Stage::Reopen.timeout(), Duration::from_secs(300));
+    assert_eq!(Stage::DeviceRefusal.timeout(), TIMEOUT);
 }

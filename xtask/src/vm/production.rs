@@ -2816,7 +2816,7 @@ fn boot_case(
 }
 
 fn boot_case_with_fault(
-    mut command: std::process::Command,
+    command: std::process::Command,
     output: &Path,
     id: &str,
     commands: &[(&str, &[u8])],
@@ -2824,6 +2824,41 @@ fn boot_case_with_fault(
     hotplug: Option<&super::pci_hotplug::Endpoint>,
     verdict: impl FnOnce(&str) -> Result,
 ) -> Result {
+    boot_case_with_budget(
+        command,
+        output,
+        id,
+        commands,
+        BootGate {
+            allow_user_fault,
+            hotplug,
+            timeout: TIMEOUT,
+        },
+        verdict,
+    )
+}
+
+struct BootGate<'a> {
+    allow_user_fault: bool,
+    hotplug: Option<&'a super::pci_hotplug::Endpoint>,
+    timeout: Duration,
+}
+
+// Every existing ordinary profile uses the default wrapper above. A specific
+// caller may supply a bounded host-only readiness budget for a larger workload.
+fn boot_case_with_budget(
+    mut command: std::process::Command,
+    output: &Path,
+    id: &str,
+    commands: &[(&str, &[u8])],
+    gate: BootGate<'_>,
+    verdict: impl FnOnce(&str) -> Result,
+) -> Result {
+    let BootGate {
+        allow_user_fault,
+        hotplug,
+        timeout,
+    } = gate;
     let serial_path = output.join(format!("{id}.serial.log"));
     let stderr_path = output.join(format!("{id}.qemu.log"));
     if hotplug.is_some()
@@ -2898,8 +2933,8 @@ fn boot_case_with_fault(
                 }
                 return verdict(&log);
             }
-            if started.elapsed() >= TIMEOUT {
-                return Err(format!("missing production readiness after {TIMEOUT:?}").into());
+            if started.elapsed() >= timeout {
+                return Err(format!("missing production readiness after {timeout:?}").into());
             }
             thread::sleep(Duration::from_millis(50));
         }
