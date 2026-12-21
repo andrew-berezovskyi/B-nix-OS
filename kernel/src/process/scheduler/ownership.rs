@@ -184,6 +184,27 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         Ok(())
     }
 
+    /// Publish the running parent and its admitted child together, preserving
+    /// the existing FIFO and parent-first order. All fallible checks precede
+    /// mutation under the same exclusive canonical owner.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn publish_child_after_return(
+        &mut self,
+        cpu: Cpu,
+        run: &Run,
+        child: ThreadId,
+        affinity: u64,
+    ) -> Result<(), Error> {
+        self.validate_child_after_return(cpu, run, child, affinity)?;
+        // The active parent's slot converts to ready; the preflight checked
+        // room for the additional child, eligibility and both stamps.
+        self.finish(cpu, run, Disposition::Ready)
+            .expect("preflighted parent ready return");
+        self.register(child, affinity, cpu)
+            .expect("preflighted child ready publication");
+        Ok(())
+    }
+
     /// Choose initial ready placement within a trusted, already eligible CPU
     /// mask. Charge ready work, the active Run and source rollback reservations.
     /// A blocked task retains its exact owner and does not contribute runnable
