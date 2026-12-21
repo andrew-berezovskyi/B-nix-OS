@@ -91,6 +91,89 @@ pub struct StreamScratch<'a> {
     pub stage: &'a mut [u8],
 }
 
+/// Reusable inventory arrays. The planner borrows them only during preflight;
+/// no prepared operation retains these references.
+pub struct PlannerScratch<'a> {
+    pub nodes: &'a mut [Node],
+    pub jobs: &'a mut [DirectoryJob],
+    pub current_claims: &'a mut [Extent],
+    pub previous_claims: &'a mut [Extent],
+}
+
+/// Fixed sector buffers retained through preparation, staging and publication.
+pub struct StreamSectors<'a> {
+    pub root: &'a mut [u8],
+    pub leaf: &'a mut [u8],
+    pub index: &'a mut [u8],
+    pub inode: &'a mut [u8],
+    pub new_index: &'a mut [u8],
+    pub transfer: &'a mut [u8],
+    pub stage: &'a mut [u8],
+}
+
+impl<'a> StreamScratch<'a> {
+    fn split(self) -> (PlannerScratch<'a>, StreamSectors<'a>) {
+        (
+            PlannerScratch {
+                nodes: self.nodes,
+                jobs: self.jobs,
+                current_claims: self.current_claims,
+                previous_claims: self.previous_claims,
+            },
+            StreamSectors {
+                root: self.root,
+                leaf: self.leaf,
+                index: self.index,
+                inode: self.inode,
+                new_index: self.new_index,
+                transfer: self.transfer,
+                stage: self.stage,
+            },
+        )
+    }
+}
+
+/// A provider lends its already exclusive device solely for planner reads.
+/// The private inner reference cannot be recovered through this view.
+pub struct PlannerRead<'a, D>(&'a mut D);
+
+impl<'a, D: BlockDevice> PlannerRead<'a, D> {
+    pub fn new(device: &'a mut D) -> Self {
+        Self(device)
+    }
+}
+
+impl<D: BlockDevice> BlockDevice for PlannerRead<'_, D> {
+    type Error = D::Error;
+
+    fn geometry(&self) -> Geometry {
+        self.0.geometry()
+    }
+
+    fn read_blocks(
+        &mut self,
+        range: core::ops::Range<u64>,
+        output: &mut [u8],
+    ) -> Result<usize, Self::Error> {
+        self.0.read_blocks(range, output)
+    }
+}
+
+/// Opt-in trusted owner of exclusive reusable inventory storage. Supply a
+/// read view of this same device and its complete workspace. Restore that
+/// workspace before returning, including when `run` returns an error.
+/// The callback cannot retain the borrowed device or arrays in its result.
+/// `None` reports an unavailable workspace; no device mutation is allowed
+/// while acquiring or restoring the loan. This grants no write authority.
+pub trait PlannerWorkspace: WritableBlockDevice {
+    fn with_planner<R>(
+        &mut self,
+        run: impl FnOnce(PlannerRead<'_, Self>, PlannerScratch<'_>) -> R,
+    ) -> Option<R>
+    where
+        Self: Sized;
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum StreamError<E, S> {
     File(Error<E>),
@@ -226,11 +309,13 @@ pub fn write_at<D: WritableBlockDevice>(
             authorized: None,
         },
         pinned,
-        StreamScratch {
+        PlannerScratch {
             nodes,
             jobs,
             current_claims,
             previous_claims,
+        },
+        StreamSectors {
             root,
             leaf,
             index,
@@ -408,8 +493,64 @@ fn write_stream<D: WritableBlockDevice, S: Source>(
     mode: WriteMode,
 ) -> Result<Outcome, StreamError<D::Error, S::Error>> {
     let request = target.request;
-    let preparation = prepare(device, target, pinned, scratch, inventory_budget, mode)
-        .map_err(StreamError::File)?;
+    let (planner, sectors) = scratch.split();
+    let preparation = prepare(
+        device,
+        target,
+        pinned,
+        planner,
+        sectors,
+        inventory_budget,
+        mode,
+    )
+    .map_err(StreamError::File)?;
+    execute_stream(
+        device,
+        request,
+        source,
+        preparation,
+        max_blocks_per_transfer,
+    )
+}
+
+type WorkspaceResult<E, S> = Option<Result<Outcome, StreamError<E, S>>>;
+
+/// Use the provider's preallocated planner arrays only during preflight.
+/// Restoring them precedes every source callback, stage write and barrier.
+/// The mounted owner handles an unavailable loan as a terminal state.
+pub(crate) fn write_at_streaming_range_with_workspace<D: PlannerWorkspace, S: Source>(
+    device: &mut D,
+    target: WriteTarget<'_>,
+    source: &mut S,
+    pinned: &[Extent],
+    sectors: StreamSectors<'_>,
+    inventory_budget: u32,
+    max_blocks_per_transfer: NonZeroU32,
+) -> WorkspaceResult<D::Error, S::Error> {
+    let request = target.request;
+    let preparation = device.with_planner(|mut reader, planner| {
+        prepare(
+            &mut reader,
+            target,
+            pinned,
+            planner,
+            sectors,
+            inventory_budget,
+            WriteMode::FixedRange,
+        )
+    })?;
+    Some(preparation.map_err(StreamError::File).and_then(|prepared| {
+        execute_stream(device, request, source, prepared, max_blocks_per_transfer)
+    }))
+}
+
+fn execute_stream<D: WritableBlockDevice, S: Source>(
+    device: &mut D,
+    request: StreamRequest<'_>,
+    source: &mut S,
+    preparation: Preparation<'_>,
+    max_blocks_per_transfer: NonZeroU32,
+) -> Result<Outcome, StreamError<D::Error, S::Error>> {
     let Prepared {
         plan,
         old_inode,
@@ -618,11 +759,12 @@ impl Publication<'_> {
     }
 }
 
-fn prepare<'a, D: WritableBlockDevice>(
+fn prepare<'a, D: BlockDevice>(
     device: &mut D,
     target: WriteTarget<'_>,
     pinned: &[Extent],
-    scratch: StreamScratch<'a>,
+    planner: PlannerScratch<'_>,
+    scratch: StreamSectors<'a>,
     inventory_budget: u32,
     mode: WriteMode,
 ) -> Result<Preparation<'a>, Error<D::Error>> {
@@ -739,8 +881,8 @@ fn prepare<'a, D: WritableBlockDevice>(
             selected,
             Some(peer),
             inventory::Scratch {
-                nodes: scratch.nodes,
-                jobs: scratch.jobs,
+                nodes: planner.nodes,
+                jobs: planner.jobs,
                 claims,
                 root: root_sector,
                 leaf: leaf_sector,
@@ -751,17 +893,17 @@ fn prepare<'a, D: WritableBlockDevice>(
         .map(|summary| summary.extent_count)
         .map_err(Error::Inventory)
     };
-    let current_count = scan(checkpoint, previous, scratch.current_claims)?;
-    let previous_count = scan(previous, checkpoint, scratch.previous_claims)?;
+    let current_count = scan(checkpoint, previous, planner.current_claims)?;
+    let previous_count = scan(previous, checkpoint, planner.previous_claims)?;
     let snapshot = Snapshot {
         current_slot: state.slot,
         current: OccupiedGeneration {
             checkpoint,
-            reachable: &scratch.current_claims[..current_count],
+            reachable: &planner.current_claims[..current_count],
         },
         previous: OccupiedGeneration {
             checkpoint: previous,
-            reachable: &scratch.previous_claims[..previous_count],
+            reachable: &planner.previous_claims[..previous_count],
         },
         pinned,
     };

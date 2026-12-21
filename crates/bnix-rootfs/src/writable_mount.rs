@@ -155,6 +155,32 @@ pub struct WriteOptions<'a> {
     pub transfer: NonZeroU32,
 }
 
+struct StreamAuthorization {
+    index: usize,
+    credentials: Credentials,
+    handle: Handle,
+    after: u64,
+    authorized: Option<volume_read::OpenFile>,
+    expected_length: Option<u64>,
+}
+
+impl StreamAuthorization {
+    fn target(&self, checkpoint: Checkpoint) -> file_write::WriteTarget<'_> {
+        file_write::WriteTarget {
+            request: file_write::StreamRequest {
+                volume: checkpoint.volume,
+                generation: checkpoint.generation,
+                credentials: self.credentials,
+                name: self.handle.name(),
+                inode: self.handle.inode,
+                offset: self.handle.cursor,
+                length: self.after - self.handle.cursor,
+            },
+            authorized: self.authorized.as_ref(),
+        }
+    }
+}
+
 /// The caller provides one exclusive writable partition and owns the complete
 /// reservation list for any externally pinned snapshots. This owner exposes
 /// bounded file reads, writes, cursor operations and shallow namespace
@@ -464,6 +490,44 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         )
     }
 
+    /// The same fixed-length canonical descriptor write, lending inventory
+    /// storage from its exclusive device for preflight only. A missing loan
+    /// indicates an owner invariant failure before any staging begins.
+    pub fn write_streaming_range_path_with_workspace(
+        &mut self,
+        id: NonZeroU64,
+        descriptor: usize,
+        bytes: &[u8],
+        lookup: LookupScratch<'_>,
+        sectors: file_write::StreamSectors<'_>,
+        options: WriteOptions<'_>,
+    ) -> Result<usize, Error<D::Error>>
+    where
+        D: file_write::PlannerWorkspace,
+    {
+        let authorization = self.authorize_stream(
+            id,
+            descriptor,
+            bytes.len(),
+            &mut *sectors.root,
+            StreamPath::FixedRange(lookup),
+        )?;
+        let mut source = SliceSource(bytes);
+        let Some(result) = file_write::write_at_streaming_range_with_workspace(
+            self.device,
+            authorization.target(self.checkpoint),
+            &mut source,
+            options.pinned,
+            sectors,
+            options.inventory_budget,
+            options.transfer,
+        ) else {
+            self.lifecycle = Lifecycle::RecoveryRequired;
+            return Err(Error::RecoveryRequired);
+        };
+        self.complete_stream(authorization, descriptor, bytes.len(), result)
+    }
+
     fn stream_write(
         &mut self,
         id: NonZeroU64,
@@ -473,8 +537,36 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         options: WriteOptions<'_>,
         path: StreamPath<'_>,
     ) -> Result<usize, Error<D::Error>> {
-        let (index, credentials, handle, after) =
-            self.write_target(id, descriptor, bytes.len(), &mut *scratch.root)?;
+        let fixed_range = matches!(&path, StreamPath::FixedRange(_));
+        let authorization =
+            self.authorize_stream(id, descriptor, bytes.len(), &mut *scratch.root, path)?;
+        let mut source = SliceSource(bytes);
+        let publish = if fixed_range {
+            file_write::write_at_streaming_range_target
+        } else {
+            file_write::write_at_streaming_target
+        };
+        let result = publish(
+            self.device,
+            authorization.target(self.checkpoint),
+            &mut source,
+            options.pinned,
+            scratch,
+            options.inventory_budget,
+            options.transfer,
+        );
+        self.complete_stream(authorization, descriptor, bytes.len(), result)
+    }
+
+    fn authorize_stream(
+        &mut self,
+        id: NonZeroU64,
+        descriptor: usize,
+        count: usize,
+        root: &mut [u8],
+        path: StreamPath<'_>,
+    ) -> Result<StreamAuthorization, Error<D::Error>> {
+        let (index, credentials, handle, after) = self.write_target(id, descriptor, count, root)?;
         let fixed_range = matches!(&path, StreamPath::FixedRange(_));
         let lookup = match path {
             StreamPath::Shallow => None,
@@ -504,42 +596,42 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         } else {
             None
         };
-        let mut source = SliceSource(bytes);
-        let publish = if fixed_range {
-            file_write::write_at_streaming_range_target
-        } else {
-            file_write::write_at_streaming_target
-        };
-        let result = publish(
-            self.device,
-            file_write::WriteTarget {
-                request: file_write::StreamRequest {
-                    volume: self.checkpoint.volume,
-                    generation: self.checkpoint.generation,
-                    credentials,
-                    name: handle.name(),
-                    inode: handle.inode,
-                    offset: handle.cursor,
-                    length: after - handle.cursor,
-                },
-                authorized: authorized.as_ref(),
-            },
-            &mut source,
-            options.pinned,
-            scratch,
-            options.inventory_budget,
-            options.transfer,
-        );
+        Ok(StreamAuthorization {
+            index,
+            credentials,
+            handle,
+            after,
+            authorized,
+            expected_length,
+        })
+    }
+
+    fn complete_stream(
+        &mut self,
+        authorization: StreamAuthorization,
+        descriptor: usize,
+        count: usize,
+        result: Result<Outcome, file_write::StreamError<D::Error, Infallible>>,
+    ) -> Result<usize, Error<D::Error>> {
         match result {
             Ok(outcome) => {
                 let length = match &outcome {
                     Outcome::Unchanged { length } | Outcome::Committed { length, .. } => *length,
                 };
-                if expected_length.is_some_and(|expected| length != expected) {
+                if authorization
+                    .expected_length
+                    .is_some_and(|expected| length != expected)
+                {
                     self.lifecycle = Lifecycle::RecoveryRequired;
                     return Err(Error::RecoveryRequired);
                 }
-                self.complete_write(index, descriptor, bytes.len(), after, outcome)
+                self.complete_write(
+                    authorization.index,
+                    descriptor,
+                    count,
+                    authorization.after,
+                    outcome,
+                )
             }
             Err(file_write::StreamError::File(error)) => {
                 // These preflight errors may indicate an exhausted or stale
