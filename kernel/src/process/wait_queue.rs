@@ -89,12 +89,25 @@ impl<const N: usize, W: WaitKey> WaitQueue<N, W> {
 
     /// Publish the wake through the caller's authoritative scheduler owner.
     /// If it rejects the exact key, original condition membership survives.
+    #[cfg(any(feature = "vm-test", test))]
     pub(crate) fn notify_with<E>(
         &mut self,
         event: Event,
         wake: impl FnOnce(W) -> Result<(), E>,
     ) -> Result<Option<W>, E> {
-        self.wake_with(wake, |waiter| waiter.condition == Condition::Event(event))
+        self.take_with(wake, |waiter| waiter.condition == Condition::Event(event))
+            .map(|entry| entry.map(|(key, ())| key))
+    }
+
+    /// Transfer an authoritative claim and its exact event membership to
+    /// the condition owner. A refused claim preserves the original FIFO.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn notify_claim_with<T, E>(
+        &mut self,
+        event: Event,
+        claim: impl FnOnce(W) -> Result<T, E>,
+    ) -> Result<Option<(W, T)>, E> {
+        self.take_with(claim, |waiter| waiter.condition == Condition::Event(event))
     }
 
     /// Expire one due member through the same authoritative wake operation
@@ -104,10 +117,11 @@ impl<const N: usize, W: WaitKey> WaitQueue<N, W> {
         now: u64,
         wake: impl FnOnce(W) -> Result<(), E>,
     ) -> Result<Option<W>, E> {
-        self.wake_with(
+        self.take_with(
             wake,
             |waiter| matches!(waiter.condition, Condition::Deadline(deadline) if now >= deadline),
         )
+        .map(|entry| entry.map(|(key, ())| key))
     }
 
     #[cfg(not(feature = "vm-test"))]
@@ -151,18 +165,18 @@ impl<const N: usize, W: WaitKey> WaitQueue<N, W> {
         self.entries[self.len] = None;
     }
 
-    fn wake_with<E>(
+    fn take_with<T, E>(
         &mut self,
-        wake: impl FnOnce(W) -> Result<(), E>,
+        claim: impl FnOnce(W) -> Result<T, E>,
         matches: impl Fn(Waiter<W>) -> bool,
-    ) -> Result<Option<W>, E> {
+    ) -> Result<Option<(W, T)>, E> {
         let Some(index) = self.find(matches) else {
             return Ok(None);
         };
         let key = self.entries[index].expect("waiter in occupied span").key;
-        wake(key)?;
+        let claimed = claim(key)?;
         self.remove(index);
-        Ok(Some(key))
+        Ok(Some((key, claimed)))
     }
 }
 
@@ -192,6 +206,68 @@ impl<const N: usize> WaitQueue<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parent_wait_claim_preserves_membership_until_capacity_and_blocks_early_dispatch() {
+        use super::super::scheduler::ownership::{Disposition, Error, Owners};
+        let parent = ThreadId::new(1).unwrap();
+        let child = ThreadId::new(2).unwrap();
+        let peer = ThreadId::new(3).unwrap();
+        let event = Event::ChildExited(child);
+        let mut owners = Owners::<3, 1, 1>::new().unwrap();
+        let mut waiting = WaitQueue::<2, Wake>::new();
+        owners.register(parent, 1, 0).unwrap();
+        let run = owners.dispatch(0).unwrap().unwrap();
+        let wake = owners.park(0, &run).unwrap();
+        waiting.block(wake, Condition::Event(event)).unwrap();
+        owners.register(peer, 1, 0).unwrap();
+        assert_eq!(
+            waiting.notify_claim_with(event, |grant| owners.reserve_wake(0, &grant)),
+            Err(Error::QueueFull)
+        );
+        assert_eq!(
+            waiting.validate_block(parent),
+            Err(BlockError::AlreadyBlocked)
+        );
+        let run = owners.dispatch(0).unwrap().unwrap();
+        assert_eq!(run.thread(), peer);
+        owners.finish(0, &run, Disposition::Retired).unwrap();
+        assert_eq!(
+            waiting.notify_claim_with(event, |grant| {
+                if grant.thread() != peer {
+                    return Err(Error::NotOwner);
+                }
+                owners.reserve_wake(0, &grant)
+            }),
+            Err(Error::NotOwner)
+        );
+        assert_eq!(
+            waiting.validate_block(parent),
+            Err(BlockError::AlreadyBlocked)
+        );
+        let (member, claim) = waiting
+            .notify_claim_with(event, |grant| {
+                assert_eq!(grant.thread(), parent);
+                owners.reserve_wake(0, &grant)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(member, wake);
+        assert_eq!(waiting.validate_block(parent), Ok(()));
+        assert_eq!(
+            waiting.notify_claim_with(event, |grant| owners.reserve_wake(0, &grant)),
+            Ok(None)
+        );
+        assert_eq!(owners.validate_wake(0, &wake), Err(Error::StaleGrant));
+        assert!(owners.dispatch(0).unwrap().is_none());
+        // Only after the caller has installed the deferred wait result does
+        // the exact consuming claim allow the parent to become runnable.
+        owners.commit_wake(0, claim).unwrap();
+        let run = owners.dispatch(0).unwrap().unwrap();
+        assert_eq!(run.thread(), parent);
+        owners.finish(0, &run, Disposition::Retired).unwrap();
+        assert!(owners.is_drained());
+    }
 
     fn id(value: u64) -> NonZeroU64 {
         NonZeroU64::new(value).unwrap()
