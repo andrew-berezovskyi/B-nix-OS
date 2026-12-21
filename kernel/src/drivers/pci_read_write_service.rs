@@ -10,7 +10,7 @@ use bnix_rootfs::{
     commit::WritableBlockDevice,
     file::Credentials,
     inventory,
-    publication_guard::{Counts, FlushKind, Guard},
+    publication_guard::{Counts, FlushKind, HeapError, HeapGuard},
     recover,
     space::Extent,
     volume_read::{self, Limits, PathRequest, PathScratch, Reader},
@@ -211,6 +211,14 @@ impl StorageWritable<'_, '_> {
 
     pub(crate) fn nested_fixed_range_profile(&self) -> bool {
         self.profile == WriteProfile::NestedFixedRange
+    }
+
+    // Extraction requires a temporary authority value. Keep its frame off
+    // the suspended ordinary userspace owner stack until the callback exits.
+    #[inline(never)]
+    fn release_native_authority(&mut self) {
+        let mut owner = self.native.take().expect("native authority owner");
+        owner.pop().expect("native authority").release();
     }
 
     fn begin(&mut self, event: Mutation) -> Result<(), DeviceError> {
@@ -416,22 +424,28 @@ pub(super) fn mount_and_write<T>(
     };
     if let Some(scope) = scope {
         volume.native = Some(NativeAuthority::prepare(&mut volume.disk, scope)?);
-        let result = operation(&mut volume, tables, frames)?;
-        if volume.poisoned {
-            return Err("native-write-uncertain");
-        }
-        let evidence = volume.native.as_mut().unwrap()[0].finish(&mut volume.disk)?;
-        return Ok((
-            result,
-            Evidence {
-                published: evidence.counts.commits != 0,
-                writes: usize::try_from(evidence.counts.writes)
-                    .map_err(|_| "native-write-count")?,
-                flushes: usize::try_from(evidence.counts.flushes)
-                    .map_err(|_| "native-flush-count")?,
-                native: Some(evidence),
-            },
-        ));
+        let result = operation(&mut volume, tables, frames);
+        let outcome = result.and_then(|result| {
+            if volume.poisoned {
+                return Err("native-write-uncertain");
+            }
+            let evidence = volume.native.as_mut().unwrap()[0].finish(&mut volume.disk)?;
+            Ok((
+                result,
+                Evidence {
+                    published: evidence.counts.commits != 0,
+                    writes: usize::try_from(evidence.counts.writes)
+                        .map_err(|_| "native-write-count")?,
+                    flushes: usize::try_from(evidence.counts.flushes)
+                        .map_err(|_| "native-flush-count")?,
+                    native: Some(evidence),
+                },
+            ))
+        });
+        // Retire the guard while all other owner allocations still exist on
+        // both callback outcomes. The outer transport lease performs reset.
+        volume.release_native_authority();
+        return outcome;
     }
     volume.initial = validate(&mut volume, profile)?;
     if profile != WriteProfile::Range && volume.initial != Snapshot::Initial {
@@ -765,7 +779,7 @@ fn verify_removed_directory<D: BlockDevice>(
 /// guard. Its transport is the same exclusive checked writable lease.
 struct NativeAuthority {
     scope: Scope,
-    guard: Guard<31>,
+    guard: HeapGuard,
     inventory: Inventory,
     initial_generation: u64,
 }
@@ -796,6 +810,15 @@ impl BlockDevice for NativePartition<'_, '_, '_> {
     }
 }
 
+#[cfg(not(feature = "vm-test"))]
+fn report_guard_heap(phase: &'static str, before: bnix_memory::heap::Usage) {
+    let after = crate::memory::heap::usage();
+    crate::arch::serial::line(format_args!(
+        "BNIX_STORAGE_GUARD_HEAP phase={phase} live_before={} live_after={} allocations_before={} allocations_after={}",
+        before.live_bytes, after.live_bytes, before.allocations, after.allocations,
+    ));
+}
+
 impl NativeAuthority {
     #[inline(never)]
     fn prepare(disk: &mut WritableDisk<'_, '_>, scope: Scope) -> Result<Vec<Self>, &'static str> {
@@ -814,17 +837,34 @@ impl NativeAuthority {
             .map_err(|_| "native-claims-allocation")?;
         current_claims.extend_from_slice(&inventory.claims[..current.extent_count]);
         let previous = inventory.scan(&mut partition, scope, state.previous, state.current)?;
-        let guard = Guard::new(
-            partition.geometry(),
-            state,
-            &current_claims,
-            &inventory.claims[..previous.extent_count],
-        )
-        .map_err(|_| "native-retained-inventory")?;
+        // Reserve the sole owner before measuring guard creation so a logged
+        // successful creation has no remaining fallible admission step.
         let mut owner = Vec::new();
         owner
             .try_reserve_exact(1)
             .map_err(|_| "native-authority-allocation")?;
+        #[cfg(not(feature = "vm-test"))]
+        let before = crate::memory::heap::usage();
+        let guard = HeapGuard::new_heap(
+            partition.geometry(),
+            state,
+            &current_claims,
+            &inventory.claims[..previous.extent_count],
+            storage_native::LAST - storage_native::FIRST + 1,
+        );
+        #[cfg(not(feature = "vm-test"))]
+        report_guard_heap(
+            if guard.is_ok() {
+                "allocate"
+            } else {
+                "allocation-refused"
+            },
+            before,
+        );
+        let guard = guard.map_err(|error| match error {
+            HeapError::Guard(_) => "native-retained-inventory",
+            HeapError::Allocation => "native-guard-allocation",
+        })?;
         owner.push(Self {
             scope,
             guard,
@@ -832,6 +872,18 @@ impl NativeAuthority {
             initial_generation: state.current.generation.get(),
         });
         Ok(owner)
+    }
+
+    fn release(self) {
+        let Self {
+            guard, inventory, ..
+        } = self;
+        #[cfg(not(feature = "vm-test"))]
+        let before = crate::memory::heap::usage();
+        drop(guard);
+        #[cfg(not(feature = "vm-test"))]
+        report_guard_heap("retire", before);
+        drop(inventory);
     }
 
     fn write(
