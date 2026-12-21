@@ -1,5 +1,7 @@
 //! Disposable storage images with known namespace ownership and payloads.
 
+#[cfg(test)]
+mod combined_scale;
 pub(super) mod edit;
 pub(super) mod inventory;
 pub(super) mod native_service;

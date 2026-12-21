@@ -1,0 +1,675 @@
+//! Independent ordinary-media wire oracle for a large report and multipage namespace.
+
+use super::*;
+use bnix_gpt::block::{self, BlockDevice, Copies};
+use bnix_rootfs::{
+    directory::{self, Entry, Kind},
+    file::Credentials,
+    inode, inode_index, inventory, recover,
+    space::Extent,
+    volume::{self, RootDirectory},
+    volume_read::{Limits, PathScratch, Reader},
+};
+use std::num::NonZeroU32;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    ops::Range,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const TAG: u8 = 0x43;
+const DISK_BLOCKS: usize = 143_360;
+const PARTITION_BLOCKS: u64 = 131_072;
+const LAST: u64 = FIRST + PARTITION_BLOCKS - 1;
+const WIDTH: usize = SECTOR;
+const FILES: usize = 1015;
+const LENGTH: usize = 32 * 1024 * 1024;
+const HALF: usize = LENGTH / 2;
+const OFFSET: usize = HALF - 2;
+const PATCH: &[u8; 5] = b"RANGE";
+const LEAF: u64 = 4;
+const INDEX: u64 = 55;
+const METADATA: u64 = 90;
+const FREE: u64 = METADATA + FILES as u64;
+const OWNER: Credentials = Credentials {
+    uid: 1001,
+    gid: 2002,
+};
+const EMPTY: Extent = Extent { start: 0, end: 0 };
+const OLD_DATA: [Extent; 2] = [extent(70_000, 102_768), extent(2_000, 34_768)];
+const GUARDS: [(u64, u8); 4] = [(1999, 0x47), (34768, 0x48), (69999, 0x49), (102768, 0x4a)];
+const NEW_INODE: u64 = (1 << 63) | 10;
+const INITIAL_CRC: u32 = 0x6a64_d240;
+const PUBLISHED_CRC: u32 = 0x514c_1624;
+const INITIAL_SHA256: &str = "ce19f5bad0733387959eb475650d4158d476f40a51be8437e9130f7e1c9b4033";
+const PATCHED_SHA256: &str = "d2441c22406b8e2521f377c4294c5a978b48b1f5a35d5bfda41729ea60f5b459";
+const CREATED_SHA256: &str = "1441b39a1c09f8a33dc6c76d6c93bd10544eeed555e6b085a1c1164d46636d27";
+
+const fn extent(start: u64, end: u64) -> Extent {
+    Extent { start, end }
+}
+fn geometry() -> Geometry {
+    Geometry::new(WIDTH as u32, PARTITION_BLOCKS).unwrap()
+}
+fn root_meta() -> RootDirectory {
+    RootDirectory {
+        inode: id(1),
+        uid: OWNER.uid,
+        gid: OWNER.gid,
+        mode: 0o750,
+    }
+}
+fn fixture_byte(index: usize, patched: bool) -> u8 {
+    if patched && (OFFSET..OFFSET + PATCH.len()).contains(&index) {
+        return PATCH[index - OFFSET];
+    }
+    (index * 31 + index / 257 * 17 + index / 1_048_576 * 113) as u8
+}
+fn file_metadata(identity: u64, length: u64) -> inode::Metadata {
+    inode::Metadata {
+        inode: id(identity),
+        len_bytes: length,
+        uid: OWNER.uid,
+        gid: OWNER.gid,
+        mode: 0o640,
+    }
+}
+fn names() -> Vec<String> {
+    (0..FILES - 1)
+        .map(|ordinal| format!("f{ordinal:04}"))
+        .collect()
+}
+fn initial_directory(names: &[String]) -> Vec<Entry<'_>> {
+    let mut rows: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(ordinal, name)| Entry {
+            name,
+            inode: id(10 + ordinal as u64),
+            kind: Kind::File,
+        })
+        .collect();
+    rows.push(Entry {
+        name: "report",
+        inode: id(2),
+        kind: Kind::File,
+    });
+    rows
+}
+fn initial_index() -> Vec<inode_index::Entry> {
+    let mut rows = vec![inode_index::Entry {
+        inode: id(2),
+        metadata_lba: METADATA,
+    }];
+    rows.extend((0..FILES - 1).map(|ordinal| inode_index::Entry {
+        inode: id(10 + ordinal as u64),
+        metadata_lba: METADATA + 1 + ordinal as u64,
+    }));
+    rows
+}
+fn root(image: &mut [u8], lba: u64, directories: &[Extent], indexes: &[Extent]) {
+    volume::encode(
+        geometry(),
+        lba,
+        root_meta(),
+        directories,
+        indexes,
+        sector(image, lba),
+    )
+    .unwrap();
+}
+fn slot(image: &mut [u8], slot: u64, generation: u64, root_lba: u64) {
+    checkpoint(image, geometry(), guid(TAG, 3), slot, generation, root_lba).unwrap();
+}
+
+fn initial_image() -> Vec<u8> {
+    assert_eq!(FREE, 1105);
+    let mut image = partitioned_image(DISK_BLOCKS, FIRST, LAST, guid(TAG, 0), guid(TAG, 2));
+    let names = names();
+    for (page, records) in initial_directory(&names).chunks(20).enumerate() {
+        directory::encode(id(1), records, sector(&mut image, LEAF + page as u64)).unwrap();
+    }
+    let entries = initial_index();
+    for (page, records) in entries.chunks(29).enumerate() {
+        let lba = INDEX + page as u64;
+        inode_index::encode(geometry(), lba, records, sector(&mut image, lba)).unwrap();
+    }
+    for entry in entries {
+        let report = entry.inode == id(2);
+        inode::encode(
+            geometry(),
+            entry.metadata_lba,
+            file_metadata(entry.inode.get(), if report { LENGTH as u64 } else { 0 }),
+            if report { &OLD_DATA } else { &[] },
+            sector(&mut image, entry.metadata_lba),
+        )
+        .unwrap();
+    }
+    for (index, lba) in [(0, 2), (1, 3)] {
+        root(
+            &mut image,
+            lba,
+            &[extent(LEAF, INDEX)],
+            &[extent(INDEX, METADATA)],
+        );
+        slot(&mut image, index, 7 + index, lba);
+    }
+    for (lba, value) in GUARDS {
+        sector(&mut image, lba).fill(value);
+    }
+    for (fragment, range) in OLD_DATA.into_iter().enumerate() {
+        for lba in range.start..range.end {
+            for (position, byte) in sector(&mut image, lba).iter_mut().enumerate() {
+                *byte = fixture_byte(
+                    fragment * HALF + (lba - range.start) as usize * WIDTH + position,
+                    false,
+                );
+            }
+        }
+    }
+    image
+}
+
+fn expected_patch(image: &mut [u8]) {
+    let old_last: [u8; WIDTH] = sector(image, OLD_DATA[0].end - 1).try_into().unwrap();
+    let old_first: [u8; WIDTH] = sector(image, OLD_DATA[1].start).try_into().unwrap();
+    sector(image, 1105).copy_from_slice(&old_last);
+    sector(image, 1106).copy_from_slice(&old_first);
+    sector(image, 1105)[WIDTH - 2..].copy_from_slice(&PATCH[..2]);
+    sector(image, 1106)[..3].copy_from_slice(&PATCH[2..]);
+    inode::encode(
+        geometry(),
+        1107,
+        file_metadata(2, LENGTH as u64),
+        &[
+            extent(70000, 102767),
+            extent(1105, 1107),
+            extent(2001, 34768),
+        ],
+        sector(image, 1107),
+    )
+    .unwrap();
+    let mut rows = initial_index();
+    rows[0].metadata_lba = 1107;
+    inode_index::encode(geometry(), 1108, &rows[..29], sector(image, 1108)).unwrap();
+    root(
+        image,
+        1109,
+        &[extent(4, 55)],
+        &[extent(1108, 1109), extent(56, 90)],
+    );
+    slot(image, 0, 9, 1109);
+}
+
+fn expected_create(image: &mut [u8]) {
+    let names = names();
+    let directory = initial_directory(&names);
+    let mut rows = directory[1000..].to_vec();
+    rows.push(Entry {
+        name: "zzzz",
+        inode: id(NEW_INODE),
+        kind: Kind::File,
+    });
+    directory::encode(id(1), &rows, sector(image, 1110)).unwrap();
+    let index = initial_index();
+    let mut rows = index[986..].to_vec();
+    rows.push(inode_index::Entry {
+        inode: id(NEW_INODE),
+        metadata_lba: 1113,
+    });
+    assert_eq!(rows.len(), 30);
+    inode_index::encode(geometry(), 1111, &rows[..15], sector(image, 1111)).unwrap();
+    inode_index::encode(geometry(), 1112, &rows[15..], sector(image, 1112)).unwrap();
+    inode::encode(
+        geometry(),
+        1113,
+        file_metadata(NEW_INODE, 0),
+        &[],
+        sector(image, 1113),
+    )
+    .unwrap();
+    root(
+        image,
+        1114,
+        &[extent(4, 54), extent(1110, 1111)],
+        &[extent(1108, 1109), extent(56, 89), extent(1111, 1113)],
+    );
+    slot(image, 1, 10, 1114);
+}
+
+struct Media {
+    file: File,
+    first: u64,
+    geometry: Geometry,
+}
+impl BlockDevice for Media {
+    type Error = io::Error;
+    fn geometry(&self) -> Geometry {
+        self.geometry
+    }
+    fn read_blocks(&mut self, range: Range<u64>, output: &mut [u8]) -> io::Result<usize> {
+        assert!(range.start < range.end && range.end <= self.geometry.block_count());
+        assert_eq!(output.len(), (range.end - range.start) as usize * WIDTH);
+        self.file
+            .seek(SeekFrom::Start((self.first + range.start) * WIDTH as u64))?;
+        self.file.read_exact(output)?;
+        Ok(output.len())
+    }
+}
+fn open_media(path: &Path, whole: bool) -> Media {
+    assert!(fs::symlink_metadata(path).unwrap().is_file());
+    let file = File::open(path).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), (DISK_BLOCKS * WIDTH) as u64);
+    Media {
+        file,
+        first: if whole { 0 } else { FIRST },
+        geometry: if whole {
+            Geometry::new(WIDTH as u32, DISK_BLOCKS as u64).unwrap()
+        } else {
+            geometry()
+        },
+    }
+}
+fn verify_gpt(path: &Path) {
+    let mut disk = open_media(path, true);
+    let mut primary = [0; 128 * 128];
+    let mut backup = [0; 128 * 128];
+    let table = block::discover(&mut disk, &mut [0; WIDTH], &mut primary, &mut backup).unwrap();
+    assert!(matches!(table.copies, Copies::Matched));
+    assert_eq!(table.header.disk_guid(), guid(TAG, 0));
+    assert_eq!(table.header.usable_lbas(), 34..=143326);
+    let mut entries = table.table.iter();
+    let entry = entries.next().unwrap();
+    assert_eq!(
+        (
+            entry.slot,
+            entry.unique_guid,
+            entry.type_guid,
+            entry.lbas(),
+            entry.attributes
+        ),
+        (1, guid(TAG, 1), guid(TAG, 2), FIRST..=LAST, 0)
+    );
+    assert!(entries.next().is_none());
+}
+struct ExpectedTree {
+    generation: u64,
+    root: u64,
+    files: usize,
+    claims: usize,
+}
+fn verify_pair(path: &Path, current: ExpectedTree, peer: ExpectedTree) {
+    let mut disk = open_media(path, false);
+    let state = recover(&mut disk, &mut [0; WIDTH]).unwrap();
+    let previous = state.other.unwrap();
+    assert_eq!(
+        (
+            state.slot,
+            state.checkpoint.generation.get(),
+            state.checkpoint.root_lba,
+            previous.generation.get(),
+            previous.root_lba
+        ),
+        (
+            1 ^ ((current.generation - 8) & 1) as u8,
+            current.generation,
+            current.root,
+            peer.generation,
+            peer.root
+        )
+    );
+    assert_eq!(
+        (state.checkpoint.volume, previous.volume),
+        (guid(TAG, 3), guid(TAG, 3))
+    );
+    for (selected, peer, file_count, claim_count) in [
+        (state.checkpoint, previous, current.files, current.claims),
+        (previous, state.checkpoint, peer.files, peer.claims),
+    ] {
+        let mut nodes = vec![inventory::Node::default(); FILES + 1];
+        let mut extents = vec![EMPTY; 1026];
+        let summary = inventory::scan(
+            &mut disk,
+            selected,
+            Some(peer),
+            inventory::Scratch {
+                nodes: &mut nodes,
+                jobs: &mut [inventory::DirectoryJob::default(); 1],
+                claims: &mut extents,
+                root: &mut [0; WIDTH],
+                leaf: &mut [0; WIDTH],
+                inode: &mut [0; WIDTH],
+            },
+            87,
+        )
+        .unwrap();
+        let expected_index_pages = 35 + u64::from(selected.generation.get() >= 10);
+        assert_eq!(
+            (
+                summary.directories,
+                summary.files,
+                summary.file_bytes,
+                summary.owned_blocks,
+                summary.extent_count
+            ),
+            (
+                1,
+                file_count,
+                LENGTH as u64,
+                4 + 51 + expected_index_pages + file_count as u64 + 65536,
+                claim_count
+            )
+        );
+    }
+}
+fn logical_crc(path: &Path, patched: bool, created: bool) -> u32 {
+    let mut disk = open_media(path, false);
+    let mut root = [0; WIDTH];
+    let mut reader = Reader::open(&mut disk, guid(TAG, 3), &mut root).unwrap();
+    let mut index = vec![None; FILES + 1];
+    let mut extents = [EMPTY; 8];
+    let mut sector = [0; WIDTH];
+    let mut inode = [0; WIDTH];
+    let transfer = NonZeroU32::new(32).unwrap();
+    let limits = Limits {
+        directory_blocks: NonZeroU32::new(51).unwrap(),
+        index_blocks: NonZeroU32::new(36).unwrap(),
+        data_transfer: transfer,
+    };
+    let handle = reader
+        .open_path(
+            "report",
+            OWNER,
+            PathScratch {
+                extents: &mut extents,
+                index: &mut index,
+                sector: &mut sector,
+                inode: &mut inode,
+            },
+            limits,
+        )
+        .unwrap();
+    let mut crc = u32::MAX;
+    let mut buffer = [0; 16 * 1024];
+    for offset in (0..LENGTH).step_by(buffer.len()) {
+        assert_eq!(
+            reader
+                .read_open(
+                    &handle,
+                    offset as u64,
+                    &mut buffer,
+                    &mut inode,
+                    &mut sector,
+                    transfer
+                )
+                .unwrap(),
+            buffer.len()
+        );
+        for (position, &byte) in buffer.iter().enumerate() {
+            assert_eq!(byte, fixture_byte(offset + position, patched));
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+            }
+        }
+    }
+    buffer.fill(0xa5);
+    assert_eq!(
+        reader
+            .read_open(
+                &handle,
+                LENGTH as u64,
+                &mut buffer,
+                &mut inode,
+                &mut sector,
+                transfer
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(buffer, [0xa5; 16 * 1024]);
+    // Validate names at both ends of the ordered namespace and the new
+    // generated identity through independent fresh reader lookups.
+    for name in ["f0000", "f1013", "zzzz"] {
+        let result = reader.open_path(
+            name,
+            OWNER,
+            PathScratch {
+                extents: &mut extents,
+                index: &mut index,
+                sector: &mut sector,
+                inode: &mut inode,
+            },
+            Limits {
+                directory_blocks: NonZeroU32::new(51).unwrap(),
+                index_blocks: NonZeroU32::new(36).unwrap(),
+                data_transfer: transfer,
+            },
+        );
+        if name == "zzzz" && !created {
+            assert!(matches!(
+                result,
+                Err(bnix_rootfs::volume_read::Error::Missing)
+            ));
+        } else {
+            let empty = result.unwrap();
+            assert_eq!(empty.len_bytes(), 0);
+            if name == "zzzz" {
+                assert_eq!(empty.inode_id(), id(NEW_INODE));
+            }
+            let mut byte = [0xa5];
+            assert_eq!(
+                reader
+                    .read_open(&empty, 0, &mut byte, &mut inode, &mut sector, transfer)
+                    .unwrap(),
+                0
+            );
+            assert_eq!(byte, [0xa5]);
+        }
+    }
+    !crc
+}
+fn full_compare(path: &Path, expected: &[u8]) -> String {
+    let mut file = File::open(path).unwrap();
+    let mut buffer = [0; 64 * 1024];
+    assert_eq!(file.metadata().unwrap().len(), expected.len() as u64);
+    for chunk in expected.chunks(buffer.len()) {
+        file.read_exact(&mut buffer[..chunk.len()]).unwrap();
+        assert_eq!(&buffer[..chunk.len()], chunk);
+    }
+    assert_eq!(file.read(&mut buffer[..1]).unwrap(), 0);
+    let output = std::process::Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .split_ascii_whitespace()
+        .next()
+        .unwrap()
+        .to_string()
+}
+fn publish_expected(
+    file: &mut File,
+    image: &mut [u8],
+    order: &[u64],
+    checkpoint: u64,
+    encode: impl FnOnce(&mut [u8]),
+) {
+    let old: Vec<[u8; WIDTH]> = order
+        .iter()
+        .chain(core::iter::once(&checkpoint))
+        .map(|&lba| sector(image, lba).try_into().unwrap())
+        .collect();
+    encode(image);
+    for (&lba, prior) in order.iter().chain(core::iter::once(&checkpoint)).zip(old) {
+        assert_ne!(sector(image, lba), &prior);
+    }
+    let mut write = |lba| {
+        file.seek(SeekFrom::Start((FIRST + lba) * WIDTH as u64))
+            .unwrap();
+        file.write_all(sector(image, lba)).unwrap();
+    };
+    for &lba in order {
+        write(lba);
+    }
+    file.sync_all().unwrap();
+    file.seek(SeekFrom::Start((FIRST + checkpoint) * WIDTH as u64))
+        .unwrap();
+    file.write_all(sector(image, checkpoint)).unwrap();
+    file.sync_all().unwrap();
+}
+
+#[test]
+fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "bnix-combined-scale-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir(&directory).unwrap();
+    let path = directory.join("combined.raw");
+    println!("disposable={}", path.display());
+    let mut image = initial_image();
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(&image).unwrap();
+    file.sync_all().unwrap();
+    verify_gpt(&path);
+    verify_pair(
+        &path,
+        ExpectedTree {
+            generation: 8,
+            root: 3,
+            files: FILES,
+            claims: 1021,
+        },
+        ExpectedTree {
+            generation: 7,
+            root: 2,
+            files: FILES,
+            claims: 1021,
+        },
+    );
+    assert_eq!(logical_crc(&path, false, false), INITIAL_CRC);
+    let initial = full_compare(&path, &image);
+    assert_eq!(initial, INITIAL_SHA256);
+    publish_expected(
+        &mut file,
+        &mut image,
+        &[1105, 1106, 1107, 1108, 1109],
+        0,
+        expected_patch,
+    );
+    verify_pair(
+        &path,
+        ExpectedTree {
+            generation: 9,
+            root: 1109,
+            files: FILES,
+            claims: 1023,
+        },
+        ExpectedTree {
+            generation: 8,
+            root: 3,
+            files: FILES,
+            claims: 1021,
+        },
+    );
+    assert_eq!(logical_crc(&path, true, false), PUBLISHED_CRC);
+    let patched = full_compare(&path, &image);
+    assert_eq!(patched, PATCHED_SHA256);
+    publish_expected(
+        &mut file,
+        &mut image,
+        &[1113, 1110, 1111, 1112, 1114],
+        1,
+        expected_create,
+    );
+    verify_pair(
+        &path,
+        ExpectedTree {
+            generation: 10,
+            root: 1114,
+            files: FILES + 1,
+            claims: 1026,
+        },
+        ExpectedTree {
+            generation: 9,
+            root: 1109,
+            files: FILES,
+            claims: 1023,
+        },
+    );
+    assert_eq!(logical_crc(&path, true, true), PUBLISHED_CRC);
+    let created = full_compare(&path, &image);
+    assert_eq!(created, CREATED_SHA256);
+    println!("initial={initial} patched={patched} created={created}");
+    drop(file);
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(directory).unwrap();
+}
+
+#[test]
+fn combined_scale_scratch_reservations_measure_actual_public_types() {
+    use core::mem::size_of;
+    fn charge<T>(count: usize) -> usize {
+        count
+            .checked_mul(size_of::<T>())
+            .unwrap()
+            .max(16)
+            .checked_next_power_of_two()
+            .unwrap()
+    }
+    assert_eq!(
+        (
+            size_of::<inventory::Node>(),
+            size_of::<inventory::DirectoryJob>(),
+            size_of::<Extent>(),
+            size_of::<Option<inode_index::Entry>>()
+        ),
+        (24, 32, 16, 16)
+    );
+    let guard = 4 * charge::<u64>((PARTITION_BLOCKS as usize).div_ceil(64));
+    let initial_nodes = charge::<inventory::Node>(FILES);
+    let grown_nodes = charge::<inventory::Node>(FILES + 1);
+    let jobs = charge::<inventory::DirectoryJob>(1);
+    let initial_claims = charge::<Extent>(1021);
+    let patched_claims = charge::<Extent>(1023);
+    let grown_claims = charge::<Extent>(1026);
+    let index = charge::<Option<inode_index::Entry>>(FILES + 1);
+    assert_eq!(
+        (
+            guard,
+            initial_nodes,
+            grown_nodes,
+            jobs,
+            initial_claims,
+            patched_claims,
+            grown_claims,
+            index
+        ),
+        (65536, 32768, 32768, 32, 16384, 16384, 32768, 16384)
+    );
+    let driver = grown_nodes + jobs + grown_claims;
+    let backend = grown_nodes + jobs + 2 * grown_claims + index;
+    println!(
+        "actual sizes: Node={} DirectoryJob={} Extent={} Option<Entry>={}; guard={guard} initial_claims={initial_claims} patched_claims={patched_claims} grown_claims={grown_claims} driver={driver} backend={backend} combined={} arena=262144",
+        size_of::<inventory::Node>(),
+        size_of::<inventory::DirectoryJob>(),
+        size_of::<Extent>(),
+        size_of::<Option<inode_index::Entry>>(),
+        guard + driver + backend
+    );
+    assert_eq!(guard + driver + backend, 245824);
+}
