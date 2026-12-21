@@ -496,27 +496,21 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     }
                     None => super::super::NOT_IMPLEMENTED,
                 };
-                self.set_parked_result(id, result);
-                // Resume the caller before the newly admitted child. The
-                // ordinary scheduler publishes both entries in one owner
-                // transaction, after the exact child's root is registered.
-                if result > 0 {
-                    let child = Pid::new(result as u64).unwrap();
-                    #[cfg(feature = "vm-test")]
-                    {
-                        self.finish(&run, Disposition::Ready);
-                        self.register_ready(child);
-                    }
-                    #[cfg(not(feature = "vm-test"))]
-                    {
-                        let child_index = self.index(child).expect("admitted native child");
-                        self.verify_live_root(child_index);
-                        self.owners
-                            .publish_child_after_return(BSP_QUEUE, &run, child, BSP_AFFINITY)
-                            .expect("preflighted native child publication");
-                    }
-                } else {
+                // Ordinary successful spawn already consumed its pending
+                // pair after actual child admission. Failure still completes
+                // the existing single parent Run. VM retains its old order.
+                #[cfg(not(feature = "vm-test"))]
+                if result <= 0 {
+                    self.set_parked_result(id, result);
                     self.finish(&run, Disposition::Ready);
+                }
+                #[cfg(feature = "vm-test")]
+                {
+                    self.set_parked_result(id, result);
+                    self.finish(&run, Disposition::Ready);
+                    if result > 0 {
+                        self.register_ready(Pid::new(result as u64).unwrap());
+                    }
                 }
                 Ok(Event::SpawnReturned(id, result))
             }
@@ -679,8 +673,21 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 return error.result();
             }
         }
+        #[cfg(not(feature = "vm-test"))]
+        let child_grant =
+            match self
+                .owners
+                .reserve_child_after_return(BSP_QUEUE, run, predicted, BSP_AFFINITY)
+            {
+                Ok(grant) => grant,
+                Err(error) => {
+                    self.abort_admission(admission, task, frames);
+                    return SpawnAdmissionError::Owner(error).result();
+                }
+            };
         // Registration remains canonical and rejects a failed admission by
-        // destroying all provisional mappings.
+        // destroying all provisional mappings. Its pending runnable grant is
+        // unpublished until the exact root and lifecycle record are live.
         #[cfg(not(feature = "vm-test"))]
         let credentials = Some(BOOT_SHELL_CREDENTIALS);
         #[cfg(feature = "vm-test")]
@@ -701,10 +708,28 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     self.console.grant(pid);
                     self.authorize_ipc(INIT, pid);
                 }
-                i64::try_from(pid.get()).expect("bounded boot lifetime PID")
+                let result = i64::try_from(pid.get()).expect("bounded boot lifetime PID");
+                #[cfg(not(feature = "vm-test"))]
+                {
+                    let child_index = self.index(pid).expect("admitted native child");
+                    self.verify_live_root(child_index);
+                    self.set_parked_result(parent, result);
+                    self.owners
+                        .commit_child_after_return(BSP_QUEUE, run, child_grant)
+                        .expect("exact reserved native child publication");
+                }
+                result
             }
-            Err(LifecycleError::Full | LifecycleError::IdExhausted) => -11,
-            Err(other) => panic!("active parent disappeared during spawn: {other:?}"),
+            Err(error) => {
+                #[cfg(not(feature = "vm-test"))]
+                self.owners
+                    .cancel_child(BSP_QUEUE, run, child_grant)
+                    .expect("cancel exact unpublished child after root rollback");
+                match error {
+                    LifecycleError::Full | LifecycleError::IdExhausted => -11,
+                    other => panic!("active parent disappeared during spawn: {other:?}"),
+                }
+            }
         }
     }
 
