@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay an explicit ordinary RootFS FLUSH error or deadline timeout and fresh read-only boot.
+"""Replay an explicit ordinary RootFS WRITE or FLUSH error or deadline timeout and fresh read-only boot.
 
 The source images must come from the ordinary storage-service and
 storage-write-service builds. This test never addresses a host block device.
@@ -126,9 +126,18 @@ def device_claim(records):
     return claim
 
 
-def check_failure(raw, expect_timeout=False):
+def check_failure(raw, expect_timeout=False, expect_write_error=False):
     records = lines(raw)
     claim = device_claim(records)
+    require(not (expect_timeout and expect_write_error), "conflicting failure modes")
+    if expect_write_error:
+        marker = b"BNIX_STORAGE_SCOPED_WRITE_FAILURE lba=15 completed_writes=1 completed_flushes=0 attempted_writes=2 poisoned=1 error=Request(Io)"
+        require(sum(line.startswith(b"BNIX_STORAGE_SCOPED_WRITE_FAILURE ") for line in records) == 1,
+                "expected exactly one typed staged WRITE failure")
+        require(not any(line.startswith((b"BNIX_VIRTIO_FLUSH_TIMING ", b"BNIX_STORAGE_SCOPED_FLUSH_FAILURE "))
+                        for line in records), "unexpected guest FLUSH after failed WRITE")
+        check_terminal_failure(raw, records, claim, [marker, b"storage-rw-stage-failure-ok"])
+        return
     error = b"Timeout" if expect_timeout else b"Request(Io)"
     marker = b"BNIX_STORAGE_SCOPED_FLUSH_FAILURE phase=root completed_writes=5 completed_flushes=0 attempted_flushes=1 poisoned=1 error=" + error
     flush = [line for line in records if line.startswith(b"BNIX_VIRTIO_FLUSH_TIMING ")]
@@ -153,6 +162,10 @@ def check_failure(raw, expect_timeout=False):
         require(completion is not None
                 and int(completion[2]) == (int(completion[1]) + 1) % 65536,
                 "FLUSH must report a completed device I/O error (not a timeout)")
+    check_terminal_failure(raw, records, claim, [flush[0], marker, b"storage-rw-flush-failure-ok"])
+
+
+def check_terminal_failure(raw, records, claim, failure_markers):
     panics = [line for line in records if line.startswith(b"BNIX_PANIC ")]
     require(len(panics) == 1
             and re.fullmatch(rb"BNIX_PANIC panicked at kernel/src/main\.rs:\d+:\d+:", panics[0]) is not None
@@ -162,7 +175,7 @@ def check_failure(raw, expect_timeout=False):
     require(sum(line.startswith(b"BNIX_STORAGE_VOLUME_RELEASE") for line in records) == 1,
             "expected one logical volume retirement")
     ordered(records, [
-        claim, INIT_STARTED, flush[0], marker, b"storage-rw-flush-failure-ok",
+        claim, INIT_STARTED, *failure_markers,
         b"init: native child reaped status=23", INIT_RETIRED,
         b"BNIX_STORAGE_NATIVE_EXIT_FAILURE recovery_required=1 owners=1 retired=1 live_owners=0 live_descriptors=0 retired_open=1",
         RELEASE + b"1 owners=0 descriptors=0", PRIMARY, DEVICE_RELEASE, FAILED, panics[0], PANIC_MESSAGE,
@@ -290,6 +303,74 @@ def check_requests(trace, readonly, timing=(), qemu_trace="", host_stop_ns=None,
             "backend teardown must contain only two rejected FLUSHs and disconnect")
 
 
+def check_write_requests(trace, timing, qemu_trace, host_stop_ns):
+    requested = [event for event in trace if event["event"] == "request"]
+    expected = [("write", 78 * SECTOR, SECTOR), ("write", 79 * SECTOR, SECTOR),
+                ("flush", 0, 0), ("flush", 0, 0)]
+    require([(e["operation"], e["offset"], e["length"]) for e in requested] == expected
+            and [e["ordinal"] for e in requested] == [1, 2, 3, 4],
+            "unexpected staged WRITE or teardown request order")
+    require([e for e in trace if e["event"] == "applied"] ==
+            [{"event": "applied", "ordinal": 1, "operation": "write", "durable": False}],
+            "only the first sector may be staged; none may be durable")
+    require([e for e in trace if e["event"] == "reply"] ==
+            [{"event": "reply", "ordinal": 1, "operation": "write"}],
+            "unexpected successful mutation reply")
+    require([e for e in trace if e["event"] == "error_reply"] == [
+        {"event": "error_reply", "ordinal": ordinal, "operation": operation,
+         "errno": errno.EIO, "first_write": int(ordinal == 2)}
+        for ordinal, operation in ((2, "write"), (3, "flush"), (4, "flush"))
+    ], "missing exact WRITE failure and rejected teardown FLUSHs")
+    require(not any(e["event"] in ("cut", "write_refused") for e in trace)
+            and trace[-1]["event"] == "end" and trace[-1]["mutations"] == 4,
+            "unexpected fault or incomplete bounded WRITE failure session")
+
+    require(isinstance(host_stop_ns, int) and host_stop_ns > 0,
+            "missing host-stop monotonic boundary")
+    requests = [e for e in timing if e["event"] == "request"]
+    require([e["ordinal"] for e in requests] == [1, 2, 3, 4]
+            and [e["operation"] for e in requests] == ["write", "write", "flush", "flush"],
+            "missing exact mutation timing")
+    require(all(e["mono_ns"] < host_stop_ns for e in requests[:2])
+            and all(e["mono_ns"] >= host_stop_ns for e in requests[2:]),
+            "extra mutation not proven to be host teardown")
+    done = [e for e in timing if e["event"] == "reply_end"]
+    require(len(done) == 1 and done[0]["ordinal"] == 1 and done[0]["operation"] == "write"
+            and done[0]["handle"] == requests[0]["handle"]
+            and requests[0]["mono_ns"] <= done[0]["mono_ns"] <= requests[1]["mono_ns"],
+            "first staged WRITE reply was not completed before the failing request")
+    replies = [e for e in timing if e["event"] == "error_reply_end"]
+    require([e["ordinal"] for e in replies] == [2, 3, 4]
+            and replies[0]["mono_ns"] < host_stop_ns
+            and all(e["mono_ns"] >= host_stop_ns for e in replies[1:])
+            and all(reply["operation"] == requests[reply["ordinal"] - 1]["operation"]
+                    and reply["mono_ns"] >= requests[reply["ordinal"] - 1]["mono_ns"]
+                    and reply["handle"] == requests[reply["ordinal"] - 1]["handle"]
+                    and reply["errno"] == errno.EIO for reply in replies),
+            "failed WRITE or teardown reply timing differs")
+    require(not any(e["event"] in ("flush_hold_start", "flush_timeout_observed", "fsync_start", "fsync_end")
+                    for e in timing), "unexpected durability barrier or timeout hold")
+
+    qemu = qemu_trace.splitlines()
+    completions = [i for i, line in enumerate(qemu) if line.startswith("virtio_blk_req_complete ")]
+    require(completions and qemu[completions[-1]].endswith(" status 1")
+            and sum(qemu[i].endswith(" status 1") for i in completions) == 1,
+            "missing one final actual guest WRITE error completion")
+    prefix, suffix = qemu[:completions[-1]], qemu[completions[-1] + 1:]
+    require(sum(" .type = 1 (write)" in line for line in prefix) == 2
+            and not any(" .type = 3 (flush)" in line for line in prefix)
+            and sum(" .error = 5 (EIO)" in line for line in prefix) == 1,
+            "unexpected guest request trace before failed WRITE completion")
+    require(not any(line.startswith(("virtio_queue_notify ", "virtio_blk_req_complete ")) for line in suffix),
+            "guest queued or completed a request after its terminal WRITE error")
+    sends = [line for line in suffix if line.startswith("nbd_send_request ")]
+    replies = [line for line in suffix if line.startswith("nbd_receive_simple_reply ")]
+    require(len(sends) == 3 and all(" .type = 3 (flush)" in line for line in sends[:2])
+            and " .type = 2 (disconnect)" in sends[2]
+            and len(replies) == 2 and all(" .error = 5 (EIO)" in line for line in replies),
+            "backend teardown must contain only two rejected FLUSHs and disconnect")
+
+
 def stop(process):
     if process.poll() is None:
         process.terminate()
@@ -311,6 +392,8 @@ def launch(args, folder, source, iso, cpu, readonly):
                 "--run-dir", str(export), "--timing"]
     if readonly:
         commands.append("--readonly")
+    elif args.expect_write_error:
+        commands.append("--fail-second-write")
     elif args.expect_timeout:
         commands.extend(["--fail-first-flush-after-timeout", str(serial)])
     else:
@@ -356,7 +439,8 @@ def launch(args, folder, source, iso, cpu, readonly):
             require(helper.returncode == 0, f"ordinary QMP attach exit={helper.returncode}")
             inputs = ([(INITIAL_READY, b"cat /mnt/rootfs/report\r"),
                        (ORIGINAL.rsplit(b"\n", 1)[-1] + b"bnix> ", b"exit 23\r")]
-                      if readonly else [(INITIAL_READY, b"rw-flush-failure\r")])
+                      if readonly else [(INITIAL_READY, b"rw-stage-failure\r" if args.expect_write_error
+                                         else b"rw-flush-failure\r")])
             next_line = 0
             while time.monotonic() - started < TIMEOUT:
                 require(guest.poll() is None, f"unexpected autonomous ordinary guest exit={guest.returncode}")
@@ -388,7 +472,7 @@ def launch(args, folder, source, iso, cpu, readonly):
                     if readonly:
                         check_reopen(raw)
                     else:
-                        check_failure(raw, args.expect_timeout)
+                        check_failure(raw, args.expect_timeout, args.expect_write_error)
                         if args.expect_timeout:
                             observed_timeout = timeout_marker(raw)
                     observed = True
@@ -416,9 +500,13 @@ def launch(args, folder, source, iso, cpu, readonly):
         require(server.returncode == 0, "NBD export did not end cleanly")
     trace = [json.loads(line) for line in (export / "trace.jsonl").read_text().splitlines()]
     timing = [json.loads(line) for line in (export / "timing.jsonl").read_text().splitlines()]
-    check_requests(trace, readonly, timing, (folder / "qemu.trace").read_text(), host_stop_ns, observed_timeout)
+    qemu_trace = (folder / "qemu.trace").read_text()
+    if args.expect_write_error and not readonly:
+        check_write_requests(trace, timing, qemu_trace, host_stop_ns)
+    else:
+        check_requests(trace, readonly, timing, qemu_trace, host_stop_ns, observed_timeout)
     durable = export / "durable.raw"
-    require(digest(load_initial(durable)) == ORIGINAL_SHA, "durable image changed after FLUSH failure/reopen")
+    require(digest(load_initial(durable)) == ORIGINAL_SHA, "durable image changed after storage failure/reopen")
     return durable
 
 
@@ -432,8 +520,11 @@ def main():
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--ovmf", type=Path, default=Path("/usr/share/OVMF"))
     parser.add_argument("--cpu", choices=("qemu64", "max"), action="append")
-    parser.add_argument("--expect-timeout", action="store_true",
-                        help="hold the first FLUSH reply until the ordinary guest observes its existing deadline")
+    fault = parser.add_mutually_exclusive_group()
+    fault.add_argument("--expect-timeout", action="store_true",
+                       help="hold the first FLUSH reply until the ordinary guest observes its existing deadline")
+    fault.add_argument("--expect-write-error", action="store_true",
+                       help="reject the second staged WRITE with a completed I/O error")
     args = parser.parse_args()
     try:
         args.qemu = shutil.which("qemu-system-x86_64")
@@ -454,7 +545,8 @@ def main():
         with pristine.open("xb") as output:
             output.write(source)
         with (args.run_dir / "inputs.json").open("x") as output:
-            json.dump({"initial_sha256": ORIGINAL_SHA, "expected_failure": "deadline" if args.expect_timeout else "eio",
+            json.dump({"initial_sha256": ORIGINAL_SHA, "expected_failure": ("write-eio" if args.expect_write_error else
+                                            "deadline" if args.expect_timeout else "eio"),
                        "initial_selected_path": str(selected), "initial_candidates": candidates,
                        "initial_matching_candidates": matches,
                        "iso_sha256": {str(path): value for path, value in images.items()}}, output, indent=2)
@@ -462,7 +554,8 @@ def main():
         for cpu in args.cpu or ("qemu64", "max"):
             durable = launch(args, args.run_dir / f"{cpu}-failure", pristine, args.write_iso, cpu, False)
             launch(args, args.run_dir / f"{cpu}-reopen", durable, args.read_iso, cpu, True)
-            failure = "outstanding FLUSH deadline timeout" if args.expect_timeout else "explicit FLUSH EIO"
+            failure = ("explicit staged WRITE EIO" if args.expect_write_error else
+                       "outstanding FLUSH deadline timeout" if args.expect_timeout else "explicit FLUSH EIO")
             print(f"PASS {cpu} {failure}, poisoned retirement and immutable fresh reopen", flush=True)
         require(all(file_digest(path) == value for path, value in images.items())
                 and digest(load_initial(pristine)) == ORIGINAL_SHA

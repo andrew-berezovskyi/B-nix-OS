@@ -171,7 +171,7 @@ fn exercise_write() -> bool {
         && close(peer) == 0
 }
 
-fn exercise_flush_failure() -> bool {
+fn exercise_storage_failure() -> bool {
     let first = FIRST_FILE_DESCRIPTOR;
     let peer = first + 1;
     let patch = b"BNIX-RANGE";
@@ -987,12 +987,16 @@ pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
             write_console(b"storage-rw-write-ok\n")?;
             Ok(Some(0))
         }
-        b"rw-flush-failure" => {
-            if !exercise_flush_failure() {
+        b"rw-flush-failure" | b"rw-stage-failure" => {
+            if !exercise_storage_failure() {
                 write_console(b"storage-probe-failed\n")?;
                 exit(1);
             }
-            write_console(b"storage-rw-flush-failure-ok\n")?;
+            write_console(if line == b"rw-flush-failure" {
+                b"storage-rw-flush-failure-ok\n"
+            } else {
+                b"storage-rw-stage-failure-ok\n"
+            })?;
             exit(23);
         }
         b"rw-rename" => {

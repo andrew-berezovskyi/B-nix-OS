@@ -316,7 +316,24 @@ impl WritableBlockDevice for StorageWritable<'_, '_> {
                 return Err(ReadError::Bus("unapproved rmdir sector contents"));
             }
         }
-        let count = self.disk.write_sector(FIRST + lba, sector)?;
+        let count = match self.disk.write_sector(FIRST + lba, sector) {
+            Ok(count) => count,
+            Err(error) => {
+                let completed = &self.profile.order()[..self.next];
+                let flushes = completed
+                    .iter()
+                    .filter(|&&event| event == Mutation::Flush)
+                    .count();
+                crate::arch::serial::line(format_args!(
+                    "BNIX_STORAGE_SCOPED_WRITE_FAILURE lba={lba} completed_writes={} completed_flushes={} attempted_writes={} poisoned={} error={error:?}",
+                    completed.len() - flushes,
+                    flushes,
+                    completed.len() - flushes + 1,
+                    u8::from(self.poisoned),
+                ));
+                return Err(error);
+            }
+        };
         if count != BYTES {
             return Err(ReadError::BufferLength);
         }

@@ -1,0 +1,17 @@
+# Ordinary staged WRITE I/O-error lifecycle
+
+Source base: `b4e84f0513eb1b0fb0aa2b99e0d818787b26c5e0`. This isolated test-only fault mode uses the existing explicitly admitted tag `0x38` ordinary 2 MiB Q35 regular-file fixture and unchanged guest time limits. It introduces the private `rw-stage-failure` command; the previous `rw-flush-failure` command, exact FLUSH EIO and deadline timeout checks remain separate. The scoped ordinary WRITE error branch emits the original typed device error and completed/attempted counters before returning that same error. It changes neither block admission nor publication state.
+
+The disposable NBD backend accepts the first actual WRITE to staging without a barrier. It rejects the second staged WRITE with EIO before applying any of its bytes, then rejects all later mutations. Its dedicated runner requires exact absolute LBAs 78 and 79, one staged successful reply, a typed `Request(Io)` error with one completed WRITE and no completed FLUSH, no later guest queue notification or completion, and only the existing two rejected backend FLUSHs after a measured host-stop boundary. The private shell checks native EIO, no further usable mounted descriptor operations, unchanged read sentinel, close and ordinary residual descriptor retirement. Exact recovery-required logical retirement must preserve generation 12/root8/root CRC `98ad1176`, followed by verified physical cleanup and the original terminal error without BOOT_OK. A separate fresh read-only guest must read all original 600 report bytes. The complete original and recovered disk SHA-256 must remain `084f456c1b64e466ca2fea39c20dbb8789f928e71477b91fcc6c6d2c1cb7faa8`. This is a completed device WRITE error with no durable publication; it is not a partially successful user write or a power-loss claim.
+
+## Current evidence
+
+- `python3 -B -m unittest discover -s tools/qa -p test_durability_nbd.py -v` in WSL: 10/10, 3.124 s, exit 0. The newly added protocol test distinguishes one staged successful sector, a second refused sector, later rejected WRITE/FLUSH, and unchanged durable media. The independent verdict tests reject wrong typed error, wrong stage/count, absent/incorrect stop boundary, applied failed sector, extra mutation, erroneous FLUSH and late guest queue notification. Existing cut, FLUSH-EIO and held deadline tests also pass.
+- `cargo fmt --all -- --check` in WSL: exit 0. `git diff --check`: exit 0.
+- Native target compilation, actual guest and exact full-image verdicts on this revision are pending the scheduled exclusive test window. Do not mark this ordinary profile accepted yet. No guest transport or host timeout changes were introduced.
+
+## Continuation
+
+1. Run exact lock, focused strict host/target checks and the existing `cargo xtask test --suite storage-write-service` builder/controls on this isolated source when the execution window is granted.
+2. Run `cargo xtask test --suite storage-lifecycle` to verify the stock image rejects the additional private command.
+3. Run `python3 -B tools/qa/native_volume_release_failure.py --expect-write-error --write-iso target/bnix/storage-native-write/bnix.iso --read-iso target/bnix/storage-service/bnix.iso --initial-dir target/bnix/storage-native-write --run-dir` with a fresh short private Linux directory. Retain actual failure or success results, serial, NBD and QEMU traces, exact virtual images, input and output hashes. Preserve actual first verdict; no timeout or predicate relaxation.
