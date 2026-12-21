@@ -54,12 +54,16 @@ mod console;
 mod ipc;
 #[cfg(not(feature = "vm-test"))]
 mod root_ledger;
+#[cfg(not(feature = "vm-test"))]
+mod root_registry;
 #[cfg(feature = "vm-test")]
 pub(in crate::process) use crate::process::ipc_slot::{
     IPC_ACCESS, IPC_BROKEN, IPC_FULL, IPC_SHORT,
 };
 #[cfg(not(feature = "vm-test"))]
-use root_ledger::{Error as ReservationError, Reservation, RootLedger};
+use root_ledger::{Error as ReservationError, Reservation};
+#[cfg(not(feature = "vm-test"))]
+use root_registry::RootRegistry;
 
 #[cfg(not(feature = "vm-test"))]
 enum SpawnAdmissionError {
@@ -98,7 +102,7 @@ pub(in crate::process) struct Processes<'kernel, const N: usize> {
     console: console::Console,
     mailbox: Option<ipc::Mailbox>,
     #[cfg(not(feature = "vm-test"))]
-    root_ledger: RootLedger<RootIdentity, crate::arch::mp::NativeCpuSlot, N>,
+    root_ledger: RootRegistry<RootIdentity, crate::arch::mp::NativeCpuSlot, N>,
     #[cfg(not(feature = "vm-test"))]
     spawned: u64,
     #[cfg(not(feature = "vm-test"))]
@@ -132,7 +136,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             ProcessTable::new(BOOT_INIT_CREDENTIALS).expect("scheduler capacity includes init");
         #[cfg(not(feature = "vm-test"))]
         let root_ledger = {
-            let mut ledger = RootLedger::new();
+            let ledger = RootRegistry::new();
             ledger
                 .register(0, Self::root_reservation(&init))
                 .expect("initial native root reservation");
@@ -531,7 +535,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 #[cfg(feature = "vm-test")]
                 task.space.destroy(frames);
                 #[cfg(not(feature = "vm-test"))]
-                Self::retire_task(&mut self.root_ledger, index, task, frames);
+                Self::retire_task(&self.root_ledger, index, task, frames);
                 let notification = self
                     .identities
                     .exit(id, exit_status)
@@ -549,7 +553,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     service.retire(INIT)?;
                 }
                 let task = self.live[index].take().unwrap().task;
-                Self::retire_task(&mut self.root_ledger, index, task, frames);
+                Self::retire_task(&self.root_ledger, index, task, frames);
                 self.identities
                     .retire_init(lifecycle_status(&outcome))
                     .expect("one terminal result for the initial supervisor");
@@ -750,7 +754,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
 
     #[cfg(not(feature = "vm-test"))]
     fn retire_task(
-        ledger: &mut RootLedger<RootIdentity, crate::arch::mp::NativeCpuSlot, N>,
+        ledger: &RootRegistry<RootIdentity, crate::arch::mp::NativeCpuSlot, N>,
         index: usize,
         task: Task<'kernel>,
         frames: &mut impl FrameAccess,
@@ -803,7 +807,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         #[cfg(not(feature = "vm-test"))]
         for (index, slot) in self.live.iter_mut().enumerate() {
             if let Some(task) = slot.take() {
-                Self::retire_task(&mut self.root_ledger, index, task.task, frames);
+                Self::retire_task(&self.root_ledger, index, task.task, frames);
             }
         }
         #[cfg(not(feature = "vm-test"))]
