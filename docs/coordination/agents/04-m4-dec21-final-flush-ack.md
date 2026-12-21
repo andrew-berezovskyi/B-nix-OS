@@ -9,3 +9,32 @@ The existing `rw-flush-failure` private command checks syscall EIO, terminal unu
 ## Pending verification
 
 Source implementation and Python syntax check only. Focused host protocol/negative chronology and old/new readback parser tests, exact lock and actual two CPU ordinary pairs require the coordinated test window. Use only images built from `cargo xtask test --suite storage-write-service` on exact approved source and a fresh short private Linux evidence path. Invoke `python3 -B tools/qa/native_volume_release_failure.py --expect-final-flush-error --write-iso target/bnix/storage-native-write/bnix.iso --read-iso target/bnix/storage-reopen-service/bnix.iso --initial-dir target/bnix/storage-native-write --run-dir <fresh-short-path>`. Keep any actual failing run, exact fsync timing, process result, serial, trace, and both full regular-file images. Completed device error after durable publication is distinct from numeric short write, timeout, or physical power-loss validation.
+
+## Verified checkpoint and owner stop
+
+Exact test source `4ae318e706a2a876a144c1448f9bf33206168276`, branch `codex/m4-dec21-qa-durable-final-ack`, base `e042dc37851163980e9c6634582f34e84c9bae72`. The pending verification above completed before the owner stop. Python syntax, source diff and exact source lock checks passed. Focused Python protocol and parser tests passed 12/12 in 4.063 s (exit 0), including existing interruption, first-FLUSH EIO, timeout and staged-WRITE EIO controls as host tests, the new final-FLUSH chronology checks and old/new readback oracles. Existing actual first-FLUSH EIO and timeout cases were not rerun on this revision.
+
+The exact source-built standard `cargo xtask test --suite storage-write-service` ran with `CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true BNIX_STORAGE_QEMU_TRACE=1` and exited 0. All six actual ordinary guests passed: qemu64 commit/reopen/refusal 16.20/15.15/16.85 s, max 14.75/15.12/14.72 s. The pinned ordinary RW ISO SHA-256 was `776b957dfc031bb655ae0943a8979117a9a7414ca37a54c0019ae9420c7a27f6`, and the published RO ISO SHA-256 was `0307d34cc9673ac337dcc6f0ac5ad9b473023835e700584b9e63ba113c44e63f`.
+
+The following exact invocation exited 0 with both actual paired guests on both CPU models:
+
+```sh
+python3 -B tools/qa/native_volume_release_failure.py --expect-final-flush-error \
+  --write-iso target/bnix/storage-native-write/bnix.iso \
+  --read-iso target/bnix/storage-reopen-service/bnix.iso \
+  --initial-dir target/bnix/storage-native-write \
+  --run-dir /tmp/bnix-final-ack.rkC7TU/run
+```
+
+| CPU | Failed ordinary callback | Fresh published RO reopen | Root fsync (ns) | Final fsync (ns) |
+| --- | ---: | ---: | ---: | ---: |
+| qemu64 | PASS, 3.96 s | PASS, 3.81 s | 8131156 | 8351497 |
+| max | PASS, 3.55 s | PASS, 3.35 s | 8752159 | 8397704 |
+
+Each run recorded `terminal_observed=1 host_stopped=1 qemu_exit=0 nbd_exit=0`. These are host-stop process statuses. The failed ordinary guest had the expected terminal panic and no BOOT_OK. Both failure guests observed `Request(Io)` with final completion status 1, used-index 168 to 169, phase checkpoint, completed writes 6, completed FLUSHes 1 and attempted FLUSHes 2. The qemu64 raw TSC interval was 9173756451–9196028257 (deadline 9777096546, 19156 polls). The max interval was 8212382329–8234628188 (deadline 8814722990, 19579 polls). Both yielded RequestError within their existing deadline.
+
+In both NBD traces, writes 1–5 staged LBAs 78–82, ordinal 6 completed actual fsync before successful acknowledgment, write 7 staged LBA 64, and ordinal 8 completed actual fsync before sending EIO. The qemu64 final fsync end was monotonic 5320946310554 ns and error reply began at 5320946394416 ns. The max values were 5328591179359 ns and 5328591242224 ns. Only two bounded rejected host teardown FLUSHs followed the measured external stop; no later applied mutation or guest queue completion occurred. Both failure guests reported the last verified cached generation 12/root 8 CRC `98ad1176`, recovery required, owners and live descriptors zero, one retired open, original native process/storage failure and physical cleanup with exact selector restored, registry active zero, disabled bus master and memory decode, restored BAR/MMIO and frames. Both fresh RO guests independently recovered generation 13/root 18 CRC `7c188996`, previous generation 12/root 8, read the complete 600-byte patched payload, retired the descriptor and owner, emitted BOOT_OK and restored physical resources.
+
+The initial image SHA-256 remained `084f456c1b64e466ca2fea39c20dbb8789f928e71477b91fcc6c6d2c1cb7faa8`; all four failure/reopen durable raw files independently rehashed to `f22720d80c30d8db5a1951048df7ecf93fbf4da5187584b4861ca72c9c91b3f0`. Comparing each committed raw against the initial file changed exactly absolute LBAs 64, 78, 79, 80, 81, 82. The selector found two byte-identical pristine matches among four direct candidate files. The two CPU pairs and the six normal guest controls completed before the stop order (10/10 actual verdicts); no failed or unrun case in this scoped matrix.
+
+Evidence is preserved in this QA worktree under `target/bnix/final-flush-ack/`: `focused-first.log`, `healthy-write.log`, `final-flush-error.log`, `final-flush-error-evidence/`, verified 53-file `final-flush-error.sha256` (SHA-256 `6db7ea47939ef630c9c3e6311786433ff97bdd0bf1e4eea33f79aa243f1a18bb`) and `final-flush-error-evidence.tar.gz` (SHA-256 `af371d4957177965be4ef8a847f101e57764be09642c32be817898adbd0e010a`). Its hash manifest was independently checked against all archived members. The original separate ext4 evidence directory was also retained. Evidence is scoped to deterministic completed EIO after real durable synchronization, with the current disposable virtual backend. Physical power loss, generalized installed-media recovery and historical ordinary direct-FLUSH timeouts remain unverified by this run. Mandatory exact CI integration and owner review remain pending. Following the owner stop, no further tests, QEMU or reviews were started. Pending independent source reviews of kernel `0e06f97` and platform `e41b831` were deferred. No push or main merge was performed by QA.
