@@ -452,6 +452,53 @@ jobs:
             target/bnix/streaming-write.result.txt
             target/bnix/streaming-write-media.sha256
 
+  ordinary-large-storage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential binutils ca-certificates curl mtools ovmf qemu-system-x86 qemu-utils util-linux xorriso
+          rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy --target x86_64-unknown-none
+      - name: Verify and fetch locked dependencies
+        run: |
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path sdk/rust-cli/Cargo.toml
+          cargo fetch --locked --manifest-path sdk/ui-components/Cargo.toml
+          bash tools/qa/check-lock.sh --ref HEAD
+          cargo xtask fetch
+      - name: Verify ordinary 32 MiB fixed-range publication and fresh readback
+        run: |
+          set -o pipefail
+          mkdir -p target/bnix
+          cargo xtask test --suite storage-nested-large-fixed-range-service | tee target/bnix/ordinary-large-storage.result.txt
+      - name: Record disposable media hashes
+        if: always()
+        run: |
+          set -o pipefail
+          if test -d target/bnix/storage-native-nested-large-fixed-range; then
+            find target/bnix/storage-native-nested-large-fixed-range -type f -name write-probe.raw -print0 | sort -z | xargs -0 -r sha256sum > target/bnix/ordinary-large-storage-media.sha256
+          fi
+      - name: Upload ordinary large storage evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bnix-ordinary-large-storage-${{ github.sha }}
+          retention-days: 7
+          path: |
+            target/bnix/storage-native-nested-large-fixed-range/*.log
+            target/bnix/storage-native-nested-large-fixed-range/*.result.txt
+            target/bnix/storage-native-nested-large-fixed-range/commit/bnix.iso
+            target/bnix/storage-native-nested-large-fixed-range/reopen/bnix.iso
+            target/bnix/storage-native-nested-large-fixed-range/disk-*/write-probe.raw
+            target/bnix/normal/stock-storage-probe-refusal-*.log
+            target/bnix/normal/stock-storage-probe-refusal-*.result.txt
+            target/bnix/normal/bnix.iso
+            target/bnix/ordinary-large-storage.result.txt
+            target/bnix/ordinary-large-storage-media.sha256
+
   range-storage:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
