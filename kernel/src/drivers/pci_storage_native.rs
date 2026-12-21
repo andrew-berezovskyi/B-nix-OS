@@ -11,7 +11,10 @@ use super::{BYTES, storage_fixture, storage_nested};
 
 pub(super) const FIRST: u64 = 64;
 pub(super) const LAST: u64 = 2047;
-const BLOCKS: u64 = LAST - FIRST + 1;
+const DISK_BLOCKS: u64 = 4096;
+const LARGE_DISK_BLOCKS: u64 = 73_728;
+const LARGE_LAST: u64 = 69_695;
+pub(super) const LARGE_REPORT_BYTES: u64 = 32 * 1024 * 1024;
 const NODES: usize = 29;
 const CLAIMS: usize = 4 + NODES * 29;
 const EMPTY: Extent = Extent { start: 0, end: 0 };
@@ -30,6 +33,7 @@ pub(super) enum Scope {
     NestedGeneral,
     NestedDirectory,
     NestedFixedRange,
+    NestedLargeFixedRange,
 }
 
 impl Scope {
@@ -41,10 +45,33 @@ impl Scope {
             Self::NestedGeneral => 0x3d,
             Self::NestedDirectory => 0x3e,
             Self::NestedFixedRange => 0x40,
+            Self::NestedLargeFixedRange => 0x42,
         };
         [
             kind, 0, tag, 0xb4, 0x69, 0x6e, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1,
         ]
+    }
+
+    pub(super) const fn disk_blocks(self) -> u64 {
+        match self {
+            Self::NestedLargeFixedRange => LARGE_DISK_BLOCKS,
+            _ => DISK_BLOCKS,
+        }
+    }
+
+    pub(super) const fn partition_last(self) -> u64 {
+        match self {
+            Self::NestedLargeFixedRange => LARGE_LAST,
+            _ => LAST,
+        }
+    }
+
+    pub(super) const fn partition_blocks(self) -> u64 {
+        self.partition_last() - FIRST + 1
+    }
+
+    pub(super) fn geometry(self) -> Geometry {
+        Geometry::new(BYTES as u32, self.partition_blocks()).unwrap()
     }
 
     pub(super) const fn is_nested(self) -> bool {
@@ -58,7 +85,7 @@ impl Scope {
     pub(super) const fn fixed_stage_count(self) -> Option<u64> {
         match self {
             Self::Nested | Self::NestedCreate => Some(5),
-            Self::NestedFixedRange => Some(4),
+            Self::NestedFixedRange | Self::NestedLargeFixedRange => Some(4),
             _ => None,
         }
     }
@@ -70,7 +97,8 @@ impl Scope {
             | Self::NestedCreate
             | Self::NestedGeneral
             | Self::NestedDirectory
-            | Self::NestedFixedRange => 4,
+            | Self::NestedFixedRange
+            | Self::NestedLargeFixedRange => 4,
         }
     }
 }
@@ -158,6 +186,15 @@ impl Inventory {
             // and all retained bytes before the checkpoint slot is written.
             storage_nested::verify_fixed_range_tree(device, current)?;
         }
+        if scope == Scope::NestedLargeFixedRange {
+            if summary.directories != 3
+                || summary.files != 2
+                || summary.file_bytes != LARGE_REPORT_BYTES + 5
+            {
+                return Err("nested-large-fixed-range-summary");
+            }
+            storage_nested::verify_large_fixed_range_tree(device, current)?;
+        }
         if scope == Scope::NestedDirectory {
             let directories = if current.generation.get() == 13 { 4 } else { 3 };
             if summary.directories != directories || summary.files != 2 || summary.file_bytes != 605
@@ -173,10 +210,6 @@ impl Inventory {
 fn single(mut extents: impl Iterator<Item = Extent>) -> Option<u64> {
     let extent = extents.next()?;
     (extent.end - extent.start == 1 && extents.next().is_none()).then_some(extent.start)
-}
-
-pub(super) fn geometry() -> Geometry {
-    Geometry::new(BYTES as u32, BLOCKS).unwrap()
 }
 
 #[derive(Debug)]
@@ -202,7 +235,7 @@ pub(super) fn snapshot(
     device: &mut impl BlockDevice,
     scope: Scope,
 ) -> Result<Snapshot, &'static str> {
-    if device.geometry() != geometry() {
+    if device.geometry() != scope.geometry() {
         return Err("native-geometry");
     }
     let state = recover(device, &mut [0; BYTES]).map_err(|_| "native-recovery")?;
