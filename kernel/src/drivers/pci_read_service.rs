@@ -25,6 +25,7 @@ use super::{
     blocks::{GptScratch, NativeBlocks},
     storage_fixture::{self, CreationFixture, ReadProfile},
     storage_native::{self, Inventory, Scope},
+    storage_nested,
 };
 
 use crate::memory::paging::Tables;
@@ -135,6 +136,7 @@ pub(super) fn mount_and_read<T>(
         ReadProfile::NestedGeneralReopen => Some(Scope::NestedGeneral),
         ReadProfile::NestedDirectoryReopen => Some(Scope::NestedDirectory),
         ReadProfile::NestedFixedRangeReopen => Some(Scope::NestedFixedRange),
+        ReadProfile::NestedLargeFixedRangeReopen => Some(Scope::NestedLargeFixedRange),
         _ => None,
     };
     let identity = |kind| {
@@ -146,17 +148,18 @@ pub(super) fn mount_and_read<T>(
     };
     let last = if profile == ReadProfile::Inventory {
         INVENTORY_LAST
-    } else if scope.is_some() {
-        storage_native::LAST
+    } else if let Some(scope) = scope {
+        scope.partition_last()
     } else {
         255
     };
-    let mut disk = NativeBlocks::new(reader, BLOCKS).map_err(|_| "geometry")?;
+    let blocks = scope.map_or(BLOCKS, Scope::disk_blocks);
+    let mut disk = NativeBlocks::new(reader, blocks).map_err(|_| "geometry")?;
     let mut gpt = GptScratch::new().map_err(|_| "gpt-scratch")?;
     let table = gpt.discover(&mut disk).map_err(|_| "gpt-invalid")?;
     if !matches!(table.copies, Copies::Matched)
         || table.header.disk_guid() != identity(0)
-        || table.header.usable_lbas() != (34..=4062)
+        || table.header.usable_lbas() != (34..=blocks - 34)
     {
         return Err("gpt-identity");
     }
@@ -196,7 +199,8 @@ pub(super) fn mount_and_read<T>(
         | ReadProfile::NestedCreateReopen
         | ReadProfile::NestedGeneralReopen
         | ReadProfile::NestedDirectoryReopen
-        | ReadProfile::NestedFixedRangeReopen => {
+        | ReadProfile::NestedFixedRangeReopen
+        | ReadProfile::NestedLargeFixedRangeReopen => {
             return Err("native-profile-dispatch");
         }
     };
@@ -657,13 +661,19 @@ fn mount_native<T, D: BlockDevice>(
     let state = storage_native::snapshot(device, scope)?;
     if state.current.generation.get() < 13
         || (scope == Scope::NestedDirectory && state.current.generation.get() != 14)
-        || (scope == Scope::NestedFixedRange && state.current.generation.get() != 13)
+        || (matches!(
+            scope,
+            Scope::NestedFixedRange | Scope::NestedLargeFixedRange
+        ) && state.current.generation.get() != 13)
     {
         return Err("native-reopen-generation");
     }
     let mut inventory = Inventory::new()?;
     inventory.scan(device, scope, state.previous, state.current)?;
     let summary = inventory.scan(device, scope, state.current, state.previous)?;
+    if scope == Scope::NestedLargeFixedRange {
+        storage_nested::verify_large_media(device, state)?;
+    }
     let evidence = storage_native::Evidence::new(state, &summary);
     let mut root = [0; BYTES];
     let mut mount_owner = prepare_native_mount(

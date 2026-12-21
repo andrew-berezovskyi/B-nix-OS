@@ -6,6 +6,7 @@ use core::arch::asm;
 
 mod fixed_range;
 mod full_volume;
+mod large_fixed_range;
 
 const REPORT: &str = "/mnt/rootfs/report";
 const RENAMED: &str = "/mnt/rootfs/renamed";
@@ -837,6 +838,24 @@ pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
                 b"storage-rw-nested-fixed-range-ok\n"
             } else {
                 b"storage-rw-nested-fixed-range-refused-ok\n"
+            })?;
+            Ok(Some(0))
+        }
+        b"rw-nested-large-fixed-range" | b"ro-nested-large-fixed-range" => {
+            let writable = line == b"rw-nested-large-fixed-range";
+            let verified = if writable {
+                large_fixed_range::writable()
+            } else {
+                large_fixed_range::reopen()?
+            };
+            if !verified {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(if writable {
+                b"storage-rw-nested-large-fixed-range-ok\n"
+            } else {
+                b"storage-ro-nested-large-fixed-range-ok\n"
             })?;
             Ok(Some(0))
         }

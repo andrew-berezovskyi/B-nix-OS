@@ -11,7 +11,9 @@ use super::{
 };
 
 mod native_full_volume;
+mod native_large_fixed_range;
 pub(crate) use native_full_volume::storage_full_volume;
+pub(crate) use native_large_fixed_range::storage_nested_large_fixed_range_service;
 mod native_sleep;
 pub(crate) use native_sleep::native_sleep;
 mod native_sleep_cancel;
@@ -1120,7 +1122,7 @@ fn stock_shell_refusal() -> Result {
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();
     const UNKNOWN: &str = "shell: unknown command";
-    const INPUT: [(&str, &[u8]); 38] = [
+    const INPUT: [(&str, &[u8]); 40] = [
         COMMANDS[0],
         COMMANDS[1],
         COMMANDS[2],
@@ -1149,6 +1151,8 @@ fn stock_shell_refusal() -> Result {
         (UNKNOWN, b"rw-nested-create-refused\r"),
         (UNKNOWN, b"rw-nested-fixed-range\r"),
         (UNKNOWN, b"rw-nested-fixed-range-refused\r"),
+        (UNKNOWN, b"rw-nested-large-fixed-range\r"),
+        (UNKNOWN, b"ro-nested-large-fixed-range\r"),
         (UNKNOWN, b"rw-nested-general\r"),
         (UNKNOWN, b"rw-nested-general-refused\r"),
         (UNKNOWN, b"inventory-ro\r"),
@@ -1202,6 +1206,11 @@ fn stock_shell_refusal() -> Result {
                     || log.contains("storage-rw-nested-create-refused-ok")
                     || log.contains("storage-rw-nested-fixed-range-ok")
                     || log.contains("storage-rw-nested-fixed-range-refused-ok")
+                    || log.contains("storage-rw-nested-large-fixed-range-ok")
+                    || log.contains("storage-ro-nested-large-fixed-range-ok")
+                    || log.contains("BNIX_STORAGE_LARGE_MEDIA_PROGRESS ")
+                    || log.contains("storage-large-read-progress")
+                    || log.contains("storage-large-read-verified")
                     || log.contains("storage-rw-nested-general-ok")
                     || log.contains("storage-rw-nested-general-refused-ok")
                     || log.contains("storage-inventory-ro-ok")
@@ -2807,7 +2816,7 @@ fn boot_case(
 }
 
 fn boot_case_with_fault(
-    mut command: std::process::Command,
+    command: std::process::Command,
     output: &Path,
     id: &str,
     commands: &[(&str, &[u8])],
@@ -2815,6 +2824,41 @@ fn boot_case_with_fault(
     hotplug: Option<&super::pci_hotplug::Endpoint>,
     verdict: impl FnOnce(&str) -> Result,
 ) -> Result {
+    boot_case_with_budget(
+        command,
+        output,
+        id,
+        commands,
+        BootGate {
+            allow_user_fault,
+            hotplug,
+            timeout: TIMEOUT,
+        },
+        verdict,
+    )
+}
+
+struct BootGate<'a> {
+    allow_user_fault: bool,
+    hotplug: Option<&'a super::pci_hotplug::Endpoint>,
+    timeout: Duration,
+}
+
+// Every existing ordinary profile uses the default wrapper above. A specific
+// caller may supply a bounded host-only readiness budget for a larger workload.
+fn boot_case_with_budget(
+    mut command: std::process::Command,
+    output: &Path,
+    id: &str,
+    commands: &[(&str, &[u8])],
+    gate: BootGate<'_>,
+    verdict: impl FnOnce(&str) -> Result,
+) -> Result {
+    let BootGate {
+        allow_user_fault,
+        hotplug,
+        timeout,
+    } = gate;
     let serial_path = output.join(format!("{id}.serial.log"));
     let stderr_path = output.join(format!("{id}.qemu.log"));
     if hotplug.is_some()
@@ -2889,8 +2933,8 @@ fn boot_case_with_fault(
                 }
                 return verdict(&log);
             }
-            if started.elapsed() >= TIMEOUT {
-                return Err(format!("missing production readiness after {TIMEOUT:?}").into());
+            if started.elapsed() >= timeout {
+                return Err(format!("missing production readiness after {timeout:?}").into());
             }
             thread::sleep(Duration::from_millis(50));
         }

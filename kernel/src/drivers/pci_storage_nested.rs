@@ -14,7 +14,10 @@ use bnix_rootfs::{
 };
 use core::num::NonZeroU64;
 
-use super::{BYTES, storage_native::Scope};
+use super::{
+    BYTES,
+    storage_native::{LARGE_REPORT_BYTES, Scope},
+};
 
 const OWNER: volume::RootDirectory = volume::RootDirectory {
     inode: NonZeroU64::MIN,
@@ -234,6 +237,9 @@ fn published_sector(
     if scope == Scope::NestedFixedRange {
         return fixed_range_sector(geometry, lba, output);
     }
+    if scope == Scope::NestedLargeFixedRange {
+        return large_stage_sector(geometry, lba, output);
+    }
     if lba == 0 {
         return checkpoint(geometry, scope, 13, 19, 18, output);
     }
@@ -330,7 +336,8 @@ fn published_sector(
         Scope::General
         | Scope::NestedGeneral
         | Scope::NestedDirectory
-        | Scope::NestedFixedRange => Err("nested-scope"),
+        | Scope::NestedFixedRange
+        | Scope::NestedLargeFixedRange => Err("nested-scope"),
     }
 }
 
@@ -422,6 +429,9 @@ pub(super) fn verify(
     if !scope.is_nested() {
         return Err("nested-scope");
     }
+    if scope == Scope::NestedLargeFixedRange {
+        return verify_large_snapshot(device, state);
+    }
     let published = match (
         state.slot,
         state.current.generation.get(),
@@ -465,7 +475,7 @@ pub(super) fn authorize_write(
     let order: &[u64] = match scope {
         Scope::Nested => &[15, 16, 17, 18, 19],
         Scope::NestedCreate => &[17, 15, 16, 18, 19],
-        Scope::NestedFixedRange => &[15, 16, 17, 18],
+        Scope::NestedFixedRange | Scope::NestedLargeFixedRange => &[15, 16, 17, 18],
         _ => return Err("nested-scope"),
     };
     let stage_count = order.len() as u64;
@@ -756,6 +766,223 @@ pub(super) fn verify_fixed_range_tree(
     if published {
         for lba in 15..=18 {
             fixed_range_sector(geometry, lba, &mut expected)?;
+            verify_sector(device, lba, &expected)?;
+        }
+    }
+    Ok(())
+}
+
+// The separate tag 0x42 fixture contains two physically reversed 16 MiB
+// fragments. These constants describe that admitted fixture only.
+const LARGE_HIGH: u64 = 36_000;
+const LARGE_LOW: u64 = 256;
+const LARGE_HALF_BLOCKS: u64 = LARGE_REPORT_BYTES / 2 / BYTES as u64;
+const LARGE_SCOPE: Scope = Scope::NestedLargeFixedRange;
+
+fn large_payload(block: u64, salt: u8, output: &mut [u8; BYTES]) {
+    for (index, byte) in output.iter_mut().enumerate() {
+        let position = block * BYTES as u64 + index as u64;
+        *byte = (position as u8)
+            .wrapping_mul(17)
+            .wrapping_add(block as u8)
+            .wrapping_add(salt);
+    }
+}
+
+fn large_inode(
+    geometry: Geometry,
+    lba: u64,
+    extents: &[Extent],
+    output: &mut [u8],
+) -> Result<(), &'static str> {
+    inode::encode(
+        geometry,
+        lba,
+        inode::Metadata {
+            inode: REPORT,
+            len_bytes: LARGE_REPORT_BYTES,
+            uid: OWNER.uid,
+            gid: OWNER.gid,
+            mode: 0o660,
+        },
+        extents,
+        output,
+    )
+    .map_err(|_| "nested-large-fixed-range-inode")
+}
+
+fn large_stage_sector(
+    geometry: Geometry,
+    lba: u64,
+    output: &mut [u8; BYTES],
+) -> Result<(), &'static str> {
+    match lba {
+        15 => {
+            large_payload(0, 0x42, output);
+            output[75..80].copy_from_slice(b"RANGE");
+            Ok(())
+        }
+        16 => large_inode(
+            geometry,
+            lba,
+            &[
+                extent(15, 16),
+                extent(LARGE_HIGH + 1, LARGE_HIGH + LARGE_HALF_BLOCKS),
+                extent(LARGE_LOW, LARGE_LOW + LARGE_HALF_BLOCKS),
+            ],
+            output,
+        ),
+        17 => index(geometry, lba, 16, output),
+        18 => root(geometry, lba, 17, output),
+        0 => checkpoint(geometry, LARGE_SCOPE, 13, 18, 17, output),
+        _ => Err("nested-large-fixed-range-lba"),
+    }
+}
+
+fn large_media_sector(
+    geometry: Geometry,
+    lba: u64,
+    published: bool,
+    output: &mut [u8; BYTES],
+) -> Result<(), &'static str> {
+    if published && (lba == 0 || (15..=18).contains(&lba)) {
+        return large_stage_sector(geometry, lba, output);
+    }
+    match lba {
+        10 => large_inode(
+            geometry,
+            lba,
+            &[
+                extent(LARGE_HIGH, LARGE_HIGH + LARGE_HALF_BLOCKS),
+                extent(LARGE_LOW, LARGE_LOW + LARGE_HALF_BLOCKS),
+            ],
+            output,
+        ),
+        11 | 12 => {
+            output.fill(0);
+            Ok(())
+        }
+        0..=14 => initial_sector(geometry, LARGE_SCOPE, lba, output),
+        lba if (LARGE_HIGH..LARGE_HIGH + LARGE_HALF_BLOCKS).contains(&lba) => {
+            large_payload(lba - LARGE_HIGH, 0x42, output);
+            Ok(())
+        }
+        lba if (LARGE_LOW..LARGE_LOW + LARGE_HALF_BLOCKS).contains(&lba) => {
+            large_payload(lba - LARGE_LOW, 0xb7, output);
+            Ok(())
+        }
+        lba => {
+            let guard = match lba {
+                x if x == LARGE_HIGH - 1 => 0x91,
+                x if x == LARGE_HIGH + LARGE_HALF_BLOCKS => 0x92,
+                x if x == LARGE_LOW - 1 => 0x93,
+                x if x == LARGE_LOW + LARGE_HALF_BLOCKS => 0x94,
+                _ => 0,
+            };
+            output.fill(guard);
+            Ok(())
+        }
+    }
+}
+
+fn large_published(geometry: Geometry, state: Snapshot) -> Result<bool, &'static str> {
+    if geometry != LARGE_SCOPE.geometry()
+        || state.current.volume != LARGE_SCOPE.guid(3)
+        || state.previous.volume != LARGE_SCOPE.guid(3)
+    {
+        return Err("nested-large-fixed-range-identity");
+    }
+    match (
+        state.slot,
+        state.current.generation.get(),
+        state.current.root_lba,
+        state.previous.generation.get(),
+        state.previous.root_lba,
+    ) {
+        (1, 12, 3, 7, 2) => Ok(false),
+        (0, 13, 18, 12, 3) => Ok(true),
+        _ => Err("nested-large-fixed-range-checkpoint"),
+    }
+}
+
+// The exact exclusive fixture and both retained inventories must already have
+// been identified by the caller. Verify every partition sector once before
+// entering native userspace. Progress counts only successful exact reads;
+// it grants no authority and never extends the device or host deadline.
+pub(super) fn verify_large_media(
+    device: &mut impl BlockDevice,
+    state: Snapshot,
+) -> Result<(), &'static str> {
+    let geometry = device.geometry();
+    let published = large_published(geometry, state)?;
+    let mut expected = [0; BYTES];
+    for lba in 0..geometry.block_count() {
+        large_media_sector(geometry, lba, published, &mut expected)?;
+        verify_sector(device, lba, &expected)?;
+        let verified = lba + 1;
+        if verified % 8192 == 0 || verified == geometry.block_count() {
+            crate::arch::serial::line(format_args!(
+                "BNIX_STORAGE_LARGE_MEDIA_PROGRESS verified={} total={} published={}",
+                verified,
+                geometry.block_count(),
+                u8::from(published)
+            ));
+        }
+    }
+    Ok(())
+}
+
+// Later checkpoint operations remain within the same exclusive lease. The
+// original data and unowned sectors cannot be written through this scope;
+// validate the exact selected/retained metadata and newly staged sectors
+// without repeating the full original media sweep on every inventory scan.
+fn verify_large_snapshot(
+    device: &mut impl BlockDevice,
+    state: Snapshot,
+) -> Result<(), &'static str> {
+    let geometry = device.geometry();
+    let published = large_published(geometry, state)?;
+    let mut expected = [0; BYTES];
+    for lba in 0..=14 {
+        large_media_sector(geometry, lba, published, &mut expected)?;
+        verify_sector(device, lba, &expected)?;
+    }
+    if published {
+        for lba in 15..=18 {
+            large_stage_sector(geometry, lba, &mut expected)?;
+            verify_sector(device, lba, &expected)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn verify_large_fixed_range_tree(
+    device: &mut impl BlockDevice,
+    current: Checkpoint,
+) -> Result<(), &'static str> {
+    let geometry = device.geometry();
+    let (root_lba, index_lba, published) = match current.generation.get() {
+        7 => (2, 5, false),
+        12 => (3, 5, false),
+        13 => (18, 17, true),
+        _ => return Err("nested-large-fixed-range-generation"),
+    };
+    let mut expected = [0; BYTES];
+    root(geometry, root_lba, index_lba, &mut expected)?;
+    if geometry != LARGE_SCOPE.geometry()
+        || current.volume != LARGE_SCOPE.guid(3)
+        || current.root_lba != root_lba
+        || current.root_checksum != root_checksum(&expected)
+    {
+        return Err("nested-large-fixed-range-checkpoint");
+    }
+    for lba in 2..=14 {
+        large_media_sector(geometry, lba, false, &mut expected)?;
+        verify_sector(device, lba, &expected)?;
+    }
+    if published {
+        for lba in 15..=18 {
+            large_stage_sector(geometry, lba, &mut expected)?;
             verify_sector(device, lba, &expected)?;
         }
     }

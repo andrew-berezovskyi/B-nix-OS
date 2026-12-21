@@ -57,6 +57,8 @@ pub enum Profile {
     StorageNestedCreateReopenService,
     StorageNestedFixedRangeService,
     StorageNestedFixedRangeReopenService,
+    StorageNestedLargeFixedRangeService,
+    StorageNestedLargeFixedRangeReopenService,
     StorageNativeNestedService,
     StorageNativeNestedReopenService,
     StorageNativeNestedDirectoryService,
@@ -255,6 +257,10 @@ impl Profile {
             Self::StorageNestedFixedRangeReopenService => {
                 "storage-nested-fixed-range-reopen-service"
             }
+            Self::StorageNestedLargeFixedRangeService => "storage-nested-large-fixed-range-service",
+            Self::StorageNestedLargeFixedRangeReopenService => {
+                "storage-nested-large-fixed-range-reopen-service"
+            }
             Self::StorageNativeNestedService => "storage-native-nested-service",
             Self::StorageNativeNestedReopenService => "storage-native-nested-reopen-service",
             Self::StorageNativeNestedDirectoryService => "storage-native-nested-dir-service",
@@ -449,6 +455,8 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             | Profile::StorageNestedCreateReopenService
             | Profile::StorageNestedFixedRangeService
             | Profile::StorageNestedFixedRangeReopenService
+            | Profile::StorageNestedLargeFixedRangeService
+            | Profile::StorageNestedLargeFixedRangeReopenService
             | Profile::StorageNativeNestedService
             | Profile::StorageNativeNestedReopenService
             | Profile::StorageNativeNestedDirectoryService
@@ -590,6 +598,16 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             "bnix-kernel/storage-service",
             "BNIX_STORAGE_SERVICE_PROFILE",
             "q35-rootfs-nested-fixed-range-reopen-v1",
+        )),
+        Profile::StorageNestedLargeFixedRangeService => Some((
+            "bnix-kernel/storage-write-service",
+            "BNIX_STORAGE_WRITE_SERVICE_PROFILE",
+            "q35-rootfs-nested-large-fixed-range-v1",
+        )),
+        Profile::StorageNestedLargeFixedRangeReopenService => Some((
+            "bnix-kernel/storage-service",
+            "BNIX_STORAGE_SERVICE_PROFILE",
+            "q35-rootfs-nested-large-fixed-range-reopen-v1",
         )),
         Profile::StorageNativeNestedService => Some((
             "bnix-kernel/storage-write-service",

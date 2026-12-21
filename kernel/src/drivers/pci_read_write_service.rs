@@ -138,7 +138,8 @@ impl WriteProfile {
             | Self::NestedCreate
             | Self::NestedGeneral
             | Self::NestedDirectory
-            | Self::NestedFixedRange => &[],
+            | Self::NestedFixedRange
+            | Self::NestedLargeFixedRange => &[],
         }
     }
     pub(super) fn root(self) -> u64 {
@@ -153,7 +154,8 @@ impl WriteProfile {
             | Self::NestedCreate
             | Self::NestedGeneral
             | Self::NestedDirectory
-            | Self::NestedFixedRange => 0,
+            | Self::NestedFixedRange
+            | Self::NestedLargeFixedRange => 0,
         }
     }
 }
@@ -181,6 +183,7 @@ impl StorageWritable<'_, '_> {
             WriteProfile::NestedGeneral => Scope::NestedGeneral.guid(3),
             WriteProfile::NestedDirectory => Scope::NestedDirectory.guid(3),
             WriteProfile::NestedFixedRange => Scope::NestedFixedRange.guid(3),
+            WriteProfile::NestedLargeFixedRange => Scope::NestedLargeFixedRange.guid(3),
             _ => guid(3),
         }
     }
@@ -210,7 +213,10 @@ impl StorageWritable<'_, '_> {
     }
 
     pub(crate) fn nested_fixed_range_profile(&self) -> bool {
-        self.profile == WriteProfile::NestedFixedRange
+        matches!(
+            self.profile,
+            WriteProfile::NestedFixedRange | WriteProfile::NestedLargeFixedRange
+        )
     }
 
     // Extraction requires a temporary authority value. Keep its frame off
@@ -376,7 +382,6 @@ pub(super) fn mount_and_write<T>(
         &mut FrameAllocator<'_>,
     ) -> Result<T, &'static str>,
 ) -> Result<(T, Evidence), &'static str> {
-    let mut disk = WritableDisk::new(adapter, BLOCKS).map_err(|_| "writable-init")?;
     let scope = match profile {
         WriteProfile::Native => Some(Scope::General),
         WriteProfile::Nested => Some(Scope::Nested),
@@ -384,19 +389,18 @@ pub(super) fn mount_and_write<T>(
         WriteProfile::NestedGeneral => Some(Scope::NestedGeneral),
         WriteProfile::NestedDirectory => Some(Scope::NestedDirectory),
         WriteProfile::NestedFixedRange => Some(Scope::NestedFixedRange),
+        WriteProfile::NestedLargeFixedRange => Some(Scope::NestedLargeFixedRange),
         _ => None,
     };
     let identity = |kind| scope.map_or_else(|| guid(kind), |scope| scope.guid(kind));
-    let last = if scope.is_some() {
-        storage_native::LAST
-    } else {
-        LAST
-    };
+    let last = scope.map_or(LAST, Scope::partition_last);
+    let blocks = scope.map_or(BLOCKS, Scope::disk_blocks);
+    let mut disk = WritableDisk::new(adapter, blocks).map_err(|_| "writable-init")?;
     let mut gpt = GptScratch::new().map_err(|_| "gpt-scratch")?;
     let table = gpt.discover(&mut disk).map_err(|_| "gpt-invalid")?;
     if !matches!(table.copies, Copies::Matched)
         || table.header.disk_guid() != identity(0)
-        || table.header.usable_lbas() != (34..=4062)
+        || table.header.usable_lbas() != (34..=blocks - 34)
     {
         return Err("gpt-identity");
     }
@@ -469,7 +473,8 @@ pub(super) fn mount_and_write<T>(
             | WriteProfile::NestedCreate
             | WriteProfile::NestedGeneral
             | WriteProfile::NestedDirectory
-            | WriteProfile::NestedFixedRange => {
+            | WriteProfile::NestedFixedRange
+            | WriteProfile::NestedLargeFixedRange => {
                 return Err("native-profile-dispatch");
             }
         }
@@ -790,13 +795,16 @@ pub(crate) struct NativeEvidence {
     pub(crate) volume: storage_native::Evidence,
 }
 
-struct NativePartition<'disk, 'configuration, 'dma>(&'disk mut WritableDisk<'configuration, 'dma>);
+struct NativePartition<'disk, 'configuration, 'dma>(
+    &'disk mut WritableDisk<'configuration, 'dma>,
+    Scope,
+);
 
 impl BlockDevice for NativePartition<'_, '_, '_> {
     type Error = DeviceError;
 
     fn geometry(&self) -> Geometry {
-        storage_native::geometry()
+        self.1.geometry()
     }
 
     fn read_blocks(&mut self, range: Range<u64>, data: &mut [u8]) -> Result<usize, Self::Error> {
@@ -822,7 +830,7 @@ fn report_guard_heap(phase: &'static str, before: bnix_memory::heap::Usage) {
 impl NativeAuthority {
     #[inline(never)]
     fn prepare(disk: &mut WritableDisk<'_, '_>, scope: Scope) -> Result<Vec<Self>, &'static str> {
-        let mut partition = NativePartition(disk);
+        let mut partition = NativePartition(disk, scope);
         let state = storage_native::snapshot(&mut partition, scope)?;
         if (scope.fixed_nested() || scope == Scope::NestedDirectory)
             && state.current.generation.get() != 12
@@ -837,6 +845,9 @@ impl NativeAuthority {
             .map_err(|_| "native-claims-allocation")?;
         current_claims.extend_from_slice(&inventory.claims[..current.extent_count]);
         let previous = inventory.scan(&mut partition, scope, state.previous, state.current)?;
+        if scope == Scope::NestedLargeFixedRange {
+            storage_nested::verify_large_media(&mut partition, state)?;
+        }
         // Reserve the sole owner before measuring guard creation so a logged
         // successful creation has no remaining fallible admission step.
         let mut owner = Vec::new();
@@ -850,7 +861,7 @@ impl NativeAuthority {
             state,
             &current_claims,
             &inventory.claims[..previous.extent_count],
-            storage_native::LAST - storage_native::FIRST + 1,
+            scope.partition_blocks(),
         );
         #[cfg(not(feature = "vm-test"))]
         report_guard_heap(
@@ -897,7 +908,7 @@ impl NativeAuthority {
         }
         if self.scope.fixed_nested() {
             storage_nested::authorize_write(
-                storage_native::geometry(),
+                self.scope.geometry(),
                 self.scope,
                 self.guard.counts(),
                 lba,
@@ -907,7 +918,7 @@ impl NativeAuthority {
         }
         if self.scope == Scope::NestedDirectory {
             storage_nested::authorize_directory_write(
-                storage_native::geometry(),
+                self.scope.geometry(),
                 self.guard.counts(),
                 lba,
                 sector,
@@ -922,7 +933,7 @@ impl NativeAuthority {
             let summary = self
                 .inventory
                 .scan(
-                    &mut NativePartition(disk),
+                    &mut NativePartition(disk, self.scope),
                     self.scope,
                     candidate,
                     self.guard.snapshot().current,
@@ -966,8 +977,9 @@ impl NativeAuthority {
                 .ack_root_flush()
                 .map_err(|_| ReadError::Bus("native-root-flush-ack")),
             FlushKind::Checkpoint => {
-                let observed = storage_native::snapshot(&mut NativePartition(disk), self.scope)
-                    .map_err(ReadError::Bus)?;
+                let observed =
+                    storage_native::snapshot(&mut NativePartition(disk, self.scope), self.scope)
+                        .map_err(ReadError::Bus)?;
                 self.guard
                     .ack_final_flush(observed)
                     .map_err(|_| ReadError::Bus("native-final-flush-ack"))
@@ -1000,7 +1012,7 @@ impl NativeAuthority {
         {
             return Err("nested-directory-publication-incomplete");
         }
-        let mut partition = NativePartition(disk);
+        let mut partition = NativePartition(disk, self.scope);
         let state = storage_native::snapshot(&mut partition, self.scope)?;
         if state != self.guard.snapshot()
             || self.initial_generation.checked_add(counts.commits)
