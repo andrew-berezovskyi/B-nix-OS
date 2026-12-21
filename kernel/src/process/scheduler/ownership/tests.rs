@@ -924,6 +924,98 @@ fn child_publication_rejects_exact_capacity_and_stamp_boundaries_without_partial
 }
 
 #[test]
+fn wake_claim_reserves_capacity_and_cancel_preserves_exact_block_and_fifo() {
+    let mut table = Owners::<3, 1, 2>::new().unwrap();
+    table.register(id(1), 1, 0).unwrap();
+    let reader = table.dispatch(0).unwrap().unwrap();
+    let wake = table.park(0, &reader).unwrap();
+    table.register(id(2), 1, 0).unwrap();
+    let stamp = table.generation;
+    let claim = table.reserve_wake(0, &wake).unwrap();
+    assert_eq!(table.runnable_load(0), 2);
+    assert_eq!(table.generation, stamp);
+    assert_eq!(table.ready[0].len, 1);
+    assert_eq!(table.reserve_wake(0, &wake), Err(Error::StaleGrant));
+    assert_eq!(table.validate_wake(0, &wake), Err(Error::StaleGrant));
+    assert_eq!(table.wake(0, &wake), Err(Error::StaleGrant));
+    assert_eq!(table.register(id(3), 1, 0), Err(Error::QueueFull));
+    assert_eq!(table.revoke_inactive(0), Err(Error::ActiveGrant));
+    table.cancel_wake(0, claim).unwrap();
+    assert!(table.blocked_index(0, &wake).is_ok());
+    assert_eq!(table.generation, stamp);
+    assert_eq!(table.runnable_load(0), 1);
+    let claim = table.reserve_wake(0, &wake).unwrap();
+    table.commit_wake(0, claim).unwrap();
+    assert_eq!(table.generation, stamp + 1);
+    for expected in [2, 1] {
+        let run = table.dispatch(0).unwrap().unwrap();
+        assert_eq!(run.thread(), id(expected));
+        table.finish(0, &run, Disposition::Retired).unwrap();
+    }
+    assert!(table.is_drained());
+}
+
+#[test]
+fn wake_claim_exact_lifetime_rejects_invalid_resolution_and_can_finish_drain() {
+    let mut table = Owners::<2, 2, 2>::new().unwrap();
+    table.register(id(1), 3, 0).unwrap();
+    let old = table.dispatch(0).unwrap().unwrap();
+    let old_wake = table.park(0, &old).unwrap();
+    let old_claim = table.reserve_wake(0, &old_wake).unwrap();
+    table.commit_wake(0, old_claim).unwrap();
+    let current = table.dispatch(0).unwrap().unwrap();
+    let wake = table.park(0, &current).unwrap();
+    let stamp = table.generation;
+    assert_eq!(table.reserve_wake(1, &wake), Err(Error::NotOwner));
+    assert_eq!(table.reserve_wake(0, &old_wake), Err(Error::StaleGrant));
+    let claim = table.reserve_wake(0, &wake).unwrap();
+    assert_eq!(
+        table.cancel_wake(1, WakeClaim { wake }),
+        Err(Error::NotOwner)
+    );
+    assert_eq!(
+        table.commit_wake(0, WakeClaim { wake: old_wake }),
+        Err(Error::StaleGrant)
+    );
+    assert_eq!(table.generation, stamp);
+    table.begin_drain(0).unwrap();
+    assert_eq!(table.complete_drain(0), Err(Error::ActiveGrant));
+    table.commit_wake(0, claim).unwrap();
+    let run = table.dispatch(0).unwrap().unwrap();
+    table.finish(0, &run, Disposition::Retired).unwrap();
+    table.complete_drain(0).unwrap();
+    assert!(table.is_drained());
+}
+
+#[test]
+fn wake_and_child_claims_conserve_shared_future_stamp_capacity() {
+    let mut table = Owners::<5, 2, 2>::new().unwrap();
+    table.register(id(1), 3, 0).unwrap();
+    table.register(id(2), 3, 1).unwrap();
+    let parent = table.dispatch(0).unwrap().unwrap();
+    let reader = table.dispatch(1).unwrap().unwrap();
+    let wake = table.park(1, &reader).unwrap();
+    table.generation = u64::MAX - 3;
+    let child = table
+        .reserve_child_after_return(0, &parent, id(3), 3)
+        .unwrap();
+    let claim = table.reserve_wake(1, &wake).unwrap();
+    assert_eq!(table.register(id(4), 3, 1), Err(Error::GenerationExhausted));
+    assert_eq!(table.generation, u64::MAX - 3);
+    table.cancel_wake(1, claim).unwrap();
+    assert_eq!(table.generation, u64::MAX - 3);
+    let claim = table.reserve_wake(1, &wake).unwrap();
+    table.commit_wake(1, claim).unwrap();
+    assert_eq!(table.generation, u64::MAX - 2);
+    assert_eq!(table.dispatch(1), Err(Error::GenerationExhausted));
+    table.commit_child_after_return(0, &parent, child).unwrap();
+    assert_eq!(table.generation, u64::MAX);
+    assert_eq!(table.ready[0].slots[table.ready[0].index(0)], Some(id(1)));
+    assert_eq!(table.ready[0].slots[table.ready[0].index(1)], Some(id(3)));
+    assert_eq!(table.ready[1].slots[table.ready[1].index(0)], Some(id(2)));
+}
+
+#[test]
 fn pending_child_reserves_slot_and_rejects_separate_parent_disposition_until_cancel() {
     let mut table = Owners::<4, 1, 2>::new().unwrap();
     table.register(id(1), 1, 0).unwrap();

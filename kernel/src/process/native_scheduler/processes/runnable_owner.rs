@@ -10,7 +10,7 @@ use crate::{
     arch::irq_lock::IrqLock,
     process::scheduler::{
         ThreadId,
-        ownership::{ChildGrant, Cpu, Disposition, Error, Owners, Run, Wake},
+        ownership::{ChildGrant, Cpu, Disposition, Error, Owners, Run, Wake, WakeClaim},
     },
 };
 
@@ -63,6 +63,18 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
 
     pub(super) fn wake(&self, cpu: Cpu, grant: &Wake) -> Result<(), Error> {
         self.transact(|owners| owners.wake(cpu, grant))
+    }
+
+    pub(super) fn reserve_wake(&self, cpu: Cpu, grant: &Wake) -> Result<WakeClaim, Error> {
+        self.transact(|owners| owners.reserve_wake(cpu, grant))
+    }
+
+    pub(super) fn cancel_wake(&self, cpu: Cpu, claim: WakeClaim) -> Result<(), Error> {
+        self.transact(|owners| owners.cancel_wake(cpu, claim))
+    }
+
+    pub(super) fn commit_wake(&self, cpu: Cpu, claim: WakeClaim) -> Result<(), Error> {
+        self.transact(|owners| owners.commit_wake(cpu, claim))
     }
 
     pub(super) fn validate_return_with_wake(
@@ -149,7 +161,15 @@ mod tests {
                 assert_eq!(owner.dispatch(0), Err(Error::ActiveGrant));
                 let grant = owner.park(0, &run).unwrap();
                 owner.validate_wake(0, &grant).unwrap();
+                let claim = owner.reserve_wake(0, &grant).unwrap();
                 assert!(test_interrupts_enabled());
+                assert!(owner.owners.try_lock().is_some());
+                owner.cancel_wake(0, claim).unwrap();
+                let claim = owner.reserve_wake(0, &grant).unwrap();
+                owner.commit_wake(0, claim).unwrap();
+                assert!(test_interrupts_enabled());
+                let run = owner.dispatch(0).unwrap().unwrap();
+                let grant = owner.park(0, &run).unwrap();
                 owner.wake(0, &grant).unwrap();
             });
             attempted.wait();
