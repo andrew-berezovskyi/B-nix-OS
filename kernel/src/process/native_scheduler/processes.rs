@@ -272,6 +272,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         Ok(id)
     }
 
+    #[cfg(feature = "vm-test")]
     fn register_ready(&mut self, id: Pid) {
         assert_eq!(
             self.owners
@@ -496,12 +497,26 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     None => super::super::NOT_IMPLEMENTED,
                 };
                 self.set_parked_result(id, result);
-                self.finish(&run, Disposition::Ready);
-                // Resume the caller before the newly admitted child. A
-                // subsequent wait can park while the child uses native calls.
+                // Resume the caller before the newly admitted child. The
+                // ordinary scheduler publishes both entries in one owner
+                // transaction, after the exact child's root is registered.
                 if result > 0 {
                     let child = Pid::new(result as u64).unwrap();
-                    self.register_ready(child);
+                    #[cfg(feature = "vm-test")]
+                    {
+                        self.finish(&run, Disposition::Ready);
+                        self.register_ready(child);
+                    }
+                    #[cfg(not(feature = "vm-test"))]
+                    {
+                        let child_index = self.index(child).expect("admitted native child");
+                        self.verify_live_root(child_index);
+                        self.owners
+                            .publish_child_after_return(BSP_QUEUE, &run, child, BSP_AFFINITY)
+                            .expect("preflighted native child publication");
+                    }
+                } else {
+                    self.finish(&run, Disposition::Ready);
                 }
                 Ok(Event::SpawnReturned(id, result))
             }
