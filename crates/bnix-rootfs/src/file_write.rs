@@ -513,6 +513,8 @@ fn write_stream<D: WritableBlockDevice, S: Source>(
     )
 }
 
+type WorkspaceResult<E, S> = Option<Result<Outcome, StreamError<E, S>>>;
+
 /// Use the provider's preallocated planner arrays only during preflight.
 /// Restoring them precedes every source callback, stage write and barrier.
 /// The mounted owner handles an unavailable loan as a terminal state.
@@ -524,7 +526,7 @@ pub(crate) fn write_at_streaming_range_with_workspace<D: PlannerWorkspace, S: So
     sectors: StreamSectors<'_>,
     inventory_budget: u32,
     max_blocks_per_transfer: NonZeroU32,
-) -> Option<Result<Outcome, StreamError<D::Error, S::Error>>> {
+) -> WorkspaceResult<D::Error, S::Error> {
     let request = target.request;
     let preparation = device.with_planner(|mut reader, planner| {
         prepare(
