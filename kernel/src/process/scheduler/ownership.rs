@@ -4,8 +4,9 @@
 //! queue and migration reservation. No thread references leave the table.
 //! A grant moves only a ready thread, after removing it from dispatch.
 //! Running contexts must return to their owner before any migration.
-//! Ready entries, active Runs and source rollback reservations together
-//! occupy at most Q slots per CPU. Blocking releases the active slot.
+//! Ready entries, active Runs, pending child admissions and source rollback
+//! reservations together occupy at most Q slots per CPU. Pending admissions
+//! reserve future stamp capacity without assigning FIFO order early.
 //! Logical draining closes admission before withdrawing an empty owner.
 
 use super::{ReadyQueue, ThreadId};
@@ -60,6 +61,12 @@ enum State {
         cpu: Cpu,
         generation: u64,
     },
+    #[cfg(any(not(feature = "vm-test"), test))]
+    PendingChild {
+        cpu: Cpu,
+        parent: ThreadId,
+        parent_generation: u64,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -96,6 +103,18 @@ impl Run {
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
+}
+
+/// A provisional child occupies canonical runnable capacity without being
+/// dispatchable. The exact parent Run owns one consuming grant.
+#[cfg(any(not(feature = "vm-test"), test))]
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ChildGrant {
+    child: ThreadId,
+    parent: ThreadId,
+    cpu: Cpu,
+    parent_generation: u64,
 }
 
 /// Exact lifetime of one suspended running context. Copies may be retained
@@ -177,31 +196,102 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         affinity: u64,
     ) -> Result<(), Error> {
         self.running_index(cpu, run)?;
+        self.require_no_pending_child(run)?;
         self.registration_slot(child, affinity, cpu)?;
-        self.generation
-            .checked_add(2)
-            .ok_or(Error::GenerationExhausted)?;
-        Ok(())
+        self.require_stamps(2)
     }
 
-    /// Publish the running parent and its admitted child together, preserving
-    /// the existing FIFO and parent-first order. All fallible checks precede
-    /// mutation under the same exclusive canonical owner.
+    /// Reserve capacity before publishing a process identity. The child is
+    /// neither queued nor runnable. Its two future stamps remain available
+    /// until the exact parent-first publication or explicit cancellation.
     #[cfg(any(not(feature = "vm-test"), test))]
-    pub(crate) fn publish_child_after_return(
+    pub(crate) fn reserve_child_after_return(
         &mut self,
         cpu: Cpu,
         run: &Run,
         child: ThreadId,
         affinity: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<ChildGrant, Error> {
         self.validate_child_after_return(cpu, run, child, affinity)?;
-        // The active parent's slot converts to ready; the preflight checked
-        // room for the additional child, eligibility and both stamps.
-        self.finish(cpu, run, Disposition::Ready)
-            .expect("preflighted parent ready return");
-        self.register(child, affinity, cpu)
-            .expect("preflighted child ready publication");
+        let index = self.registration_slot(child, affinity, cpu)?;
+        self.entries[index] = Some(Thread {
+            id: child,
+            affinity,
+            state: State::PendingChild {
+                cpu,
+                parent: run.id,
+                parent_generation: run.generation,
+            },
+        });
+        Ok(ChildGrant {
+            child,
+            parent: run.id,
+            cpu,
+            parent_generation: run.generation,
+        })
+    }
+
+    #[cfg(any(not(feature = "vm-test"), test))]
+    fn child_grant_indices(
+        &self,
+        cpu: Cpu,
+        run: &Run,
+        grant: &ChildGrant,
+    ) -> Result<(usize, usize), Error> {
+        let parent_index = self.running_index(cpu, run)?;
+        if grant.cpu != cpu {
+            return Err(Error::NotOwner);
+        }
+        if grant.parent != run.id || grant.parent_generation != run.generation {
+            return Err(Error::StaleGrant);
+        }
+        let child_index = self.find(grant.child)?;
+        if self.entry(child_index).state
+            != (State::PendingChild {
+                cpu,
+                parent: run.id,
+                parent_generation: run.generation,
+            })
+        {
+            return Err(Error::StaleGrant);
+        }
+        Ok((parent_index, child_index))
+    }
+
+    /// Cancel the exact unpublished child without assigning either stamp or
+    /// changing the active parent, so its ordinary failure return may proceed.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn cancel_child(
+        &mut self,
+        cpu: Cpu,
+        run: &Run,
+        grant: ChildGrant,
+    ) -> Result<(), Error> {
+        let (_, child_index) = self.child_grant_indices(cpu, run, &grant)?;
+        self.entries[child_index] = None;
+        Ok(())
+    }
+
+    /// Consume the exact granted child and active parent after actual Live
+    /// publication. Both already own queue capacity, and two stamps were
+    /// reserved. A draining CPU can resolve its previously granted work.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn commit_child_after_return(
+        &mut self,
+        cpu: Cpu,
+        run: &Run,
+        grant: ChildGrant,
+    ) -> Result<(), Error> {
+        let (parent_index, child_index) = self.child_grant_indices(cpu, run, &grant)?;
+        self.require_stamps(0)?;
+        let order = self
+            .generation
+            .checked_add(2)
+            .ok_or(Error::GenerationExhausted)?;
+        assert!(self.runnable_load(cpu) <= Q);
+        self.generation = order;
+        self.enqueue_ready(parent_index, cpu, order - 1);
+        self.enqueue_ready(child_index, cpu, order);
         Ok(())
     }
 
@@ -232,7 +322,11 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
             self.entries.iter().flatten().any(
                 |entry| matches!(entry.state, State::Running { cpu: owner, .. } if owner == cpu),
             );
-        self.ready[cpu].len + self.reservations[cpu] + usize::from(active)
+        #[cfg(any(not(feature = "vm-test"), test))]
+        let pending = self.entries.iter().flatten().filter(|entry| matches!(entry.state, State::PendingChild { cpu: owner, .. } if owner == cpu)).count();
+        #[cfg(all(feature = "vm-test", not(test)))]
+        let pending = 0;
+        self.ready[cpu].len + self.reservations[cpu] + usize::from(active) + pending
     }
 
     /// A CPU may hold only one current execution grant. Inspect the same
@@ -274,6 +368,8 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         disposition: Disposition,
     ) -> Result<(), Error> {
         let index = self.running_index(cpu, run)?;
+        #[cfg(any(not(feature = "vm-test"), test))]
+        self.require_no_pending_child(run)?;
         match disposition {
             Disposition::Ready => self.publish_ready(index, cpu),
             Disposition::Retired => {
@@ -287,6 +383,8 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
     /// this block only. Re-dispatch always allocates a newer generation.
     pub(crate) fn park(&mut self, cpu: Cpu, run: &Run) -> Result<Wake, Error> {
         let index = self.running_index(cpu, run)?;
+        #[cfg(any(not(feature = "vm-test"), test))]
+        self.require_no_pending_child(run)?;
         self.set_state(
             index,
             State::Blocked {
@@ -318,6 +416,14 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         Ok(index)
     }
 
+    #[cfg(any(not(feature = "vm-test"), test))]
+    fn require_no_pending_child(&self, run: &Run) -> Result<(), Error> {
+        if self.entries.iter().flatten().any(|entry| matches!(entry.state, State::PendingChild { cpu, parent, parent_generation } if cpu == run.cpu && parent == run.id && parent_generation == run.generation)) {
+            return Err(Error::ActiveGrant);
+        }
+        Ok(())
+    }
+
     /// Validate a running return and its optional same-owner peer wake as
     /// one publication budget, before payload or continuation changes. The
     /// active Run already owns a slot, so only its blocked peer needs room.
@@ -329,14 +435,12 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         peer: Option<&Wake>,
     ) -> Result<(), Error> {
         self.running_index(cpu, run)?;
+        self.require_no_pending_child(run)?;
         if let Some(grant) = peer {
             self.blocked_index(cpu, grant)?;
             self.require_room(cpu)?;
         }
-        self.generation
-            .checked_add(1 + u64::from(peer.is_some()))
-            .ok_or(Error::GenerationExhausted)?;
-        Ok(())
+        self.require_stamps(1 + u64::from(peer.is_some()))
     }
 
     /// Validate the exact pending block before the exclusive scheduler
@@ -344,10 +448,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
     pub(crate) fn validate_wake(&self, cpu: Cpu, grant: &Wake) -> Result<(), Error> {
         self.blocked_index(cpu, grant)?;
         self.require_room(cpu)?;
-        self.generation
-            .checked_add(1)
-            .ok_or(Error::GenerationExhausted)?;
-        Ok(())
+        self.require_stamps(1)
     }
 
     pub(crate) fn wake(&mut self, cpu: Cpu, grant: &Wake) -> Result<(), Error> {
@@ -438,7 +539,8 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
                 .any(|entry| match entry.state {
                     State::Ready { cpu: owner, .. }
                     | State::Running { cpu: owner, .. }
-                    | State::Blocked { cpu: owner, .. } => owner == cpu,
+                    | State::Blocked { cpu: owner, .. }
+                    | State::PendingChild { cpu: owner, .. } => owner == cpu,
                     State::Moving { from, to, .. } => from == cpu || to == cpu,
                 })
         {
@@ -568,19 +670,42 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
             self.require_room(cpu)?;
         }
         let order = self.stamp()?;
+        self.enqueue_ready(index, cpu, order);
+        Ok(())
+    }
+
+    fn enqueue_ready(&mut self, index: usize, cpu: Cpu, order: u64) {
         let id = self.entry(index).id;
         self.ready[cpu]
             .enqueue(id)
             .expect("ownership record reserves one ready position");
         self.set_state(index, State::Ready { cpu, order });
+    }
+
+    /// Reserve capacity, not actual order stamps, for pending children. Other
+    /// publications can advance FIFO order only with unreserved capacity.
+    fn require_stamps(&self, count: u64) -> Result<(), Error> {
+        #[cfg(any(not(feature = "vm-test"), test))]
+        let reserved = self
+            .entries
+            .iter()
+            .flatten()
+            .filter(|entry| matches!(entry.state, State::PendingChild { .. }))
+            .count()
+            .checked_mul(2)
+            .ok_or(Error::GenerationExhausted)? as u64;
+        #[cfg(all(feature = "vm-test", not(test)))]
+        let reserved = 0;
+        self.generation
+            .checked_add(reserved)
+            .and_then(|available| available.checked_add(count))
+            .ok_or(Error::GenerationExhausted)?;
         Ok(())
     }
 
     fn stamp(&mut self) -> Result<u64, Error> {
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .ok_or(Error::GenerationExhausted)?;
+        self.require_stamps(1)?;
+        self.generation += 1;
         Ok(self.generation)
     }
 
