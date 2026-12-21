@@ -61,7 +61,7 @@ pub(in crate::process) use crate::process::ipc_slot::{
     IPC_ACCESS, IPC_BROKEN, IPC_FULL, IPC_SHORT,
 };
 #[cfg(not(feature = "vm-test"))]
-use root_ledger::{Error as ReservationError, Reservation};
+use root_ledger::{Admission, Error as ReservationError, Reservation};
 #[cfg(not(feature = "vm-test"))]
 use root_registry::RootRegistry;
 
@@ -135,18 +135,22 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let identities =
             ProcessTable::new(BOOT_INIT_CREDENTIALS).expect("scheduler capacity includes init");
         #[cfg(not(feature = "vm-test"))]
-        let root_ledger = {
+        let (root_ledger, admission) = {
             let ledger = RootRegistry::new();
-            ledger
-                .register(0, Self::root_reservation(&init))
+            let admission = ledger
+                .begin_admission(0, Self::root_reservation(&init))
                 .expect("initial native root reservation");
-            ledger
+            (ledger, admission)
         };
         live[0] = Some(Live {
             id: INIT,
             task: init,
             files: native_files::Files::new(),
         });
+        #[cfg(not(feature = "vm-test"))]
+        root_ledger
+            .commit_admission(admission)
+            .expect("published initial native root");
         let mut owners = Owners::new().expect("single logical BSP owner");
         assert_eq!(
             owners
@@ -222,24 +226,17 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         task: Task<'kernel>,
         frames: &mut impl FrameAccess,
         credentials: Option<Credentials>,
+        #[cfg(not(feature = "vm-test"))] admission: Admission<RootIdentity>,
     ) -> Result<Pid, LifecycleError> {
         #[cfg(not(feature = "vm-test"))]
-        let (index, reservation) = {
-            let Some(index) = self.live.iter().position(Option::is_none) else {
-                task.retire(frames);
-                return Err(LifecycleError::Full);
-            };
-            let reservation = Self::root_reservation(&task);
-            if let Err(error) = self.root_ledger.validate_admission(index, reservation) {
-                // Only arithmetic refusal proves that the provisional root is
-                // distinct from every published reservation. A conflicting
-                // owner is an invariant failure; do not reclaim its frames.
-                if error == ReservationError::Overflow {
-                    task.retire(frames);
-                }
-                panic!("native root reservation accounting: {error:?}");
-            }
-            (index, reservation)
+        let index = {
+            assert_eq!(admission.reservation(), Self::root_reservation(&task));
+            self.root_ledger
+                .verify_admission(&admission)
+                .expect("exact pending root before native identity publication");
+            let index = admission.slot();
+            assert!(self.live[index].is_none());
+            index
         };
         let admitted = match credentials {
             Some(assigned) => self.identities.spawn_with_credentials(parent, assigned),
@@ -251,7 +248,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 #[cfg(feature = "vm-test")]
                 task.space.destroy(frames);
                 #[cfg(not(feature = "vm-test"))]
-                task.retire(frames);
+                self.abort_admission(admission, task, frames);
                 return Err(error);
             }
         };
@@ -268,8 +265,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         #[cfg(not(feature = "vm-test"))]
         {
             self.root_ledger
-                .register(index, reservation)
-                .expect("preflighted native root reservation");
+                .commit_admission(admission)
+                .expect("published native root reservation");
             self.spawned += 1;
         }
         Ok(id)
@@ -630,17 +627,40 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             Err(elf::LoadError::Memory(Error::OutOfFrames)) => return -12, // ENOMEM
             Err(elf::LoadError::Memory(other)) => panic!("archive spawn memory: {other:?}"),
         };
-        // Allocation publishes no PID. Recheck the exact admission before
-        // publishing the child; any late refusal must retire the loaded root.
+        // Allocation publishes no PID. Claim the exact local resource before
+        // the second admission preflight; late refusal closes its charge only
+        // after the actual provisional Task has been reclaimed.
+        #[cfg(not(feature = "vm-test"))]
+        let admission = {
+            let reservation = Self::root_reservation(&task);
+            let Some(index) = self.live.iter().position(Option::is_none) else {
+                self.root_ledger
+                    .validate_unpublished(reservation)
+                    .expect("distinct provisional root before capacity rollback");
+                task.retire(frames);
+                return -11;
+            };
+            match self.root_ledger.begin_admission(index, reservation) {
+                Ok(admission) => admission,
+                Err(error) => {
+                    // Overflow follows successful exact uniqueness checks. A
+                    // conflicting owner remains a fail-closed invariant error.
+                    if error == ReservationError::Overflow {
+                        task.retire(frames);
+                    }
+                    panic!("native root reservation accounting: {error:?}");
+                }
+            }
+        };
         #[cfg(not(feature = "vm-test"))]
         match self.preflight_child(run) {
             Ok(child) if child == predicted => {}
             Ok(_) => {
-                task.retire(frames);
+                self.abort_admission(admission, task, frames);
                 panic!("native child identity changed during exclusive admission");
             }
             Err(error) => {
-                task.retire(frames);
+                self.abort_admission(admission, task, frames);
                 return error.result();
             }
         }
@@ -650,7 +670,14 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let credentials = Some(BOOT_SHELL_CREDENTIALS);
         #[cfg(feature = "vm-test")]
         let credentials = None;
-        match self.register(parent, task, frames, credentials) {
+        match self.register(
+            parent,
+            task,
+            frames,
+            credentials,
+            #[cfg(not(feature = "vm-test"))]
+            admission,
+        ) {
             Ok(pid) => {
                 #[cfg(not(feature = "vm-test"))]
                 assert_eq!(pid, predicted, "preflighted native child identity");
@@ -726,6 +753,24 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             .unwrap()
             .task
             .set_syscall_result(result);
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    fn abort_admission(
+        &self,
+        admission: Admission<RootIdentity>,
+        task: Task<'kernel>,
+        frames: &mut impl FrameAccess,
+    ) {
+        let reservation = Self::root_reservation(&task);
+        assert_eq!(admission.reservation(), reservation);
+        self.root_ledger
+            .verify_admission(&admission)
+            .expect("exact pending native root");
+        assert_eq!(task.retire(frames), reservation.frames);
+        self.root_ledger
+            .abort_admission(admission)
+            .expect("reclaimed exact provisional root reservation");
     }
 
     #[cfg(not(feature = "vm-test"))]
