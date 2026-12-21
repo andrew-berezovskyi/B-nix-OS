@@ -1,0 +1,218 @@
+//! IRQ-serialized transactions over the sole canonical runnable owner.
+//!
+//! Every guard protects one bounded queue/table operation. Only value results
+//! and existing typed grants leave the lock. The ordinary scheduler retains
+//! verified BSP execution, process lifecycle, wait membership and root
+//! authority. No Task, mapping, frame, external service or callback operation
+//! may run while this leaf guard is held.
+
+use crate::{
+    arch::irq_lock::IrqLock,
+    process::scheduler::{
+        ThreadId,
+        ownership::{ChildGrant, Cpu, Disposition, Error, Owners, Run, Wake},
+    },
+};
+
+pub(super) struct RunnableOwner<const N: usize, const C: usize, const Q: usize> {
+    owners: IrqLock<Owners<N, C, Q>>,
+}
+
+impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
+    pub(super) fn new() -> Result<Self, Error> {
+        Ok(Self {
+            owners: IrqLock::new(Owners::new()?),
+        })
+    }
+
+    fn transact<T>(&self, operation: impl FnOnce(&mut Owners<N, C, Q>) -> T) -> T {
+        // All operations below are local bounded bookkeeping. No guard or
+        // reference to the canonical table can leave this private method.
+        loop {
+            if let Some(mut owners) = self.owners.try_lock() {
+                return operation(&mut owners);
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    pub(super) fn register_balanced(&self, id: ThreadId, affinity: u64) -> Result<Cpu, Error> {
+        self.transact(|owners| owners.register_balanced(id, affinity))
+    }
+
+    pub(super) fn dispatch(&self, cpu: Cpu) -> Result<Option<Run>, Error> {
+        self.transact(|owners| owners.dispatch(cpu))
+    }
+
+    pub(super) fn finish(
+        &self,
+        cpu: Cpu,
+        run: &Run,
+        disposition: Disposition,
+    ) -> Result<(), Error> {
+        self.transact(|owners| owners.finish(cpu, run, disposition))
+    }
+
+    pub(super) fn park(&self, cpu: Cpu, run: &Run) -> Result<Wake, Error> {
+        self.transact(|owners| owners.park(cpu, run))
+    }
+
+    pub(super) fn validate_wake(&self, cpu: Cpu, grant: &Wake) -> Result<(), Error> {
+        self.transact(|owners| owners.validate_wake(cpu, grant))
+    }
+
+    pub(super) fn wake(&self, cpu: Cpu, grant: &Wake) -> Result<(), Error> {
+        self.transact(|owners| owners.wake(cpu, grant))
+    }
+
+    pub(super) fn validate_return_with_wake(
+        &self,
+        cpu: Cpu,
+        run: &Run,
+        peer: Option<&Wake>,
+    ) -> Result<(), Error> {
+        self.transact(|owners| owners.validate_return_with_wake(cpu, run, peer))
+    }
+
+    pub(super) fn validate_child_after_return(
+        &self,
+        cpu: Cpu,
+        run: &Run,
+        child: ThreadId,
+        affinity: u64,
+    ) -> Result<(), Error> {
+        self.transact(|owners| owners.validate_child_after_return(cpu, run, child, affinity))
+    }
+
+    pub(super) fn reserve_child_after_return(
+        &self,
+        cpu: Cpu,
+        run: &Run,
+        child: ThreadId,
+        affinity: u64,
+    ) -> Result<ChildGrant, Error> {
+        self.transact(|owners| owners.reserve_child_after_return(cpu, run, child, affinity))
+    }
+
+    pub(super) fn cancel_child(&self, cpu: Cpu, run: &Run, grant: ChildGrant) -> Result<(), Error> {
+        self.transact(|owners| owners.cancel_child(cpu, run, grant))
+    }
+
+    pub(super) fn commit_child_after_return(
+        &self,
+        cpu: Cpu,
+        run: &Run,
+        grant: ChildGrant,
+    ) -> Result<(), Error> {
+        self.transact(|owners| owners.commit_child_after_return(cpu, run, grant))
+    }
+
+    pub(super) fn is_empty(&self, cpu: Cpu) -> Result<bool, Error> {
+        self.transact(|owners| owners.is_empty(cpu))
+    }
+
+    pub(super) fn revoke_inactive(&self, cpu: Cpu) -> Result<(), Error> {
+        self.transact(|owners| owners.revoke_inactive(cpu))
+    }
+
+    pub(super) fn is_drained(&self) -> bool {
+        self.transact(|owners| owners.is_drained())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::irq_lock::test_interrupts_enabled;
+    use std::sync::Barrier;
+
+    fn id(raw: u64) -> ThreadId {
+        ThreadId::new(raw).unwrap()
+    }
+
+    #[test]
+    fn contending_handles_restore_local_if_and_one_dispatch_grant() {
+        let owner = RunnableOwner::<2, 1, 2>::new().unwrap();
+        assert_eq!(owner.register_balanced(id(1), 1), Ok(0));
+        let held = owner.owners.try_lock().unwrap();
+        let attempted = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(|| {
+                assert!(test_interrupts_enabled());
+                assert!(owner.owners.try_lock().is_none());
+                assert!(test_interrupts_enabled());
+                attempted.wait();
+                let run = owner.dispatch(0).unwrap().unwrap();
+                assert_eq!(run.thread(), id(1));
+                assert!(test_interrupts_enabled());
+                assert!(owner.owners.try_lock().is_some());
+                assert_eq!(owner.dispatch(0), Err(Error::ActiveGrant));
+                let grant = owner.park(0, &run).unwrap();
+                owner.validate_wake(0, &grant).unwrap();
+                assert!(test_interrupts_enabled());
+                owner.wake(0, &grant).unwrap();
+            });
+            attempted.wait();
+            assert!(!test_interrupts_enabled());
+            drop(held);
+            assert!(test_interrupts_enabled());
+            peer.join().unwrap();
+        });
+        let run = owner.dispatch(0).unwrap().unwrap();
+        owner.finish(0, &run, Disposition::Retired).unwrap();
+        assert!(owner.is_empty(0).unwrap());
+        owner.revoke_inactive(0).unwrap();
+        assert!(owner.is_drained());
+        assert!(test_interrupts_enabled());
+    }
+
+    #[test]
+    fn separate_handles_reserve_and_resolve_child_grants_with_independent_bookkeeping() {
+        let owner = RunnableOwner::<4, 2, 2>::new().unwrap();
+        assert_eq!(owner.register_balanced(id(1), 1), Ok(0));
+        assert_eq!(owner.register_balanced(id(2), 2), Ok(1));
+        let phase = Barrier::new(2);
+        std::thread::scope(|scope| {
+            for cpu in 0..2 {
+                let owner = &owner;
+                let phase = &phase;
+                scope.spawn(move || {
+                    let parent = owner.dispatch(cpu).unwrap().unwrap();
+                    assert_eq!(parent.thread(), id(cpu as u64 + 1));
+                    let child = id(cpu as u64 + 3);
+                    let affinity = 1 << cpu;
+                    owner
+                        .validate_child_after_return(cpu, &parent, child, affinity)
+                        .unwrap();
+                    let grant = owner
+                        .reserve_child_after_return(cpu, &parent, child, affinity)
+                        .unwrap();
+                    assert!(test_interrupts_enabled());
+                    phase.wait();
+                    assert_eq!(
+                        owner.finish(cpu, &parent, Disposition::Ready),
+                        Err(Error::ActiveGrant)
+                    );
+                    if cpu == 0 {
+                        owner
+                            .commit_child_after_return(cpu, &parent, grant)
+                            .unwrap();
+                        for expected in [parent.thread(), child] {
+                            let run = owner.dispatch(cpu).unwrap().unwrap();
+                            assert_eq!(run.thread(), expected);
+                            owner.finish(cpu, &run, Disposition::Retired).unwrap();
+                        }
+                    } else {
+                        owner.cancel_child(cpu, &parent, grant).unwrap();
+                        owner.validate_return_with_wake(cpu, &parent, None).unwrap();
+                        owner.finish(cpu, &parent, Disposition::Retired).unwrap();
+                    }
+                    assert!(test_interrupts_enabled());
+                    assert!(owner.is_empty(cpu).unwrap());
+                    phase.wait();
+                });
+            }
+        });
+        assert!(owner.is_drained());
+    }
+}
