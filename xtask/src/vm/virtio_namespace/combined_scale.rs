@@ -364,7 +364,7 @@ fn verify_pair(path: &Path, current: ExpectedTree, peer: ExpectedTree) {
         );
     }
 }
-fn logical_crc(path: &Path, patched: bool) -> u32 {
+fn logical_crc(path: &Path, patched: bool, created: bool) -> u32 {
     let mut disk = open_media(path, false);
     let mut root = [0; WIDTH];
     let mut reader = Reader::open(&mut disk, guid(TAG, 3), &mut root).unwrap();
@@ -448,7 +448,7 @@ fn logical_crc(path: &Path, patched: bool) -> u32 {
                 data_transfer: transfer,
             },
         );
-        if name == "zzzz" && !patched {
+        if name == "zzzz" && !created {
             assert!(matches!(
                 result,
                 Err(bnix_rootfs::volume_read::Error::Missing)
@@ -561,7 +561,7 @@ fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
             claims: 1021,
         },
     );
-    assert_eq!(logical_crc(&path, false), INITIAL_CRC);
+    assert_eq!(logical_crc(&path, false, false), INITIAL_CRC);
     let initial = full_compare(&path, &image);
     assert_eq!(initial, INITIAL_SHA256);
     publish_expected(
@@ -586,6 +586,7 @@ fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
             claims: 1021,
         },
     );
+    assert_eq!(logical_crc(&path, true, false), PUBLISHED_CRC);
     let patched = full_compare(&path, &image);
     assert_eq!(patched, PATCHED_SHA256);
     publish_expected(
@@ -610,7 +611,7 @@ fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
             claims: 1023,
         },
     );
-    assert_eq!(logical_crc(&path, true), PUBLISHED_CRC);
+    assert_eq!(logical_crc(&path, true, true), PUBLISHED_CRC);
     let created = full_compare(&path, &image);
     assert_eq!(created, CREATED_SHA256);
     println!("initial={initial} patched={patched} created={created}");
