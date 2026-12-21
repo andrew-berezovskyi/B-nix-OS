@@ -449,3 +449,90 @@ fn large_fixed_range_oracle_and_portable_publication_match_exact_bytes() {
         "initial={initial_hash} final={final_hash} original_crc={original_crc:08x} patched_crc={patched_crc:08x}"
     );
 }
+
+// Exercise the same exclusive regular-file fixture boundary used by the VM
+// runner, without enrolling a kernel storage profile or attaching a device.
+fn create_large_fixed_range_disk(
+    output: &Path,
+    initial_only: bool,
+) -> Result<crate::vm::virtio_write::Disk> {
+    let original = image();
+    let mut committed = original.clone();
+    if !initial_only {
+        expected_publication(&mut committed);
+    }
+    crate::vm::virtio_write::Disk::create_with_geometry(output, &original, committed, BLOCKS)
+}
+
+#[test]
+fn large_fixed_range_disposable_media_uses_pinned_whole_image_oracles() {
+    use std::{
+        fs,
+        io::{Seek, SeekFrom, Write},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let output = std::env::temp_dir().join(format!(
+        "bnix-large-fixed-range-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir(&output).unwrap();
+    println!("disposable fixture directory={}", output.display());
+    let writable = create_large_fixed_range_disk(&output, false).unwrap();
+    let metadata = fs::symlink_metadata(writable.path()).unwrap();
+    assert!(metadata.file_type().is_file());
+    assert_eq!(metadata.len(), (BLOCKS * WIDTH) as u64);
+    let mut expected = fs::read(writable.path()).unwrap();
+    assert_eq!(sha256(&expected), INITIAL_SHA256);
+    assert!(writable.verify_committed().is_err());
+    expected_publication(&mut expected);
+    assert_eq!(sha256(&expected), PUBLISHED_SHA256);
+
+    // Publish only independently encoded fixture bytes using the same order
+    // as the eventual guest workload, then close and independently reopen.
+    // This models host file publication, not a native VirtIO execution.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(writable.path())
+        .unwrap();
+    let mut write = |file: &mut fs::File, relative_lba| {
+        file.seek(SeekFrom::Start((64 + relative_lba) * WIDTH as u64))
+            .unwrap();
+        file.write_all(sector(&mut expected, relative_lba)).unwrap();
+    };
+    for lba in 15..=18 {
+        write(&mut file, lba);
+    }
+    file.sync_all().unwrap();
+    write(&mut file, 0);
+    file.sync_all().unwrap();
+    drop(file);
+    writable.verify_committed().unwrap();
+    assert_eq!(
+        sha256(&fs::read(writable.path()).unwrap()),
+        PUBLISHED_SHA256
+    );
+    drop(expected);
+
+    let initial_only = create_large_fixed_range_disk(&output, true).unwrap();
+    assert_ne!(initial_only.path(), writable.path());
+    let metadata = fs::symlink_metadata(initial_only.path()).unwrap();
+    assert!(metadata.file_type().is_file());
+    assert_eq!(metadata.len(), (BLOCKS * WIDTH) as u64);
+    initial_only.verify_committed().unwrap();
+    assert_eq!(
+        sha256(&fs::read(initial_only.path()).unwrap()),
+        INITIAL_SHA256
+    );
+
+    // Remove only the two files and directories created exclusively above.
+    // A failed assertion retains the disposable directory for diagnosis.
+    for disk in [writable, initial_only] {
+        fs::remove_file(disk.path()).unwrap();
+        fs::remove_dir(disk.path().parent().unwrap()).unwrap();
+    }
+    fs::remove_dir(output).unwrap();
+}

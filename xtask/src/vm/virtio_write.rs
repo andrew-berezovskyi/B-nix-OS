@@ -12,6 +12,7 @@ use super::{Result, pci_hotplug};
 
 const SECTOR: usize = 512;
 const DISK_SECTORS: usize = 4096;
+const LARGE_FIXED_RANGE_SECTORS: usize = 73_728;
 const DATA_LBA: usize = 7;
 
 pub(super) struct Disk {
@@ -44,7 +45,7 @@ impl Disk {
         committed: Vec<u8>,
         sectors: usize,
     ) -> Result<Self> {
-        if !matches!(sectors, DISK_SECTORS | 143_360)
+        if !matches!(sectors, DISK_SECTORS | LARGE_FIXED_RANGE_SECTORS | 143_360)
             || sectors.checked_mul(SECTOR) != Some(original.len())
             || original.len() != committed.len()
         {
