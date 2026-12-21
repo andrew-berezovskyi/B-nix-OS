@@ -594,5 +594,4 @@ fn directory_oracle_matches_independent_exact_image_hashes() {
     }
 }
 
-#[cfg(test)]
-mod large_fixed_range;
+pub(crate) mod large_fixed_range;

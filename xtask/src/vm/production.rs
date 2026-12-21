@@ -11,7 +11,9 @@ use super::{
 };
 
 mod native_full_volume;
+mod native_large_fixed_range;
 pub(crate) use native_full_volume::storage_full_volume;
+pub(crate) use native_large_fixed_range::storage_nested_large_fixed_range_service;
 mod native_sleep;
 pub(crate) use native_sleep::native_sleep;
 mod native_sleep_cancel;
@@ -1120,7 +1122,7 @@ fn stock_shell_refusal() -> Result {
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();
     const UNKNOWN: &str = "shell: unknown command";
-    const INPUT: [(&str, &[u8]); 38] = [
+    const INPUT: [(&str, &[u8]); 40] = [
         COMMANDS[0],
         COMMANDS[1],
         COMMANDS[2],
@@ -1149,6 +1151,8 @@ fn stock_shell_refusal() -> Result {
         (UNKNOWN, b"rw-nested-create-refused\r"),
         (UNKNOWN, b"rw-nested-fixed-range\r"),
         (UNKNOWN, b"rw-nested-fixed-range-refused\r"),
+        (UNKNOWN, b"rw-nested-large-fixed-range\r"),
+        (UNKNOWN, b"ro-nested-large-fixed-range\r"),
         (UNKNOWN, b"rw-nested-general\r"),
         (UNKNOWN, b"rw-nested-general-refused\r"),
         (UNKNOWN, b"inventory-ro\r"),
@@ -1202,6 +1206,10 @@ fn stock_shell_refusal() -> Result {
                     || log.contains("storage-rw-nested-create-refused-ok")
                     || log.contains("storage-rw-nested-fixed-range-ok")
                     || log.contains("storage-rw-nested-fixed-range-refused-ok")
+                    || log.contains("storage-rw-nested-large-fixed-range-ok")
+                    || log.contains("storage-ro-nested-large-fixed-range-ok")
+                    || log.contains("storage-large-read-progress")
+                    || log.contains("storage-large-read-verified")
                     || log.contains("storage-rw-nested-general-ok")
                     || log.contains("storage-rw-nested-general-refused-ok")
                     || log.contains("storage-inventory-ro-ok")
