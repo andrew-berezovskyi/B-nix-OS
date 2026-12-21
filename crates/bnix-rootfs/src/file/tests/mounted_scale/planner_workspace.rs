@@ -129,19 +129,16 @@ fn planner_workspace_regular_file_patch_at_32_mib_and_1015_entries_reopens() {
     let mut lookup = Lookup::new();
     let published;
     {
-        // Existing mount API still needs transient external admission scratch.
-        // This test frees those arrays before the actual mounted write.
-        let mut owner = WritableMount::<_, 3, 2>::mount(
+        // Mount admission and fixed-range planning share the same bounded
+        // owned arrays; only fixed sectors remain external to the provider.
+        let mut owner = WritableMount::<_, 3, 2>::mount_with_workspace(
             &mut disk,
             VOLUME,
-            &mut [0; WIDTH],
-            inventory::Scratch {
-                nodes: &mut vec![inventory::Node::default(); FILES],
-                jobs: &mut [inventory::DirectoryJob::default(); 1],
-                claims: &mut vec![EMPTY; 1024],
+            crate::writable_mount::MountSectors {
                 root: &mut [0; WIDTH],
-                leaf: &mut [0; WIDTH],
-                inode: &mut [0; WIDTH],
+                inventory_root: &mut [0; WIDTH],
+                inventory_leaf: &mut [0; WIDTH],
+                inventory_inode: &mut [0; WIDTH],
             },
             BUDGET,
         )
@@ -203,7 +200,7 @@ fn planner_workspace_regular_file_patch_at_32_mib_and_1015_entries_reopens() {
         assert!(!evidence.recovery_required);
         published = evidence.last_verified_checkpoint;
     }
-    assert_eq!((disk.loans, disk.scans), (1, 1));
+    assert_eq!((disk.loans, disk.scans), (2, 1));
     assert_eq!(disk.workspace.as_ref().unwrap().addresses(), addresses);
     assert_eq!(
         verify_publication(

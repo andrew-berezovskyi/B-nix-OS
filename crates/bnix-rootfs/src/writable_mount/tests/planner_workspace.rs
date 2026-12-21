@@ -51,6 +51,8 @@ struct LoanDisk {
     loan_active: bool,
     unavailable: bool,
     fail_loan_read: bool,
+    loan_geometry: Option<Geometry>,
+    restored_geometry: Option<(usize, Geometry)>,
     loans: usize,
     restored: usize,
     scans: usize,
@@ -66,6 +68,8 @@ impl LoanDisk {
             loan_active: false,
             unavailable: false,
             fail_loan_read: false,
+            loan_geometry: None,
+            restored_geometry: None,
             loans: 0,
             restored: 0,
             scans: 0,
@@ -84,7 +88,15 @@ impl BlockDevice for LoanDisk {
     type Error = &'static str;
 
     fn geometry(&self) -> Geometry {
-        self.inner.geometry()
+        if self.loan_active {
+            self.loan_geometry.unwrap_or_else(|| self.inner.geometry())
+        } else if let Some((after, geometry)) = self.restored_geometry
+            && self.restored >= after
+        {
+            geometry
+        } else {
+            self.inner.geometry()
+        }
     }
 
     fn read_blocks(&mut self, range: Range<u64>, output: &mut [u8]) -> Result<usize, Self::Error> {
@@ -470,4 +482,126 @@ fn planner_workspace_preflight_refusals_restore_before_return_and_no_loan_poison
         owner.remove(id(2)).unwrap();
         assert!(owner.finish_release().unwrap().recovery_required);
     }
+}
+
+fn mount_explicit(
+    disk: &mut LoanDisk,
+    volume: [u8; 16],
+    budget: u32,
+) -> Result<WritableMount<'_, LoanDisk, 3, 2>, Error<&'static str>> {
+    WritableMount::mount(
+        disk,
+        volume,
+        &mut [0; WIDTH],
+        inventory::Scratch {
+            nodes: &mut [inventory::Node::default(); 8],
+            jobs: &mut [inventory::DirectoryJob::default(); 2],
+            claims: &mut [EMPTY; 24],
+            root: &mut [0; WIDTH],
+            leaf: &mut [0; WIDTH],
+            inode: &mut [0; WIDTH],
+        },
+        budget,
+    )
+}
+
+fn mount_loaned(
+    disk: &mut LoanDisk,
+    volume: [u8; 16],
+    budget: u32,
+) -> Result<WritableMount<'_, LoanDisk, 3, 2>, Error<&'static str>> {
+    WritableMount::mount_with_workspace(
+        disk,
+        volume,
+        MountSectors {
+            root: &mut [0; WIDTH],
+            inventory_root: &mut [0; WIDTH],
+            inventory_leaf: &mut [0; WIDTH],
+            inventory_inode: &mut [0; WIDTH],
+        },
+        budget,
+    )
+}
+
+fn release_empty(mut owner: WritableMount<'_, LoanDisk, 3, 2>) -> ReleaseEvidence {
+    assert_eq!(owner.ownership(), OwnershipSummary::default());
+    assert!(!owner.requires_recovery());
+    owner.finish_release().unwrap()
+}
+
+#[test]
+fn planner_workspace_mount_matches_explicit_admission_and_restores_on_errors() {
+    // The exact old mount result and read count are the independent control
+    // for ordinary validated media and failures at each admission phase.
+    for case in 0..6 {
+        let mut explicit = LoanDisk::new();
+        let mut loaned = LoanDisk::new();
+        let addresses = loaned.workspace.as_ref().unwrap().addresses();
+        let (volume, budget) = match case {
+            1 => ([0x12; 16], 8),
+            2 => (VOLUME, 1),
+            _ => (VOLUME, 8),
+        };
+        match case {
+            3 => {
+                explicit.inner.read_fault = Some((0, false));
+                loaned.inner.read_fault = explicit.inner.read_fault;
+            }
+            4 => {
+                explicit.inner.read_fault = Some((4, false));
+                loaned.inner.read_fault = explicit.inner.read_fault;
+            }
+            5 => {
+                explicit.inner.read_fault = Some((4, true));
+                loaned.inner.read_fault = explicit.inner.read_fault;
+            }
+            _ => {}
+        }
+        let original = loaned.inner.sectors;
+        let old = mount_explicit(&mut explicit, volume, budget).map(release_empty);
+        let new = mount_loaned(&mut loaned, volume, budget).map(release_empty);
+        assert_eq!(new, old, "admission case {case}");
+        assert_eq!(new.is_ok(), case == 0);
+        assert_eq!(loaned.inner.reads, explicit.inner.reads);
+        assert_eq!((loaned.loans, loaned.restored), (1, 1));
+        loaned.check_returned();
+        assert_eq!(loaned.workspace.as_ref().unwrap().addresses(), addresses);
+        assert_eq!(loaned.inner.sectors, original);
+        assert!(loaned.events.is_empty());
+        assert!(explicit.events.is_empty());
+    }
+}
+
+#[test]
+fn planner_workspace_mount_unavailable_or_geometry_mismatch_creates_no_owner() {
+    let mut disk = LoanDisk::new();
+    let original = disk.inner.sectors;
+    let addresses = disk.workspace.as_ref().unwrap().addresses();
+    let changed = Geometry::new(WIDTH as u32, 39).unwrap();
+
+    disk.unavailable = true;
+    assert!(matches!(
+        mount_loaned(&mut disk, VOLUME, 8),
+        Err(Error::RecoveryRequired)
+    ));
+    assert_eq!((disk.loans, disk.restored, disk.inner.reads), (0, 0, 0));
+    disk.unavailable = false;
+    disk.loan_geometry = Some(changed);
+    assert!(matches!(
+        mount_loaned(&mut disk, VOLUME, 8),
+        Err(Error::Mount(MountError::SnapshotChanged))
+    ));
+    assert_eq!((disk.loans, disk.restored, disk.inner.reads), (1, 1, 0));
+    disk.loan_geometry = None;
+    disk.restored_geometry = Some((disk.restored + 1, changed));
+    assert!(matches!(
+        mount_loaned(&mut disk, VOLUME, 8),
+        Err(Error::Mount(MountError::SnapshotChanged))
+    ));
+    assert_eq!((disk.loans, disk.restored), (2, 2));
+    assert!(disk.inner.reads > 0);
+    disk.check_returned();
+    assert_eq!(disk.workspace.as_ref().unwrap().addresses(), addresses);
+    assert!(disk.events.is_empty());
+    assert_eq!(disk.inner.sectors, original);
 }
