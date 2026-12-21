@@ -28,7 +28,8 @@ pub(super) const USER_END: u64 = 0x0000_8000_0000_0000;
 const USER_SLOTS: usize = ENTRIES / 2;
 
 /// Owns the root frame and every present lower-half table and data frame.
-/// The caller must consume it with `destroy` using the BSP's frame allocator.
+/// The caller must consume it using the BSP's frame allocator, either by
+/// `destroy` or by transferring its final root frame to the retirement lease.
 #[must_use]
 pub(crate) struct AddressSpace<'kernel> {
     kernel: &'kernel Tables,
@@ -39,6 +40,44 @@ pub(crate) struct AddressSpace<'kernel> {
     #[cfg(not(feature = "vm-test"))]
     root_lifetime: RootLifetime,
     bsp_only: PhantomData<*mut ()>,
+}
+
+/// The inactive local root has no remaining user mappings. Its last physical
+/// frame is still allocated and cannot be reused until this lease releases it.
+/// The registry may withdraw its closed reservation before the final free.
+#[cfg(not(feature = "vm-test"))]
+#[must_use]
+pub(crate) struct RetainedRoot<'kernel> {
+    kernel: &'kernel Tables,
+    identity: RootIdentity,
+    physical: u64,
+    reclaimed_frames: usize,
+    bsp_only: PhantomData<*mut ()>,
+}
+
+#[cfg(not(feature = "vm-test"))]
+impl RetainedRoot<'_> {
+    pub(crate) fn identity(&self) -> RootIdentity {
+        self.identity
+    }
+
+    pub(crate) fn accounted_frames(&self) -> usize {
+        self.reclaimed_frames
+            .checked_add(1)
+            .expect("retained root frame charge")
+    }
+
+    /// The caller has withdrawn the exact registry reservation. Only this
+    /// consuming frame lease may return the root to physical allocation.
+    pub(crate) fn release(self, frames: &mut impl FrameAccess) -> usize {
+        AddressSpace::require_kernel(self.kernel).expect("release inactive retained root");
+        let mut remaining = 1;
+        AccountedFrames::new(frames, &mut remaining)
+            .free(self.physical)
+            .expect("owned retained process root");
+        assert_eq!(remaining, 0, "retained root frame returned");
+        self.accounted_frames()
+    }
 }
 
 impl<'kernel> AddressSpace<'kernel> {
@@ -342,6 +381,35 @@ impl<'kernel> AddressSpace<'kernel> {
     }
 
     pub(crate) fn destroy(self, frames: &mut impl FrameAccess) {
+        let mut remaining = self.reclaim_lower_frames(frames);
+        AccountedFrames::new(frames, &mut remaining)
+            .free(self.tables.root)
+            .expect("owned process root");
+        assert_eq!(
+            remaining, 0,
+            "destroy returns the complete context frame count"
+        );
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    pub(crate) fn destroy_retaining_root(
+        self,
+        frames: &mut impl FrameAccess,
+    ) -> RetainedRoot<'kernel> {
+        let remaining = self.reclaim_lower_frames(frames);
+        RetainedRoot {
+            kernel: self.kernel,
+            identity: self.identity(),
+            physical: self.tables.root,
+            reclaimed_frames: self
+                .owned_frames
+                .checked_sub(remaining)
+                .expect("counted lower frame reclamation"),
+            bsp_only: PhantomData,
+        }
+    }
+
+    fn reclaim_lower_frames(&self, frames: &mut impl FrameAccess) -> usize {
         self.require_inactive()
             .expect("destroy inactive process root");
         #[cfg(not(feature = "vm-test"))]
@@ -362,11 +430,8 @@ impl<'kernel> AddressSpace<'kernel> {
                 );
             }
         }
-        frames.free(self.tables.root).expect("owned process root");
-        assert_eq!(
-            remaining, 0,
-            "destroy returns the complete context frame count"
-        );
+        assert_eq!(remaining, 1, "lower reclaim retains only the root frame");
+        remaining
     }
 
     fn reclaim(&self, table: u64, level: usize, frames: &mut impl FrameAccess) {

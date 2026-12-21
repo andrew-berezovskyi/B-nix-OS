@@ -13,7 +13,7 @@ use crate::{
 use super::run_scheduled;
 use super::{Outcome, Slice, run_scheduled_with_console};
 #[cfg(not(feature = "vm-test"))]
-use crate::memory::paging::space::RootIdentity;
+use crate::memory::paging::space::{RetainedRoot, RootIdentity};
 
 #[cfg(not(feature = "vm-test"))]
 struct BoundContinuation {
@@ -102,7 +102,7 @@ impl<'kernel> Task<'kernel> {
     }
 
     #[cfg(not(feature = "vm-test"))]
-    pub(super) fn retire(self, frames: &mut impl FrameAccess) -> usize {
+    fn retirement_count(&self) -> usize {
         self.verify_continuation_root()
             .expect("retire exact native root lifetime");
         let count = self.admitted_frames();
@@ -111,8 +111,24 @@ impl<'kernel> Task<'kernel> {
             count,
             "static native frame reservation changed"
         );
+        count
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    pub(super) fn retire(self, frames: &mut impl FrameAccess) -> usize {
+        let count = self.retirement_count();
         self.space.destroy(frames);
         count
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    fn retire_retaining_root(self, frames: &mut impl FrameAccess) -> RetainedRoot<'kernel> {
+        let count = self.retirement_count();
+        let identity = self.continuation.root;
+        let retained = self.space.destroy_retaining_root(frames);
+        assert_eq!(retained.identity(), identity);
+        assert_eq!(retained.accounted_frames(), count);
+        retained
     }
 
     /// The current boot owner has one runnable task. Switch through real IRQ0

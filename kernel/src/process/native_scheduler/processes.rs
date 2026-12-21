@@ -767,10 +767,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         self.root_ledger
             .verify_admission(&admission)
             .expect("exact pending native root");
-        assert_eq!(task.retire(frames), reservation.frames);
+        let retained = task.retire_retaining_root(frames);
+        assert_eq!(retained.accounted_frames(), reservation.frames);
         self.root_ledger
             .abort_admission(admission)
-            .expect("reclaimed exact provisional root reservation");
+            .expect("withdraw exact provisional reservation before root release");
+        assert_eq!(retained.release(frames), reservation.frames);
     }
 
     #[cfg(not(feature = "vm-test"))]
@@ -808,10 +810,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let retirement = ledger
             .begin_retirement(index, reservation)
             .expect("native root retirement accounting");
-        assert_eq!(task.retire(frames), reservation.frames);
+        let retained = task.retire_retaining_root(frames);
+        assert_eq!(retained.accounted_frames(), reservation.frames);
         ledger
             .commit_retirement(retirement)
-            .expect("exact closed native root retirement");
+            .expect("withdraw exact closed reservation before root release");
+        assert_eq!(retained.release(frames), reservation.frames);
     }
 
     /// Revoke the inactive owner and every pending condition before freeing
