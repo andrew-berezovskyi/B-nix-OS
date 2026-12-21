@@ -172,8 +172,9 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq, const N: usize> RootLedger<Identity, C
         Ok(())
     }
 
-    /// Remove the pending reservation only after the actual unpublished Task
-    /// was fully reclaimed. The caller holds the exact consuming token.
+    /// Remove the pending reservation after the actual unpublished Task's
+    /// mappings were reclaimed and its final root frame transferred to the
+    /// caller's private frame lease. The root remains unavailable until free.
     pub(super) fn abort_admission(&mut self, admission: Admission<Identity>) -> Result<(), Error> {
         self.verify_admission(&admission)?;
         let total = self.retirement_total(admission.root)?;
@@ -295,8 +296,9 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq, const N: usize> RootLedger<Identity, C
         })
     }
 
-    /// Only actual counted root destruction authorizes this final removal.
-    /// The owning scheduler must not consume a token before that operation.
+    /// Only actual counted lower teardown and retention of the last root
+    /// frame authorize this final removal. The root lease then frees the
+    /// physical frame outside the registry, after withdrawing its reservation.
     pub(super) fn commit_retirement(
         &mut self,
         retirement: Retirement<Identity>,
