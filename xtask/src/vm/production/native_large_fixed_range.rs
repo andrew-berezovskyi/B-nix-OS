@@ -243,7 +243,9 @@ fn exact_guard(log: &str, stage: Stage) -> Result {
     let [allocate, retire] = observed.as_slice() else {
         return Err("large guard observation count differs".into());
     };
-    if guard_delta(allocate, "allocate") != Some((65536, 4))
+    let last_media = log.rfind(MEDIA_PROGRESS);
+    if !matches!((last_media, log.find(*allocate)), (Some(media), Some(guard)) if media < guard)
+        || guard_delta(allocate, "allocate") != Some((65536, 4))
         || guard_delta(retire, "retire") != Some((-65536, -4))
         || !(log.find(*allocate) < log.find(INIT_STARTED)
             && log.find(RW_OWNER) < log.find(*retire)

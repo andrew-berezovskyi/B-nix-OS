@@ -1208,6 +1208,7 @@ fn stock_shell_refusal() -> Result {
                     || log.contains("storage-rw-nested-fixed-range-refused-ok")
                     || log.contains("storage-rw-nested-large-fixed-range-ok")
                     || log.contains("storage-ro-nested-large-fixed-range-ok")
+                    || log.contains("BNIX_STORAGE_LARGE_MEDIA_PROGRESS ")
                     || log.contains("storage-large-read-progress")
                     || log.contains("storage-large-read-verified")
                     || log.contains("storage-rw-nested-general-ok")
