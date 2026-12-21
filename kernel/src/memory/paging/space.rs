@@ -105,7 +105,7 @@ impl<'kernel> AddressSpace<'kernel> {
         Ok(())
     }
 
-    fn require_inactive(&self) -> Result<(), Error> {
+    pub(crate) fn require_inactive(&self) -> Result<(), Error> {
         Self::require_kernel(self.kernel)?;
         #[cfg(not(feature = "vm-test"))]
         if !self.activity.inactive(self.identity()) {

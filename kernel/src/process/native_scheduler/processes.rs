@@ -98,7 +98,7 @@ pub(in crate::process) struct Processes<'kernel, const N: usize> {
     console: console::Console,
     mailbox: Option<ipc::Mailbox>,
     #[cfg(not(feature = "vm-test"))]
-    root_ledger: RootLedger<RootIdentity, N>,
+    root_ledger: RootLedger<RootIdentity, crate::arch::mp::NativeCpuSlot, N>,
     #[cfg(not(feature = "vm-test"))]
     spawned: u64,
     #[cfg(not(feature = "vm-test"))]
@@ -394,7 +394,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         external: Option<&mut dyn native_files::ExternalService>,
         #[cfg(not(feature = "vm-test"))] trace_yield_successor: bool,
     ) -> Result<Event, Error> {
-        if crate::arch::mp::native_bsp_slot().is_none() || !paging::interrupts_disabled() {
+        let cpu = crate::arch::mp::native_bsp_slot();
+        if cpu.is_none() || !paging::interrupts_disabled() {
             return Err(Error::Control(
                 "native dispatch requires the verified masked BSP",
             ));
@@ -411,7 +412,20 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         }
         let index = self.index(id).expect("ready process owns a live root");
         #[cfg(not(feature = "vm-test"))]
-        self.verify_live_root(index);
+        let pin = {
+            let task = &self.live[index].as_ref().unwrap().task;
+            task.space
+                .require_inactive()
+                .expect("dispatch starts from the inactive root");
+            self.root_ledger
+                .pin(
+                    index,
+                    Self::root_reservation(task),
+                    cpu.unwrap(),
+                    run.generation(),
+                )
+                .expect("exact native root execution pin")
+        };
         let task = &mut self.live[index].as_mut().unwrap().task;
         let root = paging::root();
         #[cfg(not(feature = "vm-test"))]
@@ -421,6 +435,18 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let result = task.run_with_console(can_read_console, external.is_some());
         assert_eq!(paging::root(), root);
         assert!(paging::interrupts_disabled());
+        #[cfg(not(feature = "vm-test"))]
+        {
+            let current_cpu =
+                crate::arch::mp::native_bsp_slot().expect("dispatch returned to verified BSP");
+            assert_eq!(Some(current_cpu), cpu);
+            task.space
+                .require_inactive()
+                .expect("dispatch returned to the inactive root");
+            self.root_ledger
+                .unpin(pin, current_cpu)
+                .expect("exact native root execution withdrawal");
+        }
         match result {
             Ok(Slice::Preempted) => {
                 self.finish(&run, Disposition::Ready);
@@ -724,7 +750,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
 
     #[cfg(not(feature = "vm-test"))]
     fn retire_task(
-        ledger: &mut RootLedger<RootIdentity, N>,
+        ledger: &mut RootLedger<RootIdentity, crate::arch::mp::NativeCpuSlot, N>,
         index: usize,
         task: Task<'kernel>,
         frames: &mut impl FrameAccess,

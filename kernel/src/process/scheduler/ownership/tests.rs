@@ -14,6 +14,7 @@ fn one_cpu_dispatch_preserves_fifo_and_wake_rules() {
         for expected in 1..=4 {
             let running = table.dispatch(0).unwrap().unwrap();
             assert_eq!(running.thread(), id(expected));
+            assert_eq!(running.generation(), table.generation);
             table.finish(0, &running, Disposition::Ready).unwrap();
         }
     }
