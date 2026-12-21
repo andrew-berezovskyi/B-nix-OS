@@ -7,9 +7,12 @@ use bnix_lifecycle::{
 use super::*;
 use crate::process::{
     Blocking, native_files,
-    scheduler::ownership::{Disposition, Error as OwnershipError, Owners, Run, Wake},
+    scheduler::ownership::{Disposition, Error as OwnershipError, Run, Wake},
     wait_queue::{Condition, Event as WaitEvent, WaitQueue},
 };
+
+#[cfg(feature = "vm-test")]
+use crate::process::scheduler::ownership::Owners;
 
 pub(in crate::process) const WAIT_NO_CHILD: i64 = -10;
 pub(in crate::process) const WAIT_FAULT_TAG: i64 = 1_i64 << 60;
@@ -56,6 +59,8 @@ mod ipc;
 mod root_ledger;
 #[cfg(not(feature = "vm-test"))]
 mod root_registry;
+#[cfg(not(feature = "vm-test"))]
+mod runnable_owner;
 #[cfg(feature = "vm-test")]
 pub(in crate::process) use crate::process::ipc_slot::{
     IPC_ACCESS, IPC_BROKEN, IPC_FULL, IPC_SHORT,
@@ -64,6 +69,8 @@ pub(in crate::process) use crate::process::ipc_slot::{
 use root_ledger::{Admission, Error as ReservationError, Reservation};
 #[cfg(not(feature = "vm-test"))]
 use root_registry::RootRegistry;
+#[cfg(not(feature = "vm-test"))]
+use runnable_owner::RunnableOwner;
 
 #[cfg(not(feature = "vm-test"))]
 enum SpawnAdmissionError {
@@ -96,7 +103,10 @@ struct Live<'kernel> {
 pub(in crate::process) struct Processes<'kernel, const N: usize> {
     live: [Option<Live<'kernel>>; N],
     identities: ProcessTable<N>,
+    #[cfg(feature = "vm-test")]
     owners: Owners<N, 1, N>,
+    #[cfg(not(feature = "vm-test"))]
+    owners: RunnableOwner<N, 1, N>,
     waiting: WaitQueue<N, Wake>,
     #[cfg(not(feature = "vm-test"))]
     console: console::Console,
@@ -151,7 +161,10 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         root_ledger
             .commit_admission(admission)
             .expect("published initial native root");
+        #[cfg(feature = "vm-test")]
         let mut owners = Owners::new().expect("single logical BSP owner");
+        #[cfg(not(feature = "vm-test"))]
+        let owners = RunnableOwner::new().expect("single logical BSP owner");
         assert_eq!(
             owners
                 .register_balanced(INIT, BSP_AFFINITY)
