@@ -3,16 +3,16 @@
 use alloc::vec::Vec;
 use bnix_initramfs::Archive;
 use bnix_rootfs::{
-    commit::WritableBlockDevice,
     file::{Access, Credentials},
-    file_write, inode_index, inventory,
+    file_write::{self, PlannerWorkspace},
+    inode_index, inventory,
     mounted::{ReadScratch, ReleaseError, ReleaseEvidence},
     namespace_edit,
     space::Extent,
     volume_read::{self, PathScratch},
     writable_mount::{
-        Error as MountError, LookupScratch, NestedCreation, NestedRemoval, NestedRenameWithin,
-        WritableMount, WriteOptions,
+        Error as MountError, LookupScratch, MountSectors, NestedCreation, NestedRemoval,
+        NestedRenameWithin, WritableMount, WriteOptions,
     },
 };
 use bnix_vfs::Seek;
@@ -67,10 +67,18 @@ fn filled_buffer<T: Clone>(count: usize, value: T) -> Result<Vec<T>, Error> {
 }
 
 impl FilesystemBuffers {
-    fn new(native: bool) -> Result<Self, Error> {
+    fn new(native: bool, loaned: bool) -> Result<Self, Error> {
         // A 512-byte shallow index fits 29 nodes, with at most 28 data
         // extents per file inode. Reserve all owned ranges per snapshot.
-        let (nodes, jobs, claims) = if native { (29, 29, 845) } else { (2, 1, 12) };
+        // The two already admitted fixed-range profiles use their native
+        // authority's preallocated arrays instead of duplicating them here.
+        let (nodes, jobs, claims) = if loaned {
+            (0, 0, 0)
+        } else if native {
+            (29, 29, 845)
+        } else {
+            (2, 1, 12)
+        };
         Ok(Self {
             nodes: filled_buffer(nodes, inventory::Node::default())?,
             jobs: filled_buffer(jobs, inventory::DirectoryJob::default())?,
@@ -86,6 +94,27 @@ impl FilesystemBuffers {
             stage: [0; 2 * SECTOR],
         })
     }
+    fn mount_sectors<'a>(&'a mut self, root: &'a mut [u8]) -> MountSectors<'a> {
+        MountSectors {
+            root,
+            inventory_root: &mut self.root,
+            inventory_leaf: &mut self.leaf,
+            inventory_inode: &mut self.inode,
+        }
+    }
+
+    fn stream_sectors(&mut self) -> file_write::StreamSectors<'_> {
+        file_write::StreamSectors {
+            root: &mut self.root,
+            leaf: &mut self.leaf,
+            index: &mut self.index,
+            inode: &mut self.inode,
+            new_index: &mut self.new_index,
+            transfer: &mut self.transfer,
+            stage: &mut self.stage,
+        }
+    }
+
     fn namespace(&mut self) -> namespace_edit::Scratch<'_> {
         namespace_edit::Scratch {
             nodes: &mut self.nodes,
@@ -175,7 +204,7 @@ impl LookupBuffers {
     }
 }
 
-struct Backend<'device, D: WritableBlockDevice> {
+struct Backend<'device, D: PlannerWorkspace> {
     volume: WritableMount<'device, D, CAPACITY, CAPACITY>,
     lookup: LookupBuffers,
     buffers: FilesystemBuffers,
@@ -183,7 +212,7 @@ struct Backend<'device, D: WritableBlockDevice> {
     mode: WriteMode,
 }
 
-impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
+impl<D: PlannerWorkspace> MountBackend for Backend<'_, D> {
     fn finish_release(&mut self) -> Result<ReleaseEvidence, ReleaseError> {
         self.volume.finish_release()
     }
@@ -280,12 +309,12 @@ impl<D: WritableBlockDevice> MountBackend for Backend<'_, D> {
                 {
                     return Err(UNSUPPORTED);
                 }
-                self.volume.write_streaming_range_path(
+                self.volume.write_streaming_range_path_with_workspace(
                     id,
                     descriptor,
                     input,
                     self.lookup.scratch(),
-                    self.buffers.streaming(),
+                    self.buffers.stream_sectors(),
                     options,
                 )
             }
@@ -546,7 +575,7 @@ fn mount_error<E>(error: MountError<E>) -> i64 {
     }
 }
 
-pub(crate) fn boot<'kernel, D: WritableBlockDevice>(
+pub(crate) fn boot<'kernel, D: PlannerWorkspace>(
     tables: &'kernel Tables,
     frames: &mut FrameAllocator<'_>,
     executable: &[u8],
@@ -563,13 +592,14 @@ pub(crate) fn boot<'kernel, D: WritableBlockDevice>(
 // call stack, using a fallible heap allocation. The BSP's guarded stack is
 // limited to 64 KiB and child ELF loading has its own substantial frame.
 #[inline(never)]
-fn prepare_backend<'device, D: WritableBlockDevice>(
+fn prepare_backend<'device, D: PlannerWorkspace>(
     device: &'device mut D,
     volume_id: [u8; 16],
     mode: WriteMode,
 ) -> Result<Vec<Backend<'device, D>>, elf::LoadError> {
     let native = mode != WriteMode::Scoped;
-    let mut buffers = FilesystemBuffers::new(native)?;
+    let loaned = mode == WriteMode::NestedFixedRange;
+    let mut buffers = FilesystemBuffers::new(native, loaned)?;
     let payload = if native {
         Vec::new()
     } else {
@@ -581,8 +611,17 @@ fn prepare_backend<'device, D: WritableBlockDevice>(
         .map_err(|_| Error::Control("writable RootFS owner allocation failed"))?;
     // Allocate every fallible owner buffer before a mount exists. Once
     // mounted, the normal backend owns its explicit release boundary.
-    let volume = WritableMount::mount(device, volume_id, &mut [0; SECTOR], buffers.inventory(), 8)
-        .map_err(|_| Error::Control("writable RootFS mount validation failed"))?;
+    let volume = if loaned {
+        WritableMount::mount_with_workspace(
+            device,
+            volume_id,
+            buffers.mount_sectors(&mut [0; SECTOR]),
+            8,
+        )
+    } else {
+        WritableMount::mount(device, volume_id, &mut [0; SECTOR], buffers.inventory(), 8)
+    }
+    .map_err(|_| Error::Control("writable RootFS mount validation failed"))?;
     backend.push(Backend {
         volume,
         lookup: LookupBuffers::new(),
