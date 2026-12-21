@@ -930,3 +930,5 @@ fn mounted_regular_file_32_mib_and_1_015_entry_namespace_survive_actual_reopen()
         assert_eq!(&check, expected);
     }
 }
+
+mod planner_workspace;
