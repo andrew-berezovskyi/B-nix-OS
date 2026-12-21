@@ -1122,7 +1122,7 @@ fn stock_shell_refusal() -> Result {
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();
     const UNKNOWN: &str = "shell: unknown command";
-    const INPUT: [(&str, &[u8]); 40] = [
+    const INPUT: [(&str, &[u8]); 41] = [
         COMMANDS[0],
         COMMANDS[1],
         COMMANDS[2],
@@ -1131,6 +1131,7 @@ fn stock_shell_refusal() -> Result {
         (UNKNOWN, b"fd-fresh\r"),
         (UNKNOWN, b"rw-write\r"),
         (UNKNOWN, b"rw-flush-failure\r"),
+        (UNKNOWN, b"rw-stage-failure\r"),
         (UNKNOWN, b"rw-rename\r"),
         (UNKNOWN, b"rw-rename-refused\r"),
         (UNKNOWN, b"rw-unlink\r"),
@@ -1186,6 +1187,7 @@ fn stock_shell_refusal() -> Result {
                     || log.contains("storage-fd-fresh-ok")
                     || log.contains("storage-rw-write-ok")
                     || log.contains("storage-rw-flush-failure-ok")
+                    || log.contains("storage-rw-stage-failure-ok")
                     || log.contains("storage-rw-rename-ok")
                     || log.contains("storage-rw-rename-refused-ok")
                     || log.contains("storage-rw-unlink-ok")

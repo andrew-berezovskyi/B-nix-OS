@@ -133,7 +133,7 @@ def await_timeout(serial, watchdog_ns=FLUSH_HOLD_NS):
 
 class Export:
     def __init__(self, data, durable, trace, readonly, cut_before, cut_after, timing=None,
-                 fail_first_flush=False, timeout_serial=None):
+                 fail_first_flush=False, timeout_serial=None, fail_second_write=False):
         self.staged = data
         self.durable = durable
         self.trace = trace
@@ -145,6 +145,8 @@ class Export:
         self.fail_first_flush = fail_first_flush or timeout_serial is not None
         self.timeout_serial = timeout_serial
         self.failed_flush = False
+        self.fail_second_write = fail_second_write
+        self.failed_write = False
 
     def record(self, event, **fields):
         print(json.dumps({"event": event, **fields}), file=self.trace, flush=True)
@@ -195,6 +197,22 @@ class Export:
                 self.record_timing("request", **timing_key)
             else:
                 timing_key = {}
+            if self.fail_second_write and not self.failed_write and ordinal <= 2 and command != WRITE:
+                raise ValueError("expected two staged WRITE requests before the explicit error")
+            if self.fail_second_write and (self.failed_write or ordinal == 2):
+                # The first sector is only staged. The second is rejected
+                # before applying any bytes, and subsequent mutations cannot
+                # publish the cache during orderly transport shutdown.
+                first_failure = not self.failed_write
+                self.failed_write = True
+                if timing_key:
+                    self.record_timing("error_reply_start", errno=errno.EIO, **timing_key)
+                self.reply(channel, handle, errno.EIO)
+                if timing_key:
+                    self.record_timing("error_reply_end", errno=errno.EIO, **timing_key)
+                self.record("error_reply", ordinal=ordinal, operation=operation,
+                            errno=errno.EIO, first_write=int(first_failure))
+                continue
             if self.fail_first_flush and (self.failed_flush or command == FLUSH):
                 # Explicit I/O rejection, distinct from a power cut. Keep
                 # the channel live but refuse every subsequent mutation so
@@ -278,7 +296,7 @@ def run(args):
         durable.flush()
         os.fsync(durable.fileno())
         export = Export(staged, durable, trace, args.readonly, args.cut_before, args.cut_after,
-                        timing, args.fail_first_flush, timeout_serial)
+                        timing, args.fail_first_flush, timeout_serial, args.fail_second_write)
         listener.bind(os.fspath(socket_path))
         listener.listen(1)
         try:
@@ -301,6 +319,8 @@ def run(args):
                 raise ValueError("session ended before requested cut")
             if (args.fail_first_flush or args.fail_first_flush_after_timeout) and not export.failed_flush:
                 raise ValueError("session ended before requested FLUSH error")
+            if args.fail_second_write and not export.failed_write:
+                raise ValueError("session ended before requested staged WRITE error")
         finally:
             socket_path.unlink()
 
@@ -327,9 +347,11 @@ def main():
                      help="reply EIO before applying the first FLUSH and refuse later mutations")
     cut.add_argument("--fail-first-flush-after-timeout", type=Path, metavar="FRESH_SERIAL_LOG",
                      help="hold first FLUSH until its guest deadline timeout, then reject it and later mutations")
+    cut.add_argument("--fail-second-write", action="store_true",
+                     help="reply EIO before applying the second staged WRITE and refuse later mutations")
     args = parser.parse_args()
     if args.readonly and (args.cut_before or args.cut_after or args.fail_first_flush
-                          or args.fail_first_flush_after_timeout):
+                          or args.fail_first_flush_after_timeout or args.fail_second_write):
         parser.error("fault modes require a writable export")
     if args.fail_first_flush_after_timeout and not args.timing:
         parser.error("timeout mode requires monotonic timing evidence")

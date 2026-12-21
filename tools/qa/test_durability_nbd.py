@@ -164,6 +164,27 @@ class DurabilityTest(unittest.TestCase):
                     self.assertEqual((folder / "durable.raw").read_bytes(), expected)
             self.assertEqual(original.read_bytes(), ORIGINAL)
 
+    def test_second_write_error_preserves_staged_and_durable_boundaries(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            original = root / "fresh.raw"
+            original.write_bytes(ORIGINAL)
+            with self.fixture(root, "write-error", original, "--timing", "--fail-second-write") as (folder, path):
+                with connect(path) as channel:
+                    self.assertEqual(exchange(channel, 1, 2 * SECTOR, SECTOR, ROOT), 0)
+                    self.assertEqual(exchange(channel, 1, 0, SECTOR, CHECKPOINT), errno.EIO)
+                    self.assertEqual(exchange(channel, 0, 0, SECTOR), ORIGINAL[:SECTOR])
+                    self.assertEqual(exchange(channel, 0, 2 * SECTOR, SECTOR), ROOT)
+                    self.assertEqual(exchange(channel, 1, SECTOR, SECTOR, CHECKPOINT), errno.EIO)
+                    self.assertEqual(exchange(channel, 3), errno.EIO)
+                    self.assertIsNone(exchange(channel, 2))
+            trace = [json.loads(line) for line in (folder / "trace.jsonl").read_text().splitlines()]
+            self.assertEqual([e for e in trace if e["event"] == "applied"],
+                             [{"event": "applied", "ordinal": 1, "operation": "write", "durable": False}])
+            self.assertEqual([e["first_write"] for e in trace if e["event"] == "error_reply"], [1, 0, 0])
+            self.assertEqual((folder / "durable.raw").read_bytes(), ORIGINAL)
+            self.assertEqual(original.read_bytes(), ORIGINAL)
+
     def test_explicit_flush_eio_keeps_transport_live_without_publication(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -341,6 +362,18 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
         ]
         raw = b"\n".join(records) + b"\n"
         check_failure(raw)
+        stage = (raw.replace(flush + b"\n", b"")
+                 .replace(b"BNIX_STORAGE_SCOPED_FLUSH_FAILURE phase=root completed_writes=5 completed_flushes=0 attempted_flushes=1",
+                          b"BNIX_STORAGE_SCOPED_WRITE_FAILURE lba=15 completed_writes=1 completed_flushes=0 attempted_writes=2")
+                 .replace(b"storage-rw-flush-failure-ok", b"storage-rw-stage-failure-ok"))
+        check_failure(stage, expect_write_error=True)
+        for changed in (raw, stage.replace(b"error=Request(Io)", b"error=Timeout"),
+                        stage.replace(b"completed_writes=1", b"completed_writes=2"),
+                        stage.replace(b"lba=15", b"lba=14"),
+                        stage.replace(b"retired_open=1", b"retired_open=0"),
+                        stage + flush + b"\n", stage + b"BNIX_BOOT_OK\n"):
+            with self.assertRaises(ValueError):
+                check_failure(changed, expect_write_error=True)
         clock = b"BNIX_VIRTIO_FLUSH_CLOCK pit_divisor=11932 samples=1000000,1000010 deadline_ticks=25000000"
         delayed = raw.replace(flush, clock + b"\n" + TIMEOUT_MARKER).replace(b"error=Request(Io)", b"error=Timeout")
         check_failure(delayed, expect_timeout=True)
@@ -372,6 +405,47 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
         records[retired], records[primary] = records[primary], records[retired]
         with self.assertRaises(ValueError):
             check_failure(b"\n".join(records) + b"\n")
+
+    def test_exact_staged_write_failure_prefix_and_teardown(self):
+        from native_volume_release_failure import check_write_requests
+        requests = [{"event": "request", "ordinal": i, "operation": op,
+                     "offset": off, "length": size} for i, (op, off, size) in enumerate(
+            [("write", 78 * SECTOR, SECTOR), ("write", 79 * SECTOR, SECTOR),
+             ("flush", 0, 0), ("flush", 0, 0)], 1)]
+        trace = requests + [
+            {"event": "applied", "ordinal": 1, "operation": "write", "durable": False},
+            {"event": "reply", "ordinal": 1, "operation": "write"},
+        ] + [{"event": "error_reply", "ordinal": ordinal, "operation": op,
+              "errno": errno.EIO, "first_write": int(ordinal == 2)}
+             for ordinal, op in ((2, "write"), (3, "flush"), (4, "flush"))] + [
+                 {"event": "end", "result": "disconnect", "mutations": 4}]
+        timing = [{"event": "request", "ordinal": item["ordinal"], "operation": item["operation"],
+                   "mono_ns": item["ordinal"] * 100, "handle": "1"} for item in requests]
+        timing += [{"event": "reply_end", "ordinal": 1, "operation": "write", "mono_ns": 101, "handle": "1"}]
+        timing += [{"event": "error_reply_end", "ordinal": e["ordinal"], "operation": e["operation"],
+                    "mono_ns": e["ordinal"] * 100 + 1, "handle": "1", "errno": errno.EIO}
+                   for e in requests[1:]]
+        write = "nbd_send_request Sending request: { .type = 1 (write) }"
+        flush = "nbd_send_request Sending request: { .type = 3 (flush) }"
+        reply = "nbd_receive_simple_reply Got simple reply: { .error = 5 (EIO) }"
+        qemu = "\n".join([write, "virtio_blk_req_complete vdev 0 req 0 status 0", write, reply,
+                          "virtio_blk_req_complete vdev 0 req 0 status 1", flush, reply, flush, reply,
+                          "nbd_send_request Sending request: { .type = 2 (disconnect) }"])
+        check_write_requests(trace, timing, qemu, 250)
+        with self.assertRaises(ValueError):
+            check_write_requests(trace, timing, qemu, 350)
+        with self.assertRaises(ValueError):
+            check_write_requests(trace, timing, qemu, None)
+        with self.assertRaises(ValueError):
+            check_write_requests(trace[:-1] + [{"event": "applied", "ordinal": 2,
+                                               "operation": "write", "durable": False}, trace[-1]],
+                                 timing, qemu, 250)
+        with self.assertRaises(ValueError):
+            check_write_requests([*trace[:-1], requests[-1], trace[-1]], timing, qemu, 250)
+        with self.assertRaises(ValueError):
+            check_write_requests(trace, timing, qemu.replace(write, flush, 1), 250)
+        with self.assertRaises(ValueError):
+            check_write_requests(trace, timing, qemu + "\nvirtio_queue_notify vdev 0 n 0", 250)
 
     def test_exact_mutation_prefix_and_no_successful_failed_barrier(self):
         from native_volume_release_failure import check_requests
