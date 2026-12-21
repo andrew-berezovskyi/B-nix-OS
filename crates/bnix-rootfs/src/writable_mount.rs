@@ -6,7 +6,7 @@
 //! uncertain publication; closing
 //! handles remains possible so the device can be recovered and remounted.
 
-use bnix_gpt::Geometry;
+use bnix_gpt::{Geometry, block::BlockDevice};
 use bnix_vfs::Seek;
 use core::{
     convert::Infallible,
@@ -97,6 +97,15 @@ pub struct LookupScratch<'a> {
     pub root: &'a mut [u8],
     pub path: PathScratch<'a>,
     pub limits: Limits,
+}
+
+/// Fixed admission sectors for a device-owned inventory workspace. The
+/// reopened root stays separate from the inventory scan's temporary sectors.
+pub struct MountSectors<'a> {
+    pub root: &'a mut [u8],
+    pub inventory_root: &'a mut [u8],
+    pub inventory_leaf: &'a mut [u8],
+    pub inventory_inode: &'a mut [u8],
 }
 
 /// The trusted caller supplies an existing target identity or a fresh inode
@@ -197,8 +206,8 @@ pub struct WritableMount<'device, D, const PROCESSES: usize, const FILES: usize>
 impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize>
     WritableMount<'device, D, PROCESSES, FILES>
 {
-    /// Reuse the read-only mount validation to admit both full inventories
-    /// and confirm the selected checkpoint before acquiring writable ownership.
+    /// Reuse the read-only mount validation to verify both checkpoint records,
+    /// scan the selected full inventory and confirm its exact reopened identity.
     pub fn mount(
         device: &'device mut D,
         volume: [u8; 16],
@@ -212,13 +221,59 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
                 .map_err(Error::Mount)?;
             verified.checkpoint()
         };
-        Ok(Self {
+        Ok(Self::from_verified(device, geometry, checkpoint))
+    }
+
+    /// Perform the same read-only admission using the exclusive device's
+    /// preallocated inventory arrays. No writable owner exists until the
+    /// workspace is restored and the verified device geometry still matches.
+    pub fn mount_with_workspace(
+        device: &'device mut D,
+        volume: [u8; 16],
+        sectors: MountSectors<'_>,
+        budget: u32,
+    ) -> Result<Self, Error<D::Error>>
+    where
+        D: file_write::PlannerWorkspace,
+    {
+        let geometry = device.geometry();
+        let checkpoint = device
+            .with_planner(|mut reader, planner| {
+                if reader.geometry() != geometry {
+                    return Err(MountError::SnapshotChanged);
+                }
+                let verified = MountedVolume::<_, 1, 1>::mount(
+                    &mut reader,
+                    volume,
+                    sectors.root,
+                    inventory::Scratch {
+                        nodes: planner.nodes,
+                        jobs: planner.jobs,
+                        claims: planner.current_claims,
+                        root: sectors.inventory_root,
+                        leaf: sectors.inventory_leaf,
+                        inode: sectors.inventory_inode,
+                    },
+                    budget,
+                )?;
+                Ok(verified.checkpoint())
+            })
+            .ok_or(Error::RecoveryRequired)?
+            .map_err(Error::Mount)?;
+        if device.geometry() != geometry {
+            return Err(Error::Mount(MountError::SnapshotChanged));
+        }
+        Ok(Self::from_verified(device, geometry, checkpoint))
+    }
+
+    fn from_verified(device: &'device mut D, geometry: Geometry, checkpoint: Checkpoint) -> Self {
+        Self {
             device,
             geometry,
             checkpoint,
             lifecycle: Lifecycle::Active,
             processes: [const { None }; PROCESSES],
-        })
+        }
     }
 
     pub fn checkpoint(&self) -> Checkpoint {
