@@ -12,6 +12,8 @@ pub(super) enum Error {
     Mismatch,
     Pinned,
     StalePin,
+    Pending,
+    StaleAdmission,
     Closing,
     StaleRetirement,
     Overflow,
@@ -43,11 +45,36 @@ struct Execution<Cpu> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Registration {
+    Pending,
+    Live,
+    Closing,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Entry<Identity, Cpu> {
     reservation: Reservation<Identity>,
     last_generation: u64,
     executing: Option<Execution<Cpu>>,
-    closing: bool,
+    registration: Registration,
+}
+
+/// An exclusive pending resource claim. Abandoning it retains its charge;
+/// only confirmed physical reclamation or actual Live publication consumes it.
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct Admission<Identity> {
+    slot: usize,
+    root: Reservation<Identity>,
+}
+
+impl<Identity: Copy> Admission<Identity> {
+    pub(super) fn slot(&self) -> usize {
+        self.slot
+    }
+    pub(super) fn reservation(&self) -> Reservation<Identity> {
+        self.root
+    }
 }
 
 /// A resource pin accompanies an existing canonical Run. It cannot dispatch
@@ -90,37 +117,67 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq, const N: usize> RootLedger<Identity, C
         if self.entries.get(slot).ok_or(Error::InvalidSlot)?.is_some() {
             return Err(Error::Occupied);
         }
+        self.validate_unpublished(root)?;
+        self.frames.checked_add(root.frames).ok_or(Error::Overflow)
+    }
+
+    /// Independent of slot availability, refuse reclaiming a provisional root
+    /// whose exact identity or physical frame conflicts with the ledger.
+    pub(super) fn validate_unpublished(&self, root: Reservation<Identity>) -> Result<(), Error> {
+        if root.frames == 0 {
+            return Err(Error::EmptyRoot);
+        }
         if self.entries.iter().flatten().any(|entry| {
             entry.reservation.identity == root.identity
                 || entry.reservation.physical == root.physical
         }) {
             return Err(Error::Duplicate);
         }
-        self.frames.checked_add(root.frames).ok_or(Error::Overflow)
+        Ok(())
     }
 
-    /// Preflight before actual task admission. The exclusive scheduler
-    /// commits only after successful identity and live-slot publication.
-    pub(super) fn validate_admission(
-        &self,
-        slot: usize,
-        root: Reservation<Identity>,
-    ) -> Result<(), Error> {
-        self.admission_total(slot, root).map(|_| ())
-    }
-
-    pub(super) fn register(
+    /// Reserve one canonical slot, physical root, lifetime and frame charge
+    /// before the ordinary scheduler publishes its process identity.
+    pub(super) fn begin_admission(
         &mut self,
         slot: usize,
         root: Reservation<Identity>,
-    ) -> Result<(), Error> {
+    ) -> Result<Admission<Identity>, Error> {
         let total = self.admission_total(slot, root)?;
         self.entries[slot] = Some(Entry {
             reservation: root,
             last_generation: 0,
             executing: None,
-            closing: false,
+            registration: Registration::Pending,
         });
+        self.frames = total;
+        Ok(Admission { slot, root })
+    }
+
+    pub(super) fn verify_admission(&self, admission: &Admission<Identity>) -> Result<(), Error> {
+        let entry = self.exact_entry(admission.slot, admission.root)?;
+        if entry.registration != Registration::Pending
+            || entry.executing.is_some()
+            || entry.last_generation != 0
+        {
+            return Err(Error::StaleAdmission);
+        }
+        Ok(())
+    }
+
+    /// Publish bookkeeping only after actual process and Live admission.
+    pub(super) fn commit_admission(&mut self, admission: Admission<Identity>) -> Result<(), Error> {
+        self.verify_admission(&admission)?;
+        self.entries[admission.slot].as_mut().unwrap().registration = Registration::Live;
+        Ok(())
+    }
+
+    /// Remove the pending reservation only after the actual unpublished Task
+    /// was fully reclaimed. The caller holds the exact consuming token.
+    pub(super) fn abort_admission(&mut self, admission: Admission<Identity>) -> Result<(), Error> {
+        self.verify_admission(&admission)?;
+        let total = self.retirement_total(admission.root)?;
+        self.entries[admission.slot] = None;
         self.frames = total;
         Ok(())
     }
@@ -142,10 +199,11 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq, const N: usize> RootLedger<Identity, C
     }
 
     pub(super) fn verify(&self, slot: usize, root: Reservation<Identity>) -> Result<(), Error> {
-        if self.exact_entry(slot, root)?.closing {
-            return Err(Error::Closing);
+        match self.exact_entry(slot, root)?.registration {
+            Registration::Pending => Err(Error::Pending),
+            Registration::Live => Ok(()),
+            Registration::Closing => Err(Error::Closing),
         }
-        Ok(())
     }
 
     /// Only the existing scheduler's exact Run and verified CPU may acquire
@@ -224,14 +282,12 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq, const N: usize> RootLedger<Identity, C
         root: Reservation<Identity>,
     ) -> Result<Retirement<Identity>, Error> {
         let entry = self.exact_entry(slot, root)?;
-        if entry.closing {
-            return Err(Error::Closing);
-        }
+        self.verify(slot, root)?;
         if entry.executing.is_some() {
             return Err(Error::Pinned);
         }
         self.retirement_total(root)?;
-        self.entries[slot].as_mut().unwrap().closing = true;
+        self.entries[slot].as_mut().unwrap().registration = Registration::Closing;
         Ok(Retirement {
             slot,
             root,
@@ -246,7 +302,7 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq, const N: usize> RootLedger<Identity, C
         retirement: Retirement<Identity>,
     ) -> Result<(), Error> {
         let entry = self.exact_entry(retirement.slot, retirement.root)?;
-        if !entry.closing
+        if entry.registration != Registration::Closing
             || entry.executing.is_some()
             || entry.last_generation != retirement.generation
         {
@@ -273,6 +329,15 @@ mod tests {
         Reservation::new((physical, lifetime), physical, frames)
     }
 
+    fn register<const N: usize>(
+        ledger: &mut RootLedger<Identity, usize, N>,
+        slot: usize,
+        root: Reservation<Identity>,
+    ) -> Result<(), Error> {
+        let admission = ledger.begin_admission(slot, root)?;
+        ledger.commit_admission(admission)
+    }
+
     fn retire<const N: usize>(
         ledger: &mut RootLedger<Identity, usize, N>,
         slot: usize,
@@ -287,10 +352,10 @@ mod tests {
         let mut ledger = RootLedger::<_, usize, 3>::new();
         let init = root(0x1000, 1, 12);
         let peer = root(0x2000, 2, 9);
-        ledger.validate_admission(0, init).unwrap();
+        ledger.admission_total(0, init).unwrap();
         assert!(ledger.is_empty());
-        ledger.register(0, init).unwrap();
-        ledger.register(2, peer).unwrap();
+        register(&mut ledger, 0, init).unwrap();
+        register(&mut ledger, 2, peer).unwrap();
         assert_eq!(ledger.frames, 21);
         assert_eq!(ledger.verify(0, init), Ok(()));
         assert_eq!(ledger.verify(2, peer), Ok(()));
@@ -311,24 +376,24 @@ mod tests {
         let init = root(0x1000, 1, 7);
         let peer = root(0x2000, 2, 4);
         assert_eq!(
-            ledger.register(0, root(0x1000, 1, 0)),
+            register(&mut ledger, 0, root(0x1000, 1, 0)),
             Err(Error::EmptyRoot)
         );
-        assert_eq!(ledger.register(2, init), Err(Error::InvalidSlot));
+        assert_eq!(register(&mut ledger, 2, init), Err(Error::InvalidSlot));
         assert_eq!(ledger.begin_retirement(0, init), Err(Error::Missing));
-        ledger.register(0, init).unwrap();
-        assert_eq!(ledger.register(0, peer), Err(Error::Occupied));
-        assert_eq!(ledger.register(1, init), Err(Error::Duplicate));
+        register(&mut ledger, 0, init).unwrap();
+        assert_eq!(register(&mut ledger, 0, peer), Err(Error::Occupied));
+        assert_eq!(register(&mut ledger, 1, init), Err(Error::Duplicate));
         assert_eq!(
-            ledger.register(1, root(0x1000, 3, 5)),
+            register(&mut ledger, 1, root(0x1000, 3, 5)),
             Err(Error::Duplicate)
         );
         let duplicate_identity = Reservation::new(init.identity, 0x3000, 5);
         assert_eq!(
-            ledger.register(1, duplicate_identity),
+            register(&mut ledger, 1, duplicate_identity),
             Err(Error::Duplicate)
         );
-        ledger.register(1, peer).unwrap();
+        register(&mut ledger, 1, peer).unwrap();
         assert_eq!(ledger.begin_retirement(1, init), Err(Error::Mismatch));
         assert_eq!(
             ledger.begin_retirement(0, root(0x1000, 1, 6)),
@@ -343,7 +408,7 @@ mod tests {
         assert_eq!(ledger.verify(1, peer), Ok(()));
         retire(&mut ledger, 0, init);
         let reused = root(0x1000, 3, 8);
-        ledger.register(0, reused).unwrap();
+        register(&mut ledger, 0, reused).unwrap();
         assert_eq!(ledger.begin_retirement(0, init), Err(Error::Mismatch));
         assert_eq!(ledger.verify(0, reused), Ok(()));
         assert_eq!(ledger.frames, 12);
@@ -357,8 +422,8 @@ mod tests {
         let mut ledger = RootLedger::<_, usize, 2>::new();
         let first = root(0x1000, 1, 7);
         let second = root(0x2000, 2, 4);
-        ledger.register(0, first).unwrap();
-        ledger.register(1, second).unwrap();
+        register(&mut ledger, 0, first).unwrap();
+        register(&mut ledger, 1, second).unwrap();
         let current = ledger.pin(0, first, 0, 8).unwrap();
         assert!(matches!(ledger.pin(0, first, 1, 9), Err(Error::Pinned)));
         assert!(matches!(ledger.pin(1, second, 0, 9), Err(Error::Pinned)));
@@ -410,7 +475,7 @@ mod tests {
     fn execution_pin_cannot_revive_a_retired_root_or_final_generation() {
         let mut ledger = RootLedger::<_, usize, 1>::new();
         let old = root(0x1000, 1, 7);
-        ledger.register(0, old).unwrap();
+        register(&mut ledger, 0, old).unwrap();
         let final_pin = ledger.pin(0, old, 0, u64::MAX).unwrap();
         ledger.unpin(final_pin, 0).unwrap();
         assert!(matches!(
@@ -420,7 +485,7 @@ mod tests {
         assert!(matches!(ledger.pin(0, old, 0, 1), Err(Error::StalePin)));
         retire(&mut ledger, 0, old);
         let fresh = root(0x1000, 2, 8);
-        ledger.register(0, fresh).unwrap();
+        register(&mut ledger, 0, fresh).unwrap();
         assert!(matches!(
             ledger.pin(0, old, 0, u64::MAX),
             Err(Error::Mismatch)
@@ -442,12 +507,79 @@ mod tests {
     }
 
     #[test]
+    fn pending_admission_is_reserved_invisible_and_consumed_exactly_once() {
+        let mut ledger = RootLedger::<_, usize, 2>::new();
+        let first = root(0x1000, 1, 7);
+        let peer = root(0x2000, 2, 4);
+        let pending = ledger.begin_admission(0, first).unwrap();
+        assert_eq!(pending.slot(), 0);
+        assert_eq!(pending.reservation(), first);
+        assert_eq!(ledger.verify_admission(&pending), Ok(()));
+        assert_eq!(ledger.frames, 7);
+        assert_eq!(ledger.verify(0, first), Err(Error::Pending));
+        assert!(matches!(ledger.pin(0, first, 0, 1), Err(Error::Pending)));
+        assert_eq!(ledger.begin_retirement(0, first), Err(Error::Pending));
+        assert_eq!(ledger.begin_admission(0, peer), Err(Error::Occupied));
+        assert_eq!(
+            ledger.begin_admission(1, root(0x1000, 3, 5)),
+            Err(Error::Duplicate)
+        );
+        assert_eq!(ledger.validate_unpublished(first), Err(Error::Duplicate));
+        let wrong = Admission {
+            slot: 1,
+            root: first,
+        };
+        assert_eq!(ledger.commit_admission(wrong), Err(Error::Missing));
+        let wrong = Admission {
+            slot: 0,
+            root: peer,
+        };
+        assert_eq!(ledger.abort_admission(wrong), Err(Error::Mismatch));
+        ledger.commit_admission(pending).unwrap();
+        assert_eq!(ledger.frames, 7);
+        assert_eq!(ledger.verify(0, first), Ok(()));
+        let stale = Admission {
+            slot: 0,
+            root: first,
+        };
+        assert_eq!(ledger.abort_admission(stale), Err(Error::StaleAdmission));
+        retire(&mut ledger, 0, first);
+        let reused = root(0x1000, 3, 8);
+        let pending = ledger.begin_admission(0, reused).unwrap();
+        let stale = Admission {
+            slot: 0,
+            root: first,
+        };
+        assert_eq!(ledger.commit_admission(stale), Err(Error::Mismatch));
+        ledger.abort_admission(pending).unwrap();
+        assert!(ledger.is_empty());
+        assert_eq!(ledger.validate_unpublished(reused), Ok(()));
+    }
+
+    #[test]
+    fn abandoned_pending_admission_retains_its_charge_and_excludes_reuse() {
+        let mut ledger = RootLedger::<_, usize, 2>::new();
+        let first = root(0x1000, 1, 7);
+        {
+            let _abandoned = ledger.begin_admission(0, first).unwrap();
+        }
+        assert_eq!(ledger.frames, 7);
+        assert!(!ledger.is_empty());
+        assert_eq!(ledger.verify(0, first), Err(Error::Pending));
+        assert_eq!(
+            ledger.begin_admission(1, root(0x1000, 2, 9)),
+            Err(Error::Duplicate)
+        );
+        assert_eq!(ledger.validate_unpublished(first), Err(Error::Duplicate));
+    }
+
+    #[test]
     fn closing_reservation_blocks_pins_and_reuse_until_exact_commit() {
         let mut ledger = RootLedger::<_, usize, 3>::new();
         let first = root(0x1000, 1, 7);
         let peer = root(0x2000, 2, 4);
-        ledger.register(0, first).unwrap();
-        ledger.register(1, peer).unwrap();
+        register(&mut ledger, 0, first).unwrap();
+        register(&mut ledger, 1, peer).unwrap();
         let pin = ledger.pin(0, first, 0, 11).unwrap();
         assert_eq!(ledger.begin_retirement(0, first), Err(Error::Pinned));
         ledger.unpin(pin, 0).unwrap();
@@ -462,9 +594,12 @@ mod tests {
         assert_eq!(ledger.verify(0, first), Err(Error::Closing));
         assert!(matches!(ledger.pin(0, first, 0, 12), Err(Error::Closing)));
         assert_eq!(ledger.begin_retirement(0, first), Err(Error::Closing));
-        assert_eq!(ledger.register(0, root(0x3000, 3, 6)), Err(Error::Occupied));
+        assert_eq!(
+            register(&mut ledger, 0, root(0x3000, 3, 6)),
+            Err(Error::Occupied)
+        );
         let reused = root(0x1000, 3, 8);
-        assert_eq!(ledger.register(2, reused), Err(Error::Duplicate));
+        assert_eq!(register(&mut ledger, 2, reused), Err(Error::Duplicate));
         let stale = Retirement {
             slot: 0,
             root: first,
@@ -483,7 +618,7 @@ mod tests {
         ledger.unpin(pin, 0).unwrap();
         ledger.commit_retirement(token).unwrap();
         assert_eq!(ledger.frames, 4);
-        ledger.register(0, reused).unwrap();
+        register(&mut ledger, 0, reused).unwrap();
         let stale = Retirement {
             slot: 0,
             root: first,
@@ -499,7 +634,7 @@ mod tests {
     fn uncertain_retirement_never_reopens_or_releases_the_reservation() {
         let mut ledger = RootLedger::<_, usize, 2>::new();
         let first = root(0x1000, 1, 7);
-        ledger.register(0, first).unwrap();
+        register(&mut ledger, 0, first).unwrap();
         {
             let _abandoned = ledger.begin_retirement(0, first).unwrap();
         }
@@ -511,7 +646,7 @@ mod tests {
         assert!(matches!(ledger.pin(0, first, 0, 1), Err(Error::Closing)));
         assert_eq!(ledger.begin_retirement(0, first), Err(Error::Closing));
         assert_eq!(
-            ledger.register(1, root(0x1000, 2, 4)),
+            register(&mut ledger, 1, root(0x1000, 2, 4)),
             Err(Error::Duplicate)
         );
     }
@@ -521,9 +656,9 @@ mod tests {
         let mut ledger = RootLedger::<_, usize, 2>::new();
         let full = root(0x1000, 1, usize::MAX);
         let peer = root(0x2000, 2, 1);
-        ledger.register(0, full).unwrap();
-        assert_eq!(ledger.validate_admission(1, peer), Err(Error::Overflow));
-        assert_eq!(ledger.register(1, peer), Err(Error::Overflow));
+        register(&mut ledger, 0, full).unwrap();
+        assert_eq!(ledger.admission_total(1, peer), Err(Error::Overflow));
+        assert_eq!(register(&mut ledger, 1, peer), Err(Error::Overflow));
         assert_eq!(ledger.frames, usize::MAX);
         assert_eq!(ledger.verify(1, peer), Err(Error::Missing));
         // A corrupted aggregate must not withdraw even an exact entry.
@@ -534,7 +669,7 @@ mod tests {
         ledger.frames = usize::MAX;
         retire(&mut ledger, 0, full);
         assert!(ledger.is_empty());
-        ledger.register(0, root(0x1000, 3, 1)).unwrap();
+        register(&mut ledger, 0, root(0x1000, 3, 1)).unwrap();
         ledger.frames = 2;
         assert_eq!(
             ledger.begin_retirement(0, root(0x1000, 3, 1)),

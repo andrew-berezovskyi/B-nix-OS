@@ -6,7 +6,7 @@
 //! callback or I/O path. The enclosing ordinary scheduler still owns all
 //! process admission and execution on the verified BSP.
 
-use super::root_ledger::{Error, ExecutionPin, Reservation, Retirement, RootLedger};
+use super::root_ledger::{Admission, Error, ExecutionPin, Reservation, Retirement, RootLedger};
 use crate::arch::irq_lock::IrqLock;
 
 pub(super) struct RootRegistry<Identity, Cpu, const N: usize> {
@@ -33,16 +33,28 @@ impl<Identity: Copy + Eq + Send, Cpu: Copy + Eq + Send, const N: usize>
         }
     }
 
-    pub(super) fn validate_admission(
+    pub(super) fn validate_unpublished(&self, root: Reservation<Identity>) -> Result<(), Error> {
+        self.transact(|ledger| ledger.validate_unpublished(root))
+    }
+
+    pub(super) fn begin_admission(
         &self,
         slot: usize,
         root: Reservation<Identity>,
-    ) -> Result<(), Error> {
-        self.transact(|ledger| ledger.validate_admission(slot, root))
+    ) -> Result<Admission<Identity>, Error> {
+        self.transact(|ledger| ledger.begin_admission(slot, root))
     }
 
-    pub(super) fn register(&self, slot: usize, root: Reservation<Identity>) -> Result<(), Error> {
-        self.transact(|ledger| ledger.register(slot, root))
+    pub(super) fn verify_admission(&self, admission: &Admission<Identity>) -> Result<(), Error> {
+        self.transact(|ledger| ledger.verify_admission(admission))
+    }
+
+    pub(super) fn commit_admission(&self, admission: Admission<Identity>) -> Result<(), Error> {
+        self.transact(|ledger| ledger.commit_admission(admission))
+    }
+
+    pub(super) fn abort_admission(&self, admission: Admission<Identity>) -> Result<(), Error> {
+        self.transact(|ledger| ledger.abort_admission(admission))
     }
 
     pub(super) fn verify(&self, slot: usize, root: Reservation<Identity>) -> Result<(), Error> {
@@ -96,8 +108,8 @@ mod tests {
     fn contending_registry_handles_restore_local_if_and_keep_tokens_outside_the_lock() {
         let registry = RootRegistry::<_, usize, 2>::new();
         let first = root(0x1000, 1, 7);
-        registry.validate_admission(0, first).unwrap();
-        registry.register(0, first).unwrap();
+        let admission = registry.begin_admission(0, first).unwrap();
+        registry.commit_admission(admission).unwrap();
         let held = registry.ledger.try_lock().unwrap();
         assert!(!test_interrupts_enabled());
         let attempted = Barrier::new(2);
@@ -142,8 +154,13 @@ mod tests {
                     for generation in 1..=64 {
                         let initial = root(physical, generation, 8);
                         let reused = root(physical, generation + 64, 9);
-                        registry.validate_admission(slot, initial).unwrap();
-                        registry.register(slot, initial).unwrap();
+                        registry.validate_unpublished(initial).unwrap();
+                        let admission = registry.begin_admission(slot, initial).unwrap();
+                        registry.verify_admission(&admission).unwrap();
+                        assert!(test_interrupts_enabled());
+                        phase.wait();
+                        assert_eq!(registry.verify(slot, initial), Err(Error::Pending));
+                        registry.commit_admission(admission).unwrap();
                         let pin = registry.pin(slot, initial, slot, generation).unwrap();
                         assert!(test_interrupts_enabled());
                         phase.wait();
@@ -154,17 +171,14 @@ mod tests {
                         registry.unpin(pin, slot).unwrap();
                         let retirement = registry.begin_retirement(slot, initial).unwrap();
                         assert!(test_interrupts_enabled());
-                        assert_eq!(
-                            registry.validate_admission(slot, reused),
-                            Err(Error::Occupied)
-                        );
+                        assert_eq!(registry.begin_admission(slot, reused), Err(Error::Occupied));
                         phase.wait();
                         assert_eq!(registry.verify(slot, initial), Err(Error::Closing));
                         registry.commit_retirement(retirement).unwrap();
-                        registry.register(slot, reused).unwrap();
+                        let admission = registry.begin_admission(slot, reused).unwrap();
                         assert_eq!(registry.verify(slot, initial), Err(Error::Mismatch));
-                        let retirement = registry.begin_retirement(slot, reused).unwrap();
-                        registry.commit_retirement(retirement).unwrap();
+                        registry.verify_admission(&admission).unwrap();
+                        registry.abort_admission(admission).unwrap();
                         assert!(test_interrupts_enabled());
                         phase.wait();
                     }
