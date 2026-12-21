@@ -1,5 +1,9 @@
 # Integration record
 
+## December 21 evening resumption
+
+The [checkpoint's evening resumption](../checkpoints/2026-12-21.md) records a clean 147-worktree audit, pinned local environment, exact four green CI matrices, restored full host gate and independent 14-guest execution-pin verification. Native scoped HeapGuard `2f74e87`, execution pin `29d88a1` and closing-retirement handoff `913d2c3` were merged into `c86fdd8` on the M4 integration lane only. The next combined regression verifies their interaction; neither ordinary multicore scheduling nor generalized persistence has reached acceptance.
+
 ## December 21 planned stop
 
 The [planned stop checkpoint](../checkpoints/2026-12-21.md) records the final source, exact separate specialist refs, local and remote evidence, branch preservation and estimates. `7802ede` contains the last independently verified ordinary live-slot reservation source. The QA docs-only handoff `1bb8ecf` is integrated; native HeapGuard `2f74e87`, execution-pin `29d88a1` and closing-retirement WIP `9ea658d` remain separately published. No merge to main or further feature work occurred after the owner requested stop.
