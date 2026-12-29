@@ -39,7 +39,15 @@ impl<Slot: Copy> BoundRun<Slot> {
     }
 }
 
+#[cfg(not(test))]
+type DispatchSlot = crate::arch::mp::NativeCpuSlot;
+#[cfg(test)]
+type DispatchSlot = usize;
+
 pub(super) struct RunnableOwner<const N: usize, const C: usize, const Q: usize> {
+    // Immutable physical ordinals, independent of admission and GDT addresses.
+    // 0xff never aliases a slot in the at-most-64-entry affinity mask.
+    physical: [u8; C],
     owners: IrqLock<Owners<N, C, Q>>,
 }
 
@@ -47,15 +55,47 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
     #[cfg(test)]
     pub(super) fn new() -> Result<Self, Error> {
         Ok(Self {
+            physical: core::array::from_fn(|cpu| cpu as u8),
             owners: IrqLock::new(Owners::new()?),
         })
     }
 
     #[cfg(not(test))]
     pub(super) fn from_boot(routes: crate::arch::mp::KernelRoutes<C>) -> Result<Self, Error> {
+        Self::from_routes(routes.bootstrap(), routes.into_secondary())
+    }
+
+    fn from_routes(bsp: usize, secondary: [Option<usize>; C]) -> Result<Self, Error> {
+        let owners = Owners::for_boot(secondary)?;
+        if bsp >= C {
+            return Err(Error::InvalidCpu);
+        }
+        let mut physical = [u8::MAX; C];
+        physical[0] = bsp as u8;
+        let mut seen = 1_u64 << bsp;
+        for (queue, slot) in secondary.into_iter().enumerate().skip(1) {
+            if let Some(slot) = slot {
+                if slot >= C || seen & (1_u64 << slot) != 0 {
+                    return Err(Error::InvalidCpu);
+                }
+                seen |= 1_u64 << slot;
+                physical[queue] = slot as u8;
+            }
+        }
         Ok(Self {
-            owners: IrqLock::new(Owners::for_boot(routes.into_secondary())?),
+            physical,
+            owners: IrqLock::new(owners),
         })
+    }
+
+    fn check_route(&self, cpu: Cpu, slot: DispatchSlot) -> Result<(), Error> {
+        #[cfg(not(test))]
+        let slot = slot.index();
+        let expected = self.physical.get(cpu).ok_or(Error::InvalidCpu)?;
+        if slot >= C || usize::from(*expected) != slot {
+            return Err(Error::NotOwner);
+        }
+        Ok(())
     }
 
     fn transact<T>(&self, operation: impl FnOnce(&mut Owners<N, C, Q>) -> T) -> T {
@@ -80,23 +120,25 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
 
     /// The caller supplies the masked registered CPU for this logical queue.
     /// Return the sole active grant with its physical execution authority.
-    pub(super) fn dispatch_bound<Slot>(
+    pub(super) fn dispatch_bound(
         &self,
         cpu: Cpu,
-        slot: Slot,
-    ) -> Result<Option<BoundRun<Slot>>, Error> {
+        slot: DispatchSlot,
+    ) -> Result<Option<BoundRun<DispatchSlot>>, Error> {
+        self.check_route(cpu, slot)?;
         self.transact(|owners| owners.dispatch(cpu))
             .map(|next| next.map(|run| BoundRun { run, slot }))
     }
 
     /// Acquire a fresh leaf only for the authoritative running-generation
     /// check. Neither the guest nor the root ledger runs under this guard.
-    pub(super) fn accept_return<Slot: Eq>(
+    pub(super) fn accept_return(
         &self,
         cpu: Cpu,
-        observed: Slot,
-        bound: BoundRun<Slot>,
+        observed: DispatchSlot,
+        bound: BoundRun<DispatchSlot>,
     ) -> Result<Run, Error> {
+        self.check_route(cpu, observed)?;
         if observed != bound.slot {
             return Err(Error::NotOwner);
         }
@@ -335,10 +377,40 @@ mod tests {
     }
 
     #[test]
+    fn physical_routes_are_injective_and_do_not_grant_parked_execution() {
+        type Table = RunnableOwner<2, 4, 2>;
+        for (bsp, routes) in [
+            (4, [None; 4]),
+            (1, [None, Some(1), None, None]),
+            (1, [None, Some(0), Some(0), None]),
+            (1, [None, Some(usize::MAX), None, None]),
+        ] {
+            assert!(matches!(
+                Table::from_routes(bsp, routes),
+                Err(Error::InvalidCpu)
+            ));
+        }
+        let owner = Table::from_routes(1, [None, Some(0), Some(2), None]).unwrap();
+        owner.register_balanced(id(1), 1).unwrap();
+        assert_eq!(owner.dispatch_bound(0, 0), Err(Error::NotOwner));
+        assert_eq!(owner.dispatch_bound(1, 0), Err(Error::CpuUnavailable));
+        assert_eq!(owner.dispatch_bound(2, 2), Err(Error::CpuUnavailable));
+        assert_eq!(owner.dispatch_bound(3, 3), Err(Error::NotOwner));
+        let grant = owner.dispatch_bound(0, 1).unwrap().unwrap();
+        assert_eq!(grant.thread(), id(1));
+        let run = owner.accept_return(0, 1, grant).unwrap();
+        owner.finish(0, &run, Disposition::Retired).unwrap();
+        assert!(owner.is_drained());
+    }
+
+    #[test]
     fn nonzero_physical_slot_returns_through_its_exact_queue_only() {
-        let owner = RunnableOwner::<2, 2, 2>::new().unwrap();
+        let owner = RunnableOwner::<2, 8, 2>::from_routes(7, [None; 8]).unwrap();
         assert_eq!(owner.register_balanced(id(1), 1), Ok(0));
-        let bound = owner.dispatch_bound(0, 7u32).unwrap().unwrap();
+        assert_eq!(owner.dispatch_bound(0, 0), Err(Error::NotOwner));
+        assert_eq!(owner.dispatch_bound(1, 255), Err(Error::NotOwner));
+        assert_eq!(owner.dispatch_bound(8, 7), Err(Error::InvalidCpu));
+        let bound = owner.dispatch_bound(0, 7).unwrap().unwrap();
         assert_eq!(bound.slot(), 7);
         assert_eq!(bound.thread(), id(1));
         assert!(bound.generation() > 0);
@@ -352,7 +424,7 @@ mod tests {
     #[test]
     fn unrelated_queue_or_cpu_cannot_acknowledge_the_current_dispatch() {
         for (queue, slot) in [(1, 7), (0, 3)] {
-            let owner = RunnableOwner::<2, 2, 2>::new().unwrap();
+            let owner = RunnableOwner::<2, 8, 2>::from_routes(7, [None; 8]).unwrap();
             owner.register_balanced(id(1), 1).unwrap();
             let bound = owner.dispatch_bound(0, 7).unwrap().unwrap();
             assert_eq!(
@@ -367,7 +439,7 @@ mod tests {
 
     #[test]
     fn prior_dispatch_on_the_same_physical_slot_cannot_complete_a_later_run() {
-        let owner = RunnableOwner::<1, 1, 1>::new().unwrap();
+        let owner = RunnableOwner::<1, 6, 1>::from_routes(5, [None; 6]).unwrap();
         owner.register_balanced(id(1), 1).unwrap();
         let previous = owner.dispatch_bound(0, 5).unwrap().unwrap();
         owner.finish(0, &previous.run, Disposition::Ready).unwrap();

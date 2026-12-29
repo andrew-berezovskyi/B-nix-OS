@@ -43,11 +43,16 @@ impl Route {
 #[cfg(any(not(feature = "vm-test"), test))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct KernelRoutes<const N: usize> {
+    bootstrap: usize,
     secondary: [Option<usize>; N],
 }
 
 #[cfg(any(not(feature = "vm-test"), test))]
 impl<const N: usize> KernelRoutes<N> {
+    pub(crate) fn bootstrap(&self) -> usize {
+        self.bootstrap
+    }
+
     pub(crate) fn into_secondary(self) -> [Option<usize>; N] {
         self.secondary
     }
@@ -153,6 +158,7 @@ impl<const N: usize> Registry<N> {
         mut acknowledged: impl FnMut(usize) -> bool,
     ) -> Option<KernelRoutes<N>> {
         let empty = KernelRoutes {
+            bootstrap: bsp,
             secondary: [None; N],
         };
         if count == 0
@@ -176,7 +182,10 @@ impl<const N: usize> Registry<N> {
             }
             secondary[queue.get()] = Some(slot);
         }
-        Some(KernelRoutes { secondary })
+        Some(KernelRoutes {
+            bootstrap: bsp,
+            secondary,
+        })
     }
 
     pub(super) fn active_count(&self) -> usize {
@@ -267,6 +276,10 @@ mod tests {
         registry.reserve(1, BSP).unwrap();
         registry.confirm(1, BSP).unwrap();
         let none = [None; 4];
+        assert_eq!(
+            registry.kernel_routes(1, 2, |_| true).unwrap().bootstrap(),
+            1
+        );
         assert_eq!(
             registry
                 .kernel_routes(1, 2, |_| true)
