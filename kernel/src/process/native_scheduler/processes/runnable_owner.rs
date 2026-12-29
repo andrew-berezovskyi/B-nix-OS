@@ -16,6 +16,29 @@ use crate::{
     },
 };
 
+/// Bind one exact queue-issued generation to its verified physical owner.
+/// Queue ordinals and hardware topology slots are different namespaces.
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct BoundRun<Slot> {
+    run: Run,
+    slot: Slot,
+}
+
+impl<Slot: Copy> BoundRun<Slot> {
+    pub(super) fn slot(&self) -> Slot {
+        self.slot
+    }
+
+    pub(super) fn thread(&self) -> ThreadId {
+        self.run.thread()
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.run.generation()
+    }
+}
+
 pub(super) struct RunnableOwner<const N: usize, const C: usize, const Q: usize> {
     owners: IrqLock<Owners<N, C, Q>>,
 }
@@ -42,8 +65,35 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         self.transact(|owners| owners.register_balanced(id, affinity))
     }
 
+    #[cfg(test)]
     pub(super) fn dispatch(&self, cpu: Cpu) -> Result<Option<Run>, Error> {
         self.transact(|owners| owners.dispatch(cpu))
+    }
+
+    /// The caller supplies the masked registered CPU for this logical queue.
+    /// Return the sole active grant with its physical execution authority.
+    pub(super) fn dispatch_bound<Slot>(
+        &self,
+        cpu: Cpu,
+        slot: Slot,
+    ) -> Result<Option<BoundRun<Slot>>, Error> {
+        self.transact(|owners| owners.dispatch(cpu))
+            .map(|next| next.map(|run| BoundRun { run, slot }))
+    }
+
+    /// Acquire a fresh leaf only for the authoritative running-generation
+    /// check. Neither the guest nor the root ledger runs under this guard.
+    pub(super) fn accept_return<Slot: Eq>(
+        &self,
+        cpu: Cpu,
+        observed: Slot,
+        bound: BoundRun<Slot>,
+    ) -> Result<Run, Error> {
+        if observed != bound.slot {
+            return Err(Error::NotOwner);
+        }
+        self.transact(|owners| owners.verify_running(cpu, &bound.run))?;
+        Ok(bound.run)
     }
 
     pub(super) fn finish(
@@ -273,6 +323,53 @@ mod tests {
             assert_eq!(next.thread(), expected);
             owner.finish(0, &next, Disposition::Retired).unwrap();
         }
+        assert!(owner.is_drained());
+    }
+
+    #[test]
+    fn nonzero_physical_slot_returns_through_its_exact_queue_only() {
+        let owner = RunnableOwner::<2, 2, 2>::new().unwrap();
+        assert_eq!(owner.register_balanced(id(1), 1), Ok(0));
+        let bound = owner.dispatch_bound(0, 7u32).unwrap().unwrap();
+        assert_eq!(bound.slot(), 7);
+        assert_eq!(bound.thread(), id(1));
+        assert!(bound.generation() > 0);
+        assert!(test_interrupts_enabled());
+        let run = owner.accept_return(0, 7, bound).unwrap();
+        assert!(test_interrupts_enabled());
+        owner.finish(0, &run, Disposition::Retired).unwrap();
+        assert!(owner.is_drained());
+    }
+
+    #[test]
+    fn unrelated_queue_or_cpu_cannot_acknowledge_the_current_dispatch() {
+        for (queue, slot) in [(1, 7), (0, 3)] {
+            let owner = RunnableOwner::<2, 2, 2>::new().unwrap();
+            owner.register_balanced(id(1), 1).unwrap();
+            let bound = owner.dispatch_bound(0, 7).unwrap().unwrap();
+            assert_eq!(
+                owner.accept_return(queue, slot, bound),
+                Err(Error::NotOwner)
+            );
+            assert!(test_interrupts_enabled());
+            assert_eq!(owner.dispatch(0), Err(Error::ActiveGrant));
+            assert_eq!(owner.revoke_inactive(0), Err(Error::ActiveGrant));
+        }
+    }
+
+    #[test]
+    fn prior_dispatch_on_the_same_physical_slot_cannot_complete_a_later_run() {
+        let owner = RunnableOwner::<1, 1, 1>::new().unwrap();
+        owner.register_balanced(id(1), 1).unwrap();
+        let previous = owner.dispatch_bound(0, 5).unwrap().unwrap();
+        owner.finish(0, &previous.run, Disposition::Ready).unwrap();
+        let current = owner.dispatch_bound(0, 5).unwrap().unwrap();
+        assert_ne!(previous.generation(), current.generation());
+        assert_eq!(owner.accept_return(0, 5, previous), Err(Error::StaleGrant));
+        assert!(test_interrupts_enabled());
+        assert_eq!(owner.dispatch(0), Err(Error::ActiveGrant));
+        let run = owner.accept_return(0, 5, current).unwrap();
+        owner.finish(0, &run, Disposition::Retired).unwrap();
         assert!(owner.is_drained());
     }
 }

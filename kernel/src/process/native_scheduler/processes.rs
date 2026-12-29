@@ -404,20 +404,32 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         self.step_inner(frames, None, Some(service))
     }
 
-    /// The runnable owner's IRQ leaf transaction ends before returning the
-    /// dispatch grant. No scheduler reference accompanies this authority.
-    fn next_run(&mut self) -> Result<(crate::arch::mp::NativeCpuSlot, Run), Error> {
-        let cpu = crate::arch::mp::native_bsp_slot()
+    fn dispatch_cpu() -> Result<crate::arch::mp::NativeCpuSlot, Error> {
+        crate::arch::mp::native_bsp_slot()
             .filter(|_| paging::interrupts_disabled())
             .ok_or(Error::Control(
                 "native dispatch requires the verified masked BSP",
-            ))?;
-        let run = self
-            .owners
+            ))
+    }
+
+    /// Queue zero is the only authorized BSP queue, regardless of the
+    /// topology ordinal assigned to the verified hardware owner.
+    #[cfg(not(feature = "vm-test"))]
+    fn next_run(&self) -> Result<runnable_owner::BoundRun<crate::arch::mp::NativeCpuSlot>, Error> {
+        let cpu = Self::dispatch_cpu()?;
+        self.owners
+            .dispatch_bound(BSP_QUEUE, cpu)
+            .map_err(|_| Error::Control("native queue dispatch ownership failed"))?
+            .ok_or(Error::Control("process table has no runnable task"))
+    }
+
+    #[cfg(feature = "vm-test")]
+    fn next_run(&mut self) -> Result<Run, Error> {
+        Self::dispatch_cpu()?;
+        self.owners
             .dispatch(BSP_QUEUE)
             .map_err(|_| Error::Control("native queue dispatch ownership failed"))?
-            .ok_or(Error::Control("process table has no runnable task"))?;
-        Ok((cpu, run))
+            .ok_or(Error::Control("process table has no runnable task"))
     }
 
     #[cfg(feature = "vm-test")]
@@ -430,7 +442,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         )>,
         external: Option<&mut dyn native_files::ExternalService>,
     ) -> Result<Event, Error> {
-        let (_, run) = self.next_run()?;
+        let run = self.next_run()?;
         let index = self
             .index(run.thread())
             .expect("ready process owns a live root");
@@ -1049,7 +1061,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 continue;
             }
             let trace = core::mem::take(&mut trace_yield_successor);
-            let (cpu, run) = match self.next_run() {
+            let run = match self.next_run() {
                 Ok(dispatch) => dispatch,
                 Err(error) => break 'schedule Err(error),
             };
@@ -1068,10 +1080,10 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 index,
                 &mut self.live,
                 &self.root_ledger,
-                cpu,
                 self.console.may_read(id),
                 external.is_some(),
-            );
+            )
+            .complete(&self.owners);
             let images = Some((tables, archive));
             let event = match external.as_mut() {
                 Some(service) => {
