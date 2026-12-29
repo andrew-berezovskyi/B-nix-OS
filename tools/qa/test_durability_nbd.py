@@ -293,10 +293,13 @@ class DurabilityTest(unittest.TestCase):
         import io
         self.assertIsNone(timeout_marker(TIMEOUT_MARKER))
         self.assertEqual(timeout_marker(TIMEOUT_MARKER + b"\r\n"), TIMEOUT_MARKER)
+        last = TIMEOUT_MARKER.replace(b"polls=20", b"polls=16777216")
+        self.assertEqual(timeout_marker(last + b"\n"), last)
         with self.assertRaises(ValueError):
             await_timeout(io.BytesIO(), watchdog_ns=0)
         for bad in [TIMEOUT_MARKER.replace(b"Some(65535)", b"Some(0)"),
                     TIMEOUT_MARKER.replace(b"polls=20", b"polls=4294967296"),
+                    TIMEOUT_MARKER.replace(b"polls=20", b"polls=16777217"),
                     TIMEOUT_MARKER.replace(b"Some(25001001)", b"Some(25000999)"),
                     TIMEOUT_MARKER.replace(b"status=None", b"status=Some(1)"),
                     TIMEOUT_MARKER.replace(b"resampled=1", b"resampled=0"),

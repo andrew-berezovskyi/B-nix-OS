@@ -193,7 +193,8 @@ def guest(serial, report, phase, fixture="streaming", step=None):
         )
         if match:
             start, end, polls, used, last, deadline = map(int, match.groups())
-            if start < deadline <= end < 2**64 and 0 < polls < 2**32 and used == last < 2**16:
+            # notify_and_wait can still observe the deadline on the final watchdog poll.
+            if start < deadline <= end < 2**64 and 0 < polls <= 1 << 24 and used == last < 2**16:
                 deadlines.append(line)
     barriers = [error[0] for error in errors]
     contradiction = bool(errors and (phase != "commit" or len(errors) != 1

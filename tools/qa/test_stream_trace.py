@@ -49,10 +49,11 @@ def order(trace, serial=CLOCK + ERROR):
 
 class NativeMulti(unittest.TestCase):
     def test_deadline_counters_must_fit_the_guest_wire_types(self):
-        valid = CLOCK.replace("144", "65535").replace("polls=100", "polls=4294967295")
+        valid = CLOCK.replace("144", "65535").replace("polls=100", "polls=16777216")
         self.assertEqual(evidence.guest(valid + ERROR, "", "commit")["classification"],
                          "guest-barrier-deadline")
         for malformed in (CLOCK.replace("144", "65536"),
+                          CLOCK.replace("polls=100", "polls=16777217"),
                           CLOCK.replace("polls=100", "polls=4294967296"),
                           CLOCK.replace("Some(65)", f"Some({1 << 64})"),
                           CLOCK.replace("polls=100", "polls=" + "9" * 5000)):
