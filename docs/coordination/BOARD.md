@@ -1,5 +1,7 @@
 # Task board
 
+[Service ownership](../checkpoints/2026-12-29.md#reducer-and-service-ownership) follows the 21f2acf promotion. Lead owns the disjoint archive service rows and native regression. Kernel narrows root retirement to one slot. Platform checks the report stage and checkpoint gates. QA verifies lifecycle rejection and exact boot evidence. Keep VM runs serial.
+
 Latest [drain checks](../checkpoints/2026-12-29.md#completion-delivery-and-barriers) follow integration at 76c2265. Lead runs the exact combined export. Kernel reviews the watchdog IRQ and dispatch close. Platform isolates native snapshot retirement. QA audits transport counts and recovery images. Earlier allocations below are historical.
 
 [Active candidate work](../checkpoints/2026-12-29.md#completion-delivery-and-barriers) covers exact publication phases (lead), the linked two-owner return test (Kernel), failed sync ownership (Platform) and process heap class validation (QA). Preserve all prior evidence. Require native dispatch, storage and failure/reopen suites before acceptance.

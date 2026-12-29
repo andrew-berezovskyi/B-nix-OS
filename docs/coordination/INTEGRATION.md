@@ -2,6 +2,8 @@
 
 ## December 29
 
+Fast-forwarded 76c2265 to 21f2acf after both AP phase and inbox candidate checks passed. See [exact evidence and successor scope](../checkpoints/2026-12-29.md#reducer-and-service-ownership).
+
 The [76c2265 promotion](../checkpoints/2026-12-29.md#completion-delivery-and-barriers) supersedes the 806846f hold. Keep candidate and replay verdicts separate. Require independent review and exact CI for each successor. Keep main unchanged.
 
 Preserve the [e81be41 range failure](../checkpoints/2026-12-29.md#range-barrier-incident). Its local reproduction workload on b15b8ff uses the same guest deadline, a fully initialized regular file and a smaller dirty write set. Require exact remote checks before further promotion.

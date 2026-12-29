@@ -2,6 +2,8 @@
 
 ## Current baseline
 
+Resume from [reducer and service ownership](checkpoints/2026-12-29.md#reducer-and-service-ownership). Check origin and exact workflows first. Separate the last fast-forward from the newer validation trees. The BSP still owns all ordinary user dispatch. Retain the negative sleep cancellation and the two earlier intermittent storage failures.
+
 Read [completion delivery and barriers](checkpoints/2026-12-29.md#completion-delivery-and-barriers) first. Compare origin with the exact tested candidates. The AP phase suite is isolated. The new inbox carries an owned result on the ordinary BSP and does not yet authorize concurrent entry.
 
 Start with the [repeat wake handoff](checkpoints/2026-12-29.md#repeat-wake-handoff). Inspect the exact successor production logs and workflow before promotion. Preserve the 806846f failure. Review separate child queue reservations and combined data preview independently. Neither enables ordinary AP execution or durable combined writes.
