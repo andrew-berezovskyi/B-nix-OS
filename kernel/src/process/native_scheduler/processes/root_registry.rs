@@ -128,8 +128,19 @@ impl<Identity: Copy + Eq + Send, Cpu: Copy + Eq + Send, const N: usize>
         self.transact(|ledger| ledger.pin(slot, root, cpu, generation))
     }
 
-    pub(super) fn unpin(&self, pin: ExecutionPin<Identity, Cpu>, cpu: Cpu) -> Result<(), Error> {
-        self.transact(|ledger| ledger.unpin(pin, cpu))
+    /// Check the actual restored Task outside the IRQ leaf, then consume the
+    /// exact slot, scheduler generation and registered CPU in one transaction.
+    /// Refusal is fail-closed: losing an unverified token never clears its pin.
+    pub(super) fn withdraw(
+        &self,
+        pin: ExecutionPin<Identity, Cpu>,
+        cpu: Cpu,
+        slot: usize,
+        generation: u64,
+        inactive: impl FnOnce() -> Option<Reservation<Identity>>,
+    ) -> Result<(), Error> {
+        let root = inactive().ok_or(Error::ActiveRoot)?;
+        self.transact(|ledger| ledger.withdraw(pin, cpu, slot, generation, root))
     }
 
     fn begin_retirement(
@@ -162,6 +173,38 @@ mod tests {
     }
 
     #[test]
+    fn missing_or_unrelated_inactivity_and_foreign_completions_keep_the_charge() {
+        let first = root(0x1000, 1, 7);
+        for (observed, cpu, index, stamp, expected) in [
+            (None, 2, 0, 11, Error::ActiveRoot),
+            (Some(root(0x1000, 2, 7)), 2, 0, 11, Error::Mismatch),
+            (Some(root(0x1000, 1, 6)), 2, 0, 11, Error::Mismatch),
+            (Some(first), 3, 0, 11, Error::StalePin),
+            (Some(first), 2, 1, 11, Error::StalePin),
+            (Some(first), 2, 0, 10, Error::StalePin),
+        ] {
+            let registry = RootRegistry::<_, usize, 2>::new();
+            let admission = registry.begin_admission(0, first).unwrap();
+            registry.commit_admission(admission).unwrap();
+            let pin = registry.pin(0, first, 2, 11).unwrap();
+            assert_eq!(
+                registry.withdraw(pin, cpu, index, stamp, || {
+                    assert!(test_interrupts_enabled());
+                    assert!(registry.ledger.try_lock().is_some());
+                    observed
+                }),
+                Err(expected)
+            );
+            assert!(matches!(registry.pin(0, first, 3, 12), Err(Error::Pinned)));
+            assert!(matches!(
+                registry.begin_retirement(0, first),
+                Err(Error::Pinned)
+            ));
+            assert!(!registry.is_empty());
+        }
+    }
+
+    #[test]
     fn pinned_record_cannot_be_removed_before_exact_execution_withdrawal() {
         let registry = RootRegistry::<_, usize, 1>::new();
         let first = root(0x1000, 1, 7);
@@ -188,7 +231,7 @@ mod tests {
             Err(Error::Pinned)
         ));
         assert_eq!(table, [Some((first, 1))]);
-        registry.unpin(pin, 0).unwrap();
+        registry.withdraw(pin, 0, 0, 1, || Some(first)).unwrap();
         assert!(matches!(
             registry.assign(&mut table, 0, 0, 1, inspect),
             Err(Error::StalePin)
@@ -245,7 +288,9 @@ mod tests {
             .assign(&mut table, 0, 0, 1, |entry| *entry)
             .unwrap();
         assert_eq!(*assigned.record, second);
-        registry.unpin(assigned.pin, 0).unwrap();
+        registry
+            .withdraw(assigned.pin, 0, 0, 1, || Some(second))
+            .unwrap();
         let new = registry.detach(&mut table, 0, |entry| *entry).unwrap();
         registry.commit_retirement(new.retirement).unwrap();
         assert!(registry.is_empty());
@@ -270,7 +315,7 @@ mod tests {
                 assert!(test_interrupts_enabled());
                 assert!(registry.ledger.try_lock().is_some());
                 assert_eq!(registry.begin_retirement(0, first), Err(Error::Pinned));
-                registry.unpin(pin, 0).unwrap();
+                registry.withdraw(pin, 0, 0, 1, || Some(first)).unwrap();
                 let retirement = registry.begin_retirement(0, first).unwrap();
                 assert!(test_interrupts_enabled());
                 assert!(registry.ledger.try_lock().is_some());
@@ -315,7 +360,9 @@ mod tests {
                             registry.pin(slot, initial, slot, generation),
                             Err(Error::Pinned)
                         ));
-                        registry.unpin(pin, slot).unwrap();
+                        registry
+                            .withdraw(pin, slot, slot, generation, || Some(initial))
+                            .unwrap();
                         let retirement = registry.begin_retirement(slot, initial).unwrap();
                         assert!(test_interrupts_enabled());
                         assert_eq!(registry.begin_admission(slot, reused), Err(Error::Occupied));
