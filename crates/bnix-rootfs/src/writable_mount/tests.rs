@@ -9208,3 +9208,5 @@ fn mounted_fixed_range_rejects_substituted_complete_checkpoint_before_staging() 
 }
 
 mod planner_workspace;
+
+mod retained_budget;
