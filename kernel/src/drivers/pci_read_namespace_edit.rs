@@ -180,8 +180,13 @@ pub(crate) unsafe fn probe_hotplug_virtio_namespace_edit(
         return;
     };
     if let Some(staged) = previous {
+        let prior = match operation {
+            Operation::Create => "empty_absent=1",
+            Operation::Unlink => "report_present=1",
+            _ => panic!("unexpected namespace predecessor"),
+        };
         serial::line(format_args!(
-            "BNIX_VIRTIO_NAMESPACE_EDIT bdf={bus:02x}:00.0 phase=create-reopen slot=1 generation=12 root_lba=8 previous_generation=7 previous_root=2 outcome=prior empty_absent=1 original_payload=600 staged={} old_trees_match=1 writes=0 flushes=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1",
+            "BNIX_VIRTIO_NAMESPACE_EDIT bdf={bus:02x}:00.0 phase={phase} slot=1 generation=12 root_lba=8 previous_generation=7 previous_root=2 outcome=prior {prior} original_payload=600 staged={} old_trees_match=1 writes=0 flushes=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1",
             u8::from(staged),
         ));
         return;
@@ -361,9 +366,9 @@ fn reopen_fixture(
     let entry = fixture_partition(&mut disk)?;
     let mut partition =
         PartitionDevice::new(&mut disk, entry).map_err(|_| "namespace reopen bounds")?;
-    if operation == Operation::Create {
+    if matches!(operation, Operation::Create | Operation::Unlink) {
         let state = recover(&mut partition, &mut [0; BYTES])
-            .map_err(|_| "create reopen checkpoint recovery failed")?;
+            .map_err(|_| "namespace reopen checkpoint recovery failed")?;
         if state.slot == 1
             && state.checkpoint.volume == VOLUME
             && state.checkpoint.generation.get() == 12
@@ -373,13 +378,58 @@ fn reopen_fixture(
             })
         {
             verify_predecessor_trees(&mut partition)?;
-            let staged = verify_new_entry_staging(&mut partition, Kind::File)?;
+            let staged = if operation == Operation::Unlink {
+                verify_unlink_staging(&mut partition)?
+            } else {
+                verify_new_entry_staging(&mut partition, Kind::File)?
+            };
             verify_contents(&mut partition, operation, false)?;
             return Ok(Some(staged));
         }
     }
     verify(&mut partition, operation)?;
     Ok(None)
+}
+
+// The NBD cut model retains complete flush prefixes. Before publication
+// the selected tree must still expose the original file, even when all
+// three new metadata blocks have reached durable media.
+fn verify_unlink_staging(device: &mut impl BlockDevice) -> Result<bool, &'static str> {
+    let mut observed = [0; BYTES];
+    if device.read_blocks(14..15, &mut observed).ok() != Some(BYTES) {
+        return Err("unlink staging leaf read failed");
+    }
+    let mut expected = [0; BYTES];
+    if observed == expected {
+        require_staged_sector(device, 15, &expected)?;
+        require_staged_sector(device, 16, &expected)?;
+        return Ok(false);
+    }
+    directory::encode(NonZeroU64::MIN, &[], &mut expected)
+        .map_err(|_| "unlink staged leaf encoding failed")?;
+    if observed != expected {
+        return Err("unlink staged leaf differs");
+    }
+    let geometry = device.geometry();
+    inode_index::encode(geometry, 15, &[], &mut expected)
+        .map_err(|_| "unlink staged index encoding failed")?;
+    require_staged_sector(device, 15, &expected)?;
+    volume::encode(
+        geometry,
+        16,
+        RootDirectory {
+            inode: NonZeroU64::MIN,
+            uid: OWNER.uid,
+            gid: OWNER.gid,
+            mode: 0o750,
+        },
+        &[Extent { start: 14, end: 15 }],
+        &[Extent { start: 15, end: 16 }],
+        &mut expected,
+    )
+    .map_err(|_| "unlink staged root encoding failed")?;
+    require_staged_sector(device, 16, &expected)?;
+    Ok(true)
 }
 
 fn verify_new_entry_staging(
@@ -504,7 +554,7 @@ fn require_staged_sector(
     let mut observed = [0; BYTES];
     if device.read_blocks(lba..lba + 1, &mut observed).ok() != Some(BYTES) || observed != *expected
     {
-        return Err("create staged sector differs");
+        return Err("namespace staged sector differs");
     }
     Ok(())
 }
@@ -586,6 +636,7 @@ fn verify_contents<D: BlockDevice>(
     };
     let payload_name = match operation {
         Operation::Rename => RENAMED,
+        Operation::Unlink if !published => SOURCE,
         Operation::Create | Operation::Mkdir | Operation::Rmdir => SOURCE,
         Operation::Unlink => {
             if !matches!(read(SOURCE), Err(Error::Missing))
