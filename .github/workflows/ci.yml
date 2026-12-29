@@ -610,7 +610,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p target/bnix
-          cargo xtask test --suite storage-combined-service | tee target/bnix/ordinary-combined-storage.result.txt
+          cargo xtask test --suite storage-combined-service 2>&1 | tee target/bnix/ordinary-combined-storage.result.txt
       - name: Record disposable media hashes
         if: always()
         run: |
