@@ -1,5 +1,5 @@
 //! Ordinary boot must retire every AP timer before the parked handoff.
-//! This checks the aggregate boot report. CPU identity remains the registry's job.
+//! These Q35 fixtures use a dense topology with BSP 0 and first AP 1.
 
 use super::Result;
 
@@ -42,6 +42,36 @@ pub(super) fn verdict(log: &str, cpus: u8, authority: bool) -> Result {
         )
         .into());
     }
+    let mut wakes = log
+        .lines()
+        .filter(|line| line.contains("BNIX_AP_DIRECTED_WAKE"));
+    if let Some(handoff) = handoff {
+        let registry = format!(
+            "BNIX_CPU_REGISTRY_OK cpus={cpus} bsp_slot=0 registered={cpus} ap_rsp0={aps} native_owners=1"
+        );
+        let expected = format!(
+            "BNIX_AP_DIRECTED_WAKE_OK cpus={cpus} aps={aps} generation=5 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded lvt=masked if=masked routes=unchanged user_owners=1"
+        );
+        let mut owners = log
+            .lines()
+            .filter(|line| line.contains("BNIX_CPU_REGISTRY"));
+        let mut lines = log.lines();
+        if owners.next() != Some(registry.as_str())
+            || owners.next().is_some()
+            || !lines
+                .by_ref()
+                .take_while(|line| *line != timer)
+                .any(|line| line == registry)
+            || !lines.by_ref().any(|line| line == handoff)
+            || lines.next() != Some(expected.as_str())
+            || wakes.next() != Some(expected.as_str())
+        {
+            return Err("missing ordered directed AP wake after the parked handoff".into());
+        }
+    }
+    if wakes.next().is_some() {
+        return Err("unexpected or duplicate directed AP wake".into());
+    }
     Ok(())
 }
 
@@ -52,6 +82,9 @@ mod tests {
     const TIMER: &str = "BNIX_AP_TIMER_OWNER_OK cpus=4 aps=3 generation=3 deliveries=3 eois=3 frames=guarded lvt=masked if=masked routes=unchanged";
     const REARM: &str = "BNIX_AP_TIMER_REARM_OK cpus=4 aps=3 generation=4 deliveries=3 eois=3 frames=guarded lvt=masked if=masked routes=unchanged";
     const HANDOFF: &str = "BNIX_AP_PARKED_HANDOFF_OK cpus=4 aps=3 generation=4 acknowledged=3 irq=masked user_owners=1";
+    const WAKE: &str = "BNIX_AP_DIRECTED_WAKE_OK cpus=4 aps=3 generation=5 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded lvt=masked if=masked routes=unchanged user_owners=1";
+    const REGISTRY: &str =
+        "BNIX_CPU_REGISTRY_OK cpus=4 bsp_slot=0 registered=4 ap_rsp0=3 native_owners=1";
 
     #[test]
     fn all_parked_aps_acknowledge_after_timer_retirement() {
@@ -65,7 +98,15 @@ mod tests {
             let rearm = format!(
                 "BNIX_AP_TIMER_REARM_OK cpus={cpus} aps={aps} generation=4 deliveries={aps} eois={aps} frames=guarded lvt=masked if=masked routes=unchanged"
             );
-            let serial = format!("{timer}\r\nother diagnostic\r\n{rearm}\r\n{handoff}\r\n");
+            let registry = format!(
+                "BNIX_CPU_REGISTRY_OK cpus={cpus} bsp_slot=0 registered={cpus} ap_rsp0={aps} native_owners=1"
+            );
+            let wake = format!(
+                "BNIX_AP_DIRECTED_WAKE_OK cpus={cpus} aps={aps} generation=5 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded lvt=masked if=masked routes=unchanged user_owners=1"
+            );
+            let serial = format!(
+                "{registry}\r\n{timer}\r\nother diagnostic\r\n{rearm}\r\n{handoff}\r\n{wake}\r\n"
+            );
             verdict(&serial, cpus, true).unwrap();
             assert!(verdict(&serial, cpus, false).is_err());
         }
@@ -91,7 +132,10 @@ mod tests {
             format!("{}\n{REARM}\n{HANDOFF}", TIMER.replace("eois=3", "eois=2")),
             format!("{TIMER}\n{REARM}\n{HANDOFF} trailing"),
         ] {
-            assert!(verdict(&log, 4, true).is_err(), "{log}");
+            assert!(
+                verdict(&format!("{REGISTRY}\n{log}\n{WAKE}"), 4, true).is_err(),
+                "{log}"
+            );
         }
         for (field, wrong) in [
             ("cpus=4", "cpus=8"),
@@ -101,7 +145,10 @@ mod tests {
             ("irq=masked", "irq=enabled"),
             ("user_owners=1", "user_owners=2"),
         ] {
-            let log = format!("{TIMER}\n{REARM}\n{}", HANDOFF.replace(field, wrong));
+            let log = format!(
+                "{REGISTRY}\n{TIMER}\n{REARM}\n{}\n{WAKE}",
+                HANDOFF.replace(field, wrong)
+            );
             assert!(verdict(&log, 4, true).is_err(), "{log}");
         }
     }
@@ -115,12 +162,41 @@ mod tests {
             ("if=masked", "if=enabled"),
             ("lvt=masked", "lvt=armed"),
         ] {
-            let log = format!("{TIMER}\n{}\n{HANDOFF}", REARM.replace(field, wrong));
+            let log = format!(
+                "{REGISTRY}\n{TIMER}\n{}\n{HANDOFF}\n{WAKE}",
+                REARM.replace(field, wrong)
+            );
             assert!(verdict(&log, 4, true).is_err(), "{log}");
         }
         for field in REARM.split_whitespace().skip(1) {
-            let log = format!("{TIMER}\n{}\n{HANDOFF}", REARM.replace(field, "invalid"));
+            let log = format!(
+                "{REGISTRY}\n{TIMER}\n{}\n{HANDOFF}\n{WAKE}",
+                REARM.replace(field, "invalid")
+            );
             assert!(verdict(&log, 4, true).is_err(), "{log}");
+        }
+    }
+
+    #[test]
+    fn wake_is_unique_directed_and_requires_the_parked_owner() {
+        let prefix = format!("{REGISTRY}\n{TIMER}\n{REARM}\n{HANDOFF}");
+        let valid = format!("{prefix}\n{WAKE}");
+        verdict(&valid, 4, true).unwrap();
+        for wrong in [
+            prefix,
+            format!("{WAKE}\n{valid}"),
+            format!("{valid}\nBNIX_AP_DIRECTED_WAKE_FAILED"),
+            format!("{TIMER}\n{REGISTRY}\n{REARM}\n{HANDOFF}\n{WAKE}"),
+            format!("{REGISTRY}\n{TIMER}\n{REARM}\n{WAKE}\n{HANDOFF}"),
+            valid.replace("bsp_slot=0", "bsp_slot=1"),
+            valid.replace("target_slot=1", "target_slot=0"),
+            valid.replace("target_lapic=1", "target_lapic=2"),
+        ] {
+            assert!(verdict(&wrong, 4, true).is_err());
+        }
+        for field in WAKE.split_whitespace() {
+            let bad = WAKE.replace(field, "invalid");
+            assert!(verdict(&valid.replace(WAKE, &bad), 4, true).is_err());
         }
     }
 
@@ -130,7 +206,7 @@ mod tests {
         let refused = "BNIX_AP_TIMER_OWNER_SKIP cpus=4 aps=3 reason=authority-unavailable";
         for (log, cpus, authority) in [(single, 1, true), (single, 1, false), (refused, 4, false)] {
             verdict(log, cpus, authority).unwrap();
-            for extra in [REARM, HANDOFF, "BNIX_AP_PARKED_HANDOFF_SKIP", log] {
+            for extra in [REARM, HANDOFF, WAKE, "BNIX_AP_PARKED_HANDOFF_SKIP", log] {
                 assert!(verdict(&format!("{log}\n{extra}"), cpus, authority).is_err());
             }
         }
