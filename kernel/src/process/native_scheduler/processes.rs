@@ -984,7 +984,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         assert!(self.archive_files.owns(index, id));
         let detached = self
             .root_ledger
-            .detach(&mut self.live, index, |entry| {
+            .detach(&mut self.live[index], index, |entry| {
                 assert_eq!(entry.id, id);
                 Self::root_reservation(&entry.task)
             })

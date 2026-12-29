@@ -163,7 +163,7 @@ fn two_executors_return_out_of_order_and_the_bootstrap_retires_exactly_once() {
         assert!(!inbox.is_empty());
         assert!(inbox.reserve(cpu, cpu, generation).is_none());
         assert!(matches!(
-            registry.detach(&mut live, index, reservation),
+            registry.detach(&mut live[index], index, reservation),
             Err(RootError::PendingReturn)
         ));
         let Ok(Completion { accepted, receipt }) = receiver.try_receive() else {
@@ -204,7 +204,9 @@ fn two_executors_return_out_of_order_and_the_bootstrap_retires_exactly_once() {
         owners
             .finish(run.queue(), &run, Disposition::Retired)
             .unwrap();
-        let detached = registry.detach(&mut live, index, reservation).unwrap();
+        let detached = registry
+            .detach(&mut live[index], index, reservation)
+            .unwrap();
         assert_eq!(detached.record.id, run.thread());
         assert_eq!(detached.reservation, root);
         assert_eq!(detached.reservation.frames, frames);
@@ -274,7 +276,7 @@ fn close_between_dispatch_and_inbox_reservation_cannot_retire_a_late_return() {
         Err(RootError::Pinned)
     );
     assert!(matches!(
-        registry.detach(&mut live, 0, reservation),
+        registry.detach(&mut live[0], 0, reservation),
         Err(RootError::Pinned)
     ));
     let accepted = owners.accept_return(queue, cpu, bound).unwrap();
@@ -317,7 +319,7 @@ fn close_between_dispatch_and_inbox_reservation_cannot_retire_a_late_return() {
     assert!(inbox.take(cpu, queue, generation - 1).is_none());
     assert!(inbox.take(cpu, BSP, generation).is_none());
     assert!(matches!(
-        registry.detach(&mut live, 0, reservation),
+        registry.detach(&mut live[0], 0, reservation),
         Err(RootError::PendingReturn)
     ));
     let Ok(Completion { accepted, receipt }) = receiver.try_receive() else {
@@ -350,7 +352,7 @@ fn close_between_dispatch_and_inbox_reservation_cannot_retire_a_late_return() {
         .finish(run.queue(), &run, Disposition::Retired)
         .unwrap();
     owners.revoke_inactive(BSP).unwrap();
-    let closed = registry.detach(&mut live, slot, reservation).unwrap();
+    let closed = registry.detach(&mut live[slot], slot, reservation).unwrap();
     assert_eq!(closed.record.slices, 1);
     assert_eq!(closed.reservation, root);
     assert_eq!(
@@ -359,7 +361,7 @@ fn close_between_dispatch_and_inbox_reservation_cannot_retire_a_late_return() {
     );
     registry.commit_retirement(closed.retirement).unwrap();
     assert!(matches!(
-        registry.detach(&mut live, slot, reservation),
+        registry.detach(&mut live[slot], slot, reservation),
         Err(RootError::Missing)
     ));
     assert_eq!(owners.dispatch_local(BSP), Err(OwnerError::CpuUnavailable));
