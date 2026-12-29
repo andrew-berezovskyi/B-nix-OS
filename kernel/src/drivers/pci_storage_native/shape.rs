@@ -8,6 +8,21 @@ use self::alloc::vec::Vec;
 use bnix_gpt::Geometry;
 use bnix_rootfs::{Checkpoint, inventory, root_checksum, space::Extent, volume};
 
+#[cfg(any(test, feature = "storage-write-service"))]
+#[path = "shape/planner.rs"]
+pub(crate) mod planner;
+
+// All enrolled native roots have a single 512-byte index page. Every non-root
+// identity fits one 16-byte entry and can claim up to 29 payload extents.
+pub(crate) const SINGLE_PAGE: Demand = {
+    const ENTRIES: usize = (512 - 32 - 4) / 16;
+    Demand {
+        nodes: ENTRIES,
+        jobs: ENTRIES,
+        claims: 4 + ENTRIES * 29,
+    }
+};
+
 pub(crate) fn filled<T: Clone>(length: usize, value: T) -> Result<Vec<T>, &'static str> {
     let mut buffer = Vec::new();
     buffer
