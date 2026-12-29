@@ -222,6 +222,14 @@ jobs:
               --published "$scratch/unlink-media/published.raw" \
               --run-dir "$scratch/unlink-matrix" | tee target/bnix/unlink-crash.result.txt
           fi
+      - name: Report retained unlink phases after a failed create job
+        if: failure() && matrix.profile == 'create'
+        run: |
+          dir=target/bnix/virtio-unlink
+          if [[ -d "$dir" ]]; then
+            python3 -B tools/qa/stream_trace.py --unlink-dir "$dir" > "$dir/unlink.analysis.part"
+            mv -- "$dir/unlink.analysis.part" "$dir/unlink.analysis.json"
+          fi
       - name: Upload interruption evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -232,6 +240,7 @@ jobs:
             target/bnix/**/*.log
             target/bnix/**/*.result.txt
             target/bnix/mutable-crash-evidence.tar
+            target/bnix/virtio-unlink/unlink.analysis.json
             target/bnix/virtio-*/**/*.qemu.trace.events
             target/bnix/virtio-*/disk-*/write-probe.raw
 
