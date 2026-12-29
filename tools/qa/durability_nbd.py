@@ -131,11 +131,28 @@ def await_timeout(serial, watchdog_ns=FLUSH_HOLD_NS):
     raise ValueError("host watchdog expired waiting for the guest terminal FLUSH timeout")
 
 
+def dirty_spans(ranges):
+    """Merge adjacent or overlapping byte intervals in a single bounded epoch."""
+    if not ranges:
+        return
+    ranges.sort()
+    start, end = ranges[0]
+    for left, right in ranges[1:]:
+        if left > end:
+            yield start, end
+            start = left
+        end = max(end, right)
+    yield start, end
+
+
 class Export:
     def __init__(self, data, durable, trace, readonly, cut_before, cut_after, timing=None,
                  fail_first_flush=False, timeout_serial=None, fail_second_write=False,
                  fail_final_flush_after_durable=False):
         self.staged = data
+        # At most MAX_REQUESTS intervals per connection. Only the staged
+        # bytes are authoritative when writes overlap or arrive out of order.
+        self.dirty = []
         self.durable = durable
         self.trace = trace
         self.readonly = readonly
@@ -259,15 +276,21 @@ class Export:
                 return "cut"
             if command == WRITE:
                 self.staged[offset:offset + length] = payload
+                self.dirty.append((offset, offset + length))
             elif not self.readonly:
-                self.durable.seek(0)
-                self.durable.write(self.staged)
+                # durable.raw was initialized and synced before negotiation.
+                # Avoid dirtying unrelated pages, even on a clean FLUSH.
+                for start, end in dirty_spans(self.dirty):
+                    self.durable.seek(start)
+                    if self.durable.write(memoryview(self.staged)[start:end]) != end - start:
+                        raise OSError("short durable image write")
                 self.durable.flush()
                 if timing_key:
                     self.record_timing("fsync_start", **timing_key)
                 os.fsync(self.durable.fileno())
                 if timing_key:
                     self.record_timing("fsync_end", **timing_key)
+                self.dirty.clear()
             self.record("applied", ordinal=ordinal, operation=operation, durable=command == FLUSH)
             if self.fail_final_flush_after_durable and ordinal == 8:
                 # The real fsync has succeeded. Return an error instead of a

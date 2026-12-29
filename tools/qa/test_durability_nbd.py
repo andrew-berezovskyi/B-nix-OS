@@ -64,6 +64,39 @@ def connect(path):
 
 
 class DurabilityTest(unittest.TestCase):
+    def test_dirty_spans_cover_only_the_written_bytes(self):
+        from durability_nbd import dirty_spans
+        self.assertEqual(list(dirty_spans([])), [])
+        spans = [(9, 12), (2, 6), (4, 7), (2, 3), (12, 14), (2, 6)]
+        self.assertEqual(list(dirty_spans(spans)), [(2, 7), (9, 14)])
+        self.assertEqual(list(dirty_spans([(i * SECTOR, (i + 1) * SECTOR)
+                                           for i in range(82, 77, -1)])),
+                         [(78 * SECTOR, 83 * SECTOR)])
+
+    def test_overlapping_epochs_and_clean_flush_preserve_unrelated_bytes(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            original = root / "fresh.raw"
+            expected = bytearray(bytes(range(256)) * 8)
+            original.write_bytes(expected)
+            with self.fixture(root, "epochs", original, "--timing") as (folder, path):
+                durable = folder / "durable.raw"
+                with connect(path) as channel:
+                    for epoch in [[(2045, b"end"), (511, b"abcd"), (509, b"XYZ")],
+                                  [], [(0, b"first"), (514, b"last")]]:
+                        old = bytes(expected)
+                        for start, payload in epoch:
+                            self.assertEqual(exchange(channel, 1, start, len(payload), payload), 0)
+                            expected[start:start + len(payload)] = payload
+                        self.assertEqual(durable.read_bytes(), old)
+                        self.assertEqual(exchange(channel, 3), 0)
+                        self.assertEqual(durable.read_bytes(), expected)
+                    exchange(channel, 2)
+            events = [json.loads(line)["event"] for line in
+                      (folder / "timing.jsonl").read_text().splitlines()]
+            self.assertEqual(events.count("fsync_start"), 3)
+            self.assertEqual(events.count("fsync_end"), 3)
+
     @contextmanager
     def fixture(self, root, name, initial, *arguments):
         folder = root / name
