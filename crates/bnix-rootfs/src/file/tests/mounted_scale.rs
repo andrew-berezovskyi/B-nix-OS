@@ -584,6 +584,35 @@ fn mounted_regular_file_32_mib_and_1_015_entry_namespace_survive_actual_reopen()
             let peer = owner
                 .open(id(2), "report", Access::ReadOnly, lookup.writable())
                 .unwrap();
+            // Descriptor ordinals are per process. Reusing a process ID must
+            // not restore either an old handle or its owner's credentials.
+            assert_eq!(writer, peer);
+            let baseline = owner.ownership();
+            owner.register(id(3), OWNER).unwrap();
+            let retired = owner
+                .open(id(3), "report", Access::ReadWrite, lookup.writable())
+                .unwrap();
+            assert_eq!(retired, writer);
+            owner.remove(id(3)).unwrap();
+            assert_eq!(owner.ownership(), baseline);
+            owner.register(id(3), OTHER).unwrap();
+            assert_eq!(
+                owner.register(id(3), OWNER),
+                Err(MountError::DuplicateProcess)
+            );
+            assert_eq!(
+                owner.seek(id(3), retired, FileSeek::Absolute(1), lookup.writable()),
+                Err(MountError::InvalidDescriptor)
+            );
+            for (process, access) in [(3, Access::ReadOnly), (2, Access::ReadWrite)] {
+                assert_eq!(
+                    owner.open(id(process), "report", access, lookup.writable()),
+                    Err(MountError::Lookup(volume_read::Error::Denied))
+                );
+            }
+            owner.remove(id(3)).unwrap();
+            assert_eq!(owner.ownership(), baseline);
+            assert_eq!(owner.checkpoint(), before.state.current);
             assert_eq!(
                 owner
                     .read(
