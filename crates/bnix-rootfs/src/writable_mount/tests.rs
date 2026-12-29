@@ -2960,7 +2960,7 @@ fn split_root_nested_create_and_remove_preserve_both_leaf_pages_across_reopen() 
         )
         .unwrap();
         assert!(root.directory_extents().eq([extent(4, 5), extent(18, 19)]));
-        for lba in [4, 18, 13, 14] {
+        for lba in [4, 6, 7, 13, 14, 18] {
             assert_eq!(owner.device.sectors[lba], original[lba]);
         }
         let mut reopened = mount(&mut disk);
@@ -3020,10 +3020,58 @@ fn split_root_nested_directory_edits_preserve_peers_and_refuse_unconfirmed_roots
             edit_nested_directory(&mut reopened, id(1), "docs/notes", "new", None, &[]).unwrap();
             assert_eq!(mount(&mut disk).checkpoint().generation, id(10));
         }
-        for lba in [4, 18, 13, 14] {
+        for lba in [4, 6, 7, 13, 14, 18] {
             assert_eq!(disk.sectors[lba], original[lba]);
         }
     }
+}
+
+#[test]
+fn split_root_nested_create_refuses_multi_block_index_before_staging() {
+    let mut disk = multipage_nested_disk();
+    let original = disk.sectors;
+    let mut owner = mount(&mut disk);
+    owner.register(id(1), OWNER).unwrap();
+    let result = owner.create_file_in(
+        id(1),
+        NestedCreation {
+            parent: "docs/notes",
+            name: "fresh",
+            mode: 0o640,
+        },
+        &[],
+        multipage_lookup(&mut Lookup::new()),
+        namespace_edit::Scratch {
+            nodes: &mut [inventory::Node::default(); 8],
+            jobs: &mut [inventory::DirectoryJob::default(); 4],
+            current_claims: &mut [EMPTY; 24],
+            previous_claims: &mut [EMPTY; 24],
+            root: &mut [0; WIDTH],
+            leaf: &mut [0; WIDTH],
+            index: &mut [0; WIDTH],
+            new_leaf: &mut [0; WIDTH],
+            new_index: &mut [0; WIDTH],
+            transfer: &mut [0; WIDTH],
+        },
+        8,
+    );
+    assert!(
+        matches!(result, Err(Error::Namespace(namespace_edit::Error::Layout))),
+        "{result:?}"
+    );
+    assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+    assert_eq!(owner.device.sectors, original);
+    // Layout is an inconclusive snapshot under namespace_failure. It is
+    // terminal for this mount even when no block has yet been staged.
+    assert!(owner.requires_recovery());
+    let reads = owner.device.reads;
+    assert!(matches!(
+        create_nested(&mut owner, id(1), "docs/notes", "retry", 0o640, &[]),
+        Err(Error::RecoveryRequired)
+    ));
+    assert_eq!(owner.device.reads, reads);
+    assert_eq!((owner.device.writes, owner.device.flushes), (0, 0));
+    assert_eq!(mount(&mut disk).checkpoint().generation, id(8));
 }
 
 fn multipage_lookup(lookup: &mut Lookup) -> LookupScratch<'_> {
