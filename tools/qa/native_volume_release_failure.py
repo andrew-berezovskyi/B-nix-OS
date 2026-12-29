@@ -175,7 +175,7 @@ def check_failure(raw, expect_timeout=False, expect_write_error=False, expect_fi
         before, used, after = map(int, sample.groups())
         end = int(re.search(rb" end_tsc=Some\((\d+)\)", flush[0])[1])
         start_index = int(re.search(rb" used_start=(\d+)", flush[0])[1])
-        require(end <= before <= after and used in (start_index, (start_index + 1) % 65536),
+        require(end <= before <= after < 1 << 64 and used in (start_index, (start_index + 1) % 65536),
                 "invalid post-timeout clock or queue advance")
         ordered(records, [flush[0], samples[0], marker])
     else:
