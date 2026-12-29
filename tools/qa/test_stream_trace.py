@@ -125,6 +125,40 @@ class NativeMulti(unittest.TestCase):
         self.assertIn("guest_cursor_mismatch", wrong["issues"])
         self.assertEqual(wrong["uart_deadline"]["ordering"], "indeterminate")
 
+    def test_checkpoint_uart_matches_deadline_not_the_subsequent_cursor_sample(self):
+        # Native-multi completed six operations before step seven's second barrier.
+        # Only the timing is archived. The sample and the QEMU order are synthetic.
+        timing = ("BNIX_VIRTIO_FLUSH_TIMING begin_tsc=6154326022 end_tsc=Some(6803798872) polls=629868 "
+                  "used_start=481 used_last=Some(481) status=None result=Timeout "
+                  "deadline_tsc=Some(6803539600) timeout=Some(Deadline) deadline_resampled=1\n")
+        sample = ("BNIX_VIRTIO_POST_TIMEOUT before_tsc=Some(6803799000) used=Some(482) "
+                  "after_tsc=Some(6803799010)\n")
+        serial = timing + sample + self.FAILURE
+        guest = evidence.guest(serial, "", "commit", "native-multi")
+        self.assertEqual(guest["classification"], "guest-barrier-deadline")
+        self.assertEqual(guest["native_barrier"]["ordinal"], 14)
+        self.assertEqual(guest["post_timeout"]["state"], "advanced-once")
+
+        # Local schedule positions alone do not predict the used index. Include
+        # the earlier reads so the request really starts at used=481.
+        prefix = request(64, "read") * (481 - 33 - 13) + self.prefix(33).removesuffix(request())
+        head = prefix + NOTIFY + SUBMIT
+        tail = request().split(SUBMIT)[1]
+        for log, delayed in [
+            (head + uart(timing) + tail + uart(sample), True),
+            (head + tail + uart(timing + sample), False),
+            (head + uart(sample) + tail, False),
+        ]:
+            result = self.analyze(log, serial)
+            self.assertEqual(result["native_candidate"]["used_before"], 481)
+            order = result["uart_deadline"]
+            if delayed:
+                self.assertEqual(order["ordering"], "event-logged-after-report-start")
+                self.assertIn("thread_pool_complete", order["later_events"])
+            else:
+                self.assertEqual(order["ordering"], "indeterminate")
+                self.assertEqual(order["later_events"], {})
+
     def test_missing_prior_barrier_and_wrong_phase_are_not_reassigned(self):
         self.assertEqual(self.analyze(self.prefix(37), self.CLOCK + self.FAILURE)["shape"],
                          "inconsistent")
@@ -230,6 +264,45 @@ class NativeRestart(unittest.TestCase):
             report = evidence.trace_requests(io.BytesIO(text.encode()), "commit", boot, "native-restart", 7)
             self.assertIsNone(report["native_candidate"])
             self.assertEqual(report["shape"], "inconsistent")
+
+    def test_seventh_sample_cannot_supply_missing_qemu_completion(self):
+        # Retained root deadline and local failure, with a hypothetical later
+        # cursor observation. The guest's last terminal observation is still 126.
+        timing = ("BNIX_VIRTIO_FLUSH_TIMING begin_tsc=7197613462 end_tsc=Some(7845750198) polls=599793 "
+                  "used_start=126 used_last=Some(126) status=None result=Timeout "
+                  "deadline_tsc=Some(7845468904) timeout=Some(Deadline) deadline_resampled=1\n")
+        sample = ("BNIX_VIRTIO_POST_TIMEOUT before_tsc=Some(7845750200) used=Some(127) "
+                  "after_tsc=Some(7845750230)\n")
+        prefix = request(64, "read") * 123 + self.PREFIX.removesuffix(request()) + NOTIFY + SUBMIT
+        with tempfile.TemporaryDirectory() as folder:
+            serial = Path(folder) / "serial"
+            trace = Path(folder) / "trace"
+            serial.write_bytes((timing + sample + self.ERROR).replace("\n", "\r\n").encode())
+            for tail, shape in [(None, None), ("", "no-ring-evidence"),
+                                (prefix + uart(timing + sample), "open-request-at-cutoff"),
+                                (prefix + uart(timing) + COMPLETE[:-1], "truncated-line")]:
+                args = ["--fixture", "native-restart", "--step", "7", "--serial", str(serial)]
+                if tail is not None:
+                    trace.write_text(tail)
+                    args += ["--trace", str(trace)]
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(evidence.main(args), 0)
+                report = json.loads(out.getvalue())
+                guest = report["guest"]
+                self.assertTrue(report["diagnostic_only"])
+                self.assertEqual(guest["classification"], "guest-barrier-deadline")
+                self.assertEqual(guest["native_barrier"]["ordinal"], 1)
+                self.assertEqual(guest["native_barrier"]["used_start"], 126)
+                self.assertEqual(guest["post_timeout"]["state"], "advanced-once")
+                if shape is None:
+                    self.assertIsNone(report["trace"])
+                    continue
+                observed = report["trace"]
+                self.assertEqual(observed["shape"], shape)
+                self.assertIsNone(observed["native_candidate"])
+                self.assertEqual(observed["uart_deadline"]["ordering"], "indeterminate")
+                self.assertEqual(observed["uart_deadline"]["later_events"], {})
 
     def test_step_phase_and_fixture_are_not_inferred_from_timeouts(self):
         for args in (["--fixture", "native-restart"], ["--step", "7"],
