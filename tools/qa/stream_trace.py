@@ -249,8 +249,18 @@ class DeadlineUART:
 
     def __init__(self, observation):
         self.expected = None
+        self.sample = None
+        self.sample_count = 0
+        self.sample_end = None
+        self.previous_deadline = False
         if observation and observation["classification"] == "guest-barrier-deadline":
             self.expected = observation["flush_timing"][-1].encode("ascii")
+            post = observation.get("post_timeout", {})
+            if post.get("state") in ("unchanged", "advanced-once"):
+                self.sample = (
+                    f"BNIX_VIRTIO_POST_TIMEOUT before_tsc=Some({post['before_tsc']}) "
+                    f"used=Some({post['used']}) after_tsc=Some({post['after_tsc']})"
+                ).encode("ascii")
         self.divisor_latch = False
         self.invalid = False
         self.buffer = bytearray()
@@ -272,7 +282,13 @@ class DeadlineUART:
         if not self.buffer:
             self.start = number
         if value == 10:
-            if self.buffer.removesuffix(b"\r") == self.expected:
+            row = self.buffer.removesuffix(b"\r")
+            if row.startswith(b"BNIX_VIRTIO_POST_TIMEOUT"):
+                self.sample_count += 1
+                if self.previous_deadline and row == self.sample:
+                    self.sample_end = number
+            self.previous_deadline = row == self.expected
+            if self.previous_deadline:
                 self.matches.append(self.start)
             self.buffer.clear()
         elif len(self.buffer) <= len(self.expected) + 1:
@@ -295,6 +311,10 @@ class DeadlineUART:
             later = {name: n for name, n in request["events"].items() if n > first}
             if later:
                 evidence.update(ordering="event-logged-after-report-start", later_events=later)
+                if self.sample_end is not None and self.sample_count == 1:
+                    evidence.update(sample_end_line=self.sample_end, after_sample={
+                        name: n for name, n in later.items() if n > self.sample_end
+                    })
         return evidence
 
 

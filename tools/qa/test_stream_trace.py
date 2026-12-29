@@ -528,6 +528,26 @@ class StreamTrace(unittest.TestCase):
         self.assertNotIn("thread_pool_submit", result["later_events"])
         self.assertIn("virtqueue_flush", result["later_events"])
 
+    def test_completion_after_the_full_post_timeout_sample(self):
+        sample = "BNIX_VIRTIO_POST_TIMEOUT before_tsc=Some(66) used=Some(144) after_tsc=Some(67)\n"
+        prefix = request(evidence.DATA) + NOTIFY + SUBMIT
+        tail = request().split(COMPLETE)[1]
+        serial = CLOCK + sample + ERROR
+        observed = prefix + uart((CLOCK + sample).replace("\n", "\r\n"))
+        result = order(observed + COMPLETE + tail, serial)
+        self.assertEqual(result["sample_end_line"], observed.count("\n"))
+        self.assertEqual(result["after_sample"], result["later_events"])
+        self.assertIn("virtqueue_flush", result["after_sample"])
+        during = order(prefix + uart(CLOCK + sample[:-1]) + COMPLETE + uart("\n") + tail, serial)
+        self.assertNotIn("thread_pool_complete", during["after_sample"])
+        self.assertIn("thread_pool_complete", during["later_events"])
+        for lines in (CLOCK, sample + CLOCK, CLOCK + sample * 2, CLOCK + "x\n" + sample,
+                      CLOCK + sample.strip(), CLOCK + sample.replace("144", "145")):
+            with self.subTest(lines=lines):
+                result = order(prefix + uart(lines) + COMPLETE + tail, serial)
+                self.assertNotIn("after_sample", result)
+                self.assertEqual(result["ordering"], "event-logged-after-report-start")
+
     def test_earlier_missing_or_wrong_uart_text_gives_no_timing_verdict(self):
         log = request(evidence.DATA) + request()
         report = uart(CLOCK)
