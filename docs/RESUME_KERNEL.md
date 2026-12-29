@@ -2,6 +2,8 @@
 
 ## Current baseline
 
+Read [closed dispatch and terminal evidence](checkpoints/2026-12-29.md#closed-dispatch-and-terminal-evidence) first. Compare origin with 15be212. Check the closed-returns candidate and outstanding storage failure before merging any work.
+
 Begin with [return ownership and remount capacity](checkpoints/2026-12-29.md#return-ownership-and-remount-capacity). The streaming barrier failure blocks promotion of 2426ef6. Verify remote tips and disk space before exporting more trees.
 
 ## Earlier checkpoints

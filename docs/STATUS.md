@@ -1,6 +1,6 @@
 # B-nix OS 2.0 status
 
-M4 IN PROGRESS. Integration reached 3714f87. [Later candidates and the streaming failure](checkpoints/2026-12-29.md#return-ownership-and-remount-capacity) have separate evidence. Ordinary user execution remains BSP-only. Main stays at fda17bd pending owner review.
+M4 IN PROGRESS. Integration reached 15be212. [Later candidates and the streaming failure](checkpoints/2026-12-29.md#closed-dispatch-and-terminal-evidence) have separate evidence. Ordinary user execution remains BSP-only. Main stays at fda17bd pending owner review.
 
 ## Prior updates
 
