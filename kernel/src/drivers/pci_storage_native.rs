@@ -17,7 +17,7 @@ pub(super) use shape::filled;
 #[cfg(feature = "storage-read-guard")]
 pub(super) use shape::patch;
 #[cfg(feature = "storage-write-service")]
-pub(super) use shape::planner::Enrollment;
+pub(super) use shape::{guarded_read, planner::Enrollment};
 
 pub(super) const FIRST: u64 = 64;
 pub(super) const LAST: u64 = 2047;
