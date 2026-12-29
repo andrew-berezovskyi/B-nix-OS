@@ -382,6 +382,82 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_cpu_pins_exclude_only_their_exact_slot_and_physical_owner() {
+        let registry = RootRegistry::<_, usize, 3>::new();
+        let first = root(0x1000, 1, 7);
+        let second = root(0x2000, 2, 8);
+        let spare = root(0x3000, 3, 4);
+        for (slot, root) in [first, second, spare].into_iter().enumerate() {
+            let admission = registry.begin_admission(slot, root).unwrap();
+            registry.commit_admission(admission).unwrap();
+        }
+
+        // Keep CPU 2's grant charged for the whole peer scope. This makes
+        // simultaneous ownership deterministic without a scheduling delay.
+        let initial = registry.pin(0, first, 2, 11).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let other = registry.pin(1, second, 5, 12).unwrap();
+                assert!(test_interrupts_enabled());
+                assert!(registry.ledger.try_lock().is_some());
+                for cpu in [2, 5] {
+                    assert!(matches!(
+                        registry.pin(2, spare, cpu, 13),
+                        Err(Error::Pinned)
+                    ));
+                }
+                for (slot, reservation) in [(0, first), (1, second)] {
+                    assert!(matches!(
+                        registry.pin(slot, reservation, 7, 13),
+                        Err(Error::Pinned)
+                    ));
+                    assert!(matches!(
+                        registry.begin_retirement(slot, reservation),
+                        Err(Error::Pinned)
+                    ));
+                }
+                let receipt = registry.withdraw(other, 5, 1, 12, || Some(second)).unwrap();
+                assert!(matches!(
+                    registry.pin(1, second, 7, 13),
+                    Err(Error::PendingReturn)
+                ));
+                assert_eq!(registry.consume_return(receipt, 5, 12, second), Ok(1));
+                assert!(matches!(
+                    registry.pin(1, second, 7, 12),
+                    Err(Error::StalePin)
+                ));
+                assert!(matches!(registry.pin(1, second, 2, 13), Err(Error::Pinned)));
+                // Previous denials spent neither the generation nor CPU 5.
+                let next = registry.pin(1, second, 5, 13).unwrap();
+                let proof = registry.withdraw(next, 5, 1, 13, || Some(second)).unwrap();
+                assert_eq!(registry.consume_return(proof, 5, 13, second), Ok(1));
+                assert!(test_interrupts_enabled());
+            });
+        });
+        assert!(matches!(
+            registry.begin_retirement(0, first),
+            Err(Error::Pinned)
+        ));
+        let proof = registry
+            .withdraw(initial, 2, 0, 11, || Some(first))
+            .unwrap();
+        assert_eq!(registry.consume_return(proof, 2, 11, first), Ok(0));
+        assert!(matches!(
+            registry.pin(0, first, 5, 11),
+            Err(Error::StalePin)
+        ));
+        let moved = registry.pin(0, first, 5, 14).unwrap();
+        let proof = registry.withdraw(moved, 5, 0, 14, || Some(first)).unwrap();
+        assert_eq!(registry.consume_return(proof, 5, 14, first), Ok(0));
+        for (slot, root) in [first, second, spare].into_iter().enumerate() {
+            let retirement = registry.begin_retirement(slot, root).unwrap();
+            registry.commit_retirement(retirement).unwrap();
+        }
+        assert!(registry.is_empty());
+        assert!(test_interrupts_enabled());
+    }
+
+    #[test]
     fn separate_reservations_progress_concurrently_and_close_before_physical_reuse() {
         let registry = RootRegistry::<_, usize, 2>::new();
         let phase = Barrier::new(2);
