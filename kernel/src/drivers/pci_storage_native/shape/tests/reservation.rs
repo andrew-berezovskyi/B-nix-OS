@@ -184,23 +184,96 @@ fn physical_reservation_replays_both_capacity_steps_and_retires_exact_owner() {
     }
 }
 
+/// Model the lexical owner boundaries separately from admission rollback.
+/// A normal release retires the index inside the backend, then the backend
+/// allocation, then the guard, inventory, retained peer and authority owner.
+/// The sizes of backend, authority and scheduler are linked/observed controls;
+/// the projected combined profile has no associated guest observation yet.
+fn check_owner_lifetime(plan: &Reservation, [before, guarded, mounted, running]: [usize; 4]) {
+    let mut heap = held();
+    let mut addresses = [0; COUNT];
+    let observe = |heap: &Heap, bytes, allocations| {
+        let usage = heap.usage();
+        assert_eq!((usage.live_bytes, usage.allocations), (bytes, allocations));
+    };
+    for (index, &request) in plan.requests.iter().enumerate() {
+        addresses[index] = heap.allocate(request).unwrap();
+        match index {
+            4 => observe(&heap, before, 7),
+            8 => observe(&heap, guarded, 11),
+            9 => observe(&heap, guarded + request.size().next_power_of_two(), 12),
+            10 => observe(&heap, mounted, 13),
+            11 => observe(&heap, running, 14),
+            _ => {}
+        }
+    }
+    assert_eq!(heap.usage().peak_bytes, running);
+    // The owner keeps the typed index and both independently addressable
+    // claim arrays across scheduler holds, mount preflight and the range plan.
+    assert_ne!(addresses[2], addresses[3]);
+    assert_ne!(addresses[2], addresses[9]);
+    assert_ne!(addresses[3], addresses[9]);
+    let release = |heap: &mut Heap, index: usize| {
+        assert!(heap.release(addresses[index], plan.requests[index]));
+    };
+    release(&mut heap, 11);
+    observe(&heap, mounted, 13);
+    release(&mut heap, 9);
+    release(&mut heap, 10);
+    observe(&heap, guarded, 11);
+    for i in 5..9 {
+        release(&mut heap, i);
+    }
+    observe(&heap, before, 7);
+    for i in 0..5 {
+        release(&mut heap, i);
+    }
+    observe(&heap, 32_768, 2);
+    // A second mount must see the same charge and ordered allocations.
+    let again = plan.admit(&mut heap).unwrap();
+    assert_eq!(again, addresses);
+    plan.retire(&mut heap, &again);
+    observe(&heap, 32_768, 2);
+    println!(
+        "owner replay: lookup_request={} prepared={before} guarded={guarded} mounted={mounted} held={running} headroom={} retired={}",
+        plan.requests[9].size(),
+        Heap::CAPACITY - running,
+        heap.usage().live_bytes,
+    );
+}
+
 #[test]
 fn physical_reservation_preserves_existing_measured_selected_owners() {
-    let demand = Demand {
-        nodes: 29,
-        jobs: 29,
-        claims: 845,
-    };
-    for (blocks, expected) in [(1984, 103_936), (69_632, 168_448)] {
+    let demand = SINGLE_PAGE;
+    for (blocks, usage) in [
+        (1984, [69_632, 70_656, 87_552, 103_936]),
+        (69_632, [69_632, 135_168, 152_064, 168_448]),
+    ] {
         let geometry = Geometry::new(WIDTH as u32, blocks).unwrap();
-        let plan = Reservation::checked(geometry, [demand; 3], demand.nodes).unwrap();
-        let mut arena = held();
-        let addresses = plan.admit(&mut arena).unwrap();
-        // A compact shallow table has a 512-byte rather than 1024-byte charge.
-        assert_eq!(arena.usage().live_bytes, expected - 512);
-        plan.retire(&mut arena, &addresses);
-        assert_eq!(arena.usage().live_bytes, 32_768);
+        let mut measured = Reservation::checked(geometry, [demand; 3], demand.nodes).unwrap();
+        // Exact 8b117c4 serial controls precede the compact Node change. Only
+        // this request used a different class: order 10 instead of order 9.
+        measured.requests[0] = Allocation::from_size_align(1024, 8).unwrap();
+        check_owner_lifetime(&measured, usage);
+        let compact = Reservation::checked(geometry, [demand; 3], demand.nodes).unwrap();
+        assert_eq!(compact.requests[0].size().next_power_of_two(), 512);
+        check_owner_lifetime(&compact, usage.map(|bytes| bytes - 512));
     }
+}
+
+#[test]
+fn first_patch_lookup_coexists_with_retained_owners_and_retires_before_guard() {
+    let [initial, patched, _] = fixture_demands();
+    let plan =
+        Reservation::checked(geometry(), [initial, initial, patched], patched.nodes).unwrap();
+    assert_eq!(patched.nodes, 1015);
+    assert_eq!(plan.requests[9].size(), 16_240);
+    assert_eq!(plan.requests[9].size().next_power_of_two(), 16_384);
+    assert_eq!(plan.requests[2].size(), 16_368);
+    assert_eq!(plan.requests[2], plan.requests[3]);
+    assert_eq!(plan.requests[0].size(), 16_240);
+    assert_eq!(plan.requests[1].size(), 32);
+    check_owner_lifetime(&plan, [84_000, 149_536, 182_304, 198_688]);
 }
 
 #[test]
