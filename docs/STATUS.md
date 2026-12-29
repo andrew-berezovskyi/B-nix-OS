@@ -1,6 +1,6 @@
 # B-nix OS 2.0 status
 
-Integration reached 1c238da. The [combined volume candidate](checkpoints/2026-12-29.md#combined-read-path-and-scheduler-return) passed 12 focused guests on 8f5e078. Independent QA recomputed all ten raw SHA-256 digests and matched root CRC32C to the six releases. This is a private read-only service profile. General mutable multi-page storage, ordinary parallel process execution and the intermittent FLUSH deadline remain open.
+Integration advanced through eda81c2. The [combined volume candidates](checkpoints/2026-12-29.md#scoped-successor) passed complete descriptor reads and private profile rejection checks on both CPU models. The retained-name control at 77673a9 additionally requires exact metadata even for valid, summary-equivalent alternate trees. This is a private read-only service profile. General mutable multi-page storage, ordinary parallel process execution and the intermittent FLUSH deadline remain open.
 
 M4 remains in progress on `codex/m4-dec20-integration`. The [December 29 checkpoint](checkpoints/2026-12-29.md) supersedes earlier pause instructions and distinguishes baseline results from candidate evidence.
 

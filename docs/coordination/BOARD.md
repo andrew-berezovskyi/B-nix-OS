@@ -1,6 +1,6 @@
 # Task board
 
-Review order after 1c238da: unlink recovery, then the combined read-only profile with inactive return receipts. Kernel owns simultaneous root ownership checks, Platform owns metadata rejection cases and QA verifies guest evidence and full-image digests. The lead owns CI and promotion. A clean read must precede any writable extension.
+Review order after eda81c2: b3cfc62, 77673a9, 74a0bfd, then the joint entry-mount-policy candidate. Kernel owns privileged CPU entry and local timer control, Platform owns fixed-range resource policy and QA verifies guest evidence and full-image digests. The lead owns CI and promotion. No writable extension follows solely from a successful read.
 
 See the [December 29 dependency list](../checkpoints/2026-12-29.md#dependencies) for active Kernel, Platform, QA and integration work. Serialize timed storage guests and preserve the main approval gate.
 

@@ -568,6 +568,10 @@ jobs:
           cargo fetch --locked --manifest-path sdk/ui-components/Cargo.toml
           bash tools/qa/check-lock.sh --ref HEAD
           cargo xtask fetch
+      - name: Lint both selected large fixed-range profiles
+        run: |
+          BNIX_STORAGE_WRITE_SERVICE_PROFILE=q35-rootfs-nested-large-fixed-range-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-write-service -- -D warnings
+          BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-nested-large-fixed-range-reopen-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
       - name: Verify ordinary 32 MiB fixed-range publication and fresh readback
         run: |
           set -o pipefail
