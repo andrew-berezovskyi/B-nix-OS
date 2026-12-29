@@ -1,6 +1,6 @@
 # Task board
 
-Integration reached 81dee69. Review the [paired successor](../checkpoints/2026-12-29.md#supervisor-wake-and-staging) with both direct failures retained. Kernel owns AP wake expiry and CPU-local entry. Platform owns tag43 staged content and paired inventory lifetime. QA independently checks guest ownership, the two storage traces and exact fixture bytes. The lead owns entry verdicts, pre-publication wire checks, CI and promotion. Never publish the directed-wake runner without the matching kernel.
+Integration reached e81be41. See the [current handoff](../checkpoints/2026-12-29.md#dispatch-and-storage-handoff). Kernel owns AP idle and context entry. Platform owns bounded read-only placement. QA checks root withdrawal, guest returns and exact storage images. The lead owns IPC close, shutdown preflight, integration and guard verdicts. Pair the verdict with the matching kernel before publication.
 
 See the [December 29 dependency list](../checkpoints/2026-12-29.md#dependencies) for active Kernel, Platform, QA and integration work. Serialize timed storage guests and preserve the main approval gate.
 

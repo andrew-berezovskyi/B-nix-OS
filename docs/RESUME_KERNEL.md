@@ -2,7 +2,7 @@
 
 ## Current baseline
 
-The integration ref advanced to 81dee69. Start with the [supervisor wake and staging checkpoint](checkpoints/2026-12-29.md#supervisor-wake-and-staging). Inspect the exact tip of codex/m4-dec29-wake-stage-pair and its workflow before promotion. Never grant an ordinary user route based on the supervisor IPI alone.
+Read the [dispatch and storage handoff](checkpoints/2026-12-29.md#dispatch-and-storage-handoff) first. Verify the remote tip against e81be41 and inspect the latest exact candidate workflow before promotion. Never grant an ordinary user route based on the supervisor IPI alone. Earlier entries below retain their historical verdicts.
 
 Start at [terminal observation and controller handoff](checkpoints/2026-12-29.md#terminal-observation-and-controller-handoff). Confirm codex/m4-dec20-integration at or after 77673a9 and check the latest candidate refs before switching. Preserve both direct storage failures (74a0bfd and 461c12c) even though 53154a0 passed. Require all eight jobs including ordinary-combined-storage. Check CPU and storage manifests under ~/bnix-m4-<short-sha>/target from the corresponding archive root.
 

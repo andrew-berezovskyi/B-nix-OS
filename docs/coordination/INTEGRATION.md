@@ -2,6 +2,8 @@
 
 ## December 29
 
+81dee69 failed the integration unlink replay. e81be41 passed all eight candidate jobs and advanced by fast-forward. See [exact runs and pending successors](../checkpoints/2026-12-29.md#dispatch-and-storage-handoff). Do not infer a resolved FLUSH defect from a subsequent pass.
+
 The [81dee69 candidate](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/52521553259) passed 8/8 before fast-forward from 77673a9. Track the [integration replay](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/52525198850) separately. Next check the [paired gate](../checkpoints/2026-12-29.md#supervisor-wake-and-staging) before further promotion.
 
 Current advancement, failed direct barriers and retained candidates are indexed in the [controller handoff](../checkpoints/2026-12-29.md#terminal-observation-and-controller-handoff). The earlier promotion entries below are historical. Preserve the original verdict on each SHA and require owner review before main.
