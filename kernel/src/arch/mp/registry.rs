@@ -2,6 +2,41 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+/// Queue ordinals put the BSP first. Secondary ordering is the original
+/// topology with the BSP omitted, exactly as in the provisioned stack table.
+/// This read-only projection confers neither a Run nor interrupt authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    Bootstrap,
+    Secondary(core::num::NonZeroUsize),
+}
+
+impl Route {
+    pub(super) const fn queue(self) -> usize {
+        match self {
+            Self::Bootstrap => 0,
+            Self::Secondary(queue) => queue.get(),
+        }
+    }
+
+    pub(super) const fn secondary_index(self) -> Option<usize> {
+        self.queue().checked_sub(1)
+    }
+
+    /// Consume a secondary route only after independent local entry and
+    /// masked boot-control checks. The result indexes the existing AP records;
+    /// it cannot publish or dispatch work.
+    pub(super) fn parked_index(
+        self,
+        masked: bool,
+        entry_valid: impl FnOnce() -> bool,
+        control_owned: impl FnOnce() -> bool,
+    ) -> Option<usize> {
+        let index = self.secondary_index()?;
+        (masked && entry_valid() && control_owned()).then_some(index)
+    }
+}
+
 const ACTIVE: u64 = 1;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -77,6 +112,19 @@ impl<const N: usize> Registry<N> {
                 .is_some_and(|entry| entry.load(Ordering::Acquire) == (gdt | ACTIVE))
     }
 
+    /// A reserved but unconfirmed CPU has no route. Never compact missing
+    /// registrations: a queue number cannot change as other APs arrive.
+    pub(super) fn route(&self, bsp: usize, slot: usize, gdt: u64) -> Option<Route> {
+        if self.slots.get(bsp)?.load(Ordering::Acquire) & ACTIVE == 0 || !self.active(slot, gdt) {
+            return None;
+        }
+        if slot == bsp {
+            return Some(Route::Bootstrap);
+        }
+        let ordinal = slot.checked_add(usize::from(slot < bsp))?;
+        core::num::NonZeroUsize::new(ordinal).map(Route::Secondary)
+    }
+
     pub(super) fn active_count(&self) -> usize {
         self.slots
             .iter()
@@ -91,6 +139,72 @@ mod tests {
 
     const BSP: u64 = 0xffff_8000_0000_1000;
     const AP: u64 = BSP + 0x1000;
+
+    #[test]
+    fn every_bootstrap_position_preserves_the_dense_secondary_record_order() {
+        for bsp in 0..8 {
+            let registry = Registry::<8>::new();
+            let identity = |slot: usize| BSP + (slot as u64) * 0x1000;
+            for slot in 0..8 {
+                registry.reserve(slot, identity(slot)).unwrap();
+            }
+            registry.confirm(bsp, identity(bsp)).unwrap();
+            let boot = registry.route(bsp, bsp, identity(bsp)).unwrap();
+            assert_eq!(boot.queue(), 0);
+            assert_eq!(boot.secondary_index(), None);
+            assert_eq!(boot.parked_index(true, || true, || true), None);
+            let mut seen = 1u64;
+            for slot in (0..8).rev().filter(|&slot| slot != bsp) {
+                assert_eq!(registry.route(bsp, slot, identity(slot)), None);
+                registry.confirm(slot, identity(slot)).unwrap();
+                let route = registry.route(bsp, slot, identity(slot)).unwrap();
+                let index = slot - usize::from(slot > bsp);
+                assert_eq!(route.secondary_index(), Some(index));
+                assert_eq!(route.queue(), index + 1);
+                assert_eq!(seen & (1 << route.queue()), 0);
+                seen |= 1 << route.queue();
+            }
+            assert_eq!(seen, 0xff);
+            for slot in 0..8 {
+                let expected = if slot == bsp {
+                    0
+                } else {
+                    slot + usize::from(slot < bsp)
+                };
+                assert_eq!(
+                    registry.route(bsp, slot, identity(slot)).unwrap().queue(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parked_secondary_requires_verified_descriptors_and_masked_entry_ownership() {
+        let registry = Registry::<8>::new();
+        registry.reserve(5, BSP).unwrap();
+        registry.reserve(2, AP).unwrap();
+        registry.confirm(2, AP).unwrap();
+        assert_eq!(registry.route(5, 2, AP), None);
+        registry.confirm(5, BSP).unwrap();
+        assert_eq!(registry.route(8, 2, AP), None);
+        assert_eq!(registry.route(5, 8, AP), None);
+        assert_eq!(registry.route(5, 2, BSP), None);
+        assert_eq!(registry.route(5, 5, AP), None);
+        let route = registry.route(5, 2, AP).unwrap();
+        assert_eq!(route.queue(), 3);
+        assert_eq!(
+            route.parked_index(
+                false,
+                || panic!("unmasked entry"),
+                || panic!("unmasked owner")
+            ),
+            None
+        );
+        assert_eq!(route.parked_index(true, || false, || true), None);
+        assert_eq!(route.parked_index(true, || true, || false), None);
+        assert_eq!(route.parked_index(true, || true, || true), Some(2));
+    }
 
     #[test]
     fn only_exact_reserved_identity_can_be_confirmed() {
