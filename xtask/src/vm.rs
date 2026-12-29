@@ -1828,6 +1828,7 @@ fn storage_trace(
     }
     let trace_uart = match source {
         TraceSource::Fixture(Profile::VirtioStreaming { reopen }) => !reopen,
+        TraceSource::Fixture(Profile::VirtioNamespaceEdit(phase)) => !phase.reopen,
         TraceSource::Fixture(_) => return Ok(()),
         TraceSource::Hotplug => false,
     };
@@ -1840,8 +1841,8 @@ fn storage_trace(
         "file_paio_submit\nthread_pool_submit\nthread_pool_complete\n",
         "file_flush_fdatasync_failed\n",
     );
-    // Only the isolated streaming writer needs UART output interleaved
-    // with backend events. The guest reports a timeout after the final
+    // Interleave UART output with backend events on the isolated streaming
+    // and namespace writers. The guest reports a timeout after the final
     // acquire. An earlier backend trace alone cannot establish delivery.
     let uart = if trace_uart { "serial_write\n" } else { "" };
     fs::write(&events_path, [events, uart].concat())?;
@@ -3107,7 +3108,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn storage_trace_selects_uart_only_for_streaming_commit() {
+    fn storage_trace_selects_uart_only_for_streaming_and_namespace_commits() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let nonce = SystemTime::now()
@@ -3119,6 +3120,12 @@ mod tests {
         fs::create_dir(&output).unwrap();
         let commit = Profile::VirtioStreaming { reopen: false };
         let reopen = Profile::VirtioStreaming { reopen: true };
+        let unlink = |reopen| {
+            TraceSource::Fixture(Profile::VirtioNamespaceEdit(virtio_namespace::edit::Phase {
+                operation: virtio_namespace::edit::Operation::Unlink,
+                reopen,
+            }))
+        };
         let base = concat!(
             "virtio_queue_notify\nvirtio_blk_handle_read\nvirtio_blk_handle_write\n",
             "virtio_blk_req_complete\nvirtqueue_fill\nvirtqueue_flush\n",
@@ -3133,6 +3140,9 @@ mod tests {
                 Some("serial_write\n"),
             ),
             ("reopen", TraceSource::Fixture(reopen), Some("1"), Some("")),
+            ("unlink", unlink(false), Some("1"), Some("serial_write\n")),
+            ("unlink-reopen", unlink(true), Some("1"), Some("")),
+            ("unlink-off", unlink(false), None, None),
             ("hotplug", TraceSource::Hotplug, Some("1"), Some("")),
             (
                 "normal",

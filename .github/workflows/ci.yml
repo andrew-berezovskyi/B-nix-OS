@@ -195,6 +195,8 @@ jobs:
       - name: Native mutable file interruption and recovery
         env:
           PROFILE: ${{ matrix.profile }}
+          # The create preparation runs every namespace operation, including unlink.
+          BNIX_STORAGE_QEMU_TRACE: ${{ matrix.profile == 'create' && '1' || '0' }}
         run: |
           set -o pipefail
           scratch=$(mktemp -d)
@@ -218,6 +220,8 @@ jobs:
             target/bnix/**/*.log
             target/bnix/**/*.result.txt
             target/bnix/mutable-crash-evidence.tar
+            target/bnix/virtio-*/**/*.qemu.trace.events
+            target/bnix/virtio-*/disk-*/write-probe.raw
 
   ordinary-storage:
     runs-on: ubuntu-24.04
