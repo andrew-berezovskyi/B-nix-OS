@@ -415,3 +415,6 @@ mod combined;
 
 #[path = "tests/reservation.rs"]
 mod reservation;
+
+#[path = "tests/snapshot.rs"]
+mod snapshot;

@@ -928,6 +928,13 @@ struct NativePartition<'disk, 'configuration, 'dma>(
     Scope,
 );
 
+impl NativePartition<'_, '_, '_> {
+    fn snapshot(&mut self) -> Result<bnix_rootfs::publication_guard::Snapshot, &'static str> {
+        let scope = self.1;
+        storage_native::snapshot(&mut storage_native::SnapshotReads::new(self), scope)
+    }
+}
+
 impl BlockDevice for NativePartition<'_, '_, '_> {
     type Error = DeviceError;
 
@@ -959,7 +966,7 @@ impl NativeAuthority {
     #[inline(never)]
     fn prepare(disk: &mut WritableDisk<'_, '_>, scope: Scope) -> Result<Vec<Self>, &'static str> {
         let mut partition = NativePartition(disk, scope);
-        let state = storage_native::snapshot(&mut partition, scope)?;
+        let state = partition.snapshot()?;
         if (scope.fixed_nested() || scope == Scope::NestedDirectory)
             && state.current.generation.get() != 12
         {
@@ -1156,9 +1163,9 @@ impl NativeAuthority {
                 .ack_root_flush()
                 .map_err(|_| ReadError::Bus("native-root-flush-ack")),
             FlushKind::Checkpoint => {
-                let observed =
-                    storage_native::snapshot(&mut NativePartition(disk, self.scope), self.scope)
-                        .map_err(ReadError::Bus)?;
+                let observed = NativePartition(disk, self.scope)
+                    .snapshot()
+                    .map_err(ReadError::Bus)?;
                 self.guard
                     .ack_final_flush(observed)
                     .map_err(|_| ReadError::Bus("native-final-flush-ack"))
@@ -1192,7 +1199,7 @@ impl NativeAuthority {
             return Err("nested-directory-publication-incomplete");
         }
         let mut partition = NativePartition(disk, self.scope);
-        let state = storage_native::snapshot(&mut partition, self.scope)?;
+        let state = partition.snapshot()?;
         if state != self.guard.snapshot()
             || self.initial_generation.checked_add(counts.commits)
                 != Some(state.current.generation.get())
