@@ -1871,6 +1871,7 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
     test_case_with_disk(profile, iso, id, cpus, vga, memory, None)
 }
 
+#[derive(Clone, Copy)]
 enum TraceSource {
     Hotplug,
     Fixture(Profile),
@@ -1882,6 +1883,24 @@ fn storage_trace(
     id: &str,
     source: TraceSource,
     enabled: Option<&std::ffi::OsStr>,
+) -> Result {
+    storage_trace_options(
+        command,
+        output,
+        id,
+        source,
+        enabled,
+        std::env::var_os("BNIX_STORAGE_TRACE_TIMESTAMPS").as_deref(),
+    )
+}
+
+fn storage_trace_options(
+    command: &mut Command,
+    output: &Path,
+    id: &str,
+    source: TraceSource,
+    enabled: Option<&std::ffi::OsStr>,
+    timestamps: Option<&std::ffi::OsStr>,
 ) -> Result {
     if enabled != Some(std::ffi::OsStr::new("1")) {
         return Ok(());
@@ -1919,6 +1938,15 @@ fn storage_trace(
     let trace_path = output.join(format!("{id}.qemu.trace.log"));
     let events = events_path.to_string_lossy().replace(',', ",,");
     let trace = trace_path.to_string_lossy().replace(',', ",,");
+    // QEMU's log backend prefixes traced events with the host wall clock.
+    // Keep that diagnostic format opt-in for both streaming phases only.
+    if matches!(
+        source,
+        TraceSource::Fixture(Profile::VirtioStreaming { .. })
+    ) && timestamps == Some(std::ffi::OsStr::new("1"))
+    {
+        command.args(["-msg", "timestamp=on"]);
+    }
     command.args(["-trace", &format!("events={events},file={trace}")]);
     Ok(())
 }
@@ -3278,31 +3306,40 @@ mod tests {
                 None,
             ),
             ("unset", TraceSource::Fixture(commit), None, None),
+            ("commit-off", TraceSource::Fixture(commit), Some("0"), None),
             ("off", TraceSource::Hotplug, Some("0"), None),
         ] {
-            let mut command = Command::new("qemu-system-x86_64");
-            storage_trace(
-                &mut command,
-                &output,
-                id,
-                source,
-                setting.map(std::ffi::OsStr::new),
-            )
-            .unwrap();
-            let path = output.join(format!("{id}.qemu.trace.events"));
-            let mut args = command.get_args();
-            if let Some(extra) = expected {
-                assert_eq!(fs::read_to_string(&path).unwrap(), format!("{base}{extra}"));
-                let dir = output.to_string_lossy().replace(',', ",,");
-                let target =
-                    format!("events={dir}/{id}.qemu.trace.events,file={dir}/{id}.qemu.trace.log");
-                assert_eq!(args.next(), Some(std::ffi::OsStr::new("-trace")));
-                assert_eq!(args.next(), Some(std::ffi::OsStr::new(&target)));
-                fs::remove_file(path).unwrap();
-            } else {
-                assert!(!path.exists());
+            for timestamps in [None, Some("0"), Some("true"), Some("1")] {
+                let mut command = Command::new("qemu-system-x86_64");
+                storage_trace_options(
+                    &mut command,
+                    &output,
+                    id,
+                    source,
+                    setting.map(std::ffi::OsStr::new),
+                    timestamps.map(std::ffi::OsStr::new),
+                )
+                .unwrap();
+                let path = output.join(format!("{id}.qemu.trace.events"));
+                let mut args = command.get_args();
+                if let Some(extra) = expected {
+                    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{base}{extra}"));
+                    let dir = output.to_string_lossy().replace(',', ",,");
+                    let target = format!(
+                        "events={dir}/{id}.qemu.trace.events,file={dir}/{id}.qemu.trace.log"
+                    );
+                    if matches!(id, "commit" | "reopen") && timestamps == Some("1") {
+                        assert_eq!(args.next(), Some(std::ffi::OsStr::new("-msg")));
+                        assert_eq!(args.next(), Some(std::ffi::OsStr::new("timestamp=on")));
+                    }
+                    assert_eq!(args.next(), Some(std::ffi::OsStr::new("-trace")));
+                    assert_eq!(args.next(), Some(std::ffi::OsStr::new(&target)));
+                    fs::remove_file(path).unwrap();
+                } else {
+                    assert!(!path.exists());
+                }
+                assert!(args.next().is_none());
             }
-            assert!(args.next().is_none());
         }
         fs::remove_dir(output).unwrap();
     }
