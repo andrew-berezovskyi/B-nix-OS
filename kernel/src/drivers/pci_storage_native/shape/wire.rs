@@ -153,27 +153,24 @@ fn patch_pages(
     verify(device, 1108, sector)
 }
 
+// The host gate shares the mounted planner's wire contract. A future
+// read-only source preflight can compute both expected payload pages without
+// touching a destination or acknowledging any planner operation.
+#[cfg(test)]
+#[path = "wire/report_patch.rs"]
+mod report_patch;
+
 // This is an exact operation policy, not an allocator. It assumes a separate
 // lease and guard for the verified generation 8/7 pair.
 #[cfg(test)]
 fn encode_stage(block: u64, sector: &mut [u8; WIDTH]) -> Result<(), &'static str> {
-    const HALF: usize = 16 * 1024 * 1024;
-    let start = match block {
-        1105 => HALF - WIDTH,
-        1106 => HALF,
-        1107 => return metadata(block, sector),
-        1108 => return index_page(block, 0, 29, sector),
-        1109 => return root_sector(block, sector),
-        _ => return Err(BAD),
-    };
-    for (offset, byte) in sector.iter_mut().enumerate() {
-        let pos = start + offset;
-        *byte = match pos.checked_sub(HALF - 2) {
-            Some(i @ 0..=4) => b"RANGE"[i],
-            _ => (pos * 31 + pos / 257 * 17 + pos / 1_048_576 * 113) as u8,
-        };
+    match block {
+        1105 | 1106 => report_patch::expected(block, sector),
+        1107 => metadata(block, sector),
+        1108 => index_page(block, 0, 29, sector),
+        1109 => root_sector(block, sector),
+        _ => Err(BAD),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -224,11 +221,8 @@ pub(crate) fn before_patch_commit(
     if proposed != &sector {
         return Err(BAD);
     }
-    for block in 1105..=1108 {
-        encode_stage(block, &mut sector)?;
-        verify(device, block, &sector)?;
-    }
-    Ok(())
+    report_patch::verify_staged(device, &mut sector)?;
+    patch_pages(device, &mut sector)
 }
 
 pub(crate) fn inspect(device: &mut impl BlockDevice, generation: u64) -> Result<(), &'static str> {
