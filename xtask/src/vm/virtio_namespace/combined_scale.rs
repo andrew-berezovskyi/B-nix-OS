@@ -1,5 +1,10 @@
 //! Independent ordinary-media wire oracle for a large report and multipage namespace.
 
+// Exercise the same checked parser as native inventory. Only this disposable
+// host test sees the combined predicate or the tag. Guest scope stays separate.
+#[path = "../../../../kernel/src/drivers/pci_storage_native/shape/layout.rs"]
+mod layout;
+
 use super::*;
 use bnix_gpt::block::{self, BlockDevice, Copies};
 use bnix_rootfs::{
@@ -10,6 +15,7 @@ use bnix_rootfs::{
     volume::{self, RootDirectory},
     volume_read::{Limits, PathScratch, Reader},
 };
+use layout::contract::{self, Tree};
 use std::num::NonZeroU32;
 use std::{
     fs::{self, File, OpenOptions},
@@ -324,25 +330,28 @@ fn verify_pair(path: &Path, current: ExpectedTree, peer: ExpectedTree) {
         (state.checkpoint.volume, previous.volume),
         (guid(TAG, 3), guid(TAG, 3))
     );
-    for (selected, peer, file_count, claim_count) in [
+    let resources = contract::resources(current.generation);
+    let [active, retained] = [
         (state.checkpoint, previous, current.files, current.claims),
         (previous, state.checkpoint, peer.files, peer.claims),
-    ] {
-        let mut nodes = vec![inventory::Node::default(); FILES + 1];
-        let mut extents = vec![EMPTY; 1026];
+    ]
+    .map(|(selected, other, file_count, claim_count)| {
+        let mut nodes = vec![inventory::Node::default(); resources.planner.nodes];
+        let mut extents = vec![EMPTY; resources.planner.claims];
+        let mut sector = [0; WIDTH];
         let summary = inventory::scan(
             &mut disk,
             selected,
-            Some(peer),
+            Some(other),
             inventory::Scratch {
                 nodes: &mut nodes,
                 jobs: &mut [inventory::DirectoryJob::default(); 1],
                 claims: &mut extents,
-                root: &mut [0; WIDTH],
+                root: &mut sector,
                 leaf: &mut [0; WIDTH],
                 inode: &mut [0; WIDTH],
             },
-            87,
+            resources.scan,
         )
         .unwrap();
         let expected_index_pages = 35 + u64::from(selected.generation.get() >= 10);
@@ -362,7 +371,19 @@ fn verify_pair(path: &Path, current: ExpectedTree, peer: ExpectedTree) {
                 claim_count
             )
         );
-    }
+        // scan leaves its validated root sector intact and emits a sorted
+        // used prefix. The other checkpoint retains a separate claims bank.
+        assert!(summary.extent_count <= extents.len());
+        extents.truncate(summary.extent_count);
+        Tree {
+            point: selected,
+            sector,
+            summary,
+            claims: extents,
+        }
+    });
+    contract::check_pair(disk.geometry(), state.slot, &active, &retained, &resources)
+        .expect("combined recovered inventory contract");
 }
 fn logical_crc(path: &Path, patched: bool, created: bool) -> u32 {
     let mut disk = open_media(path, false);
