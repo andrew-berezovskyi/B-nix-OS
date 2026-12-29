@@ -1,6 +1,9 @@
 //! One-at-a-time bounded VirtIO block request execution.
 
-use core::{num::NonZeroU16, ops::Range};
+use core::{
+    num::NonZeroU16,
+    ops::{ControlFlow, Range},
+};
 
 use bnix_virtio_block::{
     BlockConfig, Error as BlockError, Flush, STATUS_PENDING,
@@ -270,7 +273,7 @@ impl<'a, B: RequestBus> Reader<'a, B> {
             )
             .map_err(Error::Bus)?;
         self.session
-            .notify_and_wait(submission.descriptors[0], status_address, None, None)?;
+            .notify_and_wait(submission.descriptors[0], status_address)?;
         self.session
             .configuration
             .bus_mut()
@@ -309,7 +312,13 @@ impl<'a, B: FlushBus> Flusher<'a, B> {
     /// After any publication or completion error, reset and recover before
     /// reusing this queue, with no assumption about the affected writes.
     pub fn flush(&mut self) -> Result<(), Error<B::Error>> {
-        self.session.flush(self.request, self.addresses)
+        self.begin_flush()?.wait()
+    }
+
+    /// Start one barrier. Keep all DMA storage and the writer fence until
+    /// completion or acknowledged reset, including on abandonment.
+    pub fn begin_flush(&mut self) -> Result<PendingFlush<'_, 'a, B>, Error<B::Error>> {
+        self.session.begin_flush(self.request, self.addresses)
     }
 }
 
@@ -397,7 +406,7 @@ impl<'a, B: WriteBus> Writer<'a, B> {
                 STATUS_PENDING,
             )
             .map_err(Error::Bus)
-            .and_then(|()| session.notify_and_wait(submission.descriptors[0], status, None, None));
+            .and_then(|()| session.notify_and_wait(submission.descriptors[0], status));
         if result.is_err() {
             session.reset_required = true;
         }
@@ -407,13 +416,16 @@ impl<'a, B: WriteBus> Writer<'a, B> {
     /// Acknowledge a real status-only FLUSH for already completed writes.
     /// Any failure freezes this session, including an ambiguous result.
     pub fn flush(&mut self) -> Result<(), Error<B::Error>> {
+        self.begin_flush()?.wait()
+    }
+
+    /// Start a barrier after all covered writes complete. The caller must
+    /// retain the DMA storage until success or acknowledged device reset.
+    pub fn begin_flush(&mut self) -> Result<PendingFlush<'_, 'a, B>, Error<B::Error>> {
         let [header, _, status] = self.reader.addresses;
-        let session = &mut self.reader.session;
-        let result = session.flush(self.request, [header, status]);
-        if result.is_err() {
-            session.reset_required = true;
-        }
-        result
+        self.reader
+            .session
+            .begin_flush(self.request, [header, status])
     }
 }
 
@@ -442,8 +454,98 @@ fn start_flush_session<B: FlushBus>(
     ))
 }
 
-impl<B: FlushBus> QueueSession<'_, B> {
-    fn flush(&mut self, request: Flush, addresses: [u64; 2]) -> Result<(), Error<B::Error>> {
+/// Exclusive, single-use completion authority for one published FLUSH.
+/// Dropping or forgetting the value leaves the queue frozen for reset.
+/// A pending result never transfers ownership of the device buffers.
+#[must_use]
+pub struct PendingFlush<'s, 'a, B> {
+    session: &'s mut QueueSession<'a, B>,
+    head: u16,
+    status_address: u64,
+    deadline: Option<u64>,
+    polls: u32,
+    trace: Option<FlushWaitTrace>,
+}
+
+impl<B: RequestBus> PendingFlush<'_, '_, B> {
+    /// Observe once, retaining the same absolute deadline and poll budget.
+    /// A deadline observation includes the final acquire of the used index.
+    pub fn poll(mut self) -> ControlFlow<Result<(), Error<B::Error>>, Self> {
+        match self.advance() {
+            Some(result) => ControlFlow::Break(result),
+            None => ControlFlow::Continue(self),
+        }
+    }
+
+    // Keep the synchronous hot path in place instead of moving the trace
+    // and queue loan through ControlFlow on every empty observation.
+    fn advance(&mut self) -> Option<Result<(), Error<B::Error>>> {
+        self.polls += 1;
+        if let Some(trace) = &mut self.trace {
+            trace.polls = self.polls;
+        }
+        let result = match self.session.poll_once(
+            self.head,
+            self.status_address,
+            self.trace.as_mut(),
+            self.deadline,
+        ) {
+            Err(error) => Err(error),
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                let limit = if self.deadline.is_some() {
+                    1 << 24
+                } else {
+                    u32::from(self.session.poll_attempts.get())
+                };
+                if self.polls < limit {
+                    return None;
+                }
+                if let Some(trace) = &mut self.trace {
+                    trace.timeout = Some(if self.deadline.is_some() {
+                        FlushTimeoutCause::Watchdog
+                    } else {
+                        FlushTimeoutCause::PollLimit
+                    });
+                }
+                Err(Error::Timeout)
+            }
+        };
+        self.finish(match &result {
+            Ok(()) => FlushWaitResult::Complete,
+            Err(Error::Timeout) => FlushWaitResult::Timeout,
+            Err(Error::Request(_)) => FlushWaitResult::RequestError,
+            _ => FlushWaitResult::TransportError,
+        });
+        Some(result)
+    }
+
+    /// Drive this request synchronously without another doorbell.
+    pub fn wait(mut self) -> Result<(), Error<B::Error>> {
+        loop {
+            if let Some(result) = self.advance() {
+                return result;
+            }
+        }
+    }
+
+    fn finish(&mut self, result: FlushWaitResult) {
+        if let Some(mut trace) = self.trace {
+            let bus = self.session.configuration.bus_mut();
+            trace.end = bus.flush_trace_time();
+            trace.result = result;
+            bus.report_flush_wait(trace);
+        }
+        self.session.reset_required = result != FlushWaitResult::Complete;
+    }
+}
+
+impl<'a, B: FlushBus> QueueSession<'a, B> {
+    fn begin_flush(
+        &mut self,
+        request: Flush,
+        addresses: [u64; 2],
+    ) -> Result<PendingFlush<'_, 'a, B>, Error<B::Error>> {
         self.prepare()?;
         let deadline = match self.configuration.bus_mut().flush_deadline() {
             Ok(deadline) => deadline,
@@ -452,14 +554,16 @@ impl<B: FlushBus> QueueSession<'_, B> {
                 return Err(Error::Bus(error));
             }
         };
+        // Fail closed even if the caller forgets the pending value.
+        // Only a validated used element and status can reopen submission.
+        self.reset_required = true;
         let submission = self
             .queue
             .state
             .submit_flush(request, addresses)
             .map_err(Error::Queue)?;
         let [header, status] = addresses;
-        let result = self
-            .configuration
+        self.configuration
             .bus_mut()
             .publish_flush(
                 &submission,
@@ -468,19 +572,36 @@ impl<B: FlushBus> QueueSession<'_, B> {
                 status,
                 STATUS_PENDING,
             )
-            .map_err(Error::Bus)
-            .and_then(|()| {
-                self.trace_flush(
-                    submission.descriptors[0],
-                    status,
-                    submission.next_available_index.wrapping_sub(1),
-                    deadline,
-                )
+            .map_err(Error::Bus)?;
+        let trace = self
+            .configuration
+            .bus_mut()
+            .flush_trace_time()
+            .map(|begin| FlushWaitTrace {
+                begin,
+                end: None,
+                deadline,
+                deadline_resampled: false,
+                polls: 0,
+                used_start: submission.next_available_index.wrapping_sub(1),
+                used_last: None,
+                status: None,
+                result: FlushWaitResult::TransportError,
+                timeout: None,
             });
-        if result.is_err() {
-            self.reset_required = true;
+        let mut pending = PendingFlush {
+            session: self,
+            head: submission.descriptors[0],
+            status_address: status,
+            deadline,
+            polls: 0,
+            trace,
+        };
+        if let Err(error) = pending.session.notify() {
+            pending.finish(FlushWaitResult::TransportError);
+            return Err(error);
         }
-        result
+        Ok(pending)
     }
 }
 impl<B: RequestBus> QueueSession<'_, B> {
@@ -495,47 +616,7 @@ impl<B: RequestBus> QueueSession<'_, B> {
         result
     }
 
-    fn trace_flush(
-        &mut self,
-        head: u16,
-        status_address: u64,
-        used_start: u16,
-        deadline: Option<u64>,
-    ) -> Result<(), Error<B::Error>> {
-        let Some(begin) = self.configuration.bus_mut().flush_trace_time() else {
-            return self.notify_and_wait(head, status_address, None, deadline);
-        };
-        let mut trace = FlushWaitTrace {
-            begin,
-            end: None,
-            deadline,
-            deadline_resampled: false,
-            polls: 0,
-            used_start,
-            used_last: None,
-            status: None,
-            result: FlushWaitResult::TransportError,
-            timeout: None,
-        };
-        let result = self.notify_and_wait(head, status_address, Some(&mut trace), deadline);
-        trace.end = self.configuration.bus_mut().flush_trace_time();
-        trace.result = match &result {
-            Ok(()) => FlushWaitResult::Complete,
-            Err(Error::Timeout) => FlushWaitResult::Timeout,
-            Err(Error::Request(_)) => FlushWaitResult::RequestError,
-            _ => FlushWaitResult::TransportError,
-        };
-        self.configuration.bus_mut().report_flush_wait(trace);
-        result
-    }
-
-    fn notify_and_wait(
-        &mut self,
-        head: u16,
-        status_address: u64,
-        mut trace: Option<&mut FlushWaitTrace>,
-        deadline: Option<u64>,
-    ) -> Result<(), Error<B::Error>> {
+    fn notify(&mut self) -> Result<(), Error<B::Error>> {
         let notify = self.queue.notification;
         self.configuration
             .bus_mut()
@@ -544,84 +625,83 @@ impl<B: RequestBus> QueueSession<'_, B> {
                 notify.register.offset(),
                 notify.value,
             )
-            .map_err(Error::Bus)?;
+            .map_err(Error::Bus)
+    }
 
-        // The extra ceiling is a finite fail-safe for a stalled clock. A
-        // clock-backed FLUSH normally terminates by completion or deadline.
-        const CLOCK_WATCHDOG_POLLS: u32 = 1 << 24;
-        let polls = match deadline {
-            Some(_) => CLOCK_WATCHDOG_POLLS,
-            None => u32::from(self.poll_attempts.get()),
-        };
-        for poll in 1..=polls {
-            if let Some(trace) = trace.as_deref_mut() {
-                trace.polls = poll;
+    fn notify_and_wait(&mut self, head: u16, status_address: u64) -> Result<(), Error<B::Error>> {
+        self.notify()?;
+        for _ in 0..self.poll_attempts.get() {
+            if self.poll_once(head, status_address, None, None)? {
+                return Ok(());
             }
-            self.check_status()?;
-            let bus = self.configuration.bus_mut();
-            let mut index = bus.used_index().map_err(Error::Bus)?;
-            if let Some(trace) = trace.as_deref_mut() {
-                trace.used_last = Some(index);
-            }
-            let slot = match self.queue.state.next_used_slot(index) {
-                Ok(slot) => slot,
-                Err(QueueError::Empty) => {
-                    // An observed completion wins over checking the clock.
-                    // This keeps a valid completion when the polling CPU
-                    // resumes after its deadline with a completed ring.
-                    if let Some(deadline) = deadline
-                        && bus.flush_deadline_expired(deadline).map_err(Error::Bus)?
-                    {
-                        // The deadline sample follows the first acquire of the
-                        // used index. Resolve a completion published between
-                        // those observations with one final acquire, without
-                        // notifying again or extending the wait deadline.
-                        index = bus.used_index().map_err(Error::Bus)?;
-                        if let Some(trace) = trace.as_deref_mut() {
-                            trace.deadline_resampled = true;
-                            trace.used_last = Some(index);
-                        }
-                        match self.queue.state.next_used_slot(index) {
-                            Ok(slot) => slot,
-                            Err(QueueError::Empty) => {
-                                if let Some(trace) = trace.as_deref_mut() {
-                                    trace.timeout = Some(FlushTimeoutCause::Deadline);
-                                }
-                                return Err(Error::Timeout);
-                            }
-                            Err(error) => return Err(Error::Queue(error)),
-                        }
-                    } else {
-                        continue;
-                    }
-                }
-                Err(error) => return Err(Error::Queue(error)),
-            };
-            let used = Used::from_le_bytes(bus.used_element(slot).map_err(Error::Bus)?);
-            if used.head != u32::from(head) {
-                return Err(Error::Queue(QueueError::UsedHead));
-            }
-            let status = bus.request_status(status_address).map_err(Error::Bus)?;
-            if let Some(trace) = trace.as_deref_mut() {
-                trace.status = Some(status);
-            }
-            self.queue
-                .state
-                .complete(index, used, |_| status)
-                .map_err(Error::Queue)?
-                .result
-                .map_err(Error::Request)?;
-            self.check_status()?;
-            return Ok(());
-        }
-        if let Some(trace) = trace {
-            trace.timeout = Some(if deadline.is_some() {
-                FlushTimeoutCause::Watchdog
-            } else {
-                FlushTimeoutCause::PollLimit
-            });
         }
         Err(Error::Timeout)
+    }
+
+    fn poll_once(
+        &mut self,
+        head: u16,
+        status_address: u64,
+        mut trace: Option<&mut FlushWaitTrace>,
+        deadline: Option<u64>,
+    ) -> Result<bool, Error<B::Error>> {
+        self.check_status()?;
+        let bus = self.configuration.bus_mut();
+        let mut index = bus.used_index().map_err(Error::Bus)?;
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.used_last = Some(index);
+        }
+        let slot = match self.queue.state.next_used_slot(index) {
+            Ok(slot) => slot,
+            Err(QueueError::Empty) => {
+                // An observed completion wins over checking the clock.
+                // This keeps a valid completion when the polling CPU
+                // resumes after its deadline with a completed ring.
+                if let Some(deadline) = deadline
+                    && bus.flush_deadline_expired(deadline).map_err(Error::Bus)?
+                {
+                    // The deadline sample follows the first acquire of the
+                    // used index. Resolve a completion published between
+                    // those observations with one final acquire, without
+                    // notifying again or extending the wait deadline.
+                    index = bus.used_index().map_err(Error::Bus)?;
+                    if let Some(trace) = trace.as_deref_mut() {
+                        trace.deadline_resampled = true;
+                        trace.used_last = Some(index);
+                    }
+                    match self.queue.state.next_used_slot(index) {
+                        Ok(slot) => slot,
+                        Err(QueueError::Empty) => {
+                            if let Some(trace) = trace.as_deref_mut() {
+                                trace.timeout = Some(FlushTimeoutCause::Deadline);
+                            }
+                            return Err(Error::Timeout);
+                        }
+                        Err(error) => return Err(Error::Queue(error)),
+                    }
+                } else {
+                    return Ok(false);
+                }
+            }
+            Err(error) => return Err(Error::Queue(error)),
+        };
+        let used = Used::from_le_bytes(bus.used_element(slot).map_err(Error::Bus)?);
+        if used.head != u32::from(head) {
+            return Err(Error::Queue(QueueError::UsedHead));
+        }
+        let status = bus.request_status(status_address).map_err(Error::Bus)?;
+        if let Some(trace) = trace {
+            trace.status = Some(status);
+        }
+        self.queue
+            .state
+            .complete(index, used, |_| status)
+            .map_err(Error::Queue)?
+            .result
+            .map_err(Error::Request)?;
+        self.check_status()?;
+
+        Ok(true)
     }
     fn check_status(&mut self) -> Result<(), Error<B::Error>> {
         let status = self.configuration.read_status().map_err(Error::Transport)?;

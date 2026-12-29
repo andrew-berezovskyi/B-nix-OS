@@ -1715,6 +1715,57 @@ fn pci_flush_does_not_initialize_a_queue_without_feature_acceptance() {
 }
 
 #[test]
+fn pending_barrier_preserves_one_doorbell_and_the_original_poll_limit() {
+    use core::ops::ControlFlow;
+    for finish in [false, true] {
+        let attempts = 2.try_into().unwrap();
+        let mut bus = Bus::new(0);
+        bus.offered_low = 0x246;
+        bus.flush_tick = Some(100);
+        bus.completion_delay = if finish { 1 } else { 2 };
+        let mut adapter =
+            BlockConfiguration::discover(&block_fixture(24), BARS, bus, attempts).unwrap();
+        let mut flusher = Flusher::start(&mut adapter, flush_layout(), attempts, attempts).unwrap();
+        let flight = flusher.begin_flush().unwrap();
+        let ControlFlow::Continue(flight) = flight.poll() else {
+            panic!("first observation must still be pending");
+        };
+        if finish {
+            assert!(matches!(flight.poll(), ControlFlow::Break(Ok(()))));
+        } else {
+            assert_eq!(flight.wait(), Err(ReadError::Timeout));
+            assert_eq!(flusher.flush(), Err(ReadError::ResetRequired));
+        }
+        let bus = adapter.bus_mut();
+        assert_eq!(bus.flush_reports.len(), 1);
+        assert_eq!(bus.flush_reports[0].polls, 2);
+        assert_eq!(
+            bus.trace
+                .iter()
+                .filter(|e| **e == Access::Write16(0x40c, 0))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn abandoned_barrier_keeps_the_session_frozen_without_a_terminal_receipt() {
+    let attempts = 2.try_into().unwrap();
+    let mut bus = Bus::new(0);
+    bus.offered_low = 0x246;
+    bus.flush_tick = Some(100);
+    let mut adapter =
+        BlockConfiguration::discover(&block_fixture(24), BARS, bus, attempts).unwrap();
+    let mut flusher = Flusher::start(&mut adapter, flush_layout(), attempts, attempts).unwrap();
+    {
+        let _unfinished = flusher.begin_flush().unwrap();
+    }
+    assert_eq!(flusher.flush(), Err(ReadError::ResetRequired));
+    assert!(adapter.bus_mut().flush_reports.is_empty());
+}
+
+#[test]
 fn pci_flush_publishes_two_descriptors_and_checks_one_status_byte() {
     use Access::*;
     let attempts = 2.try_into().unwrap();
