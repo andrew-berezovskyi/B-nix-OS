@@ -77,6 +77,7 @@ pub(crate) fn storage_combined_service() -> Result {
         for (name, phase, readonly, generation) in [
             ("wrong-tag", WrongTag, true, None),
             ("writable", Initial, false, None),
+            ("retained-name", RetainedName, true, None),
             ("original", Initial, true, Some(8_u64)),
             ("patched", Patched, true, Some(9)),
             ("grown", Created, true, Some(10)),
@@ -109,6 +110,9 @@ pub(crate) fn storage_combined_service() -> Result {
                     (g + 1) % 2,
                     g - 1
                 )
+            } else if phase == RetainedName {
+                checkpoint(disk.path(), 10)?;
+                "refused reason=combined-wire".to_owned()
             } else if readonly {
                 "refused reason=gpt-identity".to_owned()
             } else {

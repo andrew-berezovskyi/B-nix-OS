@@ -5,6 +5,7 @@
 Run `cargo xtask test --suite storage-combined-service` on Linux with pinned dependencies. The runner creates new regular files and checks their complete SHA-256 before and after each guest. Never pass a host device. The private shell uses the ordinary scheduler and descriptor path with an explicit Q35 read-only profile. For both qemu64 and max require:
 
 - Reject a mismatched GPT identity and a writable attachment without serving the volume.
+- Reject a correctly re-encoded alternate name on the retained generation 9 leaf (partition LBA 54), even though generation 10 references leaf 1110. Require the specific combined-wire refusal with full teardown, two valid checkpoint/root bindings and no media changes. This exact fixture policy does not authenticate arbitrary volumes.
 - Admit only generation pairs 8/7, 9/8 and 10/9 under the tag 0x43 policy. Check both roots and the exact metadata layout. Read and verify the full 32 MiB file in 131072 calls with eight ordered progress records, EOF, owner retirement and device release.
 - Boot the stock image separately and reject all private commands. Do not count the shell probe as an ordinary stock mount.
 

@@ -75,6 +75,7 @@ pub(crate) enum CombinedPhase {
     Initial,
     Patched,
     Created,
+    RetainedName,
     WrongTag,
 }
 
@@ -84,6 +85,9 @@ impl CombinedPhase {
             Self::Initial => INITIAL_SHA256,
             Self::Patched => PATCHED_SHA256,
             Self::Created => CREATED_SHA256,
+            Self::RetainedName => {
+                "ac112ee45daa0683e555eb552c2a32aa9299f2aa8233ffd088bf8fc2742da0db"
+            }
             Self::WrongTag => "d78e248e029321ac733bfb04633f20ef3b7d4669177f557e40d369942408fe4f",
         })
     }
@@ -92,11 +96,14 @@ impl CombinedPhase {
         // A different disk GUID also changes the derived partition GUID.
         // Both GPT copies and all inner volume sectors remain well-formed.
         let mut image = initial_image(if self == Self::WrongTag { 0x42 } else { TAG });
-        if matches!(self, Self::Patched | Self::Created) {
+        if matches!(self, Self::Patched | Self::Created | Self::RetainedName) {
             expected_patch(&mut image);
         }
-        if self == Self::Created {
+        if matches!(self, Self::Created | Self::RetainedName) {
             expected_create(&mut image);
+        }
+        if self == Self::RetainedName {
+            alternate_retained_leaf(sector(&mut image, 54));
         }
         let mut reference = Vec::new();
         reference.try_reserve_exact(image.len())?;
@@ -264,6 +271,15 @@ fn expected_patch(image: &mut [u8]) {
         &[extent(1108, 1109), extent(56, 90)],
     );
     slot(image, 0, 9, 1109);
+}
+
+// Generation 10 uses leaf 1110. Only generation 9 still uses leaf 54.
+// Re-encode a valid sorted page with identical inode and extent ownership.
+fn alternate_retained_leaf(page: &mut [u8]) {
+    let names = names();
+    let mut rows = initial_directory(&names);
+    rows[1000].name = "f1000a";
+    directory::encode(id(1), &rows[1000..], page).unwrap();
 }
 
 fn expected_create(image: &mut [u8]) {
@@ -1038,9 +1054,7 @@ fn combined_scale_wire_requires_exact_metadata_beyond_both_ownership_scans() {
 
     // The selected root uses 1110. Only the retained generation still
     // references the old final directory page at 54.
-    let mut retained = leaves[1000..].to_vec();
-    retained[0].name = "f1000a";
-    directory::encode(id(1), &retained, &mut page).unwrap();
+    alternate_retained_leaf(&mut page);
     reject(54, page, true);
 
     // A correctly encoded empty inode can have the wrong credentials.
