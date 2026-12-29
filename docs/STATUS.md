@@ -1,5 +1,7 @@
 # B-nix OS 2.0 status
 
+Integration reached 7f8dd8a. See [console handoff and queue closure](checkpoints/2026-12-29.md#console-handoff-and-queue-closure) for later candidate checks. The 1/2/4/8 vCPU boots verify ordinary BSP execution with those CPU counts.
+
 M4 remains open. See [slot retirement and split root](checkpoints/2026-12-29.md#slot-retirement-and-split-root) for the integration baseline and later candidate evidence. Service identity lookup and retirement are narrower, but ordinary user execution is still on the BSP. Split root leaf support is portable. The combined guest cannot publish a checkpoint.
 
 See [the December 29 candidate evidence](checkpoints/2026-12-29.md#completion-delivery-and-barriers) for isolated AP phase verification, the first ordinary completion inbox measurements and the CI installation cancellation. Ordinary cross-CPU execution and durable combined namespace mutation remain open.
