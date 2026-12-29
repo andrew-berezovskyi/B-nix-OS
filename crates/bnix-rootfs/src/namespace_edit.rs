@@ -547,6 +547,7 @@ fn creation_inode(generation: NonZeroU64) -> Option<NonZeroU64> {
         .and_then(NonZeroU64::new)
 }
 
+/// Return the number of leaf claims already verified during the emptiness scan.
 fn require_empty_child<D: BlockDevice>(
     device: &mut D,
     geometry: Geometry,
@@ -555,7 +556,7 @@ fn require_empty_child<D: BlockDevice>(
     index: u64,
     sectors: [&mut [u8]; 3],
     inventory_budget: u32,
-) -> Result<(), Error<D::Error>> {
+) -> Result<usize, Error<D::Error>> {
     let [index_sector, child_sector, leaf_sector] = sectors;
     read(device, index, index_sector)?;
     let index = Index::parse(geometry, index, index_sector).map_err(Error::Index)?;
@@ -583,7 +584,7 @@ fn require_empty_child<D: BlockDevice>(
             }
         }
     }
-    Ok(())
+    Ok(child.leaf_extents().len())
 }
 fn single_block(mut extents: impl ExactSizeIterator<Item = Extent>) -> Option<u64> {
     if extents.len() == 1 {

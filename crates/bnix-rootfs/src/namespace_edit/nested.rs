@@ -294,7 +294,7 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
     )?
     .extent_count;
     let current_count = current.extent_count;
-    if matches!(request.change, NestedChange::Rmdir) {
+    let removed_child_claims = if matches!(request.change, NestedChange::Rmdir) {
         require_empty_child(
             device,
             geometry,
@@ -303,8 +303,10 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
             index_lba,
             [index_sector, transfer, leaf_sector],
             inventory_budget,
-        )?;
-    }
+        )?
+    } else {
+        0
+    };
     let allocated = space::find_free(
         geometry,
         NonZeroU64::new(3 + u64::from(keep_leaf) + u64::from(creating)).unwrap(),
@@ -327,9 +329,10 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
     if index.lookup(parent.directory.inode) != Some(request.parent.lba()) {
         return Err(Error::Stale);
     }
+    let existing = index.lookup(inode);
     if let Some(source) = source_record {
         let observed_location = if source.page == index_lba {
-            index.lookup(inode)
+            existing
         } else {
             read(device, source.page, transfer)?;
             Index::parse(geometry, source.page, transfer)
@@ -339,7 +342,7 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
         if observed_location != Some(source.metadata_lba) {
             return Err(Error::Stale);
         }
-    } else if index.lookup(inode).is_none() != creating {
+    } else if existing.is_none() != creating {
         return Err(Error::Stale);
     }
     let relocated = index.entries().map(|record| {
@@ -443,27 +446,41 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
             .map_err(Error::Root)?;
     }
 
-    if creating {
-        // Reopening scans the new tree with its retained peer. Relocating
-        // one index page can split an old extent into up to three claims,
-        // even though it adds no traversal blocks. Count the encoded result.
-        let next = Root::parse(geometry, root_lba, root_sector).map_err(Error::Root)?;
-        let index_growth = next
-            .index_extents()
-            .len()
-            .checked_sub(old_index_claims)
-            .ok_or(Error::Layout)?;
-        // One new metadata sector, an optional first leaf, and a separate
-        // peer root if the two old records shared one physical root.
-        let extra = 1
-            + usize::from(first_leaf)
-            + usize::from(checkpoint.root_lba == previous.root_lba)
-            + index_growth;
-        // The root directory is counted but uses neither a node nor a job.
-        if current.files + current.directories > scratch.nodes.len()
-            || directory_operation && current.directories > scratch.jobs.len()
-            || scratch.current_claims.len() - current_count < extra
-        {
+    // Reopening counts claims per encoded extent, not per block. A page
+    // relocated inside an index run can leave two separate fragments.
+    let next = Root::parse(geometry, root_lba, root_sector).map_err(Error::Root)?;
+    let removing = matches!(request.change, NestedChange::Unlink | NestedChange::Rmdir);
+    let released = usize::from(removing) + usize::from(!keep_leaf) + removed_child_claims;
+    let unchanged = current_count
+        .checked_sub(old_index_claims)
+        .and_then(|claims| claims.checked_sub(released))
+        .ok_or(Error::Layout)?;
+    let required = unchanged
+        + next.index_extents().len()
+        + usize::from(checkpoint.root_lba == previous.root_lba)
+        + usize::from(creating)
+        + usize::from(first_leaf);
+    // The root directory is counted but uses neither a node nor a job.
+    if creating
+        && (current.files + current.directories > scratch.nodes.len()
+            || directory_operation && current.directories > scratch.jobs.len())
+    {
+        return Err(Error::Inventory(inventory::Error::Budget));
+    }
+    if required > scratch.current_claims.len() {
+        // Only an unlinked file might free additional claims. Both old
+        // inventories remain protected. The restored root was consumed by
+        // its encoder, so transfer is free until the final pair check.
+        if !matches!(request.change, NestedChange::Unlink) {
+            return Err(Error::Inventory(inventory::Error::Budget));
+        }
+        let location = existing.ok_or(Error::Stale)?;
+        read(device, location, transfer)?;
+        let removed = inode::Inode::parse(geometry, location, transfer).map_err(Error::Inode)?;
+        if removed.metadata().inode != inode {
+            return Err(Error::Stale);
+        }
+        if required - scratch.current_claims.len() > removed.extents().len() {
             return Err(Error::Inventory(inventory::Error::Budget));
         }
     }
