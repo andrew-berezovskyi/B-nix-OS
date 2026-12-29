@@ -606,6 +606,10 @@ jobs:
           cargo fetch --locked --manifest-path sdk/ui-components/Cargo.toml
           bash tools/qa/check-lock.sh --ref HEAD
           cargo xtask fetch
+      - name: Lint the combined storage kernel and shell
+        run: |
+          BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-combined-readonly-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
+          cargo clippy --locked -p bnix-shell --target x86_64-unknown-none --features storage-probe -- -D warnings
       - name: Check combined read-only volume admission, complete file reads and teardown
         run: |
           set -o pipefail

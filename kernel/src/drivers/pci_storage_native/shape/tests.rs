@@ -16,7 +16,7 @@ use bnix_gpt::Geometry;
 use bnix_rootfs::{Checkpoint, inventory, root_checksum, space::Extent, volume};
 use core::num::NonZeroU64;
 
-use super::layout::contract::{OWNER, VOLUME, WIDTH, extent, geometry};
+use super::contract::{OWNER, VOLUME, WIDTH, extent, geometry};
 fn checkpoint(root_lba: u64, generation: u64, sector: &[u8]) -> Checkpoint {
     Checkpoint {
         volume: VOLUME,
