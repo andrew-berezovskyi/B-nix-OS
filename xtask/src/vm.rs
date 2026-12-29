@@ -1915,7 +1915,9 @@ fn storage_trace_options(
                 .or_else(|| id.strip_suffix("-qemu64"));
             matches!(
                 name,
-                Some("native-multi" | "native-rename" | "native-nested-create")
+                Some(
+                    "native-multi" | "native-rename" | "native-nested-create" | "native-nested-dir"
+                )
             ) || name
                 .and_then(|s| s.strip_prefix("native-restart-"))
                 .and_then(|s| s.strip_suffix("-commit"))
@@ -1948,7 +1950,10 @@ fn storage_trace_options(
     ) || (matches!(source, TraceSource::Hotplug)
         && matches!(
             id,
-            "native-nested-create-qemu64" | "native-nested-create-max"
+            "native-nested-create-qemu64"
+                | "native-nested-create-max"
+                | "native-nested-dir-qemu64"
+                | "native-nested-dir-max"
         ));
     if timed && timestamps == Some(std::ffi::OsStr::new("1")) {
         command.args(["-msg", "timestamp=on"]);
@@ -3251,6 +3256,30 @@ mod tests {
             ("unlink-off", unlink(false), None, None),
             ("hotplug", TraceSource::Hotplug, Some("1"), Some("")),
             (
+                "native-nested-dir-qemu64",
+                TraceSource::Hotplug,
+                Some("1"),
+                Some("serial_write\n"),
+            ),
+            (
+                "native-nested-dir-max",
+                TraceSource::Hotplug,
+                Some("1"),
+                Some("serial_write\n"),
+            ),
+            (
+                "native-nested-dir-reopen-max",
+                TraceSource::Hotplug,
+                Some("1"),
+                Some(""),
+            ),
+            (
+                "native-nested-dir-readonly-refused-qemu64",
+                TraceSource::Hotplug,
+                Some("1"),
+                Some(""),
+            ),
+            (
                 "native-nested-create-max",
                 TraceSource::Hotplug,
                 Some("1"),
@@ -3358,6 +3387,8 @@ mod tests {
                             | "reopen"
                             | "native-nested-create-max"
                             | "native-nested-create-qemu64"
+                            | "native-nested-dir-max"
+                            | "native-nested-dir-qemu64"
                     ) && timestamps == Some("1")
                     {
                         assert_eq!(args.next(), Some(std::ffi::OsStr::new("-msg")));

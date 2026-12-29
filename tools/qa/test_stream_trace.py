@@ -86,6 +86,34 @@ class NativeNestedCreate(unittest.TestCase):
         result = evidence.trace_requests(io.BytesIO(trace.encode()), "commit", fixture=self.fixture)
         self.assertEqual(result["shape"], "two-status-only-publications")
 
+    def test_directory_final_barrier_requires_both_mutations(self):
+        fixture = "native-nested-dir"
+        serial = CLOCK.replace("144", "14") + (
+            "BNIX_STORAGE_NATIVE_FLUSH_FAILURE phase=checkpoint completed_writes=11 "
+            "completed_flushes=3 completed_commits=1 error=Timeout\n")
+        guest = evidence.guest(serial, "FAIL native-nested-dir-qemu64", "commit", fixture)
+        self.assertEqual(guest["classification"], "guest-barrier-deadline")
+        self.assertEqual(guest["native_barrier"]["attempted_generation"], 14)
+        writes = (81, 79, 80, 82, 83, None, 64, None, 84, 85, 86, 87, None, 65, None)
+        trace = "".join(request(i) for i in writes)
+
+        def candidate(data):
+            return evidence.trace_requests(io.BytesIO(data.encode()), "commit", guest,
+                                           fixture)["native_candidate"]
+
+        self.assertEqual(candidate(trace)["after_writes"], 11)
+        result = evidence.trace_requests(io.BytesIO(trace.encode()), "commit", guest, fixture)
+        self.assertEqual(result["shape"], "four-status-only-publications")
+        self.assertIsNone(candidate(trace.replace("sector 65 ", "sector 64 ")))
+        self.assertIsNone(candidate(request(1, "read") + trace))
+        with self.assertRaises(ValueError):
+            evidence.guest(serial, "FAIL native-nested-create-max", "commit", fixture)
+        for field in ("commits=1", "flushes=3", "writes=11"):
+            invalid = serial.replace(field, field[:-1] + "0")
+            self.assertEqual(evidence.guest(invalid, "", "commit", fixture)["classification"],
+                             "inconsistent-guest-evidence")
+        self.assertIsNone(evidence.media(io.BytesIO(bytes(4096 * 512)), fixture)["exact_directory_image"])
+
 
 class NativeMulti(unittest.TestCase):
     def test_deadline_counters_must_fit_the_guest_wire_types(self):

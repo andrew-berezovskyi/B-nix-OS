@@ -90,6 +90,8 @@ python3 -B tools/qa/stream_trace.py --fixture native-nested-create --phase commi
 
 Omit --raw when the job did not name the disk. The byte classifier recognizes only the three exact 2 MiB images documented in the [barrier incident record](checkpoints/2026-12-29-barriers.md). It cannot establish a guest acknowledgment. The archival max trace lacks UART timestamps and must retain indeterminate timing.
 
+For mkdir followed by rmdir use the same environment with `cargo xtask test --suite storage-native-nested-dir-service`. Substitute `--fixture native-nested-dir` and prefix `target/bnix/storage-native-nested-dir/native-nested-dir-qemu64` or its max equivalent. Expect four status-only publication events at write counts 5, 6, 10 and 11. An exact generation 14 image can coexist with an unacknowledged final barrier. Check the guest verdict independently.
+
 ### Unlink evidence
 
 The mutable create job first runs the full namespace suite. Identify the actual writer from the failed case. For an unlink timeout, use only its own serial, result, trace and regular-file disk from the same run. The namespace error alone does not identify a specific operation. For a missing trace or disk omit the corresponding argument.

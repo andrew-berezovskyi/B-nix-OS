@@ -75,6 +75,15 @@ def native_plan(fixture, step):
         raise ValueError("--step applies only to native-restart")
     elif fixture == "native-multi":
         rows = range(1, 9)
+    elif fixture == "native-nested-dir":
+        writes = [81, 79, 80, 82, 83, 64, 84, 85, 86, 87, 65]
+        return writes, {
+            count: dict(operation=("nested-mkdir", "nested-rmdir")[index // 2],
+                        phase=("root", "checkpoint")[index % 2],
+                        completed_commits=index // 2, completed_flushes=index,
+                        attempted_generation=13 + index // 2)
+            for index, count in enumerate((5, 6, 10, 11))
+        }
     elif fixture == "native-nested-create":
         # Empty file inode, leaf, parent, index, root and slot zero.
         boundary = {"operation": "nested-create", "completed_commits": 0,
@@ -187,13 +196,14 @@ def guest(serial, report, phase, fixture="streaming", step=None):
     if native:
         prefix = "BNIX_STORAGE_NATIVE_FLUSH_FAILURE "
         marker = "BNIX_STORAGE_NATIVE_SERVICE " if phase == "commit" else "BNIX_STORAGE_SERVICE "
-        if fixture == "native-nested-create":
-            job = "native-nested-create-" + ("reopen-" if phase == "reopen" else "")
+        if fixture in ("native-nested-create", "native-nested-dir"):
+            job = fixture + "-" + ("reopen-" if phase == "reopen" else "")
             for label in re.findall(r"^(?:PASS|FAIL) (\S+)", report, re.M):
                 if label not in (job + "max", job + "qemu64"):
-                    raise ValueError("runner disagrees with nested creation phase")
+                    raise ValueError("runner disagrees with nested operation phase")
             if phase == "commit":
-                marker = "BNIX_STORAGE_NESTED_CREATE_SERVICE "
+                marker = ("BNIX_STORAGE_NESTED_CREATE_SERVICE " if fixture == "native-nested-create"
+                          else "BNIX_STORAGE_NATIVE_NESTED_DIR_SERVICE ")
         errors = re.findall(
             r"^BNIX_STORAGE_NATIVE_FLUSH_FAILURE phase=(root|checkpoint) completed_writes=([0-9]{1,20}) "
             r"completed_flushes=([0-9]{1,20}) completed_commits=([0-9]{1,20}) error=(\S+)$", serial, re.M
@@ -233,6 +243,8 @@ def guest(serial, report, phase, fixture="streaming", step=None):
         token = " outcome=ready " if phase == "commit" else " outcome=native-reopened "
         if phase == "reopen" and fixture == "native-nested-create":
             token = " outcome=nested-create-reopened "
+        if phase == "reopen" and fixture == "native-nested-dir":
+            token = " outcome=native-nested-dir-reopened "
     if contradiction:
         result = "inconsistent-guest-evidence"
     elif errors:
@@ -525,8 +537,8 @@ def trace_requests(lines, phase, observation=None, fixture="streaming", step=Non
     elif native:
         state = "native-publication-prefix"
         if len(candidates) == len(barriers):
-            state = ("two-status-only-publications" if len(barriers) == 2
-                     else "sixteen-status-only-publications")
+            count = {2: "two", 4: "four", 16: "sixteen"}[len(barriers)]
+            state = f"{count}-status-only-publications"
     elif writes < root_writes:
         state = "prefix-before-root-barrier"
     elif len(candidates) == 2:
@@ -579,6 +591,15 @@ def media(file, fixture="streaming", step=None):
     sha = hashlib.sha256()
     for block in iter(lambda: file.read(1024 * 1024), b""):
         sha.update(block)
+    if fixture == "native-nested-dir":
+        # Exact full-image oracles from virtio_namespace/nested_service.rs.
+        states = {
+            "45976babc60f96f132eac8d8bf04575c3c456c101d798daf3a2ef1446e9f998c": 12,
+            "50e7d9620d977051bc8e83665425c2db7fce3a20d66f4aac97ee456812af7c31": 13,
+            "3641d1a855f243827393a5a20982172ae5ab035f34b7161535d03c4d8fdf51fd": 14,
+        }
+        return {"sha256": sha.hexdigest(), "size_bytes": file.tell(),
+                "exact_directory_image": states.get(sha.hexdigest())}
     unlink = fixture == "unlink"
     native = fixture in ("native-multi", "native-restart")
     if file.tell() != (UNLINK_SIZE if unlink or native else DISK_SIZE):
@@ -705,7 +726,7 @@ def unlink_report(directory):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture", choices=("streaming", "unlink", "native-multi",
-                                              "native-restart", "native-nested-create"))
+                                              "native-restart", "native-nested-create", "native-nested-dir"))
     parser.add_argument("--step", type=int, choices=range(1, 9), help="native-restart operation number")
     parser.add_argument("--phase", choices=("commit", "reopen"))
     source = parser.add_mutually_exclusive_group(required=True)
