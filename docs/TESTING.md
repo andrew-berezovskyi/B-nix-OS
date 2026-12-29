@@ -29,10 +29,11 @@ Inspect `target/bnix/storage-combined-service/` and the corresponding `target/bn
 
 ### Combined publication preflight
 
-Run `cargo xtask test --suite storage-combined-guard` separately. Its private kernel selects `storage-read-guard` with `BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-combined-readonly-v1`. Keep the original service suite mandatory. The guard has no write authority. On each CPU model require the following six disposable media cases under `target/bnix/storage-combined-guard/`.
+Run `cargo xtask test --suite storage-combined-guard` separately. Its private kernel selects `storage-read-guard` with `BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-combined-readonly-v1`. Keep the original service suite mandatory. The guard has no write authority. On each CPU model require the following eight disposable media cases under `target/bnix/storage-combined-guard/`.
 
 - Generation 8 must admit the exact 8/7 pair, allocate four maps totaling 65536 bytes and return both heap counters to baseline between device claim and init. Require a complete 32 MiB user read, EOF and owner retirement.
 - Refuse a wrong tag, writable attachment, summary-equivalent leaf substitution at absolute sector 118, and generations 9 and 10. Require no guard success on these paths. The regular reader still accepts the two later intact generations.
+- Refuse MaskedLeft and MaskedRight independently. Validate both original sectors before projecting RANGE. A damaged byte must still fail when the prospective edit would overwrite it.
 - Match the entire image to the pinned SHA-256 before and after every boot. A heap sample is neither a high-water mark nor proof that a future writer can keep all its buffers resident.
 
 ## Streaming failure evidence
