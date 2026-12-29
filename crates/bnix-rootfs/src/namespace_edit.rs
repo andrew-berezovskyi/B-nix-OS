@@ -408,14 +408,13 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
             inventory_budget,
             creating.then_some(inode),
         )
-        .map(|summary| summary.extent_count)
         .map_err(|error| match error {
             inventory::Error::InodeInUse(id) => Error::InodeInUse(id),
             _ => Error::Inventory(error),
         })
     };
-    let active_claims = scan(checkpoint, previous, scratch.current_claims)?;
-    let previous_claims = scan(previous, checkpoint, scratch.previous_claims)?;
+    let active = scan(checkpoint, previous, scratch.current_claims)?;
+    let retained = scan(previous, checkpoint, scratch.previous_claims)?;
     if matches!(change, Change::Rmdir) {
         require_empty_child(
             device,
@@ -436,8 +435,8 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
     let allocated = space::find_free(
         geometry,
         blocks,
-        &scratch.current_claims[..active_claims],
-        &scratch.previous_claims[..previous_claims],
+        &scratch.current_claims[..active.extent_count],
+        &scratch.previous_claims[..retained.extent_count],
         pinned,
     )
     .map_err(|error| match error {
@@ -522,6 +521,21 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
     )
     .map_err(Error::Root)?;
 
+    if creating || matches!(change, Change::Rename(_)) {
+        // The unindexed root needs neither a node nor a job. A rename
+        // keeps the child counts but can separate two mirrored roots.
+        let nodes = active.files + active.directories - 1 + usize::from(creating);
+        let jobs = active.directories - 1 + usize::from(directory_operation);
+        let claims = active.extent_count
+            + usize::from(creating)
+            + usize::from(checkpoint.root_lba == previous.root_lba);
+        if nodes > scratch.nodes.len()
+            || jobs > scratch.jobs.len()
+            || claims > scratch.current_claims.len()
+        {
+            return Err(Error::Inventory(inventory::Error::Budget));
+        }
+    }
     if creating {
         stage(device, geometry, allocated.start + 2, index_sector)?;
     }

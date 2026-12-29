@@ -9713,3 +9713,4 @@ mod nested_shrink_budget;
 mod planner_workspace;
 
 mod sibling;
+mod single_reopen_budget;
