@@ -9,6 +9,23 @@
 use super::root_ledger::{Admission, Error, ExecutionPin, Reservation, Retirement, RootLedger};
 use crate::arch::irq_lock::IrqLock;
 
+/// A typed loan into the actual live table, not another task record.
+/// Moving the record out of its Option is never part of dispatch.
+#[must_use]
+pub(super) struct Assigned<'a, Record, Identity, Cpu> {
+    pub(super) record: &'a mut Record,
+    pub(super) pin: ExecutionPin<Identity, Cpu>,
+}
+
+/// Exact detached record. Its slot remains charged and closed until the
+/// caller completes counted retirement using this consuming token.
+#[must_use]
+pub(super) struct Detached<Record, Identity> {
+    pub(super) record: Record,
+    pub(super) reservation: Reservation<Identity>,
+    pub(super) retirement: Retirement<Identity>,
+}
+
 pub(super) struct RootRegistry<Identity, Cpu, const N: usize> {
     ledger: IrqLock<RootLedger<Identity, Cpu, N>>,
 }
@@ -61,7 +78,47 @@ impl<Identity: Copy + Eq + Send, Cpu: Copy + Eq + Send, const N: usize>
         self.transact(|ledger| ledger.verify(slot, root))
     }
 
-    pub(super) fn pin(
+    /// Inspect immutable metadata while the enclosing scheduler still owns
+    /// the slot. Grant mutable execution access only after exact admission.
+    /// No callback or task access occurs inside the registry lock.
+    pub(super) fn assign<'a, Record>(
+        &self,
+        table: &'a mut [Option<Record>; N],
+        slot: usize,
+        cpu: Cpu,
+        generation: u64,
+        inspect: impl FnOnce(&Record) -> Reservation<Identity>,
+    ) -> Result<Assigned<'a, Record, Identity, Cpu>, Error> {
+        let record = table
+            .get_mut(slot)
+            .ok_or(Error::InvalidSlot)?
+            .as_mut()
+            .ok_or(Error::Missing)?;
+        let root = inspect(record);
+        let pin = self.pin(slot, root, cpu, generation)?;
+        Ok(Assigned { record, pin })
+    }
+
+    /// The exclusive Option borrow prevents replacement between immutable
+    /// preflight and withdrawal. A denied close leaves the live slot intact.
+    pub(super) fn detach<Record>(
+        &self,
+        table: &mut [Option<Record>; N],
+        slot: usize,
+        inspect: impl FnOnce(&Record) -> Reservation<Identity>,
+    ) -> Result<Detached<Record, Identity>, Error> {
+        let entry = table.get_mut(slot).ok_or(Error::InvalidSlot)?;
+        let reservation = inspect(entry.as_ref().ok_or(Error::Missing)?);
+        let retirement = self.begin_retirement(slot, reservation)?;
+        let record = entry.take().expect("exclusive occupied slot preflight");
+        Ok(Detached {
+            record,
+            reservation,
+            retirement,
+        })
+    }
+
+    fn pin(
         &self,
         slot: usize,
         root: Reservation<Identity>,
@@ -75,7 +132,7 @@ impl<Identity: Copy + Eq + Send, Cpu: Copy + Eq + Send, const N: usize>
         self.transact(|ledger| ledger.unpin(pin, cpu))
     }
 
-    pub(super) fn begin_retirement(
+    fn begin_retirement(
         &self,
         slot: usize,
         root: Reservation<Identity>,
@@ -102,6 +159,96 @@ mod tests {
 
     fn root(physical: u64, lifetime: u64, frames: usize) -> Reservation<Identity> {
         Reservation::new((physical, lifetime), physical, frames)
+    }
+
+    #[test]
+    fn pinned_record_cannot_be_removed_before_exact_execution_withdrawal() {
+        let registry = RootRegistry::<_, usize, 1>::new();
+        let first = root(0x1000, 1, 7);
+        let admission = registry.begin_admission(0, first).unwrap();
+        let mut table = [Some((first, 0))];
+        assert!(matches!(
+            registry.assign(&mut table, 0, 0, 1, |entry| entry.0),
+            Err(Error::Pending)
+        ));
+        registry.commit_admission(admission).unwrap();
+        let inspect = |entry: &(Reservation<Identity>, usize)| {
+            assert!(test_interrupts_enabled());
+            assert!(registry.ledger.try_lock().is_some());
+            entry.0
+        };
+        let pin = {
+            let assigned = registry.assign(&mut table, 0, 0, 1, inspect).unwrap();
+            assert!(registry.ledger.try_lock().is_some());
+            assigned.record.1 += 1;
+            assigned.pin
+        };
+        assert!(matches!(
+            registry.detach(&mut table, 0, inspect),
+            Err(Error::Pinned)
+        ));
+        assert_eq!(table, [Some((first, 1))]);
+        registry.unpin(pin, 0).unwrap();
+        assert!(matches!(
+            registry.assign(&mut table, 0, 0, 1, inspect),
+            Err(Error::StalePin)
+        ));
+        let detached = registry.detach(&mut table, 0, inspect).unwrap();
+        assert_eq!(detached.record, (first, 1));
+        assert_eq!(detached.reservation, first);
+        assert_eq!(table, [None]);
+        assert!(!registry.is_empty());
+        assert_eq!(registry.verify(0, first), Err(Error::Closing));
+        assert!(matches!(
+            registry.begin_admission(0, first),
+            Err(Error::Occupied)
+        ));
+        registry.commit_retirement(detached.retirement).unwrap();
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn wrong_slot_or_replaced_root_cannot_take_another_records_authority() {
+        let registry = RootRegistry::<_, usize, 2>::new();
+        let first = root(0x1000, 1, 7);
+        let second = root(0x1000, 2, 7);
+        let first_admission = registry.begin_admission(0, first).unwrap();
+        registry.commit_admission(first_admission).unwrap();
+        let mut table = [Some(second), None];
+        assert!(matches!(
+            registry.assign(&mut table, 0, 0, 1, |entry| *entry),
+            Err(Error::Mismatch)
+        ));
+        assert!(matches!(
+            registry.detach(&mut table, 0, |entry| *entry),
+            Err(Error::Mismatch)
+        ));
+        assert!(matches!(
+            registry.detach(&mut table, 1, |entry| *entry),
+            Err(Error::Missing)
+        ));
+        assert!(matches!(
+            registry.assign(&mut table, 2, 0, 1, |entry| *entry),
+            Err(Error::InvalidSlot)
+        ));
+        assert_eq!(table, [Some(second), None]);
+        registry.verify(0, first).unwrap();
+        table[0] = Some(first);
+        let old = registry.detach(&mut table, 0, |entry| *entry).unwrap();
+        assert_eq!(old.record, first);
+        registry.commit_retirement(old.retirement).unwrap();
+
+        let admission = registry.begin_admission(0, second).unwrap();
+        table[0] = Some(second);
+        registry.commit_admission(admission).unwrap();
+        let assigned = registry
+            .assign(&mut table, 0, 0, 1, |entry| *entry)
+            .unwrap();
+        assert_eq!(*assigned.record, second);
+        registry.unpin(assigned.pin, 0).unwrap();
+        let new = registry.detach(&mut table, 0, |entry| *entry).unwrap();
+        registry.commit_retirement(new.retirement).unwrap();
+        assert!(registry.is_empty());
     }
 
     #[test]

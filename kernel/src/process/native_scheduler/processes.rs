@@ -542,11 +542,10 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 if let Some(service) = external {
                     service.retire(id)?;
                 }
-                let task = self.live[index].take().unwrap().task;
                 #[cfg(feature = "vm-test")]
-                task.space.destroy(frames);
+                self.live[index].take().unwrap().task.space.destroy(frames);
                 #[cfg(not(feature = "vm-test"))]
-                Self::retire_task(&self.root_ledger, index, task, frames);
+                self.retire_task(index, id, frames);
                 let notification = self
                     .identities
                     .exit(id, exit_status)
@@ -563,8 +562,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 if let Some(service) = external {
                     service.retire(INIT)?;
                 }
-                let task = self.live[index].take().unwrap().task;
-                Self::retire_task(&self.root_ledger, index, task, frames);
+                self.retire_task(index, INIT, frames);
                 self.identities
                     .retire_init(lifecycle_status(&outcome))
                     .expect("one terminal result for the initial supervisor");
@@ -871,22 +869,20 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     }
 
     #[cfg(not(feature = "vm-test"))]
-    fn retire_task(
-        ledger: &RootRegistry<RootIdentity, crate::arch::mp::NativeCpuSlot, N>,
-        index: usize,
-        task: Task<'kernel>,
-        frames: &mut impl FrameAccess,
-    ) {
-        let reservation = Self::root_reservation(&task);
-        let retirement = ledger
-            .begin_retirement(index, reservation)
+    fn retire_task(&mut self, index: usize, id: Pid, frames: &mut impl FrameAccess) {
+        let detached = self
+            .root_ledger
+            .detach(&mut self.live, index, |entry| {
+                assert_eq!(entry.id, id);
+                Self::root_reservation(&entry.task)
+            })
             .expect("native root retirement accounting");
-        let retained = task.retire_retaining_root(frames);
-        assert_eq!(retained.accounted_frames(), reservation.frames);
-        ledger
-            .commit_retirement(retirement)
+        let retained = detached.record.task.retire_retaining_root(frames);
+        assert_eq!(retained.accounted_frames(), detached.reservation.frames);
+        self.root_ledger
+            .commit_retirement(detached.retirement)
             .expect("withdraw exact closed reservation before root release");
-        assert_eq!(retained.release(frames), reservation.frames);
+        assert_eq!(retained.release(frames), detached.reservation.frames);
     }
 
     /// Revoke the inactive owner and every pending condition before freeing
@@ -925,9 +921,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             }
         }
         #[cfg(not(feature = "vm-test"))]
-        for (index, slot) in self.live.iter_mut().enumerate() {
-            if let Some(task) = slot.take() {
-                Self::retire_task(&self.root_ledger, index, task.task, frames);
+        for index in 0..N {
+            if let Some(entry) = &self.live[index] {
+                self.retire_task(index, entry.id, frames);
             }
         }
         #[cfg(not(feature = "vm-test"))]
@@ -1070,7 +1066,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             let completion = execution::ExecutionLease::enter(
                 run,
                 index,
-                self.live[index].as_mut().unwrap(),
+                &mut self.live,
                 &self.root_ledger,
                 cpu,
                 self.console.may_read(id),
