@@ -87,6 +87,29 @@ pub(crate) fn native_bsp_slot() -> Option<NativeCpuSlot> {
         .then_some(NativeCpuSlot(slot))
 }
 
+/// The BSP descriptor owner and its Ring 0 stack must still agree at each
+/// native boundary. The AP counterpart checks its own dense descriptor record.
+pub(super) fn registered_bsp_rsp0() -> Option<(NativeCpuSlot, u64)> {
+    unsafe extern "C" {
+        static bnix_tss: [u8; TSS_BYTES];
+    }
+    let slot = native_bsp_slot()?;
+    let (guard, top) = super::exceptions::guarded_stacks()[1];
+    // SAFETY: The BSP's matched GDT owns the static TSS set by bnix_load_gdt.
+    // Its immutable RSP0 is an unaligned 64-bit field at byte four.
+    let rsp0 = unsafe {
+        addr_of!(bnix_tss)
+            .cast::<u8>()
+            .add(TSS_RSP0_OFFSET)
+            .cast::<u64>()
+            .read_unaligned()
+    };
+    (current_task_selector() == TSS_SELECTOR
+        && rsp0 == top
+        && top.checked_sub(guard) == Some((PAGE_BYTES + STACK_BYTES) as u64))
+    .then_some((slot, top))
+}
+
 fn secondary_route(slot: usize, lapic: u32) -> Option<Route> {
     let bsp = NATIVE_BSP.load(Ordering::Acquire);
     if slot == bsp || local_xapic_id(false) != Some(lapic) {
@@ -136,17 +159,21 @@ pub(super) fn registered_ap_rsp0(slot: usize, lapic_id: u32) -> Option<(u64, u64
             addr_of!((*cpu).gdt).addr() as u64,
         )
     };
-    let tr: u16;
-    // SAFETY: STR reads the local task register without changing CPU state.
-    unsafe { asm!("str {0:x}", out(reg) tr, options(nomem, nostack, preserves_flags)) };
     (record_slot == slot
         && record_id == lapic_id
-        && tr == TSS_SELECTOR
+        && current_task_selector() == TSS_SELECTOR
         && current_gdtr().base == gdt
         && rsp0 == top
         && tss_rsp0 == top
         && top.checked_sub(guard) == Some((PAGE_BYTES + STACK_BYTES) as u64))
     .then_some((top, STACK_BYTES as u64))
+}
+
+fn current_task_selector() -> u16 {
+    let tr: u16;
+    // SAFETY: STR reads the local task register without changing CPU state.
+    unsafe { asm!("str {0:x}", out(reg) tr, options(nomem, nostack, preserves_flags)) };
+    tr
 }
 
 fn current_gdtr() -> DescriptorPointer {

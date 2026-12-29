@@ -23,6 +23,8 @@ bnix_gdtr:
 bnix_idt:
     .zero 4096
 .balign 16
+.global bnix_tss
+.hidden bnix_tss
 bnix_tss:
     .zero 104
 

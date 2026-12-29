@@ -125,11 +125,11 @@ type ErasedContext = Context<'static, 'static>;
 static NATIVE_ACTIVE: [AtomicPtr<ErasedContext>; crate::boot::mp::MAX_CPUS] =
     [const { AtomicPtr::new(null_mut()) }; crate::boot::mp::MAX_CPUS];
 
-fn current_native_slot() -> Option<arch::mp::NativeCpuSlot> {
+fn current_native_slot(phase: arch::syscall::EntryPhase) -> Option<arch::mp::NativeCpuSlot> {
     if !paging::interrupts_disabled() {
         return None;
     }
-    let bsp = arch::mp::native_bsp_slot();
+    let bsp = arch::syscall::bsp_entry(phase).map(|(slot, _)| slot);
     #[cfg(feature = "vm-test")]
     let bsp = bsp.or_else(arch::syscall::ap_native_slot);
     bsp
@@ -143,7 +143,7 @@ struct ContextPublication<'context> {
 
 impl<'context> ContextPublication<'context> {
     fn new(context: &'context Context<'_, '_>) -> Result<Self, Error> {
-        let slot = current_native_slot().ok_or(Error::Control(
+        let slot = current_native_slot(arch::syscall::EntryPhase::Idle).ok_or(Error::Control(
             "native process publication requires its authorized CPU with IRQs masked",
         ))?;
         #[cfg(not(feature = "vm-test"))]
@@ -168,7 +168,10 @@ impl<'context> ContextPublication<'context> {
 
 impl Drop for ContextPublication<'_> {
     fn drop(&mut self) {
-        assert_eq!(current_native_slot(), Some(self.slot));
+        assert_eq!(
+            current_native_slot(arch::syscall::EntryPhase::Idle),
+            Some(self.slot)
+        );
         assert!(
             NATIVE_ACTIVE[self.slot.index()]
                 .compare_exchange(
@@ -184,7 +187,7 @@ impl Drop for ContextPublication<'_> {
 }
 
 fn with_context<T>(operation: impl FnOnce(&Context<'_, '_>) -> T) -> Option<T> {
-    let slot = current_native_slot()?;
+    let slot = current_native_slot(arch::syscall::EntryPhase::Running)?;
     let context = NATIVE_ACTIVE[slot.index()].load(Ordering::Acquire);
     if context.is_null() {
         return None;
