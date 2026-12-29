@@ -12,6 +12,7 @@ use super::{
 
 mod native_full_volume;
 mod native_large_fixed_range;
+mod planner_loan;
 pub(crate) use native_full_volume::storage_full_volume;
 pub(crate) use native_large_fixed_range::storage_nested_large_fixed_range_service;
 mod native_sleep;
@@ -743,6 +744,7 @@ fn device_registry_verdict(
 }
 
 fn storage_result_verdict(log: &str, prefix: &str, marker: &str, expect_ready: bool) -> Result {
+    planner_loan::verdict(log, marker)?;
     if log
         .lines()
         .any(|line| line.starts_with("BNIX_STORAGE_READ_OWNER_FAILURE_RELEASE"))
@@ -1229,6 +1231,7 @@ fn stock_shell_refusal() -> Result {
                             .into(),
                     );
                 }
+                planner_loan::verdict(log, "")?;
                 native_owner_checkpoint_verdict(log, RO_OWNER_PREFIX, None, "", None)?;
                 no_device_registry_claim(log)?;
                 ready_verdict_with_count(log, cpu == "max", byte_count)
