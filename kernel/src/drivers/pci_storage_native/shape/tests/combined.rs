@@ -152,3 +152,69 @@ fn each_scratch_bank_and_both_lookup_limits_are_checked_before_use() {
         }
     }
 }
+
+/// Host-only replay over the independent combined generation maps. The
+/// inline Guard<2048> shares guard logic but uses fixed arrays, not HeapGuard.
+/// Acknowledgements are model inputs, not evidence of a transport flush.
+#[test]
+fn exact_combined_patch_claims_cross_two_publication_barriers() {
+    use bnix_rootfs::publication_guard::{Counts, FlushKind, Guard, Snapshot};
+
+    let (old_slot, current, peer) = observations(8);
+    let (new_slot, patched, retained) = observations(9);
+    check_pair(geometry(), old_slot, &current, &peer, &resources(8)).unwrap();
+    check_pair(geometry(), new_slot, &patched, &retained, &resources(9)).unwrap();
+    assert_eq!(current.point, retained.point);
+    let old = Snapshot {
+        slot: old_slot,
+        current: current.point,
+        previous: peer.point,
+    };
+    let new = Snapshot {
+        slot: new_slot,
+        current: patched.point,
+        previous: retained.point,
+    };
+    let mut guard = Guard::<2048>::new(geometry(), old, &current.claims, &peer.claims).unwrap();
+    let slot = u64::from(new_slot);
+    let mut checkpoint = [0; WIDTH];
+    patched.point.encode(geometry(), &mut checkpoint).unwrap();
+
+    for block in [1105, 1106, 1107, 1108, 1109] {
+        guard.begin_stage(block).unwrap();
+        guard.ack_write(block).unwrap();
+    }
+    assert_eq!(guard.begin_flush(), Ok(FlushKind::Root));
+    assert_eq!(guard.snapshot(), old);
+    guard.ack_root_flush().unwrap();
+    assert_eq!(
+        guard.checkpoint_candidate(slot, &checkpoint),
+        Ok(patched.point)
+    );
+    guard
+        .begin_checkpoint(slot, &checkpoint, &patched.claims)
+        .unwrap();
+    guard.ack_write(slot).unwrap();
+    assert_eq!(guard.begin_flush(), Ok(FlushKind::Checkpoint));
+    assert_eq!(guard.snapshot(), old);
+    guard.ack_final_flush(new).unwrap();
+    assert_eq!(guard.snapshot(), new);
+    assert_eq!(
+        guard.finish(),
+        Ok(Counts {
+            writes: 6,
+            flushes: 2,
+            commits: 1
+        })
+    );
+    // Newly staged metadata is now part of the current tree. Its displaced
+    // predecessor remains pinned by the other slot through this publication.
+    for block in [90, 1107] {
+        let mut fresh =
+            Guard::<2048>::new(geometry(), new, &patched.claims, &retained.claims).unwrap();
+        assert_eq!(
+            fresh.begin_stage(block),
+            Err(bnix_rootfs::publication_guard::Error::Protected)
+        );
+    }
+}
