@@ -3,7 +3,7 @@
 //! has no access to the queue, other tasks, conditions, frame owner or files.
 
 use super::{
-    Error, Live, Processes, RootIdentity, RootRegistry, Run, Slice, Task, root_ledger::ExecutionPin,
+    Completion, Live, Processes, RootIdentity, RootRegistry, Run, Task, root_ledger::ExecutionPin,
 };
 use crate::arch::{
     mp::{NativeCpuSlot, native_bsp_slot},
@@ -18,6 +18,7 @@ pub(super) struct ExecutionLease<'scope, 'kernel, const N: usize> {
     registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
     pin: ExecutionPin<RootIdentity, NativeCpuSlot>,
     run: Run,
+    index: usize,
     cpu: NativeCpuSlot,
     kernel_root: u64,
     can_read: bool,
@@ -28,7 +29,7 @@ pub(super) struct ExecutionLease<'scope, 'kernel, const N: usize> {
 impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
     /// Verify the exact slot before pinning. Only its task, rather than any
     /// file or process table authority, may be borrowed during execution.
-    pub(super) fn prepare(
+    pub(super) fn enter(
         run: Run,
         index: usize,
         live: &'scope mut Live<'kernel>,
@@ -36,7 +37,7 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         cpu: NativeCpuSlot,
         can_read: bool,
         external_files: bool,
-    ) -> Self {
+    ) -> Completion {
         assert_eq!(run.thread(), live.id);
         let task = &mut live.task;
         task.space
@@ -56,15 +57,17 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
             registry,
             pin,
             run,
+            index,
             cpu,
             kernel_root,
             can_read,
             external_files,
             _local: core::marker::PhantomData,
         }
+        .execute()
     }
 
-    pub(super) fn execute(self) -> (Run, Result<Slice, Error>) {
+    fn execute(self) -> Completion {
         // Even a failed native entry must restore the kernel context before
         // the scheduler can withdraw the pin and retire the active grant.
         let result = self
@@ -81,6 +84,10 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         self.registry
             .unpin(self.pin, current_cpu)
             .expect("exact native root execution withdrawal");
-        (self.run, result)
+        Completion {
+            run: self.run,
+            index: self.index,
+            result,
+        }
     }
 }
