@@ -153,7 +153,7 @@ pub(crate) fn storage_combined_service() -> Result {
             println!("PASS {id} whole readonly image unchanged sha256={digest}");
         }
     }
-    Ok(())
+    stock_shell_refusal("combined-ro")
 }
 
 #[test]

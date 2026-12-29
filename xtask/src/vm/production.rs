@@ -1114,7 +1114,7 @@ fn stock_shell_refusal(suite: &str) -> Result {
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();
     const UNKNOWN: &str = "shell: unknown command";
-    const INPUT: [(&str, &[u8]); 41] = [
+    const INPUT: [(&str, &[u8]); 44] = [
         COMMANDS[0],
         COMMANDS[1],
         COMMANDS[2],
@@ -1149,6 +1149,9 @@ fn stock_shell_refusal(suite: &str) -> Result {
         (UNKNOWN, b"rw-nested-general\r"),
         (UNKNOWN, b"rw-nested-general-refused\r"),
         (UNKNOWN, b"inventory-ro\r"),
+        (UNKNOWN, b"combined-ro-8\r"),
+        (UNKNOWN, b"combined-ro-9\r"),
+        (UNKNOWN, b"combined-ro-10\r"),
         (UNKNOWN, b"rw-full-volume\r"),
         (UNKNOWN, b"ro-full-volume\r"),
         (UNKNOWN, b"rw-nested-dir\r"),
@@ -1208,6 +1211,7 @@ fn stock_shell_refusal(suite: &str) -> Result {
                     || log.contains("storage-rw-nested-general-ok")
                     || log.contains("storage-rw-nested-general-refused-ok")
                     || log.contains("storage-inventory-ro-ok")
+                    || log.contains("storage-combined-ro-")
                     || log.contains("storage-rw-full-volume-ok")
                     || log.contains("storage-ro-full-volume-ok")
                     || log.contains("storage-rw-nested-dir-ok")
