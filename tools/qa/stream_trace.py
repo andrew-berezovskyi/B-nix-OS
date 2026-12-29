@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Offline BNIX streaming or unlink evidence. Exit 0 means analysis completed only.
+"""Offline BNIX streaming, unlink or native-multi evidence. Exit 0 means analysis completed only.
 
-Use --unlink-dir for one retained namespace unlink pair, or supply the
-phase-specific serial and optionally its result, QEMU log
+Use --fixture native-multi for one ordinary native-multi guest. Specify its
+own disk explicitly when known. Use --unlink-dir for an unlink pair, or
+supply the phase-specific serial and optionally its result, QEMU log
 and disposable write-probe.raw. Use --phase reopen for a fresh read-only boot.
 The plain text QEMU backend has no common clock with the guest. A status-only
 completion can be consistent with a block barrier, but virtqueue_flush itself
@@ -27,6 +28,49 @@ SECTORS = 65536
 ROOT_WRITES = SECTORS + 3
 DISK_SIZE = 143360 * SECTOR
 UNLINK_SIZE = 4096 * SECTOR
+
+# One healthy native-multi boot edits the same fixture eight times. These
+# single-sector writes are partition-relative, including the final slot write
+# in each row. Untyped status-only requests belong just before and after it.
+NATIVE_STEPS = (
+    ("create-work", (16, 14, 15, 17, 0)),
+    ("write-hello", (2, 3, 4, 5, 1)),
+    ("mkdir-folder", (8, 6, 7, 9, 0)),
+    ("patch-range", (15, 16, 17, 18, 19, 1)),
+    ("rename-work", (4, 5, 0)),
+    ("create-trash", (22, 20, 21, 23, 1)),
+    ("unlink-trash", (24, 25, 26, 0)),
+    ("rmdir-folder", (2, 3, 4, 1)),
+)
+NATIVE_WRITES = tuple(64 + sector for _, row in NATIVE_STEPS for sector in row)
+# Generation 12 pristine and the eight pinned whole-file RESTART_DIGESTS
+# from xtask/src/vm/production.rs. A byte observation is not an acknowledgment.
+NATIVE_DIGESTS = (
+    "716f42d060f3ded8518602e7ba530fe74eddd256aa65d5395b0da0b6d60994df",
+    "78438914cb49bf34f752b66494669d2d01ad012a0b4678b78adf6f0910afdb0a",
+    "4f8efec6d77b9e34867d5fdbfe936d774a7381660630c0ab09ed188d80d1d4d5",
+    "aed47bd4c308d4e829967e78b66a42e0af41c8b59edf61a9cb99182af4a23871",
+    "91b8a682ea0571c0c9a0016a3f6f3e970d793b76ef66506d3992d3109259633a",
+    "9b169321680aa49a5732ae1477104b8681cb55175a831358f876e04c6eb34157",
+    "41668c471de228fb50b96e6124f62cf5f2852a59a258aca332184806adf22d5f",
+    "b47e8b0079399b5320bae5c5c6bdeaf8099426199e5fe87bb1e1d1adf4da044e",
+    "4b6f498b823752e06fbdcf805d05679cfb73d17a218f672051ad613723739e4f",
+)
+
+
+def native_barriers():
+    plan = {}
+    writes = 0
+    for step, (operation, row) in enumerate(NATIVE_STEPS):
+        writes += len(row)
+        for index, phase in enumerate(("root", "checkpoint")):
+            plan[writes - 1 + index] = {"operation": operation, "phase": phase,
+                                        "completed_commits": step, "completed_flushes": step * 2 + index,
+                                        "attempted_generation": 13 + step}
+    return plan
+
+
+NATIVE_BARRIERS = native_barriers()
 
 
 @contextmanager
@@ -66,6 +110,14 @@ def guest(serial, report, phase, fixture="streaming"):
             r"^Namespace edit: Publish\(Device \{ phase: (RootFlush|CheckpointFlush), "
             r"error: ([A-Za-z]+(?:\([A-Za-z]+\))?) \}\)$", serial, re.M
         )
+    native = fixture == "native-multi"
+    if native:
+        prefix = "BNIX_STORAGE_NATIVE_FLUSH_FAILURE "
+        marker = "BNIX_STORAGE_NATIVE_SERVICE " if phase == "commit" else "BNIX_STORAGE_SERVICE "
+        errors = re.findall(
+            r"^BNIX_STORAGE_NATIVE_FLUSH_FAILURE phase=(root|checkpoint) completed_writes=(\d+) "
+            r"completed_flushes=(\d+) completed_commits=(\d+) error=(\S+)$", serial, re.M
+        )
     timings = [line for line in serial.splitlines()
                if line.startswith("BNIX_VIRTIO_FLUSH_TIMING ")]
     deadlines = []
@@ -82,6 +134,21 @@ def guest(serial, report, phase, fixture="streaming"):
     barriers = [error[0] for error in errors]
     contradiction = bool(errors and (phase != "commit" or len(errors) != 1
                                      or (fixture == "streaming" and int(errors[0][2]) != SECTORS)))
+    if native:
+        lines = serial.splitlines()
+        contradiction = sum(line.startswith(prefix) for line in lines) != len(errors)
+        if errors:
+            kind, count, flushes, commits, error = errors[0]
+            step = NATIVE_BARRIERS.get(int(count))
+            contradiction |= (len(errors) != 1 or phase != "commit" or not step
+                              or (kind, int(flushes), int(commits)) != (
+                                  step["phase"], step["completed_flushes"], step["completed_commits"])
+                              or "BNIX_BOOT_OK" in lines or "storage-rw-native-ok" in lines
+                              or any(line.startswith(marker + "outcome=ready ") for line in lines))
+            errors = [(kind, error)]
+    token = f" phase={operation} "
+    if native:
+        token = " outcome=ready " if phase == "commit" else " outcome=native-reopened "
     if contradiction:
         result = "inconsistent-guest-evidence"
     elif errors:
@@ -91,16 +158,23 @@ def guest(serial, report, phase, fixture="streaming"):
             result = "guest-barrier-deadline"
     elif host:
         result = "host-cutoff"
-    elif any(line.startswith(marker) and f" phase={operation} " in line
-             for line in serial.splitlines()):
+    elif any(line.startswith(marker) and token in line for line in serial.splitlines()):
         result = "guest-marker-observed"
     else:
         result = "unclassified"
-    return {"classification": result, "runner": report.strip(), "host_cutoff": bool(host),
-            "guest_barriers": barriers, "guest_errors": errors,
-            "flush_timing": timings, "boot_ok": "BNIX_BOOT_OK" in serial.splitlines(),
-            "panic": "BNIX_PANIC " in serial, "streaming_marker": any(
-                line.startswith("BNIX_VIRTIO_STREAMING ") for line in serial.splitlines())}
+    verdict = {"classification": result, "runner": report.strip(), "host_cutoff": bool(host),
+               "guest_barriers": barriers, "guest_errors": errors,
+               "flush_timing": timings, "boot_ok": "BNIX_BOOT_OK" in serial.splitlines(),
+               "panic": "BNIX_PANIC " in serial, "streaming_marker": any(
+                   line.startswith("BNIX_VIRTIO_STREAMING ") for line in serial.splitlines())}
+
+    if native and errors and not contradiction:
+        verdict["native_barrier"] = dict(step, completed_writes=int(count),
+                                        ordinal=int(flushes) + 1)
+        if result == "guest-barrier-deadline":
+            verdict["native_barrier"]["used_start"] = int(
+                re.search(r" used_start=(\d+) ", deadlines[0])[1])
+    return verdict
 
 
 class DeadlineUART:
@@ -145,7 +219,8 @@ class DeadlineUART:
             return evidence
         first = self.matches[0]
         phase = observation["guest_barriers"][0]
-        count = root_writes + int(phase == "CheckpointFlush")
+        count = observation.get("native_barrier", {}).get(
+            "completed_writes", root_writes + int(phase == "CheckpointFlush"))
         evidence.update(first_byte_line=first, barrier=phase)
         for request in requests:
             if request["after_writes"] != count:
@@ -161,6 +236,8 @@ def trace_requests(lines, phase, observation=None, fixture="streaming"):
     # Unlink stages leaf, inode index and root at relative LBAs 14..16
     # before publishing slot zero of the partition beginning at LBA 64.
     data_lba, root_writes, slot = (78, 3, 64) if fixture == "unlink" else (DATA, ROOT_WRITES, FIRST)
+    native = fixture == "native-multi"
+    barriers = list(NATIVE_BARRIERS) if native else [root_writes, root_writes + 1]
     uart = DeadlineUART(observation)
     events = Counter()
     faults = Counter()
@@ -168,6 +245,7 @@ def trace_requests(lines, phase, observation=None, fixture="streaming"):
     writes = 0
     published_writes = 0
     empty_notifications = 0
+    last_publication = None
     first_mismatch = None
     candidates = []
     pool = set()
@@ -208,9 +286,15 @@ def trace_requests(lines, phase, observation=None, fixture="streaming"):
             active.update(op=event.removeprefix("virtio_blk_handle_"), req=request,
                           lba=lba, count=count)
             if active["op"] == "write":
-                expected = data_lba + writes if writes < root_writes else slot
-                if first_mismatch is None and (phase == "reopen" or writes > root_writes
-                                               or lba != expected or count != 1):
+                if native:
+                    expected = NATIVE_WRITES[writes] if writes < len(NATIVE_WRITES) else None
+                    if writes in NATIVE_BARRIERS and len(candidates) != barriers.index(writes) + 1:
+                        faults["missing_prior_barrier"] += 1
+                else:
+                    expected = data_lba + writes if writes < root_writes else slot
+                    if writes > root_writes:
+                        expected = None
+                if first_mismatch is None and (phase == "reopen" or lba != expected or count != 1):
                     first_mismatch = {"ordinal": writes + 1, "lba": lba, "count": count}
                 writes += 1
         elif event == "virtio_blk_req_complete":
@@ -243,11 +327,13 @@ def trace_requests(lines, phase, observation=None, fixture="streaming"):
                 faults["unexpected_ring_publication"] += 1
                 continue
             active["events"][event] = number
+            last_publication = number
             if active["op"] == "write":
                 published_writes += 1
             if active["op"] == "unknown":
-                if len(candidates) < 3:
+                if len(candidates) <= len(barriers):
                     candidates.append({"after_writes": writes, "line": number,
+                                       "used_before": (events["virtqueue_flush"] - 1) & 0xffff,
                                        "events": active["events"],
                                        "status": active["status"], "notification": active["line"]})
                 else:
@@ -280,9 +366,22 @@ def trace_requests(lines, phase, observation=None, fixture="streaming"):
             faults["backend_sync_failure"] += 1
     if phase == "reopen" and candidates:
         faults["untyped_reopen"] += 1
-    if candidates and [e["after_writes"] for e in candidates] != [
-            root_writes, root_writes + 1][:len(candidates)]:
+    if candidates and [e["after_writes"] for e in candidates] != barriers[:len(candidates)]:
         faults["untyped_order"] += 1
+    native_target = None
+    target = (observation or {}).get("native_barrier")
+    if native and target:
+        ordinal = target["ordinal"]
+        count = target["completed_writes"]
+        if len(candidates) >= ordinal:
+            native_target = candidates[ordinal - 1]
+            if (len(candidates) != ordinal or writes != count or active is not None
+                    or native_target["line"] != last_publication):
+                faults["unexpected_suffix"] += 1
+            if native_target["after_writes"] != count:
+                faults["wrong_failure_boundary"] += 1
+            if "used_start" in target and native_target["used_before"] != target["used_start"]:
+                faults["guest_cursor_mismatch"] += 1
     if faults or first_mismatch:
         state = "inconsistent"
     elif partial or active:
@@ -293,6 +392,9 @@ def trace_requests(lines, phase, observation=None, fixture="streaming"):
         state = "no-ring-evidence"
     elif phase == "reopen":
         state = "read-only-observed"
+    elif native:
+        state = ("sixteen-status-only-publications" if len(candidates) == len(barriers)
+                 else "native-publication-prefix")
     elif writes < root_writes:
         state = "prefix-before-root-barrier"
     elif len(candidates) == 2:
@@ -305,15 +407,20 @@ def trace_requests(lines, phase, observation=None, fixture="streaming"):
     if active and active["op"] == "unknown":
         observations.append({"after_writes": writes, "notification": active["line"],
                              "events": active["events"]})
-    return {"uart_deadline": uart.correlate(observations, observation, faults or first_mismatch or partial,
-                                            root_writes),
-            "shape": state, "pending_pool": len(pool), "tail": tail,
-            "sha256": digest.hexdigest(), "events": dict(events),
-            "empty_notifications": empty_notifications,
-            "writes": writes, "ring_published_writes": published_writes,
-            "untyped_status_only": candidates, "unfinished": active,
-            "unterminated_last_line": partial, "issues": dict(faults),
-            "first_write_mismatch": first_mismatch}
+    invalid = bool(faults or first_mismatch or partial)
+    result = {"uart_deadline": uart.correlate(observations, observation, invalid, root_writes),
+              "shape": state, "pending_pool": len(pool), "tail": tail,
+              "sha256": digest.hexdigest(), "events": dict(events),
+              "empty_notifications": empty_notifications,
+              "writes": writes, "ring_published_writes": published_writes,
+              "untyped_status_only": candidates, "unfinished": active,
+              "unterminated_last_line": partial, "issues": dict(faults),
+              "first_write_mismatch": first_mismatch}
+    if native:
+        # No typed handle is logged for FLUSH. This identifies a matching
+        # status-only ring observation, not a guest or durability verdict.
+        result["native_candidate"] = None if invalid else native_target
+    return result
 
 
 def media(file, fixture="streaming"):
@@ -322,7 +429,8 @@ def media(file, fixture="streaming"):
     for block in iter(lambda: file.read(1024 * 1024), b""):
         sha.update(block)
     unlink = fixture == "unlink"
-    if file.tell() != (UNLINK_SIZE if unlink else DISK_SIZE):
+    native = fixture == "native-multi"
+    if file.tell() != (UNLINK_SIZE if unlink or native else DISK_SIZE):
         raise ValueError(f"unexpected {fixture} fixture size")
 
     def block(lba):
@@ -330,14 +438,19 @@ def media(file, fixture="streaming"):
         return file.read(SECTOR)
 
     generation = []
-    first = 64 if unlink else FIRST
-    tag = "38" if unlink else "39"
+    first = 64 if unlink or native else FIRST
+    tag = "3a" if native else "38" if unlink else "39"
     for slot in (first, first + 1):
         sector = block(slot)
         if sector[:8] != b"BNIXROOT" or sector[40:56] != bytes.fromhex(
                 f"0300{tag}b4696e00408000000000000001"):
             raise ValueError(f"not the {fixture} checkpoint fixture")
         generation.append([int.from_bytes(sector[i:i + 8], "little") for i in (24, 32)])
+    if native:
+        digest = sha.hexdigest()
+        generation_id = 12 + NATIVE_DIGESTS.index(digest) if digest in NATIVE_DIGESTS else None
+        return {"sha256": digest, "slot_generation_root_fields": generation,
+                "whole_fixture_generation": generation_id}
     if unlink:
         return {"sha256": sha.hexdigest(), "slot_generation_root_fields": generation,
                 "staged_sector_sha256": {i: hashlib.sha256(block(i)).hexdigest()
@@ -426,7 +539,7 @@ def unlink_report(directory):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fixture", choices=("streaming", "unlink"))
+    parser.add_argument("--fixture", choices=("streaming", "unlink", "native-multi"))
     parser.add_argument("--phase", choices=("commit", "reopen"))
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--serial", type=Path)
@@ -451,7 +564,7 @@ def main(argv=None):
             with regular(args.trace, 512 * 1024 * 1024) as file:
                 evidence["trace"] = trace_requests(file, args.phase, evidence["guest"], args.fixture)
         if args.raw:
-            with regular(args.raw, UNLINK_SIZE if args.fixture == "unlink" else DISK_SIZE) as file:
+            with regular(args.raw, DISK_SIZE if args.fixture == "streaming" else UNLINK_SIZE) as file:
                 evidence["media"] = media(file, args.fixture)
         print(json.dumps(evidence, sort_keys=True))
         return 0
