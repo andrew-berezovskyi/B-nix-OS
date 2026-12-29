@@ -38,6 +38,7 @@ pub enum Profile {
     Normal,
     StorageService,
     StorageInventoryService,
+    StorageCombinedService,
     StorageWriteService,
     StorageReopenService,
     StorageRenameService,
@@ -237,6 +238,7 @@ impl Profile {
             Self::Normal => "normal",
             Self::StorageService => "storage-service",
             Self::StorageInventoryService => "storage-inventory-service",
+            Self::StorageCombinedService => "storage-combined-service",
             Self::StorageWriteService => "storage-write-service",
             Self::StorageReopenService => "storage-reopen-service",
             Self::StorageRenameService => "storage-rename-service",
@@ -440,6 +442,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             | Profile::NativeIpcWake
             | Profile::StorageService
             | Profile::StorageInventoryService
+            | Profile::StorageCombinedService
             | Profile::StorageWriteService
             | Profile::StorageReopenService
             | Profile::StorageRenameService
@@ -490,6 +493,14 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             .env("BNIX_NATIVE_SLEEP_TRACE", "1");
     } else {
         cargo.args(["--features", "bnix-init/supervisor"]);
+    }
+    if matches!(profile, Profile::StorageCombinedService) {
+        cargo
+            .args(["--features", "bnix-kernel/storage-service"])
+            .env(
+                "BNIX_STORAGE_SERVICE_PROFILE",
+                "q35-rootfs-combined-readonly-v1",
+            );
     }
     if matches!(profile, Profile::StorageInventoryService) {
         cargo
