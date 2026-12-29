@@ -1,5 +1,7 @@
 # Build and test
 
+For [service ownership](checkpoints/2026-12-29.md#reducer-and-service-ownership), retain the host checks for stale PIDs and partial tables. Run production, apic-refusal, supervision, native-sleep-cancel, spawn, spawn-args, vfs, lifecycle, wait, ipc and storage-lifecycle on a fresh export. Compare actual heap requests with the existing 16 KiB class. Check the terminal serial after the guest stops. A cancellation panic must match its explicit negative profile and have one owner report. Keep ordinary success, expected cancellation and isolated VM exits separate.
+
 Count guest executions separately from whole-image and digest verdicts. For generation six, watchdog_eoi_observed=1 proves a validated fallback interrupt and EOI, never a repeat wake. Zero is a snapshot and cannot exclude later delivery. See the [combined checks](checkpoints/2026-12-29.md#completion-delivery-and-barriers).
 
 For the [repeat wake regression](checkpoints/2026-12-29.md#repeat-wake-handoff), run `bash tools/qa/host-checks.sh` then `cargo xtask test --suite production` on the exact export. Preserve serial, QEMU log and ISO digest per failure. Distinguish a missed offer, failed preparation, READY expiry and unconfirmed delivery after a send claim. A timeout waiting for a phase is inconclusive about the receiver's timer. Follow with `cargo xtask test --suite apic-refusal` and the scheduler suites. Never substitute isolated AP context tests for normal boots.

@@ -1,6 +1,8 @@
 # M4 resumption and native integration
 
-Validate 252ada1 before extending dispatch. A close must reject new grants atomically while allowing outstanding reservations to settle. A mounted read failure must retire publication before a second transport attempt. Test raw snapshot reads separately from mounted callbacks and preserve the generic recovery fallback.
+Read [reducer and service ownership](checkpoints/2026-12-29.md#reducer-and-service-ownership) before extending dispatch. A close rejects new grants atomically while allowing outstanding reservations to settle. A mounted read failure retires publication before a second transport attempt. Raw snapshot reads have a separate bounded lifetime. Preserve the generic recovery fallback.
+
+Keep the descriptor table and lifecycle records on the BSP. Check every service slot against the live PID before revoking any owner, including during cancellation. A slot number alone is insufficient after reuse. Both the execution grant and the consumer endpoint must remain on their respective CPU. Only an accepted result with its exact withdrawn root receipt can cross that boundary. Never make AddressSpace transferable to bypass the BSP mapping restriction.
 
 Review [the completion delivery checkpoint](checkpoints/2026-12-29.md#completion-delivery-and-barriers). Before a second producer is admitted, separate shared endpoints from mutable table access, stop dispatch before checking drain, and retain each root reservation through reducer consumption. Check independent interrupt and continuation ownership and remote retirement before enabling migration.
 
