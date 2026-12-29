@@ -39,6 +39,13 @@ impl<Slot: Copy> BoundRun<Slot> {
     }
 }
 
+/// Only the local return observation can create this consuming value.
+/// Keep the physical executor paired with its Run until scheduler reduction.
+/// A later observation of the reducer is never a substitute for the origin.
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct AcceptedReturn<Slot>(BoundRun<Slot>);
+
 pub(super) struct RunnableOwner<const N: usize, const C: usize, const Q: usize> {
     owners: IrqLock<Owners<N, C, Q>>,
 }
@@ -96,12 +103,30 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         cpu: Cpu,
         observed: Slot,
         bound: BoundRun<Slot>,
-    ) -> Result<Run, Error> {
+    ) -> Result<AcceptedReturn<Slot>, Error> {
         if observed != bound.slot {
             return Err(Error::NotOwner);
         }
         self.transact(|owners| owners.verify_running(cpu, &bound.run))?;
-        Ok(bound.run)
+        Ok(AcceptedReturn(bound))
+    }
+
+    /// Only the independently verified, masked bootstrap reducer may take
+    /// the grant for lifecycle work. Recheck the original running generation
+    /// after root withdrawal. The root receipt is consumed outside this leaf.
+    pub(super) fn accept_reduction<Slot: Eq>(
+        &self,
+        queue: Cpu,
+        idle: Slot,
+        bootstrap: Option<Slot>,
+        accepted: AcceptedReturn<Slot>,
+    ) -> Result<(Run, Slot), Error> {
+        if bootstrap != Some(idle) {
+            return Err(Error::NotOwner);
+        }
+        let BoundRun { run, slot } = accepted.0;
+        self.transact(|owners| owners.verify_running(queue, &run))?;
+        Ok((run, slot))
     }
 
     pub(super) fn finish(
@@ -343,7 +368,9 @@ mod tests {
         assert_eq!(bound.thread(), id(1));
         assert!(bound.generation() > 0);
         assert!(test_interrupts_enabled());
-        let run = owner.accept_return(0, 7, bound).unwrap();
+        let accepted = owner.accept_return(0, 7, bound).unwrap();
+        let (run, origin) = owner.accept_reduction(0, 7, Some(7), accepted).unwrap();
+        assert_eq!(origin, 7);
         assert!(test_interrupts_enabled());
         owner.finish(0, &run, Disposition::Retired).unwrap();
         assert!(owner.is_drained());
@@ -376,7 +403,65 @@ mod tests {
         assert_eq!(owner.accept_return(0, 5, previous), Err(Error::StaleGrant));
         assert!(test_interrupts_enabled());
         assert_eq!(owner.dispatch(0), Err(Error::ActiveGrant));
-        let run = owner.accept_return(0, 5, current).unwrap();
+        let accepted = owner.accept_return(0, 5, current).unwrap();
+        let (run, origin) = owner.accept_reduction(0, 5, Some(5), accepted).unwrap();
+        assert_eq!(origin, 5);
+        owner.finish(0, &run, Disposition::Retired).unwrap();
+        assert!(owner.is_drained());
+    }
+
+    #[test]
+    fn reducer_identity_never_replaces_the_returning_owner_or_changes_if() {
+        let owner = RunnableOwner::<1, 1, 1>::new().unwrap();
+        owner.register_balanced(id(1), 1).unwrap();
+        let bound = owner.dispatch_bound(0, 7).unwrap().unwrap();
+        let generation = bound.generation();
+        let accepted = owner.accept_return(0, 7, bound).unwrap();
+        // Distinct host labels distinguish the two identities. This does
+        // not give a secondary CPU a dispatch or lifecycle grant.
+        let masked = IrqLock::new(());
+        let guard = masked.try_lock().unwrap();
+        assert!(!test_interrupts_enabled());
+        let (run, origin) = owner.accept_reduction(0, 4, Some(4), accepted).unwrap();
+        assert!(!test_interrupts_enabled());
+        drop(guard);
+        assert!(test_interrupts_enabled());
+        assert_eq!(origin, 7);
+        assert_eq!(run.thread(), id(1));
+        assert_eq!(run.generation(), generation);
+        owner.finish(0, &run, Disposition::Retired).unwrap();
+        assert!(owner.is_drained());
+    }
+
+    #[test]
+    fn absent_foreign_or_wrong_queue_reducer_leaves_the_active_grant_intact() {
+        for (queue, registered) in [(0, None), (0, Some(7)), (1, Some(4))] {
+            let owner = RunnableOwner::<1, 2, 1>::new().unwrap();
+            owner.register_balanced(id(1), 1).unwrap();
+            let bound = owner.dispatch_bound(0, 7).unwrap().unwrap();
+            let accepted = owner.accept_return(0, 7, bound).unwrap();
+            assert_eq!(owner.accept_reduction(queue, 4, registered, accepted), Err(Error::NotOwner));
+            assert!(test_interrupts_enabled());
+            assert_eq!(owner.dispatch(0), Err(Error::ActiveGrant));
+            assert_eq!(owner.revoke_inactive(0), Err(Error::ActiveGrant));
+        }
+    }
+
+    #[test]
+    fn accepted_result_cannot_reduce_the_next_run_of_the_same_task() {
+        let owner = RunnableOwner::<1, 1, 1>::new().unwrap();
+        owner.register_balanced(id(1), 1).unwrap();
+        let bound = owner.dispatch_bound(0, 6).unwrap().unwrap();
+        let old = owner.accept_return(0, 6, bound).unwrap();
+        // Only this module's tests can borrow the unconsumed grant directly.
+        owner.finish(0, &old.0.run, Disposition::Ready).unwrap();
+        let current = owner.dispatch_bound(0, 6).unwrap().unwrap();
+        assert_ne!(old.0.generation(), current.generation());
+        assert_eq!(owner.accept_reduction(0, 6, Some(6), old), Err(Error::StaleGrant));
+        assert!(test_interrupts_enabled());
+        assert_eq!(owner.dispatch(0), Err(Error::ActiveGrant));
+        let accepted = owner.accept_return(0, 6, current).unwrap();
+        let (run, _) = owner.accept_reduction(0, 6, Some(6), accepted).unwrap();
         owner.finish(0, &run, Disposition::Retired).unwrap();
         assert!(owner.is_drained());
     }

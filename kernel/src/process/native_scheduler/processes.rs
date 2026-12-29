@@ -109,6 +109,9 @@ impl SpawnAdmissionError {
 /// Native execution produces one only after verified return on the BSP.
 #[must_use]
 struct Completion {
+    #[cfg(not(feature = "vm-test"))]
+    accepted: runnable_owner::AcceptedReturn<crate::arch::mp::NativeCpuSlot>,
+    #[cfg(feature = "vm-test")]
     run: Run,
     #[cfg(feature = "vm-test")]
     index: usize,
@@ -482,6 +485,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         external: Option<&mut dyn native_files::ExternalService>,
     ) -> Result<Event, Error> {
         let Completion {
+            #[cfg(not(feature = "vm-test"))]
+            accepted,
+            #[cfg(feature = "vm-test")]
             run,
             #[cfg(feature = "vm-test")]
             index,
@@ -489,20 +495,29 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             receipt,
             result,
         } = completion;
+        #[cfg(feature = "vm-test")]
         let id = run.thread();
         #[cfg(not(feature = "vm-test"))]
-        let index = {
-            // No continuation, condition, file operation or retirement may
-            // consume this slice until the exact result owner accepts it.
-            let cpu = Self::dispatch_cpu().expect("masked completion owner");
+        let (run, id, index) = {
+            // Only the masked BSP resolves conditions, files and retirement.
+            // Its current slot proves service authority, never who executed.
+            let reducer = Self::dispatch_cpu().expect("masked completion reducer");
+            let (run, origin) = self.owners.accept_reduction(
+                BSP_QUEUE,
+                reducer,
+                crate::arch::mp::native_bsp_slot(),
+                accepted,
+            ).expect("verified bootstrap reducer and exact returning generation");
+            let id = run.thread();
             let entry = self.live[receipt.slot()]
                 .as_ref()
                 .expect("registered return slot");
             assert_eq!(entry.id, id);
             let current = Self::root_reservation(&entry.task);
-            self.root_ledger
-                .consume_return(receipt, cpu, run.generation(), current)
-                .expect("exact inactive continuation handoff")
+            let index = self.root_ledger
+                .consume_return(receipt, origin, run.generation(), current)
+                .expect("exact inactive continuation handoff");
+            (run, id, index)
         };
         match result {
             Ok(Slice::Preempted) => {
