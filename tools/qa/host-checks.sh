@@ -49,11 +49,12 @@ python3 assets/icons/fluent/verify.py
 python3 crates/bnix-render/src/boot_contour/generate_leaf.py --check
 rustc --edition 2024 --test -D warnings kernel/src/drivers/pci.rs -o target/pci-probe-host-tests
 target/pci-probe-host-tests
-cargo build --locked --lib -p bnix-gpt -p bnix-rootfs
+cargo build --locked --lib -p bnix-gpt -p bnix-rootfs -p bnix-memory
 inventory_shape=(
     --edition 2024 --test -D warnings kernel/src/drivers/pci_storage_native/shape.rs
     -L dependency=target/debug/deps
     --extern bnix_gpt=target/debug/libbnix_gpt.rlib
+    --extern bnix_memory=target/debug/libbnix_memory.rlib
     --extern bnix_rootfs=target/debug/libbnix_rootfs.rlib
 )
 rustc "${inventory_shape[@]}" -o target/inventory-shape-host-tests
