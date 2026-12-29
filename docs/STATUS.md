@@ -2,6 +2,8 @@
 
 M4 remains in progress on `codex/m4-dec20-integration`. The [December 29 checkpoint](checkpoints/2026-12-29.md) supersedes earlier pause instructions and distinguishes baseline results from candidate evidence.
 
+The [parked AP candidate](checkpoints/2026-12-29.md#recovery-and-control-results) has ordinary kernel-only acknowledgments on 2, 4 and 8 CPUs. Its successful namespace controls do not explain the earlier unlink timeout. Keep the parked scheduler, combined read-only admission and namespace interruption matrix separate until their joint evidence is available.
+
 The three December 21 branches are present in the integration history. Parent wait publication, paired IPC wake, fixed-range planner reuse and durable-final-error recovery have scoped guest evidence. Ordinary process dispatch still uses the BSP. General writable multi-page admission, cross-directory mutation and device lifecycle acceptance remain open. The [streaming failure record](checkpoints/2026-12-29.md#streaming-barrier-evidence) remains a release blocker.
 
 The multi-agent kernel work extends the initramfs baseline `0d2d8b7`. The [kernel handoff](RESUME_KERNEL.md) and [team task board](coordination/BOARD.md) record implementation and acceptance. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.

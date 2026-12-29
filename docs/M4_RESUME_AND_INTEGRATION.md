@@ -4,6 +4,8 @@ Start with the [December 29 checkpoint](checkpoints/2026-12-29.md) and check exa
 
 ## Current diagnostic boundary
 
+The [unlink failure](checkpoints/2026-12-29.md#unlink-failure-and-parked-control) occurred in the healthy namespace preparation before the create cuts. Compare the exact guest phase, not the matrix label. For unlink, the first barrier follows staged writes to absolute sectors 78, 79 and 80. A prior checkpoint must expose all 600 original bytes. Only a durable new checkpoint can remove the name. Use the [offline instructions](TESTING.md#unlink-evidence) and preserve the full original verdict.
+
 The [December 29 streaming evidence](checkpoints/2026-12-29.md#streaming-barrier-evidence) includes a failed 32 MiB publication where the guest observed no completion at its last acquire. QEMU eventually logged a successful status-only request and ring publication. The retained media still selected the previous generation. No common event ordering was available on that failed SHA. Keep direct-file streaming, scoped rename, fault-injected NBD and guarded native mount evidence separate. Do not increase the deadline or submit another request to an uncertain queue.
 
 For a new failure, first preserve the ZIP, raw hash and per-phase result. Correlate the UART timeout report and request events from the same VM, then compare both checkpoint sectors, staged root, metadata and complete payload with an independent oracle. Record whether the device retired and whether a fresh guest could recover. A terminal guest panic or missing reopen remains a failed test regardless of a later backend completion.

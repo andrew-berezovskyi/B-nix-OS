@@ -2,6 +2,8 @@
 
 ## December 29
 
+Subsequent promotions through `1ef3fa8` are listed in the [recovery record](../checkpoints/2026-12-29.md#recovery-and-control-results). The earlier ownership-check plan below is historical. The unlink deadline on `c4e89da` blocks promotion of that standalone candidate. Keep the original failed job even if a successor passes.
+
 Fast-forwarded `codex/m4-dec20-integration` to `a044816` after [seven successful jobs](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/52491709283) and 1,102 Rust plus 25 Python checks. The same commit triggered [a new integration run](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/52496358112). The next joint verification branch is `codex/m4-dec29-ownership-check`. Its inputs include a failed standalone VM streaming job on the lookup branch. Retain the original failure even if subsequent checks pass.
 
 Merged the audited final FLUSH error harness at `bb976f8`. The mandatory ordinary-storage gate requires a published-state reopen even when the last acknowledgment reports EIO. See [evidence and outstanding gates](../checkpoints/2026-12-29.md).
