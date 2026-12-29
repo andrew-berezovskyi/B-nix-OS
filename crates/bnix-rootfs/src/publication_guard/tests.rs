@@ -93,6 +93,35 @@ fn successive_publications_retain_two_trees_then_allow_old_free_sector() {
 }
 
 #[test]
+fn stage_observation_never_reserves_or_poisons_and_keeps_real_error_precedence() {
+    let mut gate = guard();
+    assert_eq!(gate.check_stage(3), Err(Error::Protected));
+    assert_eq!(gate.check_stage(10), Ok(()));
+    assert_eq!(gate.check_stage(10), Ok(()));
+    assert_eq!(gate.finish(), Ok(Counts::default()));
+
+    gate.begin_stage(10).unwrap();
+    // A request in flight precedes geometry and ownership checks.
+    assert_eq!(gate.check_stage(0), Err(Error::Order));
+    gate.ack_write(10).unwrap();
+    assert_eq!(gate.check_stage(10), Err(Error::Duplicate));
+    assert_eq!(gate.check_stage(11), Ok(()));
+    assert_eq!(gate.begin_flush(), Ok(FlushKind::Root));
+    assert_eq!(gate.check_stage(0), Err(Error::Order));
+    gate.ack_root_flush().unwrap();
+    assert_eq!(gate.check_stage(3), Err(Error::Order));
+    assert_eq!(gate.begin_stage(3), Err(Error::Order));
+    assert_eq!(gate.check_stage(11), Err(Error::Poisoned));
+
+    let mut exhausted = guard();
+    exhausted.counts.writes = u64::MAX;
+    assert_eq!(exhausted.check_stage(2), Err(Error::Protected));
+    assert_eq!(exhausted.check_stage(11), Err(Error::Overflow));
+    assert_eq!(exhausted.begin_stage(11), Err(Error::Overflow));
+    assert_eq!(exhausted.finish(), Err(Error::Poisoned));
+}
+
+#[test]
 fn wrong_or_duplicate_stage_and_out_of_range_poison_before_io() {
     for (lba, error) in [
         (0, Error::Geometry),
@@ -101,6 +130,8 @@ fn wrong_or_duplicate_stage_and_out_of_range_poison_before_io() {
         (9, Error::Protected),
     ] {
         let mut guard = guard();
+        assert_eq!(guard.check_stage(lba), Err(error));
+        assert_eq!(guard.finish(), Ok(Counts::default()));
         assert_eq!(guard.begin_stage(lba), Err(error));
         assert_eq!(guard.begin_stage(10), Err(Error::Poisoned));
         assert_eq!(guard.counts(), Counts::default());

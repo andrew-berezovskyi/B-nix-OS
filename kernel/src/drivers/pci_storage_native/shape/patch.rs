@@ -9,7 +9,11 @@ use super::{
 use bnix_gpt::Geometry;
 #[cfg(any(feature = "storage-read-guard", feature = "storage-write-service"))]
 use bnix_rootfs::publication_guard::{HeapError, HeapGuard};
-use bnix_rootfs::{inventory::Summary, publication_guard::Snapshot, space::Extent};
+use bnix_rootfs::{
+    inventory::Summary,
+    publication_guard::{Counts, GuardCore, Snapshot},
+    space::Extent,
+};
 
 /// The protection maps copy the used prefixes. Only after guard construction
 /// may the caller reuse the full allocations through the ordered enrollment.
@@ -18,6 +22,38 @@ pub(crate) struct Verified<'a> {
     pub(crate) current: &'a [Extent],
     pub(crate) previous: &'a [Extent],
     pub(crate) enrollment: Enrollment,
+}
+
+// Partition-relative allocation order for the five-byte report patch:
+// the two replacement payload sectors, inode, first index page, then root.
+// The separately checked checkpoint slot never belongs to this list.
+pub(crate) const REPORT_STAGES: [u64; 5] = [1105, 1106, 1107, 1108, 1109];
+
+impl Verified<'_> {
+    /// Inspect every destination against both protection maps. A free LBA
+    /// outside this exact plan is still inadmissible. This observation neither
+    /// stages nor acknowledges anything and cannot validate a sector's bytes.
+    pub(crate) fn check_stages<B: AsRef<[u64]> + AsMut<[u64]>>(
+        &self,
+        guard: &GuardCore<B>,
+        proposed: &[u64],
+    ) -> Result<(), &'static str> {
+        if guard.snapshot() != self.state || guard.finish() != Ok(Counts::default()) {
+            return Err("combined-stage-state");
+        }
+        if proposed.len() != REPORT_STAGES.len() {
+            return Err("combined-stage-order");
+        }
+        for (&block, expected) in proposed.iter().zip(REPORT_STAGES) {
+            guard
+                .check_stage(block)
+                .map_err(|_| "combined-stage-unavailable")?;
+            if block != expected {
+                return Err("combined-stage-order");
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn validate<'a>(

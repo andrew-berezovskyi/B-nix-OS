@@ -272,19 +272,33 @@ impl<B: AsRef<[u64]> + AsMut<[u64]>> GuardCore<B> {
         Ok(self.counts)
     }
 
-    pub fn begin_stage(&mut self, lba: u64) -> Result<(), Error> {
+    /// Observe the current stage checks without reserving a request, changing
+    /// the maps, or poisoning the owner. Success describes one block at this
+    /// instant only. The caller still checks the proposed sequence and contents
+    /// and must use `begin_stage` for every actual operation.
+    pub fn check_stage(&self, lba: u64) -> Result<(), Error> {
         self.check()?;
         if self.phase != Phase::Staging || self.in_flight.is_some() {
-            return self.fail(Error::Order);
+            return Err(Error::Order);
         }
         if !(2..self.geometry.block_count()).contains(&lba) {
-            return self.fail(Error::Geometry);
+            return Err(Error::Geometry);
         }
         if self.current.contains(lba) || self.previous.contains(lba) {
-            return self.fail(Error::Protected);
+            return Err(Error::Protected);
         }
         if self.staged.contains(lba) {
-            return self.fail(Error::Duplicate);
+            return Err(Error::Duplicate);
+        }
+        if self.counts.writes == u64::MAX {
+            return Err(Error::Overflow);
+        }
+        Ok(())
+    }
+
+    pub fn begin_stage(&mut self, lba: u64) -> Result<(), Error> {
+        if let Err(error) = self.check_stage(lba) {
+            return self.fail(error);
         }
         self.reserve_write(Action::Stage(lba))
     }

@@ -204,3 +204,67 @@ fn bounded_heap_guard_uses_only_selected_and_retained_claim_prefixes() {
     assert_eq!(protected.begin_stage(2), Err(Error::Protected));
     assert_eq!(protected.snapshot(), valid.state);
 }
+
+#[test]
+fn report_preflight_refuses_each_retained_overlap_and_unplanned_free_block_without_staging() {
+    #[cfg(not(feature = "storage-write-service"))]
+    use bnix_rootfs::publication_guard::Guard;
+    use bnix_rootfs::publication_guard::{Counts, Error};
+    let (slot, mut current, mut peer) = observations(8);
+    let mut work = Workspace::for_patch(&mut current, &mut peer);
+    let valid = work
+        .validate(geometry(), slot, &mut current, &mut peer)
+        .unwrap();
+    #[cfg(not(feature = "storage-write-service"))]
+    let mut guard =
+        Guard::<2048>::new(geometry(), valid.state, valid.current, valid.previous).unwrap();
+    #[cfg(feature = "storage-write-service")]
+    let mut guard = valid.heap_guard().unwrap();
+
+    const PLAN: [u64; 5] = [1105, 1106, 1107, 1108, 1109];
+    assert_eq!(patch::REPORT_STAGES, PLAN);
+    assert!(valid.check_stages(&guard, &PLAN[..4]).is_err());
+    assert!(
+        valid
+            .check_stages(&guard, &[1105, 1106, 1107, 1108, 1109, 1110])
+            .is_err()
+    );
+    for i in 0..PLAN.len() {
+        // scan reserves the companion root too; the guard removes that pin
+        // from each map. Thus roots 2 and 3 independently witness both maps.
+        for occupied in [2, 3, 4, 55, 90, 1104, 2000, 34767, 70000, 102767] {
+            let mut proposed = PLAN;
+            proposed[i] = occupied;
+            assert_eq!(guard.check_stage(occupied), Err(Error::Protected));
+            assert_eq!(
+                valid.check_stages(&guard, &proposed),
+                Err("combined-stage-unavailable")
+            );
+        }
+        let mut proposal = PLAN;
+        proposal[i] = 1110;
+        assert_eq!(guard.check_stage(1110), Ok(()));
+        assert_eq!(
+            valid.check_stages(&guard, &proposal),
+            Err("combined-stage-order")
+        );
+        let mut proposal = PLAN;
+        proposal.swap(i, (i + 1) % PLAN.len());
+        assert!(valid.check_stages(&guard, &proposal).is_err());
+    }
+    assert!(
+        valid
+            .check_stages(&guard, &[1105, 1106, 1107, 1108, 1108])
+            .is_err()
+    );
+    assert_eq!(guard.snapshot(), valid.state);
+    assert_eq!(guard.finish(), Ok(Counts::default()));
+    assert_eq!(valid.check_stages(&guard, &PLAN), Ok(()));
+    assert_eq!(guard.finish(), Ok(Counts::default()));
+    // Only the existing explicit mutating API can create an in-flight stage.
+    guard.begin_stage(PLAN[0]).unwrap();
+    assert_eq!(
+        valid.check_stages(&guard, &PLAN),
+        Err("combined-stage-state")
+    );
+}
