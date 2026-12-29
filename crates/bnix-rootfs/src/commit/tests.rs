@@ -10,6 +10,44 @@ const VOLUME: [u8; 16] = [0xa8; 16];
 const NEW: [u8; BYTES] = [0x7a; BYTES];
 const NEW_LBA: u64 = 4;
 
+#[test]
+fn staged_publication_requires_the_exact_planned_pair() {
+    let mut disk = Disk::new(8);
+    let geometry = disk.geometry();
+    let mut scratch = [0; BYTES];
+    let recovered = recover(&mut disk, &mut scratch).unwrap();
+    let pair = crate::publication_guard::Snapshot {
+        slot: recovered.slot,
+        current: recovered.checkpoint,
+        previous: recovered.other.unwrap(),
+    };
+    for change in 0..5 {
+        disk.volatile = disk.stable;
+        match change {
+            0 => disk.volatile.swap(0, 1),
+            1 => disk.volatile[1] = Disk::new(9).stable[1],
+            2 => disk.volatile[0] = Disk::new(7).stable[0],
+            3 => disk.volatile[0][0] ^= 1,
+            _ => disk.volatile[3][0] ^= 1,
+        }
+        let before = disk.volatile;
+        assert_eq!(
+            publish_from(&mut disk, geometry, pair, NEW_LBA, &NEW, &mut scratch),
+            Err(Error::SnapshotChanged)
+        );
+        assert!(disk.mutation.is_empty());
+        assert_eq!(disk.volatile, before);
+    }
+    disk.volatile = disk.stable;
+    let result = publish_from(&mut disk, geometry, pair, NEW_LBA, &NEW, &mut scratch).unwrap();
+    assert_eq!(result.slot, 0);
+    assert_eq!(result.checkpoint.generation.get(), 9);
+    assert_eq!(
+        disk.mutation,
+        [Op::Write(NEW_LBA), Op::Flush, Op::Write(0), Op::Flush]
+    );
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Op {
     Write(u64),

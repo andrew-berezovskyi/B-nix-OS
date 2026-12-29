@@ -746,7 +746,7 @@ struct Prepared<'a> {
 
 struct Publication<'a> {
     geometry: Geometry,
-    slot: u8,
+    snapshot: crate::publication_guard::Snapshot,
     placement: Placement,
     root: &'a mut [u8],
     index: &'a mut [u8],
@@ -762,7 +762,9 @@ impl Publication<'_> {
         device: &mut D,
         staged: Staged,
     ) -> Result<Outcome, Error<D::Error>> {
-        if staged.placement() != self.placement || staged.inactive_slot() != (self.slot ^ 1) {
+        if staged.placement() != self.placement
+            || staged.inactive_slot() != (self.snapshot.slot ^ 1)
+        {
             return Err(Error::UncertainStagedIdentity);
         }
         if device.geometry() != self.geometry {
@@ -780,8 +782,15 @@ impl Publication<'_> {
                 actual: written,
             });
         }
-        let commit = commit::publish(device, self.placement.root_lba, self.root, self.transfer)
-            .map_err(Error::Publish)?;
+        let commit = commit::publish_from(
+            device,
+            self.geometry,
+            self.snapshot,
+            self.placement.root_lba,
+            self.root,
+            self.transfer,
+        )
+        .map_err(Error::Publish)?;
         Ok(Outcome::Committed {
             commit,
             bytes: self.count,
@@ -1208,7 +1217,11 @@ fn prepare<'a, D: BlockDevice>(
         stage,
         publication: Publication {
             geometry,
-            slot: state.slot,
+            snapshot: crate::publication_guard::Snapshot {
+                slot: state.slot,
+                current: checkpoint,
+                previous,
+            },
             placement,
             root: root_sector,
             index: new_index,

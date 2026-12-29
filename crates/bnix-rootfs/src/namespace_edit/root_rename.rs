@@ -137,9 +137,16 @@ pub(super) fn rename<D: WritableBlockDevice>(
     if let Some(destination) = destination {
         stage(device, geometry, destination.new_page, scratch.new_index)?;
     }
-    commit::publish(device, root_lba, scratch.root, scratch.transfer)
-        .map(Outcome::Committed)
-        .map_err(Error::Publish)
+    commit::publish_from(
+        device,
+        geometry,
+        snapshot,
+        root_lba,
+        scratch.root,
+        scratch.transfer,
+    )
+    .map(Outcome::Committed)
+    .map_err(Error::Publish)
 }
 
 fn insert<'a>(

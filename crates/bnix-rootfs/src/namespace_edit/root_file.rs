@@ -319,9 +319,16 @@ pub(super) fn apply<D: WritableBlockDevice>(
     if growth == NamespaceGrowth::Index {
         stage(device, geometry, index.new_page + 1, scratch.transfer)?;
     }
-    commit::publish(device, root_lba, scratch.root, scratch.leaf)
-        .map(Outcome::Committed)
-        .map_err(Error::Publish)
+    commit::publish_from(
+        device,
+        geometry,
+        snapshot,
+        root_lba,
+        scratch.root,
+        scratch.leaf,
+    )
+    .map(Outcome::Committed)
+    .map_err(Error::Publish)
 }
 
 /// Select the first logical directory page containing a greater name, or the
