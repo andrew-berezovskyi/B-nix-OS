@@ -8,15 +8,17 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const EDITING: usize = usize::MAX;
+// The top bit closes admission. Lower bits always count the actual loans,
+// including while an editor holds an unfulfilled request.
+const CLOSED: usize = 1 << (usize::BITS - 1);
 
-/// Zero means no participants. A reader is one executing physical owner;
-/// the exclusive editor changes aliases only in the absence of such owners.
+/// The reader limit cannot consume the gate bit. Closing and acquiring a
+/// slice use the same atomic order, including before a Run is issued.
 pub(super) struct DirectMap<const CPUS: usize>(AtomicUsize);
 
 impl<const CPUS: usize> DirectMap<CPUS> {
     pub(super) const fn new() -> Self {
-        assert!(CPUS != 0 && CPUS < EDITING);
+        assert!(CPUS != 0 && CPUS < CLOSED);
         Self(AtomicUsize::new(0))
     }
 
@@ -29,11 +31,17 @@ impl<const CPUS: usize> DirectMap<CPUS> {
         Some(SlicePermit(&self.0, PhantomData))
     }
 
+    /// Install the only pending writer. A slice admitted before this RMW
+    /// remains charged. A racing reader must retry against the closed bit.
+    pub(super) fn try_close(&self) -> Option<PendingEdit<'_>> {
+        let prior = self.0.fetch_or(CLOSED, Ordering::Acquire);
+        (prior & CLOSED == 0).then(|| PendingEdit(&self.0, PhantomData))
+    }
+
+    /// Spawn has no parked edit state. Try once and cancel on contention
+    /// before the caller reports EAGAIN to the parent.
     pub(super) fn try_spawn(&self) -> Option<SpawnPermit<'_>> {
-        self.0
-            .compare_exchange(0, EDITING, Ordering::Acquire, Ordering::Relaxed)
-            .ok()?;
-        Some(SpawnPermit(&self.0, PhantomData))
+        self.try_close()?.try_upgrade().ok()
     }
 }
 
@@ -48,20 +56,94 @@ impl Drop for SlicePermit<'_> {
     }
 }
 
+/// This local request can prevent another admission but cannot edit.
 #[must_use]
-pub(super) struct SpawnPermit<'a>(&'a AtomicUsize, PhantomData<*const ()>);
+pub(super) struct PendingEdit<'a>(&'a AtomicUsize, PhantomData<*const ()>);
 
-impl Drop for SpawnPermit<'_> {
-    fn drop(&mut self) {
-        // No reader can join while EDITING. Publish even failed admission
-        // only after all provisional aliases were restored.
-        self.0.store(0, Ordering::Release);
+impl<'a> PendingEdit<'a> {
+    /// One observation, no waiting. Only this token can reopen the gate,
+    /// so once the last reader releases, the zero count is stable. Acquire
+    /// observes the chain of reader release operations before any edit.
+    pub(super) fn try_upgrade(self) -> Result<SpawnPermit<'a>, Self> {
+        if self.0.load(Ordering::Acquire) != CLOSED {
+            return Err(self);
+        }
+        Ok(SpawnPermit { _closed: self })
     }
+}
+
+impl Drop for PendingEdit<'_> {
+    fn drop(&mut self) {
+        // Cancellation may race a physical return. Never overwrite its
+        // count. A completed editor publishes its changes the same way.
+        self.0.fetch_and(!CLOSED, Ordering::Release);
+    }
+}
+
+/// The unique closed request is moved, never released and reacquired.
+#[must_use]
+pub(super) struct SpawnPermit<'a> {
+    _closed: PendingEdit<'a>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_pending_editor_can_upgrade_after_the_last_return() {
+        let domain = DirectMap::<3>::new();
+        let first = domain.try_slice().unwrap();
+        let second = domain.try_slice().unwrap();
+        let pending = domain.try_close().unwrap();
+        assert!(domain.try_close().is_none());
+        assert!(domain.try_slice().is_none());
+        let Err(pending) = pending.try_upgrade() else {
+            panic!("an edit overlapped two live slices");
+        };
+        drop(first);
+        assert!(domain.try_spawn().is_none());
+        let Err(pending) = pending.try_upgrade() else {
+            panic!("an edit overlapped the last live slice");
+        };
+        drop(second);
+        assert!(domain.try_slice().is_none());
+        assert!(domain.try_close().is_none());
+        let Ok(editor) = pending.try_upgrade() else {
+            panic!("the inactive map retained a slice");
+        };
+        assert!(domain.try_close().is_none());
+        assert!(domain.try_slice().is_none());
+        drop(editor);
+        assert!(domain.try_slice().is_some());
+    }
+
+    #[test]
+    fn cancelling_a_request_preserves_the_live_count_across_a_peer_return() {
+        let domain = DirectMap::<2>::new();
+        let retained = domain.try_slice().unwrap();
+        let step = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(|| {
+                let active = domain.try_slice().unwrap();
+                step.wait();
+                step.wait();
+                drop(active);
+            });
+            step.wait();
+            let pending = domain.try_close().unwrap();
+            step.wait();
+            drop(pending);
+            peer.join().unwrap();
+        });
+        let replacement = domain.try_slice().unwrap();
+        assert!(domain.try_slice().is_none());
+        assert!(domain.try_spawn().is_none());
+        drop(replacement);
+        assert!(domain.try_spawn().is_none());
+        drop(retained);
+        assert!(domain.try_spawn().is_some());
+    }
 
     #[test]
     fn every_slice_must_return_before_a_new_edit() {
