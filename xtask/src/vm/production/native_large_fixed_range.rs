@@ -6,19 +6,19 @@ use super::super::virtio_namespace::nested_service::large_fixed_range::{
 use super::*;
 use std::io::{Read, Seek, SeekFrom};
 
-const RW_MARKER: &str = "storage-rw-nested-large-fixed-range-ok";
+pub(super) const RW_MARKER: &str = "storage-rw-nested-large-fixed-range-ok";
 const RO_MARKER: &str = "storage-ro-nested-large-fixed-range-ok";
 const READ_PROOF: &str =
     "storage-large-read-verified bytes=33554432 crc32=f7a183e7 calls=131072 eof=1";
 const RW_PREFIX: &str = "BNIX_STORAGE_NESTED_LARGE_FIXED_RANGE_SERVICE ";
 const RO_PREFIX: &str = "BNIX_STORAGE_SERVICE ";
-const RW_RESULT: &str = "BNIX_STORAGE_NESTED_LARGE_FIXED_RANGE_SERVICE outcome=ready bdf=01:00.0 initial_generation=12 generation=13 slot=0 previous_generation=12 root_lba=18 directories=3 files=2 file_bytes=33554437 commits=1 writes=5 flushes=2 readonly=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
+pub(super) const RW_RESULT: &str = "BNIX_STORAGE_NESTED_LARGE_FIXED_RANGE_SERVICE outcome=ready bdf=01:00.0 initial_generation=12 generation=13 slot=0 previous_generation=12 root_lba=18 directories=3 files=2 file_bytes=33554437 commits=1 writes=5 flushes=2 readonly=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
 const RO_RESULT: &str = "BNIX_STORAGE_SERVICE outcome=nested-large-fixed-range-reopened bdf=01:00.0 generation=13 slot=0 previous_generation=12 root_lba=18 directories=3 files=2 file_bytes=33554437 readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
 const REFUSED: &str = "BNIX_STORAGE_NESTED_LARGE_FIXED_RANGE_SERVICE outcome=refused reason=readonly bme_enabled=0 queue_active=0 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1";
 const RW_OWNER: &str = "BNIX_STORAGE_NATIVE_WRITE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=3 persistent_read_bytes=30 persistent_written_bytes=5 retired_open=0 descriptors=0";
 const RO_OWNER: &str = "BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=1 persistent_opens=2 persistent_read_bytes=33554437 retired_open=0 descriptors=0";
 const MEDIA_PROGRESS: &str = "BNIX_STORAGE_LARGE_MEDIA_PROGRESS ";
-const GUARD: &str = "BNIX_STORAGE_GUARD_HEAP ";
+pub(super) const GUARD: &str = "BNIX_STORAGE_GUARD_HEAP ";
 const READ_PROGRESS: &str = "storage-large-read-progress ";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -224,7 +224,7 @@ fn exact_progress(log: &str, stage: Stage) -> Result {
     Ok(())
 }
 
-fn guard_delta(line: &str, phase: &str) -> Option<(i128, i128)> {
+pub(super) fn guard_delta(line: &str, phase: &str) -> Option<(i128, i128)> {
     let mut fields = line.strip_prefix(GUARD)?.split_ascii_whitespace();
     if fields.next()?.strip_prefix("phase=")? != phase {
         return None;
