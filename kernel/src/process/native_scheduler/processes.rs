@@ -54,6 +54,8 @@ const TRACE_NATIVE_YIELD: bool = match option_env!("BNIX_NATIVE_YIELD_TRACE") {
 
 #[cfg(not(feature = "vm-test"))]
 mod console;
+#[cfg(not(feature = "vm-test"))]
+mod execution;
 mod ipc;
 #[cfg(not(feature = "vm-test"))]
 mod root_ledger;
@@ -427,41 +429,25 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         }
         let index = self.index(id).expect("ready process owns a live root");
         #[cfg(not(feature = "vm-test"))]
-        let pin = {
-            let task = &self.live[index].as_ref().unwrap().task;
-            task.space
-                .require_inactive()
-                .expect("dispatch starts from the inactive root");
-            self.root_ledger
-                .pin(
-                    index,
-                    Self::root_reservation(task),
-                    cpu.unwrap(),
-                    run.generation(),
-                )
-                .expect("exact native root execution pin")
-        };
-        let task = &mut self.live[index].as_mut().unwrap().task;
-        let root = paging::root();
-        #[cfg(not(feature = "vm-test"))]
-        let can_read_console = self.console.may_read(id);
+        let (run, result) = execution::ExecutionLease::prepare(
+            run,
+            index,
+            self.live[index].as_mut().unwrap(),
+            &self.root_ledger,
+            cpu.unwrap(),
+            self.console.may_read(id),
+            external.is_some(),
+        )
+        .execute();
         #[cfg(feature = "vm-test")]
-        let can_read_console = false;
-        let result = task.run_with_console(can_read_console, external.is_some());
-        assert_eq!(paging::root(), root);
-        assert!(paging::interrupts_disabled());
-        #[cfg(not(feature = "vm-test"))]
-        {
-            let current_cpu =
-                crate::arch::mp::native_bsp_slot().expect("dispatch returned to verified BSP");
-            assert_eq!(Some(current_cpu), cpu);
-            task.space
-                .require_inactive()
-                .expect("dispatch returned to the inactive root");
-            self.root_ledger
-                .unpin(pin, current_cpu)
-                .expect("exact native root execution withdrawal");
-        }
+        let result = {
+            let task = &mut self.live[index].as_mut().unwrap().task;
+            let root = paging::root();
+            let result = task.run_with_console(false, external.is_some());
+            assert_eq!(paging::root(), root);
+            assert!(paging::interrupts_disabled());
+            result
+        };
         match result {
             Ok(Slice::Preempted) => {
                 self.finish(&run, Disposition::Ready);
