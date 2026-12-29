@@ -110,6 +110,35 @@ fn recovered(media: &mut Media) -> Snapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BarrierBackend {
+    Normal,
+    WithholdReply(FlushKind),
+    Refuse(FlushKind),
+}
+
+impl BarrierBackend {
+    fn unconfirmed(self) -> Option<FlushKind> {
+        match self {
+            Self::Normal => None,
+            Self::WithholdReply(kind) | Self::Refuse(kind) => Some(kind),
+        }
+    }
+
+    fn sync(self, file: &File, kind: FlushKind) -> io::Result<()> {
+        if self == Self::Refuse(kind) {
+            return Err(io::Error::other("combined-host-barrier-refused"));
+        }
+        file.sync_all()?;
+        // Model a lost reply after ordinary file sync. The bytes are stable
+        // in this host test, but neither owner may infer an acknowledgement.
+        if self == Self::WithholdReply(kind) {
+            return Err(io::Error::other("combined-host-unacknowledged-flush"));
+        }
+        Ok(())
+    }
+}
+
 struct Fixture<'a> {
     media: Media,
     expected: &'a mut [u8],
@@ -118,7 +147,7 @@ struct Fixture<'a> {
     identity: [(usize, usize, usize); 4],
     loans: usize,
     guard: Guard<2048>,
-    withhold_ack: Option<FlushKind>,
+    backend: BarrierBackend,
 }
 
 impl BlockDevice for Fixture<'_> {
@@ -225,13 +254,9 @@ impl WritableBlockDevice for Fixture<'_> {
         let barrier = self.guard.begin_flush().unwrap();
         assert_eq!(barrier, expected);
         assert_eq!(self.guard.snapshot().current.generation.get(), 8);
-        self.media.file.sync_all()?;
-        // Model a lost reply after ordinary file sync. The bytes are stable
-        // in this host test, but neither owner may infer an acknowledgement.
-        if self.withhold_ack == Some(barrier) {
-            self.guard.poison();
-            return Err(io::Error::other("combined-host-unacknowledged-flush"));
-        }
+        self.backend
+            .sync(&self.media.file, barrier)
+            .inspect_err(|_| self.guard.poison())?;
         match barrier {
             FlushKind::Root => {
                 assert_eq!(recovered(&mut self.media), self.guard.snapshot());
@@ -337,7 +362,8 @@ impl Lookup {
 }
 
 fn patch(device: &mut Fixture<'_>) -> Checkpoint {
-    let withheld = device.withhold_ack;
+    let backend = device.backend;
+    let withheld = backend.unconfirmed();
     let mut lookup = Lookup {
         index: vec![None; contract::resources(9).lookup],
         root: [0; WIDTH],
@@ -423,7 +449,12 @@ fn patch(device: &mut Fixture<'_>) -> Checkpoint {
                 FlushKind::Checkpoint => Phase::CheckpointFlush,
             }
         );
-        assert_eq!(error.to_string(), "combined-host-unacknowledged-flush");
+        let expected = match backend {
+            BarrierBackend::Refuse(_) => "combined-host-barrier-refused",
+            BarrierBackend::WithholdReply(_) => "combined-host-unacknowledged-flush",
+            BarrierBackend::Normal => unreachable!(),
+        };
+        assert_eq!(error.to_string(), expected);
         assert!(owner.requires_recovery());
         assert_eq!(owner.checkpoint().generation.get(), 8);
         assert!(matches!(
@@ -596,17 +627,24 @@ fn check_projected_pair(
 
 #[test]
 fn combined_scale_mounted_range_uses_exact_banks_and_publishes_the_wire_oracle() {
-    exercise_patch(None);
+    exercise_patch(BarrierBackend::Normal);
 }
 
 #[test]
 fn combined_scale_mounted_patch_requires_recovery_after_either_unacknowledged_barrier() {
     for kind in [FlushKind::Root, FlushKind::Checkpoint] {
-        exercise_patch(Some(kind));
+        exercise_patch(BarrierBackend::WithholdReply(kind));
     }
 }
 
-fn exercise_patch(withhold_ack: Option<FlushKind>) {
+#[test]
+fn combined_scale_mounted_patch_poison_on_barrier_backend_error() {
+    for kind in [FlushKind::Root, FlushKind::Checkpoint] {
+        exercise_patch(BarrierBackend::Refuse(kind));
+    }
+}
+
+fn exercise_patch(backend: BarrierBackend) {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -709,13 +747,14 @@ fn exercise_patch(withhold_ack: Option<FlushKind>) {
         identity,
         loans: 0,
         guard,
-        withhold_ack,
+        backend,
     };
     let checkpoint = patch(&mut disk);
     assert_eq!(disk.loans, 2);
     assert_eq!(disk.banks.identity(), identity);
-    let root_only = withhold_ack == Some(FlushKind::Root);
-    if withhold_ack.is_some() {
+    let missing = backend.unconfirmed();
+    let root_only = missing == Some(FlushKind::Root);
+    if missing.is_some() {
         use bnix_rootfs::publication_guard::Error as GuardError;
         assert_eq!(checkpoint, old.current);
         assert_eq!(disk.guard.finish(), Err(GuardError::Poisoned));
@@ -744,6 +783,13 @@ fn exercise_patch(withhold_ack: Option<FlushKind>) {
     // The failed owner is terminal. Only a fresh read-only descriptor can
     // determine which of the two complete pairs is actually on this file.
     drop(disk);
+    if matches!(backend, BarrierBackend::Refuse(_)) {
+        // A failed sync provides no durability observation. Check only the
+        // precise owner/guard evidence above and retire the private fixture.
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(directory).unwrap();
+        return;
+    }
     let observed = recovered(&mut open_media(&path, false));
     let published = Snapshot {
         slot: old.slot ^ 1,
@@ -782,7 +828,7 @@ fn exercise_patch(withhold_ack: Option<FlushKind>) {
         assert_eq!(digest, PATCHED_SHA256);
     }
     println!(
-        "combined retained barrier={withhold_ack:?} selected={} peer={} crc={report_crc:08x} raw={digest}",
+        "combined retained barrier={missing:?} selected={} peer={} crc={report_crc:08x} raw={digest}",
         observed.current.generation.get(),
         observed.previous.generation.get()
     );
