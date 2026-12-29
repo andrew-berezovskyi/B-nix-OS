@@ -450,6 +450,7 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
                               (delayed + sample + b"\n", True),
                               (delayed.replace(b"25001003", b"25001000"), True),
                               (delayed.replace(b"25001004", b"25001002"), True),
+                              (delayed.replace(b"25001004", b"18446744073709551616"), True),
                               (delayed.replace(b" used=Some(65535)", b" used=Some(1)"), True),
                               (raw + sample + b"\n", False),
                               (delayed.replace(b"status=None", b"status=Some(1)"), True),
