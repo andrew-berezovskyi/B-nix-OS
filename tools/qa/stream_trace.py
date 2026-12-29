@@ -186,13 +186,14 @@ def guest(serial, report, phase, fixture="streaming", step=None):
     deadlines = []
     for line in timings:
         match = re.fullmatch(
-            r"BNIX_VIRTIO_FLUSH_TIMING begin_tsc=(\d+) end_tsc=Some\((\d+)\) polls=(\d+) "
-            r"used_start=(\d+) used_last=Some\((\d+)\) status=None result=Timeout "
-            r"deadline_tsc=Some\((\d+)\) timeout=Some\(Deadline\) deadline_resampled=1", line
+            r"BNIX_VIRTIO_FLUSH_TIMING begin_tsc=([0-9]{1,20}) end_tsc=Some\(([0-9]{1,20})\) "
+            r"polls=([0-9]{1,10}) used_start=([0-9]{1,5}) used_last=Some\(([0-9]{1,5})\) "
+            r"status=None result=Timeout deadline_tsc=Some\(([0-9]{1,20})\) "
+            r"timeout=Some\(Deadline\) deadline_resampled=1", line
         )
         if match:
             start, end, polls, used, last, deadline = map(int, match.groups())
-            if start < deadline <= end and polls and used == last:
+            if start < deadline <= end < 2**64 and 0 < polls < 2**32 and used == last < 2**16:
                 deadlines.append(line)
     barriers = [error[0] for error in errors]
     contradiction = bool(errors and (phase != "commit" or len(errors) != 1

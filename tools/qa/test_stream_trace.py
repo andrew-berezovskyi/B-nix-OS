@@ -48,6 +48,20 @@ def order(trace, serial=CLOCK + ERROR):
 
 
 class NativeMulti(unittest.TestCase):
+    def test_deadline_counters_must_fit_the_guest_wire_types(self):
+        valid = CLOCK.replace("144", "65535").replace("polls=100", "polls=4294967295")
+        self.assertEqual(evidence.guest(valid + ERROR, "", "commit")["classification"],
+                         "guest-barrier-deadline")
+        for malformed in (CLOCK.replace("144", "65536"),
+                          CLOCK.replace("polls=100", "polls=4294967296"),
+                          CLOCK.replace("Some(65)", f"Some({1 << 64})"),
+                          CLOCK.replace("polls=100", "polls=" + "9" * 5000)):
+            with self.subTest(length=len(malformed)):
+                report = evidence.guest(malformed + ERROR, "exit 35", "commit")
+                self.assertEqual(report["classification"], "guest-publication-error")
+                self.assertEqual(report["runner"], "exit 35")
+                self.assertEqual(report["flush_timing"], [malformed.strip()])
+
     # The sector sequence is fixed independently of the code under test.
     WRITES = (80, 78, 79, 81, 64, 66, 67, 68, 69, 65, 72, 70, 71, 73, 64,
               79, 80, 81, 82, 83, 65, 68, 69, 64, 86, 84, 85, 87, 65,

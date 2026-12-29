@@ -103,7 +103,8 @@ def timeout_marker(raw):
     if match is None:
         raise ValueError("expected the exact guest deadline timeout observation")
     begin, end, polls, used_start, used_last, deadline = map(int, match.groups())
-    if not (0 < begin < deadline <= end < 2**64 and polls > 0 and 0 <= used_start == used_last < 65536):
+    if not (0 < begin < deadline <= end < 2**64 and 0 < polls < 2**32
+            and 0 <= used_start == used_last < 65536):
         raise ValueError("invalid exact guest deadline or used-index observation")
     return records[0]
 

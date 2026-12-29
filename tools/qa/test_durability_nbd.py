@@ -296,6 +296,7 @@ class DurabilityTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             await_timeout(io.BytesIO(), watchdog_ns=0)
         for bad in [TIMEOUT_MARKER.replace(b"Some(65535)", b"Some(0)"),
+                    TIMEOUT_MARKER.replace(b"polls=20", b"polls=4294967296"),
                     TIMEOUT_MARKER.replace(b"Some(25001001)", b"Some(25000999)"),
                     TIMEOUT_MARKER.replace(b"status=None", b"status=Some(1)"),
                     TIMEOUT_MARKER.replace(b"resampled=1", b"resampled=0"),
