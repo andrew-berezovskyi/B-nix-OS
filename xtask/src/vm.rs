@@ -1309,7 +1309,9 @@ fn entry_for(serial: &str, cpus: u8, route: EntryRoute) -> Result {
     let jobs = u16::from(aps) * 2;
     let generations = if aps == 0 { 0 } else { 2 };
     let policy = match route {
-        EntryRoute::Ordinary if aps > 0 => format!(" fxsave={aps} tls=clear policy=matched"),
+        EntryRoute::Ordinary if aps > 0 => {
+            format!(" fxsave={aps} tls=clear policy=matched protection_readbacks={aps}")
+        }
         _ => String::new(),
     };
     let expected = format!(
@@ -1317,7 +1319,7 @@ fn entry_for(serial: &str, cpus: u8, route: EntryRoute) -> Result {
     );
     let mut markers = serial
         .lines()
-        .filter(|line| line.starts_with("BNIX_AP_ENTRY_REGISTRY_OK "));
+        .filter(|line| line.starts_with("BNIX_AP_ENTRY_REGISTRY_OK"));
     if markers.next() != Some(expected.as_str()) || markers.next().is_some() {
         return Err(format!("missing exact registered AP control evidence {expected:?}").into());
     }
@@ -1362,16 +1364,20 @@ fn native_topology_verdict_requires_unique_agreement_and_ap_retirement() {
     let isolated = format!("{madt}\n{registry}\n{authority}");
     assert!(topology_for(&isolated, 4, EntryRoute::VmTest).is_ok());
     assert!(native_topology_verdict(&isolated, 4).is_err());
-    let valid = format!("{madt}\n{registry} fxsave=3 tls=clear policy=matched\n{authority}");
+    let valid = format!(
+        "{madt}\n{registry} fxsave=3 tls=clear policy=matched protection_readbacks=3\n{authority}"
+    );
     assert!(topology_for(&valid, 4, EntryRoute::VmTest).is_err());
     for (field, wrong) in [
         ("fxsave=3", "fxsave=2"),
         ("tls=clear", "tls=stale"),
         ("policy=matched", "policy=unknown"),
+        ("protection_readbacks=3", "protection_readbacks=2"),
     ] {
         assert!(native_topology_verdict(&valid.replace(field, wrong), 4).is_err());
     }
     assert!(native_topology_verdict(&valid, 4).is_ok());
+    assert!(native_topology_verdict(&format!("{valid}\nBNIX_AP_ENTRY_REGISTRY_OK"), 4).is_err());
     assert!(native_topology_verdict(&valid, 2).is_err());
     assert!(native_topology_verdict(&format!("{madt}\n{authority}"), 4).is_err());
     assert!(native_topology_verdict(&valid.replace("retired=6", "retired=5"), 4).is_err());

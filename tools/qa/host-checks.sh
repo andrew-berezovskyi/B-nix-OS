@@ -97,6 +97,10 @@ policy=kernel/src/arch/user/legacy_policy.rs
 rustc --edition 2024 --test -D warnings "$policy" -o "$scheduler_dir/legacy-policy-tests"
 "$scheduler_dir/legacy-policy-tests"
 clippy-driver --edition 2024 --test -D warnings "$policy" -o "$scheduler_dir/legacy-policy-linted"
+protection=kernel/src/arch/paging/user_policy.rs
+rustc --edition 2024 --test -D warnings "$protection" -o "$scheduler_dir/protection-tests"
+"$scheduler_dir/protection-tests"
+clippy-driver --edition 2024 --test -D warnings "$protection" -o "$scheduler_dir/protection-linted"
 cp kernel/src/arch/syscall_entry.rs "$scheduler_dir/syscall_entry.rs"
 printf '%s\n' 'mod syscall_entry;' > "$scheduler_dir/entry_harness.rs"
 rustc --edition 2024 --test -D warnings "$scheduler_dir/entry_harness.rs" -o "$scheduler_dir/entry-tests"

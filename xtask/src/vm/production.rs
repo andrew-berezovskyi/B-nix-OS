@@ -82,6 +82,7 @@ pub(crate) fn apic_refusal() -> Result {
             |log| {
                 super::madt_verdict(log, cpus)?;
                 super::ap_entry_registry_verdict(log, cpus)?;
+                ordinary_protection_verdict(log, "qemu64")?;
                 apic_refusal_verdict(log)?;
                 no_device_registry_claim(log)?;
                 ap_timer_verdict(log, cpus, false)?;
@@ -2797,6 +2798,39 @@ pub(crate) fn sdk_smoke(executable: &Path, output: &Path, example: SdkExample) -
     Ok(())
 }
 
+fn ordinary_protection_verdict(log: &str, cpu: &str) -> Result {
+    let expected = match cpu {
+        "max" => "BNIX_USER_PROTECTIONS smep=1 smap=1",
+        "qemu64" => "BNIX_USER_PROTECTIONS smep=0 smap=0",
+        _ => return Err("unknown production CPU protection policy".into()),
+    };
+    let mut lines = log
+        .lines()
+        .filter(|s| s.starts_with("BNIX_USER_PROTECTIONS"));
+    if lines.next() != Some(expected) || lines.next().is_some() {
+        return Err(format!("missing or ambiguous production policy {expected}").into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn production_protection_report_is_unique_and_matches_the_cpu() {
+    let base = "BNIX_USER_PROTECTIONS smep=0 smap=0";
+    let hard = "BNIX_USER_PROTECTIONS smep=1 smap=1";
+    for (cpu, right, wrong) in [("max", hard, base), ("qemu64", base, hard)] {
+        assert!(ordinary_protection_verdict(right, cpu).is_ok());
+        for rejected in [
+            "",
+            wrong,
+            &format!("{right}\n{right}"),
+            &format!("{right}\n{wrong}"),
+        ] {
+            assert!(ordinary_protection_verdict(rejected, cpu).is_err());
+        }
+    }
+}
+
 fn shell_case(
     command: std::process::Command,
     output: &Path,
@@ -2806,6 +2840,7 @@ fn shell_case(
 ) -> Result {
     boot_case(command, output, id, &COMMANDS, |log| {
         super::native_topology_verdict(log, cpus)?;
+        ordinary_protection_verdict(log, cpu)?;
         ap_timer_verdict(log, cpus, true)?;
         frozen_tables_verdict(log, INIT_STARTED)?;
         no_device_registry_claim(log)?;
