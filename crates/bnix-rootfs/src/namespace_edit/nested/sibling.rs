@@ -312,9 +312,22 @@ impl Plan<'_> {
         // may have changed. The mount holds exclusive access across both
         // gates and the complete root/checkpoint publication.
         self.verify_pair(device)?;
-        commit::publish(device, self.root_lba, self.root, self.transfer)
-            .map(Outcome::Committed)
-            .map_err(Error::Publish)
+        // Publication performs its own recovery. Bind that last read to
+        // the original allocation proof even if the preceding check passed.
+        commit::publish_from(
+            device,
+            self.geometry,
+            crate::publication_guard::Snapshot {
+                slot: self.slot,
+                current: self.checkpoint,
+                previous: self.previous,
+            },
+            self.root_lba,
+            self.root,
+            self.transfer,
+        )
+        .map(Outcome::Committed)
+        .map_err(Error::Publish)
     }
 }
 

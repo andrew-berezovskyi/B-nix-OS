@@ -815,7 +815,13 @@ fn sibling_move_short_second_index_or_changed_peer_prevents_publication() {
     struct StageFault {
         disk: Disk,
         staged: usize,
-        short: bool,
+        fault: Fault,
+        peer_reads: usize,
+    }
+    #[derive(Clone, Copy)]
+    enum Fault {
+        ShortIndex,
+        ChangePeer(usize),
     }
     impl BlockDevice for StageFault {
         type Error = &'static str;
@@ -828,9 +834,17 @@ fn sibling_move_short_second_index_or_changed_peer_prevents_publication() {
             output: &mut [u8],
         ) -> Result<usize, Self::Error> {
             let actual = self.disk.read_blocks(range.clone(), output)?;
-            // Return a different valid generation-7 descriptor. The selected
-            // record and both retained roots still have their original CRCs.
-            if !self.short && self.disk.writes == self.staged && range == (0..1) {
+            if self.disk.writes == self.staged && range == (0..1) {
+                // The first post-stage recovery belongs to Plan::verify_pair.
+                // The second belongs to publish_from before its first write.
+                self.peer_reads += 1;
+            }
+            if let Fault::ChangePeer(number) = self.fault
+                && range == (0..1)
+                && self.peer_reads == number
+            {
+                // Change only the peer to a different valid generation-7
+                // record; the selected checkpoint remains byte-identical.
                 Checkpoint {
                     volume: VOLUME,
                     generation: id(7),
@@ -846,13 +860,22 @@ fn sibling_move_short_second_index_or_changed_peer_prevents_publication() {
     impl WritableBlockDevice for StageFault {
         fn write_block(&mut self, lba: u64, bytes: &[u8]) -> Result<usize, Self::Error> {
             let actual = self.disk.write_block(lba, bytes)?;
-            Ok(actual - usize::from(self.short && self.disk.writes == self.staged))
+            Ok(actual
+                - usize::from(
+                    matches!(self.fault, Fault::ShortIndex) && self.disk.writes == self.staged,
+                ))
         }
         fn flush(&mut self) -> Result<(), Self::Error> {
             self.disk.flush()
         }
     }
-    for (split, short) in [(false, false), (true, false), (true, true)] {
+    for (split, fault) in [
+        (false, Fault::ChangePeer(1)),
+        (true, Fault::ChangePeer(1)),
+        (false, Fault::ChangePeer(2)),
+        (true, Fault::ChangePeer(2)),
+        (true, Fault::ShortIndex),
+    ] {
         let mut disk = StageFault {
             disk: if split {
                 split_siblings(false)
@@ -860,7 +883,8 @@ fn sibling_move_short_second_index_or_changed_peer_prevents_publication() {
                 siblings()
             },
             staged: 4 + usize::from(split),
-            short,
+            fault,
+            peer_reads: 0,
         };
         let before = disk.disk.sectors;
         let mut owner = mount(&mut disk);
@@ -873,20 +897,35 @@ fn sibling_move_short_second_index_or_changed_peer_prevents_publication() {
                 multipage_lookup(&mut Lookup::new()),
             )
             .unwrap();
-        assert_eq!(
-            move_across_pages(&mut owner, request(fd), &[], 24, 8),
-            Err(Error::Namespace(if short {
+        let (observed, expected) = match fault {
+            Fault::ShortIndex => (
+                0,
                 namespace_edit::Error::UncertainShortWrite {
                     lba: 23,
                     actual: WIDTH - 1,
-                }
-            } else {
-                namespace_edit::Error::Stale
-            }))
+                },
+            ),
+            Fault::ChangePeer(1) => (1, namespace_edit::Error::Stale),
+            Fault::ChangePeer(count) => (
+                count,
+                namespace_edit::Error::Publish(crate::commit::Error::SnapshotChanged),
+            ),
+        };
+        let prior = owner.checkpoint();
+        assert_eq!(
+            move_across_pages(&mut owner, request(fd), &[], 24, 8),
+            Err(Error::Namespace(expected))
         );
+        assert_eq!(owner.device.peer_reads, observed);
+        assert_eq!(owner.checkpoint(), prior);
         assert!(owner.requires_recovery());
         assert_eq!(owner.handle(id(1), fd).unwrap().2.name(), NESTED_PATH);
-        assert_eq!(owner.checkpoint().generation, id(8));
+        let before_retry = owner.device.disk.reads;
+        assert_eq!(
+            move_across_pages(&mut owner, request(fd), &[], 24, 8),
+            Err(Error::RecoveryRequired)
+        );
+        assert_eq!(owner.device.disk.reads, before_retry);
         assert_eq!((disk.disk.writes, disk.disk.flushes), (disk.staged, 0));
         let first = if split { 19 } else { 16 };
         assert_eq!(disk.disk.sectors[..first], before[..first]);
