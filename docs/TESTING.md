@@ -16,6 +16,19 @@ python3 -B tools/qa/stream_trace.py --phase commit --serial "$prefix.serial.log"
 
 Set `retained_disk` to the exact archived image path first. For the paired guest use `--phase reopen` and its own prefix. Exit zero indicates successful parsing only. Use the original guest verdict and separate whole-disk checks for acceptance.
 
+### Unlink evidence
+
+The mutable create job first runs the full namespace suite. Identify the actual writer from the failed case. For an unlink timeout, use only its own serial, result, trace and regular-file disk from the same run. The namespace error alone does not identify a specific operation. For a missing trace or disk omit the corresponding argument.
+
+```bash
+prefix=target/bnix/virtio-unlink/virtio-unlink-commit
+python3 -B tools/qa/stream_trace.py --fixture unlink --phase commit \
+  --serial "$prefix.serial.log" --result "$prefix.result.txt" \
+  --trace "$prefix.qemu.trace.log" --raw "$retained_disk"
+```
+
+Expect leaf, index and root writes at absolute sectors 78, 79 and 80, followed by the first barrier, checkpoint sector 64 and the final barrier. The retained disk describes its state at collection time. A phase-specific trace can show event order but cannot timestamp stable storage or prove receipt by the guest. Always compare the full independently encoded media and require a separate read-only reboot.
+
 ## Host setup
 
 Use Linux or Ubuntu 24.04 under WSL2. Run the Linux commands from the repository root. Install Rustup from its official distribution and prepare the host packages.
