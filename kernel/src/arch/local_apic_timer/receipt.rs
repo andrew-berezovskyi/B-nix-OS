@@ -177,4 +177,34 @@ mod tests {
             assert!(!r.record_eoi(phase));
         }
     }
+
+    #[test]
+    fn closed_or_delayed_directed_events_never_complete_a_new_generation() {
+        for frame_observed in [false, true] {
+            let r = Receipt::new();
+            for pulse in [Boot, Rearm] {
+                assert!(r.arm(pulse));
+                assert!(r.record_delivery(pulse));
+                assert!(r.record_eoi(pulse));
+            }
+            assert!(r.arm(Wake));
+            assert!(!r.record_eoi(Boot));
+            assert!(!r.record_delivery(Rearm));
+            if frame_observed {
+                assert!(r.record_delivery(Wake));
+                assert!(!r.record_delivery(Wake));
+            }
+            r.close();
+            assert_eq!(r.armed(), None);
+            assert_eq!(r.counts(Wake), (usize::from(frame_observed), 0));
+            for retired in [Boot, Rearm, Wake] {
+                assert!(!r.arm(retired));
+                assert!(!r.record_delivery(retired));
+                assert!(!r.record_eoi(retired));
+            }
+            assert_eq!(r.counts(Boot), (1, 1));
+            assert_eq!(r.counts(Rearm), (1, 1));
+            assert_eq!(r.counts(Wake), (usize::from(frame_observed), 0));
+        }
+    }
 }
