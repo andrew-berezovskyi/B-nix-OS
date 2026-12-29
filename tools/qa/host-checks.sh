@@ -62,6 +62,13 @@ inventory_shape=(
 rustc "${inventory_shape[@]}" -o target/inventory-shape-host-tests
 target/inventory-shape-host-tests
 clippy-driver "${inventory_shape[@]}" -o target/inventory-shape-host-linted
+# Keep the default inline guard above. Rebuild the same graph with owned
+# guard maps, then exercise the driver with the writable feature selected.
+cargo build --locked --lib -p bnix-gpt -p bnix-rootfs -p bnix-memory --features bnix-rootfs/alloc
+heap_shape=("${inventory_shape[@]}" --cfg 'feature="storage-write-service"')
+rustc "${heap_shape[@]}" -o target/inventory-shape-heap-tests
+target/inventory-shape-heap-tests
+clippy-driver "${heap_shape[@]}" -o target/inventory-shape-heap-linted
 rustc --edition 2024 --test -D warnings kernel/src/boot/mp_topology.rs -o target/mp-topology-host-tests
 target/mp-topology-host-tests
 rustc --edition 2024 --test -D warnings kernel/src/boot/memory_map_policy.rs -o target/memory-map-policy-host-tests
