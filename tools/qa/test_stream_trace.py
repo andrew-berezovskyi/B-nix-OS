@@ -67,6 +67,9 @@ class NativeMulti(unittest.TestCase):
             (self.CLOCK, row.replace("(46)", "(48)"), "inconsistent"),
             (self.CLOCK, row.replace("(66)", "(64)"), "inconsistent"),
             (self.CLOCK, row.replace("(67)", "(65)"), "inconsistent"),
+            (self.CLOCK, row.replace("(67)", f"({1 << 64})"), "inconsistent"),
+            (self.CLOCK, row.replace("Some(66)", "None"), "inconsistent"),
+            (self.CLOCK, row.replace("(67)", "()"), "inconsistent"),
             (self.CLOCK, row.replace("Some(46)", "None"), "inconsistent"),
             (self.CLOCK, row * 2, "inconsistent"),
             (self.CLOCK, "unrelated\n" + row, "inconsistent"),
@@ -75,6 +78,7 @@ class NativeMulti(unittest.TestCase):
             self.assertEqual(item["classification"], "guest-barrier-deadline")
             self.assertEqual(item["post_timeout"]["state"], state)
         self.assertEqual(evidence.guest(row, "", "commit")["post_timeout"]["state"], "inconsistent")
+        self.assertEqual(evidence.post_timeout([row.strip()], self.CLOCK)["state"], "inconsistent")
 
     def prefix(self, count):
         return "".join(request(lba) + (request() if i in self.CUTS else "")

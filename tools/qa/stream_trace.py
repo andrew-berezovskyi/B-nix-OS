@@ -132,7 +132,7 @@ def post_timeout(lines, deadline):
     if not samples:
         return {"state": "absent"}
     invalid = {"state": "inconsistent"}
-    if not deadline or len(samples) != 1 or samples[0] != lines.index(deadline) + 1:
+    if not deadline or len(samples) != 1 or not samples[0] or lines[samples[0] - 1] != deadline:
         return invalid
     match = re.fullmatch(
         r"BNIX_VIRTIO_POST_TIMEOUT before_tsc=Some\(([0-9]{1,20})\) "
