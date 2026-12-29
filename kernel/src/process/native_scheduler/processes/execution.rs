@@ -3,7 +3,9 @@
 //! has no access to the queue, other tasks, conditions, frame owner or files.
 
 use super::{
-    Completion, Live, Processes, RootIdentity, RootRegistry, Run, Task, root_ledger::ExecutionPin,
+    BSP_QUEUE, Completion, Error, Live, Processes, RootIdentity, RootRegistry, Slice, Task,
+    root_ledger::ExecutionPin,
+    runnable_owner::{BoundRun, RunnableOwner},
 };
 use crate::arch::{
     mp::{NativeCpuSlot, native_bsp_slot},
@@ -17,9 +19,8 @@ pub(super) struct ExecutionLease<'scope, 'kernel, const N: usize> {
     task: &'scope mut Task<'kernel>,
     registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
     pin: ExecutionPin<RootIdentity, NativeCpuSlot>,
-    run: Run,
+    run: BoundRun<NativeCpuSlot>,
     index: usize,
-    cpu: NativeCpuSlot,
     kernel_root: u64,
     can_read: bool,
     external_files: bool,
@@ -30,14 +31,16 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
     /// Verify the exact slot before pinning. Only its task, rather than any
     /// file or process table authority, may be borrowed during execution.
     pub(super) fn enter(
-        run: Run,
+        run: BoundRun<NativeCpuSlot>,
         index: usize,
         live: &'scope mut [Option<Live<'kernel>>; N],
         registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
-        cpu: NativeCpuSlot,
         can_read: bool,
         external_files: bool,
-    ) -> Completion {
+    ) -> PendingCompletion<'scope, N> {
+        let cpu = native_bsp_slot().expect("entry requires verified BSP");
+        assert_eq!(cpu, run.slot());
+        assert!(paging::interrupts_disabled());
         let assigned = registry
             .assign(live, index, cpu, run.generation(), |entry| {
                 assert_eq!(run.thread(), entry.id);
@@ -55,7 +58,6 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
             pin: assigned.pin,
             run,
             index,
-            cpu,
             kernel_root: paging::root(),
             can_read,
             external_files,
@@ -64,7 +66,7 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         .execute()
     }
 
-    fn execute(self) -> Completion {
+    fn execute(self) -> PendingCompletion<'scope, N> {
         // Even a failed native entry must restore the kernel context before
         // the scheduler can withdraw the pin and retire the active grant.
         let result = self
@@ -72,19 +74,49 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
             .run_with_console(self.can_read, self.external_files);
         assert_eq!(paging::root(), self.kernel_root);
         assert!(paging::interrupts_disabled());
-        let current_cpu = native_bsp_slot().expect("dispatch returned to verified BSP");
-        assert_eq!(current_cpu, self.cpu);
         self.task
             .space
             .require_inactive()
             .expect("dispatch returned to the inactive root");
+        PendingCompletion {
+            registry: self.registry,
+            pin: self.pin,
+            bound: self.run,
+            index: self.index,
+            result,
+            _local: core::marker::PhantomData,
+        }
+    }
+}
+
+/// A restored slice still owns its pin. Execution cannot acknowledge its own
+/// queue state. The scheduler consumes this value before handling any result.
+#[must_use]
+pub(super) struct PendingCompletion<'scope, const N: usize> {
+    registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
+    pin: ExecutionPin<RootIdentity, NativeCpuSlot>,
+    bound: BoundRun<NativeCpuSlot>,
+    index: usize,
+    result: Result<Slice, Error>,
+    _local: core::marker::PhantomData<*const ()>,
+}
+
+impl<const N: usize> PendingCompletion<'_, N> {
+    pub(super) fn complete(self, owners: &RunnableOwner<N, 1, N>) -> Completion {
+        assert!(paging::interrupts_disabled());
+        let current_cpu = native_bsp_slot().expect("dispatch returned to verified BSP");
+        let run = owners
+            .accept_return(BSP_QUEUE, current_cpu, self.bound)
+            .expect("exact running generation and physical owner on return");
+        // Only the value grant escaped the queue leaf. A mismatch above
+        // must leave the execution pin charged, even on a failed slice.
         self.registry
             .unpin(self.pin, current_cpu)
             .expect("exact native root execution withdrawal");
         Completion {
-            run: self.run,
+            run,
             index: self.index,
-            result,
+            result: self.result,
         }
     }
 }

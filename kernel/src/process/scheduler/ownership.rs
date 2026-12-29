@@ -432,6 +432,14 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         })
     }
 
+    /// Validate an exact active continuation without consuming a queue stamp
+    /// or publishing a disposition. Blocking and retirement are still legal
+    /// when no further ready stamp is available.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn verify_running(&self, cpu: Cpu, run: &Run) -> Result<(), Error> {
+        self.running_index(cpu, run).map(|_| ())
+    }
+
     fn running_index(&self, cpu: Cpu, run: &Run) -> Result<usize, Error> {
         self.require_cpu(cpu)?;
         if cpu != run.cpu {
