@@ -134,14 +134,18 @@ const _: fn() = || {
     owned::<Completion>();
 };
 
+mod service_slots;
+
 struct Live<'kernel> {
     id: Pid,
     task: Task<'kernel>,
-    files: native_files::Files<'kernel>,
 }
 
 pub(in crate::process) struct Processes<'kernel, const N: usize> {
     live: [Option<Live<'kernel>>; N],
+    // Only the BSP service reducer borrows descriptors. An execution-slot
+    // loan cannot carry them, even transiently during root assignment.
+    archive_files: service_slots::ServiceSlots<Pid, native_files::Files<'kernel>, N>,
     identities: ProcessTable<N>,
     #[cfg(feature = "vm-test")]
     owners: Owners<N, 1, N>,
@@ -197,8 +201,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         live[0] = Some(Live {
             id: INIT,
             task: init,
-            files: native_files::Files::new(),
         });
+        let mut archive_files = service_slots::ServiceSlots::new();
+        assert!(archive_files.attach(0, INIT, native_files::Files::new()));
         #[cfg(not(feature = "vm-test"))]
         root_ledger
             .commit_admission(admission)
@@ -218,6 +223,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         );
         Self {
             live,
+            archive_files,
             identities,
             owners,
             #[cfg(not(feature = "vm-test"))]
@@ -317,11 +323,11 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         #[cfg(feature = "vm-test")]
         let index = self.live.iter().position(Option::is_none).unwrap();
         assert!(self.live[index].is_none());
-        self.live[index] = Some(Live {
-            id,
-            task,
-            files: native_files::Files::new(),
-        });
+        assert!(
+            self.archive_files
+                .attach(index, id, native_files::Files::new())
+        );
+        self.live[index] = Some(Live { id, task });
         #[cfg(not(feature = "vm-test"))]
         {
             self.root_ledger
@@ -486,6 +492,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let index = self
             .index(run.thread())
             .expect("ready process owns a live root");
+        assert!(self.archive_files.owns(index, run.thread()));
         let task = &mut self.live[index].as_mut().unwrap().task;
         let root = paging::root();
         let result = task.run_with_console(false, external.is_some());
@@ -536,6 +543,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 .as_ref()
                 .expect("registered return slot");
             assert_eq!(entry.id, id);
+            assert!(self.archive_files.owns(receipt.slot(), id));
             let current = Self::root_reservation(&entry.task);
             let index = self
                 .root_ledger
@@ -617,7 +625,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     service.serve(id, credentials, &mut live.task.space, request)
                 } else if let Some((_, archive)) = images {
                     let live = self.live[index].as_mut().unwrap();
-                    native_files::serve(&mut live.files, &mut live.task.space, archive, request)
+                    assert_eq!(live.id, id);
+                    let files = self
+                        .archive_files
+                        .get(index, id)
+                        .expect("live archive descriptor owner");
+                    native_files::serve(files, &mut live.task.space, archive, request)
                 } else {
                     super::super::NOT_IMPLEMENTED
                 };
@@ -632,7 +645,10 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     service.retire(id)?;
                 }
                 #[cfg(feature = "vm-test")]
-                self.live[index].take().unwrap().task.space.destroy(frames);
+                {
+                    self.close_archive(index, id);
+                    self.live[index].take().unwrap().task.space.destroy(frames);
+                }
                 #[cfg(not(feature = "vm-test"))]
                 self.retire_task(index, id, frames);
                 let notification = self
@@ -959,8 +975,13 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             .expect("registered native root lifetime");
     }
 
+    fn close_archive(&mut self, index: usize, id: Pid) {
+        assert!(self.archive_files.retire(index, id));
+    }
+
     #[cfg(not(feature = "vm-test"))]
     fn retire_task(&mut self, index: usize, id: Pid, frames: &mut impl FrameAccess) {
+        assert!(self.archive_files.owns(index, id));
         let detached = self
             .root_ledger
             .detach(&mut self.live, index, |entry| {
@@ -968,6 +989,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 Self::root_reservation(&entry.task)
             })
             .expect("native root retirement accounting");
+        self.close_archive(index, id);
         let retained = detached.record.task.retire_retaining_root(frames);
         assert_eq!(retained.accounted_frames(), detached.reservation.frames);
         self.root_ledger
@@ -1010,6 +1032,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 })
                 .map_err(|_| Error::Control("native shutdown requires exact inactive roots"))?;
         }
+        if !self.archive_files.matches(&self.live, |entry| entry.id) {
+            return Err(Error::Control("archive owner mismatch before shutdown"));
+        }
         self.owners
             .revoke_inactive(BSP_QUEUE)
             .map_err(|_| Error::Control("native shutdown has outstanding execution authority"))?;
@@ -1026,8 +1051,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         // Do not move the large table onto the supervisor stack or publish
         // fabricated terminal records for abandoned, inactive tasks.
         #[cfg(feature = "vm-test")]
-        for slot in &mut self.live {
-            if let Some(task) = slot.take() {
+        for index in 0..N {
+            if let Some(task) = self.live[index].take() {
+                self.close_archive(index, task.id);
                 task.task.space.destroy(frames);
             }
         }
@@ -1042,6 +1068,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             return Err(Error::Control(
                 "native root reservation accounting remained after shutdown",
             ));
+        }
+        if !self.archive_files.is_empty() {
+            return Err(Error::Control("archive owner remained after shutdown"));
         }
         Ok(())
     }
@@ -1178,6 +1207,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     ));
                 }
                 let index = scheduler.index(id).expect("ready process owns a live root");
+                assert!(scheduler.archive_files.owns(index, id));
                 (run, index, scheduler.console.may_read(id))
             };
 
@@ -1298,6 +1328,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     if !scheduler.completions.is_empty()
                         || !scheduler.owners.is_drained()
                         || scheduler.live.iter().any(Option::is_some)
+                        || !scheduler.archive_files.is_empty()
                     {
                         break Err(Error::Control(
                             "boot native ownership remained after terminal reap",
