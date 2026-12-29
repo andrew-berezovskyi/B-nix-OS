@@ -1870,13 +1870,16 @@ fn storage_trace(
         TraceSource::Fixture(Profile::VirtioStreaming { reopen }) => !reopen,
         TraceSource::Fixture(Profile::VirtioNamespaceEdit(phase)) => !phase.reopen,
         TraceSource::Fixture(_) => return Ok(()),
-        TraceSource::Hotplug => matches!(
-            id,
-            "native-multi-max"
-                | "native-multi-qemu64"
-                | "native-rename-max"
-                | "native-rename-qemu64"
-        ),
+        TraceSource::Hotplug => {
+            let name = id
+                .strip_suffix("-max")
+                .or_else(|| id.strip_suffix("-qemu64"));
+            matches!(name, Some("native-multi" | "native-rename"))
+                || name
+                    .and_then(|s| s.strip_prefix("native-restart-"))
+                    .and_then(|s| s.strip_suffix("-commit"))
+                    .is_some_and(|s| matches!(s.as_bytes(), [b'1'..=b'8']))
+        }
     };
     // Record notifications, file backend activity and used-ring publication
     // without changing the storage device, guest deadline or verdict.
@@ -1888,9 +1891,9 @@ fn storage_trace(
         "file_flush_fdatasync_failed\n",
     );
     // Interleave UART output with backend events on the isolated streaming
-    // and namespace writers and the two affected direct writers. The guest
-    // reports a timeout after the final
-    // acquire. An earlier backend trace alone cannot establish delivery.
+    // and namespace writers, direct writers and their per-operation restart
+    // commits. The guest reports a timeout after the final acquire. An
+    // earlier backend trace alone cannot establish delivery.
     let uart = if trace_uart { "serial_write\n" } else { "" };
     fs::write(&events_path, [events, uart].concat())?;
     let trace_path = output.join(format!("{id}.qemu.trace.log"));
@@ -3193,6 +3196,36 @@ mod tests {
             ("unlink-reopen", unlink(true), Some("1"), Some("")),
             ("unlink-off", unlink(false), None, None),
             ("hotplug", TraceSource::Hotplug, Some("1"), Some("")),
+            (
+                "native-restart-7-commit-qemu64",
+                TraceSource::Hotplug,
+                Some("1"),
+                Some("serial_write\n"),
+            ),
+            (
+                "native-restart-8-commit-max",
+                TraceSource::Hotplug,
+                Some("1"),
+                Some("serial_write\n"),
+            ),
+            (
+                "native-restart-7-reopen-max",
+                TraceSource::Hotplug,
+                Some("1"),
+                Some(""),
+            ),
+            (
+                "native-restart-07-commit-max",
+                TraceSource::Hotplug,
+                Some("1"),
+                Some(""),
+            ),
+            (
+                "native-restart-9-commit-max",
+                TraceSource::Hotplug,
+                Some("1"),
+                Some(""),
+            ),
             (
                 "native-multi-max",
                 TraceSource::Hotplug,
