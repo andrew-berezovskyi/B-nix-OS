@@ -78,6 +78,8 @@ mod root_ledger;
 mod root_registry;
 #[cfg(not(feature = "vm-test"))]
 mod runnable_owner;
+#[cfg(not(feature = "vm-test"))]
+mod shutdown;
 #[cfg(feature = "vm-test")]
 pub(in crate::process) use crate::process::ipc_slot::{
     IPC_ACCESS, IPC_BROKEN, IPC_FULL, IPC_SHORT,
@@ -988,9 +990,14 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     /// frames. On rejection the caller must fail closed and keep the roots.
     fn drain_live(
         &mut self,
+        #[cfg(not(feature = "vm-test"))] permit: &shutdown::Permit<
+            '_,
+            crate::arch::mp::NativeCpuSlot,
+        >,
         frames: &mut impl FrameAccess,
-        external: Option<&mut dyn native_files::ExternalService>,
+        #[cfg(not(feature = "vm-test"))] external: Option<&mut dyn native_files::ExternalService>,
     ) -> Result<(), Error> {
+        #[cfg(feature = "vm-test")]
         if crate::arch::mp::native_bsp_slot().is_none() || !paging::interrupts_disabled() {
             return Err(Error::Control(
                 "native shutdown requires the verified masked BSP",
@@ -998,23 +1005,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         }
         #[cfg(not(feature = "vm-test"))]
         {
-            // Stop new work under the dispatch leaf before observing any
-            // other owner. A prior Run stays charged through publication and
-            // reduction, including when shutdown must return an error.
-            self.owners.close_admission();
-            let cpu = crate::process::idle_native_owner()
-                .ok_or(Error::Control("shutdown requires an idle local context"))?;
-            if !self.completions.is_empty() {
-                return Err(Error::Control(
-                    "shutdown with an outstanding native completion",
-                ));
-            }
-            // A peer can hold a run before reserving an inbox. Prove
-            // quiescence before borrowing any live task, without revoking
-            // ownership until the independent root and service checks pass.
-            self.owners.verify_quiescent(BSP_QUEUE).map_err(|_| {
-                Error::Control("native shutdown has outstanding execution authority")
-            })?;
+            let cpu = permit.cpu;
             self.root_ledger
                 .verify_shutdown(&self.live, |entry| {
                     entry.task.space.require_dispatch_idle(cpu).ok()?;
@@ -1032,11 +1023,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         self.mailbox = None;
         #[cfg(not(feature = "vm-test"))]
         self.console.revoke();
+        #[cfg(not(feature = "vm-test"))]
         if let Some(service) = external {
-            for live in self.live.iter().flatten() {
-                // An externally unknown identity is an idempotent no-op.
-                service.retire(live.id)?;
-            }
+            permit.retire_services(&self.live, |entry| service.retire(entry.id))?;
         }
         // Do not move the large table onto the supervisor stack or publish
         // fabricated terminal records for abandoned, inactive tasks.
@@ -1069,8 +1058,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     /// publish a terminal status for init.
     #[cfg(feature = "vm-test")]
     pub(in crate::process) fn shutdown(mut self, frames: &mut FrameAllocator<'_>) {
-        self.drain_live(frames, None)
-            .expect("inactive fixture shutdown");
+        self.drain_live(frames).expect("inactive fixture shutdown");
     }
 
     fn index(&self, id: Pid) -> Option<usize> {
@@ -1118,6 +1106,13 @@ pub(in crate::process) struct BootReport {
 
 #[cfg(not(feature = "vm-test"))]
 impl<'kernel, const N: usize> Processes<'kernel, N> {
+    fn shutdown_failed(outcome: &Result<Outcome, Error>, cleanup: Error) -> ! {
+        // A failed authority release must not make retained roots or
+        // external handles available to a new owner. Preserve both the
+        // original scheduler outcome and cleanup failure for diagnosis.
+        panic!("native scheduler shutdown after {outcome:?}: {cleanup:?}");
+    }
+
     pub(in crate::process) fn run_boot(
         mut owner: alloc::vec::Vec<Self>,
         tables: &'kernel crate::memory::paging::Tables,
@@ -1335,7 +1330,41 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     }
                 }
                 Ok(Event::FileReturned) => {}
-                Ok(Event::InitTerminal(outcome)) => {
+                Ok(Event::InitTerminal(outcome)) => break Ok(outcome),
+                Err(error) => break Err(error),
+            }
+        };
+        // Observe only the independent leaves while the BSP still holds
+        // the masked timer. On refusal the caller must retain the original
+        // allocation: returning a normal scheduler result would drop it.
+        let permit = {
+            let Self {
+                owners,
+                completions,
+                ..
+            } = &owner[0];
+            let ready =
+                if crate::arch::mp::native_bsp_slot().is_none() || !paging::interrupts_disabled() {
+                    Err("native shutdown requires the verified masked BSP")
+                } else {
+                    shutdown::preflight(
+                        owners,
+                        completions,
+                        &NATIVE_MAPS,
+                        BSP_QUEUE,
+                        crate::process::idle_native_owner,
+                    )
+                };
+            match ready {
+                Ok(proof) => proof,
+                Err(message) => Self::shutdown_failed(&outcome, Error::Control(message)),
+            }
+        };
+        // Only now may the init trace, terminal assertions and full drain
+        // inspect service rows and live slots. A prior scheduler error is
+        // never replaced by a successful cleanup.
+        let scheduler = &mut owner[0];
+        let outcome = outcome.and_then(|outcome| {
                     if TRACE_SLEEP_CANCEL && let Outcome::Exited(status) = &outcome {
                         let root_retired = scheduler.space(INIT).is_none();
                         let credentials_revoked =
@@ -1350,7 +1379,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     if scheduler.spawned != scheduler.reaped
                         || !scheduler.identities.shutdown_complete()
                     {
-                        break Err(Error::Control(
+                        return Err(Error::Control(
                             "boot init exited before reaping every child",
                         ));
                     }
@@ -1359,25 +1388,18 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                         || scheduler.live.iter().any(Option::is_some)
                         || !scheduler.archive_files.is_empty()
                     {
-                        break Err(Error::Control(
+                        return Err(Error::Control(
                             "boot native ownership remained after terminal reap",
                         ));
                     }
-                    break Ok(outcome);
-                }
-                Err(error) => break Err(error),
-            }
-        };
+            Ok(outcome)
+        });
         drop(timer);
-        let scheduler = &mut owner[0];
         let (spawned, reaped) = (scheduler.spawned, scheduler.reaped);
         let (console_reads, console_bytes, console_idle_ticks) = scheduler.console.totals();
         let sleep_cancelled = scheduler.waiting.deadline_count() as u64;
-        if let Err(cleanup) = scheduler.drain_live(frames, external) {
-            // A failed authority release must not make retained roots or
-            // external handles available to a new owner. Preserve both the
-            // original scheduler outcome and cleanup failure for diagnosis.
-            panic!("native scheduler shutdown after {outcome:?}: {cleanup:?}");
+        if let Err(cleanup) = scheduler.drain_live(&permit, frames, external) {
+            Self::shutdown_failed(&outcome, cleanup);
         }
         if scheduler.waiting.deadline_count() != 0
             || sleep_woke.checked_add(sleep_cancelled) != Some(sleep_parked)
@@ -1397,6 +1419,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 "BNIX_BOOT_SLEEP parked={sleep_parked} woke={sleep_woke} cancelled={sleep_cancelled} idle_ticks={sleep_idle_ticks}"
             ));
         }
+        drop(permit);
         let report = outcome.map(|outcome| BootReport {
             outcome,
             preemptions,
