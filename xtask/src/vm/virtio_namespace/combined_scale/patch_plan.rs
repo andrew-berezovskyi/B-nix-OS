@@ -207,6 +207,19 @@ impl PlannerWorkspace for Fixture<'_> {
     }
 }
 
+// Only the actual fixture owner supplies completed transport counts. The
+// shared projection itself cannot advance or acknowledge any operation.
+fn authorize_stage(
+    counts: Counts,
+    lba: u64,
+    proposed: &[u8],
+) -> core::result::Result<(), &'static str> {
+    if counts.flushes != 0 || counts.commits != 0 {
+        return Err("combined-wire");
+    }
+    preflight::check_stage(counts.writes, lba, proposed, &mut [0; WIDTH])
+}
+
 impl WritableBlockDevice for Fixture<'_> {
     fn write_block(&mut self, lba: u64, bytes: &[u8]) -> io::Result<usize> {
         let bytes: &[u8; WIDTH] = bytes.try_into().unwrap();
@@ -232,7 +245,7 @@ impl WritableBlockDevice for Fixture<'_> {
                 .unwrap();
         } else {
             assert_eq!(counts.flushes, 0);
-            wire::authorize_stage(counts, lba, bytes).unwrap();
+            authorize_stage(counts, lba, bytes).unwrap();
             assert_eq!(stages.get(counts.writes as usize), Some(&lba));
             self.guard.begin_stage(lba).unwrap();
         }
@@ -283,9 +296,9 @@ fn combined_scale_stage_requires_exact_position_bytes_and_no_prior_barrier() {
         };
         let block = 1105 + writes;
         let page = sector(&mut image, block);
-        assert_eq!(wire::authorize_stage(counts, block, page), Ok(()));
+        assert_eq!(authorize_stage(counts, block, page), Ok(()));
         for wrong in [0, 1, block - 1, block + 1, 70000, u64::MAX] {
-            assert!(wire::authorize_stage(counts, wrong, page).is_err());
+            assert!(authorize_stage(counts, wrong, page).is_err());
         }
         for wrong in [
             Counts {
@@ -301,12 +314,31 @@ fn combined_scale_stage_requires_exact_position_bytes_and_no_prior_barrier() {
                 ..counts
             },
         ] {
-            assert!(wire::authorize_stage(wrong, block, page).is_err());
+            assert!(authorize_stage(wrong, block, page).is_err());
         }
-        assert!(wire::authorize_stage(counts, block, &page[..WIDTH - 1]).is_err());
+        // An exact sector can still be out of order.
+        let later = Counts {
+            writes: writes + 1,
+            ..counts
+        };
+        assert!(authorize_stage(later, block, page).is_err());
+        // An aligned ordinal and LBA cannot extend the five sector prefix.
+        assert!(
+            authorize_stage(
+                Counts {
+                    writes: 5,
+                    ..counts
+                },
+                1110,
+                page
+            )
+            .is_err()
+        );
+        assert!(authorize_stage(counts, block, &[0; WIDTH + 1]).is_err());
+        assert!(authorize_stage(counts, block, &page[..WIDTH - 1]).is_err());
         for offset in [0, 1, 2, WIDTH - 2, WIDTH - 1] {
             page[offset] ^= 1;
-            assert!(wire::authorize_stage(counts, block, page).is_err());
+            assert!(authorize_stage(counts, block, page).is_err());
             page[offset] ^= 1;
         }
     }

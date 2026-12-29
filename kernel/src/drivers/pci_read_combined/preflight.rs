@@ -27,6 +27,32 @@ pub(super) struct Preview {
     pub(super) scan: u32,
 }
 
+/// Pure wire predicate shared by the read-only preview and mounted fixture.
+/// The position is a zero-based proposal ordinal, never an acknowledgement.
+/// The caller independently checks the protected maps and applicable phase.
+pub(super) fn check_stage(
+    position: u64,
+    block: u64,
+    proposed: &[u8],
+    expected: &mut [u8; WIDTH],
+) -> Result<(), &'static str> {
+    const BAD: &str = "combined-wire";
+    if block.checked_sub(1105) != Some(position) || proposed.len() != WIDTH {
+        return Err(BAD);
+    }
+    match block {
+        1105 | 1106 => report_patch::expected(block, expected)?,
+        1107 => wire::metadata(block, expected)?,
+        1108 => wire::index_page(block, 0, 29, expected)?,
+        1109 => wire::root_sector(block, expected)?,
+        _ => return Err(BAD),
+    }
+    if proposed != expected {
+        return Err(BAD);
+    }
+    Ok(())
+}
+
 /// Reuse both inventories after the guard copied its maps. The path lookup
 /// uses separately owned index entries and two existing scan sectors.
 #[inline(never)]
@@ -89,9 +115,8 @@ pub(super) fn check(
         },
         limits.scan,
         |destination, proposed| {
-            if [1105, 1106].get(data_checked) != Some(&destination)
-                || report_patch::expected(destination, &mut expected).is_err()
-                || proposed != expected
+            if data_checked >= 2
+                || check_stage(data_checked as u64, destination, proposed, &mut expected).is_err()
             {
                 return false;
             }
@@ -125,18 +150,9 @@ pub(super) fn check(
     ];
     // Independent wire encoding covers all bytes, including unused tails.
     // The separate report source projection already checked the two inputs.
-    wire::metadata(plan.inode_lba, transfer)?;
-    if &stage[1] != transfer {
-        return Err("combined-preview-inode");
-    }
-    wire::index_page(plan.index_lba, 0, 29, transfer)?;
-    if new_index != transfer {
-        return Err("combined-preview-index");
-    }
-    wire::root_sector(plan.root_lba, transfer)?;
-    if root != transfer {
-        return Err("combined-preview-root");
-    }
+    check_stage(2, plan.inode_lba, &stage[1], transfer).map_err(|_| "combined-preview-inode")?;
+    check_stage(3, plan.index_lba, new_index, transfer).map_err(|_| "combined-preview-index")?;
+    check_stage(4, plan.root_lba, root, transfer).map_err(|_| "combined-preview-root")?;
     // Reuse the transfer page for the candidate record and the obsolete
     // leaf for recovery scratch. The real selected slot stays on the reader.
     let generation = retained

@@ -158,46 +158,10 @@ fn patch_pages(
     verify(device, 1108, sector)
 }
 
-// The host gate shares the mounted planner's wire contract. A future
-// read-only source preflight can compute both expected payload pages without
-// touching a destination or acknowledging any planner operation.
+// The read-only guest imports this same source projection independently.
 #[cfg(test)]
 #[path = "wire/report_patch.rs"]
 pub(super) mod report_patch;
-
-// This is an exact operation policy, not an allocator. It assumes a separate
-// lease and guard for the verified generation 8/7 pair.
-#[cfg(test)]
-fn encode_stage(block: u64, sector: &mut [u8; WIDTH]) -> Result<(), &'static str> {
-    match block {
-        1105 | 1106 => report_patch::expected(block, sector),
-        1107 => metadata(block, sector),
-        1108 => index_page(block, 0, 29, sector),
-        1109 => root_sector(block, sector),
-        _ => Err(BAD),
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn authorize_stage(
-    counts: bnix_rootfs::publication_guard::Counts,
-    block: u64,
-    proposed: &[u8],
-) -> Result<(), &'static str> {
-    if counts.writes >= 5
-        || counts.flushes != 0
-        || counts.commits != 0
-        || block != 1105 + counts.writes
-    {
-        return Err(BAD);
-    }
-    let mut sector = [0; WIDTH];
-    encode_stage(block, &mut sector)?;
-    if proposed != sector {
-        return Err(BAD);
-    }
-    Ok(())
-}
 
 // The generic map guard accepts a nonempty prefix. The report fixture must
 // have all five staged sectors before its first barrier and exactly one
