@@ -93,6 +93,19 @@ mod tests {
         "BNIX_CPU_REGISTRY_OK cpus=4 bsp_slot=0 registered=4 ap_rsp0=3 native_owners=1";
 
     #[test]
+    fn watchdog_sample_never_replaces_or_coexists_with_a_joined_repeat() {
+        let prefix = format!("{REGISTRY}\n{TIMER}\n{REARM}\n{HANDOFF}\n{WAKE}");
+        assert!(verdict(&format!("{prefix}\n{REPEAT}"), 4, true).is_ok());
+        for observed in [0, 1] {
+            let failure = format!(
+                "BNIX_AP_REPEAT_WAKE_FAILURE generation=6 target_slot=1 watchdog_eoi_observed={observed}"
+            );
+            assert!(verdict(&format!("{prefix}\n{failure}"), 4, true).is_err());
+            assert!(verdict(&format!("{prefix}\n{REPEAT}\n{failure}"), 4, true).is_err());
+        }
+    }
+
+    #[test]
     fn all_parked_aps_acknowledge_after_timer_retirement() {
         for (cpus, aps) in [(2, 1), (4, 3), (8, 7)] {
             let timer = format!(
