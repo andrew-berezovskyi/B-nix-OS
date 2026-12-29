@@ -203,6 +203,17 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         self.access(|state| state.closed = true);
     }
 
+    /// A closed leaf admits no new dispatch. Account for a previously issued
+    /// run even before its executor has reserved completion capacity.
+    pub(super) fn verify_quiescent(&self, cpu: Cpu) -> Result<(), Error> {
+        self.access(|state| {
+            if !state.closed {
+                return Err(Error::CpuUnavailable);
+            }
+            state.table.verify_inactive(cpu)
+        })
+    }
+
     pub(super) fn register_balanced(&self, id: ThreadId, affinity: u64) -> Result<Cpu, Error> {
         self.admit(|owners| owners.register_balanced(id, affinity))
             .map_err(AdmissionError::cause)
@@ -427,6 +438,43 @@ mod tests {
 
     fn id(raw: u64) -> ThreadId {
         ThreadId::new(raw).unwrap()
+    }
+
+    #[test]
+    fn shutdown_preflight_preserves_ready_and_blocked_records_until_revocation() {
+        let owner = RunnableOwner::<2, 1, 2>::new().unwrap();
+        assert_eq!(owner.verify_quiescent(0), Err(Error::CpuUnavailable));
+        owner.register_balanced(id(1), 1).unwrap();
+        owner.register_balanced(id(2), 1).unwrap();
+        let run = owner.dispatch(0).unwrap().unwrap();
+        let grant = owner.park(0, &run).unwrap();
+        owner.close_admission();
+        assert_eq!(owner.verify_quiescent(0), Ok(()));
+        assert_eq!(owner.is_empty(0), Ok(false));
+        assert_eq!(owner.validate_wake(0, &grant), Ok(()));
+        assert!(!owner.is_drained());
+        owner.revoke_inactive(0).unwrap();
+        assert!(owner.is_drained());
+        assert!(test_interrupts_enabled());
+    }
+
+    #[test]
+    fn shutdown_preflight_observes_a_peer_before_it_reserves_an_inbox() {
+        let owner = RunnableOwner::<1, 2, 1>::new().unwrap();
+        owner.register_balanced(id(1), 2).unwrap();
+        let grant = owner.dispatch_local(1).unwrap().unwrap();
+        owner.close_admission();
+        assert_eq!(owner.verify_quiescent(0), Err(Error::ActiveGrant));
+        let returned = owner.accept_return(1, 1, grant).unwrap();
+        assert_eq!(owner.verify_quiescent(0), Err(Error::ActiveGrant));
+        let (run, _) = owner.accept_reduction(1, 0, Some(0), returned).unwrap();
+        owner.finish(1, &run, Disposition::Ready).unwrap();
+        assert_eq!(owner.verify_quiescent(0), Err(Error::NotOwner));
+        assert_eq!(owner.is_empty(1), Ok(false));
+        assert_eq!(owner.verify_quiescent(1), Ok(()));
+        owner.revoke_inactive(1).unwrap();
+        assert!(owner.is_drained());
+        assert!(test_interrupts_enabled());
     }
 
     #[test]
