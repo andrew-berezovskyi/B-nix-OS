@@ -8,8 +8,8 @@ not to a later guest reusing the same disk. Use --unlink-dir for an unlink
 pair, or supply the phase-specific serial and optionally its result, QEMU log
 and disposable write-probe.raw. Use --phase reopen for a fresh read-only boot.
 The plain text QEMU backend has no common clock with the guest. A status-only
-completion can be consistent with a block barrier, but virtqueue_flush itself
-is used-ring publication, and neither event proves durable media.
+completion can be consistent with a block barrier. virtqueue_flush traces the
+publication path. It cannot establish guest index visibility or durability.
 """
 
 import argparse
@@ -126,6 +126,29 @@ def regular(path, maximum):
             raise ValueError(f"evidence changed while reading: {path}")
 
 
+def post_timeout(lines, deadline):
+    """Describe the single later sample without changing the terminal verdict."""
+    samples = [i for i, line in enumerate(lines) if line.startswith("BNIX_VIRTIO_POST_TIMEOUT")]
+    if not samples:
+        return {"state": "absent"}
+    invalid = {"state": "inconsistent"}
+    if not deadline or len(samples) != 1 or samples[0] != lines.index(deadline) + 1:
+        return invalid
+    match = re.fullmatch(
+        r"BNIX_VIRTIO_POST_TIMEOUT before_tsc=Some\(([0-9]{1,20})\) "
+        r"used=Some\(([0-9]{1,5})\) after_tsc=Some\(([0-9]{1,20})\)", lines[samples[0]])
+    if not match:
+        return invalid
+    before, used, after = map(int, match.groups())
+    end = int(re.search(r" end_tsc=Some\((\d+)\)", deadline)[1])
+    initial = int(re.search(r" used_start=(\d+) ", deadline)[1])
+    if not (end <= before <= after < 1 << 64 and initial < 65536
+            and used in (initial, (initial + 1) % 65536)):
+        return invalid
+    return {"state": "unchanged" if used == initial else "advanced-once",
+            "before_tsc": before, "after_tsc": after, "used": used, "used_start": initial}
+
+
 def guest(serial, report, phase, fixture="streaming", step=None):
     """Keep launcher cutoff and guest barrier failure as independent facts."""
     host = re.fullmatch(r"timeout after [0-9]+(?:\.[0-9]+)?s", report.strip())
@@ -208,6 +231,8 @@ def guest(serial, report, phase, fixture="streaming", step=None):
                "panic": "BNIX_PANIC " in serial, "streaming_marker": any(
                    line.startswith("BNIX_VIRTIO_STREAMING ") for line in serial.splitlines())}
 
+    verdict["post_timeout"] = post_timeout(
+        serial.splitlines(), deadlines[0] if result == "guest-barrier-deadline" else None)
     if native and errors and not contradiction:
         verdict["native_barrier"] = dict(boundary, completed_writes=int(count),
                                         ordinal=int(flushes) + 1)

@@ -57,6 +57,25 @@ class NativeMulti(unittest.TestCase):
                "completed_flushes=13 completed_commits=6 error=Timeout\n")
     CLOCK = CLOCK.replace("144", "46")
 
+    def test_post_timeout_sample_never_converts_a_failure_into_success(self):
+        row = "BNIX_VIRTIO_POST_TIMEOUT before_tsc=Some(66) used=Some(46) after_tsc=Some(67)\n"
+        for clock, sample, state in [
+            (self.CLOCK, "", "absent"),
+            (self.CLOCK, row, "unchanged"),
+            (self.CLOCK, row.replace("(46)", "(47)"), "advanced-once"),
+            (self.CLOCK.replace("46", "65535"), row.replace("(46)", "(0)"), "advanced-once"),
+            (self.CLOCK, row.replace("(46)", "(48)"), "inconsistent"),
+            (self.CLOCK, row.replace("(66)", "(64)"), "inconsistent"),
+            (self.CLOCK, row.replace("(67)", "(65)"), "inconsistent"),
+            (self.CLOCK, row.replace("Some(46)", "None"), "inconsistent"),
+            (self.CLOCK, row * 2, "inconsistent"),
+            (self.CLOCK, "unrelated\n" + row, "inconsistent"),
+        ]:
+            item = evidence.guest(clock + sample + self.FAILURE, "", "commit", "native-multi")
+            self.assertEqual(item["classification"], "guest-barrier-deadline")
+            self.assertEqual(item["post_timeout"]["state"], state)
+        self.assertEqual(evidence.guest(row, "", "commit")["post_timeout"]["state"], "inconsistent")
+
     def prefix(self, count):
         return "".join(request(lba) + (request() if i in self.CUTS else "")
                        for i, lba in enumerate(self.WRITES[:count], 1))
