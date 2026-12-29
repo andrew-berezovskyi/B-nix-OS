@@ -38,8 +38,10 @@ pub enum Error<E> {
 #[derive(Clone, Copy, Default)]
 pub struct Node {
     id: Option<NonZeroU64>,
-    lba: u64,
-    linked: bool,
+    // Keep the sorted search key after consuming the single allowed link.
+    // Validated metadata sectors cannot be zero. None marks a linked node
+    // within the initialized prefix, without a separate padded flag.
+    unlinked_lba: Option<NonZeroU64>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -151,7 +153,7 @@ pub(crate) fn scan_requiring_unused<D: BlockDevice>(
     }
     if scan.nodes[..scan.nodes_used]
         .iter()
-        .any(|node| !node.linked)
+        .any(|node| node.unlinked_lba.is_some())
     {
         return Err(Error::Orphan);
     }
@@ -195,8 +197,7 @@ impl<D: BlockDevice> Scan<'_, D> {
                     let slot = self.nodes.get_mut(self.nodes_used).ok_or(Error::Budget)?;
                     *slot = Node {
                         id: Some(entry.inode),
-                        lba: entry.metadata_lba,
-                        linked: false,
+                        unlinked_lba: NonZeroU64::new(entry.metadata_lba),
                     };
                     self.nodes_used += 1;
                     previous = Some(entry.inode);
@@ -204,7 +205,8 @@ impl<D: BlockDevice> Scan<'_, D> {
             }
         }
         for position in 0..self.nodes_used {
-            self.claim_sector(self.nodes[position].lba)?;
+            let lba = self.nodes[position].unlinked_lba.ok_or(Error::Geometry)?;
+            self.claim_sector(lba.get())?;
         }
         Ok(())
     }
@@ -261,12 +263,11 @@ impl<D: BlockDevice> Scan<'_, D> {
                     let position = nodes
                         .binary_search_by_key(&Some(entry.inode), |node| node.id)
                         .map_err(|_| Error::Reference(entry.inode))?;
-                    let node = &mut nodes[position];
-                    if node.linked {
-                        return Err(Error::Reference(entry.inode));
-                    }
-                    node.linked = true;
-                    let inode_lba = node.lba;
+                    let inode_lba = nodes[position]
+                        .unlinked_lba
+                        .take()
+                        .ok_or(Error::Reference(entry.inode))?
+                        .get();
                     match entry.kind {
                         Kind::File => {
                             read(self.device, self.geometry, inode_lba, self.inode)?;
