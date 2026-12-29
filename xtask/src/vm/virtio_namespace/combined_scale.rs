@@ -1,27 +1,36 @@
 //! Independent ordinary-media wire oracle for a large report and multipage namespace.
 
-// Exercise the same checked parser as native inventory. Only this disposable
-// host test sees the combined predicate or the tag. Guest scope stays separate.
+// The portable image test checks the same paired inventory contract as the
+// explicitly selected read-only service, against independently encoded sectors.
+#[cfg(test)]
 #[path = "../../../../kernel/src/drivers/pci_storage_native/shape/layout.rs"]
 mod layout;
 
 use super::*;
-use bnix_gpt::block::{self, BlockDevice, Copies};
 use bnix_rootfs::{
     directory::{self, Entry, Kind},
     file::Credentials,
-    inode, inode_index, inventory, recover,
+    inode, inode_index,
     space::Extent,
     volume::{self, RootDirectory},
+};
+use std::path::Path;
+
+#[cfg(test)]
+use bnix_gpt::block::{self, BlockDevice, Copies};
+#[cfg(test)]
+use bnix_rootfs::{
+    inventory, recover,
     volume_read::{Limits, PathScratch, Reader},
 };
+#[cfg(test)]
 use layout::contract::{self, Tree};
-use std::num::NonZeroU32;
+#[cfg(test)]
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
+    num::NonZeroU32,
     ops::Range,
-    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -43,15 +52,60 @@ const OWNER: Credentials = Credentials {
     uid: 1001,
     gid: 2002,
 };
+#[cfg(test)]
 const EMPTY: Extent = Extent { start: 0, end: 0 };
 const OLD_DATA: [Extent; 2] = [extent(70_000, 102_768), extent(2_000, 34_768)];
 const GUARDS: [(u64, u8); 4] = [(1999, 0x47), (34768, 0x48), (69999, 0x49), (102768, 0x4a)];
 const NEW_INODE: u64 = (1 << 63) | 10;
+#[cfg(test)]
 const INITIAL_CRC: u32 = 0x6a64_d240;
+#[cfg(test)]
 const PUBLISHED_CRC: u32 = 0x514c_1624;
 const INITIAL_SHA256: &str = "ce19f5bad0733387959eb475650d4158d476f40a51be8437e9130f7e1c9b4033";
 const PATCHED_SHA256: &str = "d2441c22406b8e2521f377c4294c5a978b48b1f5a35d5bfda41729ea60f5b459";
 const CREATED_SHA256: &str = "1441b39a1c09f8a33dc6c76d6c93bd10544eeed555e6b085a1c1164d46636d27";
+
+/// Every boot uses its own private regular file. No phase accepts a device
+/// path, imports an existing image, or expects any guest modifications.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CombinedPhase {
+    Initial,
+    Patched,
+    Created,
+    WrongTag,
+}
+
+impl CombinedPhase {
+    pub(crate) fn sha256(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Initial => INITIAL_SHA256,
+            Self::Patched => PATCHED_SHA256,
+            Self::Created => CREATED_SHA256,
+            Self::WrongTag => "d78e248e029321ac733bfb04633f20ef3b7d4669177f557e40d369942408fe4f",
+        })
+    }
+
+    pub(in crate::vm) fn create(self, output: &Path) -> Result<super::super::virtio_write::Disk> {
+        // A different disk GUID also changes the derived partition GUID.
+        // Both GPT copies and all inner volume sectors remain well-formed.
+        let mut image = initial_image(if self == Self::WrongTag { 0x42 } else { TAG });
+        if matches!(self, Self::Patched | Self::Created) {
+            expected_patch(&mut image);
+        }
+        if self == Self::Created {
+            expected_create(&mut image);
+        }
+        let mut reference = Vec::new();
+        reference.try_reserve_exact(image.len())?;
+        reference.extend_from_slice(&image);
+        super::super::virtio_write::Disk::create_with_geometry(
+            output,
+            &image,
+            reference,
+            DISK_BLOCKS,
+        )
+    }
+}
 
 const fn extent(start: u64, end: u64) -> Extent {
     Extent { start, end }
@@ -130,9 +184,9 @@ fn slot(image: &mut [u8], slot: u64, generation: u64, root_lba: u64) {
     checkpoint(image, geometry(), guid(TAG, 3), slot, generation, root_lba).unwrap();
 }
 
-fn initial_image() -> Vec<u8> {
+fn initial_image(disk_tag: u8) -> Vec<u8> {
     assert_eq!(FREE, 1105);
-    let mut image = partitioned_image(DISK_BLOCKS, FIRST, LAST, guid(TAG, 0), guid(TAG, 2));
+    let mut image = partitioned_image(DISK_BLOCKS, FIRST, LAST, guid(disk_tag, 0), guid(TAG, 2));
     let names = names();
     for (page, records) in initial_directory(&names).chunks(20).enumerate() {
         directory::encode(id(1), records, sector(&mut image, LEAF + page as u64)).unwrap();
@@ -245,11 +299,13 @@ fn expected_create(image: &mut [u8]) {
     slot(image, 1, 10, 1114);
 }
 
+#[cfg(test)]
 struct Media {
     file: File,
     first: u64,
     geometry: Geometry,
 }
+#[cfg(test)]
 impl BlockDevice for Media {
     type Error = io::Error;
     fn geometry(&self) -> Geometry {
@@ -264,6 +320,7 @@ impl BlockDevice for Media {
         Ok(output.len())
     }
 }
+#[cfg(test)]
 fn open_media(path: &Path, whole: bool) -> Media {
     assert!(fs::symlink_metadata(path).unwrap().is_file());
     let file = File::open(path).unwrap();
@@ -278,6 +335,7 @@ fn open_media(path: &Path, whole: bool) -> Media {
         },
     }
 }
+#[cfg(test)]
 fn verify_gpt(path: &Path) {
     let mut disk = open_media(path, true);
     let mut primary = [0; 128 * 128];
@@ -300,12 +358,14 @@ fn verify_gpt(path: &Path) {
     );
     assert!(entries.next().is_none());
 }
+#[cfg(test)]
 struct ExpectedTree {
     generation: u64,
     root: u64,
     files: usize,
     claims: usize,
 }
+#[cfg(test)]
 fn verify_pair(path: &Path, current: ExpectedTree, peer: ExpectedTree) -> contract::Scratch {
     let mut disk = open_media(path, false);
     let state = recover(&mut disk, &mut [0; WIDTH]).unwrap();
@@ -386,6 +446,7 @@ fn verify_pair(path: &Path, current: ExpectedTree, peer: ExpectedTree) -> contra
         .expect("combined recovered inventory contract");
     resources
 }
+#[cfg(test)]
 fn logical_crc(path: &Path, scratch: &contract::Scratch, patched: bool, created: bool) -> u32 {
     let mut disk = open_media(path, false);
     let mut root = [0; WIDTH];
@@ -526,6 +587,7 @@ fn logical_crc(path: &Path, scratch: &contract::Scratch, patched: bool, created:
     assert_eq!((index.as_ptr(), index.capacity()), allocation);
     !crc
 }
+#[cfg(test)]
 fn full_compare(path: &Path, expected: &[u8]) -> String {
     let mut file = File::open(path).unwrap();
     let mut buffer = [0; 64 * 1024];
@@ -547,6 +609,7 @@ fn full_compare(path: &Path, expected: &[u8]) -> String {
         .unwrap()
         .to_string()
 }
+#[cfg(test)]
 fn publish_expected(
     path: &Path,
     file: &mut File,
@@ -628,6 +691,7 @@ fn publish_expected(
 
 // Damage only the private image after its complete three-generation oracle
 // has passed. Readers reopen read-only and must never repair either copy.
+#[cfg(test)]
 fn verify_scale_fallback(path: &Path, file: &mut File, image: &mut [u8]) {
     use bnix_rootfs::{CopyError, RecoveryError, volume_read};
     let flip = |file: &mut File, image: &mut [u8], lba: u64| {
@@ -701,7 +765,7 @@ fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
     fs::create_dir(&directory).unwrap();
     let path = directory.join("combined.raw");
     println!("disposable={}", path.display());
-    let mut image = initial_image();
+    let mut image = initial_image(TAG);
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -728,7 +792,7 @@ fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
     );
     assert_eq!(logical_crc(&path, &scratch, false, false), INITIAL_CRC);
     let initial = full_compare(&path, &image);
-    assert_eq!(initial, INITIAL_SHA256);
+    assert_eq!(Some(initial.as_str()), CombinedPhase::Initial.sha256());
     publish_expected(
         &path,
         &mut file,
@@ -754,7 +818,7 @@ fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
     );
     assert_eq!(logical_crc(&path, &scratch, true, false), PUBLISHED_CRC);
     let patched = full_compare(&path, &image);
-    assert_eq!(patched, PATCHED_SHA256);
+    assert_eq!(Some(patched.as_str()), CombinedPhase::Patched.sha256());
     publish_expected(
         &path,
         &mut file,
@@ -780,7 +844,7 @@ fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
     );
     assert_eq!(logical_crc(&path, &scratch, true, true), PUBLISHED_CRC);
     let created = full_compare(&path, &image);
-    assert_eq!(created, CREATED_SHA256);
+    assert_eq!(Some(created.as_str()), CombinedPhase::Created.sha256());
     verify_scale_fallback(&path, &mut file, &mut image);
     println!("initial={initial} patched={patched} created={created}");
     drop(file);
@@ -844,4 +908,35 @@ fn combined_scale_scratch_reservations_measure_actual_public_types() {
     // claim banks fit alongside the index and guard. This excludes other
     // kernel owners and fragmentation. Native admission still needs a run.
     assert_eq!(guard + backend, 163872);
+}
+
+#[test]
+fn combined_scale_new_regular_fixture_guid_control_is_immutable() {
+    let directory = std::env::temp_dir().join(format!(
+        "bnix-combined-control-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&directory).unwrap();
+    let phase = CombinedPhase::WrongTag;
+    let disk = phase.create(&directory).unwrap();
+    disk.verify_committed().unwrap();
+    let expected = initial_image(0x42);
+    let digest = full_compare(disk.path(), &expected);
+    let mut whole = open_media(disk.path(), true);
+    let mut primary = [0; 128 * 128];
+    let mut backup = [0; 128 * 128];
+    let table = block::discover(&mut whole, &mut [0; WIDTH], &mut primary, &mut backup).unwrap();
+    assert!(matches!(table.copies, Copies::Matched));
+    assert_eq!(table.header.disk_guid(), guid(0x42, 0));
+    let path = disk.path().to_owned();
+    drop(whole);
+    drop(disk);
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(path.parent().unwrap()).unwrap();
+    fs::remove_dir(directory).unwrap();
+    assert_eq!(phase.sha256(), Some(digest.as_str()));
 }

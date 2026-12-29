@@ -11,6 +11,8 @@ use super::{
     qemu_firmware,
 };
 
+mod combined_readonly;
+pub(crate) use combined_readonly::storage_combined_service;
 mod native_full_volume;
 mod native_large_fixed_range;
 mod planner_loan;
