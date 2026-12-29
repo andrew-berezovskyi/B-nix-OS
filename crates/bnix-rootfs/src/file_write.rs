@@ -1213,7 +1213,10 @@ fn prepare<'a, D: BlockDevice>(
     // Reopening scans the new tree with the selected checkpoint as peer.
     // Relocating a single index page can fragment a run without adding pages.
     let new_root = Root::parse(geometry, placement.root_lba, root_sector).map_err(Error::Root)?;
-    let unchanged = current_count - old_index_runs - old_inode.extents().len();
+    let unchanged = current_count
+        .checked_sub(old_index_runs)
+        .and_then(|count| count.checked_sub(old_inode.extents().len()))
+        .ok_or(Error::Stale)?;
     let claims = unchanged
         + new_root.index_extents().len()
         + data_runs
