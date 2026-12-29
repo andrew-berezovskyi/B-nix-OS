@@ -12,6 +12,7 @@ use super::{BYTES, storage_fixture, storage_nested};
 #[path = "pci_storage_native/shape.rs"]
 mod shape;
 
+pub(in crate::drivers::pci) use shape::contract;
 pub(super) use shape::filled;
 #[cfg(feature = "storage-write-service")]
 pub(super) use shape::planner::Enrollment;
@@ -137,7 +138,11 @@ impl Inventory {
         Self::with_capacity(1040, 40, 1100)
     }
 
-    fn with_capacity(nodes: usize, jobs: usize, claims: usize) -> Result<Self, &'static str> {
+    pub(super) fn with_capacity(
+        nodes: usize,
+        jobs: usize,
+        claims: usize,
+    ) -> Result<Self, &'static str> {
         Ok(Self {
             nodes: filled(nodes, inventory::Node::default())?,
             jobs: filled(jobs, inventory::DirectoryJob::default())?,
@@ -239,6 +244,7 @@ pub(crate) struct Evidence {
     pub(crate) directories: usize,
     pub(crate) files: usize,
     pub(crate) file_bytes: u64,
+    pub(crate) owned_blocks: u64,
 }
 
 impl Evidence {
@@ -248,6 +254,7 @@ impl Evidence {
             directories: summary.directories,
             files: summary.files,
             file_bytes: summary.file_bytes,
+            owned_blocks: summary.owned_blocks,
         }
     }
 }

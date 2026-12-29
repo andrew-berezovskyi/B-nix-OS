@@ -5,6 +5,9 @@
 #[cfg(test)]
 #[path = "../../../../kernel/src/drivers/pci_storage_native/shape/layout.rs"]
 mod layout;
+#[cfg(test)]
+#[path = "../../../../kernel/src/drivers/pci_storage_native/shape/wire.rs"]
+mod wire;
 
 use super::*;
 use bnix_rootfs::{
@@ -390,6 +393,7 @@ fn verify_pair(path: &Path, current: ExpectedTree, peer: ExpectedTree) -> contra
         (state.checkpoint.volume, previous.volume),
         (guid(TAG, 3), guid(TAG, 3))
     );
+    wire::inspect(&mut disk, current.generation).unwrap();
     let resources = contract::resources(current.generation);
     let [active, retained] = [
         (state.checkpoint, previous, current.files, current.claims),

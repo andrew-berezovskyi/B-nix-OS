@@ -20,7 +20,44 @@ use super::{
 };
 
 const PROFILE: &str = "q35-rootfs-ro-v1";
+const COMBINED_PROFILE: &str = "q35-rootfs-combined-readonly-v1";
 const INVENTORY_PROFILE: &str = "q35-rootfs-inventory-ro-v1";
+// The only caller is the scoped read-only callback after mount admission.
+// Counts alone cannot select the larger lookup. Bind both the opt-in and the
+// recovered partition identity to the same bounded per-generation policy.
+#[cfg(not(feature = "vm-test"))]
+pub(crate) fn combined_lookup(
+    checkpoint: bnix_rootfs::Checkpoint,
+    summary: &bnix_rootfs::inventory::Summary,
+) -> Result<Option<(usize, bnix_rootfs::volume_read::Limits)>, &'static str> {
+    use super::read::storage_native::contract;
+    if !matches!(
+        option_env!("BNIX_STORAGE_SERVICE_PROFILE"),
+        Some(COMBINED_PROFILE)
+    ) {
+        return Ok(None);
+    }
+    let generation = checkpoint.generation.get();
+    if option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE").is_some()
+        || checkpoint.volume != contract::VOLUME
+        || !matches!(
+            (generation, checkpoint.root_lba),
+            (8, 3) | (9, 1109) | (10, 1114)
+        )
+    {
+        return Err("combined-reader-identity");
+    }
+    let resources = contract::resources(generation);
+    if summary.files != resources.lookup
+        || summary.directories != 1
+        || summary.file_bytes != 32 * 1024 * 1024
+        || summary.extent_count != resources.planner.claims
+    {
+        return Err("combined-reader-summary");
+    }
+    Ok(Some((resources.lookup, resources.path)))
+}
+
 const REOPEN_PROFILE: &str = "q35-rootfs-ro-reopen-v1";
 const RENAME_REOPEN_PROFILE: &str = "q35-rootfs-rename-reopen-v1";
 const UNLINK_REOPEN_PROFILE: &str = "q35-rootfs-unlink-reopen-v1";
@@ -105,6 +142,9 @@ pub(crate) unsafe fn run_service<T>(
     ) -> Result<T, &'static str>,
 ) -> Option<T> {
     let profile = match option_env!("BNIX_STORAGE_SERVICE_PROFILE") {
+        Some(COMBINED_PROFILE) if option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE").is_none() => {
+            read::ReadProfile::Combined
+        }
         Some(INVENTORY_PROFILE) if option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE").is_none() => {
             read::ReadProfile::Inventory
         }
@@ -229,6 +269,21 @@ pub(crate) unsafe fn run_service<T>(
     // The generic lease returned only after reset, exact PCI Command/BAR
     // restoration, scoped MMIO revocation and DMA frame reclamation.
     match outcome {
+        Ok((value, Some(evidence))) if profile == read::ReadProfile::Combined => {
+            let state = evidence.state;
+            serial::line(format_args!(
+                "BNIX_STORAGE_SERVICE outcome=combined-mounted bdf={bus:02x}:00.0 generation={} slot={} previous_generation={} root_lba={} directories={} files={} file_bytes={} owned_blocks={} readonly=1 status=0 bme_disabled=1 mem_disabled=1 bars_restored=1 mmio_unmapped=1 frames_restored=1",
+                state.current.generation,
+                state.slot,
+                state.previous.generation,
+                state.current.root_lba,
+                evidence.directories,
+                evidence.files,
+                evidence.file_bytes,
+                evidence.owned_blocks,
+            ));
+            Some(value)
+        }
         Ok((value, Some(evidence))) if profile == read::ReadProfile::Inventory => {
             let state = evidence.state;
             serial::line(format_args!(

@@ -90,6 +90,7 @@ trait MountBackend {
 struct ReadOnlyBackend<'a, 'device, 'root, D: BlockDevice> {
     volume: &'a mut MountedVolume<'device, 'root, D, CAPACITY, CAPACITY>,
     index: Vec<Option<inode_index::Entry>>,
+    path: Limits,
 }
 
 impl<D: BlockDevice> MountBackend for ReadOnlyBackend<'_, '_, '_, D> {
@@ -116,7 +117,11 @@ impl<D: BlockDevice> MountBackend for ReadOnlyBackend<'_, '_, '_, D> {
                     sector: &mut [0; SECTOR],
                     inode: &mut [0; SECTOR],
                 },
-                limits(),
+                Limits {
+                    directory_blocks: self.path.directory_blocks,
+                    index_blocks: self.path.index_blocks,
+                    data_transfer: self.path.data_transfer,
+                },
             )
             .map_err(mount_error)
     }
@@ -400,10 +405,15 @@ pub(crate) fn boot<'kernel, D: BlockDevice>(
         .files
         .checked_add(summary.directories.saturating_sub(1))
         .ok_or(Error::Control("read-only inventory record count"))?;
-    let capacity = if records <= 64 {
-        64
+    let (capacity, path) = if let Some((capacity, path)) =
+        crate::drivers::pci::combined_lookup(volume.checkpoint(), summary)
+            .map_err(Error::Control)?
+    {
+        (capacity, path)
+    } else if records <= 64 {
+        (64, limits())
     } else if summary.files == 1000 && summary.directories == 41 && records == 1040 {
-        records
+        (records, limits())
     } else {
         return Err(Error::Control("read-only inventory exceeds admitted capacity").into());
     };
@@ -412,7 +422,11 @@ pub(crate) fn boot<'kernel, D: BlockDevice>(
         .try_reserve_exact(capacity)
         .map_err(|_| Error::Control("read-only inventory index allocation failed"))?;
     index.resize(capacity, None);
-    let mut backend = ReadOnlyBackend { volume, index };
+    let mut backend = ReadOnlyBackend {
+        volume,
+        index,
+        path,
+    };
     boot_backend(tables, frames, executable, archive, &mut backend, false)
 }
 

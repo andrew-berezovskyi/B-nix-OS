@@ -190,6 +190,5 @@ impl Layout<'_> {
     }
 }
 
-#[cfg(test)]
 #[path = "contract.rs"]
 pub(crate) mod contract;
