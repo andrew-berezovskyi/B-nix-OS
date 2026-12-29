@@ -423,9 +423,20 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
     }
     stage(device, geometry, parent_lba, leaf_sector)?;
     stage(device, geometry, new_index_lba, new_index)?;
-    commit::publish(device, root_lba, root_sector, transfer)
-        .map(Outcome::Committed)
-        .map_err(Error::Publish)
+    commit::publish_from(
+        device,
+        geometry,
+        crate::publication_guard::Snapshot {
+            slot: state.slot,
+            current: checkpoint,
+            previous,
+        },
+        root_lba,
+        root_sector,
+        transfer,
+    )
+    .map(Outcome::Committed)
+    .map_err(Error::Publish)
 }
 
 struct IndexRecordLocation {

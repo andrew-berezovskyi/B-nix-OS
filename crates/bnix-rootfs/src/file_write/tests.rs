@@ -35,6 +35,7 @@ struct Disk {
     short_read: Option<u64>,
     short_write: Option<u64>,
     fail_flush: bool,
+    replace_peer: bool,
 }
 
 impl BlockDevice for Disk {
@@ -62,6 +63,16 @@ impl BlockDevice for Disk {
 impl WritableBlockDevice for Disk {
     fn write_block(&mut self, lba: u64, bytes: &[u8]) -> Result<usize, Self::Error> {
         self.actions.push(Action::Write(lba));
+        if self.replace_peer && lba == 16 {
+            Checkpoint {
+                volume: VOLUME,
+                generation: id(6),
+                root_lba: 2,
+                root_checksum: root_checksum(&self.sectors[2]),
+            }
+            .encode(self.geometry(), &mut self.sectors[0])
+            .unwrap();
+        }
         let count = if self.short_write == Some(lba) {
             BYTES / 2
         } else {
@@ -98,6 +109,7 @@ fn disk(mode: u16) -> Disk {
         short_read: None,
         short_write: None,
         fail_flush: false,
+        replace_peer: false,
     };
     let geometry = disk.geometry();
     let directory = RootDirectory {
@@ -267,6 +279,15 @@ fn reopened(
             data_transfer: NonZeroU32::MIN,
         },
     )
+}
+
+#[test]
+fn changed_peer_after_index_write_prevents_publication() {
+    let mut disk = disk(0o640);
+    disk.replace_peer = true;
+    let result = execute(&mut disk, request(507, b"replacement!"), PINS);
+    assert_eq!(result, Err(Error::Publish(commit::Error::SnapshotChanged)));
+    assert_eq!(disk.actions, [13, 14, 15, 16].map(Action::Write));
 }
 
 #[test]
