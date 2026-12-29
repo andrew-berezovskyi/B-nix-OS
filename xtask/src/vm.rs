@@ -1310,7 +1310,9 @@ fn entry_for(serial: &str, cpus: u8, route: EntryRoute) -> Result {
     let generations = if aps == 0 { 0 } else { 2 };
     let policy = match route {
         EntryRoute::Ordinary if aps > 0 => {
-            format!(" fxsave={aps} tls=clear policy=matched protection_readbacks={aps}")
+            format!(
+                " fxsave={aps} tls=clear policy=matched protection_readbacks={aps} dormant_msrs={aps}"
+            )
         }
         _ => String::new(),
     };
@@ -1365,7 +1367,7 @@ fn native_topology_verdict_requires_unique_agreement_and_ap_retirement() {
     assert!(topology_for(&isolated, 4, EntryRoute::VmTest).is_ok());
     assert!(native_topology_verdict(&isolated, 4).is_err());
     let valid = format!(
-        "{madt}\n{registry} fxsave=3 tls=clear policy=matched protection_readbacks=3\n{authority}"
+        "{madt}\n{registry} fxsave=3 tls=clear policy=matched protection_readbacks=3 dormant_msrs=3\n{authority}"
     );
     assert!(topology_for(&valid, 4, EntryRoute::VmTest).is_err());
     for (field, wrong) in [
@@ -1373,6 +1375,9 @@ fn native_topology_verdict_requires_unique_agreement_and_ap_retirement() {
         ("tls=clear", "tls=stale"),
         ("policy=matched", "policy=unknown"),
         ("protection_readbacks=3", "protection_readbacks=2"),
+        ("dormant_msrs=3", "dormant_msrs=2"),
+        (" dormant_msrs=3", ""),
+        ("native_owners=1", "native_owners=4"),
     ] {
         assert!(native_topology_verdict(&valid.replace(field, wrong), 4).is_err());
     }
