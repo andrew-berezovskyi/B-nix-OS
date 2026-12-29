@@ -87,9 +87,9 @@ impl<const N: usize> Processes<'_, N> {
         Ok(self.publish_reply(run, claim, len))
     }
 
-    /// The slot capability and blocked Wake identify the peer. Resolve both
-    /// exact live roots before touching the mailbox. Shared condition and
-    /// queue metadata are never lent to the copy operation.
+    /// Borrow the authorized pair by their scheduler identities. Resolve
+    /// both exact roots before changing the mailbox. Delivery has no access
+    /// to the ready queue or waiting condition.
     #[cfg(not(feature = "vm-test"))]
     fn send_to_parked(
         &mut self,
@@ -128,7 +128,8 @@ impl<const N: usize> Processes<'_, N> {
         let (result, peer_replied) = match mailbox.slot.send(sender, peer, message) {
             Ok(len) => {
                 let (_, request) = mailbox.waiting.take().unwrap();
-                let reply = Self::copy_message(mailbox, target, request, &mut self.console);
+                let reply =
+                    Self::copy_message(&mut mailbox.slot, target, request, &mut self.console);
                 target.set_syscall_result(reply);
                 (len as i64, true)
             }
@@ -138,6 +139,12 @@ impl<const N: usize> Processes<'_, N> {
         self.owners
             .commit_return(super::BSP_QUEUE, claim, peer_replied)
             .expect("reserved paired IPC publication");
+        if TRACE_WAKE && peer_replied {
+            crate::arch::serial::line(format_args!(
+                "BNIX_IPC_WAKE committed_sender={} bytes={result}",
+                sender.get()
+            ));
+        }
         Ok(Event::IpcResolved(sender, result))
     }
 
@@ -218,12 +225,6 @@ impl<const N: usize> Processes<'_, N> {
         self.owners
             .commit_return(super::BSP_QUEUE, claim, false)
             .expect("reserved native IPC publication");
-        if TRACE_WAKE && peer_replied {
-            crate::arch::serial::line(format_args!(
-                "BNIX_IPC_WAKE committed_sender={} bytes={result}",
-                id.get()
-            ));
-        }
         Event::IpcResolved(id, result)
     }
 
@@ -244,7 +245,7 @@ impl<const N: usize> Processes<'_, N> {
         let mailbox = self.mailbox.as_mut().expect("authorized mailbox");
         assert_eq!(receiver, mailbox.slot.receiver);
         Self::copy_message(
-            mailbox,
+            &mut mailbox.slot,
             &mut self.live[index].as_mut().unwrap().task,
             target,
             #[cfg(not(feature = "vm-test"))]
@@ -255,15 +256,14 @@ impl<const N: usize> Processes<'_, N> {
     /// Short-buffer and ordinary copy failures still resume the blocked peer.
     /// The original message stays queued for the authorized receiver to retry.
     fn copy_message(
-        mailbox: &mut Mailbox,
+        slot: &mut IpcSlot,
         task: &mut super::Task<'_>,
         target: IpcReceive,
         #[cfg(not(feature = "vm-test"))] console: &mut super::console::Console,
     ) -> i64 {
-        let receiver = mailbox.slot.receiver;
-        let source = mailbox
-            .slot
-            .payload_for(receiver, mailbox.slot.sender.get())
+        let receiver = slot.receiver;
+        let source = slot
+            .payload_for(receiver, slot.sender.get())
             .expect("authorized receiver")
             .expect("message present");
         if target.len < source.len() {
@@ -280,7 +280,7 @@ impl<const N: usize> Processes<'_, N> {
             Err(error) => panic!("IPC mailbox destination: {error:?}"),
         }
         let len = source.len() as i64;
-        mailbox.slot.consume();
+        slot.consume();
         #[cfg(not(feature = "vm-test"))]
         if console.enable_after_ipc(receiver) {
             crate::arch::serial::line(format_args!("BNIX_BOOT_IPC delivered=1 bytes={len}"));
