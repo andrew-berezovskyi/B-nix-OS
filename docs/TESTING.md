@@ -13,6 +13,8 @@ Inspect `target/bnix/storage-combined-service/` and the corresponding `target/bn
 
 ## Streaming failure evidence
 
+For the smaller direct unlink fixture use `python3 -B tools/qa/stream_trace.py --unlink-dir target/bnix/virtio-unlink`. In a failed create job, inspect `unlink.analysis.json` alongside the original runner result. This report does not change the verdict. Unavailable events remain unknown. A single raw image can only describe the last attempted phase. Multiple disk directories are ambiguous. Do not infer backend timing from guest ticks.
+
 Use `BNIX_STORAGE_QEMU_TRACE=1 cargo xtask test --suite virtio-streaming-write` on a Linux filesystem. The streaming CI job preserves each phase's event selection, QEMU trace, serial output and the disposable raw disk under `target/bnix/virtio-streaming-write/`. A separate always-run step hashes the media even when the guest fails. A hash alone does not establish successful publication.
 
 Retain the first failure before another experiment. Distinguish a 120-second host stop from a guest FLUSH deadline using the serial output. Trace recording itself generates heavy I/O. Windows-mounted paths under WSL can distort timing. Compare matched runs with identical binaries, device options and budgets. A queue flush event publishes used descriptors and does not prove storage durability. A truncated trace can omit a completion even when bytes are present on disk. Require the original commit and fresh reopen checks.
