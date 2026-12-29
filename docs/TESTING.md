@@ -6,6 +6,16 @@ Use `BNIX_STORAGE_QEMU_TRACE=1 cargo xtask test --suite virtio-streaming-write` 
 
 Retain the first failure before another experiment. Distinguish a 120-second host stop from a guest FLUSH deadline using the serial output. Trace recording itself generates heavy I/O. Windows-mounted paths under WSL can distort timing. Compare matched runs with identical binaries, device options and budgets. A queue flush event publishes used descriptors and does not prove storage durability. A truncated trace can omit a completion even when bytes are present on disk. Require the original commit and fresh reopen checks.
 
+The failure-only CI step writes a phase-specific `*.analysis.json`. For offline analysis of a retained job, use the phase-specific prefix and the corresponding regular file. Omit missing optional inputs. Never choose a disk by timestamp when multiple disks exist.
+
+```bash
+prefix=target/bnix/virtio-streaming-write/virtio-streaming-write-commit
+python3 -B tools/qa/stream_trace.py --phase commit --serial "$prefix.serial.log" \
+  --result "$prefix.result.txt" --trace "$prefix.qemu.trace.log" --raw "$retained_disk"
+```
+
+Set `retained_disk` to the exact archived image path first. For the paired guest use `--phase reopen` and its own prefix. Exit zero indicates successful parsing only. Use the original guest verdict and separate whole-disk checks for acceptance.
+
 ## Host setup
 
 Use Linux or Ubuntu 24.04 under WSL2. Run the Linux commands from the repository root. Install Rustup from its official distribution and prepare the host packages.

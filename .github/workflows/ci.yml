@@ -483,6 +483,23 @@ jobs:
           set -o pipefail
           find target/bnix/virtio-streaming-write -type f -name write-probe.raw -print0 | sort -z | xargs -0 -r sha256sum > target/bnix/streaming-write-media.sha256
           test -s target/bnix/streaming-write-media.sha256
+      - name: Diagnose failed streaming guests without changing the runner verdict
+        if: failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dir=target/bnix/virtio-streaming-write
+          disks=("$dir"/disk-*/write-probe.raw)
+          for phase in commit reopen; do
+            prefix="$dir/virtio-streaming-write-$phase"
+            if [[ ! -f "$prefix.serial.log" ]]; then continue; fi
+            args=(--phase "$phase" --serial "$prefix.serial.log")
+            if [[ -f "$prefix.result.txt" ]]; then args+=(--result "$prefix.result.txt"); fi
+            if [[ -f "$prefix.qemu.trace.log" ]]; then args+=(--trace "$prefix.qemu.trace.log"); fi
+            if (( ${#disks[@]} == 1 )); then args+=(--raw "${disks[0]}"); fi
+            python3 -B tools/qa/stream_trace.py "${args[@]}" > "$prefix.analysis.json"
+          done
       - name: Upload streaming storage evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -492,6 +509,7 @@ jobs:
           path: |
             target/bnix/virtio-streaming-write/*.log
             target/bnix/virtio-streaming-write/*.events
+            target/bnix/virtio-streaming-write/*.analysis.json
             target/bnix/virtio-streaming-write/disk-*/write-probe.raw
             target/bnix/virtio-streaming-write/*.result.txt
             target/bnix/virtio-streaming-write/bnix.iso
