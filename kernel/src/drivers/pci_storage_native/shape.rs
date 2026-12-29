@@ -17,6 +17,10 @@ pub(crate) use layout::{Demand, Pair, contract};
 #[path = "shape/planner.rs"]
 pub(crate) mod planner;
 
+#[cfg(any(test, feature = "storage-write-service"))]
+#[path = "shape/planner/workspace.rs"]
+mod workspace;
+
 // Only the explicit read-only preflight may exercise the first-patch
 // inventory contract in a guest. This does not opt in to writable PCI.
 #[cfg(any(test, feature = "storage-read-guard"))]

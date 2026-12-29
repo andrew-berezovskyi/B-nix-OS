@@ -12,6 +12,108 @@ fn banks(limits: Demand) -> Arrays {
     }
 }
 
+struct Probe {
+    owner: Enrollment,
+    slots: Arrays,
+    reads: usize,
+}
+
+impl Probe {
+    fn new(limits: Demand) -> Self {
+        let mut slots = banks(limits);
+        let owner = Enrollment::bind(limits, slots.banks()).unwrap();
+        Self {
+            owner,
+            slots,
+            reads: 0,
+        }
+    }
+
+    fn locate(&mut self) -> Option<(&Enrollment, Banks<'_>)> {
+        Some((&self.owner, self.slots.banks()))
+    }
+}
+
+impl bnix_gpt::block::BlockDevice for Probe {
+    type Error = ();
+
+    fn geometry(&self) -> bnix_gpt::Geometry {
+        super::super::contract::geometry()
+    }
+
+    fn read_blocks(&mut self, _: core::ops::Range<u64>, _: &mut [u8]) -> Result<usize, ()> {
+        assert!(
+            self.slots
+                .identity()
+                .iter()
+                .all(|&(_, len, cap)| (len, cap) == (0, 0))
+        );
+        self.reads += 1;
+        Err(())
+    }
+}
+
+#[test]
+fn scoped_read_error_restores_the_same_complete_workspace_before_reuse() {
+    use bnix_gpt::block::BlockDevice;
+    for limits in [SINGLE_PAGE, super::super::contract::resources(9).planner] {
+        let mut device = Probe::new(limits);
+        let identity = device.slots.identity();
+        let sizes = identity.map(|(_, len, capacity)| (len, capacity));
+        let outcome =
+            Enrollment::with_scratch(&mut device, Probe::locate, |mut reader, scratch| {
+                scratch.current_claims[0] = Extent { start: 11, end: 12 };
+                scratch.previous_claims[0] = Extent { start: 7, end: 8 };
+                reader.read_blocks(0..1, &mut [0; 512])
+            });
+        assert_eq!(outcome, Some((Err(()), sizes)));
+        assert_eq!(device.reads, 1);
+        assert_eq!(device.slots.identity(), identity);
+        let next = Enrollment::with_scratch(&mut device, Probe::locate, |_, scratch| {
+            (
+                scratch.current_claims[0].start,
+                scratch.previous_claims[0].start,
+            )
+        });
+        assert_eq!(next, Some(((11, 7), sizes)));
+        assert_eq!(device.slots.identity(), identity);
+    }
+}
+
+#[test]
+fn scoped_loan_withholds_the_result_on_missing_or_occupied_return_slots() {
+    use core::cell::Cell;
+    for missing in [true, false] {
+        let mut device = Probe::new(SINGLE_PAGE);
+        let returning = Cell::new(false);
+        let result = Enrollment::with_scratch(
+            &mut device,
+            |device| {
+                if returning.replace(true) {
+                    if missing {
+                        return None;
+                    }
+                    device.slots.previous = Vec::with_capacity(1);
+                }
+                device.locate()
+            },
+            |_, _| 42,
+        );
+        assert_eq!(result, None);
+        assert!(returning.get());
+        assert_eq!(device.slots.previous.capacity(), usize::from(!missing));
+        assert_eq!(device.slots.current.capacity(), 0);
+    }
+    let mut device = Probe::new(SINGLE_PAGE);
+    mem::swap(&mut device.slots.current, &mut device.slots.previous);
+    let swapped = device.slots.identity();
+    assert_eq!(
+        Enrollment::with_scratch(&mut device, Probe::locate, |_, _| unreachable!()),
+        None::<((), _)>
+    );
+    assert_eq!(device.slots.identity(), swapped);
+}
+
 #[test]
 fn slices_return_to_the_ordered_owner_even_after_an_ordinary_planner_error() {
     assert_eq!(
