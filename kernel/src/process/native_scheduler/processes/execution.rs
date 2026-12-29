@@ -37,7 +37,7 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
         can_read: bool,
         external_files: bool,
-    ) -> PendingCompletion<'scope, N> {
+    ) -> PendingCompletion<'scope, 'kernel, N> {
         let cpu = native_bsp_slot().expect("entry requires verified BSP");
         assert_eq!(cpu, run.slot());
         assert!(paging::interrupts_disabled());
@@ -66,7 +66,7 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         .execute()
     }
 
-    fn execute(self) -> PendingCompletion<'scope, N> {
+    fn execute(self) -> PendingCompletion<'scope, 'kernel, N> {
         // Even a failed native entry must restore the kernel context before
         // the scheduler can withdraw the pin and retire the active grant.
         let result = self
@@ -79,6 +79,7 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
             .require_inactive()
             .expect("dispatch returned to the inactive root");
         PendingCompletion {
+            restored: self.task,
             registry: self.registry,
             pin: self.pin,
             bound: self.run,
@@ -92,7 +93,8 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
 /// A restored slice still owns its pin. Execution cannot acknowledge its own
 /// queue state. The scheduler consumes this value before handling any result.
 #[must_use]
-pub(super) struct PendingCompletion<'scope, const N: usize> {
+pub(super) struct PendingCompletion<'scope, 'kernel, const N: usize> {
+    restored: &'scope Task<'kernel>,
     registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
     pin: ExecutionPin<RootIdentity, NativeCpuSlot>,
     bound: BoundRun<NativeCpuSlot>,
@@ -101,7 +103,7 @@ pub(super) struct PendingCompletion<'scope, const N: usize> {
     _local: core::marker::PhantomData<*const ()>,
 }
 
-impl<const N: usize> PendingCompletion<'_, N> {
+impl<const N: usize> PendingCompletion<'_, '_, N> {
     pub(super) fn complete(
         self,
         owners: &RunnableOwner<N, { super::OWNER_QUEUES }, N>,
@@ -114,7 +116,10 @@ impl<const N: usize> PendingCompletion<'_, N> {
         // Only the value grant escaped the queue leaf. A mismatch above
         // must leave the execution pin charged, even on a failed slice.
         self.registry
-            .unpin(self.pin, current_cpu)
+            .withdraw(self.pin, current_cpu, self.index, run.generation(), || {
+                self.restored.space.require_inactive().ok()?;
+                Some(Processes::<N>::root_reservation(self.restored))
+            })
             .expect("exact native root execution withdrawal");
         Completion {
             run,

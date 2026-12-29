@@ -12,6 +12,7 @@ pub(super) enum Error {
     Mismatch,
     Pinned,
     StalePin,
+    ActiveRoot,
     Pending,
     StaleAdmission,
     Closing,
@@ -241,13 +242,29 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq, const N: usize> RootLedger<Identity, C
         })
     }
 
-    /// The caller must have verified the same hardware CPU and inactive local
-    /// address-space scope after the actual user continuation returns.
-    pub(super) fn unpin(
+    /// Charge remains live until the caller has withdrawn its exact local
+    /// activation and returned the canonical scheduler grant. An inactive
+    /// peer or different root at the same physical address cannot suffice.
+    pub(super) fn withdraw(
         &mut self,
         pin: ExecutionPin<Identity, Cpu>,
         cpu: Cpu,
+        slot: usize,
+        generation: u64,
+        inactive: Reservation<Identity>,
     ) -> Result<(), Error> {
+        if slot != pin.slot || generation != pin.execution.generation {
+            return Err(Error::StalePin);
+        }
+        if inactive != pin.root {
+            return Err(Error::Mismatch);
+        }
+        self.unpin(pin, cpu)
+    }
+
+    /// The caller must have verified the same hardware CPU and inactive local
+    /// address-space scope after the actual user continuation returns.
+    fn unpin(&mut self, pin: ExecutionPin<Identity, Cpu>, cpu: Cpu) -> Result<(), Error> {
         self.verify(pin.slot, pin.root)?;
         let entry = self.entries[pin.slot].as_mut().unwrap();
         if pin.execution.cpu != cpu || entry.executing != Some(pin.execution) {
@@ -347,6 +364,30 @@ mod tests {
     ) {
         let token = ledger.begin_retirement(slot, root).unwrap();
         ledger.commit_retirement(token).unwrap();
+    }
+
+    #[test]
+    fn completed_root_can_move_once_but_late_returns_cannot_revoke_its_successor() {
+        let mut ledger = RootLedger::<_, usize, 1>::new();
+        let first = root(0x1000, 1, 7);
+        register(&mut ledger, 0, first).unwrap();
+        let original = ledger.pin(0, first, 2, 17).unwrap();
+        assert!(matches!(ledger.pin(0, first, 5, 18), Err(Error::Pinned)));
+        assert_eq!(ledger.begin_retirement(0, first), Err(Error::Pinned));
+        let late = ExecutionPin {
+            slot: original.slot,
+            root: original.root,
+            execution: original.execution,
+        };
+        ledger.withdraw(original, 2, 0, 17, first).unwrap();
+        assert!(matches!(ledger.pin(0, first, 5, 17), Err(Error::StalePin)));
+        let successor = ledger.pin(0, first, 5, 18).unwrap();
+        assert_eq!(ledger.withdraw(late, 2, 0, 17, first), Err(Error::StalePin));
+        assert_eq!(ledger.begin_retirement(0, first), Err(Error::Pinned));
+        assert!(matches!(ledger.pin(0, first, 2, 19), Err(Error::Pinned)));
+        ledger.withdraw(successor, 5, 0, 18, first).unwrap();
+        retire(&mut ledger, 0, first);
+        assert!(ledger.is_empty());
     }
 
     #[test]
