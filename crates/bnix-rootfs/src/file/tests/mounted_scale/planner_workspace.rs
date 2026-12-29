@@ -131,6 +131,112 @@ fn patch_lookup(lookup: &mut Lookup) -> LookupScratch<'_> {
     path
 }
 
+#[test]
+fn fixed_range_preflight_uses_a_read_only_reopen_and_the_real_split_placement() {
+    use file_write::{Error, PreflightError, StreamRequest};
+    let image = initial_image();
+    let mut disk = reopen(&image, false);
+    let prior = verify_inventory(&mut disk, 8, FILES, FILES).state;
+    let mut lookup = Lookup::bounded(FILES);
+    let mut scratch = Buffers::new();
+    scratch.current.truncate(PATCH_CLAIMS);
+    scratch.previous.truncate(PATCH_CLAIMS);
+    let request = StreamRequest {
+        volume: VOLUME,
+        generation: id(8),
+        credentials: OWNER,
+        name: "report",
+        inode: id(2),
+        offset: OFFSET,
+        length: PATCH.len() as u64,
+    };
+    let mut check = |request, budget| {
+        let path = patch_lookup(&mut lookup);
+        file_write::preflight_range_path(
+            &mut disk,
+            request,
+            path.path,
+            path.limits,
+            &PINS,
+            scratch.streaming(),
+            budget,
+        )
+    };
+    assert!(matches!(
+        check(
+            StreamRequest {
+                credentials: MEMBER,
+                ..request
+            },
+            PATCH_BUDGET
+        ),
+        Err(PreflightError::Lookup(volume_read::Error::Denied))
+    ));
+    for stale in [
+        StreamRequest {
+            generation: id(7),
+            ..request
+        },
+        StreamRequest {
+            inode: id(10),
+            ..request
+        },
+    ] {
+        assert!(matches!(
+            check(stale, PATCH_BUDGET),
+            Err(PreflightError::Plan(Error::Stale))
+        ));
+    }
+    assert!(matches!(
+        check(
+            StreamRequest {
+                offset: u64::MAX,
+                ..request
+            },
+            PATCH_BUDGET
+        ),
+        Err(PreflightError::Plan(Error::OffsetOverflow))
+    ));
+    assert!(matches!(
+        check(
+            StreamRequest {
+                offset: LENGTH as u64,
+                ..request
+            },
+            PATCH_BUDGET
+        ),
+        Err(PreflightError::Plan(Error::RangeOutsideFile))
+    ));
+    assert!(matches!(
+        check(request, PATCH_BUDGET - 1),
+        Err(PreflightError::Plan(Error::Inventory(
+            inventory::Error::Budget
+        )))
+    ));
+    assert_eq!(
+        check(
+            StreamRequest {
+                length: 0,
+                ..request
+            },
+            PATCH_BUDGET
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        check(request, PATCH_BUDGET).unwrap(),
+        Some(crate::replacement::Placement {
+            data: Some(extent(FIRST_FREE, FIRST_FREE + 2)),
+            inode_lba: FIRST_FREE + 2,
+            index_lba: FIRST_FREE + 3,
+            root_lba: FIRST_FREE + 4,
+        })
+    );
+    assert!(disk.actions.is_empty());
+    assert_eq!(verify_inventory(&mut disk, 8, FILES, FILES).state, prior);
+}
+
 fn run_patch(claims: usize) {
     let image = initial_image();
     let mut disk = ScaleDisk {

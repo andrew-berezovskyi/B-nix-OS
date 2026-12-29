@@ -16,7 +16,7 @@ use crate::{
     root_checksum,
     space::Extent,
     volume::{self, Root},
-    volume_read::OpenFile,
+    volume_read::{self, OpenFile},
 };
 
 pub struct Request<'a> {
@@ -49,7 +49,8 @@ pub struct Scratch<'a> {
     pub payload: &'a mut [u8],
 }
 
-/// A bounded source supplies only the new range, relative to offset zero.
+/// Streaming range and target identity. During canonical path preflight,
+/// `name` contains the complete path relative to the volume root.
 #[derive(Clone, Copy)]
 pub struct StreamRequest<'a> {
     pub volume: [u8; 16],
@@ -756,6 +757,64 @@ impl Publication<'_> {
             bytes: self.count,
             length: self.length,
         })
+    }
+}
+
+/// Preserve path-resolution failures separately from fixed-range planning.
+#[derive(Debug, Eq, PartialEq)]
+pub enum PreflightError<E> {
+    Lookup(volume_read::Error<E>),
+    Plan(Error<E>),
+}
+
+/// Preview the ordinary fixed-range placement on an exclusive stable snapshot.
+/// `request.name` is a canonical relative path. The resolver checks the supplied
+/// credentials for write access and preparation rechecks the exact target.
+/// The caller must supply every external pin, just as for the real operation.
+///
+/// This accepts a read-only device and never stages data or publishes a root.
+/// A successful empty request returns `None`. For a placement the sector scratch
+/// also contains the prospective root, new index page and second stage sector
+/// (inode). These bytes are transient; the result conveys no reservation or
+/// handle. An actual writer must independently authorize and prepare again.
+pub fn preflight_range_path<D: BlockDevice>(
+    device: &mut D,
+    request: StreamRequest<'_>,
+    path: volume_read::PathScratch<'_>,
+    limits: volume_read::Limits,
+    pinned: &[Extent],
+    scratch: StreamScratch<'_>,
+    inventory_budget: u32,
+) -> Result<Option<Placement>, PreflightError<D::Error>> {
+    let (planner, sectors) = scratch.split();
+    let handle = volume_read::Reader::open(device, request.volume, sectors.root)
+        .and_then(|mut reader| {
+            reader.open_path_access(
+                request.name,
+                request.credentials,
+                file::Access::WriteOnly,
+                path,
+                limits,
+            )
+        })
+        .map_err(PreflightError::Lookup)?;
+    let target = WriteTarget {
+        request,
+        authorized: Some(&handle),
+    };
+    match prepare(
+        device,
+        target,
+        pinned,
+        planner,
+        sectors,
+        inventory_budget,
+        WriteMode::FixedRange,
+    )
+    .map_err(PreflightError::Plan)?
+    {
+        Preparation::Ready(prepared) => Ok(Some(prepared.plan.placement())),
+        Preparation::Unchanged(_) => Ok(None),
     }
 }
 
