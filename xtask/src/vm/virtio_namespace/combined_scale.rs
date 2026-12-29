@@ -1,5 +1,10 @@
 //! Independent ordinary-media wire oracle for a large report and multipage namespace.
 
+// Exercise the same checked parser as native inventory. Only this disposable
+// host test sees the combined predicate or the tag. Guest scope stays separate.
+#[path = "../../../../kernel/src/drivers/pci_storage_native/shape/layout.rs"]
+mod layout;
+
 use super::*;
 use bnix_gpt::block::{self, BlockDevice, Copies};
 use bnix_rootfs::{
@@ -10,6 +15,7 @@ use bnix_rootfs::{
     volume::{self, RootDirectory},
     volume_read::{Limits, PathScratch, Reader},
 };
+use layout::contract::{self, Tree};
 use std::num::NonZeroU32;
 use std::{
     fs::{self, File, OpenOptions},
@@ -300,7 +306,7 @@ struct ExpectedTree {
     files: usize,
     claims: usize,
 }
-fn verify_pair(path: &Path, current: ExpectedTree, peer: ExpectedTree) {
+fn verify_pair(path: &Path, current: ExpectedTree, peer: ExpectedTree) -> contract::Scratch {
     let mut disk = open_media(path, false);
     let state = recover(&mut disk, &mut [0; WIDTH]).unwrap();
     let previous = state.other.unwrap();
@@ -324,25 +330,28 @@ fn verify_pair(path: &Path, current: ExpectedTree, peer: ExpectedTree) {
         (state.checkpoint.volume, previous.volume),
         (guid(TAG, 3), guid(TAG, 3))
     );
-    for (selected, peer, file_count, claim_count) in [
+    let resources = contract::resources(current.generation);
+    let [active, retained] = [
         (state.checkpoint, previous, current.files, current.claims),
         (previous, state.checkpoint, peer.files, peer.claims),
-    ] {
-        let mut nodes = vec![inventory::Node::default(); FILES + 1];
-        let mut extents = vec![EMPTY; 1026];
+    ]
+    .map(|(selected, other, file_count, claim_count)| {
+        let mut nodes = vec![inventory::Node::default(); resources.planner.nodes];
+        let mut extents = vec![EMPTY; resources.planner.claims];
+        let mut sector = [0; WIDTH];
         let summary = inventory::scan(
             &mut disk,
             selected,
-            Some(peer),
+            Some(other),
             inventory::Scratch {
                 nodes: &mut nodes,
                 jobs: &mut [inventory::DirectoryJob::default(); 1],
                 claims: &mut extents,
-                root: &mut [0; WIDTH],
+                root: &mut sector,
                 leaf: &mut [0; WIDTH],
                 inode: &mut [0; WIDTH],
             },
-            87,
+            resources.scan,
         )
         .unwrap();
         let expected_index_pages = 35 + u64::from(selected.generation.get() >= 10);
@@ -362,35 +371,84 @@ fn verify_pair(path: &Path, current: ExpectedTree, peer: ExpectedTree) {
                 claim_count
             )
         );
-    }
+        // scan leaves its validated root sector intact and emits a sorted
+        // used prefix. The other checkpoint retains a separate claims bank.
+        assert!(summary.extent_count <= extents.len());
+        extents.truncate(summary.extent_count);
+        Tree {
+            point: selected,
+            sector,
+            summary,
+            claims: extents,
+        }
+    });
+    contract::check_pair(disk.geometry(), state.slot, &active, &retained, &resources)
+        .expect("combined recovered inventory contract");
+    resources
 }
-fn logical_crc(path: &Path, patched: bool, created: bool) -> u32 {
+fn logical_crc(path: &Path, scratch: &contract::Scratch, patched: bool, created: bool) -> u32 {
     let mut disk = open_media(path, false);
     let mut root = [0; WIDTH];
     let mut reader = Reader::open(&mut disk, guid(TAG, 3), &mut root).unwrap();
-    let mut index = vec![None; FILES + 1];
+    // Match the native read-only owner's fallible index reservation. Bind the
+    // slice to the validated record count even if the allocator rounds up.
+    let mut index = Vec::new();
+    index.try_reserve_exact(scratch.lookup).unwrap();
+    index.resize(scratch.lookup, None);
+    let allocation = (index.as_ptr(), index.capacity());
     let mut extents = [EMPTY; 8];
     let mut sector = [0; WIDTH];
     let mut inode = [0; WIDTH];
     let transfer = NonZeroU32::new(32).unwrap();
-    let limits = Limits {
-        directory_blocks: NonZeroU32::new(51).unwrap(),
-        index_blocks: NonZeroU32::new(36).unwrap(),
+    let limits = || Limits {
+        directory_blocks: scratch.path.directory_blocks,
+        index_blocks: scratch.path.index_blocks,
         data_transfer: transfer,
     };
-    let handle = reader
-        .open_path(
+    // Lookup loads the complete ordered index, including empty files. An
+    // undersized slice must fail even though the report is record zero.
+    let mut open_report = |index: &mut [Option<inode_index::Entry>], budget| {
+        reader.open_path(
             "report",
             OWNER,
             PathScratch {
                 extents: &mut extents,
-                index: &mut index,
+                index,
                 sector: &mut sector,
                 inode: &mut inode,
             },
-            limits,
+            budget,
         )
-        .unwrap();
+    };
+    assert!(matches!(
+        open_report(&mut index[..scratch.lookup - 1], limits()),
+        Err(bnix_rootfs::volume_read::Error::ScratchSize)
+    ));
+    let mut short_directory = limits();
+    short_directory.directory_blocks =
+        NonZeroU32::new(short_directory.directory_blocks.get() - 1).unwrap();
+    let mut short_index = limits();
+    short_index.index_blocks = NonZeroU32::new(short_index.index_blocks.get() - 1).unwrap();
+    for short in [short_directory, short_index] {
+        assert!(matches!(
+            open_report(&mut index, short),
+            Err(bnix_rootfs::volume_read::Error::Budget)
+        ));
+    }
+    let handle = open_report(&mut index, limits()).unwrap();
+    assert_eq!(
+        (handle.inode_id(), handle.len_bytes()),
+        (id(2), LENGTH as u64)
+    );
+    assert!(index.iter().all(Option::is_some));
+    println!(
+        "lookup records={} capacity={} bytes={} directory={} index={} short=ScratchSize",
+        index.len(),
+        index.capacity(),
+        core::mem::size_of_val(index.as_slice()),
+        scratch.path.directory_blocks,
+        scratch.path.index_blocks,
+    );
     let mut crc = u32::MAX;
     let mut buffer = [0; 16 * 1024];
     for offset in (0..LENGTH).step_by(buffer.len()) {
@@ -442,11 +500,7 @@ fn logical_crc(path: &Path, patched: bool, created: bool) -> u32 {
                 sector: &mut sector,
                 inode: &mut inode,
             },
-            Limits {
-                directory_blocks: NonZeroU32::new(51).unwrap(),
-                index_blocks: NonZeroU32::new(36).unwrap(),
-                data_transfer: transfer,
-            },
+            limits(),
         );
         if name == "zzzz" && !created {
             assert!(matches!(
@@ -469,6 +523,7 @@ fn logical_crc(path: &Path, patched: bool, created: bool) -> u32 {
             assert_eq!(byte, [0xa5]);
         }
     }
+    assert_eq!((index.as_ptr(), index.capacity()), allocation);
     !crc
 }
 fn full_compare(path: &Path, expected: &[u8]) -> String {
@@ -654,7 +709,7 @@ fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
     file.write_all(&image).unwrap();
     file.sync_all().unwrap();
     verify_gpt(&path);
-    verify_pair(
+    let scratch = verify_pair(
         &path,
         ExpectedTree {
             generation: 8,
@@ -669,7 +724,7 @@ fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
             claims: 1021,
         },
     );
-    assert_eq!(logical_crc(&path, false, false), INITIAL_CRC);
+    assert_eq!(logical_crc(&path, &scratch, false, false), INITIAL_CRC);
     let initial = full_compare(&path, &image);
     assert_eq!(initial, INITIAL_SHA256);
     publish_expected(
@@ -680,7 +735,7 @@ fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
         0,
         expected_patch,
     );
-    verify_pair(
+    let scratch = verify_pair(
         &path,
         ExpectedTree {
             generation: 9,
@@ -695,7 +750,7 @@ fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
             claims: 1021,
         },
     );
-    assert_eq!(logical_crc(&path, true, false), PUBLISHED_CRC);
+    assert_eq!(logical_crc(&path, &scratch, true, false), PUBLISHED_CRC);
     let patched = full_compare(&path, &image);
     assert_eq!(patched, PATCHED_SHA256);
     publish_expected(
@@ -706,7 +761,7 @@ fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
         1,
         expected_create,
     );
-    verify_pair(
+    let scratch = verify_pair(
         &path,
         ExpectedTree {
             generation: 10,
@@ -721,7 +776,7 @@ fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
             claims: 1023,
         },
     );
-    assert_eq!(logical_crc(&path, true, true), PUBLISHED_CRC);
+    assert_eq!(logical_crc(&path, &scratch, true, true), PUBLISHED_CRC);
     let created = full_compare(&path, &image);
     assert_eq!(created, CREATED_SHA256);
     verify_scale_fallback(&path, &mut file, &mut image);

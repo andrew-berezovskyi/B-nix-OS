@@ -12,25 +12,11 @@
 //! ```
 
 use super::*;
+use bnix_gpt::Geometry;
+use bnix_rootfs::{Checkpoint, inventory, root_checksum, space::Extent, volume};
 use core::num::NonZeroU64;
 
-const WIDTH: usize = 512;
-const OWNER: volume::RootDirectory = volume::RootDirectory {
-    inode: NonZeroU64::MIN,
-    uid: 1001,
-    gid: 2002,
-    mode: 0o750,
-};
-const VOLUME: [u8; 16] = [
-    3, 0, 0x43, 0xb4, 0x69, 0x6e, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1,
-];
-
-fn geometry() -> Geometry {
-    Geometry::new(WIDTH as u32, 131_072).unwrap()
-}
-fn extent(start: u64, end: u64) -> Extent {
-    Extent { start, end }
-}
+use super::layout::contract::{OWNER, VOLUME, WIDTH, extent, geometry};
 fn checkpoint(root_lba: u64, generation: u64, sector: &[u8]) -> Checkpoint {
     Checkpoint {
         volume: VOLUME,
