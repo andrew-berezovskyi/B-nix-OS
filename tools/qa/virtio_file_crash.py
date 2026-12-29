@@ -8,6 +8,7 @@ capture, exact failure/recovery markers, and before/after matrix.
 
 import argparse
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -273,6 +274,27 @@ def check_unlink_order(events, boundary, ordinal):
     require(seen == expected, "unexpected unlink mutation order, durability or acknowledgment")
 
 
+def check_flush_completion(serial, failure):
+    """An injected disconnect must reach the guest as a completed I/O error."""
+    lines = serial.splitlines()
+    records = [line for line in lines if line.startswith("BNIX_VIRTIO_FLUSH_TIMING")]
+    require(records and not any(line.startswith("BNIX_VIRTIO_POST_TIMEOUT") for line in lines),
+            "missing FLUSH completion or unexpected post-timeout sample")
+    require(all(" result=Complete " in line for line in records[:-1]),
+            "a previous FLUSH did not complete normally")
+    terminal = records[-1]
+    match = re.fullmatch(
+        r"BNIX_VIRTIO_FLUSH_TIMING begin_tsc=(\d+) end_tsc=Some\((\d+)\) polls=(\d+) "
+        r"used_start=(\d+) used_last=Some\((\d+)\) status=Some\(1\) result=RequestError "
+        r"deadline_tsc=Some\((\d+)\) timeout=None deadline_resampled=[01]", terminal)
+    require(match is not None, "FLUSH lacks the exact completed error status")
+    start, end, polls, used, last, deadline = map(int, match.groups())
+    require(start <= end < 1 << 64 and start < deadline < 1 << 64 and polls > 0
+            and used < 65536 and last == (used + 1) % 65536,
+            "invalid FLUSH clock or completion cursor")
+    require(lines.index(terminal) < lines.index(failure), "FLUSH receipt follows the error")
+
+
 def check_cut(result, boundary, ordinal, profile="replacement"):
     qemu_exit, nbd_exit, events, serial, durable = result
     require(qemu_exit == 35 and nbd_exit == 0, f"unexpected cut result QEMU={qemu_exit} NBD={nbd_exit}")
@@ -280,9 +302,12 @@ def check_cut(result, boundary, ordinal, profile="replacement"):
     failure = exact_failure(ordinal, profile)
     require(prefix not in serial and failure in serial.splitlines(),
             f"missing exact failure: {failure}")
+    family = "File replacement " if profile == "replacement" else "Namespace edit:"
+    errors = [line for line in serial.splitlines() if line.startswith(family)]
+    require(errors == [failure], "expected exactly one file operation error")
+    if operations(profile)[ordinal - 1] is None:
+        check_flush_completion(serial, failure)
     if profile == "unlink":
-        errors = [line for line in serial.splitlines() if line.startswith("Namespace edit:")]
-        require(errors == [failure], "expected exactly one unlink error")
         check_unlink_order(events, boundary, ordinal)
     requests = [(item["operation"], item["offset"], item["length"])
                 for item in events if item["event"] == "request"]

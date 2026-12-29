@@ -258,7 +258,8 @@ jobs:
 
   ordinary-storage:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Allow runner provisioning in addition to the unchanged guest budgets.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Install host tools

@@ -20,6 +20,9 @@ PRIOR = (HEADER + "slot=1 generation=12 root_lba=8 previous_generation=7 previou
 PUBLISHED = (HEADER + "slot=0 generation=13 root_lba=16 previous_generation=12 previous_root=8 "
              "outcome=unlinked " + TRAILER)
 REQUESTS = (78, 79, 80, None, 64, None)
+RECEIPT = ("BNIX_VIRTIO_FLUSH_TIMING begin_tsc=10 end_tsc=Some(15) polls=30 "
+           "used_start=93 used_last=Some(94) status=Some(1) result=RequestError "
+           "deadline_tsc=Some(20) timeout=None deadline_resampled=0\n")
 ERRORS = (
     "Namespace edit: UncertainWrite { lba: 14, error: Request(Io) }",
     "Namespace edit: UncertainWrite { lba: 15, error: Request(Io) }",
@@ -104,7 +107,8 @@ class UnlinkTests(unittest.TestCase):
             for ordinal, error in enumerate(ERRORS, 1):
                 with self.subTest(boundary=boundary, ordinal=ordinal):
                     log = events(boundary, ordinal)
-                    result = (35, 0, log, error + "\n", "durable")
+                    receipt = RECEIPT if REQUESTS[ordinal - 1] is None else ""
+                    result = (35, 0, log, receipt + error + "\n", "durable")
                     self.assertEqual(oracle.check_cut(result, boundary, ordinal, "unlink"), "durable")
                     expected = []
                     if ordinal > 4 or (ordinal == 4 and boundary == "after"):
@@ -132,13 +136,13 @@ class UnlinkTests(unittest.TestCase):
         self.assertEqual(total, {"old": 7, "staged": 4, "published": 1})
 
     def test_cut_fails_closed_on_wrong_phase_deadline_ack_or_mutation(self):
-        def check(log, serial=ERRORS[3], status=35):
+        def check(log, serial=RECEIPT + ERRORS[3], status=35):
             return oracle.check_cut((status, 0, log, serial, "durable"), "after", 4, "unlink")
 
         for serial in [ERRORS[2], ERRORS[3].replace("Request(Io)", "Timeout"),
                        ERRORS[3] + "\n" + ERRORS[3], ERRORS[3] + "\n" + PUBLISHED]:
             with self.assertRaises(ValueError):
-                check(events("after", 4), serial)
+                check(events("after", 4), RECEIPT + serial)
         with self.assertRaises(ValueError):
             check(events("after", 4), status=33)
         for index, field, value in [(0, "offset", 79 * SECTOR), (1, "durable", True),
@@ -152,6 +156,20 @@ class UnlinkTests(unittest.TestCase):
         self.assertFalse(oracle.reopen_marker(PRIOR + "1 " + TRAILER, [], "unlink"))
         self.assertFalse(oracle.reopen_marker(PUBLISHED, [78, 79, 80], "unlink"))
         self.assertFalse(oracle.reopen_marker(PUBLISHED, [64], "unlink"))
+
+    def test_disconnect_requires_status_and_exactly_one_consumed_descriptor(self):
+        def check(row):
+            oracle.check_flush_completion(row, ERRORS[3])
+
+        check(RECEIPT.replace("=93", "=65535").replace("(94)", "(0)") + ERRORS[3])
+        for row in ["", RECEIPT * 2, RECEIPT.replace("(94)", "(93)"),
+                    RECEIPT.replace("(94)", "(95)"), RECEIPT.replace("Some(1)", "None"),
+                    RECEIPT.replace("RequestError", "Timeout"), RECEIPT.replace("polls=30", "polls=0"),
+                    RECEIPT + "BNIX_VIRTIO_POST_TIMEOUT\n"]:
+            with self.assertRaises(ValueError):
+                check(row + ERRORS[3])
+        with self.assertRaises(ValueError):
+            check(ERRORS[3] + "\n" + RECEIPT)
 
     def test_durable_backend_every_unlink_prefix_and_readonly_reconnect(self):
         """Drive the existing regular-file server directly. No guest verdict is inferred."""
