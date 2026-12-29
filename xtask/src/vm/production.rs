@@ -29,6 +29,7 @@ pub(crate) use native_yield::native_yield;
 
 const BLOCKED: &str = "BNIX_BOOT_SESSION_READY console=blocked";
 const INIT_STARTED: &str = "init: native userspace started";
+const ARCHIVE_READY: &str = "BNIX_INITRAMFS_READY path=/sbin/init mapping=ro-nx";
 const IPC_DELIVERED: &str = "BNIX_BOOT_IPC delivered=1 bytes=13";
 const IPC_READY: &str = "shell: init channel ready";
 const ECHO: &str = "tty-ok";
@@ -3051,6 +3052,12 @@ fn boot_case_with_budget(
 }
 
 fn terminal_boot(log: &str, allow_user_fault: bool) -> Result {
+    let mut archive = log
+        .lines()
+        .filter(|line| line.contains("BNIX_INITRAMFS_READY"));
+    if archive.next() != Some(ARCHIVE_READY) || archive.next().is_some() {
+        return Err("missing or conflicting read-only init archive evidence".into());
+    }
     if !log.ends_with('\n')
         || log.lines().next_back() != Some(READY)
         || log.lines().filter(|line| *line == READY).count() != 1
@@ -3145,7 +3152,7 @@ fn sdk_verdict(log: &str, expect_smap: bool, example: SdkExample) -> Result {
         return Err("missing SMEP and SMAP on the max CPU".into());
     }
     for marker in [
-        "BNIX_INITRAMFS_READY path=/sbin/init mapping=ro-nx",
+        ARCHIVE_READY,
         example.marker(),
         "BNIX_BOOT_LIFECYCLE spawned=0 reaped=0",
         "BNIX_INIT_READY abi=1 exit=0 frames=restored",
@@ -3317,15 +3324,18 @@ mod tests {
 
     #[test]
     fn final_serial_rejects_late_diagnostics_and_partial_or_duplicate_readiness() {
-        let boot = format!("init\r\n{READY}\r\n");
+        let boot = format!("{ARCHIVE_READY}\r\ninit\r\n{READY}\r\n");
         terminal_boot(&boot, false).unwrap();
+        assert!(terminal_boot(&format!("{READY}\n"), false).is_err());
+        assert!(terminal_boot(&format!("{ARCHIVE_READY}\n{boot}"), false).is_err());
+        assert!(terminal_boot(&boot.replace("ro-nx", "rw-nx"), false).is_err());
         for suffix in ["BNIX_PANIC", "BNIX_AP_REPEAT_WAKE_FAILURE\n", READY, "\n"] {
             assert!(terminal_boot(&format!("{boot}{suffix}"), false).is_err());
         }
         assert!(terminal_boot(&format!("{boot}{READY}\n"), true).is_err());
         assert!(terminal_boot(&format!("BNIX_PANIC\n{boot}"), true).is_err());
         assert!(terminal_boot(&format!("BNIX_EXCEPTION vector=14\n{boot}"), true).is_err());
-        assert!(terminal_boot(READY, false).is_err());
+        assert!(terminal_boot(boot.trim_end(), false).is_err());
     }
 
     #[test]
