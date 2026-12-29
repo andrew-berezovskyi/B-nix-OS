@@ -1,5 +1,13 @@
 # Build and test
 
+## Streaming failure evidence
+
+Use `BNIX_STORAGE_QEMU_TRACE=1 cargo xtask test --suite virtio-streaming-write` on a Linux filesystem. The streaming CI job preserves each phase's event selection, QEMU trace, serial output and the disposable raw disk under `target/bnix/virtio-streaming-write/`. A separate always-run step hashes the media even when the guest fails. A hash alone does not establish successful publication.
+
+Retain the first failure before another experiment. Distinguish a 120-second host stop from a guest FLUSH deadline using the serial output. Trace recording itself generates heavy I/O. Windows-mounted paths under WSL can distort timing. Compare matched runs with identical binaries, device options and budgets. A queue flush event publishes used descriptors and does not prove storage durability. A truncated trace can omit a completion even when bytes are present on disk. Require the original commit and fresh reopen checks.
+
+## Host setup
+
 Use Linux or Ubuntu 24.04 under WSL2. Run the Linux commands from the repository root. Install Rustup from its official distribution and prepare the host packages.
 
 ```bash
