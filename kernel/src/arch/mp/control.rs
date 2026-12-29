@@ -306,16 +306,16 @@ impl Queue {
         self.change(owner, generation, Self::WAKE_ISSUED, Self::WAKE_DONE)
     }
 
+    #[cfg(test)]
     pub(super) fn wake_done(&self, owner: usize, generation: u64) -> bool {
         self.matches(owner, generation, Self::WAKE_DONE)
     }
 }
 
 /// A successful directed grant carries one conditional kernel-only successor.
-/// A sender readback and a guarded receiver may finish in either order. Neither
-/// one may retire work alone. Exposed to the linked harness first, before
-/// connecting the two local owners in the ordinary boot path.
-#[cfg(test)]
+/// Sender readback and a guarded receiver can finish in either order. Neither
+/// side may retire work alone.
+#[cfg(any(not(feature = "vm-test"), test))]
 impl Queue {
     const IDLE_PREP: u64 = 20;
     const IDLE_READY: u64 = 21;
@@ -351,6 +351,12 @@ impl Queue {
 
     pub(super) fn idle_ready(&self, owner: usize, generation: u64) -> bool {
         self.matches(owner, generation, Self::IDLE_READY)
+    }
+
+    pub(super) fn owns_idle(&self, owner: usize, generation: u64) -> bool {
+        self.matches(owner, generation, Self::IDLE_PREP)
+            || self.idle_ready(owner, generation)
+            || self.idle_command_live(owner, generation)
     }
 
     pub(super) fn begin_idle_send(&self, owner: usize, generation: u64) -> bool {
@@ -810,6 +816,8 @@ mod tests {
             assert!(!q.claim_idle(owner, generation));
         }
         assert!(q.claim_idle(1, 6));
+        assert!(q.owns_idle(1, 6));
+        assert!(!q.owns_idle(2, 6));
         assert!(!q.claim_idle(1, 6));
         assert!(q.observed_wake_done(1, 5));
         assert!(!q.observed_wake_done(0, 5));
@@ -860,6 +868,7 @@ mod tests {
                 assert!(q.idle_sent(1, 6));
             }
             assert!(q.idle_joined(1, 6));
+            assert!(!q.owns_idle(1, 6));
             assert!(q.observed_wake_done(1, 5));
             assert!(!q.expire_idle(1, 6));
             assert!(!q.claim_idle(1, 7));
@@ -890,6 +899,7 @@ mod tests {
             );
             assert!(q.observed_wake_done(1, 5));
             assert!(q.idle_failed(1, 6));
+            assert!(!q.owns_idle(1, 6));
             assert!(!q.expire_idle(1, 6));
             assert!(!q.begin_idle_send(1, 6));
             assert!(!q.idle_sent(1, 6));

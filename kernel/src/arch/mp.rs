@@ -57,6 +57,8 @@ pub(super) const PARKED_HANDOFF: u64 = TIMER_CONTROL + 1;
 #[cfg(not(feature = "vm-test"))]
 pub(super) const DIRECTED_WAKE: u64 = PARKED_HANDOFF + 1;
 #[cfg(not(feature = "vm-test"))]
+pub(super) const IDLE_WAKE: u64 = DIRECTED_WAKE + 1;
+#[cfg(not(feature = "vm-test"))]
 const TIMER_WAIT: usize = 250_000_000;
 #[cfg(not(feature = "vm-test"))]
 const RESOLVE_AVAILABLE: u32 = 1;
@@ -346,8 +348,12 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
                 Gate::interrupt(super::local_apic_timer::bnix_ap_boot_timer_gate, 0, 0);
             // The same bounded CPL0 frame handler requires the exact armed
             // vector alone in ISR. No gate can change after AP release.
-            (*timer)[super::local_apic_timer::WAKE_VECTOR as usize] =
-                Gate::interrupt(super::local_apic_timer::bnix_ap_boot_timer_gate, 0, 0);
+            (*timer)[local_apic_timer::WAKE_VECTOR as usize] =
+                Gate::interrupt(local_apic_timer::bnix_ap_boot_wake_gate, 0, 0);
+            (*timer)[local_apic_timer::REPEAT_VECTOR as usize] =
+                Gate::interrupt(local_apic_timer::bnix_ap_boot_repeat_gate, 0, 0);
+            (*timer)[local_apic_timer::WATCHDOG_VECTOR as usize] =
+                Gate::interrupt(local_apic_timer::bnix_ap_boot_watchdog_gate, 0, 0);
             (*timer)[super::local_apic_timer::SPURIOUS as usize] =
                 Gate::interrupt(super::local_apic_timer::bnix_ap_boot_timer_spurious, 0, 0);
         }
@@ -656,6 +662,10 @@ pub(super) fn timer_control_owned(slot: usize, lapic: u32, generation: u64) -> b
                 directed_destination(NATIVE_BSP.load(Ordering::Acquire), slot)
                     && CONTROL[slot].wake_owner(slot, generation)
             }
+            IDLE_WAKE => {
+                directed_destination(NATIVE_BSP.load(Ordering::Acquire), slot)
+                    && CONTROL[slot].owns_idle(slot, generation)
+            }
             _ => false,
         }
 }
@@ -679,18 +689,37 @@ fn bounded_wait(ready: impl Fn() -> bool) -> bool {
 }
 
 #[cfg(not(feature = "vm-test"))]
-pub(super) fn claim_directed_send(slot: usize) -> bool {
+pub(super) fn claim_directed_send(slot: usize, pulse: Pulse) -> bool {
     let Some(owner) = native_bsp_slot() else {
         return false;
     };
     paging::interrupts_disabled()
         && directed_destination(owner.index(), slot)
-        && CONTROL[slot].begin_send(slot, DIRECTED_WAKE)
+        && match pulse {
+            Pulse::Wake => CONTROL[slot].begin_send(slot, DIRECTED_WAKE),
+            Pulse::Repeat => CONTROL[slot].begin_idle_send(slot, IDLE_WAKE),
+            _ => false,
+        }
 }
 
 #[cfg(not(feature = "vm-test"))]
 pub(super) fn directed_send_observed(slot: usize) -> bool {
     CONTROL[slot].sent(slot, DIRECTED_WAKE)
+}
+
+/// Release the exact armed listener. From this point the AP does not poll
+/// the BSP's command state: either the physical IPI or the local deadline
+/// will resume the supervisor at its registered CLI.
+#[cfg(not(feature = "vm-test"))]
+pub(super) fn arm_idle_receiver(slot: usize, lapic: u32) -> bool {
+    paging::interrupts_disabled()
+        && timer_control_owned(slot, lapic, IDLE_WAKE)
+        && CONTROL[slot].arm_idle(slot, IDLE_WAKE)
+}
+
+#[cfg(not(feature = "vm-test"))]
+pub(super) fn idle_send_authorized(slot: usize) -> bool {
+    CONTROL[slot].idle_command_live(slot, IDLE_WAKE)
 }
 
 /// Only the verified target reaches this point, after masking every local
@@ -727,12 +756,12 @@ fn wake_after_handoff(boot: &Boot, slot: usize) -> Result<(), &'static str> {
     {
         return Err("directed wake target not armed after parked handoff");
     }
-    local_apic_timer::send(boot, slot)?;
+    local_apic_timer::send(boot, slot, Pulse::Wake)?;
     if !queue.issued(slot, DIRECTED_WAKE)
         || !bounded_wait(|| {
-            queue.wake_done(slot, DIRECTED_WAKE) || queue.expired(slot, DIRECTED_WAKE)
+            queue.observed_wake_done(slot, DIRECTED_WAKE) || queue.expired(slot, DIRECTED_WAKE)
         })
-        || !queue.wake_done(slot, DIRECTED_WAKE)
+        || !queue.observed_wake_done(slot, DIRECTED_WAKE)
         || !paging::interrupts_disabled()
     {
         return Err("directed wake did not retire on its registered CPU");
@@ -741,13 +770,45 @@ fn wake_after_handoff(boot: &Boot, slot: usize) -> Result<(), &'static str> {
     if (deliveries, eois) != (1, 1) {
         return Err("directed wake lacks the exact frame and EOI");
     }
+    // UART output must not consume the receiver's local deadline. Even a
+    // failed successor leaves the exact earlier generation independently true.
+    let successor = repeat_after_wake(boot, slot);
     let cpus = boot.cpus().len();
     let aps = cpus - 1;
     let id = boot.cpus()[slot];
     super::serial::line(format_args!(
         "BNIX_AP_DIRECTED_WAKE_OK cpus={cpus} aps={aps} generation=5 target_slot={slot} target_lapic={id} deliveries={deliveries} eois={eois} frames=guarded lvt=masked if=masked routes=unchanged user_owners=1"
     ));
+    let (deliveries, eois) = successor?;
+    super::serial::line(format_args!(
+        "BNIX_AP_REPEAT_WAKE_OK cpus={cpus} aps={aps} generation=6 target_slot={slot} target_lapic={id} deliveries={deliveries} eois={eois} frames=guarded idle=sti-hlt-cli watchdog=masked if=masked joined=1 routes=unchanged user_owners=1"
+    ));
     Ok(())
+}
+
+#[cfg(not(feature = "vm-test"))]
+fn repeat_after_wake(boot: &Boot, slot: usize) -> Result<(usize, usize), &'static str> {
+    let queue = &CONTROL[slot];
+    if !bounded_wait(|| queue.idle_ready(slot, IDLE_WAKE) || queue.idle_failed(slot, IDLE_WAKE))
+        || !queue.idle_ready(slot, IDLE_WAKE)
+    {
+        return Err("post-wake CPU did not arm a bounded supervisor sleep");
+    }
+    local_apic_timer::send(boot, slot, Pulse::Repeat)?;
+    if !queue.idle_sent(slot, IDLE_WAKE)
+        || !bounded_wait(|| {
+            queue.idle_joined(slot, IDLE_WAKE) || queue.idle_failed(slot, IDLE_WAKE)
+        })
+        || !queue.idle_joined(slot, IDLE_WAKE)
+        || !paging::interrupts_disabled()
+    {
+        return Err("post-wake sender and receiver did not join");
+    }
+    let evidence = local_apic_timer::counts(slot, Pulse::Repeat);
+    if evidence != (1, 1) {
+        return Err("post-wake directed receipt incomplete");
+    }
+    Ok(evidence)
 }
 
 #[cfg(not(feature = "vm-test"))]
@@ -774,11 +835,14 @@ pub(crate) fn scheduler_routes() -> Option<KernelRoutes<MAX_CPUS>> {
             && TIMER_OUTCOME[slot].load(Ordering::Acquire) == TIMER_DELIVERED
             && local_apic_timer::counts(slot, Pulse::Rearm) == (1, 1)
             && if directed_destination(bsp, slot) {
-                CONTROL[slot].wake_done(slot, DIRECTED_WAKE)
+                CONTROL[slot].observed_wake_done(slot, DIRECTED_WAKE)
+                    && CONTROL[slot].idle_joined(slot, IDLE_WAKE)
                     && local_apic_timer::counts(slot, Pulse::Wake) == (1, 1)
+                    && local_apic_timer::counts(slot, Pulse::Repeat) == (1, 1)
             } else {
                 CONTROL[slot].acknowledged(slot, PARKED_HANDOFF)
                     && local_apic_timer::counts(slot, Pulse::Wake) == (0, 0)
+                    && local_apic_timer::counts(slot, Pulse::Repeat) == (0, 0)
             }
     })
 }
@@ -1010,6 +1074,29 @@ fn run_timer_control(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64) {
         || !parked()
         || !queue.finish_wake(slot, DIRECTED_WAKE)
     {
+        super::halt();
+    }
+    if !parked()
+        || !local_apic_timer::run(slot, lapic, root, top, bytes, Pulse::Wake)
+        || !parked()
+        || !queue.finish_wake(slot, DIRECTED_WAKE)
+        || !queue.claim_idle(slot, IDLE_WAKE)
+    {
+        super::halt();
+    }
+    // The exact successful predecessor supplies one local successor with
+    // the same guarded supervisor stack. No AP grant poll precedes its HLT.
+    let arrived = parked() && local_apic_timer::run(slot, lapic, root, top, bytes, Pulse::Repeat);
+    if !parked() {
+        super::halt();
+    }
+    if !arrived {
+        // After the send claim this is an unconfirmed command, not a promise
+        // of non-delivery. Neither failure phase may produce an owner route.
+        queue.expire_idle(slot, IDLE_WAKE);
+        return;
+    }
+    if !queue.idle_reparked(slot, IDLE_WAKE) {
         super::halt();
     }
 }

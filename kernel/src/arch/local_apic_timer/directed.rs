@@ -1,8 +1,8 @@
-//! One BSP-directed, physical, fixed-delivery command to the preselected
+//! One BSP-directed physical fixed-delivery command per grant to the selected
 //! supervisor receiver. The only writable BSP registers are local SVR and
 //! the two ICR halves. This module cannot program an external interrupt route.
 
-use super::{Controller, ID, POLLS, SOFTWARE_ENABLE, SVR, WAKE_VECTOR, local_apic, mp, paging};
+use super::{Controller, ID, POLLS, Pulse, SOFTWARE_ENABLE, SVR, local_apic, mp, paging};
 use crate::boot::mp::Boot;
 
 const ICR_LOW: usize = 0x300;
@@ -20,7 +20,7 @@ impl Controller {
         })
     }
 
-    fn fixed_delivery(&self, id: u32) -> bool {
+    fn fixed_delivery(&self, id: u32, pulse: Pulse) -> bool {
         if !self.wait_command_idle() {
             return false;
         }
@@ -45,7 +45,7 @@ impl Controller {
             self.write(ICR_HIGH, high);
             let addressed = self.read(ICR_HIGH) >> 24 == id;
             if addressed {
-                self.write(ICR_LOW, u32::from(WAKE_VECTOR));
+                self.write(ICR_LOW, u32::from(pulse.vector()));
             }
             // Do not alter a pending destination or replay the old low word.
             // The software-enable restoration below runs even on timeout.
@@ -66,8 +66,13 @@ impl Controller {
 
 /// A completed send only allows the recipient to inspect its own pending
 /// vector. The BSP must separately observe a validated frame, EOI and park.
-pub(in crate::arch) fn send(boot: &Boot, slot: usize) -> Result<(), &'static str> {
+pub(in crate::arch) fn send(boot: &Boot, slot: usize, pulse: Pulse) -> Result<(), &'static str> {
     let observation = local_apic::observation().ok_or("directed wake lacks live APIC authority")?;
+    let prior = match pulse {
+        Pulse::Wake => Pulse::Rearm,
+        Pulse::Repeat => Pulse::Wake,
+        _ => return Err("only exact directed generations can issue a physical command"),
+    };
     let sender = local_apic::detect(true)?;
     let ids = boot.cpus();
     let bsp = boot.bsp();
@@ -81,7 +86,7 @@ pub(in crate::arch) fn send(boot: &Boot, slot: usize) -> Result<(), &'static str
         || !mp::directed_destination(bsp, slot)
         || target >= u32::from(u8::MAX)
         || target == sender.id()
-        || super::counts(slot, super::Pulse::Rearm) != (1, 1)
+        || super::counts(slot, prior) != (1, 1)
     {
         return Err("directed wake requires the registered BSP and selected secondary");
     }
@@ -89,8 +94,8 @@ pub(in crate::arch) fn send(boot: &Boot, slot: usize) -> Result<(), &'static str
     // CPU-local strong-UC page. Acquire one dedicated send before any write.
     let controller = Controller;
     if controller.read(ID) >> 24 != sender.id()
-        || !mp::claim_directed_send(slot)
-        || !controller.fixed_delivery(target)
+        || !mp::claim_directed_send(slot, pulse)
+        || !controller.fixed_delivery(target, pulse)
     {
         return Err("directed xAPIC command failed");
     }

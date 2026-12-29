@@ -14,8 +14,13 @@ use crate::boot::mp::MAX_CPUS;
 pub(super) use receipt::Pulse;
 use receipt::Receipt;
 
-pub(super) const VECTOR: u8 = 0xf2;
-pub(super) const WAKE_VECTOR: u8 = 0xf3;
+pub(super) const VECTOR: u8 = Pulse::Boot.vector();
+pub(super) const WAKE_VECTOR: u8 = Pulse::Wake.vector();
+pub(super) const WATCHDOG_VECTOR: u8 = 0xf4;
+pub(super) const REPEAT_VECTOR: u8 = Pulse::Repeat.vector();
+// Reuse the already delivered local one-shot count and divisor. This is a
+// deadline source for the single guarded HLT, not a calibrated time unit.
+const ONE_SHOT: u32 = 250_000;
 pub(super) const SPURIOUS: u8 = 0xff;
 const MASKED: u32 = 1 << 16;
 const SOFTWARE_ENABLE: u32 = 1 << 8;
@@ -39,21 +44,34 @@ impl Pulse {
             Self::Boot => mp::TIMER_CONTROL,
             Self::Rearm => mp::PARKED_HANDOFF,
             Self::Wake => mp::DIRECTED_WAKE,
+            Self::Repeat => mp::IDLE_WAKE,
         }
     }
 
-    fn vector(self) -> u8 {
-        match self {
-            Self::Boot | Self::Rearm => VECTOR,
-            Self::Wake => WAKE_VECTOR,
+    fn resume(self) -> u64 {
+        if self == Self::Repeat {
+            addr_of!(bnix_ap_boot_idle_resume).addr() as u64
+        } else {
+            addr_of!(bnix_ap_boot_timer_resume).addr() as u64
         }
     }
 }
 
-global_asm!(include_str!("local_apic_timer.S"));
+global_asm!(
+    include_str!("local_apic_timer.S"),
+    timer = const VECTOR,
+    directed = const WAKE_VECTOR,
+    repeat = const REPEAT_VECTOR,
+    watchdog = const WATCHDOG_VECTOR,
+);
 
 unsafe extern "C" {
     fn bnix_ap_boot_timer_window();
+    fn bnix_ap_boot_idle_window();
+    static bnix_ap_boot_idle_resume: u8;
+    pub(super) fn bnix_ap_boot_wake_gate();
+    pub(super) fn bnix_ap_boot_repeat_gate();
+    pub(super) fn bnix_ap_boot_watchdog_gate();
     pub(super) fn bnix_ap_boot_timer_gate();
     pub(super) fn bnix_ap_boot_timer_spurious();
     static bnix_ap_boot_timer_resume: u8;
@@ -144,6 +162,32 @@ impl Controller {
         let bank = usize::from(vector) / 32;
         let bit = 1_u32 << (vector % 32);
         (0..8).all(|index| self.read(registers + index * 16) == if index == bank { bit } else { 0 })
+    }
+
+    fn one_shot(&self, vector: u8) -> bool {
+        self.write(TIMER, u32::from(vector));
+        self.write(INITIAL, ONE_SHOT);
+        self.read(TIMER) & (MASKED | 0xff | 3 << 17) == u32::from(vector)
+            && self.read(INITIAL) == ONE_SHOT
+    }
+
+    /// Masked callers only. A local one-shot in a distinct IDT gate must
+    /// already be counting before READY can authorize a physical send.
+    fn sleep_once(&self, slot: usize, id: u32) -> bool {
+        if !self.one_shot(WATCHDOG_VECTOR)
+            || !self.no_pending()
+            || !self.no_in_service()
+            || self.read(CURRENT) == 0
+            || !mp::arm_idle_receiver(slot, id)
+        {
+            return false;
+        }
+        // SAFETY: The registered supervisor owns an immutable local IDT,
+        // guarded stack and a live unmasked watchdog. Every other local source
+        // is masked. There is no command or IRR poll between READY and HLT.
+        // STI's shadow spans HLT. Either gate resumes at the sole CLI.
+        unsafe { bnix_ap_boot_idle_window() };
+        paging::interrupts_disabled() && counts(slot, Pulse::Repeat) == (1, 1)
     }
 
     fn mask_timer(&self) -> bool {
@@ -248,7 +292,9 @@ pub(super) fn run(
     let owner = &SLOTS[slot];
     if pulse != Pulse::Boot
         && (owner.receipt.counts(Pulse::Boot) != (1, 1)
-            || (pulse == Pulse::Wake && owner.receipt.counts(Pulse::Rearm) != (1, 1))
+            || (matches!(pulse, Pulse::Wake | Pulse::Repeat)
+                && owner.receipt.counts(Pulse::Rearm) != (1, 1))
+            || (pulse == Pulse::Repeat && owner.receipt.counts(Pulse::Wake) != (1, 1))
             || owner.lapic.load(Ordering::Relaxed) != id
             || owner.root.load(Ordering::Relaxed) != root
             || owner.stack_top.load(Ordering::Relaxed) != stack_top
@@ -299,41 +345,42 @@ pub(super) fn run(
         }
         return false;
     }
-    let armed = if pulse == Pulse::Wake {
-        // IF stays clear until the BSP confirms its one physical send and
-        // only that vector is pending. The timer remains stopped and masked.
-        device.mask_timer()
-            && saved.all_masked(&device)
-            && device.no_pending()
-            && device.no_in_service()
-            && mp::wait_for_directed_send(slot, id)
+    let arrived = if pulse == Pulse::Repeat {
+        device.sleep_once(slot, id)
+    } else {
+        let armed = if pulse == Pulse::Wake {
+            // IF stays clear until the BSP confirms its one physical send and
+            // only that vector is pending. The timer remains stopped and masked.
+            device.mask_timer()
+                && saved.all_masked(&device)
+                && device.no_pending()
+                && device.no_in_service()
+                && mp::wait_for_directed_send(slot, id)
+                && (0..POLLS).any(|_| {
+                    let pending = device.only_vector(IRR, WAKE_VECTOR);
+                    if !pending {
+                        core::hint::spin_loop();
+                    }
+                    pending
+                })
+                && device.no_in_service()
+                && saved.all_masked(&device)
+        } else {
+            device.one_shot(VECTOR)
+        };
+        armed
             && (0..POLLS).any(|_| {
-                let pending = device.only_vector(IRR, WAKE_VECTOR);
-                if !pending {
+                // SAFETY: The immutable private AP IDT is loaded, all other local
+                // sources are masked, the exact owner and guarded stack are live.
+                // The window has no HLT and closes with CLI on every return.
+                unsafe { bnix_ap_boot_timer_window() };
+                let delivered = owner.receipt.counts(pulse) == (1, 1);
+                if !delivered {
                     core::hint::spin_loop();
                 }
-                pending
+                delivered
             })
-            && device.no_in_service()
-            && saved.all_masked(&device)
-    } else {
-        device.write(TIMER, u32::from(VECTOR));
-        device.write(INITIAL, 250_000);
-        device.read(TIMER) & (MASKED | 0xff | 3 << 17) == u32::from(VECTOR)
-            && device.read(INITIAL) == 250_000
     };
-    let arrived = armed
-        && (0..POLLS).any(|_| {
-            // SAFETY: The immutable private AP IDT is loaded, all other local
-            // sources are masked, the exact owner and guarded stack are live.
-            // The window has no HLT and closes with CLI on every return.
-            unsafe { bnix_ap_boot_timer_window() };
-            let delivered = owner.receipt.counts(pulse) == (1, 1);
-            if !delivered {
-                core::hint::spin_loop();
-            }
-            delivered
-        });
     let stopped = device.mask_timer();
     let quiet = device.no_pending() && device.no_in_service();
     if !saved.restore(&device) || !stopped {
@@ -362,7 +409,7 @@ struct HardwareFrame {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn bnix_ap_boot_timer_irq(frame: *const HardwareFrame) {
+extern "C" fn bnix_ap_boot_timer_irq(frame: *const HardwareFrame, gate: u8) {
     let Ok(hardware) = local_apic::detect(false) else {
         super::halt();
     };
@@ -385,7 +432,6 @@ extern "C" fn bnix_ap_boot_timer_irq(frame: *const HardwareFrame) {
         && end.is_some_and(|end| end <= top)
         && frame.is_aligned();
     let context_valid = on_stack
-        && (pulse != Pulse::Wake || mp::directed_send_observed(slot))
         && owner.root.load(Ordering::Relaxed) == paging::root()
         && mp::normal_timer_stack_valid(slot, id, top, bytes)
         && paging::interrupts_disabled();
@@ -398,15 +444,37 @@ extern "C" fn bnix_ap_boot_timer_irq(frame: *const HardwareFrame) {
         frame.cs == 0x08
             && frame.ss == 0x10
             && frame.flags & ((1 << 9) | (1 << 18)) == 1 << 9
-            && frame.ip == addr_of!(bnix_ap_boot_timer_resume).addr() as u64
+            && frame.ip == pulse.resume()
             && frame.sp >= end
             && frame.sp <= top
             && frame.sp - end < 16
     } else {
         false
     };
+    if pulse == Pulse::Repeat && gate == WATCHDOG_VECTOR {
+        // The fallback uses a separate supervisor gate. It can only close
+        // this receipt. An in-flight IPI cannot be acknowledged in its place.
+        if !frame_valid
+            || device.read(TIMER) & (MASKED | 0xff | 3 << 17) != u32::from(WATCHDOG_VECTOR)
+            || device.read(CURRENT) != 0
+            || !device.mask_timer()
+            || !device.acknowledge(WATCHDOG_VECTOR)
+        {
+            super::halt();
+        }
+        owner.receipt.close();
+        return;
+    }
+    let authorized = match pulse {
+        Pulse::Boot | Pulse::Rearm => true,
+        Pulse::Wake => mp::directed_send_observed(slot),
+        Pulse::Repeat => mp::idle_send_authorized(slot),
+    };
     let masked = device.mask_timer();
-    let delivered = frame_valid && masked && owner.receipt.record_delivery(pulse);
+    let delivered = frame_valid
+        && pulse.accepts(gate, authorized)
+        && masked
+        && owner.receipt.record_delivery(pulse);
     // The two immutable CPL0 gates share the same bounded resume stub.
     // Require the exact armed vector alone in ISR before writing its EOI.
     let acknowledged = device.acknowledge(pulse.vector());
