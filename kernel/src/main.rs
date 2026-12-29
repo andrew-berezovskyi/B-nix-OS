@@ -81,10 +81,12 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     if let Err(error) = tables.firmware_topology(&info, &multiprocessor) {
         arch::serial::line(format_args!("BNIX_ACPI_UNAVAILABLE {error}"));
     }
+    // The final supervisor root is live and firmware discovery is complete.
+    // Verify BSP access policy before releasing any ordinary AP timer work.
+    let (smep, smap) = arch::paging::enable_user_protections();
     #[cfg(not(feature = "vm-test"))]
     arch::mp::complete_timer_boot(&multiprocessor)
         .unwrap_or_else(|error| panic!("AP timer control: {error}"));
-    let (smep, smap) = arch::paging::enable_user_protections();
     arch::serial::line(format_args!(
         "BNIX_USER_PROTECTIONS smep={} smap={}",
         u8::from(smep),
