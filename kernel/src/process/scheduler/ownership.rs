@@ -72,7 +72,10 @@ enum State {
     },
     #[cfg(any(not(feature = "vm-test"), test))]
     PendingChild {
-        cpu: Cpu,
+        parent_cpu: Cpu,
+        // The configured affinity mask limits queues to 64. Use the
+        // discriminant padding instead of widening every live entry.
+        child_cpu: u8,
         parent: ThreadId,
         parent_generation: u64,
     },
@@ -108,6 +111,12 @@ pub(crate) struct Run {
 }
 
 impl Run {
+    /// Logical queue of the current grant, independent of child placement.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn queue(&self) -> Cpu {
+        self.cpu
+    }
+
     pub(crate) fn thread(&self) -> ThreadId {
         self.id
     }
@@ -126,7 +135,8 @@ impl Run {
 pub(crate) struct ChildGrant {
     child: ThreadId,
     parent: ThreadId,
-    cpu: Cpu,
+    parent_cpu: Cpu,
+    child_cpu: Cpu,
     parent_generation: u64,
 }
 
@@ -246,7 +256,9 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
 
     /// Preflight the ordinary parent-first ready return and new child
     /// admission under the same exclusive owner. The active parent already
-    /// reserves its continuation slot. Both publications need a fresh stamp.
+    /// reserves its own continuation. Charge only the new child to the
+    /// requested queue, including when that queue also owns the parent.
+    /// Both publications need a fresh stamp.
     #[cfg(any(not(feature = "vm-test"), test))]
     pub(crate) fn validate_child_after_return(
         &self,
@@ -254,10 +266,11 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         run: &Run,
         child: ThreadId,
         affinity: u64,
+        child_cpu: Cpu,
     ) -> Result<(), Error> {
         self.running_index(cpu, run)?;
         self.require_no_pending_child(run)?;
-        self.registration_slot(child, affinity, cpu)?;
+        self.registration_slot(child, affinity, child_cpu)?;
         self.require_stamps(2)
     }
 
@@ -271,14 +284,16 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         run: &Run,
         child: ThreadId,
         affinity: u64,
+        child_cpu: Cpu,
     ) -> Result<ChildGrant, Error> {
-        self.validate_child_after_return(cpu, run, child, affinity)?;
-        let index = self.registration_slot(child, affinity, cpu)?;
+        self.validate_child_after_return(cpu, run, child, affinity, child_cpu)?;
+        let index = self.registration_slot(child, affinity, child_cpu)?;
         self.entries[index] = Some(Thread {
             id: child,
             affinity,
             state: State::PendingChild {
-                cpu,
+                parent_cpu: cpu,
+                child_cpu: u8::try_from(child_cpu).map_err(|_| Error::InvalidCpu)?,
                 parent: run.id,
                 parent_generation: run.generation,
             },
@@ -286,7 +301,8 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         Ok(ChildGrant {
             child,
             parent: run.id,
-            cpu,
+            parent_cpu: cpu,
+            child_cpu,
             parent_generation: run.generation,
         })
     }
@@ -299,7 +315,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         grant: &ChildGrant,
     ) -> Result<(usize, usize), Error> {
         let parent_index = self.running_index(cpu, run)?;
-        if grant.cpu != cpu {
+        if grant.parent_cpu != cpu {
             return Err(Error::NotOwner);
         }
         if grant.parent != run.id || grant.parent_generation != run.generation {
@@ -308,7 +324,8 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         let child_index = self.find(grant.child)?;
         if self.entry(child_index).state
             != (State::PendingChild {
-                cpu,
+                parent_cpu: cpu,
+                child_cpu: u8::try_from(grant.child_cpu).map_err(|_| Error::StaleGrant)?,
                 parent: run.id,
                 parent_generation: run.generation,
             })
@@ -349,9 +366,10 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
             .checked_add(2)
             .ok_or(Error::GenerationExhausted)?;
         assert!(self.runnable_load(cpu) <= Q);
+        assert!(self.runnable_load(grant.child_cpu) <= Q);
         self.generation = order;
         self.enqueue_ready(parent_index, cpu, order - 1);
-        self.enqueue_ready(child_index, cpu, order);
+        self.enqueue_ready(child_index, grant.child_cpu, order);
         Ok(())
     }
 
@@ -397,7 +415,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
             .flatten()
             .filter(|entry| match entry.state {
                 #[cfg(any(not(feature = "vm-test"), test))]
-                State::PendingChild { cpu: owner, .. } => owner == cpu,
+                State::PendingChild { child_cpu, .. } => usize::from(child_cpu) == cpu,
                 State::Waking { cpu: owner, .. } => owner == cpu,
                 _ => false,
             })
@@ -501,7 +519,13 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
 
     #[cfg(any(not(feature = "vm-test"), test))]
     fn require_no_pending_child(&self, run: &Run) -> Result<(), Error> {
-        if self.entries.iter().flatten().any(|entry| matches!(entry.state, State::PendingChild { cpu, parent, parent_generation } if cpu == run.cpu && parent == run.id && parent_generation == run.generation)) {
+        if self.entries.iter().flatten().any(|entry| {
+            matches!(
+                entry.state,
+                State::PendingChild { parent_cpu, parent, parent_generation, .. }
+                    if parent_cpu == run.queue() && parent == run.id && parent_generation == run.generation
+            )
+        }) {
             return Err(Error::ActiveGrant);
         }
         Ok(())
@@ -784,8 +808,12 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
                     | State::Running { cpu: owner, .. }
                     | State::Blocked { cpu: owner, .. }
                     | State::Returning { cpu: owner, .. }
-                    | State::PendingChild { cpu: owner, .. }
                     | State::Waking { cpu: owner, .. } => owner == cpu,
+                    State::PendingChild {
+                        parent_cpu,
+                        child_cpu,
+                        ..
+                    } => parent_cpu == cpu || usize::from(child_cpu) == cpu,
                     State::Moving { from, to, .. } => from == cpu || to == cpu,
                 })
         {
