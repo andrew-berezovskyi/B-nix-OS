@@ -14,6 +14,8 @@ use super::{BYTES, storage_fixture, storage_nested};
 #[path = "pci_storage_native/shape.rs"]
 mod shape;
 
+pub(super) use shape::filled;
+
 pub(super) const FIRST: u64 = 64;
 pub(super) const LAST: u64 = 2047;
 const DISK_BLOCKS: u64 = 4096;
@@ -159,15 +161,6 @@ impl PlannerArrays {
     }
 }
 
-pub(super) fn filled<T: Clone>(length: usize, value: T) -> Result<Vec<T>, &'static str> {
-    let mut buffer = Vec::new();
-    buffer
-        .try_reserve_exact(length)
-        .map_err(|_| "native-inventory-allocation")?;
-    buffer.resize(length, value);
-    Ok(buffer)
-}
-
 impl Inventory {
     pub(super) fn new() -> Result<Self, &'static str> {
         Self::with_capacity(NODES, NODES, CLAIMS)
@@ -255,9 +248,10 @@ impl Inventory {
             .map_err(|_| "native-volume-inventory")?;
         // Every enrolled profile still requires one root leaf and one index
         // page. Never pass only the first block of a longer map to a verifier.
-        let (leaf, index) = pair
-            .inspect(device.geometry(), &self.root, OWNER, scope.budget())?
-            .single_pages()?;
+        let layout = pair.inspect(device.geometry(), &self.root, OWNER, scope.budget())?;
+        let demand = layout.demand(&summary)?;
+        demand.require_capacity(self.nodes.len(), self.jobs.len(), self.claims.len(), NODES)?;
+        let (leaf, index) = layout.single_pages()?;
         if scope == Scope::NestedGeneral {
             if summary.directories != 3 {
                 return Err("native-nested-directory-shape");
