@@ -649,6 +649,45 @@ fn exercise_nested_directory_refusal() -> bool {
         && nested_report_preserved()
 }
 
+fn combined_readonly(patched: bool, created: bool) -> Result<bool, WriteError> {
+    const LAST: &str = "/mnt/rootfs/zzzz";
+    const START: usize = 16 * 1024 * 1024 - 2;
+    let expected_crc = if patched { 0x514c_1624 } else { 0x6a64_d240 };
+    let empty = |path| {
+        let mut byte = [0x23];
+        let fd = FIRST_FILE_DESCRIPTOR;
+        open(path) == fd as i64
+            && seek(fd, 0, 2) == 0
+            && read(fd, &mut byte) == 0
+            && byte == [0x23]
+            && close(fd) == 0
+    };
+    if !empty("/mnt/rootfs/f0000")
+        || !empty("/mnt/rootfs/f1013")
+        || !(if created {
+            empty(LAST)
+        } else {
+            open(LAST) == -2
+        })
+        || open_access(REPORT, file_access::READ_WRITE) != -30
+        || remove(REPORT, file_remove::UNLINK) != -30
+        || create(CREATED, 0o600) != -30
+    {
+        return Ok(false);
+    }
+    large_fixed_range::verify_large_file(REPORT, expected_crc, |bytes, offset| {
+        bytes.iter().enumerate().all(|(i, &byte)| {
+            let p = offset + i;
+            let expected = if patched && (START..START + 5).contains(&p) {
+                b"RANGE"[p - START]
+            } else {
+                (p * 31 + p / 257 * 17 + p / 1_048_576 * 113) as u8
+            };
+            byte == expected
+        })
+    })
+}
+
 fn exercise_inventory_ro() -> bool {
     const FIRST: &str = "/mnt/rootfs/dir-00/dir-00";
     const SECOND: &str = "/mnt/rootfs/dir-00/dir-01";
@@ -814,6 +853,14 @@ pub(super) fn dispatch(line: &[u8]) -> Result<Option<u32>, WriteError> {
             } else {
                 b"storage-ro-full-volume-ok\n"
             })?;
+            Ok(Some(0))
+        }
+        b"combined-ro-8" | b"combined-ro-9" | b"combined-ro-10" => {
+            if !combined_readonly(line != b"combined-ro-8", line == b"combined-ro-10")? {
+                write_console(b"storage-probe-failed\n")?;
+                exit(1);
+            }
+            write_console(b"storage-combined-ro-ok bytes=33554432 calls=131072 eof=1\n")?;
             Ok(Some(0))
         }
         b"inventory-ro" => {

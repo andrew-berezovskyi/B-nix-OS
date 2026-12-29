@@ -89,16 +89,20 @@ pub(super) fn writable() -> bool {
         && sibling_preserved()
 }
 
-pub(super) fn reopen() -> Result<bool, WriteError> {
+pub(super) fn verify_large_file(
+    path: &str,
+    expected_crc: u32,
+    check: impl Fn(&[u8], usize) -> bool,
+) -> Result<bool, WriteError> {
     let first = FIRST_FILE_DESCRIPTOR;
     let mut bytes = [0; CAPTURE];
-    if open(NESTED) != first as i64 {
+    if open(path) != first as i64 {
         return Ok(false);
     }
     let mut crc = u32::MAX;
     let mut calls = 0usize;
     for offset in (0..LENGTH).step_by(CAPTURE) {
-        if read(first, &mut bytes) != CAPTURE as i64 || !matches(&bytes, offset, true) {
+        if read(first, &mut bytes) != CAPTURE as i64 || !check(&bytes, offset) {
             return Ok(false);
         }
         calls += 1;
@@ -114,13 +118,18 @@ pub(super) fn reopen() -> Result<bool, WriteError> {
         }
     }
     bytes.fill(0xa5);
-    if calls != 131072
-        || !crc != 0xf7a1_83e7
-        || seek(first, 0, 1) != LENGTH as i64
-        || read(first, &mut bytes) != 0
-        || bytes != [0xa5; CAPTURE]
-        || close(first) != 0
-        || !sibling_preserved()
+    Ok(calls == 131072
+        && !crc == expected_crc
+        && seek(first, 0, 1) == LENGTH as i64
+        && read(first, &mut bytes) == 0
+        && bytes == [0xa5; CAPTURE]
+        && close(first) == 0)
+}
+
+pub(super) fn reopen() -> Result<bool, WriteError> {
+    if !verify_large_file(NESTED, 0xf7a1_83e7, |bytes, offset| {
+        matches(bytes, offset, true)
+    })? || !sibling_preserved()
         || open_access(NESTED, file_access::READ_WRITE) != -30
         || create(NESTED_CREATED, 0o640) != -30
         || remove(NESTED, file_remove::UNLINK) != -30
