@@ -144,6 +144,12 @@ pub(super) fn current_registered_ap() -> bool {
     (0..MAX_CPUS).any(|slot| slot != bsp && IDENTITIES.active(slot, gdt))
 }
 
+/// Check the same topology row used at native publication, never the
+/// descriptor ordinal. The bootstrap identity is immutable after AP launch.
+pub(super) fn secondary_context_vacant(slot: usize) -> bool {
+    crate::process::secondary_context_vacant(slot, NATIVE_BSP.load(Ordering::Acquire))
+}
+
 /// Recover the already registered hardware TSS RSP0 and guard bounds; callers
 /// cannot install an ordinary native entry stack from a supplied address alone.
 pub(super) fn registered_ap_rsp0(slot: usize, lapic_id: u32) -> Option<(u64, u64)> {
@@ -844,6 +850,9 @@ pub(crate) fn scheduler_routes() -> Option<KernelRoutes<MAX_CPUS>> {
                     && local_apic_timer::counts(slot, Pulse::Wake) == (0, 0)
                     && local_apic_timer::counts(slot, Pulse::Repeat) == (0, 0)
             }
+            // Observe the task row only after acquiring the peer's terminal
+            // queue receipt. This snapshot never grants a future execution.
+            && crate::process::secondary_context_vacant(slot, bsp)
     })
 }
 
