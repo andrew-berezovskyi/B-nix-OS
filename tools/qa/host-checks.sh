@@ -89,6 +89,11 @@ target/flush-clock-samples-host-tests
 clippy-driver --edition 2024 --test -D warnings kernel/src/arch/flush_clock/samples.rs -o target/flush-clock-samples-linted-tests
 scheduler_dir=$(mktemp -d)
 mkdir -p "$scheduler_dir/arch" "$scheduler_dir/process"
+cp kernel/src/arch/syscall_entry.rs "$scheduler_dir/syscall_entry.rs"
+printf '%s\n' 'mod syscall_entry;' > "$scheduler_dir/entry_harness.rs"
+rustc --edition 2024 --test -D warnings "$scheduler_dir/entry_harness.rs" -o "$scheduler_dir/entry-tests"
+"$scheduler_dir/entry-tests"
+clippy-driver --edition 2024 --test -D warnings "$scheduler_dir/entry_harness.rs" -o "$scheduler_dir/entry-linted"
 cp kernel/src/arch/irq_lock.rs "$scheduler_dir/arch/irq_lock.rs"
 cp kernel/src/process/scheduler.rs "$scheduler_dir/process/scheduler.rs"
 cp -R kernel/src/process/scheduler "$scheduler_dir/process/scheduler"
