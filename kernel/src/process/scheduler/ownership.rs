@@ -4,9 +4,9 @@
 //! queue and migration reservation. No thread references leave the table.
 //! A grant moves only a ready thread, after removing it from dispatch.
 //! Running contexts must return to their owner before any migration.
-//! Ready entries, active Runs, pending child admissions and source rollback
-//! reservations together occupy at most Q slots per CPU. Pending admissions
-//! reserve future stamp capacity without assigning FIFO order early.
+//! Ready entries, active Runs, pending child admissions, wake claims and
+//! source rollback reservations occupy at most Q slots per CPU. Pending
+//! publications reserve stamp capacity without assigning FIFO order early.
 //! Logical draining closes admission before withdrawing an empty owner.
 
 use super::{ReadyQueue, ThreadId};
@@ -66,6 +66,11 @@ enum State {
         cpu: Cpu,
         parent: ThreadId,
         parent_generation: u64,
+    },
+    #[cfg(any(not(feature = "vm-test"), test))]
+    Waking {
+        cpu: Cpu,
+        generation: u64,
     },
 }
 
@@ -131,6 +136,15 @@ impl Wake {
     pub(crate) fn thread(&self) -> ThreadId {
         self.id
     }
+}
+
+/// Exact reserved wake publication. The suspended continuation remains
+/// undispatched while the condition owner completes its operation.
+#[cfg(any(not(feature = "vm-test"), test))]
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WakeClaim {
+    wake: Wake,
 }
 
 pub(crate) enum Disposition {
@@ -323,7 +337,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
                 |entry| matches!(entry.state, State::Running { cpu: owner, .. } if owner == cpu),
             );
         #[cfg(any(not(feature = "vm-test"), test))]
-        let pending = self.entries.iter().flatten().filter(|entry| matches!(entry.state, State::PendingChild { cpu: owner, .. } if owner == cpu)).count();
+        let pending = self.entries.iter().flatten().filter(|entry| matches!(entry.state, State::PendingChild { cpu: owner, .. } | State::Waking { cpu: owner, .. } if owner == cpu)).count();
         #[cfg(all(feature = "vm-test", not(test)))]
         let pending = 0;
         self.ready[cpu].len + self.reservations[cpu] + usize::from(active) + pending
@@ -456,6 +470,73 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         self.publish_ready(index, cpu)
     }
 
+    /// Reserve a blocked task's exact ready slot and future stamp before a
+    /// condition owner begins an operation that cannot hold the queue lock.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn reserve_wake(&mut self, cpu: Cpu, grant: &Wake) -> Result<WakeClaim, Error> {
+        self.validate_wake(cpu, grant)?;
+        let index = self.blocked_index(cpu, grant)?;
+        self.set_state(
+            index,
+            State::Waking {
+                cpu,
+                generation: grant.generation,
+            },
+        );
+        Ok(WakeClaim { wake: *grant })
+    }
+
+    #[cfg(any(not(feature = "vm-test"), test))]
+    fn waking_index(&self, cpu: Cpu, claim: &WakeClaim) -> Result<usize, Error> {
+        self.require_cpu(cpu)?;
+        if claim.wake.cpu != cpu {
+            return Err(Error::NotOwner);
+        }
+        let index = self.find(claim.wake.id)?;
+        let entry = self.entry(index);
+        Self::require_affinity(entry.affinity, cpu)?;
+        if entry.state
+            != (State::Waking {
+                cpu,
+                generation: claim.wake.generation,
+            })
+        {
+            return Err(Error::StaleGrant);
+        }
+        Ok(index)
+    }
+
+    /// Restore the original suspended generation if no condition result was
+    /// produced. No stamp or ready position has been assigned yet.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn cancel_wake(&mut self, cpu: Cpu, claim: WakeClaim) -> Result<(), Error> {
+        let index = self.waking_index(cpu, &claim)?;
+        self.set_state(
+            index,
+            State::Blocked {
+                cpu,
+                generation: claim.wake.generation,
+            },
+        );
+        Ok(())
+    }
+
+    /// Publish the exact reserved continuation only after the condition owner
+    /// has installed its result. Consume the capacity originally reserved.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn commit_wake(&mut self, cpu: Cpu, claim: WakeClaim) -> Result<(), Error> {
+        let index = self.waking_index(cpu, &claim)?;
+        self.require_stamps(0)?;
+        let order = self
+            .generation
+            .checked_add(1)
+            .ok_or(Error::GenerationExhausted)?;
+        assert!(self.runnable_load(cpu) <= Q);
+        self.generation = order;
+        self.enqueue_ready(index, cpu, order);
+        Ok(())
+    }
+
     fn blocked_index(&self, cpu: Cpu, grant: &Wake) -> Result<usize, Error> {
         self.require_cpu(cpu)?;
         let index = self.find(grant.id)?;
@@ -540,7 +621,8 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
                     State::Ready { cpu: owner, .. }
                     | State::Running { cpu: owner, .. }
                     | State::Blocked { cpu: owner, .. }
-                    | State::PendingChild { cpu: owner, .. } => owner == cpu,
+                    | State::PendingChild { cpu: owner, .. }
+                    | State::Waking { cpu: owner, .. } => owner == cpu,
                     State::Moving { from, to, .. } => from == cpu || to == cpu,
                 })
         {
@@ -682,18 +764,22 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         self.set_state(index, State::Ready { cpu, order });
     }
 
-    /// Reserve capacity, not actual order stamps, for pending children. Other
-    /// publications can advance FIFO order only with unreserved capacity.
+    /// Reserve capacity, not actual order stamps, for pending publications.
+    /// Other publishers can advance FIFO order only with unreserved capacity.
     fn require_stamps(&self, count: u64) -> Result<(), Error> {
         #[cfg(any(not(feature = "vm-test"), test))]
         let reserved = self
             .entries
             .iter()
             .flatten()
-            .filter(|entry| matches!(entry.state, State::PendingChild { .. }))
-            .count()
-            .checked_mul(2)
-            .ok_or(Error::GenerationExhausted)? as u64;
+            .try_fold(0u64, |total, entry| {
+                let count = match entry.state {
+                    State::PendingChild { .. } => 2,
+                    State::Waking { .. } => 1,
+                    _ => 0,
+                };
+                total.checked_add(count).ok_or(Error::GenerationExhausted)
+            })?;
         #[cfg(all(feature = "vm-test", not(test)))]
         let reserved = 0;
         self.generation

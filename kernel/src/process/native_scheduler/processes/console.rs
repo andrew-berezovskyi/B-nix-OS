@@ -83,10 +83,8 @@ impl<const N: usize> Processes<'_, N> {
         let grant = *grant;
         let pid = grant.thread();
         assert!(self.console.may_read(pid));
-        // Validate the wake and the original destination lifetime before
-        // removing the condition or consuming UART bytes. The BSP scheduler
-        // exclusively owns both the live task and pending condition.
-        self.validate_wake(&grant);
+        // Validate the original destination lifetime before reserving the
+        // exact wake. The BSP scheduler still owns the live task and condition.
         let index = self
             .index(pid)
             .expect("blocked console reader owns a live process");
@@ -97,6 +95,12 @@ impl<const N: usize> Processes<'_, N> {
             .task
             .verify_deferred_root(read.root)
             .expect("exact pending console destination root lifetime");
+        // Reserve runnable capacity before consuming UART data, then release
+        // the owner lock while validating/copying the actual destination.
+        let claim = self
+            .owners
+            .reserve_wake(super::BSP_QUEUE, &grant)
+            .expect("exact pending console wake reservation");
         let (grant, read) = self.console.pending.take().unwrap();
         let space = &mut self.live[index].as_mut().unwrap().task.space;
         let result = match space.validate_user_write(read.address, read.len) {
@@ -105,6 +109,9 @@ impl<const N: usize> Processes<'_, N> {
                 let count = serial::read_available(&mut bytes[..read.len]);
                 if count == 0 {
                     self.console.pending = Some((grant, read));
+                    self.owners
+                        .cancel_wake(super::BSP_QUEUE, claim)
+                        .expect("restore exact blocked console reader");
                     return;
                 }
                 // The suspended root cannot change between this owner-only
@@ -120,6 +127,8 @@ impl<const N: usize> Processes<'_, N> {
             Err(error) => panic!("console receive destination: {error:?}"),
         };
         self.set_parked_result(pid, result);
-        self.wake(&grant);
+        self.owners
+            .commit_wake(super::BSP_QUEUE, claim)
+            .expect("publish exact reserved console wake");
     }
 }

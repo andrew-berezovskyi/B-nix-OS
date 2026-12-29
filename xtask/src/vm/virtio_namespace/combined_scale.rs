@@ -638,7 +638,7 @@ fn combined_scale_scratch_reservations_measure_actual_public_types() {
             size_of::<Extent>(),
             size_of::<Option<inode_index::Entry>>()
         ),
-        (24, 32, 16, 16)
+        (16, 32, 16, 16)
     );
     let guard = 4 * charge::<u64>((PARTITION_BLOCKS as usize).div_ceil(64));
     let initial_nodes = charge::<inventory::Node>(FILES);
@@ -659,7 +659,7 @@ fn combined_scale_scratch_reservations_measure_actual_public_types() {
             grown_claims,
             index
         ),
-        (65536, 32768, 32768, 32, 16384, 16384, 32768, 16384)
+        (65536, 16384, 16384, 32, 16384, 16384, 32768, 16384)
     );
     let driver = grown_nodes + jobs + grown_claims;
     let backend = grown_nodes + jobs + 2 * grown_claims + index;
@@ -671,5 +671,9 @@ fn combined_scale_scratch_reservations_measure_actual_public_types() {
         size_of::<Option<inode_index::Entry>>(),
         guard + driver + backend
     );
-    assert_eq!(guard + driver + backend, 245824);
+    assert_eq!(guard + driver + backend, 213056);
+    // Once the planner borrows the driver's banks, even two full grown
+    // claim banks fit alongside the index and guard. This excludes other
+    // kernel owners and fragmentation. Native admission still needs a run.
+    assert_eq!(guard + backend, 163872);
 }

@@ -252,6 +252,62 @@ fn scan(
     claims.truncate(summary.extent_count);
     (summary, claims)
 }
+#[test]
+fn inventory_rejects_cross_page_alias_and_orphan_then_reuses_nodes() {
+    let image = initial_image();
+    let mut disk = reopen(&image, true);
+    let state = recover(&mut disk, &mut [0; WIDTH]).unwrap();
+    let peer = state.other.unwrap();
+    let last = FIRST_LEAF + LEAVES - 1;
+    let mut original = [0; WIDTH];
+    disk.file
+        .seek(SeekFrom::Start(last * WIDTH as u64))
+        .unwrap();
+    disk.file.read_exact(&mut original).unwrap();
+    let mut nodes = vec![inventory::Node::default(); FILES];
+    let mut rescan = |disk: &mut RawImage| {
+        inventory::scan(
+            disk,
+            state.checkpoint,
+            Some(peer),
+            inventory::Scratch {
+                nodes: &mut nodes,
+                jobs: &mut [inventory::DirectoryJob::default(); 1],
+                claims: &mut vec![EMPTY; FILES * 2],
+                root: &mut [0; WIDTH],
+                leaf: &mut [0; WIDTH],
+                inode: &mut [0; WIDTH],
+            },
+            BUDGET,
+        )
+    };
+    assert_eq!(rescan(&mut disk).unwrap().files, FILES);
+    // Inode 10 is already linked on page one. Referencing only inode 2
+    // instead leaves the other records from the last leaf orphaned.
+    for inode in [id(10), id(2)] {
+        let mut leaf = [0; WIDTH];
+        directory::encode(
+            id(1),
+            &[Entry {
+                name: "report",
+                kind: Kind::File,
+                inode,
+            }],
+            &mut leaf,
+        )
+        .unwrap();
+        sector_write(&mut disk.file, last, &leaf);
+        let error = rescan(&mut disk).unwrap_err();
+        if inode == id(10) {
+            assert!(matches!(error, inventory::Error::Reference(key) if key == inode));
+        } else {
+            assert!(matches!(error, inventory::Error::Orphan));
+        }
+    }
+    sector_write(&mut disk.file, last, &original);
+    assert_eq!(rescan(&mut disk).unwrap().files, FILES);
+}
+
 fn verify_inventory(
     device: &mut RawImage,
     expected_generation: u64,

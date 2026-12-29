@@ -773,6 +773,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     }
 
     fn wake_parent(&mut self, child: Pid, parent: Pid) {
+        #[cfg(feature = "vm-test")]
         let Some(grant) = self
             .waiting
             .notify_with(WaitEvent::ChildExited(child), |grant| {
@@ -785,14 +786,39 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         else {
             return;
         };
+        #[cfg(not(feature = "vm-test"))]
+        let Some((grant, claim)) = self
+            .waiting
+            .notify_claim_with(WaitEvent::ChildExited(child), |grant| {
+                if grant.thread() != parent {
+                    return Err(OwnershipError::NotOwner);
+                }
+                self.owners.reserve_wake(BSP_QUEUE, &grant)
+            })
+            .expect("reserved ready slot for blocked parent")
+        else {
+            return;
+        };
         let parent = grant.thread();
+        #[cfg(not(feature = "vm-test"))]
+        {
+            let index = self
+                .index(parent)
+                .expect("blocked native parent owns a live root");
+            self.verify_live_root(index);
+        }
         let status = self
             .reap(parent, child)
             .expect("wake carries an authorized child")
             .expect("terminal status published before wake");
-        // The scheduler cannot dispatch the queued parent until this method
-        // installs its result in the saved native continuation.
+        // The ordinary parent remains reserved and undispatchable until its
+        // actual authorized terminal result is installed. VM retains its
+        // existing serialized wake/reap/result order.
         self.set_parked_result(parent, encode_wait_status(status));
+        #[cfg(not(feature = "vm-test"))]
+        self.owners
+            .commit_wake(BSP_QUEUE, claim)
+            .expect("publish exact reserved parent wait result");
     }
 
     fn set_parked_result(&mut self, parent: Pid, result: i64) {
