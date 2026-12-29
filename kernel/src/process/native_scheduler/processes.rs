@@ -461,9 +461,11 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     /// Queue zero is the only authorized BSP queue, regardless of the
     /// topology ordinal assigned to the verified hardware owner.
     #[cfg(not(feature = "vm-test"))]
-    fn next_run(&self) -> Result<runnable_owner::BoundRun<crate::arch::mp::NativeCpuSlot>, Error> {
+    fn next_run(
+        owners: &RunnableOwner<N, OWNER_QUEUES, N>,
+    ) -> Result<runnable_owner::BoundRun<crate::arch::mp::NativeCpuSlot>, Error> {
         let cpu = Self::dispatch_cpu()?;
-        self.owners
+        owners
             .dispatch_local(cpu)
             .map_err(|_| Error::Control("native queue dispatch ownership failed"))?
             .ok_or(Error::Control("process table has no runnable task"))
@@ -1142,18 +1144,23 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let mut trace_yield_successor = false;
         let outcome = 'schedule: loop {
             let (run, index, can_read) = {
-                let scheduler = &mut owner[0];
+                let Self {
+                    owners,
+                    waiting,
+                    console,
+                    archive_files: files,
+                    live,
+                    root_ledger,
+                    ..
+                } = &mut owner[0];
+                let owners = &*owners;
                 let now = timer.ticks();
                 loop {
-                    match scheduler
-                        .waiting
-                        .expire_claim_with(now, |grant| scheduler.owners.reserve_condition(&grant))
-                    {
+                    match waiting.expire_claim_with(now, |grant| owners.reserve_condition(&grant)) {
                         Ok(Some((grant, claim))) => {
                             // Sleep already saved its result on entry. Publish it
                             // only after consuming the matching deadline.
-                            scheduler
-                                .owners
+                            owners
                                 .commit_condition(claim)
                                 .expect("reserved native deadline publication");
                             sleep_woke += 1;
@@ -1172,26 +1179,31 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                         }
                     }
                 }
-                scheduler.poll_console();
-                if scheduler
-                    .owners
-                    .is_empty(BSP_QUEUE)
-                    .expect("logical BSP ready queue")
-                    && (scheduler.console.waiting() || scheduler.waiting.has_deadline())
+                if let Some(pid) = console.ready_reader() {
+                    let index = files
+                        .index_of(pid)
+                        .expect("blocked reader owns an archive row");
+                    let entry = live[index]
+                        .as_mut()
+                        .expect("blocked reader owns a live process");
+                    console.deliver(index, entry, root_ledger, owners);
+                }
+                if owners.is_empty(BSP_QUEUE).expect("logical BSP ready queue")
+                    && (console.waiting() || waiting.has_deadline())
                 {
                     let before = timer.ticks();
                     let after = timer.idle_until_tick();
                     let elapsed = after - before;
-                    if scheduler.console.waiting() {
-                        scheduler.console.record_idle(elapsed);
+                    if console.waiting() {
+                        console.record_idle(elapsed);
                     }
-                    if scheduler.waiting.has_deadline() {
+                    if waiting.has_deadline() {
                         sleep_idle_ticks += elapsed;
                     }
                     continue;
                 }
                 let trace = core::mem::take(&mut trace_yield_successor);
-                let run = match scheduler.next_run() {
+                let run = match Self::next_run(owners) {
                     Ok(dispatch) => dispatch,
                     Err(error) => break 'schedule Err(error),
                 };
@@ -1204,11 +1216,10 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 }
                 // Never scan peer tasks for dispatch. ExecutionLease::prepare
                 // independently verifies the selected live ID before pinning.
-                let index = scheduler
-                    .archive_files
+                let index = files
                     .index_of(id)
                     .expect("ready process owns an archive row");
-                (run, index, scheduler.console.may_read(id))
+                (run, index, console.may_read(id))
             };
 
             // End the table-wide borrow before entry. Only the selected
