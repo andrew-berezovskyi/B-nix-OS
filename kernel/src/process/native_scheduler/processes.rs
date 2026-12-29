@@ -62,6 +62,8 @@ const TRACE_NATIVE_YIELD: bool = match option_env!("BNIX_NATIVE_YIELD_TRACE") {
 };
 
 #[cfg(not(feature = "vm-test"))]
+mod completion_inbox;
+#[cfg(not(feature = "vm-test"))]
 mod console;
 #[cfg(not(feature = "vm-test"))]
 mod execution;
@@ -121,7 +123,7 @@ struct Completion {
 }
 
 // Check the real handoff, including every blocked syscall payload and the
-// error path. Execution leases remain CPU-local. No transport is implied.
+// error path. Execution leases remain CPU-local.
 #[cfg(not(feature = "vm-test"))]
 const _: fn() = || {
     fn owned<T: Send + 'static>() {}
@@ -141,6 +143,8 @@ pub(in crate::process) struct Processes<'kernel, const N: usize> {
     owners: Owners<N, 1, N>,
     #[cfg(not(feature = "vm-test"))]
     owners: RunnableOwner<N, OWNER_QUEUES, N>,
+    #[cfg(not(feature = "vm-test"))]
+    completions: completion_inbox::Inbox<Completion, OWNER_QUEUES>,
     waiting: WaitQueue<N, Wake>,
     #[cfg(not(feature = "vm-test"))]
     console: console::Console,
@@ -212,6 +216,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             live,
             identities,
             owners,
+            #[cfg(not(feature = "vm-test"))]
+            completions: completion_inbox::Inbox::new(),
             waiting: WaitQueue::new(),
             #[cfg(not(feature = "vm-test"))]
             console: console::Console::default(),
@@ -984,6 +990,11 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         {
             let cpu = crate::process::idle_native_owner()
                 .ok_or(Error::Control("shutdown requires an idle local context"))?;
+            if !self.completions.is_empty() {
+                return Err(Error::Control(
+                    "shutdown with an outstanding native completion",
+                ));
+            }
             self.root_ledger
                 .verify_shutdown(&self.live, |entry| {
                     entry.task.space.require_dispatch_idle(cpu).ok()?;
@@ -1165,13 +1176,22 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             // End the table-wide borrow before entry. Only the selected
             // task and registry are in the execution lease. The disjoint
             // shared queue handle is used only after the slice returns.
-            let (lease, ready_owner) = {
+            let physical = run.slot().index();
+            let queue = run.queue();
+            let generation = run.generation();
+            let (lease, ready_owner, ticket) = {
                 let Self {
                     live,
                     root_ledger,
                     owners,
+                    completions,
                     ..
                 } = &mut owner[0];
+                // Reserve capacity before entry. No inbox guard crosses a
+                // root change, queue operation or call into the guest.
+                let ticket = completions
+                    .reserve(physical, queue, generation)
+                    .expect("unique completion capacity for active dispatch");
                 let lease = execution::ExecutionLease::prepare(
                     run,
                     index,
@@ -1180,9 +1200,22 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     can_read,
                     external.is_some(),
                 );
-                (lease, &*owners)
+                (lease, &*owners, ticket)
             };
             let completion = lease.execute(ready_owner);
+            assert_eq!(completion.accepted.generation(), generation);
+            assert_eq!(completion.accepted.queue(), queue);
+            if let Err(_retained) = ticket.publish(completion) {
+                panic!("native completion lost its exclusive reservation");
+            }
+            // The only admitted executor today is also the reducer. Require
+            // a fresh hardware observation before consuming its receipt.
+            let reducer = Self::dispatch_cpu().expect("masked native completion receiver");
+            assert_eq!(Some(reducer), crate::arch::mp::native_bsp_slot());
+            let completion = owner[0]
+                .completions
+                .take(physical, queue, generation)
+                .expect("exact native completion for bootstrap reduction");
             // Borrow services, frame authority and the whole scheduler only
             // after exact owner validation and execution withdrawal.
             let scheduler = &mut owner[0];
@@ -1255,7 +1288,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                             "boot init exited before reaping every child",
                         ));
                     }
-                    if !scheduler.owners.is_drained() || scheduler.live.iter().any(Option::is_some)
+                    if !scheduler.completions.is_empty()
+                        || !scheduler.owners.is_drained()
+                        || scheduler.live.iter().any(Option::is_some)
                     {
                         break Err(Error::Control(
                             "boot native ownership remained after terminal reap",
