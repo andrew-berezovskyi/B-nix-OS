@@ -19,20 +19,20 @@ pub(super) fn verdict(log: &str, expected: &str) -> Result {
     }
 }
 
-fn balanced(line: &str) -> bool {
-    let Some(counters) = line.strip_prefix(LOAN).and_then(|s| s.strip_prefix(SHAPE)) else {
-        return false;
-    };
+fn balanced(line: &str) -> Option<(u64, u64)> {
+    let counters = line.strip_prefix(LOAN)?.strip_prefix(SHAPE)?;
     let mut fields = counters.split(' ');
     let mut read = |key: &str| fields.next()?.strip_prefix(key)?.parse::<u64>().ok();
-    matches!(
-        (read("live_before="), read("live_after="), read("allocations_before="), read("allocations_after=")),
-        (Some(a), Some(b), Some(c), Some(d)) if a == b && c == d && fields.next().is_none()
-    )
+    let before = read("live_before=")?;
+    let after = read("live_after=")?;
+    let count = read("allocations_before=")?;
+    let remaining = read("allocations_after=")?;
+    (before == after && count == remaining && fields.next().is_none()).then_some((before, count))
 }
 
 fn check(log: &str, success: &str, bytes: i128) -> Result {
-    // Use occurrence positions: the two healthy measurements can be identical.
+    // The mounted backend outlives the one scheduler allocation. Compare
+    // both snapshots against its independent lifetime report.
     let lines: Vec<_> = log.lines().collect();
     let mut loans = lines
         .iter()
@@ -43,8 +43,15 @@ fn check(log: &str, success: &str, bytes: i128) -> Result {
     else {
         return Err("expected exactly two fixed-range planner loans".into());
     };
-    if !balanced(first) || !balanced(second) {
-        return Err("planner loan shape, restoration or heap counters differ".into());
+    let heap = super::heap_owner_verdict(log)?;
+    let count = heap
+        .allocations_before
+        .checked_add(1)
+        .ok_or("scheduler allocation count overflow")?;
+    if balanced(first) != Some((heap.before, heap.allocations_before))
+        || balanced(second) != Some((heap.held, count))
+    {
+        return Err("planner loan shape, restoration or scheduler heap accounting differs".into());
     }
     let mut guards = lines
         .iter()
@@ -110,7 +117,10 @@ mod tests {
         let held = 1000 + bytes;
         format!(
             "{GUARD}phase=allocate live_before=1000 live_after={held} allocations_before=4 allocations_after=8\n\
-             {loan}\n{INIT_STARTED}\n{MISSING}\n{loan}\n{success}\n{LOGICAL_RELEASE} generation=13\n\
+             {loan}\n{INIT_STARTED}\n{MISSING}\n\
+             {LOAN}{SHAPE}live_before=136192 live_after=136192 allocations_before=21 allocations_after=21\n{success}\n\
+             BNIX_BOOT_HEAP_OWNER requested=10416 reserved=16384 live_before=119808 live_held=136192 live_after=119808 free_before=142336 free_after=142336 allocations_before=20 allocations_after=20 stable=1\n\
+             BNIX_BOOT_LIFECYCLE spawned=1 reaped=1\n{LOGICAL_RELEASE} generation=13\n\
              {RW_OWNER_PREFIX}owners=1 retired=1\n\
              {GUARD}phase=retire live_before={held} live_after=1000 allocations_before=8 allocations_after=4\n\
              {DEVICE_RELEASE}\n"
@@ -173,7 +183,7 @@ mod tests {
     fn planner_loans_require_mount_then_patch_inside_guard_lifetime() {
         let log = sample(RW_MARKER, 65536);
         let mut lines: Vec<_> = log.lines().collect();
-        for (a, b) in [(0, 1), (1, 2), (3, 4), (4, 5), (7, 8), (8, 9)] {
+        for (a, b) in [(0, 1), (1, 2), (3, 4), (4, 5), (9, 10), (10, 11)] {
             lines.swap(a, b);
             assert!(check(&lines.join("\n"), RW_MARKER, 65536).is_err());
             lines.swap(a, b);
@@ -185,6 +195,23 @@ mod tests {
             altered.insert(idx, lines[idx]);
             altered.push(lines[idx]);
             assert!(check(&altered.join("\n"), RW_MARKER, 65536).is_err());
+        }
+    }
+
+    #[test]
+    fn balanced_loans_must_match_the_scheduler_reservation() {
+        let log = sample(RW_MARKER, 65536);
+        for changed in [
+            log.replacen("119808", "119809", 2),
+            log.replacen("136192", "136193", 2),
+            log.replace(
+                "allocations_before=21 allocations_after=21",
+                "allocations_before=20 allocations_after=20",
+            ),
+            log.replace("reserved=16384", "reserved=262144")
+                .replace("136192", "381952"),
+        ] {
+            assert!(check(&changed, RW_MARKER, 65536).is_err());
         }
     }
 }

@@ -3065,7 +3065,13 @@ fn ready_verdict(log: &str, expect_smap: bool) -> Result {
     )
 }
 
-fn heap_owner_verdict(log: &str) -> Result {
+struct HeapReservation {
+    before: u64,
+    held: u64,
+    allocations_before: u64,
+}
+
+fn heap_owner_verdict(log: &str) -> Result<HeapReservation> {
     const PREFIX: &str = "BNIX_BOOT_HEAP_OWNER ";
     const NAMES: [&str; 9] = [
         "requested",
@@ -3110,6 +3116,7 @@ fn heap_owner_verdict(log: &str) -> Result {
         || fields.next().is_some()
         || requested == 0
         || reserved < requested
+        || reserved > free_before
         || before.checked_add(reserved) != Some(held)
         || before != after
         || free_before != free_after
@@ -3122,7 +3129,11 @@ fn heap_owner_verdict(log: &str) -> Result {
     {
         return Err("scheduler heap reservation or reclamation was not verified".into());
     }
-    Ok(())
+    Ok(HeapReservation {
+        before,
+        held,
+        allocations_before,
+    })
 }
 
 fn ready_verdict_with_count(log: &str, expect_smap: bool, byte_count: usize) -> Result {
