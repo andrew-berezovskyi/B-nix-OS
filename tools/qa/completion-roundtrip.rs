@@ -369,3 +369,129 @@ fn close_between_dispatch_and_inbox_reservation_cannot_retire_a_late_return() {
     registry.verify_shutdown(&live, inactive).unwrap();
     assert!(test_interrupts_enabled());
 }
+
+#[test]
+fn slot_reuse_rejects_stale_withdrawal_and_preserves_a_running_peers_files() {
+    use crate::service_slots::ServiceSlots;
+    use core::cell::Cell;
+
+    struct Files<'a> {
+        descriptor: Option<u32>,
+        closed: &'a Cell<usize>,
+    }
+
+    impl Drop for Files<'_> {
+        fn drop(&mut self) {
+            self.closed.set(self.closed.get() + 1);
+        }
+    }
+
+    let owners = Scheduler::new().unwrap();
+    let mut registry = Registry::new();
+    let mut live = [None, None];
+    let closed = [const { Cell::new(0) }; 3];
+    let mut files = ServiceSlots::<ThreadId, Files<'_>, 2>::new();
+    let [old, peer, next] = [17, 23, 31].map(|raw| ThreadId::new(raw).unwrap());
+    let previous = Root::new((0x1000, 17), 0x1000, 7);
+    let sibling = Root::new((0x2000, 23), 0x2000, 9);
+    // The replacement reuses the same slot, physical root and frame count.
+    // Only the root lifetime and the service identity have changed.
+    let replacement = Root::new((0x1000, 31), 0x1000, 7);
+    let attach = |entry: &mut Option<Live>,
+                  files: &mut ServiceSlots<_, _, 2>,
+                  index,
+                  id,
+                  root,
+                  bank: usize| {
+        let admission = registry.begin_admission(index, root).unwrap();
+        assert!(files.attach(
+            index,
+            id,
+            Files {
+                descriptor: None,
+                closed: &closed[bank]
+            }
+        ));
+        *entry = Some(Live {
+            id,
+            root,
+            slices: 0,
+        });
+        registry.commit_admission(admission).unwrap();
+    };
+    attach(&mut live[0], &mut files, 0, old, previous, 0);
+    attach(&mut live[1], &mut files, 1, peer, sibling, 1);
+    assert!(files.matches(&live, |entry| entry.id));
+    files.get(0, old).unwrap().descriptor = Some(70);
+    files.get(1, peer).unwrap().descriptor = Some(90);
+
+    let [slot, other] = &mut live;
+    owners.register_balanced(peer, 1 << PEER).unwrap();
+    let grant = owners.dispatch_local(PEER).unwrap().unwrap();
+    let active = registry
+        .assign(other, 1, PEER, grant.generation(), reservation)
+        .unwrap();
+    assert_eq!(active.record.id, grant.thread());
+    assert!(files.owns(0, old));
+    let retired = registry.detach(slot, 0, reservation).unwrap();
+    assert_eq!(retired.record.id, old);
+    assert!(files.retire(0, old));
+    assert_eq!(closed.each_ref().map(Cell::get), [1, 0, 0]);
+    registry.commit_retirement(retired.retirement).unwrap();
+
+    attach(slot, &mut files, 0, next, replacement, 2);
+    assert!(!files.owns(0, old));
+    assert!(files.get(0, old).is_none());
+    assert!(!files.retire(0, old));
+    assert_eq!(files.get(0, next).unwrap().descriptor, None);
+    assert_eq!(files.get(1, peer).unwrap().descriptor, Some(90));
+
+    owners.register_balanced(next, 1 << BSP).unwrap();
+    let local = owners.dispatch_local(BSP).unwrap().unwrap();
+    let assigned = registry
+        .assign(slot, 0, BSP, local.generation(), reservation)
+        .unwrap();
+    assert_eq!(assigned.record.id, local.thread());
+    // A stale inactive-root observation consumes no authority to detach.
+    // The refused pin is intentionally left charged, just as in production.
+    assert!(matches!(
+        registry.withdraw(assigned.pin, BSP, 0, local.generation(), || Some(previous)),
+        Err(RootError::Mismatch)
+    ));
+    assert!(matches!(
+        registry.detach(slot, 0, reservation),
+        Err(RootError::Pinned)
+    ));
+    assert_eq!(reservation(slot.as_ref().unwrap()), replacement);
+    assert!(files.owns(0, next));
+    assert_eq!(closed.each_ref().map(Cell::get), [1, 0, 0]);
+
+    // Use the actual mutable loan after the neighboring slot was recycled.
+    active.record.slices += 1;
+    let accepted = owners.accept_return(PEER, PEER, grant).unwrap();
+    let receipt = registry
+        .withdraw(active.pin, PEER, 1, accepted.generation(), || {
+            inactive(active.record)
+        })
+        .unwrap();
+    let (run, origin) = owners
+        .accept_reduction(PEER, BSP, Some(BSP), accepted)
+        .unwrap();
+    assert_eq!(
+        registry.consume_return(receipt, origin, run.generation(), sibling),
+        Ok(1)
+    );
+    owners.finish(PEER, &run, Disposition::Retired).unwrap();
+    assert_eq!(files.get(1, peer).unwrap().descriptor, Some(90));
+    let detached = registry.detach(other, 1, reservation).unwrap();
+    assert_eq!(detached.record.slices, 1);
+    assert!(files.retire(1, peer));
+    registry.commit_retirement(detached.retirement).unwrap();
+    assert!(files.matches(&live, |entry| entry.id));
+    assert_eq!(closed.each_ref().map(Cell::get), [1, 1, 0]);
+    assert_eq!(
+        registry.verify_shutdown(&live, inactive),
+        Err(RootError::Pinned)
+    );
+    assert_eq!(owners.revoke_inactive(BSP), Err(OwnerError::ActiveGrant));
+}
