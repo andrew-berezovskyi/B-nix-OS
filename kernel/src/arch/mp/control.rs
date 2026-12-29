@@ -325,6 +325,9 @@ impl Queue {
     const IDLE_JOINED: u64 = 25;
     const IDLE_EXPIRED: u64 = 26;
     const IDLE_UNCONFIRMED: u64 = 27;
+    const IDLE_OFFER: u64 = 28;
+    const IDLE_MISSED: u64 = 29;
+    const IDLE_PREP_FAILED: u64 = 30;
 
     /// A single acquire avoids passing over a short-lived predecessor during
     /// its transition to the next job. Only this one successor carries proof.
@@ -334,15 +337,27 @@ impl Queue {
             return true;
         }
         let phase = observed & 0xff;
-        (Self::IDLE_PREP..=Self::IDLE_UNCONFIRMED).contains(&phase)
+        (Self::IDLE_PREP..=Self::IDLE_PREP_FAILED).contains(&phase)
             && generation
                 .checked_add(1)
                 .and_then(|next| Self::state(owner, next, phase))
                 == Some(observed)
     }
 
+    /// The BSP must have consumed the first delivery before the AP starts
+    /// its local watchdog. An offer is not permission to send the next IPI.
+    pub(super) fn offer_idle(&self, owner: usize, generation: u64) -> bool {
+        self.successor(owner, generation, Self::WAKE_DONE, Self::IDLE_OFFER)
+    }
+
     pub(super) fn claim_idle(&self, owner: usize, generation: u64) -> bool {
-        self.successor(owner, generation, Self::WAKE_DONE, Self::IDLE_PREP)
+        self.matches(owner, generation, Self::IDLE_OFFER)
+            && self.change(owner, generation, Self::IDLE_OFFER, Self::IDLE_PREP)
+    }
+
+    pub(super) fn expire_idle_offer(&self, owner: usize, generation: u64) -> bool {
+        self.successor(owner, generation, Self::WAKE_DONE, Self::IDLE_MISSED)
+            || self.change(owner, generation, Self::IDLE_OFFER, Self::IDLE_MISSED)
     }
 
     pub(super) fn arm_idle(&self, owner: usize, generation: u64) -> bool {
@@ -391,7 +406,7 @@ impl Queue {
     /// Closing READY excludes a sender. After the send claim we cannot
     /// prove non-delivery. No expiry can stand in for a directed receipt.
     pub(super) fn expire_idle(&self, owner: usize, generation: u64) -> bool {
-        self.change(owner, generation, Self::IDLE_PREP, Self::IDLE_EXPIRED)
+        self.change(owner, generation, Self::IDLE_PREP, Self::IDLE_PREP_FAILED)
             || self.change(owner, generation, Self::IDLE_READY, Self::IDLE_EXPIRED)
             || self.change(
                 owner,
@@ -403,8 +418,22 @@ impl Queue {
     }
 
     pub(super) fn idle_failed(&self, owner: usize, generation: u64) -> bool {
-        self.matches(owner, generation, Self::IDLE_EXPIRED)
-            || self.matches(owner, generation, Self::IDLE_UNCONFIRMED)
+        self.idle_failure(owner, generation).is_some()
+    }
+
+    pub(super) fn idle_failure(&self, owner: usize, generation: u64) -> Option<&'static str> {
+        let word = self.0.load(Ordering::Acquire);
+        let phase = word & 0xff;
+        if Self::state(owner, generation, phase) != Some(word) {
+            return None;
+        }
+        match phase {
+            Self::IDLE_MISSED => Some("post-wake offer missed the masked receiver"),
+            Self::IDLE_PREP_FAILED => Some("post-wake preparation failed before READY"),
+            Self::IDLE_EXPIRED => Some("post-wake receiver expired after READY before send"),
+            Self::IDLE_UNCONFIRMED => Some("post-wake receiver could not confirm issued command"),
+            _ => None,
+        }
     }
 }
 
@@ -802,7 +831,7 @@ mod tests {
         }
     }
 
-    fn preparing_idle(q: &Queue) {
+    fn finished_directed(q: &Queue) {
         handoff(q, 1);
         assert!(!q.claim_idle(1, 5));
         assert!(q.offer_wake(1, 5));
@@ -814,6 +843,37 @@ mod tests {
         assert!(!q.claim_idle(1, 6));
         assert!(q.finish_wake(1, 5));
         assert!(q.observed_wake_done(1, 5));
+        assert!(!q.claim_idle(1, 6));
+    }
+
+    #[test]
+    fn absent_or_late_sender_never_starts_the_watchdog_or_opens_delivery() {
+        for offered in [false, true] {
+            let q = Queue::new();
+            finished_directed(&q);
+            if offered {
+                assert!(q.offer_idle(1, 6));
+            }
+            assert!(!q.expire_idle_offer(0, 6));
+            assert!(!q.expire_idle_offer(1, 7));
+            assert!(q.expire_idle_offer(1, 6));
+            assert!(q.observed_wake_done(1, 5));
+            assert!(q.idle_failed(1, 6));
+            assert!(!q.offer_idle(1, 6));
+            assert!(!q.claim_idle(1, 6));
+            assert!(!q.arm_idle(1, 6));
+            assert!(!q.begin_idle_send(1, 6));
+        }
+    }
+
+    fn preparing_idle(q: &Queue) {
+        finished_directed(q);
+        assert!(!q.offer_idle(2, 6));
+        assert!(!q.offer_idle(1, 7));
+        assert!(q.offer_idle(1, 6));
+        assert!(!q.offer_idle(1, 6));
+        assert!(!q.owns_idle(1, 6));
+        assert!(!q.begin_idle_send(1, 6));
         for (owner, generation) in [(0, 6), (2, 6), (1, 5), (1, 7), (1, 0), (1, u64::MAX)] {
             assert!(!q.claim_idle(owner, generation));
         }
@@ -841,7 +901,7 @@ mod tests {
         assert!(q.expire_idle(1, 6));
         // The BSP's READY-or-failure wait can now terminate immediately.
         assert!(q.idle_failed(1, 6));
-        assert!(q.matches(1, 6, Queue::IDLE_EXPIRED));
+        assert!(q.matches(1, 6, Queue::IDLE_PREP_FAILED));
         assert!(!q.idle_ready(1, 6));
         assert!(!q.owns_idle(1, 6));
         assert!(!q.arm_idle(1, 6));

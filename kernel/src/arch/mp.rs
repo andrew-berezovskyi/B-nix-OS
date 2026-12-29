@@ -818,10 +818,13 @@ fn wake_after_handoff(boot: &Boot, slot: usize) -> Result<(), &'static str> {
 #[cfg(not(feature = "vm-test"))]
 fn repeat_after_wake(boot: &Boot, slot: usize) -> Result<(usize, usize), &'static str> {
     let queue = &CONTROL[slot];
-    if !bounded_wait(|| queue.idle_ready(slot, IDLE_WAKE) || queue.idle_failed(slot, IDLE_WAKE))
+    if !queue.offer_idle(slot, IDLE_WAKE)
+        || !bounded_wait(|| queue.idle_ready(slot, IDLE_WAKE) || queue.idle_failed(slot, IDLE_WAKE))
         || !queue.idle_ready(slot, IDLE_WAKE)
     {
-        return Err("post-wake CPU did not arm a bounded supervisor sleep");
+        return Err(queue
+            .idle_failure(slot, IDLE_WAKE)
+            .unwrap_or("post-wake sender could not establish READY within its bound"));
     }
     local_apic_timer::send(boot, slot, Pulse::Repeat)?;
     if !queue.idle_sent(slot, IDLE_WAKE)
@@ -1105,12 +1108,15 @@ fn run_timer_control(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64) {
         || !local_apic_timer::run(slot, lapic, root, top, bytes, Pulse::Wake)
         || !parked()
         || !queue.finish_wake(slot, DIRECTED_WAKE)
-        || !queue.claim_idle(slot, IDLE_WAKE)
     {
         super::halt();
     }
-    // The exact successful predecessor supplies one local successor with
-    // the same guarded supervisor stack. No AP grant poll precedes its HLT.
+    // Remain masked with the timer stopped until the sender has checked
+    // generation five. There is still no poll between READY and STI/HLT.
+    if !bounded_wait(|| queue.claim_idle(slot, IDLE_WAKE)) {
+        queue.expire_idle_offer(slot, IDLE_WAKE);
+        return;
+    }
     let arrived = parked() && local_apic_timer::run(slot, lapic, root, top, bytes, Pulse::Repeat);
     if !parked() {
         super::halt();
