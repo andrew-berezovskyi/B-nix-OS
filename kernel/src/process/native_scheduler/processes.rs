@@ -975,27 +975,21 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             .expect("registered native root lifetime");
     }
 
+    #[cfg(feature = "vm-test")]
     fn close_archive(&mut self, index: usize, id: Pid) {
         assert!(self.archive_files.retire(index, id));
     }
 
     #[cfg(not(feature = "vm-test"))]
     fn retire_task(&mut self, index: usize, id: Pid, frames: &mut impl FrameAccess) {
-        assert!(self.archive_files.owns(index, id));
-        let detached = self
-            .root_ledger
-            .detach(&mut self.live[index], index, |entry| {
-                assert_eq!(entry.id, id);
-                Self::root_reservation(&entry.task)
-            })
-            .expect("native root retirement accounting");
-        self.close_archive(index, id);
-        let retained = detached.record.task.retire_retaining_root(frames);
-        assert_eq!(retained.accounted_frames(), detached.reservation.frames);
-        self.root_ledger
-            .commit_retirement(detached.retirement)
-            .expect("withdraw exact closed reservation before root release");
-        assert_eq!(retained.release(frames), detached.reservation.frames);
+        execution::retire_task(
+            &mut self.live[index],
+            index,
+            id,
+            &self.root_ledger,
+            &mut self.archive_files,
+            frames,
+        );
     }
 
     /// Revoke the inactive owner and every pending condition before freeing
