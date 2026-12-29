@@ -3121,10 +3121,12 @@ mod tests {
         let commit = Profile::VirtioStreaming { reopen: false };
         let reopen = Profile::VirtioStreaming { reopen: true };
         let unlink = |reopen| {
-            TraceSource::Fixture(Profile::VirtioNamespaceEdit(virtio_namespace::edit::Phase {
-                operation: virtio_namespace::edit::Operation::Unlink,
-                reopen,
-            }))
+            TraceSource::Fixture(Profile::VirtioNamespaceEdit(
+                virtio_namespace::edit::Phase {
+                    operation: virtio_namespace::edit::Operation::Unlink,
+                    reopen,
+                },
+            ))
         };
         let base = concat!(
             "virtio_queue_notify\nvirtio_blk_handle_read\nvirtio_blk_handle_write\n",
