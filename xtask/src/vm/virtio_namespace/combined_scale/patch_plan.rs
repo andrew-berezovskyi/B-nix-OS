@@ -179,6 +179,7 @@ impl WritableBlockDevice for Fixture<'_> {
         } else {
             assert_eq!(counts.flushes, 0);
             assert_eq!(stages[counts.writes as usize], lba);
+            wire::authorize_stage(counts, lba, bytes).unwrap();
             self.guard.begin_stage(lba).unwrap();
         }
         assert_eq!(bytes, sector(self.expected, lba));
@@ -208,6 +209,47 @@ impl WritableBlockDevice for Fixture<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[test]
+fn combined_scale_stage_requires_exact_position_bytes_and_no_prior_barrier() {
+    let mut image = initial_image(TAG);
+    expected_patch(&mut image);
+    for writes in 0..5 {
+        let counts = Counts {
+            writes,
+            flushes: 0,
+            commits: 0,
+        };
+        let block = 1105 + writes;
+        let page = sector(&mut image, block);
+        assert_eq!(wire::authorize_stage(counts, block, page), Ok(()));
+        for wrong in [0, 1, block - 1, block + 1, 70000, u64::MAX] {
+            assert!(wire::authorize_stage(counts, wrong, page).is_err());
+        }
+        for wrong in [
+            Counts {
+                flushes: 1,
+                ..counts
+            },
+            Counts {
+                commits: 1,
+                ..counts
+            },
+            Counts {
+                writes: u64::MAX,
+                ..counts
+            },
+        ] {
+            assert!(wire::authorize_stage(wrong, block, page).is_err());
+        }
+        assert!(wire::authorize_stage(counts, block, &page[..WIDTH - 1]).is_err());
+        for offset in [0, 1, 2, WIDTH - 2, WIDTH - 1] {
+            page[offset] ^= 1;
+            assert!(wire::authorize_stage(counts, block, page).is_err());
+            page[offset] ^= 1;
+        }
     }
 }
 
