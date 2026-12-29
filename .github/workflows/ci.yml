@@ -542,6 +542,7 @@ jobs:
       - name: Commit and reopen a real 32 MiB RootFS file in QEMU
         env:
           BNIX_STORAGE_QEMU_TRACE: "1"
+          BNIX_STORAGE_TRACE_TIMESTAMPS: "1"
         run: |
           set -o pipefail
           mkdir -p target/bnix
