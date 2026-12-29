@@ -23,6 +23,8 @@ use crate::{
 pub(super) struct BoundRun<Slot> {
     run: Run,
     slot: Slot,
+    // The topology value can be copied. The right to enter is CPU-local.
+    _local: core::marker::PhantomData<*const ()>,
 }
 
 impl<Slot: Copy> BoundRun<Slot> {
@@ -47,6 +49,23 @@ impl<Slot: Copy> BoundRun<Slot> {
 type DispatchSlot = crate::arch::mp::NativeCpuSlot;
 #[cfg(test)]
 type DispatchSlot = usize;
+
+// Resolution may cross a thread boundary only after local withdrawal.
+// If a bound grant ever acquires Send or Sync, the inferred witness below
+// becomes ambiguous. Check the real kernel slot as well as the host ordinal.
+const _: fn() = || {
+    trait Local<W> {
+        fn check() {}
+    }
+    struct Transfer;
+    struct Share;
+    impl<T> Local<()> for T {}
+    impl<T: Send> Local<Transfer> for T {}
+    impl<T: Sync> Local<Share> for T {}
+    let _ = <BoundRun<DispatchSlot> as Local<_>>::check;
+    fn movable<T: Send + 'static>() {}
+    movable::<AcceptedReturn>();
+};
 
 /// The physical origin stays attached to its queue-issued grant until
 /// reduction. There is no constructor outside the verified return path.
@@ -217,17 +236,41 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         self.dispatch_bound(queue, slot)
     }
 
-    /// The caller supplies the masked registered CPU for this logical queue.
-    /// Return the sole active grant with its physical execution authority.
-    pub(super) fn dispatch_bound(
+    /// A cached topology observation is not local dispatch authority.
+    /// Resample the masked, vacant entry binding before queue removal.
+    fn dispatch_bound(
         &self,
         cpu: Cpu,
         slot: DispatchSlot,
     ) -> Result<Option<BoundRun<DispatchSlot>>, Error> {
+        #[cfg(not(test))]
+        let observe = crate::process::idle_native_owner;
+        #[cfg(test)]
+        let observe = || Some(slot);
+        self.pull_local(cpu, slot, observe)
+    }
+
+    fn pull_local(
+        &self,
+        cpu: Cpu,
+        slot: DispatchSlot,
+        observe: impl FnOnce() -> Option<DispatchSlot>,
+    ) -> Result<Option<BoundRun<DispatchSlot>>, Error> {
         self.check_route(cpu, slot)?;
+        // Never inspect hardware inside the runnable leaf. Shutdown can
+        // still win this interval; admit rechecks closure under the lock.
+        if observe() != Some(slot) {
+            return Err(Error::NotOwner);
+        }
         self.admit(|owners| owners.dispatch(cpu))
             .map_err(AdmissionError::cause)
-            .map(|next| next.map(|run| BoundRun { run, slot }))
+            .map(|next| {
+                next.map(|run| BoundRun {
+                    run,
+                    slot,
+                    _local: core::marker::PhantomData,
+                })
+            })
     }
 
     /// Acquire a fresh leaf only for the authoritative running-generation
@@ -554,9 +597,14 @@ mod tests {
             std::thread::scope(|scope| {
                 let dispatch = |cpu| {
                     start.wait();
-                    let result = owner.dispatch_local(cpu);
+                    let observed = owner.dispatch_local(cpu);
                     assert!(test_interrupts_enabled());
-                    result
+                    observed.map(|next| {
+                        next.map(|bound| {
+                            assert_eq!(bound.thread(), id(cpu as u64 + 1));
+                            owner.accept_return(cpu, cpu, bound).unwrap()
+                        })
+                    })
                 };
                 let local = scope.spawn(move || dispatch(0));
                 let peer = scope.spawn(move || dispatch(1));
@@ -565,10 +613,8 @@ mod tests {
                 for (cpu, observed) in [(0, local.join().unwrap()), (1, peer.join().unwrap())] {
                     assert_eq!(owner.dispatch_local(cpu), Err(Error::CpuUnavailable));
                     match observed {
-                        Ok(Some(grant)) => {
-                            assert_eq!(grant.thread(), id(cpu as u64 + 1));
+                        Ok(Some(accepted)) => {
                             assert_eq!(owner.revoke_inactive(0), Err(Error::ActiveGrant));
-                            let accepted = owner.accept_return(cpu, cpu, grant).unwrap();
                             let (run, origin) =
                                 owner.accept_reduction(cpu, 0, Some(0), accepted).unwrap();
                             assert_eq!(origin, cpu);
@@ -878,6 +924,85 @@ mod tests {
         assert_eq!(origin, 7);
         assert!(test_interrupts_enabled());
         owner.finish(0, &run, Disposition::Retired).unwrap();
+        assert!(owner.is_drained());
+    }
+
+    #[test]
+    fn missing_or_changed_idle_observation_cannot_dequeue_even_on_a_valid_route() {
+        let owner = RunnableOwner::<2, 4, 2>::from_routes(3, [None, Some(0), None, None]).unwrap();
+        for raw in [1, 2] {
+            owner.register_balanced(id(raw), 1).unwrap();
+        }
+        for observed in [None, Some(0), Some(usize::MAX)] {
+            assert_eq!(
+                owner.pull_local(0, 3, || {
+                    assert!(test_interrupts_enabled());
+                    assert!(owner.owners.try_lock().is_some());
+                    observed
+                }),
+                Err(Error::NotOwner)
+            );
+            assert!(test_interrupts_enabled());
+        }
+        for expected in [1, 2] {
+            let bound = owner.dispatch_local(3).unwrap().unwrap();
+            assert_eq!(
+                (bound.thread(), bound.generation()),
+                (id(expected), expected + 2)
+            );
+            let returned = owner.accept_return(0, 3, bound).unwrap();
+            let (run, origin) = owner.accept_reduction(0, 3, Some(3), returned).unwrap();
+            assert_eq!(origin, 3);
+            owner.finish(0, &run, Disposition::Retired).unwrap();
+        }
+        assert!(owner.is_drained());
+    }
+
+    #[test]
+    fn close_between_idle_observation_and_local_dispatch_keeps_the_ready_work() {
+        let owner = RunnableOwner::<1, 2, 1>::new().unwrap();
+        owner.register_balanced(id(1), 2).unwrap();
+        let result = owner.pull_local(1, 1, || {
+            assert!(owner.owners.try_lock().is_some());
+            owner.close_admission();
+            Some(1)
+        });
+        assert_eq!(result, Err(Error::CpuUnavailable));
+        assert_eq!(owner.is_empty(1), Ok(false));
+        owner.revoke_inactive(1).unwrap();
+        assert!(owner.is_drained());
+        assert!(test_interrupts_enabled());
+    }
+
+    #[test]
+    fn peer_pulls_its_own_generation_and_only_the_verified_return_crosses_the_scope() {
+        let owner = RunnableOwner::<2, 2, 1>::new().unwrap();
+        owner.register_balanced(id(1), 1).unwrap();
+        owner.register_balanced(id(2), 2).unwrap();
+        let local = owner.dispatch_local(0).unwrap().unwrap();
+        let first = local.generation();
+        let peer = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let bound = owner.dispatch_local(1).unwrap().unwrap();
+                    assert_eq!((bound.queue(), bound.slot(), bound.thread()), (1, 1, id(2)));
+                    assert!(test_interrupts_enabled());
+                    owner.accept_return(bound.queue(), 1, bound).unwrap()
+                })
+                .join()
+                .unwrap()
+        });
+        assert!(peer.generation() > first);
+        let local = owner.accept_return(0, 0, local).unwrap();
+        for (returned, slot) in [(peer, 1), (local, 0)] {
+            let (run, origin) = owner
+                .accept_reduction(returned.queue(), 0, Some(0), returned)
+                .unwrap();
+            assert_eq!((origin, run.queue()), (slot, slot));
+            owner
+                .finish(run.queue(), &run, Disposition::Retired)
+                .unwrap();
+        }
         assert!(owner.is_drained());
     }
 
