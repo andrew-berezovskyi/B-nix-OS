@@ -209,7 +209,9 @@ pub(super) fn parked_ap_entry_valid(slot: usize, lapic: u32, rsp0: u64, bytes: u
         return false;
     }
     let entry = &AP_ENTRY[slot];
-    if !entry_bound(entry, rsp0, EntryPhase::Idle) {
+    // The verified local TSS and idle scratch establish entry ownership.
+    // A parked CPU must also have released its real task publication.
+    if !entry_bound(entry, rsp0, EntryPhase::Idle) || !super::mp::secondary_context_vacant(slot) {
         return false;
     }
     #[cfg(not(feature = "vm-test"))]
