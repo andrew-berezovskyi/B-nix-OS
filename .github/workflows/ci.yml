@@ -654,18 +654,23 @@ jobs:
       - name: Lint the combined storage kernel and shell
         run: |
           BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-combined-readonly-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-service -- -D warnings
+          BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-combined-readonly-v1 cargo clippy --locked -p bnix-kernel --target x86_64-unknown-none --features storage-read-guard -- -D warnings
           cargo clippy --locked -p bnix-shell --target x86_64-unknown-none --features storage-probe -- -D warnings
       - name: Check combined read-only volume admission, complete file reads and teardown
         run: |
           set -o pipefail
           mkdir -p target/bnix
           cargo xtask test --suite storage-combined-service 2>&1 | tee target/bnix/ordinary-combined-storage.result.txt
+          cargo xtask test --suite storage-combined-guard 2>&1 | tee target/bnix/ordinary-combined-guard.result.txt
       - name: Record disposable media hashes
         if: always()
         run: |
           set -o pipefail
           if test -d target/bnix/storage-combined-service; then
             find target/bnix/storage-combined-service -type f -name write-probe.raw -print0 | sort -z | xargs -0 -r sha256sum > target/bnix/ordinary-combined-storage-media.sha256
+          fi
+          if test -d target/bnix/storage-combined-guard; then
+            find target/bnix/storage-combined-guard -type f -name write-probe.raw -print0 | sort -z | xargs -0 -r sha256sum > target/bnix/ordinary-combined-guard-media.sha256
           fi
       - name: Upload combined storage evidence
         if: always()
@@ -683,6 +688,12 @@ jobs:
             target/bnix/normal/bnix.iso
             target/bnix/ordinary-combined-storage.result.txt
             target/bnix/ordinary-combined-storage-media.sha256
+            target/bnix/storage-combined-guard/*.log
+            target/bnix/storage-combined-guard/*.result.txt
+            target/bnix/storage-combined-guard/private/bnix.iso
+            target/bnix/storage-combined-guard/disk-*/write-probe.raw
+            target/bnix/ordinary-combined-guard.result.txt
+            target/bnix/ordinary-combined-guard-media.sha256
 
   range-storage:
     runs-on: ubuntu-24.04

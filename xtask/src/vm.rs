@@ -39,6 +39,7 @@ pub enum Profile {
     StorageService,
     StorageInventoryService,
     StorageCombinedService,
+    StorageCombinedGuard,
     StorageWriteService,
     StorageReopenService,
     StorageRenameService,
@@ -239,6 +240,7 @@ impl Profile {
             Self::StorageService => "storage-service",
             Self::StorageInventoryService => "storage-inventory-service",
             Self::StorageCombinedService => "storage-combined-service",
+            Self::StorageCombinedGuard => "storage-combined-guard",
             Self::StorageWriteService => "storage-write-service",
             Self::StorageReopenService => "storage-reopen-service",
             Self::StorageRenameService => "storage-rename-service",
@@ -443,6 +445,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             | Profile::StorageService
             | Profile::StorageInventoryService
             | Profile::StorageCombinedService
+            | Profile::StorageCombinedGuard
             | Profile::StorageWriteService
             | Profile::StorageReopenService
             | Profile::StorageRenameService
@@ -494,13 +497,19 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
     } else {
         cargo.args(["--features", "bnix-init/supervisor"]);
     }
-    if matches!(profile, Profile::StorageCombinedService) {
-        cargo
-            .args(["--features", "bnix-kernel/storage-service"])
-            .env(
-                "BNIX_STORAGE_SERVICE_PROFILE",
-                "q35-rootfs-combined-readonly-v1",
-            );
+    if matches!(
+        profile,
+        Profile::StorageCombinedService | Profile::StorageCombinedGuard
+    ) {
+        let feature = if matches!(profile, Profile::StorageCombinedGuard) {
+            "bnix-kernel/storage-read-guard"
+        } else {
+            "bnix-kernel/storage-service"
+        };
+        cargo.args(["--features", feature]).env(
+            "BNIX_STORAGE_SERVICE_PROFILE",
+            "q35-rootfs-combined-readonly-v1",
+        );
     }
     if matches!(profile, Profile::StorageInventoryService) {
         cargo

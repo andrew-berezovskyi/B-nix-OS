@@ -12,7 +12,7 @@ use super::{
 };
 
 mod combined_readonly;
-pub(crate) use combined_readonly::storage_combined_service;
+pub(crate) use combined_readonly::{storage_combined_guard, storage_combined_service};
 mod native_full_volume;
 mod native_large_fixed_range;
 mod planner_loan;
@@ -1180,6 +1180,7 @@ fn stock_shell_refusal(suite: &str) -> Result {
                 ap_timer_verdict(log, 1, true)?;
                 frozen_tables_verdict(log, INIT_STARTED)?;
                 if log.lines().filter(|&line| line == UNKNOWN).count() != expected_refusals
+                    || log.contains("BNIX_STORAGE_COMBINED_GUARD")
                     || log.contains("storage-fd-fault-ready")
                     || log.contains("storage-fd-fresh-ok")
                     || log.contains("storage-rw-write-ok")

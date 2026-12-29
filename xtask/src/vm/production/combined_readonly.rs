@@ -69,20 +69,39 @@ fn progress(log: &str, mounted: bool) -> Result {
 }
 
 pub(crate) fn storage_combined_service() -> Result {
+    run(Profile::StorageCombinedService)
+}
+
+pub(crate) fn storage_combined_guard() -> Result {
+    run(Profile::StorageCombinedGuard)
+}
+
+fn run(profile: Profile) -> Result {
     use CombinedPhase::*;
-    let profile = Profile::StorageCombinedService;
+    let guarded = matches!(profile, Profile::StorageCombinedGuard);
     let output = profile.output();
     let iso = private_shell_image(profile, &output.join("private"), "storage-probe", true)?;
     for cpu in ["qemu64", "max"] {
         for (name, phase, readonly, generation) in [
             ("wrong-tag", WrongTag, true, None),
             ("writable", Initial, false, None),
-            ("retained-name", RetainedName, true, None),
+            if guarded {
+                ("initial-name", InitialName, true, None)
+            } else {
+                ("retained-name", RetainedName, true, None)
+            },
             ("original", Initial, true, Some(8_u64)),
             ("patched", Patched, true, Some(9)),
             ("grown", Created, true, Some(10)),
         ] {
-            let id = format!("combined-ro-{name}-{cpu}");
+            let reject_generation = guarded && matches!(phase, Patched | Created);
+            let generation = generation.filter(|_| !reject_generation);
+            let prefix = if guarded {
+                "combined-guard"
+            } else {
+                "combined-ro"
+            };
+            let id = format!("{prefix}-{name}-{cpu}");
             let digest = phase
                 .sha256()
                 .ok_or("combined phase lacks a pinned digest")?;
@@ -110,8 +129,11 @@ pub(crate) fn storage_combined_service() -> Result {
                     (g + 1) % 2,
                     g - 1
                 )
-            } else if phase == RetainedName {
-                checkpoint(disk.path(), 10)?;
+            } else if reject_generation {
+                checkpoint(disk.path(), if phase == Patched { 9 } else { 10 })?;
+                "refused reason=combined-initial-generation".to_owned()
+            } else if matches!(phase, RetainedName | InitialName) {
+                checkpoint(disk.path(), if phase == InitialName { 8 } else { 10 })?;
                 "refused reason=combined-wire".to_owned()
             } else if readonly {
                 "refused reason=gpt-identity".to_owned()
@@ -134,6 +156,7 @@ pub(crate) fn storage_combined_service() -> Result {
             let boot = boot_case_with_budget(command, &output, &id, &input, gate, |log| {
                 super::super::native_topology_verdict(log, 1)?;
                 ap_timer_verdict(log, 1, true)?;
+                guard_verdict(log, guarded && generation.is_some())?;
                 storage_result_verdict(log, "BNIX_STORAGE_SERVICE ", &marker, true)?;
                 let point = generation.map(|g| checkpoint(disk.path(), g)).transpose()?;
                 native_owner_checkpoint_verdict(
@@ -157,7 +180,89 @@ pub(crate) fn storage_combined_service() -> Result {
             println!("PASS {id} whole readonly image unchanged sha256={digest}");
         }
     }
-    stock_shell_refusal("combined-ro")
+    if guarded {
+        Ok(())
+    } else {
+        stock_shell_refusal("combined-ro")
+    }
+}
+
+const GUARD: &str = "BNIX_STORAGE_COMBINED_GUARD_RO generation=8 peer=7 capacity=1023 current=1021 previous=1021 maps=4 lookup=1015 writes=0 flushes=0 commits=0";
+
+fn guard_verdict(log: &str, required: bool) -> Result {
+    let mut lines = log
+        .lines()
+        .filter(|line| line.contains("BNIX_STORAGE_COMBINED_GUARD"));
+    let Some(line) = lines.next() else {
+        return if required {
+            Err("missing combined guard".into())
+        } else {
+            Ok(())
+        };
+    };
+    if !required || lines.next().is_some() {
+        return Err("unexpected or repeated combined guard".into());
+    }
+    let mut fields = line
+        .strip_prefix(GUARD)
+        .ok_or("invalid combined guard")?
+        .split_ascii_whitespace();
+    let mut number = |key: &str| -> Result<u64> {
+        Ok(fields
+            .next()
+            .and_then(|s| s.strip_prefix(key))
+            .ok_or("missing guard counter")?
+            .parse()?)
+    };
+    let before = number("live_before=")?;
+    let held = number("live_held=")?;
+    let after = number("live_after=")?;
+    let count = number("allocations_before=")?;
+    let peak = number("allocations_held=")?;
+    let retired = number("allocations_after=")?;
+    if fields.next().is_some()
+        || before == 0
+        || count == 0
+        || line
+            != format!(
+                "{GUARD} live_before={before} live_held={held} live_after={after} allocations_before={count} allocations_held={peak} allocations_after={retired}"
+            )
+        || held.checked_sub(before) != Some(65536)
+        || held > 262144
+        || before != after
+        || peak.checked_sub(count) != Some(4)
+        || count != retired
+        || !matches!((log.find(DEVICE_CLAIM_PREFIX), log.find(line), log.find(INIT_STARTED)), (Some(a),Some(b),Some(c)) if a < b && b < c)
+    {
+        return Err("invalid combined guard allocation or retirement order".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn guard_requires_a_unique_balanced_allocation_before_init() {
+    let row = format!(
+        "{GUARD} live_before=84000 live_held=149536 live_after=84000 allocations_before=7 allocations_held=11 allocations_after=7"
+    );
+    let good = format!("{DEVICE_CLAIM_PREFIX}\n{row}\n{INIT_STARTED}");
+    guard_verdict(&good, true).unwrap();
+    guard_verdict("", false).unwrap();
+    assert!(guard_verdict(&good, false).is_err());
+    for bad in [
+        String::new(),
+        format!("{good}\n{row}"),
+        format!("{DEVICE_CLAIM_PREFIX}\n{INIT_STARTED}\n{row}"),
+        good.replace("writes=0", "writes=1"),
+        good.replace(" live_before=", "live_before="),
+        good.replace("live_before=", "live_before=+"),
+        good.replace("149536", "149535"),
+        good.replace("after=84000", "after=84001"),
+        good.replace("held=11", "held=10"),
+        good.replace("after=7", "after=8"),
+        good.replace("peer=7", "peer=8"),
+    ] {
+        assert!(guard_verdict(&bad, true).is_err(), "{bad}");
+    }
 }
 
 #[test]

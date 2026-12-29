@@ -78,6 +78,7 @@ pub(crate) enum CombinedPhase {
     Patched,
     Created,
     RetainedName,
+    InitialName,
     WrongTag,
 }
 
@@ -87,6 +88,7 @@ impl CombinedPhase {
             Self::Initial => INITIAL_SHA256,
             Self::Patched => PATCHED_SHA256,
             Self::Created => CREATED_SHA256,
+            Self::InitialName => "7f679b5021baff270eb21e9bae5bcc13cb3bcf1211dcf244d05dedead847dc5c",
             Self::RetainedName => {
                 "ac112ee45daa0683e555eb552c2a32aa9299f2aa8233ffd088bf8fc2742da0db"
             }
@@ -104,7 +106,7 @@ impl CombinedPhase {
         if matches!(self, Self::Created | Self::RetainedName) {
             expected_create(&mut image);
         }
-        if self == Self::RetainedName {
+        if matches!(self, Self::RetainedName | Self::InitialName) {
             alternate_retained_leaf(sector(&mut image, 54));
         }
         let mut reference = Vec::new();
