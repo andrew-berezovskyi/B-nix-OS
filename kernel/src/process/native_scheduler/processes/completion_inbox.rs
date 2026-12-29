@@ -31,6 +31,26 @@ pub(super) struct Ticket<'owner, T, const C: usize> {
     generation: u64,
 }
 
+/// Stays with the dispatching reducer while the ticket travels to an executor.
+/// No public constructor, cloning, cross-thread transfer or raw slot lookup.
+#[must_use]
+pub(super) struct Receiver<'owner, T, const C: usize> {
+    inbox: &'owner Inbox<T, C>,
+    physical: usize,
+    queue: usize,
+    generation: u64,
+    local: core::marker::PhantomData<*mut ()>,
+}
+
+impl<T: Send + 'static, const C: usize> Receiver<'_, T, C> {
+    /// Early polling must return the same authority, never reopen the row.
+    pub(super) fn try_receive(self) -> Result<T, Self> {
+        self.inbox
+            .take_exact(self.physical, self.queue, self.generation)
+            .ok_or(self)
+    }
+}
+
 impl<T: Send + 'static, const C: usize> Inbox<T, C> {
     pub(super) const fn new() -> Self {
         Self {
@@ -59,7 +79,7 @@ impl<T: Send + 'static, const C: usize> Inbox<T, C> {
 
     /// Use the post-dispatch Run generation, never a ready FIFO stamp.
     /// A consumed MAX is terminal. No operation increments or wraps it here.
-    pub(super) fn reserve(
+    fn reserve_exact(
         &self,
         physical: usize,
         queue: usize,
@@ -84,9 +104,26 @@ impl<T: Send + 'static, const C: usize> Inbox<T, C> {
         })
     }
 
+    pub(super) fn reserve_pair(
+        &self,
+        physical: usize,
+        queue: usize,
+        generation: u64,
+    ) -> Option<(Ticket<'_, T, C>, Receiver<'_, T, C>)> {
+        let ticket = self.reserve_exact(physical, queue, generation)?;
+        let receiver = Receiver {
+            inbox: self,
+            physical,
+            queue,
+            generation,
+            local: core::marker::PhantomData,
+        };
+        Some((ticket, receiver))
+    }
+
     /// Only the consumer of the exact publication can reopen this row.
     /// Retain the high-water mark even after moving the result out.
-    pub(super) fn take(&self, physical: usize, queue: usize, generation: u64) -> Option<T> {
+    fn take_exact(&self, physical: usize, queue: usize, generation: u64) -> Option<T> {
         let mut rows = self.lock();
         let row = rows.get_mut(physical)?;
         if row.queue != queue
@@ -99,6 +136,21 @@ impl<T: Send + 'static, const C: usize> Inbox<T, C> {
             unreachable!("exact completion phase checked under the same leaf");
         };
         Some(value)
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserve(
+        &self,
+        physical: usize,
+        queue: usize,
+        generation: u64,
+    ) -> Option<Ticket<'_, T, C>> {
+        self.reserve_exact(physical, queue, generation)
+    }
+
+    #[cfg(test)]
+    pub(super) fn take(&self, physical: usize, queue: usize, generation: u64) -> Option<T> {
+        self.take_exact(physical, queue, generation)
     }
 
     /// A coherent snapshot, including every producer still executing.
@@ -133,6 +185,26 @@ impl<T: Send + 'static, const C: usize> Ticket<'_, T, C> {
 mod tests {
     use super::*;
     use crate::arch::irq_lock::test_interrupts_enabled;
+
+    #[test]
+    fn reducer_keeps_exact_authority_while_two_executors_publish_in_reverse() {
+        let inbox = Inbox::<u64, 2>::new();
+        let (a, first) = inbox.reserve_pair(0, 1, 7).unwrap();
+        let (b, second) = inbox.reserve_pair(1, 0, 8).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || b.publish(28).unwrap()).join().unwrap();
+            let Err(first) = first.try_receive() else {
+                panic!("consumed a peer result");
+            };
+            assert_eq!(second.try_receive().ok(), Some(28));
+            assert!(!inbox.is_empty());
+            scope.spawn(move || a.publish(17).unwrap()).join().unwrap();
+            assert_eq!(first.try_receive().ok(), Some(17));
+        });
+        assert!(inbox.is_empty());
+        assert!(inbox.reserve_pair(0, 1, 7).is_none());
+        assert!(test_interrupts_enabled());
+    }
 
     #[test]
     fn only_one_pending_or_published_value_per_physical_owner() {

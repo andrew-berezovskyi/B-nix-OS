@@ -1187,7 +1187,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             let physical = run.slot().index();
             let queue = run.queue();
             let generation = run.generation();
-            let (lease, ready_owner, ticket) = {
+            let (lease, ready_owner, ticket, receiver) = {
                 let Self {
                     live,
                     root_ledger,
@@ -1197,8 +1197,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 } = &mut owner[0];
                 // Reserve capacity before entry. No inbox guard crosses a
                 // root change, queue operation or call into the guest.
-                let ticket = completions
-                    .reserve(physical, queue, generation)
+                let (ticket, receiver) = completions
+                    .reserve_pair(physical, queue, generation)
                     .expect("unique completion capacity for active dispatch");
                 let lease = execution::ExecutionLease::prepare(
                     run,
@@ -1208,7 +1208,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     can_read,
                     external.is_some(),
                 );
-                (lease, &*owners, ticket)
+                (lease, &*owners, ticket, receiver)
             };
             let completion = lease.execute(ready_owner);
             assert_eq!(completion.accepted.generation(), generation);
@@ -1220,10 +1220,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             // a fresh hardware observation before consuming its receipt.
             let reducer = Self::dispatch_cpu().expect("masked native completion receiver");
             assert_eq!(Some(reducer), crate::arch::mp::native_bsp_slot());
-            let completion = owner[0]
-                .completions
-                .take(physical, queue, generation)
-                .expect("exact native completion for bootstrap reduction");
+            let Ok(completion) = receiver.try_receive() else {
+                panic!("missing exact native completion for bootstrap reduction");
+            };
             // Borrow services, frame authority and the whole scheduler only
             // after exact owner validation and execution withdrawal.
             let scheduler = &mut owner[0];
