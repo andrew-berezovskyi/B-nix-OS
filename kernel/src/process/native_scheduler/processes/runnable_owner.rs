@@ -141,6 +141,28 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         self.transact(|owners| owners.dispatch(cpu))
     }
 
+    /// Resolve the observed physical slot through the immutable boot map.
+    /// Never use a topology index as a queue or fall back to queue zero.
+    /// Admission is still checked under the queue lock on every dispatch.
+    pub(super) fn dispatch_local(
+        &self,
+        slot: DispatchSlot,
+    ) -> Result<Option<BoundRun<DispatchSlot>>, Error> {
+        #[cfg(not(test))]
+        let index = slot.index();
+        #[cfg(test)]
+        let index = slot;
+        if index >= C {
+            return Err(Error::NotOwner);
+        }
+        let queue = self
+            .physical
+            .iter()
+            .position(|&physical| usize::from(physical) == index)
+            .ok_or(Error::NotOwner)?;
+        self.dispatch_bound(queue, slot)
+    }
+
     /// The caller supplies the masked registered CPU for this logical queue.
     /// Return the sole active grant with its physical execution authority.
     pub(super) fn dispatch_bound(
@@ -515,6 +537,24 @@ mod tests {
         let (run, origin) = owner.accept_reduction(0, 1, Some(1), accepted).unwrap();
         assert_eq!(origin, 1);
         owner.finish(0, &run, Disposition::Retired).unwrap();
+        assert!(owner.is_drained());
+    }
+
+    #[test]
+    fn local_dispatch_never_borrows_another_slots_ready_task() {
+        let owner = RunnableOwner::<2, 4, 1>::from_routes(2, [None, Some(0), None, None]).unwrap();
+        assert_eq!(owner.register_balanced(id(1), 1), Ok(0));
+        for absent in [1, 3, 4, 255, usize::MAX] {
+            assert_eq!(owner.dispatch_local(absent), Err(Error::NotOwner));
+        }
+        assert_eq!(owner.dispatch_local(0), Err(Error::CpuUnavailable));
+        let bound = owner.dispatch_local(2).unwrap().unwrap();
+        assert_eq!((bound.queue(), bound.slot(), bound.thread()), (0, 2, id(1)));
+        assert_eq!(owner.dispatch_local(2), Err(Error::ActiveGrant));
+        let accepted = owner.accept_return(bound.queue(), 2, bound).unwrap();
+        let (run, _) = owner.accept_reduction(0, 2, Some(2), accepted).unwrap();
+        owner.finish(0, &run, Disposition::Retired).unwrap();
+        assert_eq!(owner.dispatch_local(2), Ok(None));
         assert!(owner.is_drained());
     }
 

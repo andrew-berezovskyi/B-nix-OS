@@ -448,7 +448,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     fn next_run(&self) -> Result<runnable_owner::BoundRun<crate::arch::mp::NativeCpuSlot>, Error> {
         let cpu = Self::dispatch_cpu()?;
         self.owners
-            .dispatch_bound(BSP_QUEUE, cpu)
+            .dispatch_local(cpu)
             .map_err(|_| Error::Control("native queue dispatch ownership failed"))?
             .ok_or(Error::Control("process table has no runnable task"))
     }
