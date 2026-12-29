@@ -2,7 +2,7 @@
 
 ## Current baseline
 
-Start with the [December 29 integration record](checkpoints/2026-12-29.md). The restored 1580ca0 host regression passed and 6e0ce54 passed 7/7 including final FLUSH EIO and reopen. Compare the integration tip with a044816 on the combined verification branch before applying later candidates. Main remains owner-gated.
+Start with the [December 29 integration record](checkpoints/2026-12-29.md). The integration branch advanced to `a044816478ff3f185ccaf2d7bc566a5bf3cffa4c` after 7/7 CI. Check `codex/m4-dec29-ownership-check` for the next candidate. Verify exact ancestry and its gates before promoting anything. Investigate the [separate streaming failures](checkpoints/2026-12-29.md#traced-streaming-control) using fresh media on Linux. Main remains owner-gated.
 
 ## Previous handoffs
 
