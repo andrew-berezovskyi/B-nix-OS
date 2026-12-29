@@ -2993,12 +2993,24 @@ fn split_root_nested_create_and_remove_preserve_both_leaf_pages_across_reopen() 
 
 #[test]
 fn split_root_nested_directory_edits_preserve_peers_and_refuse_unconfirmed_roots() {
+    let lookup_new = |disk: &mut Disk, expected: Checkpoint| {
+        let mut root = [0; WIDTH];
+        let mut reader = Reader::open(disk, VOLUME, &mut root).unwrap();
+        assert_eq!(reader.checkpoint(), expected);
+        let mut lookup = Lookup::new();
+        let scratch = nested_tree_lookup(&mut lookup);
+        reader
+            .open_parent_for_edit("docs/notes/new", OWNER, scratch.path, scratch.limits)
+            .map(|grant| grant.metadata())
+    };
     for fail in [true, false] {
         let mut disk = split_root_single_index();
         let original = disk.sectors;
         disk.fail_flush = fail;
         let mut owner = mount(&mut disk);
         owner.register(id(1), OWNER).unwrap();
+        let initial = owner.checkpoint();
+        assert_eq!(initial.generation, id(8));
         let mkdir = edit_nested_directory(&mut owner, id(1), "docs/notes", "new", Some(0o700), &[]);
         if fail {
             assert!(matches!(
@@ -3012,13 +3024,39 @@ fn split_root_nested_directory_edits_preserve_peers_and_refuse_unconfirmed_roots
             ));
             assert!(owner.requires_recovery());
             assert_eq!(&owner.device.sectors[..4], &original[..4]);
-            assert_eq!(mount(&mut disk).checkpoint().generation, id(8));
+            assert_eq!(mount(&mut disk).checkpoint(), initial);
+            assert_eq!(
+                lookup_new(&mut disk, initial),
+                Err(volume_read::Error::Missing)
+            );
         } else {
             mkdir.unwrap();
+            let created = owner.checkpoint();
+            assert_eq!(created.generation, id(9));
+            let child = lookup_new(&mut disk, created).unwrap();
+            assert_eq!(child.directory.inode, native_id(9));
+            assert_eq!(child.directory.mode, 0o700);
+            assert_eq!(child.parent, id(3));
             let mut reopened = mount(&mut disk);
+            assert_eq!(reopened.checkpoint(), created);
             reopened.register(id(1), OWNER).unwrap();
             edit_nested_directory(&mut reopened, id(1), "docs/notes", "new", None, &[]).unwrap();
-            assert_eq!(mount(&mut disk).checkpoint().generation, id(10));
+            let removed = reopened.checkpoint();
+            assert_eq!(removed.generation, id(10));
+            assert_eq!(mount(&mut disk).checkpoint(), removed);
+            assert_eq!(
+                lookup_new(&mut disk, removed),
+                Err(volume_read::Error::Missing)
+            );
+
+            let pair = crate::recover(&mut disk, &mut [0; WIDTH]).unwrap();
+            assert_eq!(pair.checkpoint, removed);
+            assert_eq!(pair.other.unwrap(), created);
+            // Hide only the latest slot from a fresh reader. The retained
+            // tree must still resolve the identical child after rmdir.
+            disk.read_fault = Some((u64::from(pair.slot), false));
+            assert_eq!(lookup_new(&mut disk, created), Ok(child));
+            disk.read_fault = None;
         }
         for lba in [4, 6, 7, 13, 14, 18] {
             assert_eq!(disk.sectors[lba], original[lba]);
