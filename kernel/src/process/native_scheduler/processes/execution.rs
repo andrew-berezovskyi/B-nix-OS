@@ -63,7 +63,9 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         }
     }
 
-    pub(super) fn execute(self) -> PendingCompletion<'scope, 'kernel, N> {
+    /// The local continuation has no scheduler queue handle. A returned
+    /// value here is still pinned and cannot be sent to the scheduler.
+    fn run_local(&mut self) -> Result<Slice, Error> {
         // Even a failed native entry must restore the kernel context before
         // the scheduler can withdraw the pin and retire the active grant.
         assert_eq!(idle_native_owner(), Some(self.run.slot()));
@@ -77,40 +79,23 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
             .space
             .require_dispatch_idle(self.run.slot())
             .expect("dispatch returned to the inactive root");
-        PendingCompletion {
-            restored: self.task,
-            registry: self.registry,
-            pin: self.pin,
-            bound: self.run,
-            index: self.index,
-            result,
-            _local: core::marker::PhantomData,
-        }
+        result
     }
-}
 
-/// A restored slice still owns its pin. Execution cannot acknowledge its own
-/// queue state. The scheduler consumes this value before handling any result.
-#[must_use]
-pub(super) struct PendingCompletion<'scope, 'kernel, const N: usize> {
-    restored: &'scope Task<'kernel>,
-    registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
-    pin: ExecutionPin<RootIdentity, NativeCpuSlot>,
-    bound: BoundRun<NativeCpuSlot>,
-    index: usize,
-    result: Result<Slice, Error>,
-    _local: core::marker::PhantomData<*const ()>,
-}
-
-impl<const N: usize> PendingCompletion<'_, '_, N> {
-    pub(super) fn complete(
-        self,
+    /// Consume all local task access on the executor. The first queue access
+    /// occurs after the continuation has returned; no grant guard spans entry.
+    /// Success and failure both produce only an owned, inactive-root result.
+    pub(super) fn execute(
+        mut self,
         owners: &RunnableOwner<N, { super::OWNER_QUEUES }, N>,
     ) -> Completion {
+        let result = self.run_local();
         assert!(paging::interrupts_disabled());
+        // Keep the task, local owner and pin here. The reducer cannot finish
+        // a withdrawal using its own later hardware observation.
         let current_cpu = idle_native_owner().expect("return requires its verified idle owner");
         let accepted = owners
-            .accept_return(BSP_QUEUE, current_cpu, self.bound)
+            .accept_return(BSP_QUEUE, current_cpu, self.run)
             .expect("exact running generation and physical owner on return");
         // Only the value grant escaped the queue leaf. A mismatch above
         // must leave the execution pin charged, even on a failed slice.
@@ -125,18 +110,15 @@ impl<const N: usize> PendingCompletion<'_, '_, N> {
                     if idle_native_owner() != Some(current_cpu) {
                         return None;
                     }
-                    self.restored
-                        .space
-                        .require_dispatch_idle(current_cpu)
-                        .ok()?;
-                    Some(Processes::<N>::root_reservation(self.restored))
+                    self.task.space.require_dispatch_idle(current_cpu).ok()?;
+                    Some(Processes::<N>::root_reservation(self.task))
                 },
             )
             .expect("exact native root execution withdrawal");
         Completion {
             accepted,
             receipt,
-            result: self.result,
+            result,
         }
     }
 }

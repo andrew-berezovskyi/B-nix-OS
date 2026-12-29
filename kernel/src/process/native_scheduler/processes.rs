@@ -120,6 +120,14 @@ struct Completion {
     result: Result<Slice, Error>,
 }
 
+// Check the real handoff, including every blocked syscall payload and the
+// error path. Execution leases remain CPU-local. No transport is implied.
+#[cfg(not(feature = "vm-test"))]
+const _: fn() = || {
+    fn owned<T: Send + 'static>() {}
+    owned::<Completion>();
+};
+
 struct Live<'kernel> {
     id: Pid,
     task: Task<'kernel>,
@@ -1172,8 +1180,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 );
                 (lease, &*owners)
             };
-            let restored = lease.execute();
-            let completion = restored.complete(ready_owner);
+            let completion = lease.execute(ready_owner);
             // Borrow services, frame authority and the whole scheduler only
             // after exact owner validation and execution withdrawal.
             let scheduler = &mut owner[0];
