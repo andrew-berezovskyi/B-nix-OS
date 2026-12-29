@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Offline BNIX 0x39 streaming evidence. Exit 0 means analysis completed only.
+
+Supply the retained phase-specific serial and optionally its result, QEMU log
+and disposable write-probe.raw. Use --phase reopen for a fresh read-only boot.
+The plain text QEMU backend has no common clock with the guest. A status-only
+completion can be consistent with a block barrier, but virtqueue_flush itself
+is used-ring publication, and neither event proves durable media.
+"""
+
+import argparse
+from collections import Counter
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+SECTOR = 512
+FIRST = 2048
+DATA = FIRST + 66769
+SECTORS = 65536
+ROOT_WRITES = SECTORS + 3
+DISK_SIZE = 143360 * SECTOR
+
+
+@contextmanager
+def regular(path, maximum):
+    """Open only retained regular evidence, never a disk endpoint."""
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
+        raise ValueError(f"expected a bounded regular file: {path}")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        pinned = os.fstat(file.fileno())
+        if not stat.S_ISREG(pinned.st_mode) or not os.path.samestat(info, pinned):
+            raise ValueError(f"evidence changed while opening: {path}")
+        yield file
+        end = os.fstat(file.fileno())
+        if (end.st_size, end.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
+            raise ValueError(f"evidence changed while reading: {path}")
+
+
+def guest(serial, report, phase):
+    """Keep launcher cutoff and guest barrier failure as independent facts."""
+    host = re.fullmatch(r"timeout after [0-9]+(?:\.[0-9]+)?s", report.strip())
+    errors = re.findall(
+        r"^Streaming write: AfterStage \{ error: Publish\(Device \{ phase: "
+        r"(RootFlush|CheckpointFlush), error: ([A-Za-z]+(?:\([A-Za-z]+\))?) \}\), "
+        r"completed_data_blocks: ([0-9]+) \}$", serial, re.M
+    )
+    timings = [line for line in serial.splitlines()
+               if line.startswith("BNIX_VIRTIO_FLUSH_TIMING ")]
+    deadlines = []
+    for line in timings:
+        match = re.fullmatch(
+            r"BNIX_VIRTIO_FLUSH_TIMING begin_tsc=(\d+) end_tsc=Some\((\d+)\) polls=(\d+) "
+            r"used_start=(\d+) used_last=Some\((\d+)\) status=None result=Timeout "
+            r"deadline_tsc=Some\((\d+)\) timeout=Some\(Deadline\) deadline_resampled=1", line
+        )
+        if match:
+            start, end, polls, used, last, deadline = map(int, match.groups())
+            if start < deadline <= end and polls and used == last:
+                deadlines.append(line)
+    barriers = [p for p, _, _ in errors]
+    contradiction = bool(errors and (phase != "commit" or len(errors) != 1
+                                     or int(errors[0][2]) != SECTORS))
+    if contradiction:
+        result = "inconsistent-guest-evidence"
+    elif errors:
+        result = "guest-publication-error"
+        if errors[0][1] == "Timeout" and len(deadlines) == 1 and timings[-1] == deadlines[0]:
+            result = "guest-barrier-deadline"
+    elif host:
+        result = "host-cutoff"
+    elif any(line.startswith("BNIX_VIRTIO_STREAMING ") and f" phase={phase} " in line
+             for line in serial.splitlines()):
+        result = "guest-marker-observed"
+    else:
+        result = "unclassified"
+    return {"classification": result, "runner": report.strip(), "host_cutoff": bool(host),
+            "guest_barriers": barriers, "guest_errors": errors,
+            "flush_timing": timings, "boot_ok": "BNIX_BOOT_OK" in serial.splitlines(),
+            "panic": "BNIX_PANIC " in serial, "streaming_marker": any(
+                line.startswith("BNIX_VIRTIO_STREAMING ") for line in serial.splitlines())}
+
+
+def trace_requests(lines, phase):
+    """Follow one serial VirtIO request at a time from notification to publication."""
+    events = Counter()
+    faults = Counter()
+    active = None
+    writes = 0
+    published_writes = 0
+    empty_notifications = 0
+    first_mismatch = None
+    candidates = []
+    pool = set()
+    tail = []
+    digest = hashlib.sha256()
+    partial = False
+    for number, data in enumerate(lines, 1):
+        digest.update(data)
+        if not data.endswith(b"\n"):
+            partial = True
+            break
+        line = data.decode("ascii", errors="replace").strip()
+        event = line.partition(" ")[0]
+        if event == "serial_write":
+            continue  # UART telemetry is outside the storage request stream.
+        events[event] += 1
+        tail = tail[-6:] + [line]
+        if event == "virtio_queue_notify":
+            if active and (active["op"] != "unknown" or active["status"] is not None):
+                faults["unfinished_before_next_notification"] += 1
+            elif active:
+                empty_notifications += 1
+            match = re.search(r" n 0 vq (\S+)$", line)
+            if not match:
+                faults["unexpected_queue"] += 1
+                active = None
+                continue
+            active = {"line": number, "queue": match[1], "op": "unknown",
+                      "status": None, "fill": None}
+        elif event in ("virtio_blk_handle_write", "virtio_blk_handle_read"):
+            match = re.search(r" req (\S+) sector (\d+) nsectors (\d+)$", line)
+            if not active or not match or active["op"] != "unknown" or active["status"] is not None:
+                faults["unexpected_handle"] += 1
+                continue
+            request, lba, count = match.groups()
+            lba, count = int(lba), int(count)
+            active.update(op=event.removeprefix("virtio_blk_handle_"), req=request,
+                          lba=lba, count=count)
+            if active["op"] == "write":
+                expected = DATA + writes if writes < ROOT_WRITES else FIRST
+                if first_mismatch is None and (phase == "reopen" or writes > ROOT_WRITES
+                                               or lba != expected or count != 1):
+                    first_mismatch = {"ordinal": writes + 1, "lba": lba, "count": count}
+                writes += 1
+        elif event == "virtio_blk_req_complete":
+            match = re.search(r" req (\S+) status (\d+)$", line)
+            if not active or not match or active["status"] is not None:
+                faults["unexpected_completion"] += 1
+                continue
+            request, status = match.groups()
+            if request != active.get("req", request):
+                faults["request_identity"] += 1
+            active.update(req=request, status=int(status))
+            if active["status"]:
+                faults["device_status"] += 1
+        elif event == "virtqueue_fill":
+            match = re.search(r" vq (\S+) elem (\S+) len (\d+) idx 0$", line)
+            if not active or not match or active["status"] is None or active["fill"] is not None:
+                faults["unexpected_fill"] += 1
+                continue
+            queue, elem, length = match.groups()
+            active["fill"] = int(length)
+            if active["queue"] != queue or active["req"] != elem:
+                faults["ring_identity"] += 1
+            if int(length) != (1 + 512 * active["count"] if active["op"] == "read" else 1):
+                faults["used_length"] += 1
+        elif event == "virtqueue_flush":
+            if not active or active["fill"] is None or not line.endswith(
+                    f" vq {active['queue']} count 1"):
+                faults["unexpected_ring_publication"] += 1
+                continue
+            if active["op"] == "write":
+                published_writes += 1
+            if active["op"] == "unknown":
+                if len(candidates) < 3:
+                    candidates.append({"after_writes": writes, "line": number,
+                                       "status": active["status"], "notification": active["line"]})
+                else:
+                    faults["excess_untyped_requests"] += 1
+            active = None
+        elif event in ("thread_pool_submit", "thread_pool_complete"):
+            # QEMU pool request addresses are reused. Opaque may change on completion.
+            match = re.search(r" pool (\S+) req (\S+) opaque \S+(?: ret (-?\d+))?$", line)
+            if not match:
+                faults["pool_format"] += 1
+                continue
+            key = match[1], match[2]
+            if event == "thread_pool_submit":
+                if key in pool or match[3] is not None:
+                    faults["pool_submit"] += 1
+                pool.add(key)
+            elif key not in pool or match[3] is None:
+                faults["pool_completion"] += 1
+            else:
+                pool.remove(key)
+                if int(match[3]):
+                    faults["backend_error"] += 1
+        elif event == "file_flush_fdatasync_failed":
+            faults["backend_sync_failure"] += 1
+    if phase == "reopen" and candidates:
+        faults["untyped_reopen"] += 1
+    if candidates and [e["after_writes"] for e in candidates] != [
+            ROOT_WRITES, ROOT_WRITES + 1][:len(candidates)]:
+        faults["untyped_order"] += 1
+    if faults or first_mismatch:
+        state = "inconsistent"
+    elif partial or active:
+        state = "truncated-line" if partial else "open-request-at-cutoff"
+    elif pool:
+        state = "open-backend-at-cutoff"
+    elif not events["virtqueue_flush"]:
+        state = "no-ring-evidence"
+    elif phase == "reopen":
+        state = "read-only-observed"
+    elif writes < ROOT_WRITES:
+        state = "prefix-before-root-barrier"
+    elif len(candidates) == 2:
+        state = "two-status-only-publications"
+    elif writes > ROOT_WRITES and not candidates:
+        state = "missing-root-publication"
+    else:
+        state = "partial-publication"
+    return {"shape": state, "pending_pool": len(pool), "tail": tail,
+            "sha256": digest.hexdigest(), "events": dict(events),
+            "empty_notifications": empty_notifications,
+            "writes": writes, "ring_published_writes": published_writes,
+            "untyped_status_only": candidates, "unfinished": active,
+            "unterminated_last_line": partial, "issues": dict(faults),
+            "first_write_mismatch": first_mismatch}
+
+
+def media(file):
+    """Observe bytes only. Stop short of asserting a valid checkpoint or recovery."""
+    sha = hashlib.sha256()
+    for block in iter(lambda: file.read(1024 * 1024), b""):
+        sha.update(block)
+    if file.tell() != DISK_SIZE:
+        raise ValueError("unexpected streaming fixture size")
+
+    def block(lba):
+        file.seek(lba * SECTOR)
+        return file.read(SECTOR)
+
+    generation = []
+    for slot in (FIRST, FIRST + 1):
+        sector = block(slot)
+        if sector[:8] != b"BNIXROOT" or sector[40:56] != bytes.fromhex(
+                "030039b4696e00408000000000000001"):
+            raise ValueError("not the streaming checkpoint fixture")
+        generation.append([int.from_bytes(sector[i:i + 8], "little") for i in (24, 32)])
+    # Compare all sectors, including the tail beyond the first mismatch.
+    file.seek(DATA * SECTOR)
+    prefix = matches = empty = 0
+    for i in range(SECTORS):
+        actual = file.read(SECTOR)
+        if actual == bytes(SECTOR):
+            empty += 1
+            continue
+        expected = bytes((j * 23 + j // 257 * 11 + j // 1048576 * 7 + 145) & 255
+                         for j in range(i * SECTOR, (i + 1) * SECTOR))
+        if actual == expected:
+            matches += 1
+            if i == prefix:
+                prefix += 1
+    return {"sha256": sha.hexdigest(), "pattern_prefix_blocks": prefix,
+            "pattern_blocks": matches, "zero_blocks": empty,
+            "other_blocks": SECTORS - matches - empty, "slot_generation_root_fields": generation,
+            "metadata_nonzero": [any(block(DATA + i)) for i in range(SECTORS, SECTORS + 3)]}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--phase", choices=("commit", "reopen"), default="commit")
+    parser.add_argument("--serial", required=True, type=Path)
+    for name in ("trace", "raw", "result"):
+        parser.add_argument("--" + name, type=Path)
+    args = parser.parse_args(argv)
+    try:
+        def read(path):
+            with regular(path, 1024 * 1024) as file:
+                return file.read().decode("utf-8", errors="replace").replace("\r", "")
+
+        evidence = {"phase": args.phase, "guest": guest(read(args.serial),
+                    read(args.result) if args.result else "", args.phase),
+                    "trace": None, "media": None, "diagnostic_only": True}
+        if args.trace:
+            with regular(args.trace, 512 * 1024 * 1024) as file:
+                evidence["trace"] = trace_requests(file, args.phase)
+        if args.raw:
+            with regular(args.raw, DISK_SIZE) as file:
+                evidence["media"] = media(file)
+        print(json.dumps(evidence, sort_keys=True))
+        return 0
+    except (OSError, ValueError) as error:
+        print(f"stream evidence: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
