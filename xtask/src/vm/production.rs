@@ -1119,10 +1119,12 @@ pub(crate) fn storage_lifecycle() -> Result {
         verify_guest_media(boot, disk.verify_committed())?;
         println!("PASS {id} whole disposable image unchanged");
     }
-    stock_shell_refusal()
+    stock_shell_refusal("lifecycle")
 }
 
-fn stock_shell_refusal() -> Result {
+// Both suites boot the stock image in the same output directory. Keep their
+// serial, result and firmware files distinct in a combined regression.
+fn stock_shell_refusal(suite: &str) -> Result {
     let iso = image(Profile::Normal)?;
     let output = Profile::Normal.output();
     const UNKNOWN: &str = "shell: unknown command";
@@ -1175,7 +1177,7 @@ fn stock_shell_refusal() -> Result {
         .filter(|(required, _)| *required == UNKNOWN)
         .count();
     for cpu in ["qemu64", "max"] {
-        let id = format!("stock-storage-probe-refusal-{cpu}");
+        let id = format!("stock-storage-probe-refusal-{suite}-{cpu}");
         let vars = copy_vars(&output, &id)?;
         boot_case(
             qemu(&iso, &vars, 256, 1, true, cpu),

@@ -113,7 +113,7 @@ pub(crate) fn storage_nested_large_fixed_range_service() -> Result {
             &COMMANDS,
         )?;
     }
-    stock_shell_refusal()
+    stock_shell_refusal("large-fixed-range")
 }
 
 // The small ordinary fixture parser intentionally only admits 4096 sectors.
