@@ -57,6 +57,11 @@ enum State {
         cpu: Cpu,
         generation: u64,
     },
+    #[cfg(any(not(feature = "vm-test"), test))]
+    Returning {
+        cpu: Cpu,
+        generation: u64,
+    },
     Blocked {
         cpu: Cpu,
         generation: u64,
@@ -145,6 +150,16 @@ impl Wake {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct WakeClaim {
     wake: Wake,
+}
+
+/// Consuming IPC return authority. The Run remains the CPU's sole active
+/// context, but cannot finish or park independently during publication.
+#[cfg(any(not(feature = "vm-test"), test))]
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReturnGrant {
+    sender: Run,
+    peer: Option<WakeClaim>,
 }
 
 pub(crate) enum Disposition {
@@ -331,11 +346,20 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         Ok(cpu)
     }
 
+    fn has_active(&self, cpu: Cpu) -> bool {
+        self.entries
+            .iter()
+            .flatten()
+            .any(|entry| match entry.state {
+                State::Running { cpu: owner, .. } => owner == cpu,
+                #[cfg(any(not(feature = "vm-test"), test))]
+                State::Returning { cpu: owner, .. } => owner == cpu,
+                _ => false,
+            })
+    }
+
     fn runnable_load(&self, cpu: Cpu) -> usize {
-        let active =
-            self.entries.iter().flatten().any(
-                |entry| matches!(entry.state, State::Running { cpu: owner, .. } if owner == cpu),
-            );
+        let active = self.has_active(cpu);
         #[cfg(any(not(feature = "vm-test"), test))]
         let pending = self.entries.iter().flatten().filter(|entry| matches!(entry.state, State::PendingChild { cpu: owner, .. } | State::Waking { cpu: owner, .. } if owner == cpu)).count();
         #[cfg(all(feature = "vm-test", not(test)))]
@@ -348,12 +372,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
     /// or its sequence; no second context can become Running on that CPU.
     pub(crate) fn dispatch(&mut self, cpu: Cpu) -> Result<Option<Run>, Error> {
         self.require_cpu(cpu)?;
-        if self
-            .entries
-            .iter()
-            .flatten()
-            .any(|entry| matches!(entry.state, State::Running { cpu: owner, .. } if owner == cpu))
-        {
+        if self.has_active(cpu) {
             return Err(Error::ActiveGrant);
         }
         if self.ready[cpu].is_empty() {
@@ -455,6 +474,89 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
             self.require_room(cpu)?;
         }
         self.require_stamps(1 + u64::from(peer.is_some()))
+    }
+
+    /// Reserve the active return stamp and, if needed, the receiver's
+    /// additional ready slot and stamp. No early FIFO order is assigned.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn reserve_return_with_wake(
+        &mut self,
+        cpu: Cpu,
+        run: &Run,
+        peer: Option<&Wake>,
+    ) -> Result<ReturnGrant, Error> {
+        self.validate_return_with_wake(cpu, run, peer)?;
+        let index = self.running_index(cpu, run)?;
+        let peer = peer.map(|wake| self.reserve_wake(cpu, wake)).transpose()?;
+        self.set_state(
+            index,
+            State::Returning {
+                cpu,
+                generation: run.generation,
+            },
+        );
+        Ok(ReturnGrant {
+            sender: Run {
+                id: run.id,
+                cpu,
+                generation: run.generation,
+            },
+            peer,
+        })
+    }
+
+    /// Resolve both continuations in one transaction after installing results.
+    /// A refused send leaves the peer on the same mailbox block generation.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn commit_return(
+        &mut self,
+        cpu: Cpu,
+        grant: ReturnGrant,
+        peer_replied: bool,
+    ) -> Result<(), Error> {
+        self.require_cpu(cpu)?;
+        if grant.sender.cpu != cpu {
+            return Err(Error::NotOwner);
+        }
+        let sender = self.find(grant.sender.id)?;
+        if self.entry(sender).state
+            != (State::Returning {
+                cpu,
+                generation: grant.sender.generation,
+            })
+        {
+            return Err(Error::StaleGrant);
+        }
+        if peer_replied && grant.peer.is_none() {
+            return Err(Error::StaleGrant);
+        }
+        let receiver = grant
+            .peer
+            .as_ref()
+            .map(|claim| self.waking_index(cpu, claim))
+            .transpose()?;
+        self.require_stamps(0)?;
+        let last = self
+            .generation
+            .checked_add(1 + u64::from(peer_replied))
+            .ok_or(Error::GenerationExhausted)?;
+        assert!(self.runnable_load(cpu) <= Q);
+        if let (Some(index), Some(claim)) = (receiver, grant.peer) {
+            if peer_replied {
+                self.enqueue_ready(index, cpu, last - 1);
+            } else {
+                self.set_state(
+                    index,
+                    State::Blocked {
+                        cpu,
+                        generation: claim.wake.generation,
+                    },
+                );
+            }
+        }
+        self.generation = last;
+        self.enqueue_ready(sender, cpu, last);
+        Ok(())
     }
 
     /// Validate the exact pending block before the exclusive scheduler
@@ -621,6 +723,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
                     State::Ready { cpu: owner, .. }
                     | State::Running { cpu: owner, .. }
                     | State::Blocked { cpu: owner, .. }
+                    | State::Returning { cpu: owner, .. }
                     | State::PendingChild { cpu: owner, .. }
                     | State::Waking { cpu: owner, .. } => owner == cpu,
                     State::Moving { from, to, .. } => from == cpu || to == cpu,
@@ -775,7 +878,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
             .try_fold(0u64, |total, entry| {
                 let count = match entry.state {
                     State::PendingChild { .. } => 2,
-                    State::Waking { .. } => 1,
+                    State::Returning { .. } | State::Waking { .. } => 1,
                     _ => 0,
                 };
                 total.checked_add(count).ok_or(Error::GenerationExhausted)

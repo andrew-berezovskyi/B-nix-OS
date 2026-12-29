@@ -10,7 +10,9 @@ use crate::{
     arch::irq_lock::IrqLock,
     process::scheduler::{
         ThreadId,
-        ownership::{ChildGrant, Cpu, Disposition, Error, Owners, Run, Wake, WakeClaim},
+        ownership::{
+            ChildGrant, Cpu, Disposition, Error, Owners, ReturnGrant, Run, Wake, WakeClaim,
+        },
     },
 };
 
@@ -77,13 +79,22 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         self.transact(|owners| owners.commit_wake(cpu, claim))
     }
 
-    pub(super) fn validate_return_with_wake(
+    pub(super) fn reserve_return_with_wake(
         &self,
         cpu: Cpu,
         run: &Run,
         peer: Option<&Wake>,
+    ) -> Result<ReturnGrant, Error> {
+        self.transact(|owners| owners.reserve_return_with_wake(cpu, run, peer))
+    }
+
+    pub(super) fn commit_return(
+        &self,
+        cpu: Cpu,
+        grant: ReturnGrant,
+        peer_replied: bool,
     ) -> Result<(), Error> {
-        self.transact(|owners| owners.validate_return_with_wake(cpu, run, peer))
+        self.transact(|owners| owners.commit_return(cpu, grant, peer_replied))
     }
 
     pub(super) fn validate_child_after_return(
@@ -224,8 +235,12 @@ mod tests {
                         }
                     } else {
                         owner.cancel_child(cpu, &parent, grant).unwrap();
-                        owner.validate_return_with_wake(cpu, &parent, None).unwrap();
-                        owner.finish(cpu, &parent, Disposition::Retired).unwrap();
+                        let reply = owner.reserve_return_with_wake(cpu, &parent, None).unwrap();
+                        assert!(test_interrupts_enabled());
+                        owner.commit_return(cpu, reply, false).unwrap();
+                        let done = owner.dispatch(cpu).unwrap().unwrap();
+                        assert_eq!(done.thread(), parent.thread());
+                        owner.finish(cpu, &done, Disposition::Retired).unwrap();
                     }
                     assert!(test_interrupts_enabled());
                     assert!(owner.is_empty(cpu).unwrap());
@@ -233,6 +248,31 @@ mod tests {
                 });
             }
         });
+        assert!(owner.is_drained());
+    }
+
+    #[test]
+    fn ipc_peer_and_current_reply_do_not_hold_the_leaf_during_delivery() {
+        let owner = RunnableOwner::<2, 1, 2>::new().unwrap();
+        owner.register_balanced(id(1), 1).unwrap();
+        owner.register_balanced(id(2), 1).unwrap();
+        let receiver = owner.dispatch(0).unwrap().unwrap();
+        let waiting = owner.park(0, &receiver).unwrap();
+        let sender = owner.dispatch(0).unwrap().unwrap();
+        let claim = owner
+            .reserve_return_with_wake(0, &sender, Some(&waiting))
+            .unwrap();
+        assert!(test_interrupts_enabled());
+        assert!(owner.owners.try_lock().is_some());
+        assert_eq!(owner.dispatch(0), Err(Error::ActiveGrant));
+        assert_eq!(owner.validate_wake(0, &waiting), Err(Error::StaleGrant));
+        owner.commit_return(0, claim, true).unwrap();
+        assert!(test_interrupts_enabled());
+        for expected in [receiver.thread(), sender.thread()] {
+            let next = owner.dispatch(0).unwrap().unwrap();
+            assert_eq!(next.thread(), expected);
+            owner.finish(0, &next, Disposition::Retired).unwrap();
+        }
         assert!(owner.is_drained());
     }
 }
