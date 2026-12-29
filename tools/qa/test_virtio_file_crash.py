@@ -95,14 +95,15 @@ class RangeTests(unittest.TestCase):
                 events.append(dict(event="request", ordinal=ordinal,
                                    operation="flush" if lba is None else "write",
                                    offset=(lba or 0) * SECTOR, length=0 if lba is None else SECTOR))
-                if lba is None:
+                if lba is None or lba == ranges.CHECKPOINT_LBA:
                     prefix = events + [dict(event="cut", ordinal=ordinal, boundary="before")]
                     failure = (ranges.exact_failure(profile, ordinal) +
                                "\nBNIX_PANIC panicked at kernel/src/drivers/pci_read.rs:1:2:\n"
                                "VirtIO fixture failed: write-at publication refused\n")
-                    result = (35, 0, prefix, RECEIPT + failure, "disk")
+                    prior = RECEIPT if lba is None else ""
+                    result = (35, 0, prefix, prior + failure, "disk")
                     self.assertEqual(ranges.check_cut(profile, result, "before", ordinal), "disk")
-                    for bad in ["", RECEIPT.replace("Some(94)", "Some(93)"),
+                    for bad in ["" if lba is None else RECEIPT, RECEIPT.replace("Some(94)", "Some(93)"),
                                 RECEIPT.replace("RequestError", "Timeout"),
                                 RECEIPT + "BNIX_VIRTIO_POST_TIMEOUT\n"]:
                         with self.subTest(profile=profile, ordinal=ordinal, bad=bad), self.assertRaises(ValueError):
