@@ -55,47 +55,96 @@ extern "C" fn bnix_user_gate_dispatch(frame: *const Frame, request: u64) -> u64 
     crate::memory::paging::user_probe::handle_gate(frame, request)
 }
 
-/// Establish the single-BSP legacy user context policy before any CPL3 entry.
-/// The kernel, including interrupt handlers, has no FP/SIMD or FS/GS-relative code.
-pub(crate) fn init_extended_state(fsgsbase: bool) {
-    const CR0_EM_TS: u64 = (1 << 2) | (1 << 3);
-    const CR0_MP_NE: u64 = (1 << 1) | (1 << 5);
-    const CR4_OSFXSR_XMMEXCPT: u64 = (1 << 9) | (1 << 10);
-    const CR4_FSGSBASE: u64 = 1 << 16;
-    const CR4_OSXSAVE: u64 = 1 << 18;
-    const EFER: u32 = 0xc000_0080;
-    const EFER_FFXSR: u32 = 1 << 14;
-    // SAFETY: Boot calls once on the BSP at CPL0 before entering Ring 3.
-    // CPUID verified the legacy FP features and gates FSGSBASE. Disable
-    // XSAVE/AVX and AMD fast FXSAVE so CPL0 saves all legacy XMM registers.
-    // Preserve unrelated control bits, including the already installed paging policy.
+mod legacy_policy;
+use legacy_policy::Controls;
+
+const EFER: u32 = 0xc000_0080;
+const TLS_BASES: [u32; 2] = [0xc000_0100, 0xc000_0101];
+
+fn read_controls() -> Controls {
+    let cr0: u64;
+    let cr4: u64;
+    // SAFETY: CPL0 reads the local control registers without changing them.
     unsafe {
-        let mut cr0: u64;
-        let mut cr4: u64;
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        cr0 = (cr0 & !CR0_EM_TS) | CR0_MP_NE;
-        cr4 = (cr4 & !(CR4_FSGSBASE | CR4_OSXSAVE)) | CR4_OSFXSR_XMMEXCPT;
-        if fsgsbase {
-            cr4 |= CR4_FSGSBASE;
-        }
-        asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
-        asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
-        // The bootloader selectors belong to its old GDT. Install owned null
-        // selectors and explicitly clear the hidden bases before saving them.
+    }
+    Controls {
+        cr0,
+        cr4,
+        efer: read_msr(EFER),
+    }
+}
+
+fn read_msr(index: u32) -> u64 {
+    let low: u32;
+    let high: u32;
+    // SAFETY: These private callers read only EFER and the architectural
+    // FS/GS base registers on the initialized x86-64 CPU at CPL0.
+    unsafe {
+        asm!("rdmsr", in("ecx") index, out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
+    }
+    u64::from(high) << 32 | u64::from(low)
+}
+
+/// Establish the same legacy save format on this CPU before its first entry.
+/// The kernel, including interrupt handlers, has no FP/SIMD or FS/GS-relative code.
+pub(crate) fn init_extended_state(fsgsbase: bool) {
+    install_extended_state(fsgsbase);
+    #[cfg(not(feature = "vm-test"))]
+    assert!(
+        idle_extended_state(fsgsbase),
+        "BSP legacy context policy readback failed"
+    );
+}
+
+/// CPU registration initializes the ordinary AP before installing its dormant
+/// alternate GS scratch. This does not install a user gate or enable a syscall.
+#[cfg(not(feature = "vm-test"))]
+pub(super) fn init_parked_state(policy: bool, local_fsgsbase: bool) -> bool {
+    if !super::paging::interrupts_disabled() || !legacy_policy::compatible(policy, local_fsgsbase) {
+        return false;
+    }
+    install_extended_state(policy);
+    idle_extended_state(policy)
+}
+
+fn install_extended_state(fsgsbase: bool) {
+    let previous = read_controls();
+    let target = previous.legacy(fsgsbase);
+    // SAFETY: The local boot owner at CPL0 verified legacy FP support and
+    // gates FSGSBASE. Only the owned control bits change. Null selectors and
+    // hidden user bases are installed before any task can save them. The
+    // privileged alternate GS base remains owned by the entry registrar.
+    unsafe {
+        asm!("mov cr0, {}", in(reg) target.cr0, options(nostack, preserves_flags));
+        asm!("mov cr4, {}", in(reg) target.cr4, options(nostack, preserves_flags));
         asm!("mov fs, ax", "mov gs, ax", in("ax") 0_u16,
             options(nomem, nostack, preserves_flags));
-        for index in [0xc000_0100_u32, 0xc000_0101] {
+        for index in TLS_BASES {
             asm!("wrmsr", in("ecx") index, in("eax") 0_u32, in("edx") 0_u32,
                 options(nostack, preserves_flags));
         }
-        let low: u32;
-        let high: u32;
-        asm!("rdmsr", in("ecx") EFER, out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
-        if low & EFER_FFXSR != 0 {
-            asm!("wrmsr", in("ecx") EFER, in("eax") low & !EFER_FFXSR, in("edx") high, options(nostack, preserves_flags));
+        if target.efer != previous.efer {
+            // AMD fast FXSAVE must be clear so CPL0 saves every legacy XMM register.
+            asm!("wrmsr", in("ecx") EFER, in("eax") target.efer as u32,
+                in("edx") (target.efer >> 32) as u32, options(nostack, preserves_flags));
         }
     }
+}
+
+#[cfg(not(feature = "vm-test"))]
+pub(super) fn idle_extended_state(fsgsbase: bool) -> bool {
+    let fs: u16;
+    let gs: u16;
+    // SAFETY: Reading the local selectors neither loads a new selector nor
+    // touches the CPU-private alternate GS scratch used by SWAPGS.
+    unsafe {
+        asm!("mov {0:x}, fs", "mov {1:x}, gs", out(reg) fs, out(reg) gs,
+            options(nomem, nostack, preserves_flags));
+    }
+    super::paging::interrupts_disabled()
+        && read_controls().parked(fsgsbase, [fs, gs], TLS_BASES.map(read_msr))
 }
 
 #[repr(C, align(16))]

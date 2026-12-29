@@ -223,6 +223,8 @@ struct Cpu {
     tss: [u8; TSS_BYTES],
     rsp0: u64,
     topology_slot: usize,
+    #[cfg(not(feature = "vm-test"))]
+    bsp_fsgsbase: bool,
 }
 
 impl Cpu {
@@ -239,6 +241,8 @@ impl Cpu {
             tss: [0; TSS_BYTES],
             rsp0: 0,
             topology_slot: usize::MAX,
+            #[cfg(not(feature = "vm-test"))]
+            bsp_fsgsbase: false,
         }
     }
 }
@@ -384,6 +388,10 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
     } else {
         idtr
     };
+    // Freeze the BSP's user-visible feature floor before any secondary
+    // CPU receives its private launch descriptor.
+    #[cfg(not(feature = "vm-test"))]
+    let bsp_fsgsbase = super::cpu::detect()?.fsgsbase;
     let stacks = guarded_stacks();
     for (ap_index, (slot, &lapic_id)) in boot
         .cpus()
@@ -398,6 +406,12 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
         let stack_tops = core::array::from_fn(|index| stacks[ap_index * STACKS_PER_AP + index].1);
         // SAFETY: Only this BSP writes this slot before publication, with IRQs off.
         let gdt = unsafe { provision(slot_state, idtr, stack_tops, root, lapic_id, slot) };
+        #[cfg(not(feature = "vm-test"))]
+        // SAFETY: The BSP still exclusively owns this unpublished descriptor.
+        // Its immutable policy accompanies the existing CPU release.
+        unsafe {
+            addr_of_mut!((*slot_state).bsp_fsgsbase).write(bsp_fsgsbase);
+        }
         IDENTITIES
             .reserve(slot, gdt)
             .map_err(|_| "AP descriptor reservation failed")?;
@@ -457,9 +471,19 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
     ));
     let jobs = aps * 2;
     let generations = if aps == 0 { 0 } else { RETIRE_BOOT };
-    super::serial::line(format_args!(
-        "BNIX_AP_ENTRY_REGISTRY_OK cpus={count} aps={aps} registered={entry_registered} jobs={jobs} generations={generations} retired={jobs} native_owners=1 irq=masked"
-    ));
+    let report = |policy: core::fmt::Arguments<'_>| {
+        super::serial::line(format_args!(
+            "BNIX_AP_ENTRY_REGISTRY_OK cpus={count} aps={aps} registered={entry_registered} jobs={jobs} generations={generations} retired={jobs} native_owners=1 irq=masked{policy}"
+        ));
+    };
+    if cfg!(feature = "vm-test") || aps == 0 {
+        report(format_args!(""));
+    } else {
+        // Each retired control pair includes the AP's local policy readback.
+        report(format_args!(
+            " fxsave={entry_registered} tls=clear policy=matched"
+        ));
+    }
     Ok(())
 }
 
@@ -480,6 +504,15 @@ fn wait_control_retired(
     Err("AP control job retirement timed out")
 }
 
+#[cfg(not(feature = "vm-test"))]
+fn boot_fsgsbase(slot: usize, lapic: u32) -> Option<bool> {
+    let index = secondary_route(slot, lapic)?.secondary_index()?;
+    let cpu = CPUS.0.get().cast::<Cpu>().wrapping_add(index);
+    // SAFETY: The confirmed secondary's dense descriptor was published
+    // before launch and this field has no writer after the release.
+    Some(unsafe { (*cpu).bsp_fsgsbase })
+}
+
 fn run_boot_control(slot: usize, lapic: u32, root: u64, rsp0: u64) -> bool {
     let queue = &CONTROL[slot];
     let foreign = (slot + 1) % MAX_CPUS;
@@ -495,8 +528,20 @@ fn run_boot_control(slot: usize, lapic: u32, root: u64, rsp0: u64) -> bool {
     {
         return false;
     }
-    if super::cpu::detect().is_err()
-        || !super::syscall::register_parked_ap(slot, lapic, rsp0, STACK_BYTES as u64)
+    let Ok(features) = super::cpu::detect() else {
+        return false;
+    };
+    #[cfg(not(feature = "vm-test"))]
+    let Some(policy) = boot_fsgsbase(slot, lapic) else {
+        return false;
+    };
+    #[cfg(not(feature = "vm-test"))]
+    if !super::user::init_parked_state(policy, features.fsgsbase) {
+        return false;
+    }
+    #[cfg(feature = "vm-test")]
+    let _ = features; // VM jobs retain their scoped, profile-specific FP setup.
+    if !super::syscall::register_parked_ap(slot, lapic, rsp0, STACK_BYTES as u64)
         || !queue.retire(slot, REGISTER_ENTRY)
         || queue.retire(slot, REGISTER_ENTRY)
     {
@@ -523,6 +568,10 @@ fn run_boot_control(slot: usize, lapic: u32, root: u64, rsp0: u64) -> bool {
             )
             .is_none()
     {
+        return false;
+    }
+    #[cfg(not(feature = "vm-test"))]
+    if !super::user::idle_extended_state(policy) {
         return false;
     }
     // This read-only local hardware observation grants no interrupt owner.
@@ -745,10 +794,14 @@ fn run_timer_control(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64) {
     {
         super::halt();
     }
+    let Some(policy) = boot_fsgsbase(slot, lapic) else {
+        super::halt();
+    };
     let bytes = STACK_BYTES as u64;
     let parked = || {
         paging::root() == root
             && normal_timer_stack_valid(slot, lapic, top, bytes)
+            && super::user::idle_extended_state(policy)
             && super::syscall::parked_ap_entry_valid(slot, lapic, rsp0, bytes)
     };
     let delivered = parked() && local_apic_timer::run(slot, lapic, root, top, bytes, Pulse::Boot);
