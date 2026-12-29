@@ -953,8 +953,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         }
         #[cfg(not(feature = "vm-test"))]
         {
-            let cpu = crate::arch::mp::native_bsp_slot()
-                .ok_or(Error::Control("missing shutdown owner"))?;
+            let cpu = crate::process::idle_native_owner()
+                .ok_or(Error::Control("shutdown requires an idle local context"))?;
             self.root_ledger
                 .verify_shutdown(&self.live, |entry| {
                     entry.task.space.require_dispatch_idle(cpu).ok()?;
