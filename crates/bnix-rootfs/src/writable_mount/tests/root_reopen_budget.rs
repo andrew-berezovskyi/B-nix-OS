@@ -1,0 +1,85 @@
+use super::*;
+
+fn open(disk: &mut Disk<80>, nodes: usize, claims: usize) -> WritableMount<'_, Disk<80>, 3, 2> {
+    WritableMount::mount(
+        disk,
+        VOLUME,
+        &mut [0; WIDTH],
+        inventory::Scratch {
+            nodes: &mut [inventory::Node::default(); 31][..nodes],
+            jobs: &mut [],
+            claims: &mut [EMPTY; 37][..claims],
+            root: &mut [0; WIDTH],
+            leaf: &mut [0; WIDTH],
+            inode: &mut [0; WIDTH],
+        },
+        5,
+    )
+    .unwrap()
+}
+
+#[test]
+fn root_create_reserves_the_reopened_tree_before_staging() {
+    // The current tree owns two roots, two metadata extents and 30 inodes.
+    // Relocation splits both extents and adds one empty inode. The index
+    // gets a fifth metadata sector only when no empty tail is available.
+    for (trailing, mirrored) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (nodes, claims) in [(30, 37), (31, 36), (31, 37)] {
+            let mut disk = wide_root_create_disk(trailing);
+            if mirrored {
+                // Both slots initially charge a single physical root. The
+                // freshly published pair must instead charge two roots.
+                Checkpoint {
+                    volume: VOLUME,
+                    generation: id(7),
+                    root_lba: 3,
+                    root_checksum: root_checksum(&disk.sectors[3]),
+                }
+                .encode(disk.geometry(), &mut disk.sectors[0])
+                .unwrap();
+            }
+            let original = disk.sectors;
+            let mut owner = open(&mut disk, nodes, claims);
+            owner.register(id(1), OWNER).unwrap();
+            let result = owner.create_name(
+                id(1),
+                "zzzz",
+                Creation::File { mode: 0o640 },
+                &[],
+                namespace_edit::Scratch {
+                    nodes: &mut [inventory::Node::default(); 31][..nodes],
+                    jobs: &mut [],
+                    current_claims: &mut [EMPTY; 37][..claims],
+                    previous_claims: &mut [EMPTY; 34],
+                    root: &mut [0; WIDTH],
+                    leaf: &mut [0; WIDTH],
+                    index: &mut [0; WIDTH],
+                    new_leaf: &mut [0; WIDTH],
+                    new_index: &mut [0; WIDTH],
+                    transfer: &mut [0; WIDTH],
+                },
+                5,
+            );
+            if nodes == 31 && claims == 37 {
+                assert!(matches!(result, Ok(namespace_edit::Outcome::Committed(_))));
+                assert_eq!(
+                    open(&mut disk, nodes, claims).checkpoint().generation,
+                    id(9)
+                );
+            } else {
+                assert_eq!(
+                    result,
+                    Err(Error::Namespace(namespace_edit::Error::Inventory(
+                        inventory::Error::Budget
+                    )))
+                );
+                assert_eq!((disk.writes, disk.flushes), (0, 0));
+                assert_eq!(disk.sectors, original);
+                assert_eq!(
+                    open(&mut disk, nodes, claims).checkpoint().generation,
+                    id(8)
+                );
+            }
+        }
+    }
+}

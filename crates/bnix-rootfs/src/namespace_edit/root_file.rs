@@ -131,19 +131,18 @@ pub(super) fn apply<D: WritableBlockDevice>(
             budget,
             creating.then_some(inode),
         )
-        .map(|summary| summary.extent_count)
         .map_err(|error| match error {
             inventory::Error::InodeInUse(id) => Error::InodeInUse(id),
             other => Error::Inventory(other),
         })
     };
-    let current_count = scan(
+    let current = scan(
         snapshot.current,
         snapshot.previous,
         scratch.current_claims,
         selected_budget,
     )?;
-    let previous_count = scan(
+    let previous = scan(
         snapshot.previous,
         snapshot.current,
         scratch.previous_claims,
@@ -152,8 +151,8 @@ pub(super) fn apply<D: WritableBlockDevice>(
     let allocated = space::find_free(
         geometry,
         NonZeroU64::new(1 + directory_pages + index_pages + u64::from(creating)).unwrap(),
-        &scratch.current_claims[..current_count],
-        &scratch.previous_claims[..previous_count],
+        &scratch.current_claims[..current.extent_count],
+        &scratch.previous_claims[..previous.extent_count],
         pinned,
     )
     .map_err(|error| match error {
@@ -297,6 +296,28 @@ pub(super) fn apply<D: WritableBlockDevice>(
     old_root
         .encode_replaced_namespace_pages(geometry, root_lba, leaf, index, growth, scratch.root)
         .map_err(Error::Root)?;
+
+    if creating {
+        // Count the encoded runs, not just the extra blocks. Relocating a
+        // page can split a contiguous run even when the page count is fixed.
+        let next = Root::parse(geometry, root_lba, scratch.root).map_err(Error::Root)?;
+        let runs = |root: &Root<'_>| root.directory_extents().len() + root.index_extents().len();
+        let mirrored = snapshot.current.root_lba == snapshot.previous.root_lba;
+        let unchanged = current
+            .extent_count
+            .checked_sub(runs(&old_root))
+            .ok_or(Error::Stale)?;
+        // Add the empty file inode and a distinct peer root if both old
+        // checkpoints referenced the same physical block.
+        let claims = unchanged + runs(&next) + 1 + usize::from(mirrored);
+        // The summary includes the root directory, which has no index node.
+        // Its count exactly offsets the one new file node.
+        if current.files + current.directories > scratch.nodes.len()
+            || claims > scratch.current_claims.len()
+        {
+            return Err(Error::Inventory(inventory::Error::Budget));
+        }
+    }
 
     let observed = recover(device, scratch.leaf).map_err(Error::Recovery)?;
     if device.geometry() != geometry {
