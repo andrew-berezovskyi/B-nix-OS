@@ -19,9 +19,10 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    # The expanded normal/SMP matrix reached the former 20-minute job limit
-    # during RootFS recovery on run 50624730649. Guest deadlines stay unchanged.
-    timeout-minutes: 30
+    # Run 52515384494 spent 7m04s installing tools and was cancelled in
+    # the AP matrix at 30m. Reserve setup and evidence-upload time outside
+    # the existing regression budget. VM and storage deadlines are unchanged.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Install host tools
