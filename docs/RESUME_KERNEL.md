@@ -2,7 +2,11 @@
 
 ## Current baseline
 
-Integration reached `1c238dab114d7be45d84aba79607a089fc64d00e` after [seven successful jobs](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/52505676640). Check the [integration run](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/52509632986) separately. Do not promote the failed stock-proof tip alone. Next check [unlink recovery](checkpoints/2026-12-29.md#unlink-recovery) and then codex/m4-dec29-reclaim-combined. Require the additional combined read-only job on the latter. Keep ordinary application dispatch on the BSP until the shared runtime and migration gates pass.
+Start at [scoped successor](checkpoints/2026-12-29.md#scoped-successor). Confirm the current remote codex/m4-dec20-integration SHA before advancing. It reached eda81c2 after successful unlink verification. Check candidates in ancestry order under codex/m4-dec29-: reclaim-combined (b3cfc62), scope-recovery (77673a9), timer-owner (starts with 587bc44). Require all eight jobs including ordinary-combined-storage from b3cfc62 onward. Verify the pinned host suite and focused guests on the actual combined commit. Preserve separate failing logs and check CPU and storage manifests in ~/bnix-m4-<short-sha>/target/.
+
+The ordinary execution owner remains the BSP. Next establish CPU-local privileged entry and IRQ ownership, a local preemption and wake path, then concurrent dispatch with checked mapping lifetime, IPC and migration. In parallel reserve both current and prospective planner capacity, then prove native staged publication and interruption safety before allowing writes. Never infer writable tag 0x43 support from the portable mounted planner or inline guard.
+
+## Earlier December 29 history
 
 Start with the [December 29 integration record](checkpoints/2026-12-29.md#dispatch-and-volume-ownership). Confirm `codex/m4-dec20-integration` on GitHub before replaying any merge. The ordered candidate chain from `8399558e6a0abb3f5b07cc5d5027470dad699a79` is guarded-recovery (cc76ebc), scale-cuts (1ef3fa8), stock-proof (c4e89da), route-loans (09c8377), all under `codex/m4-dec29-`. Require exact green CI, relevant local checks and independent review before advancing. Investigate the [separate streaming failures](checkpoints/2026-12-29.md#traced-streaming-control) using fresh media on Linux. Main remains owner-gated.
 
