@@ -128,4 +128,5 @@ python3 -m unittest discover -s tools/qa -p test_boot_summary.py
 python3 -m unittest discover -s tools/qa -p test_pci_hotplug.py
 python3 -m unittest discover -s tools/qa -p test_durability_nbd.py
 python3 -m unittest discover -s tools/qa -p test_stream_trace.py
+python3 -m unittest discover -s tools/qa -p test_virtio_file_crash.py
 python3 -m unittest discover -s tools/qa -p test_native_full_volume.py

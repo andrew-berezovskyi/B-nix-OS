@@ -203,13 +203,25 @@ jobs:
           mkdir -p target/bnix
           export evidence="$PWD/target/bnix/mutable-crash-evidence.tar"
           trap '(cd "$scratch" && find . -type f \( -name "*.log" -o -name "*.jsonl" \) -print0 | tar --null -T - -cf "$evidence")' EXIT
-          python3 tools/qa/virtio_file_crash.py --profile "$PROFILE" --prepare-dir "$scratch/media"
+          capture=()
+          if [[ "$PROFILE" == create ]]; then
+            capture=(--also-unlink-dir "$scratch/unlink-media")
+          fi
+          python3 tools/qa/virtio_file_crash.py --profile "$PROFILE" --prepare-dir "$scratch/media" "${capture[@]}"
           python3 tools/qa/virtio_file_crash.py --profile "$PROFILE" \
             --commit-iso "$scratch/media/commit.iso" \
             --reopen-iso "$scratch/media/reopen.iso" \
             --initial "$scratch/media/initial.raw" \
             --published "$scratch/media/published.raw" \
             --run-dir "$scratch/matrix" | tee target/bnix/mutable-crash.result.txt
+          if [[ "$PROFILE" == create ]]; then
+            python3 tools/qa/virtio_file_crash.py --profile unlink \
+              --commit-iso "$scratch/unlink-media/commit.iso" \
+              --reopen-iso "$scratch/unlink-media/reopen.iso" \
+              --initial "$scratch/unlink-media/initial.raw" \
+              --published "$scratch/unlink-media/published.raw" \
+              --run-dir "$scratch/unlink-matrix" | tee target/bnix/unlink-crash.result.txt
+          fi
       - name: Upload interruption evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
