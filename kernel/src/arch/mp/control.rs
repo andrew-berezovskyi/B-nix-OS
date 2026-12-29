@@ -162,6 +162,10 @@ impl Queue {
         self.change(owner, generation, Self::PARK_READY, Self::PARK_RUNNING)
     }
 
+    pub(super) fn parked_running(&self, owner: usize, generation: u64) -> bool {
+        self.matches(owner, generation, Self::PARK_RUNNING)
+    }
+
     pub(super) fn acknowledge_parked(&self, owner: usize, generation: u64) -> bool {
         self.change(owner, generation, Self::PARK_RUNNING, Self::PARK_ACK)
     }
@@ -262,13 +266,18 @@ mod tests {
         assert!(!q.claim_parked(1, 2));
         assert!(!q.claim_parked(2, 1));
         assert!(!q.acknowledge_parked(2, 2));
+        assert!(!q.parked_running(2, 2));
         assert!(q.claim_parked(2, 2));
+        assert!(q.parked_running(2, 2));
+        assert!(!q.parked_running(1, 2));
+        assert!(!q.parked_running(2, 1));
         assert!(!q.claim_parked(2, 2));
         assert!(!q.retire(2, 2));
         assert!(!q.acknowledge_parked(1, 2));
         assert!(!q.acknowledged(2, 2));
         assert!(q.acknowledge_parked(2, 2));
         assert!(q.acknowledged(2, 2));
+        assert!(!q.parked_running(2, 2));
         assert!(!q.acknowledge_parked(2, 2));
         assert!(!q.acknowledged(2, 1));
         assert!(!q.acknowledged(1, 2));

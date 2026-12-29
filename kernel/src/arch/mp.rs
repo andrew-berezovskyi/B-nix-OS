@@ -11,6 +11,9 @@ use crate::boot::mp::{Boot, MAX_CPUS};
 use super::exceptions::Gate;
 use super::paging;
 
+#[cfg(not(feature = "vm-test"))]
+use super::local_apic_timer::{self, Pulse};
+
 mod control;
 mod registry;
 use registry::{Registry, Route};
@@ -50,7 +53,7 @@ const RETIRE_BOOT: u64 = 2;
 #[cfg(not(feature = "vm-test"))]
 pub(super) const TIMER_CONTROL: u64 = 3;
 #[cfg(not(feature = "vm-test"))]
-const PARKED_HANDOFF: u64 = TIMER_CONTROL + 1;
+pub(super) const PARKED_HANDOFF: u64 = TIMER_CONTROL + 1;
 #[cfg(not(feature = "vm-test"))]
 const TIMER_WAIT: usize = 250_000_000;
 #[cfg(not(feature = "vm-test"))]
@@ -550,8 +553,13 @@ pub(super) fn normal_timer_stack_valid(slot: usize, lapic: u32, top: u64, bytes:
 }
 
 #[cfg(not(feature = "vm-test"))]
-pub(super) fn timer_control_owned(slot: usize, lapic: u32) -> bool {
-    registered_ap(slot, lapic) && CONTROL[slot].pair_running(slot, TIMER_CONTROL)
+pub(super) fn timer_control_owned(slot: usize, lapic: u32, generation: u64) -> bool {
+    registered_ap(slot, lapic)
+        && match generation {
+            TIMER_CONTROL => CONTROL[slot].pair_running(slot, generation),
+            PARKED_HANDOFF => CONTROL[slot].parked_running(slot, generation),
+            _ => false,
+        }
 }
 
 #[cfg(not(feature = "vm-test"))]
@@ -577,6 +585,7 @@ pub(crate) fn scheduler_routes() -> Option<KernelRoutes<MAX_CPUS>> {
         available
             && TIMER_OUTCOME[slot].load(Ordering::Acquire) == TIMER_DELIVERED
             && CONTROL[slot].acknowledged(slot, PARKED_HANDOFF)
+            && local_apic_timer::counts(slot, Pulse::Rearm) == (1, 1)
     })
 }
 
@@ -621,9 +630,9 @@ pub(crate) fn complete_timer_boot(boot: &Boot) -> Result<(), &'static str> {
         }
         return Ok(());
     }
-    // Publish both grants before the common timer release. A delivered AP
-    // can immediately acknowledge its successor, regardless of which other
-    // slot the BSP is inspecting. Neither side waits on an extra barrier.
+    // Publish both grants before the common timer release. Each AP can
+    // rearm immediately after parking the first shot. It never waits for
+    // the BSP to finish its serial inspection of an earlier slot.
     for slot in owners() {
         if !CONTROL[slot].offer_pair(slot, TIMER_CONTROL) {
             // No AP can claim before the global release. Cancel every grant
@@ -636,25 +645,69 @@ pub(crate) fn complete_timer_boot(boot: &Boot) -> Result<(), &'static str> {
         }
     }
     TIMER_RESOLUTION.store(RESOLVE_AVAILABLE, Ordering::Release);
-    let mut delivered = 0;
+    let mut deliveries = 0;
+    let mut eois = 0;
     for slot in owners() {
         match wait_timer_outcome(slot)? {
-            TIMER_DELIVERED if CONTROL[slot].acknowledged(slot, PARKED_HANDOFF) => delivered += 1,
+            // A successful AP publishes after claim. Its sole remaining queue
+            // transition is RUNNING -> ACK. Read in that order so a concurrent
+            // acknowledgment cannot make both observations fail.
+            TIMER_DELIVERED
+                if CONTROL[slot].parked_running(slot, PARKED_HANDOFF)
+                    || CONTROL[slot].acknowledged(slot, PARKED_HANDOFF) =>
+            {
+                let evidence = local_apic_timer::counts(slot, Pulse::Boot);
+                if evidence != (1, 1) {
+                    return Err("AP initial timer receipt incomplete");
+                }
+                deliveries += evidence.0;
+                eois += evidence.1;
+            }
             TIMER_UNAVAILABLE if CONTROL[slot].refused(slot, TIMER_CONTROL) => {}
             TIMER_TIMEOUT if CONTROL[slot].cancel_unclaimed(slot, TIMER_CONTROL) => {}
             _ => return Err("AP timer control retired with inconsistent ownership"),
         }
     }
-    if delivered == aps {
+    if deliveries == aps {
         super::serial::line(format_args!(
-            "BNIX_AP_TIMER_OWNER_OK cpus={cpus} aps={aps} generation=3 deliveries={delivered} eois={delivered} frames=guarded lvt=masked if=masked routes=unchanged"
-        ));
-        super::serial::line(format_args!(
-            "BNIX_AP_PARKED_HANDOFF_OK cpus={cpus} aps={aps} generation=4 acknowledged={delivered} irq=masked user_owners=1"
+            "BNIX_AP_TIMER_OWNER_OK cpus={cpus} aps={aps} generation=3 deliveries={deliveries} eois={eois} frames=guarded lvt=masked if=masked routes=unchanged"
         ));
     } else {
         super::serial::line(format_args!(
-            "BNIX_AP_TIMER_OWNER_UNAVAILABLE cpus={cpus} aps={aps} deliveries={delivered} reason=local-check-failed"
+            "BNIX_AP_TIMER_OWNER_UNAVAILABLE cpus={cpus} aps={aps} deliveries={deliveries} reason=local-check-failed"
+        ));
+    }
+
+    // Wait even for a partial generation 3 population. The kernel cannot
+    // leave a successful peer running while the BSP transfers scheduler state.
+    let mut rearmed = 0;
+    let mut second_eois = 0;
+    for slot in owners() {
+        if TIMER_OUTCOME[slot].load(Ordering::Acquire) != TIMER_DELIVERED {
+            continue;
+        }
+        if !(0..TIMER_WAIT).any(|_| {
+            let acknowledged = CONTROL[slot].acknowledged(slot, PARKED_HANDOFF);
+            if !acknowledged {
+                core::hint::spin_loop();
+            }
+            acknowledged
+        }) {
+            return Err("AP timer rearm and handoff timed out");
+        }
+        let evidence = local_apic_timer::counts(slot, Pulse::Rearm);
+        if evidence != (1, 1) {
+            return Err("AP rearm timer receipt incomplete");
+        }
+        rearmed += evidence.0;
+        second_eois += evidence.1;
+    }
+    if rearmed == aps {
+        super::serial::line(format_args!(
+            "BNIX_AP_TIMER_REARM_OK cpus={cpus} aps={aps} generation=4 deliveries={rearmed} eois={second_eois} frames=guarded lvt=masked if=masked routes=unchanged"
+        ));
+        super::serial::line(format_args!(
+            "BNIX_AP_PARKED_HANDOFF_OK cpus={cpus} aps={aps} generation=4 acknowledged={rearmed} irq=masked user_owners=1"
         ));
     }
     Ok(())
@@ -688,42 +741,39 @@ fn run_timer_control(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64) {
         || queue.claim_pair(slot, TIMER_CONTROL)
         || queue.claim(slot, RETIRE_BOOT)
         || queue.cancel_unclaimed(slot, TIMER_CONTROL)
-        || !timer_control_owned(slot, lapic)
+        || !timer_control_owned(slot, lapic, TIMER_CONTROL)
     {
         super::halt();
     }
     let bytes = STACK_BYTES as u64;
-    let delivered = paging::root() == root
-        && normal_timer_stack_valid(slot, lapic, top, bytes)
-        && super::syscall::parked_ap_entry_valid(slot, lapic, rsp0, bytes)
-        && super::local_apic_timer::run(slot, lapic, root, top, bytes);
+    let parked = || {
+        paging::root() == root
+            && normal_timer_stack_valid(slot, lapic, top, bytes)
+            && super::syscall::parked_ap_entry_valid(slot, lapic, rsp0, bytes)
+    };
+    let delivered = parked() && local_apic_timer::run(slot, lapic, root, top, bytes, Pulse::Boot);
     if paging::root() != root
         || !paging::interrupts_disabled()
         || !queue.resolve_pair(slot, TIMER_CONTROL, delivered)
     {
         super::halt();
     }
-    // A timer refusal never grants the successor. A failed claimed
-    // postflight stays outstanding and the BSP fails on its bounded wait;
-    // the BSP must never cancel running work or infer completion from silence.
-    if delivered
-        && (!queue.claim_parked(slot, PARKED_HANDOFF)
-            || paging::root() != root
-            || !paging::interrupts_disabled()
-            || !normal_timer_stack_valid(slot, lapic, top, bytes)
-            || !super::syscall::parked_ap_entry_valid(slot, lapic, rsp0, bytes)
-            || !queue.acknowledge_parked(slot, PARKED_HANDOFF))
+    if !delivered {
+        TIMER_OUTCOME[slot].store(TIMER_UNAVAILABLE, Ordering::Release);
+        return;
+    }
+    if !queue.claim_parked(slot, PARKED_HANDOFF) || !parked() {
+        super::halt();
+    }
+    // Publish the first independent receipt only after its controller was
+    // restored. A failed successor cannot erase it or publish a parked ACK.
+    TIMER_OUTCOME[slot].store(TIMER_DELIVERED, Ordering::Release);
+    if !local_apic_timer::run(slot, lapic, root, top, bytes, Pulse::Rearm)
+        || !parked()
+        || !queue.acknowledge_parked(slot, PARKED_HANDOFF)
     {
         super::halt();
     }
-    TIMER_OUTCOME[slot].store(
-        if delivered {
-            TIMER_DELIVERED
-        } else {
-            TIMER_UNAVAILABLE
-        },
-        Ordering::Release,
-    );
 }
 
 fn parked_gate(vector: usize) -> Gate {
