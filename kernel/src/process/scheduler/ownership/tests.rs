@@ -116,6 +116,92 @@ fn failed_slice_return_preserves_the_run_and_unpublished_generation_budget() {
 }
 
 #[test]
+fn an_unrelated_slice_cannot_spend_an_admitted_remote_childs_last_two_stamps() {
+    let mut table = Owners::<6, 3, 4>::new().unwrap();
+    for thread in 1..=4 {
+        table.register(id(thread), 0b011, 0).unwrap();
+    }
+    table.register(id(5), 0b100, 2).unwrap();
+    let run = table.dispatch(0).unwrap().unwrap();
+    let parent = table.dispatch(2).unwrap().unwrap();
+    table.generation = u64::MAX - 2;
+    let child = table
+        .reserve_child_after_return(2, &parent, id(6), 0b010, 1)
+        .unwrap();
+    // Lane 1 has no visible work but owes one slot. Returning Run 1 there
+    // would improve balance, yet both remaining stamps belong to the pair.
+    assert_eq!(table.runnable_load(0), 4);
+    assert_eq!(table.runnable_load(1), 1);
+    let queues = table.ready.each_ref().map(|q| (q.head, q.len, q.slots));
+    assert_eq!(
+        table.requeue_after_slice(0, &run),
+        Err(Error::GenerationExhausted)
+    );
+    assert_eq!(table.generation, u64::MAX - 2);
+    assert_eq!(
+        table.ready.each_ref().map(|q| (q.head, q.len, q.slots)),
+        queues
+    );
+    table.verify_running(0, &run).unwrap();
+    table.verify_running(2, &parent).unwrap();
+    table.commit_child_after_return(2, &parent, child).unwrap();
+    assert_eq!(table.generation, u64::MAX);
+    for (thread, cpu, order) in [(5, 2, u64::MAX - 1), (6, 1, u64::MAX)] {
+        assert_eq!(
+            table.entry(table.find(id(thread)).unwrap()).state,
+            State::Ready { cpu, order }
+        );
+    }
+    table.finish(0, &run, Disposition::Retired).unwrap();
+}
+
+#[test]
+fn slice_placement_preserves_locality_at_one_and_breaks_peer_ties_by_queue_index() {
+    fn check<const C: usize>() {
+        for source in 0..C {
+            for gap in [1, 2] {
+                let mut table = Owners::<10, C, 3>::new().unwrap();
+                table.register(id(1), (1_u64 << C) - 1, source).unwrap();
+                for cpu in 0..C {
+                    table.register(id(2 + cpu as u64), 1 << cpu, cpu).unwrap();
+                }
+                if gap == 2 {
+                    table.register(id(10), 1 << source, source).unwrap();
+                }
+                let run = table.dispatch(source).unwrap().unwrap();
+                // Every peer owns one ready entry. Moving at gap one would
+                // merely reverse the imbalance, even for a lower-index peer.
+                let expected = if gap == 1 {
+                    source
+                } else {
+                    usize::from(source == 0)
+                };
+                let stamp = table.generation;
+                assert_eq!(table.requeue_after_slice(source, &run), Ok(expected));
+                assert_eq!(table.generation, stamp + 1);
+                assert_eq!(
+                    table.entry(table.find(id(1)).unwrap()).state,
+                    State::Ready {
+                        cpu: expected,
+                        order: stamp + 1
+                    }
+                );
+                let queue = &table.ready[expected];
+                assert_eq!(queue.slots[queue.index(0)], Some(id(2 + expected as u64)));
+                assert_eq!(queue.slots[queue.index(1)], Some(id(1)));
+            }
+        }
+    }
+    check::<2>();
+    check::<3>();
+    check::<4>();
+    check::<5>();
+    check::<6>();
+    check::<7>();
+    check::<8>();
+}
+
+#[test]
 fn one_cpu_dispatch_preserves_fifo_and_wake_rules() {
     let mut table = Owners::<4, 1, 4>::new().unwrap();
     for thread in 1..=4 {
