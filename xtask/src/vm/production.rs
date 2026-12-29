@@ -1941,10 +1941,63 @@ pub(crate) fn storage_native_restarts() -> Result {
         }
         for (index, expected) in history.iter().enumerate() {
             let step = index + 1;
-            native_restart_stage(&commit, &output, &disk, expected, cpu, step, false)?;
-            native_restart_stage(&reopen, &output, &disk, expected, cpu, step, true)?;
+            native_restart_stage(
+                &commit,
+                &output,
+                &disk,
+                expected,
+                cpu,
+                step,
+                Restart::Commit,
+            )?;
+            native_restart_stage(
+                &reopen,
+                &output,
+                &disk,
+                expected,
+                cpu,
+                step,
+                Restart::Reopen,
+            )?;
         }
         disk.verify_committed()?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Restart {
+    Commit,
+    Reopen,
+    StagedSeventh,
+}
+
+// Independent of the encoder: archive 18142182213 generation 19 with only
+// slot zero replaced by the generation 17 record for retained root five.
+const STAGED_SEVENTH: &str = "1d6df29f7865fa85f2e98d5f445f599e0cb88ed4a2147b793ebe551483d0f76c";
+
+/// Replay both complete record outcomes on new media. This does not
+/// simulate a timeout or turn a lost acknowledgement into a success.
+pub(crate) fn storage_seventh_recovery() -> Result {
+    let output = Path::new("target/bnix/storage-seventh-recovery");
+    let iso = private_shell_image(
+        Profile::StorageNativeReopenService,
+        &output.join("reopen"),
+        "storage-probe",
+        true,
+    )?;
+    let [staged, published] = super::virtio_namespace::native_service::seventh_barrier()?;
+    for cpu in ["qemu64", "max"] {
+        for (step, mode, bytes, digest) in [
+            (6, Restart::StagedSeventh, &staged, STAGED_SEVENTH),
+            (7, Restart::Reopen, &published, RESTART_DIGESTS[6]),
+        ] {
+            let disk = super::virtio_write::Disk::create_with_images(output, bytes, bytes.clone())?;
+            if !crate::matches_hash(disk.path(), digest)? {
+                return Err("seventh barrier input differs from the independent oracle".into());
+            }
+            native_restart_stage(&iso, output, &disk, bytes, cpu, step, mode)?;
+        }
     }
     Ok(())
 }
@@ -1956,9 +2009,15 @@ fn native_restart_stage(
     expected: &[u8],
     cpu: &str,
     step: usize,
-    readonly: bool,
+    mode: Restart,
 ) -> Result {
-    let phase = if readonly { "reopen" } else { "commit" };
+    let readonly = !matches!(mode, Restart::Commit);
+    let (phase, digest) = match mode {
+        Restart::Commit => ("commit", RESTART_DIGESTS[step - 1]),
+        Restart::Reopen => ("reopen", RESTART_DIGESTS[step - 1]),
+        Restart::StagedSeventh if step == 6 => ("staged-seventh", STAGED_SEVENTH),
+        Restart::StagedSeventh => return Err("unexpected staged recovery step".into()),
+    };
     let id = format!("native-restart-{step}-{phase}-{cpu}");
     let spec = &RESTART_STEPS[step - 1];
     let generation = 12 + step;
@@ -2051,7 +2110,6 @@ fn native_restart_stage(
         },
     );
     verify_guest_media(boot, disk.verify_image(expected))?;
-    let digest = RESTART_DIGESTS[step - 1];
     if !crate::matches_hash(disk.path(), digest)? {
         return Err(
             format!("native generation {generation} independent image hash differs").into(),

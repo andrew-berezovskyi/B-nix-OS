@@ -210,6 +210,40 @@ pub(crate) fn restart_disk(output: &Path) -> Result<(Disk, Vec<Vec<u8>>)> {
     ))
 }
 
+/// Both possible complete checkpoint states after the seventh operation.
+/// In the older state only the three staged sectors may differ from step 6.
+pub(crate) fn seventh_barrier() -> Result<[Vec<u8>; 2]> {
+    let (_, mut history) = images()?;
+    let (before, after) = history.split_at_mut(6);
+    let mut staged = before[5].clone();
+    for block in 24..=26 {
+        sector(&mut staged, block).copy_from_slice(sector(&mut after[0], block));
+    }
+    let mut published = staged.clone();
+    sector(&mut published, 0).copy_from_slice(sector(&mut after[0], 0));
+    if published != after[0] || staged == published || staged == before[5] {
+        return Err("unexpected seventh publication footprint".into());
+    }
+    Ok([staged, published])
+}
+
+#[cfg(test)]
+#[test]
+fn seventh_stage_retains_both_slots_until_only_the_older_slot_is_replaced() {
+    let [staged, published] = seventh_barrier().unwrap();
+    let (_, history) = images().unwrap();
+    let changed = |left: &[u8], right: &[u8]| {
+        left.chunks_exact(512)
+            .zip(right.chunks_exact(512))
+            .enumerate()
+            .filter_map(|(i, (a, b))| (a != b).then_some(i))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(changed(&history[5], &staged), [88, 89, 90]);
+    assert_eq!(changed(&staged, &published), [64]);
+    assert_eq!(published, history[6]);
+}
+
 pub(crate) fn refusal_disk(output: &Path) -> Result<Disk> {
     let (initial, _) = images()?;
     Disk::create_with_images(output, &initial, initial.clone())
