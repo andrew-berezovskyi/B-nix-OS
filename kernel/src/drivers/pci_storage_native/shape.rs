@@ -9,15 +9,19 @@ use self::alloc::vec::Vec;
 mod layout;
 pub(crate) use layout::{Demand, Pair, contract};
 
-#[cfg(any(test, feature = "storage-write-service"))]
+#[cfg(any(
+    test,
+    feature = "storage-write-service",
+    feature = "storage-read-guard"
+))]
 #[path = "shape/planner.rs"]
 pub(crate) mod planner;
 
-// The combined first-patch input contract is exercised by the standalone
-// host harness only. No service scope currently selects it.
-#[cfg(test)]
+// Only the explicit read-only preflight may exercise the first-patch
+// inventory contract in a guest. This does not opt in to writable PCI.
+#[cfg(any(test, feature = "storage-read-guard"))]
 #[path = "shape/patch.rs"]
-mod patch;
+pub(crate) mod patch;
 
 // All enrolled native roots have a single 512-byte index page. Every non-root
 // identity fits one 16-byte entry and can claim up to 29 payload extents.

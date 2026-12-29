@@ -14,6 +14,8 @@ mod shape;
 
 pub(in crate::drivers::pci) use shape::contract;
 pub(super) use shape::filled;
+#[cfg(feature = "storage-read-guard")]
+pub(super) use shape::patch;
 #[cfg(feature = "storage-write-service")]
 pub(super) use shape::planner::Enrollment;
 
@@ -200,7 +202,7 @@ impl Inventory {
         }
     }
 
-    #[cfg(feature = "storage-write-service")]
+    #[cfg(any(feature = "storage-write-service", feature = "storage-read-guard"))]
     pub(super) fn banks<'a>(&'a mut self, peer: &'a mut Vec<Extent>) -> shape::planner::Banks<'a> {
         shape::planner::Banks {
             nodes: &mut self.nodes,
