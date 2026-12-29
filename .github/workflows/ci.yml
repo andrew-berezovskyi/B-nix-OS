@@ -471,11 +471,18 @@ jobs:
           bash tools/qa/check-lock.sh --ref HEAD
           cargo xtask fetch
       - name: Commit and reopen a real 32 MiB RootFS file in QEMU
+        env:
+          BNIX_STORAGE_QEMU_TRACE: "1"
         run: |
           set -o pipefail
           mkdir -p target/bnix
           cargo xtask test --suite virtio-streaming-write | tee target/bnix/streaming-write.result.txt
-          find target/bnix/virtio-streaming-write -type f -name write-probe.raw -print0 | sort -z | xargs -0 sha256sum > target/bnix/streaming-write-media.sha256
+      - name: Hash streaming media even after a guest failure
+        if: always()
+        run: |
+          set -o pipefail
+          find target/bnix/virtio-streaming-write -type f -name write-probe.raw -print0 | sort -z | xargs -0 -r sha256sum > target/bnix/streaming-write-media.sha256
+          test -s target/bnix/streaming-write-media.sha256
       - name: Upload streaming storage evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -484,6 +491,8 @@ jobs:
           retention-days: 7
           path: |
             target/bnix/virtio-streaming-write/*.log
+            target/bnix/virtio-streaming-write/*.events
+            target/bnix/virtio-streaming-write/disk-*/write-probe.raw
             target/bnix/virtio-streaming-write/*.result.txt
             target/bnix/virtio-streaming-write/bnix.iso
             target/bnix/streaming-write.result.txt
