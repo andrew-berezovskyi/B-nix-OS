@@ -381,18 +381,23 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
     pub(crate) fn register_balanced(&mut self, id: ThreadId, affinity: u64) -> Result<Cpu, Error> {
         Self::require_affinity_mask(affinity)?;
         self.vacant_admission_slot(id)?;
-        let candidates = (0..C).filter(|&cpu| {
-            Self::require_affinity(affinity, cpu).is_ok() && self.require_eligible(cpu).is_ok()
-        });
-        if candidates.clone().next().is_none() {
-            return Err(Error::CpuUnavailable);
-        }
-        let cpu = candidates
-            .filter(|&cpu| self.require_room(cpu).is_ok())
-            .min_by_key(|&cpu| (self.runnable_load(cpu), cpu))
-            .ok_or(Error::QueueFull)?;
+        let cpu = self.least_loaded(affinity)?;
         self.register(id, affinity, cpu)?;
         Ok(cpu)
+    }
+
+    /// Caller supplies a validated affinity mask. This read-only choice is
+    /// neither a grant nor a reservation. The minimum includes all committed
+    /// capacity, so if it is full every admissible queue is full.
+    fn least_loaded(&self, affinity: u64) -> Result<Cpu, Error> {
+        let (load, cpu) = (0..C)
+            .filter(|&cpu| {
+                Self::require_affinity(affinity, cpu).is_ok() && self.require_eligible(cpu).is_ok()
+            })
+            .map(|cpu| (self.runnable_load(cpu), cpu))
+            .min()
+            .ok_or(Error::CpuUnavailable)?;
+        (load < Q).then_some(cpu).ok_or(Error::QueueFull)
     }
 
     fn has_active(&self, cpu: Cpu) -> bool {
