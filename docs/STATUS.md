@@ -2,6 +2,8 @@
 
 M4 remains in progress on `codex/m4-dec20-integration`. The [December 29 checkpoint](checkpoints/2026-12-29.md) supersedes earlier pause instructions and distinguishes baseline results from candidate evidence.
 
+The three December 21 branches are present in the integration history. Parent wait publication, paired IPC wake, fixed-range planner reuse and durable-final-error recovery have scoped guest evidence. Ordinary process dispatch still uses the BSP. General writable multi-page admission, cross-directory mutation and device lifecycle acceptance remain open. The [streaming failure record](checkpoints/2026-12-29.md#streaming-barrier-evidence) remains a release blocker.
+
 The multi-agent kernel work extends the initramfs baseline `0d2d8b7`. The [kernel handoff](RESUME_KERNEL.md) and [team task board](coordination/BOARD.md) record implementation and acceptance. See [BRANDING_STATUS.md](BRANDING_STATUS.md) for the website and presentation track.
 
 The current owner-directed cycle resumes M4 implementation and stabilization on `codex/m4-dec20-integration`. The prior M5, M7, M8 and M10 work is preserved while unrelated new features are deferred. The [high-level handoff](RESUME_HIGH_LEVEL.md) records verified components and host previews. Native acceptance for these milestones and M4 remains open.

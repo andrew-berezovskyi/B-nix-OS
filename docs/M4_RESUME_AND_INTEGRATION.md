@@ -2,6 +2,12 @@
 
 Start with the [December 29 checkpoint](checkpoints/2026-12-29.md) and check exact branch ancestry before taking an outstanding candidate. The parent wait publication and final-barrier EIO test are on the integration branch. The native planner now has scoped tag40 and tag42 evidence. Do not assume those measurements apply to the compact node layout or the combined large namespace.
 
+## Current diagnostic boundary
+
+The [December 29 streaming evidence](checkpoints/2026-12-29.md#streaming-barrier-evidence) includes a failed 32 MiB publication where the guest observed no completion at its last acquire. QEMU eventually logged a successful status-only request and ring publication. The retained media still selected the previous generation. No common event ordering was available on that failed SHA. Keep direct-file streaming, scoped rename, fault-injected NBD and guarded native mount evidence separate. Do not increase the deadline or submit another request to an uncertain queue.
+
+For a new failure, first preserve the ZIP, raw hash and per-phase result. Correlate the UART timeout report and request events from the same VM, then compare both checkpoint sectors, staged root, metadata and complete payload with an independent oracle. Record whether the device retired and whether a fresh guest could recover. A terminal guest panic or missing reopen remains a failed test regardless of a later backend completion.
+
 ## December 21 baseline
 
 Begin with the final evening pause section of the [December 21 checkpoint](checkpoints/2026-12-21.md) for exact refs, independent validation and remaining acceptance. The preserved HeapGuard, execution pin and closing-retirement candidates passed their scoped ordinary guest gates and were integrated. Ordinary root ownership, bounded child and console-wake publication, and native 32 MiB fixed-range publication plus complete fresh read-only verification pass scoped gates. Combined 1,015-entry portable storage now shares its workspace across mount and write; native adoption is retained separately and uncompiled. The integrated normal scheduler remains BSP-owned. General device and volume lifecycle, ordinary SMP execution, combined large mutable namespace and broader interruption recovery remain open. M4 remains in progress; retain the owner approval gate for main.

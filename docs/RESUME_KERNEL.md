@@ -2,7 +2,7 @@
 
 ## Current baseline
 
-Start with the [December 29 integration record](checkpoints/2026-12-29.md). The integration branch advanced to `a044816478ff3f185ccaf2d7bc566a5bf3cffa4c` after 7/7 CI. Check `codex/m4-dec29-ownership-check` for the next candidate. Verify exact ancestry and its gates before promoting anything. Investigate the [separate streaming failures](checkpoints/2026-12-29.md#traced-streaming-control) using fresh media on Linux. Main remains owner-gated.
+Start with the [December 29 integration record](checkpoints/2026-12-29.md#subsequent-validation). The last confirmed promotion was `2bae36d265a25e992df95150d81498dfe4a2bc80`. Check `codex/m4-dec20-integration` against GitHub before replaying any merge. The successive joint verification branches are `codex/m4-dec29-ownership-check` (8399558), `codex/m4-dec29-guarded-recovery` (cc76ebc) and `codex/m4-dec29-scale-cuts` (6dfd865 source). Each descends from its predecessor. Require exact green CI, relevant local checks and independent review before advancing. Investigate the [separate streaming failures](checkpoints/2026-12-29.md#traced-streaming-control) using fresh media on Linux. Main remains owner-gated.
 
 ## Previous handoffs
 
