@@ -53,7 +53,7 @@ pub(super) fn verdict(log: &str, cpus: u8, authority: bool) -> Result {
             "BNIX_AP_DIRECTED_WAKE_OK cpus={cpus} aps={aps} generation=5 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded lvt=masked if=masked routes=unchanged user_owners=1"
         );
         let repeat = format!(
-            "BNIX_AP_REPEAT_WAKE_OK cpus={cpus} aps={aps} generation=6 target_slot=1 target_lapic=1 deliveries=1 eois=1 idle=sti-hlt-cli watchdog=masked if=masked joined=1 routes=unchanged user_owners=1"
+            "BNIX_AP_REPEAT_WAKE_OK cpus={cpus} aps={aps} generation=6 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded idle=sti-hlt-cli watchdog=masked if=masked joined=1 routes=unchanged user_owners=1"
         );
         let mut owners = log
             .lines()
@@ -88,7 +88,7 @@ mod tests {
     const REARM: &str = "BNIX_AP_TIMER_REARM_OK cpus=4 aps=3 generation=4 deliveries=3 eois=3 frames=guarded lvt=masked if=masked routes=unchanged";
     const HANDOFF: &str = "BNIX_AP_PARKED_HANDOFF_OK cpus=4 aps=3 generation=4 acknowledged=3 irq=masked user_owners=1";
     const WAKE: &str = "BNIX_AP_DIRECTED_WAKE_OK cpus=4 aps=3 generation=5 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded lvt=masked if=masked routes=unchanged user_owners=1";
-    const REPEAT: &str = "BNIX_AP_REPEAT_WAKE_OK cpus=4 aps=3 generation=6 target_slot=1 target_lapic=1 deliveries=1 eois=1 idle=sti-hlt-cli watchdog=masked if=masked joined=1 routes=unchanged user_owners=1";
+    const REPEAT: &str = "BNIX_AP_REPEAT_WAKE_OK cpus=4 aps=3 generation=6 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded idle=sti-hlt-cli watchdog=masked if=masked joined=1 routes=unchanged user_owners=1";
     const REGISTRY: &str =
         "BNIX_CPU_REGISTRY_OK cpus=4 bsp_slot=0 registered=4 ap_rsp0=3 native_owners=1";
 
@@ -111,7 +111,7 @@ mod tests {
                 "BNIX_AP_DIRECTED_WAKE_OK cpus={cpus} aps={aps} generation=5 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded lvt=masked if=masked routes=unchanged user_owners=1"
             );
             let repeat = format!(
-                "BNIX_AP_REPEAT_WAKE_OK cpus={cpus} aps={aps} generation=6 target_slot=1 target_lapic=1 deliveries=1 eois=1 idle=sti-hlt-cli watchdog=masked if=masked joined=1 routes=unchanged user_owners=1"
+                "BNIX_AP_REPEAT_WAKE_OK cpus={cpus} aps={aps} generation=6 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded idle=sti-hlt-cli watchdog=masked if=masked joined=1 routes=unchanged user_owners=1"
             );
             let serial = format!(
                 "{registry}\r\n{timer}\r\nother diagnostic\r\n{rearm}\r\n{handoff}\r\n{wake}\r\n{repeat}\r\n"

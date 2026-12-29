@@ -1073,13 +1073,6 @@ fn run_timer_control(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64) {
         || !local_apic_timer::run(slot, lapic, root, top, bytes, Pulse::Wake)
         || !parked()
         || !queue.finish_wake(slot, DIRECTED_WAKE)
-    {
-        super::halt();
-    }
-    if !parked()
-        || !local_apic_timer::run(slot, lapic, root, top, bytes, Pulse::Wake)
-        || !parked()
-        || !queue.finish_wake(slot, DIRECTED_WAKE)
         || !queue.claim_idle(slot, IDLE_WAKE)
     {
         super::halt();
