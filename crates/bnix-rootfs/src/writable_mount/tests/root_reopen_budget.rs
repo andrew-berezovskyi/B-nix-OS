@@ -83,3 +83,62 @@ fn root_create_reserves_the_reopened_tree_before_staging() {
         }
     }
 }
+
+#[test]
+fn root_unlink_must_fit_the_reopened_tree_even_when_relocation_fragments_it() {
+    for (data, claims) in [(false, 34), (false, 35), (true, 35)] {
+        let mut disk = wide_root_create_disk(false);
+        if data {
+            inode::encode(
+                disk.geometry(),
+                39,
+                inode::Metadata {
+                    inode: id(39),
+                    len_bytes: 1,
+                    uid: OWNER.uid,
+                    gid: OWNER.gid,
+                    mode: 0o640,
+                },
+                &[extent(78, 79)],
+                &mut disk.sectors[39],
+            )
+            .unwrap();
+        }
+        let original = disk.sectors;
+        let mut owner = open(&mut disk, 30, claims);
+        owner.register(id(1), OWNER).unwrap();
+        let result = owner.remove_name(
+            id(1),
+            "f029",
+            Removal::Unlink,
+            &[],
+            namespace_edit::Scratch {
+                nodes: &mut [inventory::Node::default(); 30],
+                jobs: &mut [],
+                current_claims: &mut [EMPTY; 35][..claims],
+                previous_claims: &mut [EMPTY; 35],
+                root: &mut [0; WIDTH],
+                leaf: &mut [0; WIDTH],
+                index: &mut [0; WIDTH],
+                new_leaf: &mut [0; WIDTH],
+                new_index: &mut [0; WIDTH],
+                transfer: &mut [0; WIDTH],
+            },
+            5,
+        );
+        if claims == 34 {
+            assert_eq!(
+                result,
+                Err(Error::Namespace(namespace_edit::Error::Inventory(
+                    inventory::Error::Budget
+                )))
+            );
+            assert_eq!((disk.writes, disk.flushes), (0, 0));
+            assert_eq!(disk.sectors, original);
+            assert_eq!(open(&mut disk, 30, claims).checkpoint().generation, id(8));
+        } else {
+            assert!(matches!(result, Ok(namespace_edit::Outcome::Committed(_))));
+            assert_eq!(open(&mut disk, 30, claims).checkpoint().generation, id(9));
+        }
+    }
+}
