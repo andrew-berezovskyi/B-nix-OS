@@ -493,12 +493,17 @@ fn full_compare(path: &Path, expected: &[u8]) -> String {
         .to_string()
 }
 fn publish_expected(
+    path: &Path,
     file: &mut File,
     image: &mut [u8],
     order: &[u64],
     checkpoint: u64,
     encode: impl FnOnce(&mut [u8]),
 ) {
+    let before = recover(&mut open_media(path, false), &mut [0; WIDTH]).unwrap();
+    assert_eq!(u64::from(before.slot), checkpoint ^ 1);
+    let retained = before.other.unwrap();
+    let previous: [u8; WIDTH] = sector(image, checkpoint).try_into().unwrap();
     let old: Vec<[u8; WIDTH]> = order
         .iter()
         .chain(core::iter::once(&checkpoint))
@@ -515,8 +520,50 @@ fn publish_expected(
     };
     for &lba in order {
         write(lba);
+        // Read each staged prefix through a new descriptor. No prefix can
+        // publish a generation or replace either retained checkpoint.
+        let cut = recover(&mut open_media(path, false), &mut [0; WIDTH]).unwrap();
+        assert_eq!(cut.slot, before.slot);
+        assert_eq!(cut.checkpoint, before.checkpoint);
+        assert_eq!(cut.other.unwrap(), retained);
     }
     file.sync_all().unwrap();
+    // Exercise a torn generation, root identity and record checksum. Some
+    // prefix lengths can produce the complete new record if the suffix is
+    // identical. Only genuinely mixed records must fail checksum validation.
+    let next: [u8; WIDTH] = sector(image, checkpoint).try_into().unwrap();
+    let mut rejected = 0;
+    for prefix in [25, 33, 60, 61, 62, 63] {
+        let mut torn = previous;
+        torn[..prefix].copy_from_slice(&next[..prefix]);
+        if torn == previous || torn == next {
+            continue;
+        }
+        file.seek(SeekFrom::Start((FIRST + checkpoint) * WIDTH as u64))
+            .unwrap();
+        file.write_all(&torn).unwrap();
+        file.sync_all().unwrap();
+        let cut = recover(&mut open_media(path, false), &mut [0; WIDTH]).unwrap();
+        assert_eq!(cut.slot, before.slot);
+        assert_eq!(cut.checkpoint, before.checkpoint);
+        assert!(matches!(
+            cut.other,
+            Err(bnix_rootfs::CopyError::Format(
+                bnix_rootfs::FormatError::Checksum
+            ))
+        ));
+        let mut observed = [0; WIDTH];
+        file.seek(SeekFrom::Start((FIRST + checkpoint) * WIDTH as u64))
+            .unwrap();
+        file.read_exact(&mut observed).unwrap();
+        assert_eq!(observed, torn);
+        rejected += 1;
+    }
+    assert!(rejected >= 3);
+    println!("slot={checkpoint} staged={} mixed={rejected}", order.len());
+    let patched = before.checkpoint.generation.get() == 9;
+    let expected = if patched { PUBLISHED_CRC } else { INITIAL_CRC };
+    assert_eq!(logical_crc(path, patched, false), expected);
     file.seek(SeekFrom::Start((FIRST + checkpoint) * WIDTH as u64))
         .unwrap();
     file.write_all(sector(image, checkpoint)).unwrap();
@@ -626,6 +673,7 @@ fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
     let initial = full_compare(&path, &image);
     assert_eq!(initial, INITIAL_SHA256);
     publish_expected(
+        &path,
         &mut file,
         &mut image,
         &[1105, 1106, 1107, 1108, 1109],
@@ -651,6 +699,7 @@ fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
     let patched = full_compare(&path, &image);
     assert_eq!(patched, PATCHED_SHA256);
     publish_expected(
+        &path,
         &mut file,
         &mut image,
         &[1113, 1110, 1111, 1112, 1114],
