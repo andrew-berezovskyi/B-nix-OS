@@ -7,10 +7,8 @@ use super::{
     root_ledger::ExecutionPin,
     runnable_owner::{BoundRun, RunnableOwner},
 };
-use crate::arch::{
-    mp::{NativeCpuSlot, native_bsp_slot},
-    paging,
-};
+use crate::arch::{mp::NativeCpuSlot, paging};
+use crate::process::idle_native_owner;
 
 /// A private, consuming lease tied to the original verified BSP. No lock
 /// guard spans execution. Dropping a lease cannot release an unverified pin.
@@ -38,7 +36,7 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         can_read: bool,
         external_files: bool,
     ) -> Self {
-        let cpu = native_bsp_slot().expect("entry requires verified BSP");
+        let cpu = idle_native_owner().expect("entry requires its verified idle owner");
         assert_eq!(cpu, run.slot());
         assert!(paging::interrupts_disabled());
         let assigned = registry
@@ -68,9 +66,11 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
     pub(super) fn execute(self) -> PendingCompletion<'scope, 'kernel, N> {
         // Even a failed native entry must restore the kernel context before
         // the scheduler can withdraw the pin and retire the active grant.
+        assert_eq!(idle_native_owner(), Some(self.run.slot()));
         let result =
             self.task
                 .run_with_console(self.run.slot(), self.can_read, self.external_files);
+        assert_eq!(idle_native_owner(), Some(self.run.slot()));
         assert_eq!(paging::root(), self.kernel_root);
         assert!(paging::interrupts_disabled());
         self.task
@@ -108,7 +108,7 @@ impl<const N: usize> PendingCompletion<'_, '_, N> {
         owners: &RunnableOwner<N, { super::OWNER_QUEUES }, N>,
     ) -> Completion {
         assert!(paging::interrupts_disabled());
-        let current_cpu = native_bsp_slot().expect("dispatch returned to verified BSP");
+        let current_cpu = idle_native_owner().expect("return requires its verified idle owner");
         let run = owners
             .accept_return(BSP_QUEUE, current_cpu, self.bound)
             .expect("exact running generation and physical owner on return");
@@ -117,6 +117,9 @@ impl<const N: usize> PendingCompletion<'_, '_, N> {
         let receipt = self
             .registry
             .withdraw(self.pin, current_cpu, self.index, run.generation(), || {
+                if idle_native_owner() != Some(current_cpu) {
+                    return None;
+                }
                 self.restored
                     .space
                     .require_dispatch_idle(current_cpu)
