@@ -523,6 +523,67 @@ fn publish_expected(
     file.sync_all().unwrap();
 }
 
+// Damage only the private image after its complete three-generation oracle
+// has passed. Readers reopen read-only and must never repair either copy.
+fn verify_scale_fallback(path: &Path, file: &mut File, image: &mut [u8]) {
+    use bnix_rootfs::{CopyError, RecoveryError};
+    let flip = |file: &mut File, image: &mut [u8], lba: u64| {
+        let block = sector(image, lba);
+        let offset = if lba == 1 { 60 } else { WIDTH - 1 };
+        block[offset] ^= 1;
+        file.seek(SeekFrom::Start((FIRST + lba) * WIDTH as u64))
+            .unwrap();
+        file.write_all(block).unwrap();
+        file.sync_all().unwrap();
+    };
+    // Gen 10 occupies slot 1. Corrupt its record and then, independently,
+    // its root. Gen 9 must retain the RANGE patch but not the new name.
+    for lba in [1, 1114] {
+        flip(file, image, lba);
+        let state = recover(&mut open_media(path, false), &mut [0; WIDTH]).unwrap();
+        assert_eq!(
+            (
+                state.slot,
+                state.checkpoint.generation,
+                state.checkpoint.root_lba
+            ),
+            (0, id(9), 1109)
+        );
+        assert_eq!(state.checkpoint.volume, guid(TAG, 3));
+        if lba == 1 {
+            assert!(matches!(
+                state.other,
+                Err(CopyError::Format(bnix_rootfs::FormatError::Checksum))
+            ));
+        } else {
+            assert!(matches!(state.other, Err(CopyError::RootChecksum)));
+        }
+        assert_eq!(logical_crc(path, true, false), PUBLISHED_CRC);
+        assert_ne!(full_compare(path, image), CREATED_SHA256);
+        if lba == 1114 {
+            flip(file, image, 1109);
+            assert!(matches!(
+                recover(&mut open_media(path, false), &mut [0; WIDTH]),
+                Err(RecoveryError::BothInvalid(
+                    CopyError::RootChecksum,
+                    CopyError::RootChecksum
+                ))
+            ));
+            assert!(matches!(
+                Reader::open(&mut open_media(path, false), guid(TAG, 3), &mut [0; WIDTH]),
+                Err(volume_read::Error::Recovery(RecoveryError::BothInvalid(
+                    CopyError::RootChecksum,
+                    CopyError::RootChecksum
+                )))
+            ));
+            assert_ne!(full_compare(path, image), CREATED_SHA256);
+            flip(file, image, 1109);
+        }
+        flip(file, image, lba);
+        assert_eq!(full_compare(path, image), CREATED_SHA256);
+    }
+}
+
 #[test]
 fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
     let nonce = SystemTime::now()
@@ -614,6 +675,7 @@ fn combined_scale_gpt_regular_image_matches_independent_wire_and_inventories() {
     assert_eq!(logical_crc(&path, true, true), PUBLISHED_CRC);
     let created = full_compare(&path, &image);
     assert_eq!(created, CREATED_SHA256);
+    verify_scale_fallback(&path, &mut file, &mut image);
     println!("initial={initial} patched={patched} created={created}");
     drop(file);
     fs::remove_file(&path).unwrap();
