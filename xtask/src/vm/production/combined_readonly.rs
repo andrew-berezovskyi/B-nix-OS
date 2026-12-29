@@ -82,7 +82,7 @@ fn run(profile: Profile) -> Result {
     let output = profile.output();
     let iso = private_shell_image(profile, &output.join("private"), "storage-probe", true)?;
     for cpu in ["qemu64", "max"] {
-        for (name, phase, readonly, generation) in [
+        let cases = [
             ("wrong-tag", WrongTag, true, None),
             ("writable", Initial, false, None),
             if guarded {
@@ -93,7 +93,15 @@ fn run(profile: Profile) -> Result {
             ("original", Initial, true, Some(8_u64)),
             ("patched", Patched, true, Some(9)),
             ("grown", Created, true, Some(10)),
-        ] {
+        ];
+        let source_checks = [
+            ("masked-left", MaskedLeft, true, None),
+            ("masked-right", MaskedRight, true, None),
+        ];
+        for (name, phase, readonly, generation) in cases
+            .into_iter()
+            .chain(source_checks.into_iter().filter(|_| guarded))
+        {
             let reject_generation = guarded && matches!(phase, Patched | Created);
             let generation = generation.filter(|_| !reject_generation);
             let prefix = if guarded {
@@ -132,6 +140,9 @@ fn run(profile: Profile) -> Result {
             } else if reject_generation {
                 checkpoint(disk.path(), if phase == Patched { 9 } else { 10 })?;
                 "refused reason=combined-initial-generation".to_owned()
+            } else if matches!(phase, MaskedLeft | MaskedRight) {
+                checkpoint(disk.path(), 8)?;
+                "refused reason=combined-report-source".to_owned()
             } else if matches!(phase, RetainedName | InitialName) {
                 checkpoint(disk.path(), if phase == InitialName { 8 } else { 10 })?;
                 "refused reason=combined-wire".to_owned()
