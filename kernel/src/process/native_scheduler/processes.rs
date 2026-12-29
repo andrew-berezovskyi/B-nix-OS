@@ -333,12 +333,14 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             .expect("exact native park grant")
     }
 
+    #[cfg(feature = "vm-test")]
     fn validate_wake(&self, grant: &Wake) {
         self.owners
             .validate_wake(BSP_QUEUE, grant)
             .expect("exact blocked native process can wake")
     }
 
+    #[cfg(feature = "vm-test")]
     fn wake(&mut self, grant: &Wake) {
         self.owners
             .wake(BSP_QUEUE, grant)
@@ -601,7 +603,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 self.wake_parent(id, notification.parent);
                 #[cfg(not(feature = "vm-test"))]
                 self.console.retire(id);
-                self.retire_ipc(id);
+                self.retire_ipc(id)?;
                 Ok(Event::Terminal(id, notification))
             }
             #[cfg(not(feature = "vm-test"))]

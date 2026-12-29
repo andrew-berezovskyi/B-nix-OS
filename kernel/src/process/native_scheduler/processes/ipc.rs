@@ -296,31 +296,48 @@ impl<const N: usize> Processes<'_, N> {
         Event::IpcResolved(id, result)
     }
 
+    #[cfg(feature = "vm-test")]
     fn reply_wake(&mut self, grant: &Wake, result: i64) {
         self.set_parked_result(grant.thread(), result);
         self.wake(grant);
     }
 
-    pub(super) fn retire_ipc(&mut self, id: Pid) {
-        if let Some(mailbox) = self.mailbox.as_ref()
-            && id == mailbox.slot.sender
-            && let Some((grant, _target)) = mailbox.waiting.as_ref()
-        {
-            assert_eq!(grant.thread(), mailbox.slot.receiver);
-            self.validate_wake(grant);
-            #[cfg(not(feature = "vm-test"))]
-            self.verify_ipc_destination(grant.thread(), _target.root);
-        }
-        let Some(mailbox) = self.mailbox.take() else {
-            return;
+    pub(super) fn retire_ipc(&mut self, id: Pid) -> Result<(), Error> {
+        let Some(mailbox) = self.mailbox.as_ref() else {
+            return Ok(());
         };
-        if id == mailbox.slot.sender {
-            if let Some((grant, _)) = mailbox.waiting {
-                self.reply_wake(&grant, IPC_BROKEN);
+        if id == mailbox.slot.receiver {
+            self.mailbox = None;
+        } else if id == mailbox.slot.sender {
+            let Some((grant, _target)) = mailbox.waiting.as_ref() else {
+                self.mailbox = None;
+                return Ok(());
+            };
+            let grant = *grant;
+            assert_eq!(grant.thread(), mailbox.slot.receiver);
+            #[cfg(feature = "vm-test")]
+            self.validate_wake(&grant);
+            // Reserve before consuming the condition. A failed reservation
+            // leaves the mailbox intact for the scheduler's shutdown path.
+            #[cfg(not(feature = "vm-test"))]
+            let claim = {
+                self.verify_ipc_destination(grant.thread(), _target.root);
+                self.owners
+                    .reserve_wake(grant.destination(), &grant)
+                    .map_err(|_| Error::Control("cannot reserve IPC closure wake"))?
+            };
+            self.mailbox = None;
+            #[cfg(feature = "vm-test")]
+            self.reply_wake(&grant, IPC_BROKEN);
+            #[cfg(not(feature = "vm-test"))]
+            {
+                self.set_parked_result(grant.thread(), IPC_BROKEN);
+                self.owners
+                    .commit_wake(grant.destination(), claim)
+                    .expect("publish reserved IPC closure result");
             }
-        } else if id != mailbox.slot.receiver {
-            self.mailbox = Some(mailbox);
         }
+        Ok(())
     }
 
     #[cfg(feature = "vm-test")]

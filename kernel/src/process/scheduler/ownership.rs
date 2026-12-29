@@ -142,6 +142,11 @@ pub(crate) struct Wake {
 }
 
 impl Wake {
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn destination(&self) -> Cpu {
+        self.cpu
+    }
+
     pub(crate) fn thread(&self) -> ThreadId {
         self.id
     }
@@ -606,6 +611,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         self.require_stamps(1)
     }
 
+    #[cfg(any(feature = "vm-test", test))]
     pub(crate) fn wake(&mut self, cpu: Cpu, grant: &Wake) -> Result<(), Error> {
         let index = self.blocked_index(cpu, grant)?;
         self.publish_ready(index, cpu)

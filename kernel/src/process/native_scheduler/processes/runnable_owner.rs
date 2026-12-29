@@ -159,10 +159,12 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         self.transact(|owners| owners.park(cpu, run))
     }
 
+    #[cfg(test)]
     pub(super) fn validate_wake(&self, cpu: Cpu, grant: &Wake) -> Result<(), Error> {
         self.transact(|owners| owners.validate_wake(cpu, grant))
     }
 
+    #[cfg(test)]
     pub(super) fn wake(&self, cpu: Cpu, grant: &Wake) -> Result<(), Error> {
         self.transact(|owners| owners.wake(cpu, grant))
     }

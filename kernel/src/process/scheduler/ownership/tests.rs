@@ -1202,6 +1202,31 @@ fn pending_child_cancel_restores_stamp_capacity_and_drain_allows_existing_grant(
 }
 
 #[test]
+fn endpoint_close_reserves_remote_receiver_until_broken_result_is_installed() {
+    let mut table = Owners::<3, 2, 1>::new().unwrap();
+    table.register(id(1), 3, 1).unwrap();
+    let receiver = table.dispatch(1).unwrap().unwrap();
+    let peer = table.park(1, &receiver).unwrap();
+    assert_eq!(peer.destination(), 1);
+    table.register(id(2), 2, 1).unwrap();
+    assert_eq!(
+        table.reserve_wake(peer.destination(), &peer),
+        Err(Error::QueueFull)
+    );
+    let busy = table.dispatch(1).unwrap().unwrap();
+    table.finish(1, &busy, Disposition::Retired).unwrap();
+    let claim = table.reserve_wake(peer.destination(), &peer).unwrap();
+    assert!(table.dispatch(1).unwrap().is_none());
+    assert_eq!(table.register(id(3), 2, 1), Err(Error::QueueFull));
+    table.commit_wake(peer.destination(), claim).unwrap();
+    assert!(table.dispatch(0).unwrap().is_none());
+    let resumed = table.dispatch(1).unwrap().unwrap();
+    assert_eq!(resumed.thread(), id(1));
+    table.finish(1, &resumed, Disposition::Retired).unwrap();
+    assert!(table.is_drained());
+}
+
+#[test]
 fn remote_pair_rejects_old_routes_and_protects_publication_budget_during_drain() {
     for replied in [false, true] {
         let mut table = Owners::<4, 3, 2>::new().unwrap();
