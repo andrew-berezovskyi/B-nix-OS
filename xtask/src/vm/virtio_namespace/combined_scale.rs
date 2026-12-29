@@ -989,6 +989,7 @@ fn combined_scale_new_regular_fixture_guid_control_is_immutable() {
 
 #[test]
 fn combined_scale_prospective_patch_requires_intact_pair_and_all_staged_bytes() {
+    use bnix_rootfs::publication_guard::Counts;
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -1007,10 +1008,43 @@ fn combined_scale_prospective_patch_requires_intact_pair_and_all_staged_bytes() 
     sector(&mut image, 0).copy_from_slice(&previous);
     file.write_all(&image).unwrap();
     file.sync_all().unwrap();
-    let check = |slot, candidate: &[u8; WIDTH]| {
-        wire::before_patch_commit(&mut open_media(&path, false), slot, candidate)
+    let prefix = Counts {
+        writes: 5,
+        flushes: 1,
+        commits: 0,
     };
     let rejected = Err("combined-wire");
+    // A complete image cannot substitute for the acknowledged root barrier.
+    // Reject before any sector read, even for valid-looking proposed bytes.
+    let mut reader = open_media(&path, false);
+    for writes in (0..=7).chain([u64::MAX]) {
+        for flushes in [0, 1, 2, u64::MAX] {
+            for commits in [0, 1, u64::MAX] {
+                let counts = Counts {
+                    writes,
+                    flushes,
+                    commits,
+                };
+                if counts != prefix {
+                    assert_eq!(
+                        wire::before_patch_commit(&mut reader, counts, 0, &next),
+                        rejected
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(reader.file.stream_position().unwrap(), 0);
+    reader.geometry = Geometry::new(WIDTH as u32, PARTITION_BLOCKS + 1).unwrap();
+    assert_eq!(
+        wire::before_patch_commit(&mut reader, prefix, 0, &next),
+        rejected
+    );
+    assert_eq!(reader.file.stream_position().unwrap(), 0);
+    drop(reader);
+    let check = |slot, candidate: &[u8; WIDTH]| {
+        wire::before_patch_commit(&mut open_media(&path, false), prefix, slot, candidate)
+    };
     assert_eq!(check(0, &next), Ok(()));
     assert_eq!(check(1, &next), rejected);
     assert_eq!(check(0, &previous), rejected);
@@ -1042,6 +1076,16 @@ fn combined_scale_prospective_patch_requires_intact_pair_and_all_staged_bytes() 
         page[offset] ^= 1;
         overwrite(lba, page);
         assert_eq!(check(0, &next), rejected, "block {lba} byte {offset}");
+        page[offset] ^= 1;
+        overwrite(lba, page);
+    }
+    // The staged bytes still match the independent oracle. Source bytes
+    // hidden under the edit are needed to reopen the retained report.
+    for (lba, offset) in [(102767, WIDTH - 2), (2000, 2)] {
+        let page = sector(&mut image, lba);
+        page[offset] ^= 1;
+        overwrite(lba, page);
+        assert_eq!(check(0, &next), Err("combined-report-source"));
         page[offset] ^= 1;
         overwrite(lba, page);
     }

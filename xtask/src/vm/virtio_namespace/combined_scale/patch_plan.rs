@@ -229,9 +229,11 @@ impl WritableBlockDevice for Fixture<'_> {
         let counts = self.guard.counts();
         let stages = [1105, 1106, 1107, 1108, 1109];
         if lba == 0 {
-            assert_eq!((counts.writes, counts.flushes), (5, 1));
             assert_eq!(recovered(&mut self.media), self.guard.snapshot());
-            wire::before_patch_commit(&mut self.media, lba, bytes).unwrap();
+            wire::before_patch_commit(&mut self.media, counts, lba, bytes).map_err(|reason| {
+                self.guard.poison();
+                io::Error::other(reason)
+            })?;
             let point = self.guard.checkpoint_candidate(lba, bytes).unwrap();
             let candidate = Snapshot {
                 slot: 0,
@@ -603,6 +605,27 @@ fn check_projected_pair(
     assert_eq!((next.generation.get(), next.root_lba), (9, 1109));
     assert_eq!(next.root_checksum, bnix_rootfs::root_checksum(root));
     preflight::verify_pair(&mut reader, old, record, root, &mut scratch).unwrap();
+    // A fresh checksum and a matching, valid checkpoint cannot turn
+    // different root bytes into the exact enrolled publication.
+    let mut alternate_root = *root;
+    alternate_root[WIDTH - 1] ^= 1;
+    let mut alternate_slot = [0; WIDTH];
+    Checkpoint {
+        root_checksum: bnix_rootfs::root_checksum(&alternate_root),
+        ..next
+    }
+    .encode(geometry(), &mut alternate_slot)
+    .unwrap();
+    assert_eq!(
+        preflight::verify_pair(
+            &mut reader,
+            old,
+            &alternate_slot,
+            &alternate_root,
+            &mut scratch
+        ),
+        Err("combined-preview-checkpoint")
+    );
     assert_eq!(reader.requests, [1, 3]);
 
     // Valid separately encoded records cannot substitute a different point

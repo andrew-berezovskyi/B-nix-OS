@@ -173,30 +173,54 @@ pub(crate) fn authorize_patch_flush(
     counts.expected_flush(&[5]).ok_or(BAD)
 }
 
-// Host admission gate until the combined write service owns the volume.
-// Only the proposed checkpoint is supplied by the planner. Both existing
-// slots and all five staged pages must still be read from the device.
+/// Encode the exact root from the enrolled pair and return its canonical
+/// checkpoint. This pure projection observes no I/O or barrier completion.
+pub(super) fn checkpoint_for_slot(
+    generation: u64,
+    slot: u64,
+    root: &mut [u8; WIDTH],
+) -> Result<Checkpoint, &'static str> {
+    let (number, lba) = match (generation, slot) {
+        (8, 0) => (7, 2),
+        (8 | 9, 1) => (8, 3),
+        (9 | 10, 0) => (9, 1109),
+        (10, 1) => (10, 1114),
+        _ => return Err(BAD),
+    };
+    root_sector(lba, root)?;
+    Ok(Checkpoint {
+        volume: VOLUME,
+        generation: identity(number),
+        root_lba: lba,
+        root_checksum: root_checksum(root),
+    })
+}
+
+// The host gate receives only counts from the actual guard, never a submitted
+// barrier or an inferred acknowledgement. Its phase and poison checks still
+// apply separately. No publication operation can be issued through this view.
 #[cfg(test)]
 pub(crate) fn before_patch_commit(
     device: &mut impl BlockDevice,
+    acknowledged: bnix_rootfs::publication_guard::Counts,
     slot: u64,
     proposed: &[u8; WIDTH],
 ) -> Result<(), &'static str> {
-    if slot != 0 {
+    if (
+        acknowledged.writes,
+        acknowledged.flushes,
+        acknowledged.commits,
+    ) != (5, 1, 0)
+        || slot != 0
+        || device.geometry() != geometry()
+    {
         return Err(BAD);
     }
     inspect(device, 8)?;
     let mut sector = [0; WIDTH];
-    root_sector(1109, &mut sector)?;
-    verify(device, 1109, &sector)?;
-    Checkpoint {
-        volume: VOLUME,
-        generation: identity(9),
-        root_lba: 1109,
-        root_checksum: root_checksum(&sector),
-    }
-    .encode(geometry(), &mut sector)
-    .map_err(|_| BAD)?;
+    let candidate = checkpoint_for_slot(9, slot, &mut sector)?;
+    verify(device, candidate.root_lba, &sector)?;
+    candidate.encode(geometry(), &mut sector).map_err(|_| BAD)?;
     if proposed != &sector {
         return Err(BAD);
     }
@@ -205,24 +229,11 @@ pub(crate) fn before_patch_commit(
 }
 
 pub(crate) fn inspect(device: &mut impl BlockDevice, generation: u64) -> Result<(), &'static str> {
-    let (even, odd) = match generation {
-        8 => ((7, 2), (8, 3)),
-        9 => ((9, 1109), (8, 3)),
-        10 => ((9, 1109), (10, 1114)),
-        _ => return Err(BAD),
-    };
     let mut sector = [0; WIDTH];
-    for (slot, (number, lba)) in [(0, even), (1, odd)] {
-        root_sector(lba, &mut sector)?;
-        verify(device, lba, &sector)?;
-        Checkpoint {
-            volume: VOLUME,
-            generation: identity(number),
-            root_lba: lba,
-            root_checksum: root_checksum(&sector),
-        }
-        .encode(geometry(), &mut sector)
-        .map_err(|_| BAD)?;
+    for slot in [0, 1] {
+        let point = checkpoint_for_slot(generation, slot, &mut sector)?;
+        verify(device, point.root_lba, &sector)?;
+        point.encode(geometry(), &mut sector).map_err(|_| BAD)?;
         verify(device, slot, &sector)?;
     }
     // The independently encoded oracle retains the original pages as well.
