@@ -418,6 +418,7 @@ jobs:
             target/bnix/storage-reopen-service/bnix.iso
             target/bnix/storage-native-write.result.txt
             target/bnix/storage-native-rename/*.log
+            target/bnix/storage-native-rename/*.qemu.trace.events
             target/bnix/storage-native-rename/*.result.txt
             target/bnix/storage-native-rename/commit/bnix.iso
             target/bnix/storage-native-rename/reopen/bnix.iso
@@ -442,6 +443,7 @@ jobs:
             target/bnix/storage-native-rmdir/reopen/bnix.iso
             target/bnix/storage-native-rmdir.result.txt
             target/bnix/storage-native-multi/*.log
+            target/bnix/storage-native-multi/*.qemu.trace.events
             target/bnix/storage-native-multi/*.result.txt
             target/bnix/storage-native-multi/commit/bnix.iso
             target/bnix/storage-native-multi/reopen/bnix.iso

@@ -1841,7 +1841,13 @@ fn storage_trace(
         TraceSource::Fixture(Profile::VirtioStreaming { reopen }) => !reopen,
         TraceSource::Fixture(Profile::VirtioNamespaceEdit(phase)) => !phase.reopen,
         TraceSource::Fixture(_) => return Ok(()),
-        TraceSource::Hotplug => false,
+        TraceSource::Hotplug => matches!(
+            id,
+            "native-multi-max"
+                | "native-multi-qemu64"
+                | "native-rename-max"
+                | "native-rename-qemu64"
+        ),
     };
     // Record notifications, file backend activity and used-ring publication
     // without changing the storage device, guest deadline or verdict.
@@ -1853,7 +1859,8 @@ fn storage_trace(
         "file_flush_fdatasync_failed\n",
     );
     // Interleave UART output with backend events on the isolated streaming
-    // and namespace writers. The guest reports a timeout after the final
+    // and namespace writers and the two affected direct writers. The guest
+    // reports a timeout after the final
     // acquire. An earlier backend trace alone cannot establish delivery.
     let uart = if trace_uart { "serial_write\n" } else { "" };
     fs::write(&events_path, [events, uart].concat())?;
@@ -3119,7 +3126,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn storage_trace_selects_uart_only_for_streaming_and_namespace_commits() {
+    fn storage_trace_selects_uart_only_for_diagnosed_writer_profiles() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let nonce = SystemTime::now()
@@ -3157,6 +3164,31 @@ mod tests {
             ("unlink-reopen", unlink(true), Some("1"), Some("")),
             ("unlink-off", unlink(false), None, None),
             ("hotplug", TraceSource::Hotplug, Some("1"), Some("")),
+            (
+                "native-multi-max",
+                TraceSource::Hotplug,
+                Some("1"),
+                Some("serial_write\n"),
+            ),
+            (
+                "native-rename-qemu64",
+                TraceSource::Hotplug,
+                Some("1"),
+                Some("serial_write\n"),
+            ),
+            (
+                "native-multi-reopen-max",
+                TraceSource::Hotplug,
+                Some("1"),
+                Some(""),
+            ),
+            (
+                "native-rename-readonly-refused-max",
+                TraceSource::Hotplug,
+                Some("1"),
+                Some(""),
+            ),
+            ("native-multi-qemu64", TraceSource::Hotplug, None, None),
             (
                 "normal",
                 TraceSource::Fixture(Profile::Normal),
