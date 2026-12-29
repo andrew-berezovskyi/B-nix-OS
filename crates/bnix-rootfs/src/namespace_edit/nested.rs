@@ -518,7 +518,9 @@ struct IndexRecordLocation {
     metadata_lba: u64,
 }
 
-/// Locate the parent page and the source-file record in logical index order.
+/// Locate a parent page and another record in logical index order. A
+/// single-parent rename needs the file record; a sibling move needs the
+/// second parent record.
 /// Mutation still requires full independently validated inventories.
 fn locate_rename_index<D: BlockDevice>(
     device: &mut D,

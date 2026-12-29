@@ -12,7 +12,7 @@ pub(crate) struct Request<'a> {
     pub new_name: &'a str,
 }
 
-/// The optional source leaf and the four following sectors occupy the
+/// The optional source leaf and the following metadata sectors occupy the
 /// contiguous run immediately before the new root. All are encoded before
 /// the first stage. The old inode record and file extents are never relocated.
 pub(crate) struct Plan<'a> {
@@ -22,6 +22,7 @@ pub(crate) struct Plan<'a> {
     pub previous: Checkpoint,
     pub source_leaf: Option<&'a [u8]>,
     pub following: [&'a [u8]; 4],
+    second_index: Option<&'a [u8]>,
     pub root_lba: u64,
     pub root: &'a [u8],
     pub transfer: &'a mut [u8],
@@ -50,7 +51,7 @@ pub(crate) fn prepare<'a, D: BlockDevice>(
     request: Request<'_>,
     pinned: &[Extent],
     scratch: Scratch<'a>,
-    extra: &'a mut [u8],
+    extra: [&'a mut [u8]; 2],
     inventory_budget: u32,
 ) -> Result<Plan<'a>, Error<D::Error>> {
     let Request {
@@ -70,7 +71,8 @@ pub(crate) fn prepare<'a, D: BlockDevice>(
     let leaf = sector(scratch.leaf, bytes)?;
     let index = sector(scratch.index, bytes)?;
     let new_source = sector(scratch.new_leaf, bytes)?;
-    let new_destination = sector(extra, bytes)?;
+    let [extra_leaf, extra_page] = extra;
+    let new_destination = sector(extra_leaf, bytes)?;
     let new_index = sector(scratch.new_index, bytes)?;
     let transfer = sector(scratch.transfer, bytes)?;
 
@@ -130,8 +132,19 @@ pub(crate) fn prepare<'a, D: BlockDevice>(
         return Err(Error::RootChecksum);
     }
     let root = Root::parse(geometry, checkpoint.root_lba, root_sector).map_err(Error::Root)?;
-    let (page, _) = locate_rename_index(device, &root, source, inode, index, inventory_budget)?;
-    // Only the two parent records move. The file can be on any index page.
+    // Resolve both parent records in one bounded traversal. The checked
+    // source entry and the independent complete inventory bind the file to
+    // its unchanged inode record, including when it is on a third page.
+    let (page, other) = locate_rename_index(device, &root, source, to, index, inventory_budget)?;
+    if other.metadata_lba != destination.lba() {
+        return Err(Error::Stale);
+    }
+    let split = page != other.page;
+    let mut second_index = if split {
+        Some(sector(extra_page, bytes)?)
+    } else {
+        None
+    };
     let old_runs = root.index_extents().len();
     let growth = usize::from(keep_leaf && destination.leaf().is_none());
     let selected_budget = inventory_budget
@@ -170,7 +183,7 @@ pub(crate) fn prepare<'a, D: BlockDevice>(
     .extent_count;
     let allocated = space::find_free(
         geometry,
-        NonZeroU64::new(5 + u64::from(keep_leaf)).unwrap(),
+        NonZeroU64::new(5 + u64::from(keep_leaf) + u64::from(split)).unwrap(),
         &scratch.current_claims[..current_count],
         &scratch.previous_claims[..previous_count],
         pinned,
@@ -183,27 +196,41 @@ pub(crate) fn prepare<'a, D: BlockDevice>(
     let source_lba = dest_leaf + 1;
     let dest_lba = dest_leaf + 2;
     let index_lba = dest_leaf + 3;
-    let root_lba = dest_leaf + 4;
+    let root_lba = allocated.end - 1;
 
     verify_parent(device, geometry, source, transfer)?;
     verify_parent(device, geometry, destination, transfer)?;
-    read(device, page, index)?;
-    let records = Index::parse(geometry, page, index).map_err(Error::Index)?;
-    if records.lookup(from) != Some(source.lba()) {
-        return Err(Error::Stale);
-    }
-    if records.lookup(to) != Some(destination.lba()) {
-        return Err(Error::Layout);
-    }
-    let relocated = records.entries().map(|mut entry| {
-        if entry.inode == from {
-            entry.metadata_lba = source_lba;
-        } else if entry.inode == to {
-            entry.metadata_lba = dest_lba;
+    let mut relocate_page = |old_page, new_page, output: &mut [u8]| {
+        read(device, old_page, index)?;
+        let records = Index::parse(geometry, old_page, index).map_err(Error::Index)?;
+        for (inode, location, selected) in [
+            (from, source.lba(), page),
+            (to, destination.lba(), other.page),
+        ] {
+            if records.lookup(inode) != (old_page == selected).then_some(location) {
+                return Err(Error::Stale);
+            }
         }
-        entry
-    });
-    inode_index::encode_entries(geometry, index_lba, relocated, new_index).map_err(Error::Index)?;
+        let relocated = records.entries().map(|mut entry| {
+            if entry.inode == from {
+                entry.metadata_lba = source_lba;
+            } else if entry.inode == to {
+                entry.metadata_lba = dest_lba;
+            }
+            entry
+        });
+        inode_index::encode_entries(geometry, new_page, relocated, output).map_err(Error::Index)
+    };
+    relocate_page(page, index_lba, new_index)?;
+    let second = if let Some(output) = second_index.as_deref_mut() {
+        relocate_page(other.page, index_lba + 1, output)?;
+        Some(volume::PageReplacement {
+            old_page: other.page,
+            new_page: index_lba + 1,
+        })
+    } else {
+        None
+    };
     let source_extent = keep_leaf.then_some(one_block(allocated.start));
     child::encode(geometry, source_lba, left, source_extent.as_slice(), leaf)
         .map_err(Error::Child)?;
@@ -214,8 +241,17 @@ pub(crate) fn prepare<'a, D: BlockDevice>(
         return Err(Error::RootChecksum);
     }
     let root = Root::parse(geometry, checkpoint.root_lba, transfer).map_err(Error::Root)?;
-    root.encode_replaced_index_page(geometry, root_lba, page, index_lba, root_sector)
-        .map_err(Error::Root)?;
+    root.encode_replaced_index_pages(
+        geometry,
+        root_lba,
+        volume::PageReplacement {
+            old_page: page,
+            new_page: index_lba,
+        },
+        second,
+        root_sector,
+    )
+    .map_err(Error::Root)?;
     // Node and directory-job counts are unchanged. One source leaf can
     // disappear, and the destination always owns exactly one after the move.
     let next = Root::parse(geometry, root_lba, root_sector).map_err(Error::Root)?;
@@ -236,6 +272,7 @@ pub(crate) fn prepare<'a, D: BlockDevice>(
         root_lba,
         source_leaf: keep_leaf.then_some(new_source),
         following: [new_destination, leaf, index, new_index],
+        second_index: second_index.map(|bytes| &*bytes),
         root: root_sector,
         transfer,
     })
@@ -261,11 +298,14 @@ impl Plan<'_> {
         device: &mut D,
     ) -> Result<Outcome, Error<D::Error>> {
         self.verify_pair(device)?;
-        let first = self.root_lba - 4;
+        let first =
+            self.root_lba - self.following.len() as u64 - u64::from(self.second_index.is_some());
         if let Some(source) = self.source_leaf {
             stage(device, self.geometry, first - 1, source)?;
         }
-        for (lba, bytes) in (first..self.root_lba).zip(self.following) {
+        for (lba, bytes) in
+            (first..self.root_lba).zip(self.following.into_iter().chain(self.second_index))
+        {
             stage(device, self.geometry, lba, bytes)?;
         }
         // Recheck both identities after staging. Only unreachable COW pages
@@ -283,7 +323,7 @@ pub(crate) fn relocate<D: WritableBlockDevice>(
     request: Request<'_>,
     pinned: &[Extent],
     scratch: Scratch<'_>,
-    extra: &mut [u8],
+    extra: [&mut [u8]; 2],
     inventory_budget: u32,
     guard: impl FnOnce() -> Result<(), Error<D::Error>>,
 ) -> Result<Outcome, Error<D::Error>> {

@@ -1024,9 +1024,10 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
 
     /// Relocate one regular file between distinct nested sibling directories.
     /// Each lookup uses the given per-path limits. Both parents must grant
-    /// search and modification and share an index page. Existing names are
-    /// never replaced. The descriptor selects the source without granting
-    /// directory access. Each parent must be empty or have a single leaf.
+    /// search and modification. Each parent must be empty or have one leaf.
+    /// If their index records occupy distinct pages, both pages are replaced
+    /// in the same generation. The descriptor selects the source without
+    /// granting directory access. Existing names are never replaced.
     /// The caller retains exclusive volume access and supplies sorted pins.
     pub fn move_file_between(
         &mut self,
@@ -1101,8 +1102,8 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
             }
             Ok(())
         };
-        // Both grants are owned. The now idle lookup sector holds the
-        // destination leaf while both inventories reuse the editing sectors.
+        // Both grants are owned. The now idle lookup buffers can hold
+        // the destination leaf and a second replacement index page.
         let result = sibling::relocate(
             self.device,
             sibling::Request {
@@ -1116,7 +1117,7 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
             },
             pinned,
             scratch,
-            lookup.path.sector,
+            [lookup.path.sector, lookup.path.inode],
             inventory_budget,
             guard,
         );
