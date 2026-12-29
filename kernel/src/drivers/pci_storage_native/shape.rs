@@ -13,6 +13,12 @@ pub(crate) use layout::{Demand, Pair, contract};
 #[path = "shape/planner.rs"]
 pub(crate) mod planner;
 
+// The combined first-patch input contract is exercised by the standalone
+// host harness only. No service scope currently selects it.
+#[cfg(test)]
+#[path = "shape/patch.rs"]
+mod patch;
+
 // All enrolled native roots have a single 512-byte index page. Every non-root
 // identity fits one 16-byte entry and can claim up to 29 payload extents.
 pub(crate) const SINGLE_PAGE: Demand = {

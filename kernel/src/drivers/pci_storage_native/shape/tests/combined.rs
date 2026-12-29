@@ -4,6 +4,9 @@ use super::super::layout::contract::{
 use super::*;
 use core::num::NonZeroU32;
 
+#[path = "combined/guard_input.rs"]
+mod guard_input;
+
 // Reconstruct the physical claim list from independently described wire
 // objects in logical order, as inventory::scan would insert them.
 fn observations(current: u64) -> (u8, Tree, Tree) {
@@ -222,14 +225,14 @@ fn each_scratch_bank_and_both_lookup_limits_are_checked_before_use() {
     }
 }
 
-/// Host-only replay over the independent combined generation maps. The
-/// inline Guard<2048> shares guard logic but uses fixed arrays, not HeapGuard.
-/// Acknowledgements are model inputs, not evidence of a transport flush.
+/// Replay the exact pair with inline backing by default and with the actual
+/// HeapGuard in the explicit alloc-enabled host harness. Acknowledgements
+/// are model inputs, not evidence of a transport flush.
 #[test]
 fn exact_combined_patch_claims_cross_two_publication_barriers() {
     use bnix_rootfs::publication_guard::{Counts, FlushKind, Guard, Snapshot};
 
-    let (old_slot, current, peer) = observations(8);
+    let (old_slot, mut current, mut peer) = observations(8);
     let (new_slot, patched, retained) = observations(9);
     check_pair(geometry(), old_slot, &current, &peer, &resources(8)).unwrap();
     check_pair(geometry(), new_slot, &patched, &retained, &resources(9)).unwrap();
@@ -244,7 +247,27 @@ fn exact_combined_patch_claims_cross_two_publication_barriers() {
         current: patched.point,
         previous: retained.point,
     };
-    let mut guard = Guard::<2048>::new(geometry(), old, &current.claims, &peer.claims).unwrap();
+    // Keep both planner banks at their publication size. Only their scanned
+    // prefixes belong to the old trees and may enter the protection maps.
+    let mut workspace = guard_input::Workspace::for_patch(&mut current, &mut peer);
+    let verified = workspace
+        .validate(geometry(), old_slot, &mut current, &mut peer)
+        .unwrap();
+    assert_eq!(verified.state, old);
+    #[cfg(not(feature = "storage-write-service"))]
+    let mut guard = Guard::<2048>::new(
+        geometry(),
+        verified.state,
+        verified.current,
+        verified.previous,
+    )
+    .unwrap();
+    #[cfg(feature = "storage-write-service")]
+    let mut guard = verified.heap_guard().unwrap();
+    // Restore the arrays to ordinary scratch use before staging. Neither
+    // retained claim map can depend on later contents of the loan banks.
+    current.claims.fill(extent(0, 0));
+    peer.claims.fill(extent(0, 0));
     let slot = u64::from(new_slot);
     let mut checkpoint = [0; WIDTH];
     patched.point.encode(geometry(), &mut checkpoint).unwrap();

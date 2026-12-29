@@ -10,6 +10,12 @@
 //!   --extern "bnix_rootfs=$d/deps/debug/libbnix_rootfs.rlib" -o "$d/check"
 //! "$d/check" --nocapture
 //! ```
+//!
+//! For the typed HeapGuard variant, build the same host libraries with
+//! `--features bnix-rootfs/alloc` and add `--cfg 'feature="storage-write-service"'`
+//! to both rustc and clippy-driver. The storage feature selects the heap-backed
+//! model in this standalone harness only. Run both variants with one build job
+//! and keep separate output binaries to retain the default allocation-free gate.
 
 use super::*;
 use bnix_gpt::Geometry;
