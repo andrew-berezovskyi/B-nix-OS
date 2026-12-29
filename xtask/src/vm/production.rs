@@ -3013,11 +3013,14 @@ fn boot_case_with_budget(
                     next_line = number + 1;
                 }
             }
-            if log.lines().any(|line| line == READY) {
+            if log.split_inclusive('\n').any(|line| {
+                line.strip_suffix('\n')
+                    .is_some_and(|s| s.strip_suffix('\r').unwrap_or(s) == READY)
+            }) {
                 if sent != commands.len() {
                     return Err("production guest completed before all CLI input".into());
                 }
-                return verdict(&log);
+                return Ok(());
             }
             if started.elapsed() >= timeout {
                 return Err(format!("missing production readiness after {timeout:?}").into());
@@ -3027,6 +3030,14 @@ fn boot_case_with_budget(
     })();
     let _ = guest.kill();
     guest.wait()?;
+    // The UART may have appended a diagnostic between the readiness poll
+    // and stop. Judge the same closed file that will be archived as evidence.
+    let result = result.and_then(|()| {
+        let bytes = fs::read(&serial_path)?;
+        let log = String::from_utf8_lossy(&bytes);
+        terminal_boot(&log, allow_user_fault)?;
+        verdict(&log)
+    });
     let report = format!(
         "{} {id} host stopped the guest {:.2?}\n",
         if result.is_ok() { "PASS" } else { "FAIL" },
@@ -3037,6 +3048,18 @@ fn boot_case_with_budget(
     result.map_err(|error: Box<dyn std::error::Error>| {
         format!("{id}: {error}; see {}", serial_path.display()).into()
     })
+}
+
+fn terminal_boot(log: &str, allow_user_fault: bool) -> Result {
+    if !log.ends_with('\n')
+        || log.lines().next_back() != Some(READY)
+        || log.lines().filter(|line| *line == READY).count() != 1
+        || log.contains("BNIX_PANIC")
+        || unexpected_exception(log, allow_user_fault)
+    {
+        return Err("production serial did not end with one clean boot verdict".into());
+    }
+    Ok(())
 }
 
 fn user_invalid_opcode(line: &str) -> bool {
@@ -3291,6 +3314,19 @@ fn ready_verdict_with_count(log: &str, expect_smap: bool, byte_count: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_serial_rejects_late_diagnostics_and_partial_or_duplicate_readiness() {
+        let boot = format!("init\r\n{READY}\r\n");
+        terminal_boot(&boot, false).unwrap();
+        for suffix in ["BNIX_PANIC", "BNIX_AP_REPEAT_WAKE_FAILURE\n", READY, "\n"] {
+            assert!(terminal_boot(&format!("{boot}{suffix}"), false).is_err());
+        }
+        assert!(terminal_boot(&format!("{boot}{READY}\n"), true).is_err());
+        assert!(terminal_boot(&format!("BNIX_PANIC\n{boot}"), true).is_err());
+        assert!(terminal_boot(&format!("BNIX_EXCEPTION vector=14\n{boot}"), true).is_err());
+        assert!(terminal_boot(READY, false).is_err());
+    }
 
     #[test]
     fn frozen_tables_require_exact_installed_root_and_ordered_reclamation() {
