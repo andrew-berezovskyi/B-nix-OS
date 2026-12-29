@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 from durability_nbd import FLUSH_HOLD_NS, load_initial, timeout_marker
+from flush_receipt import completion_end
 
 TOOLS = Path(__file__).resolve().parent
 SECTOR = 512
@@ -179,10 +180,7 @@ def check_failure(raw, expect_timeout=False, expect_write_error=False, expect_fi
                 "invalid post-timeout clock or queue advance")
         ordered(records, [flush[0], samples[0], marker])
     else:
-        completion = re.search(rb" used_start=(\d+) used_last=Some\((\d+)\) status=Some\(1\) result=RequestError ", flush[0])
-        require(completion is not None
-                and int(completion[2]) == (int(completion[1]) + 1) % 65536,
-                "FLUSH must report a completed device I/O error (not a timeout)")
+        completion_end(flush[0].decode("ascii"), failed=True)
     check_terminal_failure(raw, records, claim, [flush[0], marker, b"storage-rw-flush-failure-ok"])
 
 

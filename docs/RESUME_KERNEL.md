@@ -2,6 +2,14 @@
 
 ## Current baseline
 
+Read [closed dispatch and terminal evidence](checkpoints/2026-12-29.md#closed-dispatch-and-terminal-evidence) first. Compare origin with 15be212. Check the closed-returns candidate and outstanding storage failure before merging any work.
+
+Begin with [return ownership and remount capacity](checkpoints/2026-12-29.md#return-ownership-and-remount-capacity). The streaming barrier failure blocks promotion of 2426ef6. Verify remote tips and disk space before exporting more trees.
+
+## Earlier checkpoints
+
+Read [console handoff and queue closure](checkpoints/2026-12-29.md#console-handoff-and-queue-closure) first. Compare origin with 7f8dd8a. Inspect the separate quiescence and retained-directory candidates and the service ownership descendants before creating another export. Check free Windows storage as well as WSL space.
+
 Start with [slot retirement and split root](checkpoints/2026-12-29.md#slot-retirement-and-split-root). Resolve the remote integration tip separately from the candidate branches. Match each archive ID and log manifest before counting boots. Keep main untouched. The reducer still owns ordinary execution on the BSP.
 
 Resume from [reducer and service ownership](checkpoints/2026-12-29.md#reducer-and-service-ownership). Check origin and exact workflows first. Separate the last fast-forward from the newer validation trees. The BSP still owns all ordinary user dispatch. Retain the negative sleep cancellation and the two earlier intermittent storage failures.
