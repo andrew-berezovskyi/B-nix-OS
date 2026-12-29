@@ -7,7 +7,7 @@ extern crate alloc;
 use self::alloc::vec::Vec;
 #[path = "shape/layout.rs"]
 mod layout;
-pub(crate) use layout::{Demand, Pair};
+pub(crate) use layout::{Demand, Pair, contract};
 
 #[cfg(any(test, feature = "storage-write-service"))]
 #[path = "shape/planner.rs"]

@@ -38,6 +38,8 @@ mod storage;
 pub(crate) use read::StorageVolume;
 #[cfg(feature = "storage-write-service")]
 pub(crate) use read::StorageWritable;
+#[cfg(all(feature = "storage-service", not(feature = "vm-test")))]
+pub(crate) use storage::combined_lookup;
 #[cfg(feature = "storage-service")]
 pub(crate) use storage::run_service;
 #[cfg(feature = "storage-write-service")]

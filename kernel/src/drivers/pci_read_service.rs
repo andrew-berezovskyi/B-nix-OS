@@ -31,6 +31,9 @@ use super::{
 use crate::memory::paging::Tables;
 use bnix_memory::FrameAllocator;
 
+#[path = "pci_read_combined.rs"]
+mod combined;
+
 /// The returned workload never owns the underlying fixture device or mount.
 pub(crate) type StorageVolume<'device, 'root, 'partition, 'blocks, 'configuration, 'dma> =
     MountedVolume<
@@ -140,20 +143,28 @@ pub(super) fn mount_and_read<T>(
         _ => None,
     };
     let identity = |kind| {
-        if profile == ReadProfile::Inventory {
+        if profile == ReadProfile::Combined {
+            storage_native::contract::guid(kind)
+        } else if profile == ReadProfile::Inventory {
             inventory_guid(kind)
         } else {
             scope.map_or_else(|| guid(kind), |scope| scope.guid(kind))
         }
     };
-    let last = if profile == ReadProfile::Inventory {
+    let last = if profile == ReadProfile::Combined {
+        combined::LAST
+    } else if profile == ReadProfile::Inventory {
         INVENTORY_LAST
     } else if let Some(scope) = scope {
         scope.partition_last()
     } else {
         255
     };
-    let blocks = scope.map_or(BLOCKS, Scope::disk_blocks);
+    let blocks = if profile == ReadProfile::Combined {
+        combined::DISK_BLOCKS
+    } else {
+        scope.map_or(BLOCKS, Scope::disk_blocks)
+    };
     let mut disk = NativeBlocks::new(reader, blocks).map_err(|_| "geometry")?;
     let mut gpt = GptScratch::new().map_err(|_| "gpt-scratch")?;
     let table = gpt.discover(&mut disk).map_err(|_| "gpt-invalid")?;
@@ -179,6 +190,9 @@ pub(super) fn mount_and_read<T>(
     disk.trace_attempts(&trace);
     let mut partition =
         PartitionDevice::new(&mut disk, partition).map_err(|_| "partition-bounds")?;
+    if profile == ReadProfile::Combined {
+        return combined::mount(&mut partition, tables, frames, operation);
+    }
     if profile == ReadProfile::Inventory {
         return mount_inventory(&mut partition, tables, frames, &reads, operation);
     }
@@ -193,7 +207,8 @@ pub(super) fn mount_and_read<T>(
         ReadProfile::UnlinkReopen => (0, 13, 16, 12, 8),
         ReadProfile::CreateReopen | ReadProfile::MkdirReopen => (0, 13, 17, 12, 8),
         ReadProfile::RmdirReopen => (1, 14, 4, 13, 17),
-        ReadProfile::Inventory
+        ReadProfile::Combined
+        | ReadProfile::Inventory
         | ReadProfile::NativeReopen
         | ReadProfile::NestedReopen
         | ReadProfile::NestedCreateReopen

@@ -1,8 +1,10 @@
-//! Host-only metadata contract for the portable tag 0x43 wire oracle.
+//! Read-only metadata contract for the portable tag 0x43 wire oracle.
 //! Inputs represent recovered slots and two completed, independent scans.
 //! This predicate cannot select a guest profile, authorize a write, or check
 //! payload bytes. Complete media and logical byte checks remain separate.
 
+extern crate alloc;
+use self::alloc::vec::Vec;
 use super::*;
 use bnix_rootfs::volume_read::Limits;
 use core::num::{NonZeroU32, NonZeroU64};
@@ -17,6 +19,12 @@ pub(crate) const OWNER: volume::RootDirectory = volume::RootDirectory {
 pub(crate) const VOLUME: [u8; 16] = [
     3, 0, 0x43, 0xb4, 0x69, 0x6e, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1,
 ];
+
+pub(crate) const fn guid(kind: u8) -> [u8; 16] {
+    let mut id = VOLUME;
+    id[0] = kind;
+    id
+}
 
 pub(crate) fn geometry() -> Geometry {
     Geometry::new(WIDTH as u32, 131_072).unwrap()
@@ -95,7 +103,7 @@ pub(crate) fn check_pair(
         _ => return Err(MISMATCH),
     }
     for (tree, peer) in [(selected, retained), (retained, selected)] {
-        let pair = Pair::admit(observed, geometry(), VOLUME, tree.point, peer.point)?;
+        let pair = Pair::admit(observed, geometry(), guid(3), tree.point, peer.point)?;
         let layout = pair.inspect(observed, &tree.sector, OWNER, scratch.scan)?;
         let generation = tree.point.generation.get();
         let (files, claims, owned, leaves, index): (_, _, _, &[_], &[_]) = match generation {
