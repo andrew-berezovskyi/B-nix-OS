@@ -468,6 +468,17 @@ mod tests {
             root: receipt.root,
             execution: receipt.execution,
         };
+        // A bootstrap reducer cannot stamp itself over the executor.
+        let substituted = Withdrawn {
+            slot: receipt.slot,
+            root: receipt.root,
+            execution: receipt.execution,
+        };
+        assert_eq!(
+            ledger.consume_return(substituted, 5, 17, first),
+            Err(Error::StalePin)
+        );
+        assert_eq!(ledger.begin_retirement(0, first), Err(Error::PendingReturn));
         assert_eq!(ledger.consume_return(receipt, 2, 17, first), Ok(0));
         assert!(matches!(ledger.pin(0, first, 5, 17), Err(Error::StalePin)));
         let successor = ledger.pin(0, first, 5, 18).unwrap();
