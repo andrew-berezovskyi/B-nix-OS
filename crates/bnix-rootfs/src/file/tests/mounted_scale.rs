@@ -498,8 +498,11 @@ struct Lookup {
 }
 impl Lookup {
     fn new() -> Self {
+        Self::bounded(FILES + 1)
+    }
+    fn bounded(records: usize) -> Self {
         Self {
-            index: vec![None; FILES + 1],
+            index: vec![None; records],
             extents: [EMPTY; 8],
             root: [0; WIDTH],
             sector: [0; WIDTH],

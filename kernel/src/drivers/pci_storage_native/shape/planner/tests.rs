@@ -119,3 +119,89 @@ fn a_replaced_vacant_slot_cannot_be_overwritten_on_return() {
     assert!(!key.restore(owner.banks(), loan));
     assert_eq!(owner.identity(), changed);
 }
+
+#[test]
+fn fixed_length_patch_reserves_prospective_capacity_before_the_first_loan() {
+    use super::super::contract::resources;
+
+    // Host-only bound for the existing paired wire oracle. Both initially
+    // retained trees have the same demand. Their reports start in two data
+    // ranges. Patching the boundary adds a third range and splits the index
+    // map even though the file count and index page count remain unchanged.
+    let mounted = resources(8);
+    let patched = resources(9);
+    let limits = patched.planner;
+    assert_eq!(
+        limits,
+        Demand {
+            nodes: 1015,
+            jobs: 1,
+            claims: 1023
+        }
+    );
+    assert_eq!(mounted.planner.claims, 1021);
+    assert_eq!(patched.previous_claims, limits.claims);
+    assert_eq!((patched.lookup, patched.scan), (1015, 86));
+    assert_eq!(
+        (
+            patched.path.directory_blocks.get(),
+            patched.path.index_blocks.get()
+        ),
+        (51, 35)
+    );
+    assert_eq!(patched.path.data_transfer.get(), 1);
+
+    for claims in [mounted.planner.claims, limits.claims - 1] {
+        let mut owner = banks(Demand { claims, ..limits });
+        let before = owner.identity();
+        assert!(Enrollment::bind(limits, owner.banks()).is_none());
+        assert_eq!(owner.identity(), before);
+    }
+    for peer in [false, true] {
+        let mut owner = banks(limits);
+        if peer {
+            owner.previous.pop().unwrap();
+        } else {
+            owner.current.pop().unwrap();
+        }
+        let before = owner.identity();
+        assert!(Enrollment::bind(limits, owner.banks()).is_none());
+        assert_eq!(owner.identity(), before);
+    }
+
+    let mut owner = banks(limits);
+    let before = owner.identity();
+    let enrollment = Enrollment::bind(limits, owner.banks()).unwrap();
+    // Independent prospective validation, retained scans and lookup must all
+    // be possible with these existing allocations. The next namespace growth
+    // requires a different reservation and is outside this patch.
+    for demand in [mounted.planner, patched.planner] {
+        let mut loan = enrollment.take(owner.banks()).unwrap();
+        let scratch = loan.scratch();
+        demand
+            .require_capacity(
+                scratch.nodes.len(),
+                scratch.jobs.len(),
+                scratch
+                    .current_claims
+                    .len()
+                    .min(scratch.previous_claims.len()),
+                patched.lookup,
+            )
+            .unwrap();
+        assert!(enrollment.restore(owner.banks(), loan));
+        assert_eq!(owner.identity(), before);
+    }
+    assert!(
+        limits
+            .require_capacity(limits.nodes, limits.jobs, limits.claims, patched.lookup - 1)
+            .is_err()
+    );
+    assert!(
+        resources(10)
+            .planner
+            .require_capacity(limits.nodes, limits.jobs, limits.claims, patched.lookup)
+            .is_err()
+    );
+    assert_eq!(owner.identity(), before);
+}
