@@ -72,6 +72,7 @@ fn check(log: &str, success: &str, bytes: i128) -> Result {
         Some(init),
         Some(command),
         Some(done),
+        Some(heap_release),
         Some(release),
         Some(owner),
         Some(device),
@@ -79,6 +80,9 @@ fn check(log: &str, success: &str, bytes: i128) -> Result {
         position(INIT_STARTED),
         position(MISSING),
         position(success),
+        lines
+            .iter()
+            .position(|line| line.starts_with("BNIX_BOOT_HEAP_OWNER ")),
         lines
             .iter()
             .position(|line| line.starts_with(LOGICAL_RELEASE)),
@@ -95,7 +99,8 @@ fn check(log: &str, success: &str, bytes: i128) -> Result {
         && init < command
         && command < patch
         && patch < done
-        && done < release
+        && done < heap_release
+        && heap_release < release
         && release < owner
         && owner < end
         && end < device)
@@ -183,7 +188,7 @@ mod tests {
     fn planner_loans_require_mount_then_patch_inside_guard_lifetime() {
         let log = sample(RW_MARKER, 65536);
         let mut lines: Vec<_> = log.lines().collect();
-        for (a, b) in [(0, 1), (1, 2), (3, 4), (4, 5), (9, 10), (10, 11)] {
+        for (a, b) in [(0, 1), (1, 2), (3, 4), (4, 5), (5, 6), (9, 10), (10, 11)] {
             lines.swap(a, b);
             assert!(check(&lines.join("\n"), RW_MARKER, 65536).is_err());
             lines.swap(a, b);
