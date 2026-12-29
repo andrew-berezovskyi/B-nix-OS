@@ -85,6 +85,79 @@ fn root_create_reserves_the_reopened_tree_before_staging() {
 }
 
 #[test]
+fn root_rename_reserves_the_encoded_leaf_runs_before_publication() {
+    fn lookup<'a>(
+        buffers: &'a mut Lookup,
+        index: &'a mut [Option<inode_index::Entry>; 30],
+    ) -> LookupScratch<'a> {
+        let mut scratch = buffers.scratch();
+        scratch.path.index = index;
+        scratch.limits.directory_blocks = NonZeroU32::new(2).unwrap();
+        scratch.limits.index_blocks = NonZeroU32::new(2).unwrap();
+        scratch
+    }
+    for destination in ["zzzz", "aaaa"] {
+        for claims in [34, 35] {
+            let mut disk = wide_root_create_disk(false);
+            let original = disk.sectors;
+            let mut owner = open(&mut disk, 30, claims);
+            owner.register(id(1), OWNER).unwrap();
+            let fd = owner
+                .open(
+                    id(1),
+                    "f029",
+                    Access::ReadOnly,
+                    lookup(&mut Lookup::new(), &mut [None; 30]),
+                )
+                .unwrap();
+            let result = owner.rename_open(
+                id(1),
+                fd,
+                destination,
+                &[],
+                namespace_edit::Scratch {
+                    nodes: &mut [inventory::Node::default(); 30],
+                    jobs: &mut [],
+                    current_claims: &mut [EMPTY; 35][..claims],
+                    previous_claims: &mut [EMPTY; 34],
+                    root: &mut [0; WIDTH],
+                    leaf: &mut [0; WIDTH],
+                    index: &mut [0; WIDTH],
+                    new_leaf: &mut [0; WIDTH],
+                    new_index: &mut [0; WIDTH],
+                    transfer: &mut [0; WIDTH],
+                },
+                5,
+            );
+            if claims == 34 {
+                assert_eq!(
+                    result,
+                    Err(Error::Namespace(namespace_edit::Error::Inventory(
+                        inventory::Error::Budget
+                    )))
+                );
+                assert_eq!((disk.writes, disk.flushes), (0, 0));
+                assert_eq!(disk.sectors, original);
+                assert_eq!(open(&mut disk, 30, claims).checkpoint().generation, id(8));
+            } else {
+                assert!(matches!(result, Ok(namespace_edit::Outcome::Committed(_))));
+                let mut reopened = open(&mut disk, 30, claims);
+                assert_eq!(reopened.checkpoint().generation, id(9));
+                reopened.register(id(1), OWNER).unwrap();
+                reopened
+                    .open(
+                        id(1),
+                        destination,
+                        Access::ReadOnly,
+                        lookup(&mut Lookup::new(), &mut [None; 30]),
+                    )
+                    .unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn root_unlink_must_fit_the_reopened_tree_even_when_relocation_fragments_it() {
     for (data, claims) in [(false, 34), (false, 35), (true, 35)] {
         let mut disk = wide_root_create_disk(false);

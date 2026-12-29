@@ -123,6 +123,19 @@ pub(super) fn rename<D: WritableBlockDevice>(
         .encode_replaced_directory_pages(geometry, root_lba, source, destination, scratch.root)
         .map_err(Error::Root)?;
 
+    // A rename preserves the inode index but can split one or two leaf
+    // runs. Charge the actual encoding before either leaf reaches disk.
+    let next = Root::parse(geometry, root_lba, scratch.root).map_err(Error::Root)?;
+    let retained = current_count
+        .checked_sub(old_root.directory_extents().len())
+        .ok_or(Error::Stale)?;
+    let claims = retained
+        + next.directory_extents().len()
+        + usize::from(snapshot.current.root_lba == snapshot.previous.root_lba);
+    if claims > scratch.current_claims.len() {
+        return Err(Error::Inventory(inventory::Error::Budget));
+    }
+
     let observed = recover(device, scratch.transfer).map_err(Error::Recovery)?;
     if device.geometry() != geometry {
         return Err(Error::Geometry);
