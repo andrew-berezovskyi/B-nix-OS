@@ -370,6 +370,18 @@ struct ExpectedTree {
 }
 #[cfg(test)]
 fn verify_pair(path: &Path, current: ExpectedTree, peer: ExpectedTree) -> contract::Scratch {
+    let generation = current.generation;
+    let (mut disk, resources) = checked_inventories(path, current, peer);
+    wire::inspect(&mut disk, generation).unwrap();
+    resources
+}
+
+#[cfg(test)]
+fn checked_inventories(
+    path: &Path,
+    current: ExpectedTree,
+    peer: ExpectedTree,
+) -> (Media, contract::Scratch) {
     let mut disk = open_media(path, false);
     let state = recover(&mut disk, &mut [0; WIDTH]).unwrap();
     let previous = state.other.unwrap();
@@ -393,7 +405,6 @@ fn verify_pair(path: &Path, current: ExpectedTree, peer: ExpectedTree) -> contra
         (state.checkpoint.volume, previous.volume),
         (guid(TAG, 3), guid(TAG, 3))
     );
-    wire::inspect(&mut disk, current.generation).unwrap();
     let resources = contract::resources(current.generation);
     let [active, retained] = [
         (state.checkpoint, previous, current.files, current.claims),
@@ -448,7 +459,7 @@ fn verify_pair(path: &Path, current: ExpectedTree, peer: ExpectedTree) -> contra
     });
     contract::check_pair(disk.geometry(), state.slot, &active, &retained, &resources)
         .expect("combined recovered inventory contract");
-    resources
+    (disk, resources)
 }
 #[cfg(test)]
 fn logical_crc(path: &Path, scratch: &contract::Scratch, patched: bool, created: bool) -> u32 {
@@ -943,4 +954,124 @@ fn combined_scale_new_regular_fixture_guid_control_is_immutable() {
     fs::remove_dir(path.parent().unwrap()).unwrap();
     fs::remove_dir(directory).unwrap();
     assert_eq!(phase.sha256(), Some(digest.as_str()));
+}
+
+#[test]
+fn combined_scale_wire_requires_exact_metadata_beyond_both_ownership_scans() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "bnix-combined-metadata-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir(&directory).unwrap();
+    let path = directory.join("metadata.raw");
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let mut initial = initial_image(TAG);
+    expected_patch(&mut initial);
+    expected_create(&mut initial);
+    file.write_all(&initial).unwrap();
+    file.sync_all().unwrap();
+    let rescan = || {
+        checked_inventories(
+            &path,
+            ExpectedTree {
+                generation: 10,
+                root: 1114,
+                files: FILES + 1,
+                claims: 1026,
+            },
+            ExpectedTree {
+                generation: 9,
+                root: 1109,
+                files: FILES,
+                claims: 1023,
+            },
+        )
+        .0
+    };
+    let mut disk = rescan();
+    wire::inspect(&mut disk, 10).unwrap();
+    drop(disk);
+
+    // Every case edits one sector of this disposable, newly created image.
+    // Restore that sector before the next observation; compare the entire
+    // resulting regular file to the original oracle after the final case.
+    let mut reject = |lba: u64, candidate: [u8; WIDTH], valid_inventory: bool| {
+        let original = sector(&mut initial, lba);
+        assert_ne!(candidate.as_slice(), original);
+        let offset = (FIRST + lba) * WIDTH as u64;
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&candidate).unwrap();
+        file.sync_all().unwrap();
+        let mut observed = if valid_inventory {
+            rescan()
+        } else {
+            open_media(&path, false)
+        };
+        assert_eq!(wire::inspect(&mut observed, 10), Err("combined-wire"));
+        drop(observed);
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(original).unwrap();
+        file.sync_all().unwrap();
+    };
+
+    // A valid selected leaf with a different final name leaves the inode
+    // associations, file totals and physical claims identical.
+    let names = names();
+    let leaves = initial_directory(&names);
+    let mut rows = leaves[1000..].to_vec();
+    rows.push(Entry {
+        name: "zzzy",
+        inode: id(NEW_INODE),
+        kind: Kind::File,
+    });
+    let mut page = [0; WIDTH];
+    directory::encode(id(1), &rows, &mut page).unwrap();
+    reject(1110, page, true);
+
+    // The selected root uses 1110. Only the retained generation still
+    // references the old final directory page at 54.
+    let mut retained = leaves[1000..].to_vec();
+    retained[0].name = "f1000a";
+    directory::encode(id(1), &retained, &mut page).unwrap();
+    reject(54, page, true);
+
+    // A correctly encoded empty inode can have the wrong credentials.
+    let mut empty = file_metadata(10, 0);
+    empty.uid += 1;
+    inode::encode(geometry(), 91, empty, &[], &mut page).unwrap();
+    reject(91, page, true);
+
+    // Check the canonical byte predicate separately from the parser's own
+    // padding rule. This case makes no successful inventory assertion.
+    inode::encode(
+        geometry(),
+        1113,
+        file_metadata(NEW_INODE, 0),
+        &[],
+        &mut page,
+    )
+    .unwrap();
+    assert_eq!(page[WIDTH - 1], 0);
+    page[WIDTH - 1] = 1;
+    assert!(matches!(
+        inode::Inode::parse(geometry(), 1113, &page),
+        Err(inode::Error::Header)
+    ));
+    reject(1113, page, false);
+    drop(file);
+    verify_gpt(&path);
+    let mut disk = rescan();
+    wire::inspect(&mut disk, 10).unwrap();
+    drop(disk);
+    assert_eq!(full_compare(&path, &initial), CREATED_SHA256);
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(directory).unwrap();
 }
