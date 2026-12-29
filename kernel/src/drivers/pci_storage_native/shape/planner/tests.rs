@@ -15,6 +15,7 @@ fn banks(limits: Demand) -> Arrays {
 struct Probe {
     owner: Enrollment,
     slots: Arrays,
+    alternate: Option<(Enrollment, Vec<Extent>)>,
     reads: usize,
 }
 
@@ -25,6 +26,7 @@ impl Probe {
         Self {
             owner,
             slots,
+            alternate: None,
             reads: 0,
         }
     }
@@ -77,6 +79,39 @@ fn scoped_read_error_restores_the_same_complete_workspace_before_reuse() {
         });
         assert_eq!(next, Some(((11, 7), sizes)));
         assert_eq!(device.slots.identity(), identity);
+    }
+}
+
+#[test]
+fn scoped_loan_rejects_a_second_location_even_with_the_same_enrollment() {
+    use core::cell::Cell;
+
+    for redirect_owner in [false, true] {
+        let mut device = Probe::new(SINGLE_PAGE);
+        let alias = Enrollment::bind(SINGLE_PAGE, device.slots.banks()).unwrap();
+        device.alternate = Some((alias, Vec::new()));
+        let returning = Cell::new(false);
+        let result = Enrollment::with_scratch(
+            &mut device,
+            |probe| {
+                if !returning.replace(true) {
+                    return probe.locate();
+                }
+                let (other_owner, other_slot) = probe.alternate.as_mut()?;
+                if redirect_owner {
+                    Some((other_owner, probe.slots.banks()))
+                } else {
+                    let mut slots = probe.slots.banks();
+                    slots.previous = other_slot;
+                    Some((&probe.owner, slots))
+                }
+            },
+            |_, _| 42,
+        );
+        assert_eq!(result, None);
+        assert!(returning.get());
+        assert!(device.slots.identity().iter().all(|&(_, _, cap)| cap == 0));
+        assert_eq!(device.alternate.unwrap().1.capacity(), 0);
     }
 }
 
