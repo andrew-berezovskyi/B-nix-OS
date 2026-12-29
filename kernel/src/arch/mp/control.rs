@@ -28,7 +28,11 @@ impl Queue {
     }
 
     pub(super) fn publish(&self, owner: usize, generation: u64) -> bool {
-        let Some(next) = Self::state(owner, generation, READY) else {
+        self.issue(owner, generation, READY)
+    }
+
+    fn issue(&self, owner: usize, generation: u64, phase: u64) -> bool {
+        let Some(next) = Self::state(owner, generation, phase) else {
             return false;
         };
         let previous = if generation == 1 {
@@ -73,17 +77,8 @@ impl Queue {
     /// boot queue and cannot be mistaken for executed retirement.
     #[cfg(any(not(feature = "vm-test"), test))]
     pub(super) fn cancel_unclaimed(&self, owner: usize, generation: u64) -> bool {
-        let Some(ready) = Self::state(owner, generation, READY) else {
-            return false;
-        };
-        self.0
-            .compare_exchange(
-                ready,
-                ready + CANCELLED - READY,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            )
-            .is_ok()
+        self.change(owner, generation, READY, CANCELLED)
+            || self.change(owner, generation, Self::PAIR_READY, CANCELLED)
     }
 
     pub(super) fn running(&self, owner: usize, generation: u64) -> bool {
@@ -94,6 +89,85 @@ impl Queue {
     pub(super) fn retired(&self, owner: usize, generation: u64) -> bool {
         Self::state(owner, generation, RETIRED)
             .is_some_and(|expected| self.0.load(Ordering::Acquire) == expected)
+    }
+}
+
+/// An offered pair carries both the BSP's primary grant and one conditional
+/// successor. Plain retirement can neither produce nor acknowledge a pair.
+/// Distinct phases occupy the existing low byte, without a second mailbox.
+#[cfg(any(not(feature = "vm-test"), test))]
+impl Queue {
+    const PAIR_READY: u64 = 5;
+    const PAIR_RUNNING: u64 = 6;
+    const REFUSED: u64 = 7;
+    const PARK_READY: u64 = 8;
+    const PARK_RUNNING: u64 = 9;
+    const PARK_ACK: u64 = 10;
+
+    fn change(&self, owner: usize, generation: u64, from: u64, to: u64) -> bool {
+        let Some(current) = Self::state(owner, generation, from) else {
+            return false;
+        };
+        self.0
+            .compare_exchange(
+                current,
+                current - from + to,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+
+    fn matches(&self, owner: usize, generation: u64, phase: u64) -> bool {
+        Self::state(owner, generation, phase)
+            .is_some_and(|state| self.0.load(Ordering::Acquire) == state)
+    }
+
+    /// Pre-authorize both generations before the BSP releases any AP.
+    /// The successor need not wait behind other CPUs' acknowledgement loops.
+    pub(super) fn offer_pair(&self, owner: usize, generation: u64) -> bool {
+        generation < MAX_GENERATION && self.issue(owner, generation, Self::PAIR_READY)
+    }
+
+    pub(super) fn claim_pair(&self, owner: usize, generation: u64) -> bool {
+        self.change(owner, generation, Self::PAIR_READY, Self::PAIR_RUNNING)
+    }
+
+    pub(super) fn pair_running(&self, owner: usize, generation: u64) -> bool {
+        self.matches(owner, generation, Self::PAIR_RUNNING)
+    }
+
+    /// An unsuccessful prerequisite is terminal. A successful AP consumes
+    /// the first grant and exposes only its pre-authorized immediate successor.
+    pub(super) fn resolve_pair(&self, owner: usize, generation: u64, delivered: bool) -> bool {
+        if !delivered {
+            return self.change(owner, generation, Self::PAIR_RUNNING, Self::REFUSED);
+        }
+        let Some(active) = Self::state(owner, generation, Self::PAIR_RUNNING) else {
+            return false;
+        };
+        let Some(next) = Self::state(owner, generation + 1, Self::PARK_READY) else {
+            return false;
+        };
+        self.0
+            .compare_exchange(active, next, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    pub(super) fn refused(&self, owner: usize, generation: u64) -> bool {
+        self.matches(owner, generation, Self::REFUSED)
+    }
+
+    pub(super) fn claim_parked(&self, owner: usize, generation: u64) -> bool {
+        self.change(owner, generation, Self::PARK_READY, Self::PARK_RUNNING)
+    }
+
+    pub(super) fn acknowledge_parked(&self, owner: usize, generation: u64) -> bool {
+        self.change(owner, generation, Self::PARK_RUNNING, Self::PARK_ACK)
+    }
+
+    pub(super) fn acknowledged(&self, owner: usize, generation: u64) -> bool {
+        self.matches(owner, generation, Self::PARK_ACK)
     }
 }
 
@@ -167,5 +241,130 @@ mod tests {
         assert!(!q.publish(7 + 256, MAX_GENERATION));
         assert!(!q.claim(7 + 256, MAX_GENERATION));
         assert!(q.retired(7, MAX_GENERATION));
+    }
+
+    #[test]
+    fn only_the_paired_owner_can_report_one_successor_ack() {
+        let q = Queue::new();
+        assert!(q.offer_pair(2, 1));
+        assert!(!q.claim(2, 1));
+        assert!(!q.claim_pair(1, 1));
+        assert!(!q.resolve_pair(2, 1, true));
+        assert!(q.claim_pair(2, 1));
+        assert!(q.pair_running(2, 1));
+        assert!(!q.cancel_unclaimed(2, 1));
+        assert!(!q.retire(2, 1));
+        assert!(!q.resolve_pair(1, 1, true));
+        assert!(!q.resolve_pair(2, 2, true));
+        assert!(q.resolve_pair(2, 1, true));
+        assert!(!q.resolve_pair(2, 1, true));
+        assert!(!q.claim(2, 2));
+        assert!(!q.claim_parked(1, 2));
+        assert!(!q.claim_parked(2, 1));
+        assert!(!q.acknowledge_parked(2, 2));
+        assert!(q.claim_parked(2, 2));
+        assert!(!q.claim_parked(2, 2));
+        assert!(!q.retire(2, 2));
+        assert!(!q.acknowledge_parked(1, 2));
+        assert!(!q.acknowledged(2, 2));
+        assert!(q.acknowledge_parked(2, 2));
+        assert!(q.acknowledged(2, 2));
+        assert!(!q.acknowledge_parked(2, 2));
+        assert!(!q.acknowledged(2, 1));
+        assert!(!q.acknowledged(1, 2));
+        assert!(!q.publish(2, 3));
+    }
+
+    #[test]
+    fn plain_retirement_cancellation_or_failed_delivery_never_grants_a_parked_ack() {
+        let plain = Queue::new();
+        assert!(plain.publish(1, 1));
+        assert!(plain.claim(1, 1));
+        assert!(!plain.resolve_pair(1, 1, true));
+        assert!(plain.retire(1, 1));
+        assert!(plain.publish(1, 2));
+        assert!(plain.claim(1, 2));
+        assert!(plain.retire(1, 2));
+        assert!(!plain.acknowledged(1, 2));
+
+        for cancelled in [false, true] {
+            let q = Queue::new();
+            assert!(q.offer_pair(1, 1));
+            if cancelled {
+                assert!(q.cancel_unclaimed(1, 1));
+                assert!(!q.claim_pair(1, 1));
+            } else {
+                assert!(q.claim_pair(1, 1));
+                assert!(q.resolve_pair(1, 1, false));
+                assert!(q.refused(1, 1));
+            }
+            assert!(!q.resolve_pair(1, 1, true));
+            assert!(!q.publish(1, 2));
+            assert!(!q.claim_parked(1, 2));
+            assert!(!q.acknowledged(1, 2));
+        }
+    }
+
+    #[test]
+    fn paired_publication_must_fit_both_exact_generations() {
+        let q = Queue(AtomicU64::new(
+            Queue::state(4, MAX_GENERATION - 1, RETIRED).unwrap(),
+        ));
+        assert!(!q.offer_pair(4, MAX_GENERATION));
+        assert!(!q.offer_pair(4, u64::MAX));
+        assert!(!q.resolve_pair(4, u64::MAX, true));
+        assert!(q.retired(4, MAX_GENERATION - 1));
+
+        let last = Queue(AtomicU64::new(
+            Queue::state(4, MAX_GENERATION - 2, RETIRED).unwrap(),
+        ));
+        assert!(last.offer_pair(4, MAX_GENERATION - 1));
+        assert!(last.claim_pair(4, MAX_GENERATION - 1));
+        assert!(last.resolve_pair(4, MAX_GENERATION - 1, true));
+        assert!(last.claim_parked(4, MAX_GENERATION));
+        assert!(last.acknowledge_parked(4, MAX_GENERATION));
+        assert!(last.acknowledged(4, MAX_GENERATION));
+    }
+
+    #[test]
+    fn a_late_bootstrap_observer_cannot_stall_other_cpu_handoffs() {
+        let queues: [Queue; 4] = core::array::from_fn(|_| Queue::new());
+        let slots = [3, 0, 2];
+        for slot in slots {
+            let q = &queues[slot];
+            for generation in [1, 2] {
+                assert!(q.publish(slot, generation));
+                assert!(q.claim(slot, generation));
+                assert!(!q.retired(slot, generation));
+                assert!(q.retire(slot, generation));
+            }
+            assert!(q.offer_pair(slot, 3));
+        }
+        // Leave slot 3 unresolved until the other two owners have completed
+        // the exact linked sequence. No BSP cooperation is needed in between.
+        assert!(queues[3].claim_pair(3, 3));
+        std::thread::scope(|scope| {
+            for slot in [0, 2] {
+                let q = &queues[slot];
+                scope.spawn(move || {
+                    assert!(q.claim_pair(slot, 3));
+                    assert!(!q.cancel_unclaimed(slot, 3));
+                    assert!(q.resolve_pair(slot, 3, true));
+                    assert!(q.claim_parked(slot, 4));
+                    assert!(!q.cancel_unclaimed(slot, 4));
+                    assert!(q.acknowledge_parked(slot, 4));
+                });
+            }
+        });
+        assert!(!queues[3].acknowledged(3, 4));
+        assert!(queues[3].pair_running(3, 3));
+        assert!(!queues[3].cancel_unclaimed(3, 3));
+        assert!(queues[3].resolve_pair(3, 3, true));
+        assert!(queues[3].claim_parked(3, 4));
+        assert!(queues[3].acknowledge_parked(3, 4));
+        for slot in slots {
+            assert!(queues[slot].acknowledged(slot, 4));
+            assert!(!queues[1].acknowledged(slot, 4));
+        }
     }
 }

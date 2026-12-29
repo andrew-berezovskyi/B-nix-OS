@@ -47,6 +47,8 @@ const RETIRE_BOOT: u64 = 2;
 #[cfg(not(feature = "vm-test"))]
 pub(super) const TIMER_CONTROL: u64 = 3;
 #[cfg(not(feature = "vm-test"))]
+const PARKED_HANDOFF: u64 = TIMER_CONTROL + 1;
+#[cfg(not(feature = "vm-test"))]
 const TIMER_WAIT: usize = 250_000_000;
 #[cfg(not(feature = "vm-test"))]
 const RESOLVE_AVAILABLE: u32 = 1;
@@ -519,7 +521,7 @@ pub(super) fn normal_timer_stack_valid(slot: usize, lapic: u32, top: u64, bytes:
 
 #[cfg(not(feature = "vm-test"))]
 pub(super) fn timer_control_owned(slot: usize, lapic: u32) -> bool {
-    registered_ap(slot, lapic) && CONTROL[slot].running(slot, TIMER_CONTROL)
+    registered_ap(slot, lapic) && CONTROL[slot].pair_running(slot, TIMER_CONTROL)
 }
 
 #[cfg(not(feature = "vm-test"))]
@@ -575,8 +577,11 @@ pub(crate) fn complete_timer_boot(boot: &Boot) -> Result<(), &'static str> {
         }
         return Ok(());
     }
+    // Publish both grants before the common timer release. A delivered AP
+    // can immediately acknowledge its successor, regardless of which other
+    // slot the BSP is inspecting. Neither side waits on an extra barrier.
     for slot in owners() {
-        if !CONTROL[slot].publish(slot, TIMER_CONTROL) {
+        if !CONTROL[slot].offer_pair(slot, TIMER_CONTROL) {
             // No AP can claim before the global release. Cancel every grant
             // already queued by this failed publication before parking APs.
             for prior in owners().take_while(|&prior| prior != slot) {
@@ -590,8 +595,8 @@ pub(crate) fn complete_timer_boot(boot: &Boot) -> Result<(), &'static str> {
     let mut delivered = 0;
     for slot in owners() {
         match wait_timer_outcome(slot)? {
-            TIMER_DELIVERED if CONTROL[slot].retired(slot, TIMER_CONTROL) => delivered += 1,
-            TIMER_UNAVAILABLE if CONTROL[slot].retired(slot, TIMER_CONTROL) => {}
+            TIMER_DELIVERED if CONTROL[slot].acknowledged(slot, PARKED_HANDOFF) => delivered += 1,
+            TIMER_UNAVAILABLE if CONTROL[slot].refused(slot, TIMER_CONTROL) => {}
             TIMER_TIMEOUT if CONTROL[slot].cancel_unclaimed(slot, TIMER_CONTROL) => {}
             _ => return Err("AP timer control retired with inconsistent ownership"),
         }
@@ -599,6 +604,9 @@ pub(crate) fn complete_timer_boot(boot: &Boot) -> Result<(), &'static str> {
     if delivered == aps {
         super::serial::line(format_args!(
             "BNIX_AP_TIMER_OWNER_OK cpus={cpus} aps={aps} generation=3 deliveries={delivered} eois={delivered} frames=guarded lvt=masked if=masked routes=unchanged"
+        ));
+        super::serial::line(format_args!(
+            "BNIX_AP_PARKED_HANDOFF_OK cpus={cpus} aps={aps} generation=4 acknowledged={delivered} irq=masked user_owners=1"
         ));
     } else {
         super::serial::line(format_args!(
@@ -631,9 +639,9 @@ fn run_timer_control(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64) {
     let queue = &CONTROL[slot];
     let foreign = (slot + 1) % MAX_CPUS;
     if resolution != RESOLVE_AVAILABLE
-        || queue.claim(foreign, TIMER_CONTROL)
-        || !queue.claim(slot, TIMER_CONTROL)
-        || queue.claim(slot, TIMER_CONTROL)
+        || queue.claim_pair(foreign, TIMER_CONTROL)
+        || !queue.claim_pair(slot, TIMER_CONTROL)
+        || queue.claim_pair(slot, TIMER_CONTROL)
         || queue.claim(slot, RETIRE_BOOT)
         || queue.cancel_unclaimed(slot, TIMER_CONTROL)
         || !timer_control_owned(slot, lapic)
@@ -647,7 +655,20 @@ fn run_timer_control(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64) {
         && super::local_apic_timer::run(slot, lapic, root, top, bytes);
     if paging::root() != root
         || !paging::interrupts_disabled()
-        || !queue.retire(slot, TIMER_CONTROL)
+        || !queue.resolve_pair(slot, TIMER_CONTROL, delivered)
+    {
+        super::halt();
+    }
+    // A timer refusal never grants the successor. A failed claimed
+    // postflight stays outstanding and the BSP fails on its bounded wait;
+    // the BSP must never cancel running work or infer completion from silence.
+    if delivered
+        && (!queue.claim_parked(slot, PARKED_HANDOFF)
+            || paging::root() != root
+            || !paging::interrupts_disabled()
+            || !normal_timer_stack_valid(slot, lapic, top, bytes)
+            || !super::syscall::parked_ap_entry_valid(slot, lapic, rsp0, bytes)
+            || !queue.acknowledge_parked(slot, PARKED_HANDOFF))
     {
         super::halt();
     }
