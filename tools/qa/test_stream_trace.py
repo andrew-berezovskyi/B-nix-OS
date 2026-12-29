@@ -47,6 +47,104 @@ def order(trace, serial=CLOCK + ERROR):
         return requests["uart_deadline"]
 
 
+class UnlinkDirectory(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.directory = Path(work.name)
+        self.prefix = self.directory / "virtio-unlink-commit"
+
+    def report(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(evidence.main(["--unlink-dir", str(self.directory)]), 0)
+        report = json.loads(output.getvalue())
+        self.assertTrue(report["diagnostic_only"])
+        self.assertEqual(report["fixture"], "unlink")
+        return report
+
+    def disk(self, name):
+        folder = self.directory / name
+        folder.mkdir()
+        raw = bytearray(evidence.UNLINK_SIZE)
+        for slot in (64, 65):
+            start = slot * 512
+            raw[start:start + 8] = b"BNIXROOT"
+            raw[start + 40:start + 56] = bytes.fromhex("030038b4696e00408000000000000001")
+        path = folder / "write-probe.raw"
+        path.write_bytes(raw)
+        return path
+
+    def test_deadline_without_trace_or_disk_keeps_original_verdict(self):
+        serial = CLOCK + "Namespace edit: Publish(Device { phase: RootFlush, error: Timeout })\n"
+        self.prefix.with_suffix(".serial.log").write_text(serial)
+        status = "FAIL virtio-unlink-commit exit status: 35 2.84s"
+        self.prefix.with_suffix(".result.txt").write_text(status)
+        report = self.report()
+        commit = report["phases"]["commit"]
+        self.assertEqual(commit["guest"]["classification"], "guest-barrier-deadline")
+        self.assertEqual(commit["guest"]["runner"], status)
+        self.assertIsNone(commit["trace"])
+        self.assertEqual(commit["unavailable"], {"qemu.trace.log": "missing"})
+        self.assertEqual(report["media_status"], "missing")
+        self.assertIsNone(report["media"])
+        self.assertEqual(report["phases"]["reopen"]["guest"]["classification"], "unclassified")
+
+    def test_single_image_belongs_only_to_last_attempt(self):
+        raw = self.disk("disk-1")
+        hashed = hashlib.sha256(raw.read_bytes()).hexdigest()
+        self.prefix.with_suffix(".serial.log").write_text("BNIX_VIRTIO_NAMESPACE_EDIT phase=unlink ")
+        trace = "".join(request(i) for i in (78, 79, 80)) + request() + request(64) + request()
+        self.prefix.with_suffix(".qemu.trace.log").write_text(trace)
+        report = self.report()
+        self.assertEqual(report["media"]["sha256"], hashed)
+        self.assertEqual(report["media_phase"], "commit")
+        self.assertEqual(report["phases"]["commit"]["trace"]["shape"], "two-status-only-publications")
+        peer = self.directory / "virtio-unlink-reopen"
+        peer.with_suffix(".qemu.log").touch()
+        self.assertEqual(self.report()["media_phase"], "reopen")
+        peer.with_suffix(".serial.log").write_text("BNIX_VIRTIO_NAMESPACE_EDIT phase=unlink-reopen ")
+        peer.with_suffix(".qemu.trace.log").write_text(request(64, "read"))
+        report = self.report()
+        self.assertEqual(report["phases"]["reopen"]["trace"]["shape"], "read-only-observed")
+        self.assertEqual(report["phases"]["reopen"]["guest"]["classification"], "guest-marker-observed")
+        self.assertEqual(report["media"]["sha256"], hashed)
+        self.assertEqual(report["media_phase"], "reopen")
+
+    def test_directory_mode_disallows_manual_phase_or_image(self):
+        for option, value in [("--phase", "commit"), ("--raw", "disk.raw"), ("--fixture", "streaming")]:
+            with self.subTest(option=option), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as failed:
+                    evidence.main(["--unlink-dir", str(self.directory), option, value])
+                self.assertEqual(failed.exception.code, 2)
+
+    def test_unknown_and_ambiguous_images_never_choose_one(self):
+        raw = self.disk("disk-9")
+        self.assertIsNone(self.report()["media_phase"])
+        self.prefix.with_suffix(".result.txt").write_text("timeout after 12s")
+        self.disk("disk-1")
+        report = self.report()
+        self.assertEqual(report["disk_directories"], ["disk-1", "disk-9"])
+        self.assertEqual(report["media_status"], "ambiguous")
+        self.assertIsNone(report["media"])
+        self.assertIsNone(report["media_phase"])
+        self.assertEqual(report["phases"]["commit"]["guest"]["classification"], "host-cutoff")
+        raw.unlink()
+        self.assertEqual(self.report()["media_status"], "ambiguous")
+
+    def test_unavailable_optional_inputs_do_not_discard_other_observations(self):
+        self.prefix.with_suffix(".serial.log").write_text("unrecognized\n")
+        self.prefix.with_suffix(".qemu.trace.log").mkdir()
+        raw = self.disk("disk-1")
+        raw.write_bytes(b"partial")
+        report = self.report()
+        self.assertEqual(report["media_status"], "unavailable")
+        self.assertIsNone(report["media"])
+        self.assertIn("unexpected unlink fixture size", report["media_error"])
+        self.assertIn("qemu.trace.log", report["phases"]["commit"]["unavailable"])
+        self.assertEqual(report["phases"]["commit"]["guest"]["classification"], "unclassified")
+
+
 class StreamTrace(unittest.TestCase):
     def test_unlink_requires_its_own_phase_and_write_order(self):
         error = "Namespace edit: Publish(Device { phase: RootFlush, error: Timeout })\n"
