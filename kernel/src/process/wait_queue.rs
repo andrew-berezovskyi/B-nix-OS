@@ -110,18 +110,28 @@ impl<const N: usize, W: WaitKey> WaitQueue<N, W> {
         self.take_with(claim, |waiter| waiter.condition == Condition::Event(event))
     }
 
-    /// Expire one due member through the same authoritative wake operation
-    /// used for child waits. Failed publication preserves its deadline.
+    /// Claim the oldest due generation. The condition owner removes exactly
+    /// that deadline before publishing readiness. Refusal keeps FIFO order.
+    pub(crate) fn expire_claim_with<T, E>(
+        &mut self,
+        now: u64,
+        claim: impl FnOnce(W) -> Result<T, E>,
+    ) -> Result<Option<(W, T)>, E> {
+        self.take_with(
+            claim,
+            |waiter| matches!(waiter.condition, Condition::Deadline(deadline) if now >= deadline),
+        )
+    }
+
+    /// The serialized VM fixtures keep their original direct wake callback.
+    #[cfg(any(feature = "vm-test", test))]
     pub(crate) fn expire_with<E>(
         &mut self,
         now: u64,
         wake: impl FnOnce(W) -> Result<(), E>,
     ) -> Result<Option<W>, E> {
-        self.take_with(
-            wake,
-            |waiter| matches!(waiter.condition, Condition::Deadline(deadline) if now >= deadline),
-        )
-        .map(|entry| entry.map(|(key, ())| key))
+        self.expire_claim_with(now, wake)
+            .map(|entry| entry.map(|(key, ())| key))
     }
 
     #[cfg(not(feature = "vm-test"))]
@@ -318,6 +328,47 @@ mod tests {
         let resumed = owners.dispatch(0).unwrap().unwrap();
         assert_eq!(resumed.thread(), id(2));
         owners.finish(0, &resumed, Disposition::Retired).unwrap();
+        assert!(owners.is_drained());
+    }
+
+    #[test]
+    fn due_claim_removes_one_fifo_member_before_dispatch_and_preserves_refusals() {
+        use super::super::scheduler::ownership::{Disposition, Error, Owners};
+        let mut owners = Owners::<3, 1, 1>::new().unwrap();
+        let mut waiting = WaitQueue::<2, Wake>::new();
+        for pid in [1, 2] {
+            owners.register(id(pid), 1, 0).unwrap();
+            let run = owners.dispatch(0).unwrap().unwrap();
+            let grant = owners.park(0, &run).unwrap();
+            waiting.block(grant, Condition::Deadline(7)).unwrap();
+        }
+        owners.register(id(3), 1, 0).unwrap();
+        assert_eq!(
+            waiting.expire_claim_with(6, |grant| owners.reserve_wake(0, &grant)),
+            Ok(None)
+        );
+        assert_eq!(
+            waiting.expire_claim_with(7, |grant| owners.reserve_wake(0, &grant)),
+            Err(Error::QueueFull)
+        );
+        assert_eq!(waiting.deadline_count(), 2);
+        let peer = owners.dispatch(0).unwrap().unwrap();
+        owners.finish(0, &peer, Disposition::Retired).unwrap();
+        for pid in [1, 2] {
+            let (member, claim) = waiting
+                .expire_claim_with(7, |grant| owners.reserve_wake(0, &grant))
+                .unwrap()
+                .unwrap();
+            assert_eq!(member.thread(), id(pid));
+            assert_eq!(waiting.validate_block(id(pid)), Ok(()));
+            assert!(owners.dispatch(0).unwrap().is_none());
+            assert_eq!(owners.validate_wake(0, &member), Err(Error::StaleGrant));
+            owners.commit_wake(0, claim).unwrap();
+            let resumed = owners.dispatch(0).unwrap().unwrap();
+            assert_eq!(resumed.thread(), id(pid));
+            owners.finish(0, &resumed, Disposition::Retired).unwrap();
+        }
+        assert_eq!(waiting.deadline_count(), 0);
         assert!(owners.is_drained());
     }
 

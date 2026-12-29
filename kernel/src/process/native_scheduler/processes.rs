@@ -1018,9 +1018,14 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             loop {
                 match self
                     .waiting
-                    .expire_with(now, |grant| self.owners.wake(BSP_QUEUE, &grant))
+                    .expire_claim_with(now, |grant| self.owners.reserve_wake(BSP_QUEUE, &grant))
                 {
-                    Ok(Some(grant)) => {
+                    Ok(Some((grant, claim))) => {
+                        // Sleep already saved its result on entry. Publish it
+                        // only after consuming the matching deadline.
+                        self.owners
+                            .commit_wake(BSP_QUEUE, claim)
+                            .expect("reserved native deadline publication");
                         sleep_woke += 1;
                         if TRACE_NATIVE_SLEEP {
                             crate::arch::serial::line(format_args!(
