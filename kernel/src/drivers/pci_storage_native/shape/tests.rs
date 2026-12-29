@@ -418,5 +418,8 @@ fn legacy_single_page_demand_refuses_inconsistent_totals_without_resizing() {
     }
 }
 
+#[path = "tests/combined.rs"]
+mod combined;
+
 #[path = "tests/reservation.rs"]
 mod reservation;
