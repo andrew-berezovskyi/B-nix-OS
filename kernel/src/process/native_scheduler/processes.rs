@@ -989,6 +989,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     "shutdown with an outstanding native completion",
                 ));
             }
+            // A peer can hold a run before reserving an inbox. Prove
+            // quiescence before borrowing any live task, without revoking
+            // ownership until the independent root and service checks pass.
+            self.owners.verify_quiescent(BSP_QUEUE).map_err(|_| {
+                Error::Control("native shutdown has outstanding execution authority")
+            })?;
             self.root_ledger
                 .verify_shutdown(&self.live, |entry| {
                     entry.task.space.require_dispatch_idle(cpu).ok()?;

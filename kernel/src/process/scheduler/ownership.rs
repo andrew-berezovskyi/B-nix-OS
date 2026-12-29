@@ -753,12 +753,9 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         Ok(self.ready[cpu].is_empty())
     }
 
-    /// Withdraw the whole inactive owner before its process roots are
-    /// released. A running or migrating grant, or a different CPU owner,
-    /// prevents shutdown without changing any queue or token. The consumer
-    /// must separately cancel all conditions and prevent further dispatch.
-    /// The generation is retained so an old grant cannot revive on reuse.
-    pub(crate) fn revoke_inactive(&mut self, cpu: Cpu) -> Result<(), Error> {
+    /// Check every queue without releasing any authority. Only local ready
+    /// and blocked records can be revoked without a prior grant resolution.
+    pub(crate) fn verify_inactive(&self, cpu: Cpu) -> Result<(), Error> {
         self.require_cpu(cpu)?;
         if self.reservations.iter().any(|count| *count != 0) {
             return Err(Error::ActiveGrant);
@@ -771,6 +768,16 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
                 _ => return Err(Error::ActiveGrant),
             }
         }
+        Ok(())
+    }
+
+    /// Withdraw the whole inactive owner before its process roots are
+    /// released. A running or migrating grant, or a different CPU owner,
+    /// prevents shutdown without changing any queue or token. The consumer
+    /// must separately cancel all conditions and prevent further dispatch.
+    /// The generation is retained so an old grant cannot revive on reuse.
+    pub(crate) fn revoke_inactive(&mut self, cpu: Cpu) -> Result<(), Error> {
+        self.verify_inactive(cpu)?;
         self.ready[cpu] = ReadyQueue::new();
         self.entries.fill(None);
         assert!(self.is_drained());
