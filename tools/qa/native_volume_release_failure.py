@@ -458,6 +458,17 @@ def check_final_flush_requests(trace, timing, qemu_trace, host_stop_ns):
             and sum(" .type = 3 (flush)" in line for line in prefix) == 2
             and sum(" .error = 5 (EIO)" in line for line in prefix) == 1,
             "unexpected guest request trace before final FLUSH error completion")
+    # Cross-check the frontend independently of the backend journal. Counts
+    # alone cannot distinguish a checkpoint write before the data barrier.
+    mutations = []
+    for line in prefix:
+        if not line.startswith("nbd_send_request ") or " .type = 0 (read)" in line:
+            continue
+        fields = re.search(r"\.from = (\d+), \.len = (\d+), .*\.type = (?:1 \(write\)|3 \(flush\))", line)
+        require(fields is not None, "unrecognized guest NBD mutation")
+        mutations.append(("write" if " .type = 1 (write)" in line else "flush",
+                          int(fields[1]), int(fields[2])))
+    require(mutations == expected[:8], "QEMU publication order or sector range differs from backend")
     require(not any(line.startswith(("virtio_queue_notify ", "virtio_blk_req_complete ")) for line in suffix),
             "guest queued or completed a request after its terminal final-FLUSH error")
     sends = [line for line in suffix if line.startswith("nbd_send_request ")]

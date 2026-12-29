@@ -496,13 +496,19 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
                     "mono_ns": ordinal * 100 + 30, "errno": errno.EIO} for ordinal in (8, 9, 10)]
         timing += [{"event": "error_reply_start", "ordinal": 8, "operation": "flush", "handle": "1",
                     "mono_ns": 820, "errno": errno.EIO}]
-        write = "nbd_send_request Sending request: { .type = 1 (write) }"
-        flush = "nbd_send_request Sending request: { .type = 3 (flush) }"
+        writes = [f"nbd_send_request Sending request: {{ .from = {lba * SECTOR}, .len = 512, .type = 1 (write) }}"
+                  for lba in (78, 79, 80, 81, 82, 64)]
+        flush = "nbd_send_request Sending request: { .from = 0, .len = 0, .type = 3 (flush) }"
         reply = "nbd_receive_simple_reply Got simple reply: { .error = 5 (EIO) }"
-        qemu = "\n".join([write] * 5 + [flush, write, flush, reply,
+        qemu = "\n".join(writes[:5] + [flush, writes[5], flush, reply,
                          "virtio_blk_req_complete vdev 0 req 0 status 1", flush, reply, flush, reply,
                          "nbd_send_request Sending request: { .type = 2 (disconnect) }"])
         check_final_flush_requests(trace, timing, qemu, 850)
+        for bad in (qemu.replace(writes[5], writes[0]),
+                    qemu.replace(flush + "\n" + writes[5], writes[5] + "\n" + flush),
+                    qemu.replace(".len = 512", ".len = 256", 1)):
+            with self.assertRaisesRegex(ValueError, "QEMU publication order"):
+                check_final_flush_requests(trace, timing, bad, 850)
         for bad in ([e for e in timing if not (e["event"] == "fsync_end" and e["ordinal"] == 8)],
                     [{**e, "mono_ns": 821} if e["event"] == "fsync_end" and e["ordinal"] == 8 else e for e in timing],
                     [{**e, "mono_ns": 849} if e["event"] == "request" and e["ordinal"] == 9 else e for e in timing]):
