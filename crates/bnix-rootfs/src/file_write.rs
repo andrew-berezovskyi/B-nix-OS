@@ -561,61 +561,22 @@ fn execute_stream<D: WritableBlockDevice, S: Source>(
         Preparation::Unchanged(length) => return Ok(Outcome::Unchanged { length }),
         Preparation::Ready(prepared) => prepared,
     };
-    let source_end = request.offset + request.length;
-    let old_end = old_inode.metadata().len_bytes;
     let result = (|| {
+        let mut overlay = StreamOverlay {
+            request,
+            old_inode: &old_inode,
+            transfer: publication.transfer,
+            max_blocks_per_transfer,
+        };
         let staged = plan
             .stage_from(
                 device,
                 stage,
                 Some(&old_inode),
                 |device, logical_offset, output| {
-                    let block_end = logical_offset + output.len() as u64;
-                    let overlap_start = request.offset.max(logical_offset);
-                    let overlap_end = source_end.min(block_end);
-                    // Preserve the old logical prefix and suffix in trusted scratch.
-                    // The independently zeroed sector handles bytes beyond old EOF.
-                    let old_count = old_end
-                        .saturating_sub(logical_offset)
-                        .min(output.len() as u64) as usize;
-                    let old_fully_replaced = overlap_start == logical_offset
-                        && overlap_end >= logical_offset + old_count as u64;
-                    if old_count != 0 && !old_fully_replaced {
-                        let count = file::read_at_authorized(
-                            device,
-                            &old_inode,
-                            logical_offset,
-                            &mut output[..old_count],
-                            publication.transfer,
-                            max_blocks_per_transfer,
-                        )
-                        .map_err(StreamFillError::Old)?;
-                        if count != old_count {
-                            return Err(StreamFillError::ShortOld {
-                                expected: old_count,
-                                actual: count,
-                            });
-                        }
-                    }
-                    if overlap_start < overlap_end {
-                        let offset = overlap_start - request.offset;
-                        let start = (overlap_start - logical_offset) as usize;
-                        let count = (overlap_end - overlap_start) as usize;
-                        // Source may see only its own range, never preserved old bytes.
-                        let input = &mut output[start..start + count];
-                        input.fill(0);
-                        let actual = source
-                            .read_at(offset, input)
-                            .map_err(|error| StreamFillError::Source { offset, error })?;
-                        if actual != count {
-                            return Err(StreamFillError::ShortSource {
-                                offset,
-                                expected: count,
-                                actual,
-                            });
-                        }
-                    }
-                    Ok(())
+                    overlay.fill(device, logical_offset, output, |offset, input| {
+                        source.read_at(offset, input)
+                    })
                 },
             )
             .map_err(stream_stage_error)?;
@@ -633,6 +594,75 @@ fn execute_stream<D: WritableBlockDevice, S: Source>(
     publication.transfer.fill(0);
     stage.fill(0);
     result
+}
+
+// One implementation of old-fragment reads and range overlay. Both callers
+// supply a zeroed sector and the logical byte count below EOF. Only the overlap
+// is lent to the byte source; preserved bytes stay with the trusted owner.
+struct StreamOverlay<'a> {
+    request: StreamRequest<'a>,
+    old_inode: &'a Inode<'a>,
+    transfer: &'a mut [u8],
+    max_blocks_per_transfer: NonZeroU32,
+}
+
+impl StreamOverlay<'_> {
+    fn fill<D: BlockDevice, E>(
+        &mut self,
+        device: &mut D,
+        logical_offset: u64,
+        output: &mut [u8],
+        supply: impl FnOnce(u64, &mut [u8]) -> Result<usize, E>,
+    ) -> Result<(), StreamFillError<D::Error, E>> {
+        let block_end = logical_offset + output.len() as u64;
+        let overlap_start = self.request.offset.max(logical_offset);
+        let overlap_end = (self.request.offset + self.request.length).min(block_end);
+        // Preserve the old logical prefix and suffix in trusted scratch.
+        // The independently zeroed sector handles bytes beyond old EOF.
+        let old_count = self
+            .old_inode
+            .metadata()
+            .len_bytes
+            .saturating_sub(logical_offset)
+            .min(output.len() as u64) as usize;
+        let old_fully_replaced =
+            overlap_start == logical_offset && overlap_end >= logical_offset + old_count as u64;
+        if old_count != 0 && !old_fully_replaced {
+            let count = file::read_at_authorized(
+                device,
+                self.old_inode,
+                logical_offset,
+                &mut output[..old_count],
+                self.transfer,
+                self.max_blocks_per_transfer,
+            )
+            .map_err(StreamFillError::Old)?;
+            if count != old_count {
+                return Err(StreamFillError::ShortOld {
+                    expected: old_count,
+                    actual: count,
+                });
+            }
+        }
+        if overlap_start < overlap_end {
+            let offset = overlap_start - self.request.offset;
+            let start = (overlap_start - logical_offset) as usize;
+            let count = (overlap_end - overlap_start) as usize;
+            // Source may see only its own range, never preserved old bytes.
+            let input = &mut output[start..start + count];
+            input.fill(0);
+            let actual =
+                supply(offset, input).map_err(|error| StreamFillError::Source { offset, error })?;
+            if actual != count {
+                return Err(StreamFillError::ShortSource {
+                    offset,
+                    expected: count,
+                    actual,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 enum StreamFillError<E, S> {
@@ -786,23 +816,41 @@ pub fn preflight_range_path<D: BlockDevice>(
     scratch: StreamScratch<'_>,
     inventory_budget: u32,
 ) -> Result<Option<Placement>, PreflightError<D::Error>> {
+    match prepare_range_path(
+        device,
+        request,
+        (path, limits),
+        file::Access::WriteOnly,
+        pinned,
+        scratch,
+        inventory_budget,
+    )? {
+        Preparation::Ready(prepared) => Ok(Some(prepared.plan.placement())),
+        Preparation::Unchanged(_) => Ok(None),
+    }
+}
+
+fn prepare_range_path<'a, D: BlockDevice>(
+    device: &mut D,
+    request: StreamRequest<'_>,
+    lookup: (volume_read::PathScratch<'_>, volume_read::Limits),
+    access: file::Access,
+    pinned: &[Extent],
+    scratch: StreamScratch<'a>,
+    inventory_budget: u32,
+) -> Result<Preparation<'a>, PreflightError<D::Error>> {
+    let (path, limits) = lookup;
     let (planner, sectors) = scratch.split();
     let handle = volume_read::Reader::open(device, request.volume, sectors.root)
         .and_then(|mut reader| {
-            reader.open_path_access(
-                request.name,
-                request.credentials,
-                file::Access::WriteOnly,
-                path,
-                limits,
-            )
+            reader.open_path_access(request.name, request.credentials, access, path, limits)
         })
         .map_err(PreflightError::Lookup)?;
     let target = WriteTarget {
         request,
         authorized: Some(&handle),
     };
-    match prepare(
+    prepare(
         device,
         target,
         pinned,
@@ -811,11 +859,109 @@ pub fn preflight_range_path<D: BlockDevice>(
         inventory_budget,
         WriteMode::FixedRange,
     )
-    .map_err(PreflightError::Plan)?
-    {
-        Preparation::Ready(prepared) => Ok(Some(prepared.plan.placement())),
-        Preparation::Unchanged(_) => Ok(None),
-    }
+    .map_err(PreflightError::Plan)
+}
+
+/// A read-only range inspection cannot stage or publish a file. Each page
+/// delivered to the trusted observer is tentative until the whole call succeeds.
+#[derive(Debug, Eq, PartialEq)]
+pub enum PreviewError<E> {
+    Prepare(PreflightError<E>),
+    OldRead(file::Error<E>),
+    ShortOldRead { expected: usize, actual: usize },
+    Rejected,
+}
+
+/// Inspect the exact prospective physical pages of the fixed-range planner.
+/// The trusted observer sees the private, full zero-padded replacement sector
+/// and its proposed partition LBA. Preserved old bytes require both canonical
+/// read and write permissions. A false return aborts before the next page.
+/// The caller must keep the same snapshot stable and supply all external pins.
+/// No writable device, stage handle or publication authority is requested.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Explicit bounded buffers and observer share the existing fixed-range path contract."
+)]
+pub fn preview_range_path<D: BlockDevice>(
+    device: &mut D,
+    request: Request<'_>,
+    path: volume_read::PathScratch<'_>,
+    limits: volume_read::Limits,
+    pinned: &[Extent],
+    scratch: StreamScratch<'_>,
+    inventory_budget: u32,
+    mut inspect: impl FnMut(u64, &[u8]) -> bool,
+) -> Result<Option<Placement>, PreviewError<D::Error>> {
+    let max_blocks_per_transfer = limits.data_transfer;
+    let stream = StreamRequest {
+        volume: request.volume,
+        generation: request.generation,
+        credentials: request.credentials,
+        name: request.name,
+        inode: request.inode,
+        offset: request.offset,
+        length: u64::try_from(request.bytes.len())
+            .map_err(|_| PreviewError::Prepare(PreflightError::Plan(Error::OffsetOverflow)))?,
+    };
+    let Preparation::Ready(Prepared {
+        plan,
+        old_inode,
+        stage,
+        publication,
+    }) = prepare_range_path(
+        device,
+        stream,
+        (path, limits),
+        file::Access::ReadWrite,
+        pinned,
+        scratch,
+        inventory_budget,
+    )
+    .map_err(PreviewError::Prepare)?
+    else {
+        return Ok(None);
+    };
+    let placement = plan.placement();
+    let data = placement.data.ok_or(PreviewError::Rejected)?;
+    let width = publication.geometry.block_bytes() as usize;
+    let sector = &mut stage[..width];
+    let mut overlay = StreamOverlay {
+        request: stream,
+        old_inode: &old_inode,
+        transfer: publication.transfer,
+        max_blocks_per_transfer,
+    };
+    let mut position = plan.first_offset();
+    let result = (|| {
+        for block in data.start..data.end {
+            let count = (old_inode.metadata().len_bytes - position).min(width as u64) as usize;
+            sector.fill(0);
+            overlay
+                .fill(device, position, &mut sector[..count], |offset, output| {
+                    let start = usize::try_from(offset).map_err(|_| ())?;
+                    let end = start.checked_add(output.len()).ok_or(())?;
+                    output.copy_from_slice(request.bytes.get(start..end).ok_or(())?);
+                    Ok::<_, ()>(output.len())
+                })
+                .map_err(|error| match error {
+                    StreamFillError::Old(error) => PreviewError::OldRead(error),
+                    StreamFillError::ShortOld { expected, actual } => {
+                        PreviewError::ShortOldRead { expected, actual }
+                    }
+                    StreamFillError::Source { .. } | StreamFillError::ShortSource { .. } => {
+                        PreviewError::Rejected
+                    }
+                })?;
+            if !inspect(block, sector) {
+                return Err(PreviewError::Rejected);
+            }
+            position += count as u64;
+        }
+        Ok(Some(placement))
+    })();
+    sector.fill(0);
+    publication.transfer.fill(0);
+    result
 }
 
 fn prepare<'a, D: BlockDevice>(

@@ -237,6 +237,90 @@ fn fixed_range_preflight_uses_a_read_only_reopen_and_the_real_split_placement() 
     assert_eq!(verify_inventory(&mut disk, 8, FILES, FILES).state, prior);
 }
 
+#[test]
+fn report_page_preview_requires_both_rights_and_stops_on_declined_sector() {
+    use file_write::{PreflightError, PreviewError, Request};
+    let mut lookup = Lookup::bounded(FILES);
+    let mut scratch = Buffers::new();
+    for (mode, accept) in [(0o200, true), (0o400, true), (0o600, false), (0o600, true)] {
+        let request = Request {
+            volume: VOLUME,
+            generation: id(8),
+            credentials: OWNER,
+            name: "report",
+            inode: id(2),
+            offset: OFFSET,
+            bytes: PATCH,
+        };
+        let image = report_mode_image(mode);
+        let mut disk = reopen(&image, false);
+        let path = patch_lookup(&mut lookup);
+        let mut observed = Vec::new();
+        let preview = file_write::preview_range_path(
+            &mut file_write::PlannerRead::new(&mut disk),
+            request,
+            path.path,
+            path.limits,
+            &PINS,
+            scratch.streaming(),
+            PATCH_BUDGET,
+            |lba, sector| {
+                observed.push(lba);
+                assert_eq!(sector.len(), WIDTH);
+                for (index, &actual) in sector.iter().enumerate() {
+                    let at = HALF - WIDTH + index + (observed.len() - 1) * WIDTH;
+                    let expected = at
+                        .checked_sub(OFFSET as usize)
+                        .and_then(|index| PATCH.get(index))
+                        .copied()
+                        .unwrap_or_else(|| fixture_byte(at));
+                    assert_eq!(actual, expected);
+                }
+                accept
+            },
+        );
+        assert!(disk.actions.is_empty());
+        if mode != 0o600 {
+            assert!(matches!(
+                preview,
+                Err(PreviewError::Prepare(PreflightError::Lookup(
+                    volume_read::Error::Denied
+                )))
+            ));
+            assert!(observed.is_empty());
+            assert!(!disk.requests.iter().any(|io| {
+                OLD_DATA
+                    .iter()
+                    .any(|data| (data.start..data.end).contains(&io.start))
+            }));
+        } else {
+            let first = OLD_DATA[0].end - 1;
+            let second = OLD_DATA[1].start;
+            let reads: Vec<_> = disk
+                .requests
+                .iter()
+                .filter(|range| range.start == first || range.start == second)
+                .cloned()
+                .collect();
+            if accept {
+                assert_eq!(
+                    preview.unwrap().unwrap().data,
+                    Some(extent(FIRST_FREE, FIRST_FREE + 2))
+                );
+                assert_eq!(observed, [FIRST_FREE, FIRST_FREE + 1]);
+                assert_eq!(reads, [first..first + 1, second..second + 1]);
+            } else {
+                assert!(matches!(preview, Err(PreviewError::Rejected)));
+                assert_eq!(observed, [FIRST_FREE]);
+                assert_eq!(reads.len(), 1);
+                assert_eq!(reads[0], first..first + 1);
+            }
+            assert_eq!(scratch.stage[..WIDTH], [0; WIDTH]);
+            assert_eq!(scratch.transfer, [0; WIDTH]);
+        }
+    }
+}
+
 fn run_patch(claims: usize) {
     let image = initial_image();
     let mut disk = ScaleDisk {

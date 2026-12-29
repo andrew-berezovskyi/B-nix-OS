@@ -1,11 +1,11 @@
 //! Fixed-size read-only projection shared with the actual mounted image test.
-//! A byte source, publication method and writable device are deliberately absent.
+//! Only an immutable patch and a reader are accepted; pages never reach a write path.
 
-use super::{contract, wire};
+use super::{contract, report_patch, wire};
 use bnix_gpt::block::BlockDevice;
 use bnix_rootfs::{
     file::Credentials,
-    file_write::{self, PlannerScratch, StreamRequest, StreamScratch},
+    file_write::{self, PlannerScratch, Request, StreamScratch},
     volume_read::PathScratch,
 };
 use contract::{WIDTH, extent};
@@ -15,6 +15,7 @@ pub(super) const SECTORS: usize = 8;
 
 pub(super) struct Preview {
     pub(super) stages: [u64; 5],
+    pub(super) data_checked: usize,
     pub(super) inode: u64,
     pub(super) offset: u64,
     pub(super) length: u64,
@@ -44,7 +45,7 @@ pub(super) fn check(
     let [root, leaf, index, inode, new_index, transfer] = fixed else {
         return Err("combined-preview-capacity");
     };
-    let request = StreamRequest {
+    let request = Request {
         volume: contract::VOLUME,
         generation: NonZeroU64::new(8).unwrap(),
         credentials: Credentials {
@@ -54,9 +55,14 @@ pub(super) fn check(
         name: "report",
         inode: NonZeroU64::new(2).unwrap(),
         offset: 16 * 1024 * 1024 - 2,
-        length: 5,
+        bytes: b"RANGE",
     };
-    let plan = file_write::preflight_range_path(
+    let offset = request.offset;
+    let length = request.bytes.len() as u64;
+    let inode_id = request.inode.get();
+    let mut data_checked = 0;
+    let mut expected = [0u8; WIDTH];
+    let plan = file_write::preview_range_path(
         device,
         request,
         path,
@@ -76,14 +82,32 @@ pub(super) fn check(
             stage: stage.as_flattened_mut(),
         },
         limits.scan,
+        |destination, proposed| {
+            if [1105, 1106].get(data_checked) != Some(&destination)
+                || report_patch::expected(destination, &mut expected).is_err()
+                || proposed != expected
+            {
+                return false;
+            }
+            data_checked += 1;
+            true
+        },
     )
     .map_err(|error| match error {
-        file_write::PreflightError::Lookup(_) => "combined-preview-lookup",
-        file_write::PreflightError::Plan(_) => "combined-preview-plan",
+        file_write::PreviewError::Prepare(file_write::PreflightError::Lookup(_)) => {
+            "combined-preview-lookup"
+        }
+        file_write::PreviewError::Prepare(file_write::PreflightError::Plan(_)) => {
+            "combined-preview-plan"
+        }
+        file_write::PreviewError::OldRead(_) | file_write::PreviewError::ShortOldRead { .. } => {
+            "combined-preview-read"
+        }
+        file_write::PreviewError::Rejected => "combined-preview-data",
     })?
     .ok_or("combined-preview-empty")?;
     let data = plan.data.ok_or("combined-preview-empty")?;
-    if data != extent(1105, 1107) {
+    if data_checked != 2 || data != extent(1105, 1107) {
         return Err("combined-preview-data");
     }
     let stages = [
@@ -109,9 +133,10 @@ pub(super) fn check(
     }
     Ok(Preview {
         stages,
-        inode: request.inode.get(),
-        offset: request.offset,
-        length: request.length,
+        inode: inode_id,
+        offset,
+        length,
+        data_checked,
         scan: limits.scan,
     })
 }

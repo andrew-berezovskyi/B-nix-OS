@@ -266,6 +266,14 @@ impl Plan {
         self.placement
     }
 
+    /// Logical origin of the first planned replacement sector. Both inspection
+    /// and submission must follow the same immutable fixed-range reservation.
+    pub(crate) fn first_offset(&self) -> u64 {
+        self.fixed_range.map_or(0, |range| {
+            range.first_block * u64::from(self.geometry.block_bytes())
+        })
+    }
+
     /// Preflight the exact resulting inode record, including the finite v1
     /// extent capacity. The same encoder runs again before stage writes.
     pub(crate) fn encode_inode(
@@ -367,9 +375,7 @@ impl Plan {
             .data
             .into_iter()
             .flat_map(|part| part.start..part.end);
-        let mut offset = self
-            .fixed_range
-            .map_or(0, |range| range.first_block * width as u64);
+        let mut offset = self.first_offset();
         for lba in lbas {
             let count = (self.metadata.len_bytes - offset).min(width as u64) as usize;
             transfer_sector.fill(0);

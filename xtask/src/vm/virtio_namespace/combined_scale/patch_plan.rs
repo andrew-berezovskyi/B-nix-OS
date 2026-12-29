@@ -5,7 +5,7 @@
 
 extern crate alloc;
 
-use super::layout::Demand;
+use super::{layout::Demand, wire::report_patch};
 #[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/planner/owner.rs"]
 mod planner;
 #[path = "../../../../../kernel/src/drivers/pci_read_combined/preflight.rs"]
@@ -509,6 +509,7 @@ fn combined_scale_mounted_range_uses_exact_banks_and_publishes_the_wire_oracle()
         Some("combined-preview-capacity")
     );
     let view = preview(&mut lookup, &mut pages).unwrap();
+    assert_eq!(view.data_checked, 2);
     assert_eq!(view.stages, [1105, 1106, 1107, 1108, 1109]);
     assert_eq!(
         (view.inode, view.offset, view.length, view.scan),
