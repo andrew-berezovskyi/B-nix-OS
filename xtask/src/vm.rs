@@ -1277,7 +1277,7 @@ pub fn test_smp() -> Result {
             let id = format!("smp-{cpu}-{cpus}vcpu");
             test_case(profile, &iso, &id, cpus, true, 256)?;
             let serial = fs::read_to_string(profile.output().join(format!("{id}.serial.log")))?;
-            native_topology_verdict(&serial, cpus)?;
+            topology_for(&serial, cpus, EntryRoute::VmTest)?;
         }
     }
     Ok(())
@@ -1294,12 +1294,26 @@ pub(super) fn madt_verdict(serial: &str, cpus: u8) -> Result {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum EntryRoute {
+    Ordinary,
+    VmTest,
+}
+
 pub(super) fn ap_entry_registry_verdict(serial: &str, cpus: u8) -> Result {
+    entry_for(serial, cpus, EntryRoute::Ordinary)
+}
+
+fn entry_for(serial: &str, cpus: u8, route: EntryRoute) -> Result {
     let aps = cpus.checked_sub(1).ok_or("invalid CPU count")?;
     let jobs = u16::from(aps) * 2;
     let generations = if aps == 0 { 0 } else { 2 };
+    let policy = match route {
+        EntryRoute::Ordinary if aps > 0 => format!(" fxsave={aps} tls=clear policy=matched"),
+        _ => String::new(),
+    };
     let expected = format!(
-        "BNIX_AP_ENTRY_REGISTRY_OK cpus={cpus} aps={aps} registered={aps} jobs={jobs} generations={generations} retired={jobs} native_owners=1 irq=masked"
+        "BNIX_AP_ENTRY_REGISTRY_OK cpus={cpus} aps={aps} registered={aps} jobs={jobs} generations={generations} retired={jobs} native_owners=1 irq=masked{policy}"
     );
     let mut markers = serial
         .lines()
@@ -1311,8 +1325,12 @@ pub(super) fn ap_entry_registry_verdict(serial: &str, cpus: u8) -> Result {
 }
 
 pub(super) fn native_topology_verdict(serial: &str, cpus: u8) -> Result {
+    topology_for(serial, cpus, EntryRoute::Ordinary)
+}
+
+fn topology_for(serial: &str, cpus: u8, route: EntryRoute) -> Result {
     madt_verdict(serial, cpus)?;
-    ap_entry_registry_verdict(serial, cpus)?;
+    entry_for(serial, cpus, route)?;
     let expected = format!(
         "BNIX_LAPIC_AUTHORITY cpus={cpus} base=0xfee00000 mapped=1 uc=1 nx=1 supervisor=1 alias=0 madt=1 cpu_agreement={cpus} routes=unchanged"
     );
@@ -1341,7 +1359,18 @@ fn native_topology_verdict_requires_unique_agreement_and_ap_retirement() {
     let madt = "BNIX_ACPI_MADT cpus=4 ioapics=1 lapic=0xfee00000 pic=1 ro=1 nx=1 denied=2 routes=unchanged";
     let registry = "BNIX_AP_ENTRY_REGISTRY_OK cpus=4 aps=3 registered=3 jobs=6 generations=2 retired=6 native_owners=1 irq=masked";
     let authority = "BNIX_LAPIC_AUTHORITY cpus=4 base=0xfee00000 mapped=1 uc=1 nx=1 supervisor=1 alias=0 madt=1 cpu_agreement=4 routes=unchanged";
-    let valid = format!("{madt}\n{registry}\n{authority}");
+    let isolated = format!("{madt}\n{registry}\n{authority}");
+    assert!(topology_for(&isolated, 4, EntryRoute::VmTest).is_ok());
+    assert!(native_topology_verdict(&isolated, 4).is_err());
+    let valid = format!("{madt}\n{registry} fxsave=3 tls=clear policy=matched\n{authority}");
+    assert!(topology_for(&valid, 4, EntryRoute::VmTest).is_err());
+    for (field, wrong) in [
+        ("fxsave=3", "fxsave=2"),
+        ("tls=clear", "tls=stale"),
+        ("policy=matched", "policy=unknown"),
+    ] {
+        assert!(native_topology_verdict(&valid.replace(field, wrong), 4).is_err());
+    }
     assert!(native_topology_verdict(&valid, 4).is_ok());
     assert!(native_topology_verdict(&valid, 2).is_err());
     assert!(native_topology_verdict(&format!("{madt}\n{authority}"), 4).is_err());

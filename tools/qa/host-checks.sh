@@ -93,6 +93,10 @@ receipt=kernel/src/arch/local_apic_timer/receipt.rs
 rustc --edition 2024 --test -D warnings "$receipt" -o "$scheduler_dir/timer-receipt-tests"
 "$scheduler_dir/timer-receipt-tests"
 clippy-driver --edition 2024 --test -D warnings "$receipt" -o "$scheduler_dir/timer-receipt-linted"
+policy=kernel/src/arch/user/legacy_policy.rs
+rustc --edition 2024 --test -D warnings "$policy" -o "$scheduler_dir/legacy-policy-tests"
+"$scheduler_dir/legacy-policy-tests"
+clippy-driver --edition 2024 --test -D warnings "$policy" -o "$scheduler_dir/legacy-policy-linted"
 cp kernel/src/arch/syscall_entry.rs "$scheduler_dir/syscall_entry.rs"
 printf '%s\n' 'mod syscall_entry;' > "$scheduler_dir/entry_harness.rs"
 rustc --edition 2024 --test -D warnings "$scheduler_dir/entry_harness.rs" -o "$scheduler_dir/entry-tests"
