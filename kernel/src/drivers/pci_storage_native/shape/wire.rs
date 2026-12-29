@@ -163,7 +163,7 @@ fn patch_pages(
 // touching a destination or acknowledging any planner operation.
 #[cfg(test)]
 #[path = "wire/report_patch.rs"]
-mod report_patch;
+pub(super) mod report_patch;
 
 // This is an exact operation policy, not an allocator. It assumes a separate
 // lease and guard for the verified generation 8/7 pair.

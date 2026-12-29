@@ -34,7 +34,10 @@ fn overlay(start: usize, sector: &mut [u8; WIDTH]) {
 }
 
 /// Independent canonical admission of a proposed page, without media access.
-pub(super) fn expected(destination: u64, sector: &mut [u8; WIDTH]) -> Result<(), &'static str> {
+pub(in super::super) fn expected(
+    destination: u64,
+    sector: &mut [u8; WIDTH],
+) -> Result<(), &'static str> {
     let (_, start) = mapping(destination)?;
     for (offset, byte) in sector.iter_mut().enumerate() {
         *byte = original(start + offset);

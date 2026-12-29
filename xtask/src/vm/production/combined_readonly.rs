@@ -200,7 +200,7 @@ fn run(profile: Profile) -> Result {
 
 const GUARD: &str = "BNIX_STORAGE_COMBINED_GUARD_RO generation=8 peer=7 capacity=1023 current=1021 previous=1021 maps=4 lookup=1015 writes=0 flushes=0 commits=0";
 
-const PREFLIGHT: &str = "BNIX_STORAGE_COMBINED_PREFLIGHT_RO generation=8 peer=7 report=2 offset=16777214 length=5 data_start=1105 data_end=1107 inode=1107 index=1108 root=1109 lookup=1015 budget=86 scratch_bytes=20480 scratch_allocations=2 restored=1 read_only=1";
+const PREFLIGHT: &str = "BNIX_STORAGE_COMBINED_PREFLIGHT_RO generation=8 peer=7 report=2 offset=16777214 length=5 data_start=1105 data_end=1107 inode=1107 index=1108 root=1109 lookup=1015 budget=86 scratch_bytes=20480 scratch_allocations=2 restored=1 read_only=1 data_checked=2";
 
 fn guard_verdict(log: &str, required: bool) -> Result {
     let mut placements = log
@@ -276,6 +276,10 @@ fn guard_requires_a_unique_balanced_allocation_before_init() {
         format!("{PREFLIGHT}\n{good}"),
         good.replace(PREFLIGHT, ""),
         good.replace("data_end=1107", "data_end=1108"),
+        good.replace(" data_checked=2", ""),
+        good.replace("data_checked=2", "data_checked=1"),
+        good.replace("data_checked=2", "data_checked=3"),
+        good.replace("data_checked=2", "data_checked=2 data_checked=2"),
         good.replace("scratch_bytes=20480", "scratch_bytes=20481"),
         good.replace("restored=1", "restored=0"),
         good.replace("read_only=1", "read_only=0"),

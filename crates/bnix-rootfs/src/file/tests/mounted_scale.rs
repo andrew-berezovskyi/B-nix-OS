@@ -102,6 +102,10 @@ fn sector_write(file: &mut File, lba: u64, sector: &[u8; WIDTH]) {
 /// Generate a full independent root directory, ordered global index and inode
 /// inventory without using any namespace mutation or allocation operation.
 fn initial_image() -> TemporaryImage {
+    report_mode_image(0o640)
+}
+
+fn report_mode_image(mode: u16) -> TemporaryImage {
     let (image, mut file) = TemporaryImage::create().unwrap();
     file.set_len(BLOCKS * WIDTH as u64).unwrap();
     let g = geometry();
@@ -151,7 +155,7 @@ fn initial_image() -> TemporaryImage {
                 len_bytes: if large { LENGTH as u64 } else { 0 },
                 uid: OWNER.uid,
                 gid: OWNER.gid,
-                mode: 0o640,
+                mode: if large { mode } else { 0o640 },
             },
             if large { &OLD_DATA } else { &[] },
             &mut sector,
