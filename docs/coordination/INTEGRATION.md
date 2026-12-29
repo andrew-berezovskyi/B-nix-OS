@@ -2,6 +2,8 @@
 
 ## December 29
 
+Final fast-forward 15be212 to eb5b0750532591c886069f0d20a4ec8f942721fe, [replay 8/8](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/52574528227). Main unchanged. The [closing inventory](../checkpoints/2026-12-29.md) is on a documentation-only branch to preserve the exact tested code reference. Do not promote separate WIP or transfer results across SHAs.
+
 Advanced through f422a42 after its exact candidate passed. Keep the later [slot retirement and split root](../checkpoints/2026-12-29.md#slot-retirement-and-split-root) exports separate. Never transfer a VM verdict between different source commits.
 
 Fast-forwarded 76c2265 to 21f2acf after both AP phase and inbox candidate checks passed. See [exact evidence and successor scope](../checkpoints/2026-12-29.md#reducer-and-service-ownership).

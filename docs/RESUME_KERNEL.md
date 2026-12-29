@@ -2,6 +2,10 @@
 
 ## Current baseline
 
+Read the [December 29 closing checkpoint](checkpoints/2026-12-29.md) and [FLUSH evidence](checkpoints/2026-12-29-barriers.md) first. This documentation branch is codex/m4-dec29-handoff. Resume implementation only on owner request from codex/m4-dec20-integration at eb5b0750532591c886069f0d20a4ec8f942721fe after comparing remote heads. Main is not the M4 base. Read the [Kernel](coordination/agents/02-2026-12-29.md), [Platform](coordination/agents/03-2026-12-29.md) and [QA](coordination/agents/04-2026-12-29.md) handoffs. Keep the two pending FLUSH branches isolated until combined verification.
+
+### Earlier instructions
+
 Start with [slot retirement and split root](checkpoints/2026-12-29.md#slot-retirement-and-split-root). Resolve the remote integration tip separately from the candidate branches. Match each archive ID and log manifest before counting boots. Keep main untouched. The reducer still owns ordinary execution on the BSP.
 
 Resume from [reducer and service ownership](checkpoints/2026-12-29.md#reducer-and-service-ownership). Check origin and exact workflows first. Separate the last fast-forward from the newer validation trees. The BSP still owns all ordinary user dispatch. Retain the negative sleep cancellation and the two earlier intermittent storage failures.

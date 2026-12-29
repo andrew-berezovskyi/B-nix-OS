@@ -1,5 +1,13 @@
 # M4 resumption and native integration
 
+## December 29 pause
+
+The [closing record](checkpoints/2026-12-29.md) takes precedence. eb5b075 enforces exact checkpoint pair identity after staging. It does not solve delayed host completion. Preserve the [timed failure and unacknowledged directory commit](checkpoints/2026-12-29-barriers.md). Keep the 250 ms fixture policy, final acquire and strict restart verdicts. Never infer a successful flush from matching bytes.
+
+Before native admission, test the combined scheduler against the actual integration base and verify per-CPU withdrawal and shutdown exclusion. The checked portable sibling and inventory branches do not authorize writes to the large combined layout. Establish independent durable recovery and memory bounds first. The pending FLUSH poll API is not a native asynchronous service.
+
+## Historical integration notes
+
 See [slot retirement and split root](checkpoints/2026-12-29.md#slot-retirement-and-split-root). The next concurrency boundary is a grant issued before inbox reservation. Closing the queue and observing an empty inbox cannot alone authorize a whole-table inspection. Require inactive grants before scanning, then validate every root and service row before revocation. A separate task loan must never coexist with an exclusive reference to its enclosing table.
 
 Keep split directory extents distinct from a multi-page inode index. Portable child edits can preserve split root leaves but adding or removing an inode still needs an index space plan. The native single-page guard must stay closed until sector admission, both generations, staged writes, barriers and reopen checks cover the larger layout.

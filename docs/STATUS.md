@@ -1,5 +1,9 @@
 # B-nix OS 2.0 status
 
+**M4 IN PROGRESS, paused by owner on December 29.** The [closing checkpoint](checkpoints/2026-12-29.md) records the verified integration tip eb5b075 (+925/−0), with 8/8 candidate and 8/8 integration jobs. Main remains fda17bd. Ordinary user execution is BSP-only. Native scalable mutation, asynchronous I/O and recovery remain open. Pending candidates are separate from this baseline.
+
+## Earlier status entries
+
 M4 remains open. See [slot retirement and split root](checkpoints/2026-12-29.md#slot-retirement-and-split-root) for the integration baseline and later candidate evidence. Service identity lookup and retirement are narrower, but ordinary user execution is still on the BSP. Split root leaf support is portable. The combined guest cannot publish a checkpoint.
 
 See [the December 29 candidate evidence](checkpoints/2026-12-29.md#completion-delivery-and-barriers) for isolated AP phase verification, the first ordinary completion inbox measurements and the CI installation cancellation. Ordinary cross-CPU execution and durable combined namespace mutation remain open.

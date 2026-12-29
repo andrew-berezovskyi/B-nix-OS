@@ -1,5 +1,11 @@
 # Task board
 
+## Paused on December 29
+
+No active assignments. [Closing order and gates](../checkpoints/2026-12-29.md). Lead holds c140931 and the storage incident record. [Kernel](agents/02-2026-12-29.md) holds 7c3dac1 and the uncompiled Writer test dependency. [Platform](agents/03-2026-12-29.md) holds 9793ac3. [QA](agents/04-2026-12-29.md) holds 5c96cb9. No main merge.
+
+## Earlier rotations
+
 [Slot retirement and split root](../checkpoints/2026-12-29.md#slot-retirement-and-split-root). Lead owns service identity lookup and serial guest verification. Kernel owns the close-to-inspection gap. Platform checks retained directory generations. QA binds each export to its own manifest and reviews slot reuse. Leave ordinary AP entry and combined write admission disabled.
 
 [Service ownership](../checkpoints/2026-12-29.md#reducer-and-service-ownership) follows the 21f2acf promotion. Lead owns the disjoint archive service rows and native regression. Kernel narrows root retirement to one slot. Platform checks the report stage and checkpoint gates. QA verifies lifecycle rejection and exact boot evidence. Keep VM runs serial.
