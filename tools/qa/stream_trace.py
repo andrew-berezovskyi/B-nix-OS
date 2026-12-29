@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Offline BNIX streaming, unlink or native-multi evidence. Exit 0 means analysis completed only.
+"""Offline BNIX streaming, unlink or native evidence. Exit 0 means analysis completed only.
 
 Use --fixture native-multi for one ordinary native-multi guest. Specify its
-own disk explicitly when known. Use --unlink-dir for an unlink pair, or
-supply the phase-specific serial and optionally its result, QEMU log
+own disk explicitly when known. Use --fixture native-restart --step 1..8
+for one boot with fresh counters. A raw snapshot must belong to that step,
+not to a later guest reusing the same disk. Use --unlink-dir for an unlink
+pair, or supply the phase-specific serial and optionally its result, QEMU log
 and disposable write-probe.raw. Use --phase reopen for a fresh read-only boot.
 The plain text QEMU backend has no common clock with the guest. A status-only
 completion can be consistent with a block barrier, but virtqueue_flush itself
@@ -42,7 +44,6 @@ NATIVE_STEPS = (
     ("unlink-trash", (24, 25, 26, 0)),
     ("rmdir-folder", (2, 3, 4, 1)),
 )
-NATIVE_WRITES = tuple(64 + sector for _, row in NATIVE_STEPS for sector in row)
 # Generation 12 pristine and the eight pinned whole-file RESTART_DIGESTS
 # from xtask/src/vm/production.rs. A byte observation is not an acknowledgment.
 NATIVE_DIGESTS = (
@@ -57,20 +58,56 @@ NATIVE_DIGESTS = (
     "4b6f498b823752e06fbdcf805d05679cfb73d17a218f672051ad613723739e4f",
 )
 
+# Generation 18 plus exactly the three unlink stage sectors (88..90)
+# from generation 19, before publishing sector 64. Neither slot was changed.
+STAGED_SEVENTH = "1d6df29f7865fa85f2e98d5f445f599e0cb88ed4a2147b793ebe551483d0f76c"
 
-def native_barriers():
-    plan = {}
-    writes = 0
-    for step, (operation, row) in enumerate(NATIVE_STEPS):
-        writes += len(row)
+
+def native_plan(fixture, step):
+    """Use global generations but count writes, publications and commits per boot."""
+    if fixture == "native-restart":
+        if step not in range(1, 9):
+            raise ValueError("native-restart needs a single --step 1..8")
+        rows = (step,)
+    elif step is not None:
+        raise ValueError("--step applies only to native-restart")
+    elif fixture == "native-multi":
+        rows = range(1, 9)
+    else:
+        return (), {}
+    writes, plan = [], {}
+    for commits, number in enumerate(rows):
+        operation, row = NATIVE_STEPS[number - 1]
+        writes.extend(64 + sector for sector in row)
         for index, phase in enumerate(("root", "checkpoint")):
-            plan[writes - 1 + index] = {"operation": operation, "phase": phase,
-                                        "completed_commits": step, "completed_flushes": step * 2 + index,
-                                        "attempted_generation": 13 + step}
-    return plan
+            plan[len(writes) - 1 + index] = {
+                "operation": operation, "phase": phase, "completed_commits": commits,
+                "completed_flushes": commits * 2 + index, "attempted_generation": 12 + number}
+    return writes, plan
 
 
-NATIVE_BARRIERS = native_barriers()
+def restart_identity(step, phase, serial, report):
+    """Do not attribute named evidence from another job or generation to this boot."""
+    prefix = f"native-restart-{step}-{phase}-"
+    for job in re.findall(r"^(?:PASS|FAIL) (\S+)", report, re.M):
+        if job.startswith("native-") and job not in (prefix + "max", prefix + "qemu64"):
+            raise ValueError("runner job disagrees with restart step or phase")
+    for line in serial.splitlines():
+        if line.startswith(("BNIX_STORAGE_NATIVE_SERVICE outcome=ready ",
+                            "BNIX_STORAGE_SERVICE outcome=native-reopened ")):
+            commit = line.startswith("BNIX_STORAGE_NATIVE_SERVICE ")
+            fields = dict(word.split("=", 1) for word in line.split() if "=" in word)
+            if commit != (phase == "commit") or fields.get("generation") != str(12 + step):
+                raise ValueError("service marker disagrees with restart step or phase")
+            if commit:
+                expected = {"initial_generation": 11 + step, "commits": 1,
+                            "writes": len(NATIVE_STEPS[step - 1][1]), "flushes": 2}
+                if any(fields.get(k) != str(v) for k, v in expected.items()):
+                    raise ValueError("service counters disagree with one restart commit")
+        if line.startswith("BNIX_STORAGE_VOLUME_RELEASE "):
+            expected = 11 + step if " recovery_required=1 " in line else 12 + step
+            if f"generation={expected}" not in line.split():
+                raise ValueError("released generation disagrees with restart step")
 
 
 @contextmanager
@@ -89,7 +126,7 @@ def regular(path, maximum):
             raise ValueError(f"evidence changed while reading: {path}")
 
 
-def guest(serial, report, phase, fixture="streaming"):
+def guest(serial, report, phase, fixture="streaming", step=None):
     """Keep launcher cutoff and guest barrier failure as independent facts."""
     host = re.fullmatch(r"timeout after [0-9]+(?:\.[0-9]+)?s", report.strip())
     errors = re.findall(
@@ -110,7 +147,10 @@ def guest(serial, report, phase, fixture="streaming"):
             r"^Namespace edit: Publish\(Device \{ phase: (RootFlush|CheckpointFlush), "
             r"error: ([A-Za-z]+(?:\([A-Za-z]+\))?) \}\)$", serial, re.M
         )
-    native = fixture == "native-multi"
+    _, plan = native_plan(fixture, step)
+    native = bool(plan)
+    if step is not None:
+        restart_identity(step, phase, serial, report)
     if native:
         prefix = "BNIX_STORAGE_NATIVE_FLUSH_FAILURE "
         marker = "BNIX_STORAGE_NATIVE_SERVICE " if phase == "commit" else "BNIX_STORAGE_SERVICE "
@@ -139,10 +179,10 @@ def guest(serial, report, phase, fixture="streaming"):
         contradiction = sum(line.startswith(prefix) for line in lines) != len(errors)
         if errors:
             kind, count, flushes, commits, error = errors[0]
-            step = NATIVE_BARRIERS.get(int(count))
-            contradiction |= (len(errors) != 1 or phase != "commit" or not step
+            boundary = plan.get(int(count))
+            contradiction |= (len(errors) != 1 or phase != "commit" or not boundary
                               or (kind, int(flushes), int(commits)) != (
-                                  step["phase"], step["completed_flushes"], step["completed_commits"])
+                                  boundary["phase"], boundary["completed_flushes"], boundary["completed_commits"])
                               or "BNIX_BOOT_OK" in lines or "storage-rw-native-ok" in lines
                               or any(line.startswith(marker + "outcome=ready ") for line in lines))
             errors = [(kind, error)]
@@ -169,7 +209,7 @@ def guest(serial, report, phase, fixture="streaming"):
                    line.startswith("BNIX_VIRTIO_STREAMING ") for line in serial.splitlines())}
 
     if native and errors and not contradiction:
-        verdict["native_barrier"] = dict(step, completed_writes=int(count),
+        verdict["native_barrier"] = dict(boundary, completed_writes=int(count),
                                         ordinal=int(flushes) + 1)
         if result == "guest-barrier-deadline":
             verdict["native_barrier"]["used_start"] = int(
@@ -231,13 +271,14 @@ class DeadlineUART:
         return evidence
 
 
-def trace_requests(lines, phase, observation=None, fixture="streaming"):
+def trace_requests(lines, phase, observation=None, fixture="streaming", step=None):
     """Follow one serial VirtIO request at a time from notification to publication."""
     # Unlink stages leaf, inode index and root at relative LBAs 14..16
     # before publishing slot zero of the partition beginning at LBA 64.
     data_lba, root_writes, slot = (78, 3, 64) if fixture == "unlink" else (DATA, ROOT_WRITES, FIRST)
-    native = fixture == "native-multi"
-    barriers = list(NATIVE_BARRIERS) if native else [root_writes, root_writes + 1]
+    schedule, plan = native_plan(fixture, step)
+    native = bool(plan)
+    barriers = list(plan) if native else [root_writes, root_writes + 1]
     uart = DeadlineUART(observation)
     events = Counter()
     faults = Counter()
@@ -287,8 +328,8 @@ def trace_requests(lines, phase, observation=None, fixture="streaming"):
                           lba=lba, count=count)
             if active["op"] == "write":
                 if native:
-                    expected = NATIVE_WRITES[writes] if writes < len(NATIVE_WRITES) else None
-                    if writes in NATIVE_BARRIERS and len(candidates) != barriers.index(writes) + 1:
+                    expected = schedule[writes] if writes < len(schedule) else None
+                    if writes in plan and len(candidates) != barriers.index(writes) + 1:
                         faults["missing_prior_barrier"] += 1
                 else:
                     expected = data_lba + writes if writes < root_writes else slot
@@ -393,8 +434,9 @@ def trace_requests(lines, phase, observation=None, fixture="streaming"):
     elif phase == "reopen":
         state = "read-only-observed"
     elif native:
-        state = ("sixteen-status-only-publications" if len(candidates) == len(barriers)
-                 else "native-publication-prefix")
+        state = "native-publication-prefix"
+        if len(candidates) == len(barriers):
+            state = "two-status-only-publications" if step else "sixteen-status-only-publications"
     elif writes < root_writes:
         state = "prefix-before-root-barrier"
     elif len(candidates) == 2:
@@ -423,13 +465,13 @@ def trace_requests(lines, phase, observation=None, fixture="streaming"):
     return result
 
 
-def media(file, fixture="streaming"):
+def media(file, fixture="streaming", step=None):
     """Observe bytes only. Stop short of asserting a valid checkpoint or recovery."""
     sha = hashlib.sha256()
     for block in iter(lambda: file.read(1024 * 1024), b""):
         sha.update(block)
     unlink = fixture == "unlink"
-    native = fixture == "native-multi"
+    native = fixture in ("native-multi", "native-restart")
     if file.tell() != (UNLINK_SIZE if unlink or native else DISK_SIZE):
         raise ValueError(f"unexpected {fixture} fixture size")
 
@@ -449,8 +491,22 @@ def media(file, fixture="streaming"):
     if native:
         digest = sha.hexdigest()
         generation_id = 12 + NATIVE_DIGESTS.index(digest) if digest in NATIVE_DIGESTS else None
-        return {"sha256": digest, "slot_generation_root_fields": generation,
-                "whole_fixture_generation": generation_id}
+        result = {"sha256": digest, "slot_generation_root_fields": generation,
+                  "whole_fixture_generation": generation_id}
+        if fixture == "native-restart":
+            if step not in range(1, 9):
+                raise ValueError("native-restart needs a single --step 1..8")
+            if digest == STAGED_SEVENTH and step == 7:
+                result["restart_bytes"] = "step-7-staged-with-generation-18-slots"
+            elif generation_id == 11 + step:
+                result["restart_bytes"] = "exact-prior"
+            elif generation_id == 12 + step:
+                result["restart_bytes"] = "exact-published"
+            elif generation_id is not None or digest == STAGED_SEVENTH:
+                raise ValueError(f"media SHA-256 {digest} disagrees with restart step {step}")
+            else:
+                result["restart_bytes"] = "unknown"
+        return result
     if unlink:
         return {"sha256": sha.hexdigest(), "slot_generation_root_fields": generation,
                 "staged_sector_sha256": {i: hashlib.sha256(block(i)).hexdigest()
@@ -539,7 +595,8 @@ def unlink_report(directory):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fixture", choices=("streaming", "unlink", "native-multi"))
+    parser.add_argument("--fixture", choices=("streaming", "unlink", "native-multi", "native-restart"))
+    parser.add_argument("--step", type=int, choices=range(1, 9), help="native-restart operation number")
     parser.add_argument("--phase", choices=("commit", "reopen"))
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--serial", type=Path)
@@ -547,6 +604,8 @@ def main(argv=None):
     for name in ("trace", "raw", "result"):
         parser.add_argument("--" + name, type=Path)
     args = parser.parse_args(argv)
+    if (args.fixture == "native-restart") != (args.step is not None):
+        parser.error("--fixture native-restart requires --step 1..8 and only this fixture takes it")
     try:
         if args.unlink_dir is not None:
             if args.raw or args.trace or args.result or args.fixture or args.phase:
@@ -557,15 +616,19 @@ def main(argv=None):
         args.phase = args.phase or "commit"
         args.fixture = args.fixture or "streaming"
         observation = guest(read_log(args.serial), read_log(args.result) if args.result else "",
-                            args.phase, args.fixture)
+                            args.phase, args.fixture, args.step)
         evidence = {"phase": args.phase, "fixture": args.fixture, "guest": observation,
                     "trace": None, "media": None, "diagnostic_only": True}
+        if args.step is not None:
+            evidence["step"] = args.step
+            evidence["operation"] = NATIVE_STEPS[args.step - 1][0]
         if args.trace:
             with regular(args.trace, 512 * 1024 * 1024) as file:
-                evidence["trace"] = trace_requests(file, args.phase, evidence["guest"], args.fixture)
+                evidence["trace"] = trace_requests(file, args.phase, observation,
+                                                   args.fixture, args.step)
         if args.raw:
             with regular(args.raw, DISK_SIZE if args.fixture == "streaming" else UNLINK_SIZE) as file:
-                evidence["media"] = media(file, args.fixture)
+                evidence["media"] = media(file, args.fixture, args.step)
         print(json.dumps(evidence, sort_keys=True))
         return 0
     except (OSError, ValueError) as error:
