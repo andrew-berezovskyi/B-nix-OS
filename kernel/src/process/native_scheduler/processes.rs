@@ -113,16 +113,20 @@ impl SpawnAdmissionError {
 
 /// An owned completion carries no borrow of a task, service or queue.
 /// Native execution produces one only after verified return on the BSP.
+#[cfg(not(feature = "vm-test"))]
 #[must_use]
 struct Completion {
-    #[cfg(not(feature = "vm-test"))]
     accepted: runnable_owner::AcceptedReturn,
-    #[cfg(feature = "vm-test")]
-    run: Run,
-    #[cfg(feature = "vm-test")]
-    index: usize,
-    #[cfg(not(feature = "vm-test"))]
     receipt: root_ledger::Withdrawn<RootIdentity, crate::arch::mp::NativeCpuSlot>,
+    result: Result<Slice, Error>,
+}
+
+/// A reducer may see a native result only after consuming the exact return
+/// receipt. The VM scheduler already holds its local grant and slot.
+#[must_use]
+struct ReturnedSlice {
+    run: Run,
+    index: usize,
     result: Result<Slice, Error>,
 }
 
@@ -167,9 +171,8 @@ pub(in crate::process) struct Processes<'kernel, const N: usize> {
 
 #[derive(Debug)]
 pub(in crate::process) enum Event {
+    #[cfg(feature = "vm-test")]
     Preempted(Pid),
-    #[cfg(not(feature = "vm-test"))]
-    Yielded(Pid),
     Terminal(Pid, ExitNotification),
     WaitParked(Pid, Pid),
     WaitResolved(Pid),
@@ -500,12 +503,17 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let result = task.run_with_console(false, external.is_some());
         assert_eq!(paging::root(), root);
         assert!(paging::interrupts_disabled());
-        self.resolve_slice(Completion { run, index, result }, frames, images, external)
+        self.resolve_slice(
+            ReturnedSlice { run, index, result },
+            frames,
+            images,
+            external,
+        )
     }
 
     fn resolve_slice(
         &mut self,
-        completion: Completion,
+        returned: ReturnedSlice,
         frames: &mut impl FrameAccess,
         images: Option<(
             &'kernel crate::memory::paging::Tables,
@@ -513,57 +521,17 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         )>,
         external: Option<&mut dyn native_files::ExternalService>,
     ) -> Result<Event, Error> {
-        let Completion {
-            #[cfg(not(feature = "vm-test"))]
-            accepted,
-            #[cfg(feature = "vm-test")]
-            run,
-            #[cfg(feature = "vm-test")]
-            index,
-            #[cfg(not(feature = "vm-test"))]
-            receipt,
-            result,
-        } = completion;
-        #[cfg(feature = "vm-test")]
+        let ReturnedSlice { run, index, result } = returned;
         let id = run.thread();
-        #[cfg(not(feature = "vm-test"))]
-        let (run, id, index) = {
-            // Only the masked BSP resolves conditions, files and retirement.
-            // Its current slot proves service authority, never who executed.
-            let reducer = Self::dispatch_cpu().expect("masked completion reducer");
-            let (run, origin) = self
-                .owners
-                .accept_reduction(
-                    accepted.queue(),
-                    reducer,
-                    crate::arch::mp::native_bsp_slot(),
-                    accepted,
-                )
-                .expect("verified bootstrap reducer and exact returning generation");
-            let id = run.thread();
-            let entry = self.live[receipt.slot()]
-                .as_ref()
-                .expect("registered return slot");
-            assert_eq!(entry.id, id);
-            assert!(self.archive_files.owns(receipt.slot(), id));
-            let current = Self::root_reservation(&entry.task);
-            let index = self
-                .root_ledger
-                .consume_return(receipt, origin, run.generation(), current)
-                .expect("exact inactive continuation handoff");
-            (run, id, index)
-        };
         match result {
+            #[cfg(feature = "vm-test")]
             Ok(Slice::Preempted) => {
                 self.finish(&run, Disposition::Ready);
                 Ok(Event::Preempted(id))
             }
             #[cfg(not(feature = "vm-test"))]
-            Ok(Slice::Blocked(Blocking::Yield)) => {
-                // The saved syscall continuation already contains result 0.
-                // Discard the exact Run and append its task to the ready FIFO.
-                self.finish(&run, Disposition::Ready);
-                Ok(Event::Yielded(id))
+            Ok(Slice::Preempted | Slice::Blocked(Blocking::Yield)) => {
+                unreachable!("ready returns are published before service reduction")
             }
             #[cfg(not(feature = "vm-test"))]
             Ok(Slice::Blocked(Blocking::NativeSleep { at, deadline })) => {
@@ -1254,28 +1222,47 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             let Ok(completion) = receiver.try_receive() else {
                 panic!("missing exact native completion for bootstrap reduction");
             };
-            // Borrow services, frame authority and the whole scheduler only
-            // after exact owner validation and execution withdrawal.
+            // Consume the origin receipt against only the canonical slot.
+            // Requeue needs no frame or service authority, and must never
+            // inspect the continuation once it is visible on the ready FIFO.
+            let Self {
+                live,
+                owners,
+                archive_files,
+                root_ledger,
+                ..
+            } = &owner[0];
+            let returned = execution::accept_completion(
+                &live[completion.receipt.slot()],
+                owners,
+                archive_files,
+                root_ledger,
+                completion,
+            );
+            if let Ok(Slice::Preempted | Slice::Blocked(Blocking::Yield)) = &returned.result {
+                let run = returned.run;
+                let id = run.thread();
+                owners
+                    .finish(run.queue(), &run, Disposition::Ready)
+                    .expect("exact native dispatch grant");
+                if matches!(returned.result, Ok(Slice::Preempted)) {
+                    preemptions += 1;
+                } else if TRACE_NATIVE_YIELD {
+                    trace_yield_successor = true;
+                    crate::arch::serial::line(format_args!("BNIX_BOOT_YIELD pid={}", id.get()));
+                }
+                continue;
+            }
+            // Only service and terminal handling need the full scheduler.
             let scheduler = &mut owner[0];
             let images = Some((tables, archive));
             let event = match external.as_mut() {
                 Some(service) => {
-                    scheduler.resolve_slice(completion, frames, images, Some(&mut **service))
+                    scheduler.resolve_slice(returned, frames, images, Some(&mut **service))
                 }
-                None => scheduler.resolve_slice(completion, frames, images, None),
+                None => scheduler.resolve_slice(returned, frames, images, None),
             };
             match event {
-                Ok(Event::Yielded(id)) => {
-                    assert!(scheduler.space(id).is_some());
-                    if TRACE_NATIVE_YIELD {
-                        trace_yield_successor = true;
-                        crate::arch::serial::line(format_args!("BNIX_BOOT_YIELD pid={}", id.get()));
-                    }
-                }
-                Ok(Event::Preempted(id)) => {
-                    assert!(scheduler.space(id).is_some());
-                    preemptions += 1;
-                }
                 Ok(Event::Terminal(id, note)) => {
                     assert!(scheduler.space(id).is_none() && note.parent == INIT);
                 }
