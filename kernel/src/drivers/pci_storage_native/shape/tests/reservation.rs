@@ -122,6 +122,32 @@ fn first_patch_reserves_both_scan_banks_then_all_four_guard_maps() {
         ),
         (65_536, 4)
     );
+    // The read-only guard borrows the complete enrolled banks. Its private
+    // path index and eight sector buffers retire before guard retirement.
+    let scratch = [plan.requests[9], Allocation::array::<[u8; 512]>(8).unwrap()];
+    let held = scratch.map(|layout| arena.allocate(layout).unwrap());
+    let planning = arena.usage();
+    assert_eq!(
+        (
+            planning.live_bytes - active.live_bytes,
+            planning.allocations - active.allocations
+        ),
+        (20_480, 2)
+    );
+    for (address, request) in held.into_iter().zip(scratch).rev() {
+        assert!(arena.release(address, request));
+    }
+    assert_eq!(
+        (arena.usage().live_bytes, arena.usage().allocations),
+        (active.live_bytes, active.allocations)
+    );
+    println!(
+        "preflight_live={} spare={} scratch_bytes={} scratch_allocations={} restored=1",
+        planning.live_bytes,
+        Heap::CAPACITY - planning.live_bytes,
+        planning.live_bytes - active.live_bytes,
+        planning.allocations - active.allocations
+    );
     println!(
         "partition={} maps=4 words_per_map={} guard_charge={} guard_allocations={} claims_live={}",
         geometry().block_count(),

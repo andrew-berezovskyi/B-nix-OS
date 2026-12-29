@@ -73,7 +73,12 @@ fn directory_page(first: usize, count: usize, output: &mut [u8]) -> Result<(), &
 }
 
 #[inline(never)]
-fn index_page(lba: u64, first: usize, count: usize, output: &mut [u8]) -> Result<(), &'static str> {
+pub(super) fn index_page(
+    lba: u64,
+    first: usize,
+    count: usize,
+    output: &mut [u8],
+) -> Result<(), &'static str> {
     let report = inode_index::Entry {
         inode: identity(2),
         metadata_lba: if lba == 1108 { 1107 } else { 90 },
@@ -96,7 +101,7 @@ fn index_page(lba: u64, first: usize, count: usize, output: &mut [u8]) -> Result
     inode_index::encode(geometry(), lba, &entries[..count], output).map_err(|_| BAD)
 }
 
-fn metadata(lba: u64, output: &mut [u8]) -> Result<(), &'static str> {
+pub(super) fn metadata(lba: u64, output: &mut [u8]) -> Result<(), &'static str> {
     let empty = |number| inode::Metadata {
         inode: identity(number),
         uid: OWNER.uid,
@@ -130,7 +135,7 @@ fn metadata(lba: u64, output: &mut [u8]) -> Result<(), &'static str> {
     inode::encode(geometry(), lba, meta, data, output).map_err(|_| BAD)
 }
 
-fn root_sector(lba: u64, output: &mut [u8]) -> Result<(), &'static str> {
+pub(super) fn root_sector(lba: u64, output: &mut [u8]) -> Result<(), &'static str> {
     let (leaves, index): (&[Extent], &[Extent]) = match lba {
         2 | 3 => (&[extent(4, 55)], &[extent(55, 90)]),
         1109 => (&[extent(4, 55)], &[extent(1108, 1109), extent(56, 90)]),
