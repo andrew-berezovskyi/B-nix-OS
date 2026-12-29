@@ -15,7 +15,9 @@ use super::paging;
 use super::local_apic_timer::{self, Pulse};
 
 mod control;
+mod entry_layout;
 mod registry;
+use entry_layout::{TSS_BYTES, TSS_SELECTOR};
 use registry::{Registry, Route};
 
 #[cfg(not(feature = "vm-test"))]
@@ -40,9 +42,7 @@ const PAGE_BYTES: usize = bnix_memory::FRAME_BYTES as usize;
 const STACK_BYTES: usize = 4 * PAGE_BYTES;
 const WORK_STEPS: u32 = 32;
 const WAIT_SPINS: usize = 20_000_000;
-const TSS_BYTES: usize = 104;
 const TSS_RSP0_OFFSET: usize = 4;
-const TSS_SELECTOR: u16 = 0x28;
 const READY: u32 = 1;
 const FAILED: u32 = 2;
 static IDENTITIES: Registry<MAX_CPUS> = Registry::new();
@@ -153,6 +153,9 @@ pub(super) fn secondary_context_vacant(slot: usize) -> bool {
 /// Recover the already registered hardware TSS RSP0 and guard bounds; callers
 /// cannot install an ordinary native entry stack from a supplied address alone.
 pub(super) fn registered_ap_rsp0(slot: usize, lapic_id: u32) -> Option<(u64, u64)> {
+    if !paging::interrupts_disabled() {
+        return None;
+    }
     let ap_index = secondary_route(slot, lapic_id)?.secondary_index()?;
     let (guard, top) = guarded_stacks()[ap_index * STACKS_PER_AP + STACKS_PER_AP - 1];
     let cpu = CPUS.0.get().cast::<Cpu>().wrapping_add(ap_index);
@@ -172,11 +175,34 @@ pub(super) fn registered_ap_rsp0(slot: usize, lapic_id: u32) -> Option<(u64, u64
             addr_of!((*cpu).gdt).addr() as u64,
         )
     };
-    (record_slot == slot
-        && record_id == lapic_id
-        && current_task_selector() == TSS_SELECTOR
-        && current_gdtr().base == gdt
-        && rsp0 == top
+    let gdtr = current_gdtr();
+    if record_slot != slot || record_id != lapic_id || gdtr.base != gdt {
+        return None;
+    }
+    let cs: u16;
+    let ss: u16;
+    // SAFETY: Only masked, supervisor-owned AP checkpoints call this function,
+    // outside any interrupt transition. The selectors are read, never loaded.
+    unsafe {
+        asm!("mov {0:x}, cs", "mov {1:x}, ss", out(reg) cs, out(reg) ss,
+            options(nomem, nostack, preserves_flags));
+    }
+    // SAFETY: Read the registered array, never a pointer recovered from SGDT.
+    // Provisioning set the accessed bits and LTR completed before registration.
+    // No descriptor is being rewritten during this masked local observation.
+    let (table, tss) = unsafe {
+        (
+            addr_of!((*cpu).gdt).read_volatile(),
+            addr_of!((*cpu).tss).addr() as u64,
+        )
+    };
+    (entry_layout::parked(
+        table,
+        tss,
+        AP_RING3,
+        gdtr.limit,
+        [cs, ss, current_task_selector()],
+    ) && rsp0 == top
         && tss_rsp0 == top
         && top.checked_sub(guard) == Some((PAGE_BYTES + STACK_BYTES) as u64))
     .then_some((top, STACK_BYTES as u64))
@@ -236,7 +262,7 @@ struct Cpu {
     lapic_id: u32,
     phase: AtomicU32,
     work: AtomicU32,
-    gdt: [u64; 7],
+    gdt: entry_layout::Table,
     tss: [u8; TSS_BYTES],
     rsp0: u64,
     topology_slot: usize,
@@ -317,10 +343,7 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
     }
     let gdt = current_gdtr();
     let bsp_gdt = addr_of!(bnix_gdt).addr() as u64;
-    if gdt.base != bsp_gdt
-        || !bsp_gdt.is_multiple_of(8)
-        || gdt.limit != (size_of::<[u64; 7]>() - 1) as u16
-    {
+    if gdt.base != bsp_gdt || !bsp_gdt.is_multiple_of(8) || gdt.limit != entry_layout::LIMIT {
         return Err("BSP final GDT is not installed");
     }
     let bsp_slot = boot.bsp();
@@ -1130,27 +1153,14 @@ unsafe fn provision(
             tss.add(offset).cast::<u64>().write_unaligned(top);
         }
         tss.add(102).cast::<u16>().write_unaligned(TSS_BYTES as u16);
-        let base = tss.addr() as u64;
-        let low = (TSS_BYTES as u64 - 1)
-            | ((base & 0x00ff_ffff) << 16)
-            | 0x0000_8900_0000_0000
-            | ((base & 0xff00_0000) << 32);
         let gdt = addr_of_mut!((*cpu).gdt);
-        gdt.write([
-            0,
-            0x00af_9b00_0000_ffff,
-            0x00cf_9300_0000_ffff,
-            if AP_RING3 { 0x00cf_f300_0000_ffff } else { 0 },
-            if AP_RING3 { 0x00af_fb00_0000_ffff } else { 0 },
-            low,
-            base >> 32,
-        ]);
+        gdt.write(entry_layout::provision(tss.addr() as u64, AP_RING3));
         addr_of_mut!((*cpu).stack_top).write(boot);
         addr_of_mut!((*cpu).rsp0).write(rsp0);
         addr_of_mut!((*cpu).topology_slot).write(topology_slot);
         addr_of_mut!((*cpu).root).write(root);
         addr_of_mut!((*cpu).gdtr).write(DescriptorPointer {
-            limit: (size_of::<[u64; 7]>() - 1) as u16,
+            limit: entry_layout::LIMIT,
             base: gdt.addr() as u64,
         });
         addr_of_mut!((*cpu).idtr).write(idtr);
