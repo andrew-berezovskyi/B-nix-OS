@@ -102,7 +102,10 @@ pub(super) struct PendingCompletion<'scope, const N: usize> {
 }
 
 impl<const N: usize> PendingCompletion<'_, N> {
-    pub(super) fn complete(self, owners: &RunnableOwner<N, 1, N>) -> Completion {
+    pub(super) fn complete(
+        self,
+        owners: &RunnableOwner<N, { super::OWNER_QUEUES }, N>,
+    ) -> Completion {
         assert!(paging::interrupts_disabled());
         let current_cpu = native_bsp_slot().expect("dispatch returned to verified BSP");
         let run = owners

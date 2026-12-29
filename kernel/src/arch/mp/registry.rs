@@ -37,6 +37,22 @@ impl Route {
     }
 }
 
+/// A snapshot for the scheduler's canonical admission table. A missing
+/// application processor removes every secondary route from this transfer.
+/// It carries no authority to enter a task, publish work, or enable IRQs.
+#[cfg(any(not(feature = "vm-test"), test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct KernelRoutes<const N: usize> {
+    secondary: [Option<usize>; N],
+}
+
+#[cfg(any(not(feature = "vm-test"), test))]
+impl<const N: usize> KernelRoutes<N> {
+    pub(crate) fn into_secondary(self) -> [Option<usize>; N] {
+        self.secondary
+    }
+}
+
 const ACTIVE: u64 = 1;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -125,6 +141,44 @@ impl<const N: usize> Registry<N> {
         core::num::NonZeroUsize::new(ordinal).map(Route::Secondary)
     }
 
+    /// Inspect the sealed boot population, in topology order. Authority for
+    /// a parked queue requires every secondary to pass the exact completion
+    /// check. The bootstrap entry is verified separately and never returned
+    /// as a parked worker.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(super) fn kernel_routes(
+        &self,
+        bsp: usize,
+        count: usize,
+        mut acknowledged: impl FnMut(usize) -> bool,
+    ) -> Option<KernelRoutes<N>> {
+        let empty = KernelRoutes {
+            secondary: [None; N],
+        };
+        if count == 0
+            || count > N
+            || bsp >= count
+            || self.slots[bsp].load(Ordering::Acquire) & ACTIVE == 0
+        {
+            return None;
+        }
+        if self.active_count() != count {
+            return Some(empty);
+        }
+        let mut secondary = [None; N];
+        for slot in (0..count).filter(|&slot| slot != bsp) {
+            let gdt = self.slots[slot].load(Ordering::Acquire) & !ACTIVE;
+            let Some(Route::Secondary(queue)) = self.route(bsp, slot, gdt) else {
+                return Some(empty);
+            };
+            if queue.get() >= count || !acknowledged(slot) {
+                return Some(empty);
+            }
+            secondary[queue.get()] = Some(slot);
+        }
+        Some(KernelRoutes { secondary })
+    }
+
     pub(super) fn active_count(&self) -> usize {
         self.slots
             .iter()
@@ -204,6 +258,61 @@ mod tests {
         assert_eq!(route.parked_index(true, || false, || true), None);
         assert_eq!(route.parked_index(true, || true, || false), None);
         assert_eq!(route.parked_index(true, || true, || true), Some(2));
+    }
+
+    #[test]
+    fn kernel_routes_require_the_full_boot_population_and_every_parked_ack() {
+        let registry = Registry::<4>::new();
+        assert!(registry.kernel_routes(1, 2, |_| true).is_none());
+        registry.reserve(1, BSP).unwrap();
+        registry.confirm(1, BSP).unwrap();
+        let none = [None; 4];
+        assert_eq!(
+            registry
+                .kernel_routes(1, 2, |_| true)
+                .unwrap()
+                .into_secondary(),
+            none
+        );
+        for (slot, identity) in [(0, AP), (2, AP + 0x1000), (3, AP + 0x2000)] {
+            registry.reserve(slot, identity).unwrap();
+            registry.confirm(slot, identity).unwrap();
+        }
+        assert!(registry.kernel_routes(4, 4, |_| true).is_none());
+        assert!(registry.kernel_routes(1, 5, |_| true).is_none());
+        for unavailable in [0, 2, 3] {
+            assert_eq!(
+                registry
+                    .kernel_routes(1, 4, |slot| slot != unavailable)
+                    .unwrap()
+                    .into_secondary(),
+                none
+            );
+        }
+        assert_eq!(
+            registry
+                .kernel_routes(1, 4, |_| false)
+                .unwrap()
+                .into_secondary(),
+            none
+        );
+        assert_eq!(
+            registry
+                .kernel_routes(1, 4, |slot| slot != 1)
+                .unwrap()
+                .into_secondary(),
+            [None, Some(0), Some(2), Some(3)]
+        );
+        let single = Registry::<4>::new();
+        single.reserve(0, BSP).unwrap();
+        single.confirm(0, BSP).unwrap();
+        assert_eq!(
+            single
+                .kernel_routes(0, 1, |_| panic!("no secondary"))
+                .unwrap()
+                .into_secondary(),
+            none
+        );
     }
 
     #[test]

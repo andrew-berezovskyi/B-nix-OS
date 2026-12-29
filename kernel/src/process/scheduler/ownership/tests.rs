@@ -1378,3 +1378,43 @@ fn single_ipc_return_holds_last_stamp_without_consuming_a_peer_slot() {
     table.revoke_inactive(0).unwrap();
     assert!(table.is_drained());
 }
+
+#[test]
+fn boot_enrollment_retains_kernel_routes_without_authorizing_user_work() {
+    let mut owner = Owners::<4, 4, 4>::for_boot([None, Some(0), Some(2), None]).unwrap();
+    for cpu in [1, 2] {
+        assert_eq!(owner.dispatch(cpu), Err(Error::CpuUnavailable));
+        assert_eq!(
+            owner.register(id(2), 1 << cpu, cpu),
+            Err(Error::CpuUnavailable)
+        );
+    }
+    assert_eq!(owner.dispatch(3), Err(Error::InvalidCpu));
+    assert_eq!(owner.register(id(2), 8, 3), Err(Error::InvalidCpu));
+    assert_eq!(
+        owner.register_balanced(id(2), 0b1110),
+        Err(Error::CpuUnavailable)
+    );
+    assert_eq!(owner.generation, 0);
+    assert_eq!(owner.register_balanced(id(2), 0b1111), Ok(0));
+    let run = owner.dispatch(0).unwrap().unwrap();
+    assert_eq!(run.thread(), id(2));
+    owner.finish(0, &run, Disposition::Retired).unwrap();
+    assert!(owner.is_drained());
+}
+
+#[test]
+fn missing_secondary_registration_falls_back_to_the_bootstrap_queue_only() {
+    assert!(matches!(
+        Owners::<2, 2, 2>::for_boot([Some(0), None]),
+        Err(Error::InvalidCpu)
+    ));
+    let mut owner = Owners::<2, 4, 2>::for_boot([None; 4]).unwrap();
+    for cpu in 1..4 {
+        assert_eq!(owner.dispatch(cpu), Err(Error::InvalidCpu));
+    }
+    assert_eq!(owner.register_balanced(id(1), 1), Ok(0));
+    let run = owner.dispatch(0).unwrap().unwrap();
+    owner.finish(0, &run, Disposition::Retired).unwrap();
+    assert!(owner.is_drained());
+}
