@@ -96,6 +96,15 @@ impl SpawnAdmissionError {
     }
 }
 
+/// An owned completion carries no borrow of a task, service or queue.
+/// Native execution produces one only after verified return on the BSP.
+#[must_use]
+struct Completion {
+    run: Run,
+    index: usize,
+    result: Result<Slice, Error>,
+}
+
 struct Live<'kernel> {
     id: Pid,
     task: Task<'kernel>,
@@ -374,20 +383,14 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         self.step_inner(frames, None, None)
     }
 
+    #[cfg(feature = "vm-test")]
     pub(in crate::process) fn step_with_archive(
         &mut self,
         frames: &mut impl FrameAccess,
         tables: &'kernel crate::memory::paging::Tables,
         archive: &bnix_initramfs::Archive<'kernel>,
-        #[cfg(not(feature = "vm-test"))] trace_yield_successor: bool,
     ) -> Result<Event, Error> {
-        self.step_inner(
-            frames,
-            Some((tables, archive)),
-            None,
-            #[cfg(not(feature = "vm-test"))]
-            trace_yield_successor,
-        )
+        self.step_inner(frames, Some((tables, archive)), None)
     }
 
     #[cfg(feature = "vm-test")]
@@ -401,6 +404,23 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         self.step_inner(frames, None, Some(service))
     }
 
+    /// The runnable owner's IRQ leaf transaction ends before returning the
+    /// dispatch grant. No scheduler reference accompanies this authority.
+    fn next_run(&mut self) -> Result<(crate::arch::mp::NativeCpuSlot, Run), Error> {
+        let cpu = crate::arch::mp::native_bsp_slot()
+            .filter(|_| paging::interrupts_disabled())
+            .ok_or(Error::Control(
+                "native dispatch requires the verified masked BSP",
+            ))?;
+        let run = self
+            .owners
+            .dispatch(BSP_QUEUE)
+            .map_err(|_| Error::Control("native queue dispatch ownership failed"))?
+            .ok_or(Error::Control("process table has no runnable task"))?;
+        Ok((cpu, run))
+    }
+
+    #[cfg(feature = "vm-test")]
     fn step_inner(
         &mut self,
         frames: &mut impl FrameAccess,
@@ -409,45 +429,31 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             &bnix_initramfs::Archive<'kernel>,
         )>,
         external: Option<&mut dyn native_files::ExternalService>,
-        #[cfg(not(feature = "vm-test"))] trace_yield_successor: bool,
     ) -> Result<Event, Error> {
-        let cpu = crate::arch::mp::native_bsp_slot();
-        if cpu.is_none() || !paging::interrupts_disabled() {
-            return Err(Error::Control(
-                "native dispatch requires the verified masked BSP",
-            ));
-        }
-        let run = self
-            .owners
-            .dispatch(BSP_QUEUE)
-            .map_err(|_| Error::Control("native queue dispatch ownership failed"))?
-            .ok_or(Error::Control("process table has no runnable task"))?;
+        let (_, run) = self.next_run()?;
+        let index = self
+            .index(run.thread())
+            .expect("ready process owns a live root");
+        let task = &mut self.live[index].as_mut().unwrap().task;
+        let root = paging::root();
+        let result = task.run_with_console(false, external.is_some());
+        assert_eq!(paging::root(), root);
+        assert!(paging::interrupts_disabled());
+        self.resolve_slice(Completion { run, index, result }, frames, images, external)
+    }
+
+    fn resolve_slice(
+        &mut self,
+        completion: Completion,
+        frames: &mut impl FrameAccess,
+        images: Option<(
+            &'kernel crate::memory::paging::Tables,
+            &bnix_initramfs::Archive<'kernel>,
+        )>,
+        external: Option<&mut dyn native_files::ExternalService>,
+    ) -> Result<Event, Error> {
+        let Completion { run, index, result } = completion;
         let id = run.thread();
-        #[cfg(not(feature = "vm-test"))]
-        if TRACE_NATIVE_YIELD && trace_yield_successor {
-            crate::arch::serial::line(format_args!("BNIX_BOOT_YIELD_DISPATCH pid={}", id.get()));
-        }
-        let index = self.index(id).expect("ready process owns a live root");
-        #[cfg(not(feature = "vm-test"))]
-        let (run, result) = execution::ExecutionLease::prepare(
-            run,
-            index,
-            self.live[index].as_mut().unwrap(),
-            &self.root_ledger,
-            cpu.unwrap(),
-            self.console.may_read(id),
-            external.is_some(),
-        )
-        .execute();
-        #[cfg(feature = "vm-test")]
-        let result = {
-            let task = &mut self.live[index].as_mut().unwrap().task;
-            let root = paging::root();
-            let result = task.run_with_console(false, external.is_some());
-            assert_eq!(paging::root(), root);
-            assert!(paging::interrupts_disabled());
-            result
-        };
         match result {
             Ok(Slice::Preempted) => {
                 self.finish(&run, Disposition::Ready);
@@ -1047,11 +1053,35 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 continue;
             }
             let trace = core::mem::take(&mut trace_yield_successor);
+            let (cpu, run) = match self.next_run() {
+                Ok(dispatch) => dispatch,
+                Err(error) => break 'schedule Err(error),
+            };
+            let id = run.thread();
+            if TRACE_NATIVE_YIELD && trace {
+                crate::arch::serial::line(format_args!(
+                    "BNIX_BOOT_YIELD_DISPATCH pid={}",
+                    id.get()
+                ));
+            }
+            let index = self.index(id).expect("ready process owns a live root");
+            // Only task-local execution authority enters this call. Establish
+            // frame and filesystem service loans after verified withdrawal.
+            let completion = execution::ExecutionLease::enter(
+                run,
+                index,
+                self.live[index].as_mut().unwrap(),
+                &self.root_ledger,
+                cpu,
+                self.console.may_read(id),
+                external.is_some(),
+            );
+            let images = Some((tables, archive));
             let event = match external.as_mut() {
                 Some(service) => {
-                    self.step_inner(frames, Some((tables, archive)), Some(&mut **service), trace)
+                    self.resolve_slice(completion, frames, images, Some(&mut **service))
                 }
-                None => self.step_with_archive(frames, tables, archive, trace),
+                None => self.resolve_slice(completion, frames, images, None),
             };
             match event {
                 Ok(Event::Yielded(id)) => {
