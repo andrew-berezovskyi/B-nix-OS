@@ -1,7 +1,6 @@
 use super::*;
 use crate::volume_read::ParentGrant;
 
-#[cfg(test)]
 pub(crate) mod sibling;
 
 #[derive(Clone, Copy)]

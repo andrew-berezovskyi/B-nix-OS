@@ -240,3 +240,54 @@ pub(crate) fn prepare<'a, D: BlockDevice>(
         transfer,
     })
 }
+
+impl Plan<'_> {
+    fn verify_pair<D: BlockDevice>(&mut self, device: &mut D) -> Result<(), Error<D::Error>> {
+        let observed = recover(device, self.transfer).map_err(Error::Recovery)?;
+        if device.geometry() != self.geometry {
+            return Err(Error::Geometry);
+        }
+        if observed.slot != self.slot
+            || observed.checkpoint != self.checkpoint
+            || observed.other.map_err(|_| Error::AlternateUnverified)? != self.previous
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    fn publish<D: WritableBlockDevice>(
+        mut self,
+        device: &mut D,
+    ) -> Result<Outcome, Error<D::Error>> {
+        self.verify_pair(device)?;
+        let first = self.root_lba - 4;
+        if let Some(source) = self.source_leaf {
+            stage(device, self.geometry, first - 1, source)?;
+        }
+        for (lba, bytes) in (first..self.root_lba).zip(self.following) {
+            stage(device, self.geometry, lba, bytes)?;
+        }
+        // Recheck both identities after staging. Only unreachable COW pages
+        // may have changed. The mount holds exclusive access across both
+        // gates and the complete root/checkpoint publication.
+        self.verify_pair(device)?;
+        commit::publish(device, self.root_lba, self.root, self.transfer)
+            .map(Outcome::Committed)
+            .map_err(Error::Publish)
+    }
+}
+
+pub(crate) fn relocate<D: WritableBlockDevice>(
+    device: &mut D,
+    request: Request<'_>,
+    pinned: &[Extent],
+    scratch: Scratch<'_>,
+    extra: &mut [u8],
+    inventory_budget: u32,
+    guard: impl FnOnce() -> Result<(), Error<D::Error>>,
+) -> Result<Outcome, Error<D::Error>> {
+    let plan = prepare(device, request, pinned, scratch, extra, inventory_budget)?;
+    guard()?;
+    plan.publish(device)
+}
