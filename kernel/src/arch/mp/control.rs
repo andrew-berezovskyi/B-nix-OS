@@ -186,10 +186,10 @@ impl Queue {
     const WAKE_EXPIRED: u64 = 18;
     const WAKE_UNCONFIRMED: u64 = 19;
 
-    fn after_ack(&self, owner: usize, generation: u64, phase: u64) -> bool {
+    fn successor(&self, owner: usize, generation: u64, required: u64, phase: u64) -> bool {
         let Some(previous) = generation
             .checked_sub(1)
-            .and_then(|prior| Self::state(owner, prior, Self::PARK_ACK))
+            .and_then(|prior| Self::state(owner, prior, required))
         else {
             return false;
         };
@@ -236,7 +236,7 @@ impl Queue {
     /// A concurrent BSP offer can only change ACK to READY, so either CAS
     /// seals the exact grant without creating a live listening window.
     pub(super) fn expire_offer(&self, owner: usize, generation: u64) -> bool {
-        self.after_ack(owner, generation, Self::WAKE_EXPIRED)
+        self.successor(owner, generation, Self::PARK_ACK, Self::WAKE_EXPIRED)
             || self.change(owner, generation, Self::WAKE_READY, Self::WAKE_EXPIRED)
     }
 
@@ -260,11 +260,11 @@ impl Queue {
     }
 
     fn offer_wake(&self, owner: usize, generation: u64) -> bool {
-        self.after_ack(owner, generation, Self::WAKE_READY)
+        self.successor(owner, generation, Self::PARK_ACK, Self::WAKE_READY)
     }
 
     pub(super) fn skip_wake(&self, owner: usize, generation: u64) -> bool {
-        self.after_ack(owner, generation, Self::WAKE_SKIPPED)
+        self.successor(owner, generation, Self::PARK_ACK, Self::WAKE_SKIPPED)
     }
 
     pub(super) fn skipped_wake(&self, owner: usize, generation: u64) -> bool {
@@ -306,8 +306,103 @@ impl Queue {
         self.change(owner, generation, Self::WAKE_ISSUED, Self::WAKE_DONE)
     }
 
+    #[cfg(test)]
     pub(super) fn wake_done(&self, owner: usize, generation: u64) -> bool {
         self.matches(owner, generation, Self::WAKE_DONE)
+    }
+}
+
+/// A successful directed grant carries one conditional kernel-only successor.
+/// Sender readback and a guarded receiver can finish in either order. Neither
+/// side may retire work alone.
+#[cfg(any(not(feature = "vm-test"), test))]
+impl Queue {
+    const IDLE_PREP: u64 = 20;
+    const IDLE_READY: u64 = 21;
+    const IDLE_SENDING: u64 = 22;
+    const IDLE_SENT: u64 = 23;
+    const IDLE_REPARKED: u64 = 24;
+    const IDLE_JOINED: u64 = 25;
+    const IDLE_EXPIRED: u64 = 26;
+    const IDLE_UNCONFIRMED: u64 = 27;
+
+    /// A single acquire avoids passing over a short-lived predecessor during
+    /// its transition to the next job. Only this one successor carries proof.
+    pub(super) fn observed_wake_done(&self, owner: usize, generation: u64) -> bool {
+        let observed = self.0.load(Ordering::Acquire);
+        if Self::state(owner, generation, Self::WAKE_DONE) == Some(observed) {
+            return true;
+        }
+        let phase = observed & 0xff;
+        (Self::IDLE_PREP..=Self::IDLE_UNCONFIRMED).contains(&phase)
+            && generation
+                .checked_add(1)
+                .and_then(|next| Self::state(owner, next, phase))
+                == Some(observed)
+    }
+
+    pub(super) fn claim_idle(&self, owner: usize, generation: u64) -> bool {
+        self.successor(owner, generation, Self::WAKE_DONE, Self::IDLE_PREP)
+    }
+
+    pub(super) fn arm_idle(&self, owner: usize, generation: u64) -> bool {
+        self.change(owner, generation, Self::IDLE_PREP, Self::IDLE_READY)
+    }
+
+    pub(super) fn idle_ready(&self, owner: usize, generation: u64) -> bool {
+        self.matches(owner, generation, Self::IDLE_READY)
+    }
+
+    pub(super) fn owns_idle(&self, owner: usize, generation: u64) -> bool {
+        self.matches(owner, generation, Self::IDLE_PREP)
+            || self.idle_ready(owner, generation)
+            || self.idle_command_live(owner, generation)
+    }
+
+    pub(super) fn begin_idle_send(&self, owner: usize, generation: u64) -> bool {
+        self.change(owner, generation, Self::IDLE_READY, Self::IDLE_SENDING)
+    }
+
+    /// The IRQ may win the race with the BSP's ICR completion readback.
+    pub(super) fn idle_command_live(&self, owner: usize, generation: u64) -> bool {
+        self.matches(owner, generation, Self::IDLE_SENDING)
+            || self.matches(owner, generation, Self::IDLE_SENT)
+    }
+
+    /// Only the AP after a validated directed frame, EOI and a complete
+    /// IF-masked local restoration can contribute the receiver's half.
+    pub(super) fn idle_reparked(&self, owner: usize, generation: u64) -> bool {
+        self.change(owner, generation, Self::IDLE_SENDING, Self::IDLE_REPARKED)
+            || self.change(owner, generation, Self::IDLE_SENT, Self::IDLE_JOINED)
+    }
+
+    /// Only the BSP after its one physical send and local register readback
+    /// can contribute the sender's half. No CAS reissues a hardware command.
+    pub(super) fn idle_sent(&self, owner: usize, generation: u64) -> bool {
+        self.change(owner, generation, Self::IDLE_SENDING, Self::IDLE_SENT)
+            || self.change(owner, generation, Self::IDLE_REPARKED, Self::IDLE_JOINED)
+    }
+
+    pub(super) fn idle_joined(&self, owner: usize, generation: u64) -> bool {
+        self.matches(owner, generation, Self::IDLE_JOINED)
+    }
+
+    /// The watchdog never stands in for the directed vector. Closing READY
+    /// excludes a sender. After the send claim we cannot prove non-delivery.
+    pub(super) fn expire_idle(&self, owner: usize, generation: u64) -> bool {
+        self.change(owner, generation, Self::IDLE_READY, Self::IDLE_EXPIRED)
+            || self.change(
+                owner,
+                generation,
+                Self::IDLE_SENDING,
+                Self::IDLE_UNCONFIRMED,
+            )
+            || self.change(owner, generation, Self::IDLE_SENT, Self::IDLE_UNCONFIRMED)
+    }
+
+    pub(super) fn idle_failed(&self, owner: usize, generation: u64) -> bool {
+        self.matches(owner, generation, Self::IDLE_EXPIRED)
+            || self.matches(owner, generation, Self::IDLE_UNCONFIRMED)
     }
 }
 
@@ -703,5 +798,130 @@ mod tests {
             assert!(!q.finish_wake(1, 5));
             assert!(!q.wake_done(1, 5));
         }
+    }
+
+    fn after_directed(q: &Queue) {
+        handoff(q, 1);
+        assert!(!q.claim_idle(1, 5));
+        assert!(q.offer_wake(1, 5));
+        assert!(q.claim_wake(1, 5));
+        assert!(q.listen(1, 5));
+        assert!(q.begin_send(1, 5));
+        assert!(q.issued(1, 5));
+        assert!(!q.observed_wake_done(1, 5));
+        assert!(!q.claim_idle(1, 6));
+        assert!(q.finish_wake(1, 5));
+        assert!(q.observed_wake_done(1, 5));
+        for (owner, generation) in [(0, 6), (2, 6), (1, 5), (1, 7), (1, 0), (1, u64::MAX)] {
+            assert!(!q.claim_idle(owner, generation));
+        }
+        assert!(q.claim_idle(1, 6));
+        assert!(q.owns_idle(1, 6));
+        assert!(!q.owns_idle(2, 6));
+        assert!(!q.claim_idle(1, 6));
+        assert!(q.observed_wake_done(1, 5));
+        assert!(!q.observed_wake_done(0, 5));
+        assert!(!q.observed_wake_done(1, 4));
+        assert!(!q.observed_wake_done(1, 6));
+        assert!(!q.begin_idle_send(1, 6));
+        assert!(!q.idle_reparked(1, 6));
+        assert!(!q.idle_sent(1, 6));
+        assert!(q.arm_idle(1, 6));
+        assert!(q.idle_ready(1, 6));
+        assert!(q.observed_wake_done(1, 5));
+        assert!(!q.idle_command_live(1, 6));
+        assert!(!q.idle_sent(1, 6));
+        assert!(!q.idle_reparked(1, 6));
+    }
+
+    #[test]
+    fn completion_needs_two_independent_owners_in_either_order() {
+        for first_sender in [false, true] {
+            let q = Queue::new();
+            after_directed(&q);
+            assert!(!q.begin_idle_send(2, 6));
+            assert!(!q.begin_idle_send(1, 5));
+            assert!(q.begin_idle_send(1, 6));
+            assert!(q.idle_command_live(1, 6));
+            assert!(!q.begin_idle_send(1, 6));
+            assert!(!q.retire(1, 6));
+            assert!(!q.publish(1, 6));
+            assert!(q.observed_wake_done(1, 5));
+            assert!(!q.idle_sent(1, 5));
+            assert!(!q.idle_reparked(2, 6));
+            if first_sender {
+                assert!(q.idle_sent(1, 6));
+                assert!(!q.idle_sent(1, 6));
+                assert!(q.idle_command_live(1, 6));
+            } else {
+                assert!(q.idle_reparked(1, 6));
+                assert!(!q.idle_reparked(1, 6));
+                assert!(!q.idle_command_live(1, 6));
+            }
+            assert!(q.observed_wake_done(1, 5));
+            assert!(!q.idle_joined(1, 6));
+            assert!(!q.idle_failed(1, 6));
+            assert!(!q.idle_joined(2, 6));
+            if first_sender {
+                assert!(q.idle_reparked(1, 6));
+            } else {
+                assert!(q.idle_sent(1, 6));
+            }
+            assert!(q.idle_joined(1, 6));
+            assert!(!q.owns_idle(1, 6));
+            assert!(q.observed_wake_done(1, 5));
+            assert!(!q.expire_idle(1, 6));
+            assert!(!q.claim_idle(1, 7));
+            assert!(!q.publish(1, 7));
+            assert!(!q.idle_sent(1, 6));
+            assert!(!q.idle_reparked(1, 6));
+            assert!(!q.idle_command_live(1, 6));
+        }
+    }
+
+    #[test]
+    fn watchdog_expiry_before_or_after_issue_preserves_only_the_first_receipt() {
+        for phase in [Queue::IDLE_READY, Queue::IDLE_SENDING, Queue::IDLE_SENT] {
+            let q = Queue::new();
+            after_directed(&q);
+            if phase != Queue::IDLE_READY {
+                assert!(q.begin_idle_send(1, 6));
+            }
+            if phase == Queue::IDLE_SENT {
+                assert!(q.idle_sent(1, 6));
+            }
+            assert!(!q.expire_idle(1, 5));
+            assert!(!q.expire_idle(2, 6));
+            assert!(q.expire_idle(1, 6));
+            assert_eq!(
+                q.matches(1, 6, Queue::IDLE_EXPIRED),
+                phase == Queue::IDLE_READY
+            );
+            assert!(q.observed_wake_done(1, 5));
+            assert!(q.idle_failed(1, 6));
+            assert!(!q.owns_idle(1, 6));
+            assert!(!q.expire_idle(1, 6));
+            assert!(!q.begin_idle_send(1, 6));
+            assert!(!q.idle_sent(1, 6));
+            assert!(!q.idle_reparked(1, 6));
+            assert!(!q.idle_joined(1, 6));
+            assert!(!q.idle_command_live(1, 6));
+            assert!(!q.claim_idle(1, 6));
+        }
+    }
+
+    #[test]
+    fn sender_receiver_join_also_holds_under_concurrent_completion() {
+        let q = Queue::new();
+        after_directed(&q);
+        assert!(q.begin_idle_send(1, 6));
+        std::thread::scope(|scope| {
+            let sender = scope.spawn(|| q.idle_sent(1, 6));
+            let receiver = scope.spawn(|| q.idle_reparked(1, 6));
+            assert!(sender.join().unwrap());
+            assert!(receiver.join().unwrap());
+        });
+        assert!(q.idle_joined(1, 6));
+        assert!(q.observed_wake_done(1, 5));
     }
 }

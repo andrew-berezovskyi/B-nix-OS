@@ -1,6 +1,6 @@
-//! Two supervisor one-shots, then one conditional directed wake on its exact owner.
+//! Two supervisor one-shots followed by one directed pair on its exact owner.
 //! Each transition sets a distinct bit. A later arm cannot erase an earlier
-//! receipt even when the BSP samples the slot during the second window.
+//! receipt even when the BSP samples a slot during its successor window.
 
 use core::sync::atomic::{AtomicU16, Ordering};
 
@@ -9,6 +9,7 @@ pub(crate) enum Pulse {
     Boot,
     Rearm,
     Wake,
+    Repeat,
 }
 
 const FIRST_ARM: u16 = 1;
@@ -16,14 +17,31 @@ const NEXT_ARM: u16 = 8;
 const NEXT_ARMED: u16 = NEXT_ARM | (NEXT_ARM - 1);
 const WAKE_ARM: u16 = 64;
 const WAKE_ARMED: u16 = WAKE_ARM | (WAKE_ARM - 1);
+const IDLE_ARM: u16 = 1 << 9;
+const IDLE_ARMED: u16 = IDLE_ARM | (IDLE_ARM - 1);
 const CLOSED: u16 = 1 << 15;
 
 impl Pulse {
+    /// The local timer and the physical message use distinct IDT entries.
+    /// A supervisor expiry can close an arm, never earn a wake receipt.
+    pub(crate) const fn vector(self) -> u8 {
+        match self {
+            Self::Boot | Self::Rearm => 0xf2,
+            Self::Wake => 0xf3,
+            Self::Repeat => 0xf5,
+        }
+    }
+
+    pub(crate) fn accepts(self, gate: u8, authorized: bool) -> bool {
+        gate == self.vector() && authorized
+    }
+
     fn arm_bit(self) -> u16 {
         match self {
             Self::Boot => FIRST_ARM,
             Self::Rearm => NEXT_ARM,
             Self::Wake => WAKE_ARM,
+            Self::Repeat => IDLE_ARM,
         }
     }
 }
@@ -56,6 +74,7 @@ impl Receipt {
             FIRST_ARM => Some(Pulse::Boot),
             NEXT_ARMED => Some(Pulse::Rearm),
             WAKE_ARMED => Some(Pulse::Wake),
+            IDLE_ARMED => Some(Pulse::Repeat),
             _ => None,
         }
     }
@@ -87,7 +106,7 @@ impl Receipt {
 #[cfg(test)]
 mod tests {
     use super::{
-        Pulse::{Boot, Rearm, Wake},
+        Pulse::{Boot, Rearm, Repeat, Wake},
         Receipt,
     };
 
@@ -205,6 +224,43 @@ mod tests {
             assert_eq!(r.counts(Boot), (1, 1));
             assert_eq!(r.counts(Rearm), (1, 1));
             assert_eq!(r.counts(Wake), (usize::from(frame_observed), 0));
+        }
+    }
+
+    #[test]
+    fn a_parked_idle_wake_requires_fresh_delivery_and_its_own_eoi() {
+        for expiry in [false, true] {
+            let r = Receipt::new();
+            for previous in [Boot, Rearm, Wake] {
+                assert!(!r.arm(Repeat));
+                assert!(r.arm(previous));
+                assert!(r.record_delivery(previous));
+                assert!(!r.arm(Repeat));
+                assert!(r.record_eoi(previous));
+            }
+            assert!(r.arm(Repeat));
+            assert_eq!(r.armed(), Some(Repeat));
+            for vector in [0xf2, 0xf3, 0xf4, 0xff] {
+                assert!(!Repeat.accepts(vector, true));
+            }
+            assert!(!Repeat.accepts(0xf5, false));
+            assert!(!r.record_eoi(Repeat));
+            if expiry {
+                r.close();
+                assert!(!r.record_delivery(Repeat));
+                assert_eq!(r.counts(Repeat), (0, 0));
+            } else {
+                assert!(Repeat.accepts(0xf5, true));
+                assert!(r.record_delivery(Repeat));
+                assert!(!r.record_eoi(Wake));
+                assert!(r.record_eoi(Repeat));
+                assert_eq!(r.counts(Repeat), (1, 1));
+            }
+            assert_eq!(r.armed(), None);
+            assert_eq!(r.counts(Wake), (1, 1));
+            assert!(!r.record_delivery(Repeat));
+            assert!(!r.record_eoi(Repeat));
+            assert!(!r.arm(Repeat));
         }
     }
 }
