@@ -1862,3 +1862,5 @@ fn fixed_range_failure_reports_only_touched_sector_progress() {
         assert_eq!(&output[..], &old_bytes());
     }
 }
+
+mod reopen_budget;

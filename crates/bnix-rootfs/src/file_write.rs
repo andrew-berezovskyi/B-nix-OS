@@ -1005,6 +1005,7 @@ fn prepare<'a, D: BlockDevice>(
     }
     let legacy_leaf = single_block(root.directory_extents());
     let legacy_index = single_block(root.index_extents());
+    let old_index_runs = root.index_extents().len();
     if target.authorized.is_none() {
         let leaf = legacy_leaf.ok_or(Error::Layout)?;
         read_sector(device, geometry, leaf, leaf_sector)?;
@@ -1195,11 +1196,30 @@ fn prepare<'a, D: BlockDevice>(
     if old_inode.metadata() != metadata || old_inode.checksum() != old_checksum {
         return Err(Error::Stale);
     }
-    if matches!(mode, WriteMode::FixedRange) {
+    let data_runs = if matches!(mode, WriteMode::FixedRange) {
         // Refuse an unrepresentable extent split before either the source
         // is called or a data sector is submitted.
         plan.encode_inode(Some(&old_inode), &mut stage[width..])
             .map_err(Error::Inode)?;
+        Inode::parse(geometry, placement.inode_lba, &stage[width..])
+            .map_err(Error::Inode)?
+            .extents()
+            .len()
+    } else {
+        // A nonempty whole-file rewrite always reserves one contiguous run.
+        1
+    };
+
+    // Reopening scans the new tree with the selected checkpoint as peer.
+    // Relocating a single index page can fragment a run without adding pages.
+    let new_root = Root::parse(geometry, placement.root_lba, root_sector).map_err(Error::Root)?;
+    let unchanged = current_count - old_index_runs - old_inode.extents().len();
+    let claims = unchanged
+        + new_root.index_extents().len()
+        + data_runs
+        + usize::from(checkpoint.root_lba == previous.root_lba);
+    if claims > planner.current_claims.len() {
+        return Err(Error::Inventory(inventory::Error::Budget));
     }
 
     Ok(Preparation::Ready(Prepared {
