@@ -15,6 +15,7 @@ pub(super) use receipt::Pulse;
 use receipt::Receipt;
 
 pub(super) const VECTOR: u8 = 0xf2;
+pub(super) const WAKE_VECTOR: u8 = 0xf3;
 pub(super) const SPURIOUS: u8 = 0xff;
 const MASKED: u32 = 1 << 16;
 const SOFTWARE_ENABLE: u32 = 1 << 8;
@@ -37,6 +38,14 @@ impl Pulse {
         match self {
             Self::Boot => mp::TIMER_CONTROL,
             Self::Rearm => mp::PARKED_HANDOFF,
+            Self::Wake => mp::DIRECTED_WAKE,
+        }
+    }
+
+    fn vector(self) -> u8 {
+        match self {
+            Self::Boot | Self::Rearm => VECTOR,
+            Self::Wake => WAKE_VECTOR,
         }
     }
 }
@@ -78,6 +87,9 @@ pub(super) fn counts(slot: usize, pulse: Pulse) -> (usize, usize) {
     SLOTS[slot].receipt.counts(pulse)
 }
 
+mod directed;
+pub(super) use directed::send;
+
 /// A private local register accessor. Creation requires the CPU-local root,
 /// registry identity, current physical base/PAT, and published observation.
 struct Controller;
@@ -111,7 +123,7 @@ impl Controller {
 
     fn write(&self, register: usize, value: u32) {
         debug_assert!(register < 4096 && register.is_multiple_of(16));
-        // SAFETY: As for read. The sole AP owner accesses only local registers.
+        // SAFETY: As for read. Only the owning CPU accesses its private registers.
         unsafe {
             write_volatile(
                 with_exposed_provenance_mut(local_apic::VIRTUAL_PAGE as usize + register),
@@ -128,10 +140,10 @@ impl Controller {
         (0..8).all(|bank| self.read(ISR + bank * 16) == 0)
     }
 
-    fn only_timer_in_service(&self) -> bool {
-        let bank = usize::from(VECTOR) / 32;
-        let bit = 1_u32 << (VECTOR % 32);
-        (0..8).all(|index| self.read(ISR + index * 16) == if index == bank { bit } else { 0 })
+    fn only_vector(&self, registers: usize, vector: u8) -> bool {
+        let bank = usize::from(vector) / 32;
+        let bit = 1_u32 << (vector % 32);
+        (0..8).all(|index| self.read(registers + index * 16) == if index == bank { bit } else { 0 })
     }
 
     fn mask_timer(&self) -> bool {
@@ -142,8 +154,8 @@ impl Controller {
             && self.read(CURRENT) == 0
     }
 
-    fn acknowledge_timer(&self) -> bool {
-        if !self.only_timer_in_service() {
+    fn acknowledge(&self, vector: u8) -> bool {
+        if !self.only_vector(ISR, vector) {
             return false;
         }
         self.write(EOI, 0);
@@ -234,8 +246,9 @@ pub(super) fn run(
         return false;
     };
     let owner = &SLOTS[slot];
-    if pulse == Pulse::Rearm
+    if pulse != Pulse::Boot
         && (owner.receipt.counts(Pulse::Boot) != (1, 1)
+            || (pulse == Pulse::Wake && owner.receipt.counts(Pulse::Rearm) != (1, 1))
             || owner.lapic.load(Ordering::Relaxed) != id
             || owner.root.load(Ordering::Relaxed) != root
             || owner.stack_top.load(Ordering::Relaxed) != stack_top
@@ -286,10 +299,29 @@ pub(super) fn run(
         }
         return false;
     }
-    device.write(TIMER, u32::from(VECTOR));
-    device.write(INITIAL, 250_000);
-    let armed = device.read(TIMER) & (MASKED | 0xff | 3 << 17) == u32::from(VECTOR)
-        && device.read(INITIAL) == 250_000;
+    let armed = if pulse == Pulse::Wake {
+        // IF stays clear until the BSP confirms its one physical send and
+        // only that vector is pending. The timer remains stopped and masked.
+        device.mask_timer()
+            && saved.all_masked(&device)
+            && device.no_pending()
+            && device.no_in_service()
+            && mp::wait_for_directed_send(slot, id)
+            && (0..POLLS).any(|_| {
+                let pending = device.only_vector(IRR, WAKE_VECTOR);
+                if !pending {
+                    core::hint::spin_loop();
+                }
+                pending
+            })
+            && device.no_in_service()
+            && saved.all_masked(&device)
+    } else {
+        device.write(TIMER, u32::from(VECTOR));
+        device.write(INITIAL, 250_000);
+        device.read(TIMER) & (MASKED | 0xff | 3 << 17) == u32::from(VECTOR)
+            && device.read(INITIAL) == 250_000
+    };
     let arrived = armed
         && (0..POLLS).any(|_| {
             // SAFETY: The immutable private AP IDT is loaded, all other local
@@ -353,6 +385,7 @@ extern "C" fn bnix_ap_boot_timer_irq(frame: *const HardwareFrame) {
         && end.is_some_and(|end| end <= top)
         && frame.is_aligned();
     let context_valid = on_stack
+        && (pulse != Pulse::Wake || mp::directed_send_observed(slot))
         && owner.root.load(Ordering::Relaxed) == paging::root()
         && mp::normal_timer_stack_valid(slot, id, top, bytes)
         && paging::interrupts_disabled();
@@ -374,9 +407,9 @@ extern "C" fn bnix_ap_boot_timer_irq(frame: *const HardwareFrame) {
     };
     let masked = device.mask_timer();
     let delivered = frame_valid && masked && owner.receipt.record_delivery(pulse);
-    // Write EOI only for the sole in-service timer, and publish its distinct
-    // receipt only after the hardware confirms that the ISR is empty.
-    let acknowledged = device.acknowledge_timer();
+    // The two immutable CPL0 gates share the same bounded resume stub.
+    // Require the exact armed vector alone in ISR before writing its EOI.
+    let acknowledged = device.acknowledge(pulse.vector());
     if !delivered || !acknowledged || !owner.receipt.record_eoi(pulse) {
         super::halt();
     }
