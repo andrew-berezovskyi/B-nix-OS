@@ -76,7 +76,6 @@ enum State {
         parent: ThreadId,
         parent_generation: u64,
     },
-    #[cfg(any(not(feature = "vm-test"), test))]
     Waking {
         cpu: Cpu,
         generation: u64,
@@ -142,7 +141,6 @@ pub(crate) struct Wake {
 }
 
 impl Wake {
-    #[cfg(any(not(feature = "vm-test"), test))]
     pub(crate) fn destination(&self) -> Cpu {
         self.cpu
     }
@@ -154,7 +152,6 @@ impl Wake {
 
 /// Exact reserved wake publication. The suspended continuation remains
 /// undispatched while the condition owner completes its operation.
-#[cfg(any(not(feature = "vm-test"), test))]
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct WakeClaim {
@@ -388,10 +385,17 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
 
     fn runnable_load(&self, cpu: Cpu) -> usize {
         let active = self.has_active(cpu);
-        #[cfg(any(not(feature = "vm-test"), test))]
-        let pending = self.entries.iter().flatten().filter(|entry| matches!(entry.state, State::PendingChild { cpu: owner, .. } | State::Waking { cpu: owner, .. } if owner == cpu)).count();
-        #[cfg(all(feature = "vm-test", not(test)))]
-        let pending = 0;
+        let pending = self
+            .entries
+            .iter()
+            .flatten()
+            .filter(|entry| match entry.state {
+                #[cfg(any(not(feature = "vm-test"), test))]
+                State::PendingChild { cpu: owner, .. } => owner == cpu,
+                State::Waking { cpu: owner, .. } => owner == cpu,
+                _ => false,
+            })
+            .count();
         self.ready[cpu].len + self.reservations[cpu] + usize::from(active) + pending
     }
 
@@ -619,7 +623,6 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
 
     /// Reserve a blocked task's exact ready slot and future stamp before a
     /// condition owner begins an operation that cannot hold the queue lock.
-    #[cfg(any(not(feature = "vm-test"), test))]
     pub(crate) fn reserve_wake(&mut self, cpu: Cpu, grant: &Wake) -> Result<WakeClaim, Error> {
         self.validate_wake(cpu, grant)?;
         let index = self.blocked_index(cpu, grant)?;
@@ -633,7 +636,6 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         Ok(WakeClaim { wake: *grant })
     }
 
-    #[cfg(any(not(feature = "vm-test"), test))]
     fn waking_index(&self, cpu: Cpu, claim: &WakeClaim) -> Result<usize, Error> {
         self.require_cpu(cpu)?;
         if claim.wake.cpu != cpu {
@@ -670,7 +672,6 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
 
     /// Publish the exact reserved continuation only after the condition owner
     /// has installed its result. Consume the capacity originally reserved.
-    #[cfg(any(not(feature = "vm-test"), test))]
     pub(crate) fn commit_wake(&mut self, cpu: Cpu, claim: WakeClaim) -> Result<(), Error> {
         let index = self.waking_index(cpu, &claim)?;
         self.require_stamps(0)?;
@@ -915,21 +916,21 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
     /// Reserve capacity, not actual order stamps, for pending publications.
     /// Other publishers can advance FIFO order only with unreserved capacity.
     fn require_stamps(&self, count: u64) -> Result<(), Error> {
-        #[cfg(any(not(feature = "vm-test"), test))]
         let reserved = self
             .entries
             .iter()
             .flatten()
             .try_fold(0u64, |total, entry| {
                 let count = match entry.state {
+                    #[cfg(any(not(feature = "vm-test"), test))]
                     State::PendingChild { .. } => 2,
-                    State::Returning { .. } | State::Waking { .. } => 1,
+                    #[cfg(any(not(feature = "vm-test"), test))]
+                    State::Returning { .. } => 1,
+                    State::Waking { .. } => 1,
                     _ => 0,
                 };
                 total.checked_add(count).ok_or(Error::GenerationExhausted)
             })?;
-        #[cfg(all(feature = "vm-test", not(test)))]
-        let reserved = 0;
         self.generation
             .checked_add(reserved)
             .and_then(|available| available.checked_add(count))

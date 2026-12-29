@@ -315,27 +315,20 @@ impl<const N: usize> Processes<'_, N> {
             };
             let grant = *grant;
             assert_eq!(grant.thread(), mailbox.slot.receiver);
-            #[cfg(feature = "vm-test")]
-            self.validate_wake(&grant);
             // Reserve before consuming the condition. A failed reservation
             // leaves the mailbox intact for the scheduler's shutdown path.
-            #[cfg(not(feature = "vm-test"))]
             let claim = {
+                #[cfg(not(feature = "vm-test"))]
                 self.verify_ipc_destination(grant.thread(), _target.root);
                 self.owners
                     .reserve_wake(grant.destination(), &grant)
                     .map_err(|_| Error::Control("cannot reserve IPC closure wake"))?
             };
             self.mailbox = None;
-            #[cfg(feature = "vm-test")]
-            self.reply_wake(&grant, IPC_BROKEN);
-            #[cfg(not(feature = "vm-test"))]
-            {
-                self.set_parked_result(grant.thread(), IPC_BROKEN);
-                self.owners
-                    .commit_wake(grant.destination(), claim)
-                    .expect("publish reserved IPC closure result");
-            }
+            self.set_parked_result(grant.thread(), IPC_BROKEN);
+            self.owners
+                .commit_wake(grant.destination(), claim)
+                .expect("publish reserved IPC closure result");
         }
         Ok(())
     }
