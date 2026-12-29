@@ -30,6 +30,10 @@ const UNSUPPORTED: i64 = -95;
 const FIXED_RANGE_REPORT: &str = "docs/notes/report";
 const FIXED_RANGE_OFFSET: u64 = 75;
 const FIXED_RANGE_PATCH: &[u8] = b"RANGE";
+// Both fixed-range fixtures admit one shallow BNIXIDX0 page. Its 32-byte
+// header and 4-byte checksum leave room for 29 complete 16-byte records
+// at this transport's sector width, matching the native inventory bound.
+const SHALLOW_NODES: usize = (SECTOR - 32 - 4) / 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteMode {
@@ -75,7 +79,7 @@ impl FilesystemBuffers {
         let (nodes, jobs, claims) = if loaned {
             (0, 0, 0)
         } else if native {
-            (29, 29, 845)
+            (SHALLOW_NODES, SHALLOW_NODES, 845)
         } else {
             (2, 1, 12)
         };
@@ -172,22 +176,22 @@ impl FilesystemBuffers {
     }
 }
 
-struct LookupBuffers {
+struct LookupBuffers<I> {
     root: [u8; SECTOR],
     sector: [u8; SECTOR],
     inode: [u8; SECTOR],
     extents: [Extent; 8],
-    index: [Option<inode_index::Entry>; 64],
+    index: I,
 }
 
-impl LookupBuffers {
-    fn new() -> Self {
+impl<I: AsMut<[Option<inode_index::Entry>]>> LookupBuffers<I> {
+    fn new(index: I) -> Self {
         Self {
             root: [0; SECTOR],
             sector: [0; SECTOR],
             inode: [0; SECTOR],
             extents: [EMPTY; 8],
-            index: [None; 64],
+            index,
         }
     }
     fn scratch(&mut self) -> LookupScratch<'_> {
@@ -195,7 +199,7 @@ impl LookupBuffers {
             root: &mut self.root,
             path: PathScratch {
                 extents: &mut self.extents,
-                index: &mut self.index,
+                index: self.index.as_mut(),
                 sector: &mut self.sector,
                 inode: &mut self.inode,
             },
@@ -204,15 +208,17 @@ impl LookupBuffers {
     }
 }
 
-struct Backend<'device, D: PlannerWorkspace> {
+struct Backend<'device, D: PlannerWorkspace, I> {
     volume: WritableMount<'device, D, CAPACITY, CAPACITY>,
-    lookup: LookupBuffers,
+    lookup: LookupBuffers<I>,
     buffers: FilesystemBuffers,
     payload: Vec<u8>,
     mode: WriteMode,
 }
 
-impl<D: PlannerWorkspace> MountBackend for Backend<'_, D> {
+impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
+    for Backend<'_, D, I>
+{
     fn finish_release(&mut self) -> Result<ReleaseEvidence, ReleaseError> {
         self.volume.finish_release()
     }
@@ -584,19 +590,28 @@ pub(crate) fn boot<'kernel, D: PlannerWorkspace>(
     volume_id: [u8; 16],
     mode: WriteMode,
 ) -> Result<(), elf::LoadError> {
-    let mut backend = prepare_backend(device, volume_id, mode)?;
-    boot_backend(tables, frames, executable, archive, &mut backend[0], true)
+    if mode == WriteMode::NestedFixedRange {
+        let mut backend = prepare_backend(device, volume_id, mode, || {
+            filled_buffer(SHALLOW_NODES, None)
+        })?;
+        boot_backend(tables, frames, executable, archive, &mut backend[0], true)
+    } else {
+        // Preserve the inline legacy index and its existing allocation policy.
+        let mut backend = prepare_backend(device, volume_id, mode, || Ok([None; 64]))?;
+        boot_backend(tables, frames, executable, archive, &mut backend[0], true)
+    }
 }
 
 // Construct the large fixed descriptor table outside the native scheduling
 // call stack, using a fallible heap allocation. The BSP's guarded stack is
 // limited to 64 KiB and child ELF loading has its own substantial frame.
 #[inline(never)]
-fn prepare_backend<'device, D: PlannerWorkspace>(
+fn prepare_backend<'device, D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>>(
     device: &'device mut D,
     volume_id: [u8; 16],
     mode: WriteMode,
-) -> Result<Vec<Backend<'device, D>>, elf::LoadError> {
+    allocate_index: impl FnOnce() -> Result<I, Error>,
+) -> Result<Vec<Backend<'device, D, I>>, elf::LoadError> {
     let native = mode != WriteMode::Scoped;
     let loaned = mode == WriteMode::NestedFixedRange;
     let mut buffers = FilesystemBuffers::new(native, loaned)?;
@@ -605,6 +620,7 @@ fn prepare_backend<'device, D: PlannerWorkspace>(
     } else {
         filled_buffer(PAYLOAD_LIMIT, 0)?
     };
+    let index = allocate_index()?;
     let mut backend = Vec::new();
     backend
         .try_reserve_exact(1)
@@ -624,7 +640,7 @@ fn prepare_backend<'device, D: PlannerWorkspace>(
     .map_err(|_| Error::Control("writable RootFS mount validation failed"))?;
     backend.push(Backend {
         volume,
-        lookup: LookupBuffers::new(),
+        lookup: LookupBuffers::new(index),
         buffers,
         payload,
         mode,
