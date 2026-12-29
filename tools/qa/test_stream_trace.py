@@ -47,6 +47,123 @@ def order(trace, serial=CLOCK + ERROR):
         return requests["uart_deadline"]
 
 
+class NativeMulti(unittest.TestCase):
+    # The sector sequence is fixed independently of the code under test.
+    WRITES = (80, 78, 79, 81, 64, 66, 67, 68, 69, 65, 72, 70, 71, 73, 64,
+              79, 80, 81, 82, 83, 65, 68, 69, 64, 86, 84, 85, 87, 65,
+              88, 89, 90, 64, 66, 67, 68, 65)
+    CUTS = (4, 5, 9, 10, 14, 15, 20, 21, 23, 24, 28, 29, 32, 33, 36, 37)
+    FAILURE = ("BNIX_STORAGE_NATIVE_FLUSH_FAILURE phase=checkpoint completed_writes=33 "
+               "completed_flushes=13 completed_commits=6 error=Timeout\n")
+    CLOCK = CLOCK.replace("144", "46")
+
+    def prefix(self, count):
+        return "".join(request(lba) + (request() if i in self.CUTS else "")
+                       for i, lba in enumerate(self.WRITES[:count], 1))
+
+    def analyze(self, text, serial=None):
+        guest = evidence.guest(self.CLOCK + self.FAILURE if serial is None else serial,
+                               "FAIL native-multi-max host stopped the guest 2.70s",
+                               "commit", "native-multi")
+        return evidence.trace_requests(io.BytesIO(text.encode()), "commit", guest, "native-multi")
+
+    def test_full_shape_and_all_sixteen_distinct_failures(self):
+        complete = self.analyze(self.prefix(37), "")
+        self.assertEqual(complete["shape"], "sixteen-status-only-publications")
+        self.assertEqual(complete["ring_published_writes"], 37)
+        for i, writes in enumerate(self.CUTS):
+            phase = "checkpoint" if i % 2 else "root"
+            message = (f"BNIX_STORAGE_NATIVE_FLUSH_FAILURE phase={phase} completed_writes={writes} "
+                       f"completed_flushes={i} completed_commits={i // 2} error=Timeout\n")
+            clock = self.CLOCK.replace("46", str(writes + i))
+            guest = evidence.guest(clock + message, "", "commit", "native-multi")
+            with self.subTest(barrier=i + 1):
+                self.assertEqual(guest["native_barrier"]["attempted_generation"], 13 + i // 2)
+                self.assertEqual(guest["native_barrier"]["ordinal"], i + 1)
+                result = self.analyze(self.prefix(writes), clock + message)
+                self.assertEqual(result["native_candidate"]["after_writes"], writes)
+                self.assertEqual(result["uart_deadline"]["ordering"], "indeterminate")
+
+    def test_unlink_checkpoint_requires_matching_uart_order_and_used_cursor(self):
+        prefix = self.prefix(33).removesuffix(request())
+        candidate = request().split(COMPLETE)[1]
+        log = prefix + NOTIFY + SUBMIT + uart(self.CLOCK) + COMPLETE + candidate
+        result = self.analyze(log)
+        self.assertEqual(result["native_candidate"]["used_before"], 46)
+        self.assertEqual(result["uart_deadline"]["ordering"], "event-logged-after-report-start")
+        self.assertIn("virtqueue_flush", result["uart_deadline"]["later_events"])
+        for text in (prefix, log + uart(self.CLOCK), log + "x",
+                     self.prefix(33) + uart(self.CLOCK), log.replace("sector 89 ", "sector 88 "),
+                     log + request(66), log + request(74, "read"), log.replace("status 0", "status 1")):
+            with self.subTest(length=len(text)):
+                self.assertEqual(self.analyze(text)["uart_deadline"]["ordering"], "indeterminate")
+        wrong = self.analyze(log, self.CLOCK.replace("46", "47") + self.FAILURE)
+        self.assertIsNone(wrong["native_candidate"])
+        self.assertIn("guest_cursor_mismatch", wrong["issues"])
+        self.assertEqual(wrong["uart_deadline"]["ordering"], "indeterminate")
+
+    def test_missing_prior_barrier_and_wrong_phase_are_not_reassigned(self):
+        self.assertEqual(self.analyze(self.prefix(37), self.CLOCK + self.FAILURE)["shape"],
+                         "inconsistent")
+        missing = self.prefix(33).replace(request(), "", 1)
+        self.assertIn("missing_prior_barrier", self.analyze(missing)["issues"])
+        for error in (self.FAILURE.replace("checkpoint", "root"),
+                      self.FAILURE.replace("commits=6", "commits=7"),
+                      self.FAILURE.replace("flushes=13", "flushes=12"),
+                      self.FAILURE.replace("writes=33", "writes=34"),
+                      self.FAILURE * 2, self.FAILURE + "BNIX_BOOT_OK\n"):
+            result = evidence.guest(self.CLOCK + error, "", "commit", "native-multi")
+            self.assertEqual(result["classification"], "inconsistent-guest-evidence")
+            self.assertNotIn("native_barrier", result)
+        reopen = evidence.guest(self.CLOCK + self.FAILURE, "", "reopen", "native-multi")
+        self.assertEqual(reopen["classification"], "inconsistent-guest-evidence")
+
+    def test_native_reopen_is_read_only_and_has_its_own_marker(self):
+        marker = "BNIX_STORAGE_SERVICE outcome=native-reopened bdf=01:00.0"
+        self.assertEqual(evidence.guest(marker, "", "reopen", "native-multi")["classification"],
+                         "guest-marker-observed")
+        self.assertEqual(evidence.guest(marker, "", "commit", "native-multi")["classification"],
+                         "unclassified")
+        for trace, verdict in [(request(64, "read"), "read-only-observed"),
+                               (request(), "inconsistent"), (request(80), "inconsistent")]:
+            result = evidence.trace_requests(io.BytesIO(trace.encode()), "reopen", None, "native-multi")
+            self.assertEqual(result["shape"], verdict)
+
+    def test_missing_trace_or_raw_is_unknown_without_overriding_the_runner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serial = Path(tmp) / "serial.log"
+            serial.write_text(self.CLOCK + self.FAILURE)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = evidence.main(["--fixture", "native-multi", "--serial", str(serial)])
+            self.assertEqual(code, 0)
+            item = json.loads(output.getvalue())
+            self.assertTrue(item["diagnostic_only"])
+            self.assertIsNone(item["trace"])
+            self.assertIsNone(item["media"])
+            self.assertEqual(item["guest"]["native_barrier"]["operation"], "unlink-trash")
+        fixture = "".join(request(i) for i in (78, 79, 80)) + request() + request(64)
+        self.assertIsNotNone(self.analyze(fixture, "")["first_write_mismatch"])
+        self.assertIsNotNone(evidence.trace_requests(io.BytesIO((fixture + request(64)).encode()),
+                                                    "commit", None, "unlink")["first_write_mismatch"])
+
+    def test_raw_fields_qualify_only_with_exact_digest(self):
+        image = bytearray(evidence.UNLINK_SIZE)
+        for slot in (64, 65):
+            base = slot * 512
+            image[base:base + 8] = b"BNIXROOT"
+            image[base + 40:base + 56] = bytes.fromhex("03003ab4696e00408000000000000001")
+        self.assertIsNone(evidence.media(io.BytesIO(image), "native-multi")["whole_fixture_generation"])
+        with patch.object(evidence, "NATIVE_DIGESTS", (hashlib.sha256(image).hexdigest(),)):
+            self.assertEqual(evidence.media(io.BytesIO(image), "native-multi")["whole_fixture_generation"], 12)
+            image[-1] ^= 1
+            self.assertIsNone(evidence.media(io.BytesIO(image), "native-multi")["whole_fixture_generation"])
+        with self.assertRaises(ValueError):
+            evidence.media(io.BytesIO(image), "unlink")
+        with self.assertRaises(ValueError):
+            evidence.media(io.BytesIO(image[:-1]), "native-multi")
+
+
 class UnlinkDirectory(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
