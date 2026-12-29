@@ -596,19 +596,19 @@ fn mounted_regular_file_32_mib_and_1_015_entry_namespace_survive_actual_reopen()
             owner.remove(id(3)).unwrap();
             assert_eq!(owner.ownership(), baseline);
             owner.register(id(3), OTHER).unwrap();
-            assert_eq!(
+            assert!(matches!(
                 owner.register(id(3), OWNER),
                 Err(MountError::DuplicateProcess)
-            );
-            assert_eq!(
+            ));
+            assert!(matches!(
                 owner.seek(id(3), retired, FileSeek::Absolute(1), lookup.writable()),
                 Err(MountError::InvalidDescriptor)
-            );
+            ));
             for (process, access) in [(3, Access::ReadOnly), (2, Access::ReadWrite)] {
-                assert_eq!(
+                assert!(matches!(
                     owner.open(id(process), "report", access, lookup.writable()),
                     Err(MountError::Lookup(volume_read::Error::Denied))
-                );
+                ));
             }
             owner.remove(id(3)).unwrap();
             assert_eq!(owner.ownership(), baseline);
