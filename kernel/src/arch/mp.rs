@@ -802,6 +802,13 @@ fn wake_after_handoff(boot: &Boot, slot: usize) -> Result<(), &'static str> {
     // UART output must not consume the receiver's local deadline. Even a
     // failed successor leaves the exact earlier generation independently true.
     let successor = repeat_after_wake(boot, slot);
+    if successor.is_err() {
+        // A negative sample cannot exclude a later IRQ on the receiver.
+        let observed = usize::from(local_apic_timer::watchdog_acknowledged(slot));
+        super::serial::line(format_args!(
+            "BNIX_AP_REPEAT_WAKE_FAILURE generation=6 target_slot={slot} watchdog_eoi_observed={observed}"
+        ));
+    }
     let cpus = boot.cpus().len();
     let aps = cpus - 1;
     let id = boot.cpus()[slot];

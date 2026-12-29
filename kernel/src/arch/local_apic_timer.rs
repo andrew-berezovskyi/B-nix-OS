@@ -105,6 +105,10 @@ pub(super) fn counts(slot: usize, pulse: Pulse) -> (usize, usize) {
     SLOTS[slot].receipt.counts(pulse)
 }
 
+pub(super) fn watchdog_acknowledged(slot: usize) -> bool {
+    SLOTS[slot].receipt.watchdog_acknowledged()
+}
+
 mod directed;
 pub(super) use directed::send;
 
@@ -459,10 +463,10 @@ extern "C" fn bnix_ap_boot_timer_irq(frame: *const HardwareFrame, gate: u8) {
             || device.read(CURRENT) != 0
             || !device.mask_timer()
             || !device.acknowledge(WATCHDOG_VECTOR)
+            || !owner.receipt.record_watchdog()
         {
             super::halt();
         }
-        owner.receipt.close();
         return;
     }
     let authorized = match pulse {

@@ -19,6 +19,7 @@ const WAKE_ARM: u16 = 64;
 const WAKE_ARMED: u16 = WAKE_ARM | (WAKE_ARM - 1);
 const IDLE_ARM: u16 = 1 << 9;
 const IDLE_ARMED: u16 = IDLE_ARM | (IDLE_ARM - 1);
+const WATCHDOG_ACK: u16 = 1 << 12;
 const CLOSED: u16 = 1 << 15;
 
 impl Pulse {
@@ -98,6 +99,23 @@ impl Receipt {
         )
     }
 
+    /// Only the validated fallback interrupt may publish this after EOI.
+    /// Compete with the repeat delivery without setting either wake bit.
+    pub(crate) fn record_watchdog(&self) -> bool {
+        self.0
+            .compare_exchange(
+                IDLE_ARMED,
+                IDLE_ARMED | WATCHDOG_ACK | CLOSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn watchdog_acknowledged(&self) -> bool {
+        self.0.load(Ordering::Acquire) & WATCHDOG_ACK != 0
+    }
+
     pub(crate) fn close(&self) {
         self.0.fetch_or(CLOSED, Ordering::Release);
     }
@@ -109,6 +127,39 @@ mod tests {
         Pulse::{Boot, Rearm, Repeat, Wake},
         Receipt,
     };
+
+    #[test]
+    fn watchdog_cannot_claim_a_closed_or_delivered_arm() {
+        for outcome in 0..3 {
+            let r = Receipt::new();
+            for pulse in [Boot, Rearm, Wake] {
+                assert!(!r.record_watchdog());
+                assert!(r.arm(pulse));
+                assert!(!r.record_watchdog());
+                assert!(r.record_delivery(pulse));
+                assert!(r.record_eoi(pulse));
+            }
+            assert!(!r.record_watchdog());
+            assert!(r.arm(Repeat));
+            match outcome {
+                0 => r.close(),
+                1 => assert!(r.record_watchdog()),
+                _ => {
+                    assert!(r.record_delivery(Repeat));
+                    assert!(!r.record_watchdog());
+                    assert!(r.record_eoi(Repeat));
+                }
+            }
+            assert!(!r.record_watchdog());
+            assert!(!r.record_delivery(Repeat));
+            assert_eq!(r.armed(), None);
+            r.close();
+            assert_eq!(r.watchdog_acknowledged(), outcome == 1);
+            assert_eq!(r.counts(Wake), (1, 1));
+            let count = usize::from(outcome == 2);
+            assert_eq!(r.counts(Repeat), (count, count));
+        }
+    }
 
     #[test]
     fn rearm_requires_the_first_irq_and_its_exact_eoi() {
