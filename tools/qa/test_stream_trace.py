@@ -528,6 +528,29 @@ class StreamTrace(unittest.TestCase):
         self.assertNotIn("thread_pool_submit", result["later_events"])
         self.assertIn("virtqueue_flush", result["later_events"])
 
+    def test_timestamped_status_request_keeps_raw_hash_and_distinct_host_intervals(self):
+        def stamped(times):
+            return "".join(f"{10 + i}@{t // 1000000}.{t % 1000000:06d}:{line}"
+                           for i, (t, line) in enumerate(zip(
+                               times, request().splitlines(keepends=True), strict=True)))
+
+        times = [999998, 999999, 1250001, 1250003, 1250004, 1250010]
+        trace = stamped(times)
+        with patch.object(evidence, "ROOT_WRITES", 0):
+            result = parse(trace)
+            self.assertEqual(result["sha256"], hashlib.sha256(trace.encode()).hexdigest())
+            self.assertEqual(result["issues"], {})
+            self.assertEqual(result["untyped_status_only"][0]["host_elapsed_us"], {
+                "notify_to_ring": 250012, "pool_submit_to_callback": 250002,
+                "callback_to_ring": 9})
+            for bad in (trace.replace("11@0.999999:", ""),
+                        trace.replace("12@1.250001:", "12@0.999997:"),
+                        trace.replace("10@0.999998:", "10@0.99999:"),
+                        trace[:-2], trace + COMPLETE, request()):
+                with self.subTest(trace=bad):
+                    for item in parse(bad)["untyped_status_only"]:
+                        self.assertNotIn("host_elapsed_us", item)
+
     def test_completion_after_the_full_post_timeout_sample(self):
         sample = "BNIX_VIRTIO_POST_TIMEOUT before_tsc=Some(66) used=Some(144) after_tsc=Some(67)\n"
         prefix = request(evidence.DATA) + NOTIFY + SUBMIT

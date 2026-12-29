@@ -318,6 +318,11 @@ class DeadlineUART:
         return evidence
 
 
+HOST_STAMP = re.compile(r"[0-9]{1,20}@([0-9]{1,20})\.([0-9]{6}):")
+CLOCK_EVENTS = ("virtio_queue_notify", "thread_pool_submit", "thread_pool_complete",
+                "virtio_blk_req_complete", "virtqueue_fill", "virtqueue_flush")
+
+
 def trace_requests(lines, phase, observation=None, fixture="streaming", step=None):
     """Follow one serial VirtIO request at a time from notification to publication."""
     # Unlink stages leaf, inode index and root at relative LBAs 14..16
@@ -340,13 +345,30 @@ def trace_requests(lines, phase, observation=None, fixture="streaming", step=Non
     tail = []
     digest = hashlib.sha256()
     partial = False
+    timed = True
+    windows = []
+    clock = {}
     for number, data in enumerate(lines, 1):
         digest.update(data)
         if not data.endswith(b"\n"):
             partial = True
             break
         line = data.decode("ascii", errors="replace").strip()
+        stamp = HOST_STAMP.match(line)
+        if stamp:
+            line = line[stamp.end():]
+        else:
+            timed = False
         event = line.partition(" ")[0]
+        if timed and event in CLOCK_EVENTS:
+            if event == "virtio_queue_notify":
+                clock = {}
+            # Retain only the current notification and its possible status
+            # request. Never buffer the entire large write trace.
+            if event == "virtio_queue_notify" or (active and active["op"] == "unknown"):
+                # Multiple pool requests cannot be attributed to one sync.
+                micros = int(stamp[1]) * 1_000_000 + int(stamp[2])
+                clock[event] = None if event in clock else (number, micros)
         if event == "serial_write":
             uart.write(line, number)
             continue
@@ -420,6 +442,7 @@ def trace_requests(lines, phase, observation=None, fixture="streaming", step=Non
                 published_writes += 1
             if active["op"] == "unknown":
                 if len(candidates) <= len(barriers):
+                    windows.append(clock)
                     candidates.append({"after_writes": writes, "line": number,
                                        "used_before": (events["virtqueue_flush"] - 1) & 0xffff,
                                        "events": active["events"],
@@ -497,6 +520,23 @@ def trace_requests(lines, phase, observation=None, fixture="streaming", step=Non
         observations.append({"after_writes": writes, "notification": active["line"],
                              "events": active["events"]})
     invalid = bool(faults or first_mismatch or partial)
+    if timed and not invalid:
+        for item, window in zip(candidates, windows, strict=True):
+            # gettimeofday measures wall time in the QEMU process. A pool
+            # callback includes dispatch latency and is not a sync syscall.
+            rows = item["events"]
+            if not all(window.get(event) for event in CLOCK_EVENTS):
+                continue
+            numbers, times = zip(*(window[event] for event in CLOCK_EVENTS))
+            expected = (item["notification"], *(rows.get(key) for key in CLOCK_EVENTS[1:]))
+            if (numbers == expected and numbers == tuple(sorted(numbers))
+                    and times == tuple(sorted(times))):
+                start, submit, callback, _, _, ring = times
+                item["host_elapsed_us"] = {
+                    "notify_to_ring": ring - start,
+                    "pool_submit_to_callback": callback - submit,
+                    "callback_to_ring": ring - callback,
+                }
     result = {"uart_deadline": uart.correlate(observations, observation, invalid, root_writes),
               "shape": state, "pending_pool": len(pool), "tail": tail,
               "sha256": digest.hexdigest(), "events": dict(events),
