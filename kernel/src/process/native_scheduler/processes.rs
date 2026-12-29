@@ -1143,7 +1143,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let mut sleep_idle_ticks = 0;
         let mut trace_yield_successor = false;
         let outcome = 'schedule: loop {
-            let (run, index, can_read) = {
+            let (queue, generation);
+            let (lease, ready_owner, ticket, receiver) = {
                 let Self {
                     owners,
                     waiting,
@@ -1151,6 +1152,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     archive_files: files,
                     live,
                     root_ledger,
+                    completions,
                     ..
                 } = &mut owner[0];
                 let owners = &*owners;
@@ -1219,23 +1221,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 let index = files
                     .index_of(id)
                     .expect("ready process owns an archive row");
-                (run, index, console.may_read(id))
-            };
-
-            // End the table-wide borrow before entry. Only the selected
-            // task and registry are in the execution lease. The disjoint
-            // shared queue handle is used only after the slice returns.
-            let physical = run.slot().index();
-            let queue = run.queue();
-            let generation = run.generation();
-            let (lease, ready_owner, ticket, receiver) = {
-                let Self {
-                    live,
-                    root_ledger,
-                    owners,
-                    completions,
-                    ..
-                } = &mut owner[0];
+                let physical = run.slot().index();
+                queue = run.queue();
+                generation = run.generation();
                 // Reserve capacity before entry. No inbox guard crosses a
                 // root change, queue operation or call into the guest.
                 let (ticket, receiver) = completions
@@ -1246,10 +1234,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     index,
                     &mut live[index],
                     root_ledger,
-                    can_read,
+                    console.may_read(id),
                     external.is_some(),
                 );
-                (lease, &*owners, ticket, receiver)
+                // End all service borrows before entry, including when the
+                // just-awakened console reader is selected on this turn.
+                (lease, owners, ticket, receiver)
             };
             let completion = lease.execute(ready_owner);
             assert_eq!(completion.accepted.generation(), generation);
