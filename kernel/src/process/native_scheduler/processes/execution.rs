@@ -4,7 +4,9 @@
 
 use super::{
     Completion, Error, FrameAccess, Live, MappingLoan, Pid, Processes, ReturnedSlice, RootIdentity,
-    RootRegistry, Slice, native_files,
+    RootRegistry, Slice,
+    direct_map::SlicePermit,
+    native_files,
     root_ledger::ExecutionPin,
     runnable_owner::{BoundRun, RunnableOwner},
     service_slots::ServiceSlots,
@@ -151,6 +153,7 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
     pub(super) fn execute(
         mut self,
         owners: &RunnableOwner<N, { super::OWNER_QUEUES }, N>,
+        active: SlicePermit<'_>,
     ) -> Completion {
         let result = self.run_local();
         assert!(paging::interrupts_disabled());
@@ -183,6 +186,9 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
                 },
             )
             .expect("exact native root execution withdrawal");
+        // The kernel root, CPU and interrupt state were restored and
+        // verified before withdrawal. No guest loan survives publication.
+        drop(active);
         Completion {
             accepted,
             receipt,

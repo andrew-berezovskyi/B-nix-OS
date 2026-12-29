@@ -66,6 +66,10 @@ mod completion_inbox;
 #[cfg(not(feature = "vm-test"))]
 mod console;
 #[cfg(not(feature = "vm-test"))]
+mod direct_map;
+#[cfg(not(feature = "vm-test"))]
+static NATIVE_MAPS: direct_map::DirectMap<OWNER_QUEUES> = direct_map::DirectMap::new();
+#[cfg(not(feature = "vm-test"))]
 mod execution;
 mod ipc;
 #[cfg(not(feature = "vm-test"))]
@@ -707,6 +711,13 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             Ok(child) => child,
             Err(error) => return error.result(),
         };
+        // Both preflights are read-only. Refuse before allocating a root,
+        // reserving a live slot or publishing a PID. Keep this admission
+        // through ELF cleanup and every provisional child rollback below.
+        #[cfg(not(feature = "vm-test"))]
+        let Some(_edit) = NATIVE_MAPS.try_spawn() else {
+            return -11; // EAGAIN, like transient child admission refusal
+        };
         let task = match elf::load(tables, frames, image, arguments.as_slice(), &[]) {
             Ok(loaded) => loaded.into_native_task(),
             Err(elf::LoadError::Format(_)) => return -8, // ENOEXEC
@@ -1121,7 +1132,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let mut trace_yield_successor = false;
         let outcome = 'schedule: loop {
             let (queue, generation);
-            let (lease, ready_owner, ticket, receiver) = {
+            let (lease, ready_owner, ticket, receiver, active) = {
                 let Self {
                     owners,
                     waiting,
@@ -1181,6 +1192,13 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     }
                     continue;
                 }
+                // No grant, root pin, inbox row or queue lock exists yet.
+                // A concurrent ELF editor must leave the ready FIFO intact.
+                // Only this BSP dispatcher owns the boot timer wake path.
+                let Some(active) = NATIVE_MAPS.try_slice() else {
+                    timer.idle_until_tick();
+                    continue;
+                };
                 let trace = core::mem::take(&mut trace_yield_successor);
                 let run = match Self::next_run(owners) {
                     Ok(dispatch) => dispatch,
@@ -1216,9 +1234,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 );
                 // End all service borrows before entry, including when the
                 // just-awakened console reader is selected on this turn.
-                (lease, owners, ticket, receiver)
+                (lease, owners, ticket, receiver, active)
             };
-            let completion = lease.execute(ready_owner);
+            let completion = lease.execute(ready_owner, active);
             assert_eq!(completion.accepted.generation(), generation);
             assert_eq!(completion.accepted.queue(), queue);
             if let Err(_retained) = ticket.publish(completion) {
