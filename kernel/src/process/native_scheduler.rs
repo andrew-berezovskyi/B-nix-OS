@@ -71,6 +71,7 @@ impl<'kernel> Task<'kernel> {
 
     pub(super) fn run_with_console(
         &mut self,
+        #[cfg(not(feature = "vm-test"))] cpu: crate::arch::mp::NativeCpuSlot,
         can_read: bool,
         external_files: bool,
     ) -> Result<Slice, Error> {
@@ -81,7 +82,14 @@ impl<'kernel> Task<'kernel> {
         };
         #[cfg(feature = "vm-test")]
         let continuation = &mut self.continuation;
-        run_scheduled_with_console(&self.space, continuation, can_read, external_files)
+        run_scheduled_with_console(
+            &self.space,
+            continuation,
+            #[cfg(not(feature = "vm-test"))]
+            cpu,
+            can_read,
+            external_files,
+        )
     }
 
     pub(super) fn set_syscall_result(&mut self, result: i64) {

@@ -18,6 +18,8 @@ mod activity;
 #[cfg(not(feature = "vm-test"))]
 use activity::RootActivity;
 #[cfg(not(feature = "vm-test"))]
+pub(crate) type ActiveRoot = activity::ActiveBinding<RootIdentity, mp::NativeCpuSlot>;
+#[cfg(not(feature = "vm-test"))]
 mod identity;
 #[cfg(not(feature = "vm-test"))]
 pub(crate) use identity::RootIdentity;
@@ -150,6 +152,24 @@ impl<'kernel> AddressSpace<'kernel> {
         if !self.activity.inactive(self.identity()) {
             return Err(Error::Control(
                 "changing process mappings requires an inactive root",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Native execution has its own preflight and restoration boundary.
+    /// Mapping, allocation and retirement remain subject to require_kernel.
+    #[cfg(not(feature = "vm-test"))]
+    pub(crate) fn require_dispatch_idle(&self, owner: mp::NativeCpuSlot) -> Result<(), Error> {
+        if !paging::interrupts_disabled()
+            || paging::root() != self.kernel.root
+            || !self.activity.inactive(self.identity())
+            || crate::arch::syscall::bsp_entry(crate::arch::syscall::EntryPhase::Idle)
+                .map(|(slot, _)| slot)
+                != Some(owner)
+        {
+            return Err(Error::Control(
+                "dispatch requires its idle CPU and inactive process root",
             ));
         }
         Ok(())
@@ -338,6 +358,45 @@ impl<'kernel> AddressSpace<'kernel> {
     /// the process root must stay installed and unchanged for the duration of
     /// the callback. Production process activation remains on the BSP.
     pub(crate) unsafe fn with_active<T>(&self, operation: impl FnOnce() -> T) -> Result<T, Error> {
+        // SAFETY: The caller provides the local copy or scoped VM contract.
+        // Only dispatch_on below can select the ordinary execution path.
+        unsafe {
+            self.activate_local(
+                #[cfg(not(feature = "vm-test"))]
+                None,
+                operation,
+            )
+        }
+    }
+
+    /// # Safety
+    /// A single native run owns the continuation, CPU grant and execution
+    /// pin until control returns. Its context must be removed before the
+    /// callback returns. Neither this proof nor a copy can renew a grant.
+    #[cfg(not(feature = "vm-test"))]
+    pub(crate) unsafe fn dispatch_on<T>(
+        &self,
+        owner: mp::NativeCpuSlot,
+        operation: impl FnOnce(ActiveRoot) -> T,
+    ) -> Result<T, Error> {
+        self.require_dispatch_idle(owner)?;
+        // SAFETY: The caller owns the physical dispatch for this slice. The
+        // inactive kernel-root preflight above excludes nested task entry.
+        unsafe {
+            self.activate_local(Some(owner), || {
+                let binding = self.active_on(owner).expect("active dispatch root and CPU");
+                let result = operation(binding);
+                assert_eq!(self.active_on(owner), Some(binding));
+                result
+            })
+        }
+    }
+
+    unsafe fn activate_local<T>(
+        &self,
+        #[cfg(not(feature = "vm-test"))] assigned: Option<mp::NativeCpuSlot>,
+        operation: impl FnOnce() -> T,
+    ) -> Result<T, Error> {
         let previous = paging::root();
         if !paging::interrupts_disabled()
             || (previous != self.kernel.root && previous != self.tables.root)
@@ -349,13 +408,25 @@ impl<'kernel> AddressSpace<'kernel> {
         let switched = previous != self.tables.root;
         #[cfg(not(feature = "vm-test"))]
         let (slot, lease) = {
-            let slot = mp::native_bsp_slot()
+            // This remains the only ordinary hardware entry authority.
+            // Neither a registered secondary nor a supplied slot grants it.
+            let observed = mp::native_bsp_slot()
                 .ok_or(Error::Control("root activation requires the verified BSP"))?;
-            let lease = self
-                .activity
-                .enter(self.identity(), slot, switched)
-                .ok_or(Error::Control("root activation scope is inconsistent"))?;
-            (slot, lease)
+            let (slot, lease) = match assigned {
+                Some(owner) => (
+                    owner,
+                    self.activity
+                        .enter_dispatch(self.identity(), owner, observed, switched),
+                ),
+                None => (
+                    observed,
+                    self.activity.enter(self.identity(), observed, switched),
+                ),
+            };
+            (
+                slot,
+                lease.ok_or(Error::Control("root activation scope is inconsistent"))?,
+            )
         };
         if switched {
             // SAFETY: Creation copied the live supervisor entries. The shared
@@ -478,16 +549,14 @@ impl<'kernel> AddressSpace<'kernel> {
     }
 
     #[cfg(not(feature = "vm-test"))]
-    pub(crate) fn active_identity(&self) -> Option<RootIdentity> {
-        let slot = mp::native_bsp_slot()?;
-        let identity = self.identity();
-        if !self.activity.pinned(identity, slot)
-            || !paging::interrupts_disabled()
+    pub(crate) fn active_on(&self, slot: mp::NativeCpuSlot) -> Option<ActiveRoot> {
+        if !paging::interrupts_disabled()
+            || mp::native_bsp_slot() != Some(slot)
             || paging::root() != self.tables.root
         {
             return None;
         }
-        Some(identity)
+        self.activity.binding(self.identity(), slot)
     }
 
     pub(crate) fn valid_return(&self, ip: u64, sp: u64) -> bool {

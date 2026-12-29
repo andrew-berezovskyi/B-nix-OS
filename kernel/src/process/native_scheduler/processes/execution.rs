@@ -47,7 +47,7 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
                 entry
                     .task
                     .space
-                    .require_inactive()
+                    .require_dispatch_idle(cpu)
                     .expect("dispatch starts from the inactive root");
                 Processes::<N>::root_reservation(&entry.task)
             })
@@ -68,14 +68,14 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
     pub(super) fn execute(self) -> PendingCompletion<'scope, 'kernel, N> {
         // Even a failed native entry must restore the kernel context before
         // the scheduler can withdraw the pin and retire the active grant.
-        let result = self
-            .task
-            .run_with_console(self.can_read, self.external_files);
+        let result =
+            self.task
+                .run_with_console(self.run.slot(), self.can_read, self.external_files);
         assert_eq!(paging::root(), self.kernel_root);
         assert!(paging::interrupts_disabled());
         self.task
             .space
-            .require_inactive()
+            .require_dispatch_idle(self.run.slot())
             .expect("dispatch returned to the inactive root");
         PendingCompletion {
             restored: self.task,
@@ -117,7 +117,10 @@ impl<const N: usize> PendingCompletion<'_, '_, N> {
         let receipt = self
             .registry
             .withdraw(self.pin, current_cpu, self.index, run.generation(), || {
-                self.restored.space.require_inactive().ok()?;
+                self.restored
+                    .space
+                    .require_dispatch_idle(current_cpu)
+                    .ok()?;
                 Some(Processes::<N>::root_reservation(self.restored))
             })
             .expect("exact native root execution withdrawal");

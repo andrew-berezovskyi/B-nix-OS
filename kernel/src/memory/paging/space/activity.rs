@@ -16,6 +16,21 @@ enum State<Cpu> {
     Retired,
 }
 
+/// A published context may describe one live activation only. This snapshot
+/// has no methods for switching roots, granting ownership or ending a lease.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ActiveBinding<Identity, Cpu> {
+    identity: Identity,
+    cpu: Cpu,
+    generation: u64,
+}
+
+impl<Identity: Copy, Cpu> ActiveBinding<Identity, Cpu> {
+    pub(crate) fn identity(&self) -> Identity {
+        self.identity
+    }
+}
+
 pub(crate) struct RootActivity<Identity, Cpu> {
     identity: Identity,
     state: Cell<State<Cpu>>,
@@ -33,9 +48,44 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq> RootActivity<Identity, Cpu> {
         identity == self.identity && matches!(self.state.get(), State::Inactive { .. })
     }
 
-    pub(crate) fn pinned(&self, identity: Identity, cpu: Cpu) -> bool {
-        identity == self.identity
-            && matches!(self.state.get(), State::Pinned { cpu: owner, .. } if owner == cpu)
+    pub(crate) fn binding(
+        &self,
+        identity: Identity,
+        cpu: Cpu,
+    ) -> Option<ActiveBinding<Identity, Cpu>> {
+        let State::Pinned {
+            cpu: owner,
+            generation,
+            depth,
+        } = self.state.get()
+        else {
+            return None;
+        };
+        (self.identity == identity && cpu == owner && depth != 0).then_some(ActiveBinding {
+            identity,
+            cpu,
+            generation,
+        })
+    }
+
+    #[cfg(test)]
+    fn pinned(&self, identity: Identity, cpu: Cpu) -> bool {
+        self.binding(identity, cpu).is_some()
+    }
+
+    /// Dispatch always takes a fresh outer scope. A matching nested checked
+    /// copy can reuse the current CPU, but cannot issue a second user slice.
+    pub(crate) fn enter_dispatch(
+        &self,
+        identity: Identity,
+        assigned: Cpu,
+        observed: Cpu,
+        switched: bool,
+    ) -> Option<RootLease<'_, Identity, Cpu>> {
+        if observed != assigned || !switched {
+            return None;
+        }
+        self.enter(identity, assigned, true)
     }
 
     pub(crate) fn enter(
@@ -279,5 +329,74 @@ mod tests {
         assert!(reused.enter(ROOT, CPU, true).is_none());
         reused.enter(REUSED, CPU, true).unwrap().finish(REUSED, CPU);
         assert!(reused.retire(REUSED));
+    }
+
+    #[test]
+    fn dispatch_requires_the_supplied_physical_owner_and_a_fresh_switch() {
+        let activity = RootActivity::new(ROOT);
+        for (root, assigned, local, switched) in [
+            (ROOT, CPU, FOREIGN, true),
+            (ROOT, FOREIGN, CPU, true),
+            (REUSED, CPU, CPU, true),
+            (ROOT, CPU, CPU, false),
+        ] {
+            assert!(
+                activity
+                    .enter_dispatch(root, assigned, local, switched)
+                    .is_none()
+            );
+            assert!(activity.inactive(ROOT));
+            assert!(activity.binding(ROOT, CPU).is_none());
+        }
+        let run = activity.enter_dispatch(ROOT, CPU, CPU, true).unwrap();
+        assert_eq!(run.generation, 1);
+        let active = activity.binding(ROOT, CPU).unwrap();
+        assert_eq!(active.identity(), ROOT);
+        assert!(activity.binding(REUSED, CPU).is_none());
+        assert!(activity.binding(ROOT, FOREIGN).is_none());
+        assert!(activity.enter_dispatch(ROOT, CPU, CPU, false).is_none());
+        assert!(activity.enter_dispatch(ROOT, CPU, CPU, true).is_none());
+        assert!(
+            activity
+                .enter_dispatch(ROOT, FOREIGN, FOREIGN, true)
+                .is_none()
+        );
+        assert_eq!(activity.binding(ROOT, CPU), Some(active));
+        run.finish(ROOT, CPU);
+        assert!(activity.binding(ROOT, CPU).is_none());
+    }
+
+    #[test]
+    fn checked_copy_preserves_the_slice_but_later_dispatch_replaces_it() {
+        let activity = RootActivity::new(ROOT);
+        let outer = activity.enter_dispatch(ROOT, CPU, CPU, true).unwrap();
+        let first = activity.binding(ROOT, CPU).unwrap();
+        let inner = activity.enter(ROOT, CPU, false).unwrap();
+        assert_eq!(activity.binding(ROOT, CPU), Some(first));
+        assert!(activity.enter(ROOT, FOREIGN, false).is_none());
+        assert!(activity.enter(REUSED, CPU, false).is_none());
+        assert!(!activity.retire(ROOT));
+        inner.finish(ROOT, CPU);
+        assert_eq!(activity.binding(ROOT, CPU), Some(first));
+        outer.finish(ROOT, CPU);
+        assert_eq!(activity.binding(ROOT, CPU), None);
+        let next = activity.enter_dispatch(ROOT, CPU, CPU, true).unwrap();
+        assert_ne!(activity.binding(ROOT, CPU), Some(first));
+        next.finish(ROOT, CPU);
+        assert!(activity.retire(ROOT));
+        assert!(activity.enter_dispatch(ROOT, CPU, CPU, true).is_none());
+        assert!(activity.binding(ROOT, CPU).is_none());
+    }
+
+    #[test]
+    fn a_local_registration_is_not_a_logical_queue_index() {
+        let activity = RootActivity::new(ROOT);
+        let owner = 5;
+        assert!(activity.enter_dispatch(ROOT, 0, owner, true).is_none());
+        let active = activity.enter_dispatch(ROOT, owner, owner, true).unwrap();
+        assert!(activity.binding(ROOT, 0).is_none());
+        assert!(activity.binding(ROOT, owner).is_some());
+        active.finish(ROOT, owner);
+        assert!(activity.inactive(ROOT));
     }
 }
