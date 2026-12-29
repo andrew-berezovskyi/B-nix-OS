@@ -159,7 +159,7 @@ class UnlinkTests(unittest.TestCase):
 
     def test_disconnect_requires_status_and_exactly_one_consumed_descriptor(self):
         def check(row):
-            oracle.check_flush_completion(row, ERRORS[3])
+            oracle.check_flush_completion(row, ERRORS[3], 1)
 
         check(RECEIPT.replace("=93", "=65535").replace("(94)", "(0)") + ERRORS[3])
         for row in ["", RECEIPT * 2, RECEIPT.replace("(94)", "(93)"),
@@ -170,6 +170,18 @@ class UnlinkTests(unittest.TestCase):
                 check(row + ERRORS[3])
         with self.assertRaises(ValueError):
             check(ERRORS[3] + "\n" + RECEIPT)
+
+    def test_only_a_checkpoint_cut_can_follow_one_successful_root_barrier(self):
+        prior = (RECEIPT.replace("Some(1) result=RequestError", "Some(0) result=Complete")
+                 .replace("=10", "=1").replace("(15)", "(8)").replace("=93", "=91")
+                 .replace("(94)", "(92)"))
+        oracle.check_flush_completion(prior + RECEIPT + ERRORS[5], ERRORS[5], 2)
+        with self.assertRaises(ValueError):
+            oracle.check_flush_completion(prior + RECEIPT + ERRORS[3], ERRORS[3], 1)
+        for invalid in [prior * 2, prior.replace("Some(0)", "Some(1)"),
+                        prior.replace("(8)", "(11)"), "BNIX_VIRTIO_FLUSH_TIMING result=Complete \n"]:
+            with self.assertRaises(ValueError):
+                oracle.check_flush_completion(invalid + RECEIPT + ERRORS[5], ERRORS[5], 2)
 
     def test_durable_backend_every_unlink_prefix_and_readonly_reconnect(self):
         """Drive the existing regular-file server directly. No guest verdict is inferred."""

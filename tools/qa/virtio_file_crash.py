@@ -274,25 +274,29 @@ def check_unlink_order(events, boundary, ordinal):
     require(seen == expected, "unexpected unlink mutation order, durability or acknowledgment")
 
 
-def check_flush_completion(serial, failure):
+def check_flush_completion(serial, failure, flushes):
     """An injected disconnect must reach the guest as a completed I/O error."""
     lines = serial.splitlines()
     records = [line for line in lines if line.startswith("BNIX_VIRTIO_FLUSH_TIMING")]
     require(records and not any(line.startswith("BNIX_VIRTIO_POST_TIMEOUT") for line in lines),
             "missing FLUSH completion or unexpected post-timeout sample")
-    require(all(" result=Complete " in line for line in records[:-1]),
-            "a previous FLUSH did not complete normally")
-    terminal = records[-1]
-    match = re.fullmatch(
-        r"BNIX_VIRTIO_FLUSH_TIMING begin_tsc=(\d+) end_tsc=Some\((\d+)\) polls=(\d+) "
-        r"used_start=(\d+) used_last=Some\((\d+)\) status=Some\(1\) result=RequestError "
-        r"deadline_tsc=Some\((\d+)\) timeout=None deadline_resampled=[01]", terminal)
-    require(match is not None, "FLUSH lacks the exact completed error status")
-    start, end, polls, used, last, deadline = map(int, match.groups())
-    require(start <= end < 1 << 64 and start < deadline < 1 << 64 and polls > 0
-            and used < 65536 and last == (used + 1) % 65536,
-            "invalid FLUSH clock or completion cursor")
-    require(lines.index(terminal) < lines.index(failure), "FLUSH receipt follows the error")
+    # Successful requests may be silent. A root cut has no previous barrier.
+    require(len(records) <= flushes, "extra FLUSH receipt before the cut")
+    previous_end = 0
+    for index, row in enumerate(records):
+        expected = ("status=Some(1) result=RequestError" if index == len(records) - 1
+                    else "status=Some(0) result=Complete")
+        match = re.fullmatch(
+            r"BNIX_VIRTIO_FLUSH_TIMING begin_tsc=(\d+) end_tsc=Some\((\d+)\) polls=(\d+) "
+            r"used_start=(\d+) used_last=Some\((\d+)\) " + re.escape(expected) +
+            r" deadline_tsc=Some\((\d+)\) timeout=None deadline_resampled=[01]", row)
+        require(match is not None, "FLUSH lacks the expected completion status")
+        start, end, polls, used, last, deadline = map(int, match.groups())
+        require(previous_end <= start <= end < 1 << 64 and start < deadline < 1 << 64
+                and 0 < polls <= 1 << 24 and used < 65536 and last == (used + 1) % 65536,
+                "invalid FLUSH clock or completion cursor")
+        previous_end = end
+    require(lines.index(records[-1]) < lines.index(failure), "FLUSH receipt follows the error")
 
 
 def check_cut(result, boundary, ordinal, profile="replacement"):
@@ -306,7 +310,7 @@ def check_cut(result, boundary, ordinal, profile="replacement"):
     errors = [line for line in serial.splitlines() if line.startswith(family)]
     require(errors == [failure], "expected exactly one file operation error")
     if operations(profile)[ordinal - 1] is None:
-        check_flush_completion(serial, failure)
+        check_flush_completion(serial, failure, operations(profile)[:ordinal].count(None))
     if profile == "unlink":
         check_unlink_order(events, boundary, ordinal)
     requests = [(item["operation"], item["offset"], item["length"])
