@@ -1,6 +1,13 @@
 //! Run the portable mounted planner against the actual independently encoded
-//! GPT fixture. The host uses inline guard bitmaps and file sync, not a native
-//! enrollment, device allocation or transport acknowledgement.
+//! GPT fixture. The loan uses the driver's actual enrollment implementation.
+//! Inline guard bitmaps and host file sync do not exercise native admission,
+//! the kernel allocator or a transport acknowledgement.
+
+extern crate alloc;
+
+use super::layout::Demand;
+#[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/planner/owner.rs"]
+mod planner;
 
 use super::*;
 use bnix_rootfs::{
@@ -25,6 +32,24 @@ fn allocation<T>(v: &Vec<T>) -> (usize, usize, usize) {
 }
 
 impl Banks {
+    fn new(limits: Demand) -> Self {
+        Self {
+            nodes: vec![inventory::Node::default(); limits.nodes],
+            jobs: vec![inventory::DirectoryJob::default(); limits.jobs],
+            current: vec![EMPTY; limits.claims],
+            previous: vec![EMPTY; limits.claims],
+        }
+    }
+
+    fn binding(&mut self) -> planner::Banks<'_> {
+        planner::Banks {
+            nodes: &mut self.nodes,
+            jobs: &mut self.jobs,
+            current: &mut self.current,
+            previous: &mut self.previous,
+        }
+    }
+
     fn identity(&self) -> [(usize, usize, usize); 4] {
         [
             allocation(&self.nodes),
@@ -82,7 +107,8 @@ fn recovered(media: &mut Media) -> Snapshot {
 struct Fixture<'a> {
     media: Media,
     expected: &'a mut [u8],
-    banks: Option<Banks>,
+    banks: Banks,
+    enrollment: planner::Enrollment,
     identity: [(usize, usize, usize); 4],
     loans: usize,
     guard: Guard<2048>,
@@ -105,26 +131,23 @@ impl PlannerWorkspace for Fixture<'_> {
         &mut self,
         run: impl FnOnce(file_write::PlannerRead<'_, Self>, file_write::PlannerScratch<'_>) -> R,
     ) -> Option<R> {
-        let mut banks = self.banks.take()?;
-        assert_eq!(banks.identity(), self.identity);
-        let result = run(
-            file_write::PlannerRead::new(self),
-            file_write::PlannerScratch {
-                nodes: &mut banks.nodes,
-                jobs: &mut banks.jobs,
-                current_claims: &mut banks.current,
-                previous_claims: &mut banks.previous,
-            },
+        let mut loan = self.enrollment.take(self.banks.binding())?;
+        assert_eq!(loan.identity(), self.identity);
+        assert_eq!(
+            self.banks.identity().map(|(_, len, cap)| (len, cap)),
+            [(0, 0); 4]
         );
-        // The plan must survive the destruction of every scratch value.
-        // Publication must not treat planner claims as verified scan results.
-        banks.nodes.fill(inventory::Node::default());
-        banks.jobs.fill(inventory::DirectoryJob::default());
-        banks.current.fill(EMPTY);
-        banks.previous.fill(EMPTY);
-        assert!(self.banks.is_none());
-        assert_eq!(banks.identity(), self.identity);
-        self.banks = Some(banks);
+        let result = run(file_write::PlannerRead::new(self), loan.scratch());
+        // Publication must rescan the actual tree after every scratch value
+        // has been cleared. The enrollment validates each bank in order.
+        let scratch = loan.scratch();
+        scratch.nodes.fill(inventory::Node::default());
+        scratch.jobs.fill(inventory::DirectoryJob::default());
+        scratch.current_claims.fill(EMPTY);
+        scratch.previous_claims.fill(EMPTY);
+        assert_eq!(loan.identity(), self.identity);
+        assert!(self.enrollment.restore(self.banks.binding(), loan));
+        assert_eq!(self.banks.identity(), self.identity);
         self.loans += 1;
         Some(result)
     }
@@ -133,7 +156,7 @@ impl PlannerWorkspace for Fixture<'_> {
 impl WritableBlockDevice for Fixture<'_> {
     fn write_block(&mut self, lba: u64, bytes: &[u8]) -> io::Result<usize> {
         let bytes: &[u8; WIDTH] = bytes.try_into().unwrap();
-        let banks = self.banks.as_mut().unwrap();
+        let banks = &mut self.banks;
         assert_eq!(banks.identity(), self.identity);
         assert_eq!(self.loans, 2);
         let counts = self.guard.counts();
@@ -168,7 +191,7 @@ impl WritableBlockDevice for Fixture<'_> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        assert_eq!(self.banks.as_ref().unwrap().identity(), self.identity);
+        assert_eq!(self.banks.identity(), self.identity);
         let barrier = self.guard.begin_flush().unwrap();
         assert_eq!(self.guard.snapshot().current.generation.get(), 8);
         self.media.file.sync_all()?;
@@ -294,6 +317,57 @@ fn patch(device: &mut Fixture<'_>) -> Checkpoint {
     release.last_verified_checkpoint
 }
 
+fn prospective_limits() -> Demand {
+    let mounted = contract::resources(8);
+    let patched = contract::resources(9);
+    let limits = planner::publication_demand(
+        [mounted.planner, mounted.planner, patched.planner],
+        mounted.lookup,
+    )
+    .unwrap();
+    assert_eq!(limits, patched.planner);
+    assert_eq!((limits.nodes, limits.jobs, limits.claims), (1015, 1, 1023));
+    limits
+}
+
+#[test]
+fn combined_scale_enrollment_requires_both_full_banks_before_either_loan() {
+    let limits = prospective_limits();
+    let mounted = contract::resources(8);
+    let phases = [mounted.planner, mounted.planner, limits];
+    assert!(planner::publication_demand(phases, mounted.lookup - 1).is_err());
+    let mut banks = Banks::new(limits);
+    let identity = banks.identity();
+    let enrollment = planner::Enrollment::bind(limits, banks.binding()).unwrap();
+    for count in [mounted.planner.claims, limits.claims - 1] {
+        for previous in [false, true] {
+            let trim = |banks: &mut Banks, length| {
+                if previous {
+                    banks.previous.resize(length, EMPTY);
+                } else {
+                    banks.current.resize(length, EMPTY);
+                }
+            };
+            trim(&mut banks, count);
+            let short = banks.identity();
+            assert!(planner::Enrollment::bind(limits, banks.binding()).is_none());
+            assert!(enrollment.take(banks.binding()).is_none());
+            assert_eq!(short, banks.identity());
+            trim(&mut banks, limits.claims);
+            assert_eq!(identity, banks.identity());
+        }
+    }
+    std::mem::swap(&mut banks.previous, &mut banks.current);
+    let swapped = banks.identity();
+    assert!(enrollment.take(banks.binding()).is_none());
+    assert_eq!(swapped, banks.identity());
+    std::mem::swap(&mut banks.previous, &mut banks.current);
+    let returned = enrollment.take(banks.binding()).unwrap();
+    assert_eq!(returned.identity(), identity);
+    assert!(enrollment.restore(banks.binding(), returned));
+    assert_eq!(banks.identity(), identity);
+}
+
 #[test]
 fn combined_scale_mounted_range_uses_exact_banks_and_publishes_the_wire_oracle() {
     let nonce = SystemTime::now()
@@ -323,13 +397,8 @@ fn combined_scale_mounted_range_uses_exact_banks_and_publishes_the_wire_oracle()
         geometry: geometry(),
     };
     let old = recovered(&mut media);
-    let limits = contract::resources(9);
-    let mut banks = Banks {
-        nodes: vec![inventory::Node::default(); limits.planner.nodes],
-        jobs: vec![inventory::DirectoryJob::default(); limits.planner.jobs],
-        current: vec![EMPTY; limits.planner.claims],
-        previous: vec![EMPTY; limits.previous_claims],
-    };
+    let limits = prospective_limits();
+    let mut banks = Banks::new(limits);
     let identity = banks.identity();
     let counts = banks.check(&mut media, old);
     assert_eq!(counts, (1021, 1021));
@@ -344,14 +413,15 @@ fn combined_scale_mounted_range_uses_exact_banks_and_publishes_the_wire_oracle()
     let mut disk = Fixture {
         media,
         expected: &mut image,
-        banks: Some(banks),
+        enrollment: planner::Enrollment::bind(limits, banks.binding()).unwrap(),
+        banks,
         identity,
         loans: 0,
         guard,
     };
     let checkpoint = patch(&mut disk);
     assert_eq!(disk.loans, 2);
-    assert_eq!(disk.banks.as_ref().unwrap().identity(), identity);
+    assert_eq!(disk.banks.identity(), identity);
     assert_eq!(
         disk.guard.finish().unwrap(),
         Counts {
@@ -363,13 +433,7 @@ fn combined_scale_mounted_range_uses_exact_banks_and_publishes_the_wire_oracle()
     let observed = recovered(&mut disk.media);
     assert_eq!(observed, disk.guard.snapshot());
     assert_eq!(observed.current, checkpoint);
-    assert_eq!(
-        disk.banks
-            .as_mut()
-            .unwrap()
-            .check(&mut disk.media, observed),
-        (1023, 1021)
-    );
+    assert_eq!(disk.banks.check(&mut disk.media, observed), (1023, 1021));
     drop(disk);
     let reopened = ExpectedTree {
         generation: 9,
