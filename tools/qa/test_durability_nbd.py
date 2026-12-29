@@ -440,9 +440,18 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_failure(changed, expect_write_error=True)
         clock = b"BNIX_VIRTIO_FLUSH_CLOCK pit_divisor=11932 samples=1000000,1000010 deadline_ticks=25000000"
-        delayed = raw.replace(flush, clock + b"\n" + TIMEOUT_MARKER).replace(b"error=Request(Io)", b"error=Timeout")
+        sample = b"BNIX_VIRTIO_POST_TIMEOUT before_tsc=Some(25001003) used=Some(65535) after_tsc=Some(25001004)"
+        delayed = raw.replace(flush, b"\n".join([clock, TIMEOUT_MARKER, sample])).replace(
+            b"error=Request(Io)", b"error=Timeout")
         check_failure(delayed, expect_timeout=True)
+        check_failure(delayed.replace(b" used=Some(65535)", b" used=Some(0)"), expect_timeout=True)
         for invalid, mode in [(raw, True), (delayed, False),
+                              (delayed.replace(sample, b""), True),
+                              (delayed + sample + b"\n", True),
+                              (delayed.replace(b"25001003", b"25001000"), True),
+                              (delayed.replace(b"25001004", b"25001002"), True),
+                              (delayed.replace(b" used=Some(65535)", b" used=Some(1)"), True),
+                              (raw + sample + b"\n", False),
                               (delayed.replace(b"status=None", b"status=Some(1)"), True),
                               (delayed.replace(b"deadline_ticks=25000000", b"deadline_ticks=100000000"), True),
                               (delayed.replace(clock + b"\n", b""), True),

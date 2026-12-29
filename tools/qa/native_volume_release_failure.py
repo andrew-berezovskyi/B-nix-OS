@@ -137,6 +137,8 @@ def check_failure(raw, expect_timeout=False, expect_write_error=False, expect_fi
     claim = device_claim(records)
     require(sum((expect_timeout, expect_write_error, expect_final_flush_error)) <= 1,
             "conflicting failure modes")
+    samples = [line for line in records if line.startswith(b"BNIX_VIRTIO_POST_TIMEOUT")]
+    require(len(samples) == int(expect_timeout), "unexpected post-timeout sample count")
     if expect_write_error:
         marker = b"BNIX_STORAGE_SCOPED_WRITE_FAILURE lba=15 completed_writes=1 completed_flushes=0 attempted_writes=2 poisoned=1 error=Request(Io)"
         require(sum(line.startswith(b"BNIX_STORAGE_SCOPED_WRITE_FAILURE ") for line in records) == 1,
@@ -166,6 +168,16 @@ def check_failure(raw, expect_timeout=False, expect_write_error=False, expect_fi
         require(1_000_000 <= small <= 200_000_000 and large <= small + small // 4
                 and budget == 25 * small and 0 < deadline - begin <= budget,
                 "terminal deadline does not match the existing calibrated 250 ms budget")
+        sample = re.fullmatch(
+            rb"BNIX_VIRTIO_POST_TIMEOUT before_tsc=Some\((\d+)\) used=Some\((\d+)\) after_tsc=Some\((\d+)\)",
+            samples[0])
+        require(sample is not None, "invalid post-timeout observation")
+        before, used, after = map(int, sample.groups())
+        end = int(re.search(rb" end_tsc=Some\((\d+)\)", flush[0])[1])
+        start_index = int(re.search(rb" used_start=(\d+)", flush[0])[1])
+        require(end <= before <= after and used in (start_index, (start_index + 1) % 65536),
+                "invalid post-timeout clock or queue advance")
+        ordered(records, [flush[0], samples[0], marker])
     else:
         completion = re.search(rb" used_start=(\d+) used_last=Some\((\d+)\) status=Some\(1\) result=RequestError ", flush[0])
         require(completion is not None

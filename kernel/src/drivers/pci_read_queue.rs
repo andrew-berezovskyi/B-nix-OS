@@ -154,6 +154,17 @@ impl RequestBus for ReadBus<'_> {
             trace.timeout,
             u8::from(trace.deadline_resampled)
         ));
+        if trace.result == FlushWaitResult::Timeout && trace.deadline_resampled {
+            // The terminal verdict was fixed and emitted above. The DMA frame
+            // still belongs to this queue until reset. Observe only the used
+            // index once, never consume a descriptor or retry the request.
+            let before = self.flush_trace_time();
+            let observed = self.used_index().ok();
+            let after = self.flush_trace_time();
+            crate::arch::serial::line(format_args!(
+                "BNIX_VIRTIO_POST_TIMEOUT before_tsc={before:?} used={observed:?} after_tsc={after:?}"
+            ));
+        }
     }
 
     fn publish(
