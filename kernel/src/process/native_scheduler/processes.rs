@@ -19,7 +19,7 @@ pub(in crate::process) const WAIT_FAULT_TAG: i64 = 1_i64 << 60;
 const WAIT_INVALID_RETURN_TAG: i64 = 2_i64 << 60;
 // This table has exactly one logical scheduling owner. The actual hardware
 // BSP is checked on every dispatch; AP task placement remains disabled.
-const BSP_QUEUE: usize = 0;
+const BSP_QUEUE: usize = crate::arch::mp::BSP_QUEUE;
 const BSP_AFFINITY: u64 = 1;
 // The boot supervisor and its explicitly allowlisted shell role retain the
 // existing fixed identities. A pathname or caller-provided uid cannot select

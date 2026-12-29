@@ -13,7 +13,9 @@ use super::paging;
 
 mod control;
 mod registry;
-use registry::Registry;
+use registry::{Registry, Route};
+
+pub(crate) const BSP_QUEUE: usize = Route::Bootstrap.queue();
 
 global_asm!(include_str!("mp.S"));
 
@@ -76,22 +78,26 @@ impl NativeCpuSlot {
 /// AP registration does not grant access to the native scheduler.
 pub(crate) fn native_bsp_slot() -> Option<NativeCpuSlot> {
     let slot = NATIVE_BSP.load(Ordering::Acquire);
-    if slot < MAX_CPUS && IDENTITIES.active(slot, current_gdtr().base) {
-        Some(NativeCpuSlot(slot))
-    } else {
-        None
+    (IDENTITIES.route(slot, slot, current_gdtr().base)? == Route::Bootstrap)
+        .then_some(NativeCpuSlot(slot))
+}
+
+fn secondary_route(slot: usize, lapic: u32) -> Option<Route> {
+    let bsp = NATIVE_BSP.load(Ordering::Acquire);
+    if slot == bsp || local_xapic_id(false) != Some(lapic) {
+        return None;
     }
+    IDENTITIES.route(bsp, slot, current_gdtr().base)
 }
 
-/// Check the hardware descriptor identity of the currently executing AP.
+/// Check the descriptor and hardware identity of the currently executing AP.
 pub(super) fn registered_ap(slot: usize, lapic_id: u32) -> bool {
-    slot != NATIVE_BSP.load(Ordering::Acquire)
-        && local_xapic_id(false) == Some(lapic_id)
-        && IDENTITIES.active(slot, current_gdtr().base)
+    secondary_route(slot, lapic_id).is_some()
 }
 
+#[cfg(feature = "vm-test")]
 pub(super) fn native_ap_slot(slot: usize, lapic_id: u32) -> Option<NativeCpuSlot> {
-    registered_ap(slot, lapic_id).then_some(NativeCpuSlot(slot))
+    secondary_route(slot, lapic_id).map(|_| NativeCpuSlot(slot))
 }
 
 /// Classify a registered AP by the immutable descriptor identity even if
@@ -106,12 +112,7 @@ pub(super) fn current_registered_ap() -> bool {
 /// Recover the already registered hardware TSS RSP0 and guard bounds; callers
 /// cannot install an ordinary native entry stack from a supplied address alone.
 pub(super) fn registered_ap_rsp0(slot: usize, lapic_id: u32) -> Option<(u64, u64)> {
-    native_ap_slot(slot, lapic_id)?;
-    let bsp = NATIVE_BSP.load(Ordering::Acquire);
-    let ap_index = slot - usize::from(slot > bsp);
-    if ap_index >= AP_COUNT {
-        return None;
-    }
+    let ap_index = secondary_route(slot, lapic_id)?.secondary_index()?;
     let (guard, top) = guarded_stacks()[ap_index * STACKS_PER_AP + STACKS_PER_AP - 1];
     let cpu = CPUS.0.get().cast::<Cpu>().wrapping_add(ap_index);
     // SAFETY: Registration acquired this AP's immutable provisioned descriptor
@@ -447,8 +448,10 @@ fn wait_control_retired(
 fn run_boot_control(slot: usize, lapic: u32, root: u64, rsp0: u64) -> bool {
     let queue = &CONTROL[slot];
     let foreign = (slot + 1) % MAX_CPUS;
-    if !registered_ap(slot, lapic)
-        || paging::root() != root
+    let Some(route) = secondary_route(slot, lapic) else {
+        return false;
+    };
+    if paging::root() != root
         || !paging::interrupts_disabled()
         || queue.claim(foreign, REGISTER_ENTRY)
         || !queue.claim(slot, REGISTER_ENTRY)
@@ -477,9 +480,13 @@ fn run_boot_control(slot: usize, lapic: u32, root: u64, rsp0: u64) -> bool {
         || queue.claim(slot, RETIRE_BOOT)
         || queue.retire(slot, REGISTER_ENTRY)
         || paging::root() != root
-        || !paging::interrupts_disabled()
-        || !super::syscall::parked_ap_entry_valid(slot, lapic, rsp0, STACK_BYTES as u64)
-        || !queue.running(slot, RETIRE_BOOT)
+        || route
+            .parked_index(
+                paging::interrupts_disabled(),
+                || super::syscall::parked_ap_entry_valid(slot, lapic, rsp0, STACK_BYTES as u64),
+                || queue.running(slot, RETIRE_BOOT),
+            )
+            .is_none()
     {
         return false;
     }
@@ -493,13 +500,10 @@ fn run_boot_control(slot: usize, lapic: u32, root: u64, rsp0: u64) -> bool {
 /// timer IDT. The separate TSS RSP0 remains validated by the entry owner.
 #[cfg(not(feature = "vm-test"))]
 pub(super) fn normal_timer_stack_valid(slot: usize, lapic: u32, top: u64, bytes: u64) -> bool {
-    if !registered_ap(slot, lapic) || bytes != STACK_BYTES as u64 || !paging::interrupts_disabled()
-    {
+    let Some(ap_index) = secondary_route(slot, lapic).and_then(Route::secondary_index) else {
         return false;
-    }
-    let bsp = NATIVE_BSP.load(Ordering::Acquire);
-    let ap_index = slot - usize::from(slot > bsp);
-    if ap_index >= AP_COUNT {
+    };
+    if bytes != STACK_BYTES as u64 || !paging::interrupts_disabled() {
         return false;
     }
     let (guard, expected_top) = guarded_stacks()[ap_index * STACKS_PER_AP];
