@@ -36,7 +36,55 @@ def parse(trace, phase="commit"):
     return evidence.trace_requests(io.BytesIO(trace.encode()), phase)
 
 
+def uart(message):
+    return "".join(f"serial_write write addr 0x00 val 0x{b:02x}\n" for b in message.encode())
+
+
+def order(trace, serial=CLOCK + ERROR):
+    with patch.object(evidence, "ROOT_WRITES", 1):
+        observation = evidence.guest(serial, "", "commit")
+        requests = evidence.trace_requests(io.BytesIO(trace.encode()), "commit", observation)
+        return requests["uart_deadline"]
+
+
 class StreamTrace(unittest.TestCase):
+    def test_qemu_log_order_is_relative_to_first_report_byte(self):
+        prefix = request(evidence.DATA) + NOTIFY + SUBMIT
+        # DLAB writes are divisor configuration. Pool completion interrupts the report.
+        prefix += ("serial_write write addr 0x03 val 0x83\n" + uart("X")
+                   + "serial_write write addr 0x03 val 0x03\n")
+        tail = request().split(COMPLETE)[1]
+        trace = prefix + uart("B") + COMPLETE + uart(CLOCK[1:].replace("\n", "\r\n")) + tail
+        result = order(trace)
+        self.assertEqual(result["ordering"], "event-logged-after-report-start")
+        self.assertEqual(result["first_byte_line"], prefix.count("\n") + 1)
+        self.assertEqual(result["later_events"]["thread_pool_complete"], prefix.count("\n") + 2)
+        self.assertNotIn("thread_pool_submit", result["later_events"])
+        self.assertIn("virtqueue_flush", result["later_events"])
+
+    def test_earlier_missing_or_wrong_uart_text_gives_no_timing_verdict(self):
+        log = request(evidence.DATA) + request()
+        report = uart(CLOCK)
+        for trace, serial in [
+            (log + report, CLOCK + ERROR), (log, CLOCK + ERROR),
+            (report + log, ERROR), (report + log, ERROR + CLOCK),
+            (report + log, CLOCK.replace("65", "66") + ERROR),
+            (report + log, CLOCK + ERROR.replace("Root", "Checkpoint")),
+            (report * 2 + log, CLOCK + ERROR), (uart("X" + CLOCK) + log, CLOCK + ERROR),
+            (uart(CLOCK.strip()) + log, CLOCK + ERROR),
+            (report + log[:-2], CLOCK + ERROR), (report + log + COMPLETE, CLOCK + ERROR),
+            (report + request(evidence.DATA), CLOCK + ERROR),
+        ]:
+            with self.subTest(trace=trace[-60:], serial=serial[:40]):
+                self.assertEqual(order(trace, serial)["ordering"], "indeterminate")
+
+    def test_checkpoint_requires_its_own_status_only_request(self):
+        log = request(evidence.DATA) + request() + request(evidence.FIRST)
+        serial = CLOCK + ERROR.replace("Root", "Checkpoint")
+        result = order(log + NOTIFY + uart(CLOCK) + SUBMIT + COMPLETE, serial)
+        self.assertEqual(result["barrier"], "CheckpointFlush")
+        self.assertEqual(set(result["later_events"]), {"thread_pool_submit", "thread_pool_complete"})
+
     def test_host_cutoff_before_flush_is_distinct_from_guest_deadline(self):
         host = evidence.guest("BNIX_BOOT_OK\n", "timeout after 120s", "commit")
         self.assertEqual(host["classification"], "host-cutoff")

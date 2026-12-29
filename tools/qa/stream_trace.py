@@ -71,7 +71,8 @@ def guest(serial, report, phase):
         result = "inconsistent-guest-evidence"
     elif errors:
         result = "guest-publication-error"
-        if errors[0][1] == "Timeout" and len(deadlines) == 1 and timings[-1] == deadlines[0]:
+        if (errors[0][1] == "Timeout" and len(deadlines) == 1 and timings[-1] == deadlines[0]
+                and serial.index(deadlines[0]) < serial.index("Streaming write: AfterStage ")):
             result = "guest-barrier-deadline"
     elif host:
         result = "host-cutoff"
@@ -87,8 +88,62 @@ def guest(serial, report, phase):
                 line.startswith("BNIX_VIRTIO_STREAMING ") for line in serial.splitlines())}
 
 
-def trace_requests(lines, phase):
+class DeadlineUART:
+    """Match the exact complete guest report in QEMU 8.2.2 serial_write events."""
+
+    def __init__(self, observation):
+        self.expected = None
+        if observation and observation["classification"] == "guest-barrier-deadline":
+            self.expected = observation["flush_timing"][-1].encode("ascii")
+        self.divisor_latch = False
+        self.invalid = False
+        self.buffer = bytearray()
+        self.matches = []
+        self.start = None
+
+    def write(self, line, number):
+        if not self.expected or self.invalid:
+            return
+        match = re.fullmatch(r"serial_write write addr 0x0([0-7]) val 0x([0-9a-fA-F]{2})", line)
+        if not match:
+            self.invalid = True
+            return
+        offset, value = int(match[1]), int(match[2], 16)
+        if offset == 3:
+            self.divisor_latch = bool(value & 0x80)
+        if offset != 0 or self.divisor_latch:
+            return
+        if not self.buffer:
+            self.start = number
+        if value == 10:
+            if self.buffer.removesuffix(b"\r") == self.expected:
+                self.matches.append(self.start)
+            self.buffer.clear()
+        elif len(self.buffer) <= len(self.expected) + 1:
+            self.buffer.append(value)
+
+    def correlate(self, requests, observation, invalid):
+        # Compare trace line numbers only. Neither host/guest clock alignment
+        # nor an earlier host event establishes what the guest saw in time.
+        evidence = {"ordering": "indeterminate", "later_events": {}}
+        if not self.expected or self.invalid or len(self.matches) != 1 or invalid:
+            return evidence
+        first = self.matches[0]
+        phase = observation["guest_barriers"][0]
+        count = ROOT_WRITES + int(phase == "CheckpointFlush")
+        evidence.update(first_byte_line=first, barrier=phase)
+        for request in requests:
+            if request["after_writes"] != count:
+                continue
+            later = {name: n for name, n in request["events"].items() if n > first}
+            if later:
+                evidence.update(ordering="event-logged-after-report-start", later_events=later)
+        return evidence
+
+
+def trace_requests(lines, phase, observation=None):
     """Follow one serial VirtIO request at a time from notification to publication."""
+    uart = DeadlineUART(observation)
     events = Counter()
     faults = Counter()
     active = None
@@ -109,7 +164,8 @@ def trace_requests(lines, phase):
         line = data.decode("ascii", errors="replace").strip()
         event = line.partition(" ")[0]
         if event == "serial_write":
-            continue  # UART telemetry is outside the storage request stream.
+            uart.write(line, number)
+            continue
         events[event] += 1
         tail = tail[-6:] + [line]
         if event == "virtio_queue_notify":
@@ -123,7 +179,7 @@ def trace_requests(lines, phase):
                 active = None
                 continue
             active = {"line": number, "queue": match[1], "op": "unknown",
-                      "status": None, "fill": None}
+                      "status": None, "fill": None, "events": {}}
         elif event in ("virtio_blk_handle_write", "virtio_blk_handle_read"):
             match = re.search(r" req (\S+) sector (\d+) nsectors (\d+)$", line)
             if not active or not match or active["op"] != "unknown" or active["status"] is not None:
@@ -147,6 +203,7 @@ def trace_requests(lines, phase):
             request, status = match.groups()
             if request != active.get("req", request):
                 faults["request_identity"] += 1
+            active["events"][event] = number
             active.update(req=request, status=int(status))
             if active["status"]:
                 faults["device_status"] += 1
@@ -156,6 +213,7 @@ def trace_requests(lines, phase):
                 faults["unexpected_fill"] += 1
                 continue
             queue, elem, length = match.groups()
+            active["events"][event] = number
             active["fill"] = int(length)
             if active["queue"] != queue or active["req"] != elem:
                 faults["ring_identity"] += 1
@@ -166,11 +224,13 @@ def trace_requests(lines, phase):
                     f" vq {active['queue']} count 1"):
                 faults["unexpected_ring_publication"] += 1
                 continue
+            active["events"][event] = number
             if active["op"] == "write":
                 published_writes += 1
             if active["op"] == "unknown":
                 if len(candidates) < 3:
                     candidates.append({"after_writes": writes, "line": number,
+                                       "events": active["events"],
                                        "status": active["status"], "notification": active["line"]})
                 else:
                     faults["excess_untyped_requests"] += 1
@@ -182,6 +242,12 @@ def trace_requests(lines, phase):
                 faults["pool_format"] += 1
                 continue
             key = match[1], match[2]
+            if active and active["op"] == "unknown" and active["status"] is None:
+                if event == "thread_pool_submit" and not pool:
+                    active["pool_key"] = key
+                    active["events"][event] = number
+                elif event == "thread_pool_complete" and active.get("pool_key") == key:
+                    active["events"][event] = number
             if event == "thread_pool_submit":
                 if key in pool or match[3] is not None:
                     faults["pool_submit"] += 1
@@ -217,7 +283,12 @@ def trace_requests(lines, phase):
         state = "missing-root-publication"
     else:
         state = "partial-publication"
-    return {"shape": state, "pending_pool": len(pool), "tail": tail,
+    observations = candidates.copy()
+    if active and active["op"] == "unknown":
+        observations.append({"after_writes": writes, "notification": active["line"],
+                             "events": active["events"]})
+    return {"uart_deadline": uart.correlate(observations, observation, faults or first_mismatch or partial),
+            "shape": state, "pending_pool": len(pool), "tail": tail,
             "sha256": digest.hexdigest(), "events": dict(events),
             "empty_notifications": empty_notifications,
             "writes": writes, "ring_published_writes": published_writes,
@@ -282,7 +353,7 @@ def main(argv=None):
                     "trace": None, "media": None, "diagnostic_only": True}
         if args.trace:
             with regular(args.trace, 512 * 1024 * 1024) as file:
-                evidence["trace"] = trace_requests(file, args.phase)
+                evidence["trace"] = trace_requests(file, args.phase, evidence["guest"])
         if args.raw:
             with regular(args.raw, DISK_SIZE) as file:
                 evidence["media"] = media(file)
