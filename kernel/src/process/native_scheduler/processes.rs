@@ -420,11 +420,13 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     }
 
     fn dispatch_cpu() -> Result<crate::arch::mp::NativeCpuSlot, Error> {
-        crate::arch::mp::native_bsp_slot()
-            .filter(|_| paging::interrupts_disabled())
-            .ok_or(Error::Control(
-                "native dispatch requires the verified masked BSP",
-            ))
+        #[cfg(not(feature = "vm-test"))]
+        let owner = crate::process::idle_native_owner();
+        #[cfg(feature = "vm-test")]
+        let owner = crate::arch::mp::native_bsp_slot().filter(|_| paging::interrupts_disabled());
+        owner.ok_or(Error::Control(
+            "native dispatch requires a verified vacant CPU with masked interrupts",
+        ))
     }
 
     /// Queue zero is the only authorized BSP queue, regardless of the

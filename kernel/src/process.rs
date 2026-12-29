@@ -3,12 +3,11 @@
 #[cfg(feature = "vm-test")]
 use core::arch::global_asm;
 use core::cell::Cell;
-use core::ptr::null_mut;
+use core::ptr::NonNull;
 #[cfg(feature = "vm-test")]
 use core::ptr::{addr_of, with_exposed_provenance};
 #[cfg(feature = "vm-test")]
 use core::slice;
-use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::memory::frame_access::FrameAccess;
 #[cfg(feature = "vm-test")]
@@ -22,7 +21,10 @@ use crate::memory::paging::Permissions;
 #[cfg(not(feature = "vm-test"))]
 use crate::memory::paging::space::{ActiveRoot, RootIdentity};
 use crate::memory::paging::{Error, Tables, space::AddressSpace};
+use active_slots::{ActiveSlots, Published};
 use ipc_slot::{IPC_LIMIT, IpcMessage};
+
+mod active_slots;
 
 #[cfg(feature = "vm-test")]
 pub(crate) mod console_read_test;
@@ -122,8 +124,8 @@ struct Context<'space, 'kernel> {
 
 type ErasedContext = Context<'static, 'static>;
 
-static NATIVE_ACTIVE: [AtomicPtr<ErasedContext>; crate::boot::mp::MAX_CPUS] =
-    [const { AtomicPtr::new(null_mut()) }; crate::boot::mp::MAX_CPUS];
+static NATIVE_ACTIVE: ActiveSlots<ErasedContext, { crate::boot::mp::MAX_CPUS }> =
+    ActiveSlots::new();
 
 fn current_native_slot(phase: arch::syscall::EntryPhase) -> Option<arch::mp::NativeCpuSlot> {
     if !paging::interrupts_disabled() {
@@ -135,9 +137,17 @@ fn current_native_slot(phase: arch::syscall::EntryPhase) -> Option<arch::mp::Nat
     bsp
 }
 
+/// Fresh physical owner observation at ordinary scheduler boundaries.
+/// This grants neither a queue nor a mapping. The only production hardware
+/// resolver above still admits the BSP exclusively. Recheck after every run.
+#[cfg(not(feature = "vm-test"))]
+pub(crate) fn idle_native_owner() -> Option<arch::mp::NativeCpuSlot> {
+    let slot = current_native_slot(arch::syscall::EntryPhase::Idle)?;
+    NATIVE_ACTIVE.vacant(slot.index()).then_some(slot)
+}
+
 struct ContextPublication<'context> {
-    slot: arch::mp::NativeCpuSlot,
-    pointer: *mut ErasedContext,
+    claim: Option<Published<'context, ErasedContext>>,
     borrow: core::marker::PhantomData<&'context ()>,
 }
 
@@ -152,15 +162,14 @@ impl<'context> ContextPublication<'context> {
                 "native context publication requires its active root lifetime",
             ));
         }
-        let pointer = core::ptr::from_ref(context)
-            .cast_mut()
-            .cast::<ErasedContext>();
-        NATIVE_ACTIVE[slot.index()]
-            .compare_exchange(null_mut(), pointer, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| Error::Control("a native process already owns this CPU slot"))?;
+        let pointer = NonNull::from(context).cast::<ErasedContext>();
+        let claim = NATIVE_ACTIVE
+            .publish(slot.index(), pointer)
+            .ok_or(Error::Control(
+                "a native process already owns this CPU slot",
+            ))?;
         Ok(Self {
-            slot,
-            pointer,
+            claim: Some(claim),
             borrow: core::marker::PhantomData,
         })
     }
@@ -168,34 +177,26 @@ impl<'context> ContextPublication<'context> {
 
 impl Drop for ContextPublication<'_> {
     fn drop(&mut self) {
-        assert_eq!(
-            current_native_slot(arch::syscall::EntryPhase::Idle),
-            Some(self.slot)
-        );
+        let observed = current_native_slot(arch::syscall::EntryPhase::Idle)
+            .map(arch::mp::NativeCpuSlot::index);
+        let claim = self
+            .claim
+            .take()
+            .expect("published context requires one withdrawal");
         assert!(
-            NATIVE_ACTIVE[self.slot.index()]
-                .compare_exchange(
-                    self.pointer,
-                    null_mut(),
-                    Ordering::Release,
-                    Ordering::Relaxed
-                )
-                .is_ok(),
-            "native CPU context changed during the active borrow"
+            NATIVE_ACTIVE.withdraw(observed, claim),
+            "native CPU owner or published context changed during the active borrow"
         );
     }
 }
 
 fn with_context<T>(operation: impl FnOnce(&Context<'_, '_>) -> T) -> Option<T> {
     let slot = current_native_slot(arch::syscall::EntryPhase::Running)?;
-    let context = NATIVE_ACTIVE[slot.index()].load(Ordering::Acquire);
-    if context.is_null() {
-        return None;
-    }
+    let pointer = NATIVE_ACTIVE.current(slot.index())?;
     // SAFETY: The hardware-authorized CPU published this pointer while
     // holding a live, non-Send borrow. Lookups occur only on that CPU with
     // IF clear and never return the pointer or an erased reference.
-    let context = unsafe { &*context };
+    let context = unsafe { pointer.as_ref() };
     assert_eq!(paging::root(), context.space.root());
     #[cfg(not(feature = "vm-test"))]
     assert_eq!(context.space.active_on(slot), Some(context.activation));
@@ -238,17 +239,9 @@ pub(crate) fn run_ap_terminal(
 ) -> Result<Outcome, Error> {
     let slot = arch::syscall::ap_native_slot()
         .ok_or(Error::Control("missing scoped ordinary AP entry"))?;
-    assert!(
-        NATIVE_ACTIVE[slot.index()]
-            .load(Ordering::Acquire)
-            .is_null()
-    );
+    assert!(NATIVE_ACTIVE.vacant(slot.index()));
     let result = run(space, entry, stack);
-    assert!(
-        NATIVE_ACTIVE[slot.index()]
-            .load(Ordering::Acquire)
-            .is_null()
-    );
+    assert!(NATIVE_ACTIVE.vacant(slot.index()));
     result
 }
 
