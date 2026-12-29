@@ -1,4 +1,4 @@
-//! QEMU PC-compatible PIT and PIC for the bootstrap timer smoke probe.
+//! Bootstrap-owned PIT and PIC for early timer checks and native scheduling.
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,6 +16,9 @@ fn pic(port: u16, value: u8) {
 }
 
 pub fn probe() -> Result<u64, &'static str> {
+    if super::mp::native_bsp_slot().is_none() || PIT_READY.load(Ordering::Acquire) {
+        return Err("PIT setup requires the registered BSP before scheduler use");
+    }
     disable_interrupts();
     pic(0x20, 0x11);
     pic(0xa0, 0x11);
@@ -57,9 +60,22 @@ pub(crate) fn scheduled_ticks() -> u64 {
     BNIX_PIT_TICKS.load(Ordering::Relaxed)
 }
 
-pub(crate) struct PreemptionTimer(());
+/// The legacy PIC is global. Only the verified bootstrap processor may
+/// change its IRQ0 mask or idle on this source. Secondary processors need
+/// their own local interrupt source, even when they share the tick count.
+#[must_use]
+pub(crate) struct PreemptionTimer {
+    owner: super::mp::NativeCpuSlot,
+    _local: core::marker::PhantomData<*const ()>,
+}
 
 impl PreemptionTimer {
+    fn require_owner(&self) {
+        assert!(super::paging::interrupts_disabled());
+        assert_eq!(super::mp::native_bsp_slot(), Some(self.owner));
+        assert!(PIT_OWNED.load(Ordering::Acquire));
+    }
+
     pub(crate) fn ticks(&self) -> u64 {
         scheduled_ticks()
     }
@@ -67,7 +83,7 @@ impl PreemptionTimer {
     /// Sleep while the ready queue is empty. The caller owns scheduling state
     /// and checks that queue with interrupts masked before invoking this.
     pub(crate) fn idle_until_tick(&self) -> u64 {
-        assert!(super::paging::interrupts_disabled());
+        self.require_owner();
         let before = self.ticks();
         loop {
             // SAFETY: This BSP timer owner has initialized the IDT/PIC and
@@ -85,6 +101,7 @@ impl PreemptionTimer {
     /// Arm IRQ0 while the BSP remains masked. User slices and idle sleep control IF.
     pub(crate) fn unmask() -> Self {
         assert!(super::paging::interrupts_disabled());
+        let owner = super::mp::native_bsp_slot().expect("IRQ0 requires the registered BSP");
         assert!(PIT_READY.load(Ordering::Acquire));
         assert!(!PIT_OWNED.swap(true, Ordering::AcqRel));
         let divisor = 2386_u16.to_le_bytes(); // Approximately 500 Hz.
@@ -92,12 +109,16 @@ impl PreemptionTimer {
         out8(0x40, divisor[0]);
         out8(0x40, divisor[1]);
         pic(0x21, 0xfe);
-        Self(())
+        Self {
+            owner,
+            _local: core::marker::PhantomData,
+        }
     }
 }
 
 impl Drop for PreemptionTimer {
     fn drop(&mut self) {
+        self.require_owner();
         pic(0x21, 0xff);
         PIT_OWNED.store(false, Ordering::Release);
     }
