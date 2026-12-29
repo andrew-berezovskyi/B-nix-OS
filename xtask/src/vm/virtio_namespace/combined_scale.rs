@@ -526,7 +526,7 @@ fn publish_expected(
 // Damage only the private image after its complete three-generation oracle
 // has passed. Readers reopen read-only and must never repair either copy.
 fn verify_scale_fallback(path: &Path, file: &mut File, image: &mut [u8]) {
-    use bnix_rootfs::{CopyError, RecoveryError};
+    use bnix_rootfs::{CopyError, RecoveryError, volume_read};
     let flip = |file: &mut File, image: &mut [u8], lba: u64| {
         let block = sector(image, lba);
         let offset = if lba == 1 { 60 } else { WIDTH - 1 };
