@@ -2,6 +2,8 @@
 
 ## December 29
 
+Current advancement, failed direct barriers and retained candidates are indexed in the [controller handoff](../checkpoints/2026-12-29.md#terminal-observation-and-controller-handoff). The earlier promotion entries below are historical. Preserve the original verdict on each SHA and require owner review before main.
+
 Promoted namespace-trace at 1c238da by fast-forward after its 7/7 result, local regressions and independent review. The new [integration run](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/52509632986) is separate. The next candidate chain is [unlink recovery](../checkpoints/2026-12-29.md#unlink-recovery), then the [combined read-only gate](../TESTING.md#combined-read-only-volume). Check every job on the exact SHA. No promotion to main.
 
 Subsequent promotions through `1ef3fa8` are listed in the [recovery record](../checkpoints/2026-12-29.md#recovery-and-control-results). The earlier ownership-check plan below is historical. The unlink deadline on `c4e89da` blocks promotion of that standalone candidate. Keep the original failed job even if a successor passes.

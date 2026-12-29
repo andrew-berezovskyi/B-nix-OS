@@ -178,8 +178,8 @@ impl WritableBlockDevice for Fixture<'_> {
                 .unwrap();
         } else {
             assert_eq!(counts.flushes, 0);
-            assert_eq!(stages[counts.writes as usize], lba);
             wire::authorize_stage(counts, lba, bytes).unwrap();
+            assert_eq!(stages.get(counts.writes as usize), Some(&lba));
             self.guard.begin_stage(lba).unwrap();
         }
         assert_eq!(bytes, sector(self.expected, lba));

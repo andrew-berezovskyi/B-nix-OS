@@ -1,6 +1,6 @@
 # B-nix OS 2.0 status
 
-Integration advanced through b3cfc62. The [combined volume candidates](checkpoints/2026-12-29.md#scoped-successor) passed complete descriptor reads and private profile rejection checks on both CPU models. The retained-name control at 77673a9 additionally requires exact metadata even for valid, summary-equivalent alternate trees. This is a private read-only service profile. General mutable multi-page storage, ordinary parallel process execution and the [intermittent FLUSH deadline](checkpoints/2026-12-29.md#direct-multi-operation-failure-and-ap-rearm) remain open.
+Integration advanced through 77673a9. Its private combined read-only service checks exact metadata even for valid, summary-equivalent alternate trees. The [successor evidence](checkpoints/2026-12-29.md#terminal-observation-and-controller-handoff) includes independent recovery of both observed seventh-operation media states. General mutable multi-page storage, ordinary parallel process execution and the [intermittent FLUSH deadline](checkpoints/2026-12-29.md#direct-multi-operation-failure-and-ap-rearm) remain open.
 
 M4 remains in progress on `codex/m4-dec20-integration`. The [December 29 checkpoint](checkpoints/2026-12-29.md) supersedes earlier pause instructions and distinguishes baseline results from candidate evidence.
 
