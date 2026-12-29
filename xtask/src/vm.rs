@@ -1810,27 +1810,44 @@ fn test_case(profile: Profile, iso: &Path, id: &str, cpus: u8, vga: bool, memory
     test_case_with_disk(profile, iso, id, cpus, vga, memory, None)
 }
 
-fn storage_trace(command: &mut Command, output: &Path, id: &str, trace_uart: bool) -> Result {
-    if std::env::var_os("BNIX_STORAGE_QEMU_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        // Record notifications, file backend activity and used-ring publication
-        // without changing the storage device, guest deadline or verdict.
-        let events_path = output.join(format!("{id}.qemu.trace.events"));
-        let events = concat!(
-            "virtio_queue_notify\nvirtio_blk_handle_read\nvirtio_blk_handle_write\n",
-            "virtio_blk_req_complete\nvirtqueue_fill\nvirtqueue_flush\n",
-            "file_paio_submit\nthread_pool_submit\nthread_pool_complete\n",
-            "file_flush_fdatasync_failed\n",
-        );
-        // Only the isolated streaming writer needs UART output interleaved
-        // with backend events. The guest reports a timeout after the final
-        // acquire. An earlier backend trace alone cannot establish delivery.
-        let uart = if trace_uart { "serial_write\n" } else { "" };
-        fs::write(&events_path, [events, uart].concat())?;
-        let trace_path = output.join(format!("{id}.qemu.trace.log"));
-        let events = events_path.to_string_lossy().replace(',', ",,");
-        let trace = trace_path.to_string_lossy().replace(',', ",,");
-        command.args(["-trace", &format!("events={events},file={trace}")]);
+enum TraceSource {
+    Hotplug,
+    Fixture(Profile),
+}
+
+fn storage_trace(
+    command: &mut Command,
+    output: &Path,
+    id: &str,
+    source: TraceSource,
+    enabled: Option<&std::ffi::OsStr>,
+) -> Result {
+    if enabled != Some(std::ffi::OsStr::new("1")) {
+        return Ok(());
     }
+    let trace_uart = match source {
+        TraceSource::Fixture(Profile::VirtioStreaming { reopen }) => !reopen,
+        TraceSource::Fixture(_) => return Ok(()),
+        TraceSource::Hotplug => false,
+    };
+    // Record notifications, file backend activity and used-ring publication
+    // without changing the storage device, guest deadline or verdict.
+    let events_path = output.join(format!("{id}.qemu.trace.events"));
+    let events = concat!(
+        "virtio_queue_notify\nvirtio_blk_handle_read\nvirtio_blk_handle_write\n",
+        "virtio_blk_req_complete\nvirtqueue_fill\nvirtqueue_flush\n",
+        "file_paio_submit\nthread_pool_submit\nthread_pool_complete\n",
+        "file_flush_fdatasync_failed\n",
+    );
+    // Only the isolated streaming writer needs UART output interleaved
+    // with backend events. The guest reports a timeout after the final
+    // acquire. An earlier backend trace alone cannot establish delivery.
+    let uart = if trace_uart { "serial_write\n" } else { "" };
+    fs::write(&events_path, [events, uart].concat())?;
+    let trace_path = output.join(format!("{id}.qemu.trace.log"));
+    let events = events_path.to_string_lossy().replace(',', ",,");
+    let trace = trace_path.to_string_lossy().replace(',', ",,");
+    command.args(["-trace", &format!("events={events},file={trace}")]);
     Ok(())
 }
 
@@ -2048,9 +2065,13 @@ fn test_case_with_disk(
     } else {
         None
     };
-    if let Profile::VirtioStreaming { reopen } = profile {
-        storage_trace(&mut qemu, &output, id, !reopen)?;
-    }
+    storage_trace(
+        &mut qemu,
+        &output,
+        id,
+        TraceSource::Fixture(profile),
+        std::env::var_os("BNIX_STORAGE_QEMU_TRACE").as_deref(),
+    )?;
     let mut child = qemu
         .args([
             "-serial",
@@ -3083,6 +3104,70 @@ fn stack_guard_verdict(lines: &[&str], exceptions: &[&str]) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_trace_selects_uart_only_for_streaming_commit() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let output =
+            std::env::temp_dir().join(format!("bnix,trace-{}-{nonce}", std::process::id()));
+        fs::create_dir(&output).unwrap();
+        let commit = Profile::VirtioStreaming { reopen: false };
+        let reopen = Profile::VirtioStreaming { reopen: true };
+        let base = concat!(
+            "virtio_queue_notify\nvirtio_blk_handle_read\nvirtio_blk_handle_write\n",
+            "virtio_blk_req_complete\nvirtqueue_fill\nvirtqueue_flush\n",
+            "file_paio_submit\nthread_pool_submit\nthread_pool_complete\n",
+            "file_flush_fdatasync_failed\n",
+        );
+        for (id, source, setting, expected) in [
+            (
+                "commit",
+                TraceSource::Fixture(commit),
+                Some("1"),
+                Some("serial_write\n"),
+            ),
+            ("reopen", TraceSource::Fixture(reopen), Some("1"), Some("")),
+            ("hotplug", TraceSource::Hotplug, Some("1"), Some("")),
+            (
+                "normal",
+                TraceSource::Fixture(Profile::Normal),
+                Some("1"),
+                None,
+            ),
+            ("unset", TraceSource::Fixture(commit), None, None),
+            ("off", TraceSource::Hotplug, Some("0"), None),
+        ] {
+            let mut command = Command::new("qemu-system-x86_64");
+            storage_trace(
+                &mut command,
+                &output,
+                id,
+                source,
+                setting.map(std::ffi::OsStr::new),
+            )
+            .unwrap();
+            let path = output.join(format!("{id}.qemu.trace.events"));
+            let mut args = command.get_args();
+            if let Some(extra) = expected {
+                assert_eq!(fs::read_to_string(&path).unwrap(), format!("{base}{extra}"));
+                let dir = output.to_string_lossy().replace(',', ",,");
+                let target =
+                    format!("events={dir}/{id}.qemu.trace.events,file={dir}/{id}.qemu.trace.log");
+                assert_eq!(args.next(), Some(std::ffi::OsStr::new("-trace")));
+                assert_eq!(args.next(), Some(std::ffi::OsStr::new(&target)));
+                fs::remove_file(path).unwrap();
+            } else {
+                assert!(!path.exists());
+            }
+            assert!(args.next().is_none());
+        }
+        fs::remove_dir(output).unwrap();
+    }
 
     #[test]
     fn hardware_profiles_require_matching_guest_diagnostics() {
