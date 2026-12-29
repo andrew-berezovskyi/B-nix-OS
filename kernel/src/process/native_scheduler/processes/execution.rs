@@ -32,34 +32,31 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
     pub(super) fn enter(
         run: Run,
         index: usize,
-        live: &'scope mut Live<'kernel>,
+        live: &'scope mut [Option<Live<'kernel>>; N],
         registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
         cpu: NativeCpuSlot,
         can_read: bool,
         external_files: bool,
     ) -> Completion {
-        assert_eq!(run.thread(), live.id);
-        let task = &mut live.task;
-        task.space
-            .require_inactive()
-            .expect("dispatch starts from the inactive root");
-        let kernel_root = paging::root();
-        let pin = registry
-            .pin(
-                index,
-                Processes::<N>::root_reservation(task),
-                cpu,
-                run.generation(),
-            )
+        let assigned = registry
+            .assign(live, index, cpu, run.generation(), |entry| {
+                assert_eq!(run.thread(), entry.id);
+                entry
+                    .task
+                    .space
+                    .require_inactive()
+                    .expect("dispatch starts from the inactive root");
+                Processes::<N>::root_reservation(&entry.task)
+            })
             .expect("exact native root execution pin");
         ExecutionLease {
-            task,
+            task: &mut assigned.record.task,
             registry,
-            pin,
+            pin: assigned.pin,
             run,
             index,
             cpu,
-            kernel_root,
+            kernel_root: paging::root(),
             can_read,
             external_files,
             _local: core::marker::PhantomData,
