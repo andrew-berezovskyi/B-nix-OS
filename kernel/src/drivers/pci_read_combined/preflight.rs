@@ -7,8 +7,10 @@ use bnix_rootfs::{
     Checkpoint,
     file::Credentials,
     file_write::{self, PlannerScratch, Request, StreamScratch},
+    inventory,
     publication_guard::Snapshot,
     recover, root_checksum,
+    space::Extent,
     volume_read::PathScratch,
 };
 use contract::{WIDTH, extent};
@@ -31,7 +33,7 @@ pub(super) struct Preview {
 pub(super) fn check(
     device: &mut impl BlockDevice,
     retained: Snapshot,
-    planner: PlannerScratch<'_>,
+    mut planner: PlannerScratch<'_>,
     path: PathScratch<'_>,
     sectors: &mut [[u8; WIDTH]],
 ) -> Result<Preview, &'static str> {
@@ -154,6 +156,31 @@ pub(super) fn check(
         .encode(device.geometry(), transfer)
         .map_err(|_| "combined-preview-encode")?;
     verify_pair(device, retained, transfer, root, leaf)?;
+    // These four pages are dead after preparation and checkpoint recovery.
+    // Reuse the exact mounted scratch budget. The proposed data sectors are
+    // already inspected separately; inventory only needs reachable metadata.
+    let [spare, proposed_inode] = stage else {
+        return Err("combined-preview-capacity");
+    };
+    let mut pages = [leaf, index, inode, spare];
+    scan_pair(
+        &mut ProjectedTree {
+            device,
+            inode: proposed_inode,
+            index: new_index,
+            root,
+        },
+        Snapshot {
+            slot: retained.slot ^ 1,
+            current: candidate,
+            previous: retained.current,
+        },
+        &mut planner,
+        &mut pages,
+    )?;
+    // Restore both *actual* ownership prefixes for the existing mount gate.
+    // A failed scan aborts admission; the caller still returns both banks.
+    scan_pair(device, retained, &mut planner, &mut pages)?;
     Ok(Preview {
         stages,
         inode: inode_id,
@@ -238,4 +265,195 @@ pub(super) fn verify_pair(
         return Err("combined-preview-peer");
     }
     Ok(())
+}
+
+/// Metadata-only overlay for the generation-nine inventory. Never consult
+/// unallocated destinations on the backing reader. The retained generation
+/// keeps its own root, first index page and original report inode.
+struct ProjectedTree<'a, D> {
+    device: &'a mut D,
+    inode: &'a [u8; WIDTH],
+    index: &'a [u8; WIDTH],
+    root: &'a [u8; WIDTH],
+}
+
+impl<D: BlockDevice> BlockDevice for ProjectedTree<'_, D> {
+    type Error = ();
+
+    fn geometry(&self) -> Geometry {
+        self.device.geometry()
+    }
+
+    fn read_blocks(&mut self, range: core::ops::Range<u64>, out: &mut [u8]) -> Result<usize, ()> {
+        if out.len() != WIDTH || range.end.checked_sub(range.start) != Some(1) {
+            return Err(());
+        }
+        match range.start {
+            1107 => out.copy_from_slice(self.inode),
+            1108 => out.copy_from_slice(self.index),
+            1109 => out.copy_from_slice(self.root),
+            3..=1104 => return self.device.read_blocks(range, out).map_err(|_| ()),
+            _ => return Err(()),
+        }
+        Ok(WIDTH)
+    }
+}
+
+// A claim bank includes its companion's root. Generation eight paired with
+// root 1109 therefore needs a fresh scan, even though its own bytes are old.
+#[inline(never)]
+fn scan_pair(
+    device: &mut impl BlockDevice,
+    pair: Snapshot,
+    banks: &mut PlannerScratch<'_>,
+    pages: &mut [&mut [u8; WIDTH]; 4],
+) -> Result<(), &'static str> {
+    let limits = contract::resources(9);
+    let [root, peer_root, leaf, inode] = pages;
+    let mut scan = |point, other, claims: &mut [Extent], page: &mut [u8]| {
+        inventory::scan(
+            device,
+            point,
+            Some(other),
+            inventory::Scratch {
+                nodes: banks.nodes,
+                jobs: banks.jobs,
+                claims,
+                root: page,
+                leaf: *leaf,
+                inode: *inode,
+            },
+            limits.scan,
+        )
+        .map_err(|_| "combined-preview-inventory")
+    };
+    let active = scan(pair.current, pair.previous, banks.current_claims, *root)?;
+    let retained = scan(
+        pair.previous,
+        pair.current,
+        banks.previous_claims,
+        *peer_root,
+    )?;
+    let selected =
+        contract::TreeView::from_scan(pair.current, *root, &active, banks.current_claims)?;
+    let peer =
+        contract::TreeView::from_scan(pair.previous, *peer_root, &retained, banks.previous_claims)?;
+    contract::check_views(device.geometry(), pair.slot, &selected, &peer, &limits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{FIRST, TAG, initial_image, sector};
+    use super::*;
+
+    struct Reader(Vec<u8>);
+
+    impl BlockDevice for Reader {
+        type Error = ();
+
+        fn geometry(&self) -> Geometry {
+            contract::geometry()
+        }
+
+        fn read_blocks(
+            &mut self,
+            range: core::ops::Range<u64>,
+            out: &mut [u8],
+        ) -> Result<usize, ()> {
+            assert_eq!(range.end, range.start + 1);
+            assert!(
+                range.start < 1105,
+                "no staged sector can come from the reader"
+            );
+            let start = (FIRST + range.start) as usize * WIDTH;
+            out.copy_from_slice(&self.0[start..start + WIDTH]);
+            Ok(WIDTH)
+        }
+    }
+
+    #[test]
+    fn combined_scale_preview_scans_both_trees_with_their_proposed_peer_root() {
+        let mut media = Reader(initial_image(TAG));
+        let mut root = [0; WIDTH];
+        let mut index = [0; WIDTH];
+        let mut inode = [0; WIDTH];
+        wire::root_sector(1109, &mut root).unwrap();
+        wire::index_page(1108, 0, 29, &mut index).unwrap();
+        wire::metadata(1107, &mut inode).unwrap();
+        let old = recover(&mut media, &mut [0; WIDTH]).unwrap();
+        let original = Snapshot {
+            slot: old.slot,
+            current: old.checkpoint,
+            previous: old.other.unwrap(),
+        };
+        let next = Snapshot {
+            slot: 0,
+            current: Checkpoint {
+                volume: contract::VOLUME,
+                generation: NonZeroU64::new(9).unwrap(),
+                root_lba: 1109,
+                root_checksum: root_checksum(&root),
+            },
+            previous: original.current,
+        };
+        let demand = contract::resources(9).planner;
+        let mut banks = PlannerScratch {
+            nodes: &mut vec![inventory::Node::default(); demand.nodes],
+            jobs: &mut vec![inventory::DirectoryJob::default(); demand.jobs],
+            current_claims: &mut vec![extent(0, 0); demand.claims],
+            previous_claims: &mut vec![extent(0, 0); demand.claims],
+        };
+        let mut pages = [[0u8; WIDTH]; 4];
+        let pages = &mut pages.each_mut();
+        scan_pair(&mut media, original, &mut banks, pages).unwrap();
+        let before = banks.current_claims[..1021].to_vec();
+        let peer = banks.previous_claims[..1021].to_vec();
+        let mut projection = ProjectedTree {
+            device: &mut media,
+            inode: &inode,
+            index: &index,
+            root: &root,
+        };
+        scan_pair(&mut projection, next, &mut banks, pages).unwrap();
+        assert_eq!(banks.previous_claims[0], extent(3, 4));
+        assert!(banks.previous_claims[..1021].contains(&extent(1109, 1110)));
+        // A well-formed inode with the same length and extent count but a
+        // displaced replacement run must fail the independent ownership map.
+        let mut moved = [0; WIDTH];
+        bnix_rootfs::inode::encode(
+            contract::geometry(),
+            1107,
+            bnix_rootfs::inode::Metadata {
+                inode: NonZeroU64::new(2).unwrap(),
+                uid: contract::OWNER.uid,
+                gid: contract::OWNER.gid,
+                mode: 0o640,
+                len_bytes: 32 * 1024 * 1024,
+            },
+            &[
+                extent(70000, 102767),
+                extent(1200, 1202),
+                extent(2001, 34768),
+            ],
+            &mut moved,
+        )
+        .unwrap();
+        projection.inode = &moved;
+        assert_eq!(
+            scan_pair(&mut projection, next, &mut banks, pages),
+            Err("combined-metadata")
+        );
+        // The proposed tree no longer reaches the previous report inode;
+        // the retained scan must still observe a damaged original sector.
+        projection.inode = &inode;
+        sector(&mut projection.device.0, 90)[0] ^= 1;
+        assert_eq!(
+            scan_pair(&mut projection, next, &mut banks, pages),
+            Err("combined-preview-inventory")
+        );
+        sector(&mut projection.device.0, 90)[0] ^= 1;
+        scan_pair(&mut media, original, &mut banks, pages).unwrap();
+        assert_eq!(&banks.current_claims[..1021], before);
+        assert_eq!(&banks.previous_claims[..1021], peer);
+    }
 }
