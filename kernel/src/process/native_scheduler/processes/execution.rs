@@ -3,12 +3,40 @@
 //! has no access to the queue, other tasks, conditions, frame owner or files.
 
 use super::{
-    Completion, Error, Live, Processes, RootIdentity, RootRegistry, Slice, Task,
+    Completion, Error, FrameAccess, Live, Pid, Processes, RootIdentity, RootRegistry, Slice, Task,
+    native_files,
     root_ledger::ExecutionPin,
     runnable_owner::{BoundRun, RunnableOwner},
+    service_slots::ServiceSlots,
 };
 use crate::arch::{mp::NativeCpuSlot, paging};
 use crate::process::idle_native_owner;
+
+/// The caller supplies exactly one canonical slot. Keep its root charged
+/// until the archive row is closed and teardown leaves only the root frame.
+pub(super) fn retire_task<'kernel, const N: usize>(
+    live: &mut Option<Live<'kernel>>,
+    index: usize,
+    id: Pid,
+    registry: &RootRegistry<RootIdentity, NativeCpuSlot, N>,
+    archive_files: &mut ServiceSlots<Pid, native_files::Files<'kernel>, N>,
+    frames: &mut impl FrameAccess,
+) {
+    assert!(archive_files.owns(index, id));
+    let detached = registry
+        .detach(live, index, |entry| {
+            assert_eq!(entry.id, id);
+            Processes::<N>::root_reservation(&entry.task)
+        })
+        .expect("native root retirement accounting");
+    assert!(archive_files.retire(index, id));
+    let retained = detached.record.task.retire_retaining_root(frames);
+    assert_eq!(retained.accounted_frames(), detached.reservation.frames);
+    registry
+        .commit_retirement(detached.retirement)
+        .expect("withdraw exact closed reservation before root release");
+    assert_eq!(retained.release(frames), detached.reservation.frames);
+}
 
 /// A private, consuming lease tied to the original verified BSP. No lock
 /// guard spans execution. Dropping a lease cannot release an unverified pin.
