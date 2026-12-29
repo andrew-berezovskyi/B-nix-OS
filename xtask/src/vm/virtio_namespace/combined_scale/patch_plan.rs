@@ -8,6 +8,8 @@ extern crate alloc;
 use super::layout::Demand;
 #[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/planner/owner.rs"]
 mod planner;
+#[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/planner/workspace.rs"]
+mod workspace;
 
 use super::*;
 use bnix_rootfs::{
@@ -131,22 +133,40 @@ impl PlannerWorkspace for Fixture<'_> {
         &mut self,
         run: impl FnOnce(file_write::PlannerRead<'_, Self>, file_write::PlannerScratch<'_>) -> R,
     ) -> Option<R> {
-        let mut loan = self.enrollment.take(self.banks.binding())?;
-        assert_eq!(loan.identity(), self.identity);
-        assert_eq!(
-            self.banks.identity().map(|(_, len, cap)| (len, cap)),
-            [(0, 0); 4]
-        );
-        let result = run(file_write::PlannerRead::new(self), loan.scratch());
-        // Publication must rescan the actual tree after every scratch value
-        // has been cleared. The enrollment validates each bank in order.
-        let scratch = loan.scratch();
-        scratch.nodes.fill(inventory::Node::default());
-        scratch.jobs.fill(inventory::DirectoryJob::default());
-        scratch.current_claims.fill(EMPTY);
-        scratch.previous_claims.fill(EMPTY);
-        assert_eq!(loan.identity(), self.identity);
-        assert!(self.enrollment.restore(self.banks.binding(), loan));
+        let identity = self.identity;
+        let (result, sizes) = planner::Enrollment::with_scratch(
+            self,
+            |device| {
+                if device.banks.nodes.is_empty() {
+                    assert_eq!(
+                        device.banks.identity().map(|(_, len, cap)| (len, cap)),
+                        [(0, 0); 4]
+                    );
+                } else {
+                    assert_eq!(device.banks.identity(), identity);
+                }
+                Some((&device.enrollment, device.banks.binding()))
+            },
+            |reader, scratch| {
+                let result = run(
+                    reader,
+                    file_write::PlannerScratch {
+                        nodes: scratch.nodes,
+                        jobs: scratch.jobs,
+                        current_claims: scratch.current_claims,
+                        previous_claims: scratch.previous_claims,
+                    },
+                );
+                // Publication must rescan the actual tree after the planner
+                // has relinquished every scratch value.
+                scratch.nodes.fill(inventory::Node::default());
+                scratch.jobs.fill(inventory::DirectoryJob::default());
+                scratch.current_claims.fill(EMPTY);
+                scratch.previous_claims.fill(EMPTY);
+                result
+            },
+        )?;
+        assert_eq!(sizes, identity.map(|(_, len, cap)| (len, cap)));
         assert_eq!(self.banks.identity(), self.identity);
         self.loans += 1;
         Some(result)

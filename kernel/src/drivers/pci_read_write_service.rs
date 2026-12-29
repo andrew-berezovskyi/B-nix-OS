@@ -309,59 +309,39 @@ impl PlannerWorkspace for StorageWritable<'_, '_> {
             return None;
         }
         let volume = self.volume_id();
-        let Some(mut arrays) = self
-            .native
-            .as_mut()
-            .and_then(|owners| owners.first_mut())
-            .and_then(|authority| {
+        self.planner_loan_active = true;
+        #[cfg(not(feature = "vm-test"))]
+        let before_heap = crate::memory::heap::usage();
+        let loan = storage_native::Enrollment::with_scratch(
+            self,
+            |device| {
+                let authority = device.native.as_mut()?.first_mut()?;
                 if authority.scope.guid(3) != volume {
                     return None;
                 }
-                authority.planner.as_ref()?.take(
+                Some((
+                    authority.planner.as_ref()?,
                     authority
                         .inventory
                         .banks(&mut authority.planner_peer_claims),
-                )
-            })
-        else {
-            self.poison_planner_loan();
-            return None;
-        };
-        self.planner_loan_active = true;
-        let identity = arrays.identity();
-        #[cfg(not(feature = "vm-test"))]
-        let before_heap = crate::memory::heap::usage();
-
-        // The read-only view cannot move the native owner or mutate storage.
-        // R may be an ordinary error; restore the exact arrays before handing
-        // that result back, and before any independent candidate scan.
-        let result = run(PlannerRead::new(self), arrays.scratch());
-        let same_storage = arrays.identity() == identity;
-        let restored = match self.native.as_mut().and_then(|owners| owners.first_mut()) {
-            Some(authority) => authority.planner.as_ref().is_some_and(|planner| {
-                planner.restore(
-                    authority
-                        .inventory
-                        .banks(&mut authority.planner_peer_claims),
-                    arrays,
-                )
-            }),
-            None => false,
-        };
+                ))
+            },
+            run,
+        );
         self.planner_loan_active = false;
-        if !restored || !same_storage {
+        let Some((result, _sizes)) = loan else {
             self.poison_planner_loan();
             return None;
-        }
+        };
         #[cfg(not(feature = "vm-test"))]
         {
             let after_heap = crate::memory::heap::usage();
             let [
-                (_, nodes, node_capacity),
-                (_, jobs, job_capacity),
-                (_, current, current_capacity),
-                (_, previous, previous_capacity),
-            ] = identity;
+                (nodes, node_capacity),
+                (jobs, job_capacity),
+                (current, current_capacity),
+                (previous, previous_capacity),
+            ] = _sizes;
             crate::arch::serial::line(format_args!(
                 "BNIX_STORAGE_PLANNER_LOAN nodes={nodes} jobs={jobs} current_claims={current} previous_claims={previous} node_capacity={node_capacity} job_capacity={job_capacity} current_capacity={current_capacity} previous_capacity={previous_capacity} same_storage=1 restored=1 poisoned={} live_before={} live_after={} allocations_before={} allocations_after={}",
                 u8::from(self.poisoned),
