@@ -2,6 +2,8 @@
 
 ## Current baseline
 
+The integration ref advanced to 81dee69. Start with the [supervisor wake and staging checkpoint](checkpoints/2026-12-29.md#supervisor-wake-and-staging). Inspect the exact tip of codex/m4-dec29-wake-stage-pair and its workflow before promotion. Never grant an ordinary user route based on the supervisor IPI alone.
+
 Start at [terminal observation and controller handoff](checkpoints/2026-12-29.md#terminal-observation-and-controller-handoff). Confirm codex/m4-dec20-integration at or after 77673a9 and check the latest candidate refs before switching. Preserve both direct storage failures (74a0bfd and 461c12c) even though 53154a0 passed. Require all eight jobs including ordinary-combined-storage. Check CPU and storage manifests under ~/bnix-m4-<short-sha>/target from the corresponding archive root.
 
 The ordinary execution owner remains the BSP. Next establish CPU-local privileged entry and IRQ ownership, a local preemption and wake path, then concurrent dispatch with checked mapping lifetime, IPC and migration. In parallel reserve both current and prospective planner capacity, then prove native staged publication and interruption safety before allowing writes. Never infer writable tag 0x43 support from the portable mounted planner or inline guard.

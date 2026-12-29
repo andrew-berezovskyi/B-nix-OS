@@ -14,6 +14,8 @@ python3 -B tools/qa/stream_trace.py --fixture native-multi --serial "$p.serial.l
 
 Use `--raw` only with an explicitly identified regular fixture. The job does not guess the disk by modification time. Set `BNIX_STORAGE_QEMU_TRACE=1` before running `storage-native-service` or `storage-rename-service` to include UART and queue events in writer traces. The parser checks the operation, outstanding barrier and counters. Its success reports analysis only. Never convert a missing guest completion to success from later queue activity.
 
+The offline report's `post_timeout` field compares a single adjacent guest sample to the fixed terminal verdict. Missing older samples remain absent. Reject duplicate, out-of-order or malformed samples and impossible counter jumps. An advance by one, including 65535 to zero, only describes the later observation. The QEMU queue trace is not a guest index readback.
+
 ## Combined read-only volume
 
 Run `cargo xtask test --suite storage-combined-service` on Linux with pinned dependencies. The runner creates new regular files and checks their complete SHA-256 before and after each guest. Never pass a host device. The private shell uses the ordinary scheduler and descriptor path with an explicit Q35 read-only profile. For both qemu64 and max require:

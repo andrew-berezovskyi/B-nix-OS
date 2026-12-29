@@ -2,6 +2,8 @@
 
 ## December 29
 
+The [81dee69 candidate](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/52521553259) passed 8/8 before fast-forward from 77673a9. Track the [integration replay](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/52525198850) separately. Next check the [paired gate](../checkpoints/2026-12-29.md#supervisor-wake-and-staging) before further promotion.
+
 Current advancement, failed direct barriers and retained candidates are indexed in the [controller handoff](../checkpoints/2026-12-29.md#terminal-observation-and-controller-handoff). The earlier promotion entries below are historical. Preserve the original verdict on each SHA and require owner review before main.
 
 Promoted namespace-trace at 1c238da by fast-forward after its 7/7 result, local regressions and independent review. The new [integration run](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/52509632986) is separate. The next candidate chain is [unlink recovery](../checkpoints/2026-12-29.md#unlink-recovery), then the [combined read-only gate](../TESTING.md#combined-read-only-volume). Check every job on the exact SHA. No promotion to main.

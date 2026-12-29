@@ -1,6 +1,6 @@
 # Task board
 
-Integration reached 77673a9. Review the 81dee69 successor chain with both direct failures retained. Kernel owns the first addressed AP wake after park. Platform owns the tag43 guard and paired inventory lifetime. QA independently checks guest ownership, the two storage traces and exact fixture bytes. The lead owns entry verdicts, pre-publication wire checks, CI and promotion. Never publish the directed-wake runner without the matching kernel.
+Integration reached 81dee69. Review the [paired successor](../checkpoints/2026-12-29.md#supervisor-wake-and-staging) with both direct failures retained. Kernel owns AP wake expiry and CPU-local entry. Platform owns tag43 staged content and paired inventory lifetime. QA independently checks guest ownership, the two storage traces and exact fixture bytes. The lead owns entry verdicts, pre-publication wire checks, CI and promotion. Never publish the directed-wake runner without the matching kernel.
 
 See the [December 29 dependency list](../checkpoints/2026-12-29.md#dependencies) for active Kernel, Platform, QA and integration work. Serialize timed storage guests and preserve the main approval gate.
 
