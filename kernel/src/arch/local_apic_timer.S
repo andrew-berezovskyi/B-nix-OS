@@ -1,4 +1,4 @@
-/* Bounded private CPL0 AP local timer window. No HLT or user entry. */
+/* Private CPL0 AP windows. Only the guarded successor may sleep. */
 .section .text
 .global bnix_ap_boot_timer_window
 bnix_ap_boot_timer_window:
@@ -9,8 +9,20 @@ bnix_ap_boot_timer_resume:
     cli
     ret
 
-.global bnix_ap_boot_timer_gate
-bnix_ap_boot_timer_gate:
+.global bnix_ap_boot_idle_window
+bnix_ap_boot_idle_window:
+    /* A verified, live and independently vectored deadline is mandatory.
+       STI's interrupt shadow includes HLT even for an already pending IPI. */
+    sti
+    hlt
+.global bnix_ap_boot_idle_resume
+bnix_ap_boot_idle_resume:
+    cli
+    ret
+
+.macro bnix_private_gate name, vector
+.global \name
+\name:
     cld
     pushfq
     and qword ptr [rsp], -262145
@@ -27,6 +39,7 @@ bnix_ap_boot_timer_gate:
     push r12
     /* Ten spills precede the complete architectural five-word frame. */
     lea rdi, [rsp + 80]
+    mov esi, \vector
     mov r12, rsp
     and rsp, -16
     call bnix_ap_boot_timer_irq
@@ -42,6 +55,14 @@ bnix_ap_boot_timer_gate:
     pop rcx
     pop rax
     iretq
+
+.endm
+
+bnix_private_gate bnix_ap_boot_timer_gate, {timer}
+bnix_private_gate bnix_ap_boot_wake_gate, {directed}
+bnix_private_gate bnix_ap_boot_repeat_gate, {repeat}
+bnix_private_gate bnix_ap_boot_watchdog_gate, {watchdog}
+.purgem bnix_private_gate
 
 .global bnix_ap_boot_timer_spurious
 bnix_ap_boot_timer_spurious:
