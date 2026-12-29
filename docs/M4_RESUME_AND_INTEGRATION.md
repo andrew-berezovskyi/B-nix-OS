@@ -1,5 +1,7 @@
 # M4 resumption and native integration
 
+The [repeat wake candidate](checkpoints/2026-12-29.md#repeat-wake-handoff) moves sender agreement before watchdog setup. Require exact generation, owner, EOI and joined delivery before park. A send claim alone cannot prove delivery. The queued return still needs a cross-CPU transport, quiescence proof and safe per-CPU service access before ordinary AP dispatch.
+
 Follow the [dispatch and storage evidence](checkpoints/2026-12-29.md#dispatch-and-storage-handoff). A vacant local context under masked interrupts is a prerequisite for teardown. It cannot acknowledge a remote CPU stop. An exact scratch return verifies one loan only. Require fresh authorization, source validation, allocation and both durable barriers for any future writable combined request.
 
 Start with the [December 29 checkpoint](checkpoints/2026-12-29.md) and check exact branch ancestry before taking an outstanding candidate. The parent wait publication and final-barrier EIO test are on the integration branch. The native planner now has scoped tag40 and tag42 evidence. Do not assume those measurements apply to the compact node layout or the combined large namespace.

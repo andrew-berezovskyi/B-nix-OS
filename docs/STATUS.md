@@ -1,5 +1,7 @@
 # B-nix OS 2.0 status
 
+M4 remains in progress. [AP repeat wake and storage placement](checkpoints/2026-12-29.md#repeat-wake-handoff) records a failed four-CPU boot and the subsequent candidate checks. Do not promote on host results alone.
+
 The [integration range replay](checkpoints/2026-12-29.md#range-barrier-incident) recorded a late backend FLUSH reply before the requested interruption. Dirty-range export reduces redundant host writes. The guest deadline and recovery criteria remain unchanged.
 
 Integration advanced through e81be41. The [dispatch and storage handoff](checkpoints/2026-12-29.md#dispatch-and-storage-handoff) distinguishes read-only placement, supervisor wake and process ownership checks from general mutable multi-page storage and ordinary parallel process execution. Both remain open, as does the [intermittent FLUSH deadline](checkpoints/2026-12-29.md#integration-replay-failure-on-unlink).

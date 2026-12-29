@@ -2,6 +2,8 @@
 
 ## December 29
 
+Hold promotion after the [806846f production failure](../checkpoints/2026-12-29.md#repeat-wake-handoff) until the successor passes ordinary boot, relevant regressions, independent review and exact CI. Keep main unchanged.
+
 Preserve the [e81be41 range failure](../checkpoints/2026-12-29.md#range-barrier-incident). Its local reproduction workload on b15b8ff uses the same guest deadline, a fully initialized regular file and a smaller dirty write set. Require exact remote checks before further promotion.
 
 81dee69 failed the integration unlink replay. e81be41 passed all eight candidate jobs and advanced by fast-forward. See [exact runs and pending successors](../checkpoints/2026-12-29.md#dispatch-and-storage-handoff). Do not infer a resolved FLUSH defect from a subsequent pass.

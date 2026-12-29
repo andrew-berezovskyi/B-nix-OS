@@ -1,5 +1,7 @@
 # Build and test
 
+For the [repeat wake regression](checkpoints/2026-12-29.md#repeat-wake-handoff), run `bash tools/qa/host-checks.sh` then `cargo xtask test --suite production` on the exact export. Preserve serial, QEMU log and ISO digest per failure. Distinguish a missed offer, failed preparation, READY expiry and unconfirmed delivery after a send claim. A timeout waiting for a phase is inconclusive about the receiver's timer. Follow with `cargo xtask test --suite apic-refusal` and the scheduler suites. Never substitute isolated AP context tests for normal boots.
+
 ## Seventh publication and missing acknowledgments
 
 Run `cargo xtask test --suite storage-seventh-recovery` on Linux. Four fresh 2 MiB regular images are attached read-only under qemu64 and max. Before publication only absolute sectors 88 through 90 differ from generation 18. After publication sector 64 changes as well. Require the pinned whole-image hashes before and after each boot, the exact generation pair and root, descriptor teardown, the 600-byte report and the ordinary shell verdict. The published image is byte-identical to the failed native-multi-max archive 18142182213. This checks recovery from both complete records. It neither injects a lost completion nor tests a torn record.

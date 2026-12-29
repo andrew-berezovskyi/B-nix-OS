@@ -2,6 +2,8 @@
 
 ## Current baseline
 
+Start with the [repeat wake handoff](checkpoints/2026-12-29.md#repeat-wake-handoff). Inspect the exact successor production logs and workflow before promotion. Preserve the 806846f failure. Review separate child queue reservations and combined data preview independently. Neither enables ordinary AP execution or durable combined writes.
+
 Inspect the [range barrier incident](checkpoints/2026-12-29.md#range-barrier-incident) before interpreting later CI passes. Keep the original failure. Recheck the dirty-range export on the exact candidate, then pair the combined placement runner and kernel.
 
 Read the [dispatch and storage handoff](checkpoints/2026-12-29.md#dispatch-and-storage-handoff) first. Verify the remote tip against e81be41 and inspect the latest exact candidate workflow before promotion. Never grant an ordinary user route based on the supervisor IPI alone. Earlier entries below retain their historical verdicts.
