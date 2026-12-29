@@ -2,7 +2,7 @@
 
 ## Current baseline
 
-Start with the [December 29 integration record](checkpoints/2026-12-29.md#subsequent-validation). The last confirmed promotion was `2bae36d265a25e992df95150d81498dfe4a2bc80`. Check `codex/m4-dec20-integration` against GitHub before replaying any merge. The successive joint verification branches are `codex/m4-dec29-ownership-check` (8399558), `codex/m4-dec29-guarded-recovery` (cc76ebc) and `codex/m4-dec29-scale-cuts` (6dfd865 source). Each descends from its predecessor. Require exact green CI, relevant local checks and independent review before advancing. Investigate the [separate streaming failures](checkpoints/2026-12-29.md#traced-streaming-control) using fresh media on Linux. Main remains owner-gated.
+Start with the [December 29 integration record](checkpoints/2026-12-29.md#dispatch-and-volume-ownership). Confirm `codex/m4-dec20-integration` on GitHub before replaying any merge. The ordered candidate chain from `8399558e6a0abb3f5b07cc5d5027470dad699a79` is guarded-recovery (cc76ebc), scale-cuts (1ef3fa8), stock-proof (c4e89da), route-loans (09c8377), all under `codex/m4-dec29-`. Require exact green CI, relevant local checks and independent review before advancing. Investigate the [separate streaming failures](checkpoints/2026-12-29.md#traced-streaming-control) using fresh media on Linux. Main remains owner-gated.
 
 ## Previous handoffs
 
