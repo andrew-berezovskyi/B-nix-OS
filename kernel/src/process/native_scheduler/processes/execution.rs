@@ -9,7 +9,7 @@ use super::{
     native_files,
     root_ledger::ExecutionPin,
     runnable_owner::{BoundRun, RunnableOwner},
-    service_slots::ServiceSlots,
+    service_slots::{SelectedOwner, ServiceSlots},
 };
 use crate::arch::{mp::NativeCpuSlot, paging};
 use crate::process::idle_native_owner;
@@ -40,14 +40,36 @@ pub(super) fn retire_task<'kernel, const N: usize>(
     assert_eq!(retained.release(frames), detached.reservation.frames);
 }
 
+/// The reducer retains one canonical physical record and a borrow of the
+/// matching archive ID. Only the shorter mapping loan enters the executor;
+/// neither this slot nor a borrowed context can travel through the inbox.
+#[must_use]
+pub(super) struct ReturnSlot<'scope, 'kernel, const N: usize> {
+    pub(super) record: &'scope mut Option<Live<'kernel>>,
+    pub(super) row: SelectedOwner<'scope, Pid>,
+    pub(super) registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
+}
+
+// This local record is reducer bookkeeping, not an executor payload.
+// A future change to Live or to a row key must not turn it into one.
+const _: fn() = || {
+    trait Local<Marker> {
+        fn check() {}
+    }
+    struct Transfer;
+    struct Share;
+    impl<T> Local<()> for T {}
+    impl<T: Send> Local<Transfer> for T {}
+    impl<T: Sync> Local<Share> for T {}
+    let _ = <ReturnSlot<'static, 'static, 8> as Local<_>>::check;
+};
+
 /// Only the masked BSP may turn a published return into scheduler work.
 /// Verify the queue grant before reading the selected record. Even a failed
 /// slice must consume its exact inactive root receipt before error handling.
 pub(super) fn accept_completion<const N: usize>(
-    live: &Option<Live<'_>>,
+    selected: ReturnSlot<'_, '_, N>,
     owners: &RunnableOwner<N, { super::OWNER_QUEUES }, N>,
-    files: &ServiceSlots<Pid, native_files::Files<'_>, N>,
-    registry: &RootRegistry<RootIdentity, NativeCpuSlot, N>,
     completion: Completion,
 ) -> ReturnedSlice {
     let Completion {
@@ -65,11 +87,12 @@ pub(super) fn accept_completion<const N: usize>(
         )
         .expect("verified bootstrap reducer and exact returning generation");
     let id = run.thread();
-    let entry = live.as_ref().expect("registered return slot");
+    let entry = selected.record.as_ref().expect("registered return slot");
     assert_eq!(entry.id, id);
-    assert!(files.owns(receipt.slot(), id));
+    assert!(selected.row.confirms(receipt.slot(), id));
     let current = Processes::<N>::root_reservation(&entry.task);
-    let index = registry
+    let index = selected
+        .registry
         .consume_return(receipt, origin, run.generation(), current)
         .expect("exact inactive continuation handoff");
     ReturnedSlice { run, index, result }
@@ -95,17 +118,18 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
     /// file or process table authority, may be borrowed during execution.
     pub(super) fn prepare(
         run: BoundRun<NativeCpuSlot>,
-        index: usize,
-        live: &'scope mut Option<Live<'kernel>>,
-        registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
+        selected: &'scope mut ReturnSlot<'_, 'kernel, N>,
         can_read: bool,
         external_files: bool,
     ) -> Self {
         let cpu = idle_native_owner().expect("entry requires its verified idle owner");
         assert_eq!(cpu, run.slot());
         assert!(paging::interrupts_disabled());
+        let index = selected.row.index();
+        assert!(selected.row.confirms(index, run.thread()));
+        let registry = selected.registry;
         let assigned = registry
-            .assign(live, index, cpu, run.generation(), |entry| {
+            .assign(selected.record, index, cpu, run.generation(), |entry| {
                 assert_eq!(run.thread(), entry.id);
                 entry
                     .task

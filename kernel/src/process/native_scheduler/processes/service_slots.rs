@@ -3,6 +3,27 @@
 
 pub(super) struct ServiceSlots<K, T, const N: usize>([Option<(K, T)>; N]);
 
+#[cfg(any(not(feature = "vm-test"), test))]
+/// Borrow just the physical row's stored key. Unlike a copied dispatch ID,
+/// this witness excludes retirement and reuse until the reducer consumes it.
+/// No reference to the descriptor payload or the service table is exposed.
+pub(super) struct SelectedOwner<'row, K> {
+    index: usize,
+    id: &'row K,
+    _local: core::marker::PhantomData<*const ()>,
+}
+
+#[cfg(any(not(feature = "vm-test"), test))]
+impl<K: Eq> SelectedOwner<'_, K> {
+    pub(super) fn index(&self) -> usize {
+        self.index
+    }
+
+    pub(super) fn confirms(&self, index: usize, id: K) -> bool {
+        self.index == index && self.id == &id
+    }
+}
+
 impl<K: Copy + Eq, T, const N: usize> ServiceSlots<K, T, N> {
     pub(super) const fn new() -> Self {
         Self([const { None }; N])
@@ -22,6 +43,17 @@ impl<K: Copy + Eq, T, const N: usize> ServiceSlots<K, T, N> {
         self.0
             .iter()
             .position(|row| matches!(row, Some((owner, _)) if *owner == id))
+    }
+
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(super) fn select(&self, id: K) -> Option<SelectedOwner<'_, K>> {
+        let index = self.index_of(id)?;
+        let (owner, _) = self.0[index].as_ref()?;
+        Some(SelectedOwner {
+            index,
+            id: owner,
+            _local: core::marker::PhantomData,
+        })
     }
 
     pub(super) fn owns(&self, index: usize, id: K) -> bool {

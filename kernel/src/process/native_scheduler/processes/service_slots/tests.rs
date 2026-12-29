@@ -4,6 +4,31 @@ use super::ServiceSlots;
 use core::cell::Cell;
 
 #[test]
+fn selected_owner_confirms_only_the_registered_row_and_excludes_reuse_until_consumed() {
+    struct Descriptor;
+    let mut slots = ServiceSlots::<u64, Descriptor, 3>::new();
+    assert!(slots.select(91).is_none());
+    assert!(slots.attach(2, 91, Descriptor));
+    assert!(slots.attach(0, 34, Descriptor));
+    {
+        let selected = slots.select(91).unwrap();
+        assert_eq!(selected.index(), 2);
+        assert!(selected.confirms(2, 91));
+        assert!(!selected.confirms(0, 91));
+        assert!(!selected.confirms(2, 34));
+        assert!(!selected.confirms(0, 34));
+        assert!(!selected.confirms(usize::MAX, 91));
+        assert!(slots.select(34).unwrap().confirms(0, 34));
+    }
+    assert!(slots.retire(2, 91));
+    assert!(slots.select(91).is_none());
+    assert!(slots.attach(2, 47, Descriptor));
+    let replacement = slots.select(47).unwrap();
+    assert!(!replacement.confirms(2, 91));
+    assert!(replacement.confirms(2, 47));
+}
+
+#[test]
 fn admission_rejects_duplicate_identity_occupied_slot_and_invalid_index_without_replacement() {
     let mut slots = ServiceSlots::<u64, u32, 3>::new();
     assert!(slots.is_empty());

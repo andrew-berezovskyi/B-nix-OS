@@ -1133,7 +1133,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let mut trace_yield_successor = false;
         let outcome = 'schedule: loop {
             let (queue, generation);
-            let (lease, ready_owner, ticket, receiver, active) = {
+            let (run, mut selected, ready_owner, ticket, receiver, active, can_read) = {
                 let Self {
                     owners,
                     waiting,
@@ -1214,9 +1214,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 }
                 // Never scan peer tasks for dispatch. ExecutionLease::prepare
                 // independently verifies the selected live ID before pinning.
-                let index = files
-                    .index_of(id)
-                    .expect("ready process owns an archive row");
+                let row = files.select(id).expect("ready process owns an archive row");
+                let selected = execution::ReturnSlot {
+                    record: &mut live[row.index()],
+                    row,
+                    registry: root_ledger,
+                };
                 let physical = run.slot().index();
                 queue = run.queue();
                 generation = run.generation();
@@ -1225,18 +1228,24 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 let (ticket, receiver) = completions
                     .reserve_pair(physical, queue, generation)
                     .expect("unique completion capacity for active dispatch");
-                let lease = execution::ExecutionLease::prepare(
+                (
                     run,
-                    index,
-                    &mut live[index],
-                    root_ledger,
+                    selected,
+                    owners,
+                    ticket,
+                    receiver,
+                    active,
                     console.may_read(id),
-                    external.is_some(),
-                );
-                // End all service borrows before entry, including when the
-                // just-awakened console reader is selected on this turn.
-                (lease, owners, ticket, receiver, active)
+                )
             };
+            // The dispatch-side reborrow of this one task ends on withdrawal.
+            // No descriptor or table authority enters the guest lease.
+            let lease = execution::ExecutionLease::prepare(
+                run,
+                &mut selected,
+                can_read,
+                external.is_some(),
+            );
             let completion = lease.execute(ready_owner, active);
             assert_eq!(completion.accepted.generation(), generation);
             assert_eq!(completion.accepted.queue(), queue);
@@ -1253,24 +1262,11 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             // Consume the origin receipt against only the canonical slot.
             // Requeue needs no frame or service authority, and must never
             // inspect the continuation once it is visible on the ready FIFO.
-            let Self {
-                live,
-                owners,
-                archive_files,
-                root_ledger,
-                ..
-            } = &owner[0];
-            let returned = execution::accept_completion(
-                &live[completion.receipt.slot()],
-                owners,
-                archive_files,
-                root_ledger,
-                completion,
-            );
+            let returned = execution::accept_completion(selected, ready_owner, completion);
             if let Ok(Slice::Preempted | Slice::Blocked(Blocking::Yield)) = &returned.result {
                 let run = returned.run;
                 let id = run.thread();
-                owners
+                ready_owner
                     .requeue_after_slice(&run)
                     .expect("exact native dispatch grant");
                 if matches!(returned.result, Ok(Slice::Preempted)) {
