@@ -166,6 +166,22 @@ impl<Identity: Copy + Eq + Send, Cpu: Copy + Eq + Send, const N: usize>
         self.transact(|ledger| ledger.commit_retirement(retirement))
     }
 
+    /// The scheduler holds exclusive lifecycle access throughout shutdown.
+    /// Inspect roots outside the ledger guard and retain only value receipts.
+    pub(super) fn verify_shutdown<Record>(
+        &mut self,
+        table: &[Option<Record>; N],
+        inspect: impl Fn(&Record) -> Option<Reservation<Identity>>,
+    ) -> Result<(), Error> {
+        let mut live = [None; N];
+        for (slot, record) in table.iter().enumerate() {
+            if let Some(record) = record {
+                live[slot] = Some(inspect(record).ok_or(Error::ActiveRoot)?);
+            }
+        }
+        self.transact(|ledger| ledger.verify_shutdown(&live))
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.transact(|ledger| ledger.is_empty())
     }
@@ -181,6 +197,58 @@ mod tests {
 
     fn root(physical: u64, lifetime: u64, frames: usize) -> Reservation<Identity> {
         Reservation::new((physical, lifetime), physical, frames)
+    }
+
+    #[test]
+    fn shutdown_requires_every_slot_idle_and_exact_before_any_detach() {
+        let mut registry = RootRegistry::<_, usize, 2>::new();
+        let a = root(0x1000, 1, 7);
+        let b = root(0x2000, 2, 8);
+        let table = [Some(a), Some(b)];
+        let inspect = |r: &Reservation<Identity>| Some(*r);
+        let admission = registry.begin_admission(0, a).unwrap();
+        registry.commit_admission(admission).unwrap();
+        assert_eq!(
+            registry.verify_shutdown(&table, inspect),
+            Err(Error::Missing)
+        );
+        let admission = registry.begin_admission(1, b).unwrap();
+        assert_eq!(
+            registry.verify_shutdown(&table, inspect),
+            Err(Error::Pending)
+        );
+        registry.commit_admission(admission).unwrap();
+        assert_eq!(
+            registry.verify_shutdown(&[Some(a), None], inspect),
+            Err(Error::Inconsistent)
+        );
+        assert_eq!(
+            registry.verify_shutdown(&[Some(b), Some(a)], inspect),
+            Err(Error::Mismatch)
+        );
+        assert_eq!(
+            registry.verify_shutdown(&table, |_| None),
+            Err(Error::ActiveRoot)
+        );
+        let pin = registry.pin(1, b, 1, 12).unwrap();
+        assert_eq!(
+            registry.verify_shutdown(&table, inspect),
+            Err(Error::Pinned)
+        );
+        let receipt = registry.withdraw(pin, 1, 1, 12, || Some(b)).unwrap();
+        assert_eq!(
+            registry.verify_shutdown(&table, inspect),
+            Err(Error::PendingReturn)
+        );
+        registry.consume_return(receipt, 1, 12, b).unwrap();
+        registry.verify_shutdown(&table, inspect).unwrap();
+        let retirement = registry.begin_retirement(1, b).unwrap();
+        assert_eq!(
+            registry.verify_shutdown(&table, inspect),
+            Err(Error::Closing)
+        );
+        registry.commit_retirement(retirement).unwrap();
+        registry.verify_shutdown(&[Some(a), None], inspect).unwrap();
     }
 
     #[test]

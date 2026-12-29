@@ -947,6 +947,17 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 "native shutdown requires the verified masked BSP",
             ));
         }
+        #[cfg(not(feature = "vm-test"))]
+        {
+            let cpu = crate::arch::mp::native_bsp_slot()
+                .ok_or(Error::Control("missing shutdown owner"))?;
+            self.root_ledger
+                .verify_shutdown(&self.live, |entry| {
+                    entry.task.space.require_dispatch_idle(cpu).ok()?;
+                    Some(Self::root_reservation(&entry.task))
+                })
+                .map_err(|_| Error::Control("native shutdown requires exact inactive roots"))?;
+        }
         self.owners
             .revoke_inactive(BSP_QUEUE)
             .map_err(|_| Error::Control("native shutdown has outstanding execution authority"))?;

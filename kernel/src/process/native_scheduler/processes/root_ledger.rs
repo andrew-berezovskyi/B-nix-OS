@@ -227,6 +227,32 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq, const N: usize> RootLedger<Identity, C
         }
     }
 
+    /// Check the complete live inventory before shutdown withdraws any queue.
+    /// A vacant slot must be vacant in both tables, including closing roots.
+    pub(super) fn verify_shutdown(
+        &self,
+        live: &[Option<Reservation<Identity>>; N],
+    ) -> Result<(), Error> {
+        let mut total = 0usize;
+        for (slot, observed) in live.iter().enumerate() {
+            let Some(root) = observed else {
+                if self.entries[slot].is_some() {
+                    return Err(Error::Inconsistent);
+                }
+                continue;
+            };
+            self.verify(slot, *root)?;
+            if self.exact_entry(slot, *root)?.executing.is_some() {
+                return Err(Error::Pinned);
+            }
+            total = total.checked_add(root.frames).ok_or(Error::Overflow)?;
+        }
+        if total != self.frames {
+            return Err(Error::Inconsistent);
+        }
+        Ok(())
+    }
+
     /// Only the existing scheduler's exact Run and verified CPU may acquire
     /// this pin. All identity and generation checks precede mutation.
     pub(super) fn pin(
