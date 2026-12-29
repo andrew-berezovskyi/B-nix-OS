@@ -697,23 +697,42 @@ pub(super) fn directed_send_observed(slot: usize) -> bool {
 /// source and clearing stale requests. It stays IF=0 through ICR completion.
 #[cfg(not(feature = "vm-test"))]
 pub(super) fn wait_for_directed_send(slot: usize, lapic: u32) -> bool {
-    paging::interrupts_disabled()
-        && timer_control_owned(slot, lapic, DIRECTED_WAKE)
-        && CONTROL[slot].listen(slot, DIRECTED_WAKE)
-        && bounded_wait(|| directed_send_observed(slot))
+    let queue = &CONTROL[slot];
+    if !paging::interrupts_disabled()
+        || !timer_control_owned(slot, lapic, DIRECTED_WAKE)
+        || !queue.listen(slot, DIRECTED_WAKE)
+    {
+        return false;
+    }
+    if bounded_wait(|| directed_send_observed(slot)) {
+        return true;
+    }
+    // Do not open IF or restart polling if the last observation lost the
+    // race. A send already authorized cannot be reported as undelivered.
+    queue.expire_listener(slot, DIRECTED_WAKE);
+    false
 }
 
 #[cfg(not(feature = "vm-test"))]
 fn wake_after_handoff(boot: &Boot, slot: usize) -> Result<(), &'static str> {
     let queue = &CONTROL[slot];
-    if !queue.offer_wake(slot, DIRECTED_WAKE)
-        || !bounded_wait(|| queue.listening(slot, DIRECTED_WAKE))
+    if !control::Queue::offer_after_handoff(
+        &CONTROL[..boot.cpus().len()],
+        boot.bsp(),
+        slot,
+        DIRECTED_WAKE,
+    ) || !bounded_wait(|| {
+        queue.listening(slot, DIRECTED_WAKE) || queue.expired(slot, DIRECTED_WAKE)
+    }) || !queue.listening(slot, DIRECTED_WAKE)
     {
         return Err("directed wake target not armed after parked handoff");
     }
     local_apic_timer::send(boot, slot)?;
     if !queue.issued(slot, DIRECTED_WAKE)
-        || !bounded_wait(|| queue.wake_done(slot, DIRECTED_WAKE))
+        || !bounded_wait(|| {
+            queue.wake_done(slot, DIRECTED_WAKE) || queue.expired(slot, DIRECTED_WAKE)
+        })
+        || !queue.wake_done(slot, DIRECTED_WAKE)
         || !paging::interrupts_disabled()
     {
         return Err("directed wake did not retire on its registered CPU");
@@ -838,12 +857,12 @@ pub(crate) fn complete_timer_boot(boot: &Boot) -> Result<(), &'static str> {
     let mut eois = 0;
     for slot in owners() {
         match wait_timer_outcome(slot)? {
-            // A successful AP publishes after claim. Its sole remaining queue
-            // transition is RUNNING -> ACK. Read in that order so a concurrent
-            // acknowledgment cannot make both observations fail.
+            // A successful AP publishes after claim. An AP can advance
+            // RUNNING -> ACK -> expired while the BSP inspects other owners.
+            // Read in that order so every parked peer keeps its timer proof.
             TIMER_DELIVERED
                 if CONTROL[slot].parked_running(slot, PARKED_HANDOFF)
-                    || CONTROL[slot].acknowledged(slot, PARKED_HANDOFF) =>
+                    || CONTROL[slot].handoff_observed(slot, PARKED_HANDOFF) =>
             {
                 let evidence = local_apic_timer::counts(slot, Pulse::Boot);
                 if evidence != (1, 1) {
@@ -875,7 +894,7 @@ pub(crate) fn complete_timer_boot(boot: &Boot) -> Result<(), &'static str> {
         if TIMER_OUTCOME[slot].load(Ordering::Acquire) != TIMER_DELIVERED {
             continue;
         }
-        if !bounded_wait(|| CONTROL[slot].acknowledged(slot, PARKED_HANDOFF)) {
+        if !bounded_wait(|| CONTROL[slot].handoff_observed(slot, PARKED_HANDOFF)) {
             return Err("AP timer rearm and handoff timed out");
         }
         let evidence = local_apic_timer::counts(slot, Pulse::Rearm);
@@ -896,6 +915,7 @@ pub(crate) fn complete_timer_boot(boot: &Boot) -> Result<(), &'static str> {
         wake_after_handoff(boot, target)?;
     } else if TIMER_OUTCOME[target].load(Ordering::Acquire) == TIMER_DELIVERED
         && !CONTROL[target].skip_wake(target, DIRECTED_WAKE)
+        && !CONTROL[target].expired(target, DIRECTED_WAKE)
     {
         return Err("incomplete AP cohort could not seal its skipped wake");
     }
@@ -976,7 +996,13 @@ fn run_timer_control(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64) {
     let granted = bounded_wait(|| {
         queue.claim_wake(slot, DIRECTED_WAKE) || queue.skipped_wake(slot, DIRECTED_WAKE)
     });
-    if !granted || queue.skipped_wake(slot, DIRECTED_WAKE) {
+    if !granted {
+        // Bound the old ACK lifetime. A BSP that has just offered can no
+        // longer acquire a live receiver by observing a stale grant.
+        queue.expire_offer(slot, DIRECTED_WAKE);
+        return;
+    }
+    if queue.skipped_wake(slot, DIRECTED_WAKE) {
         return;
     }
     if !parked()
