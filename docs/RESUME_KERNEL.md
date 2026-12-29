@@ -2,6 +2,8 @@
 
 ## Current baseline
 
+Read [completion delivery and barriers](checkpoints/2026-12-29.md#completion-delivery-and-barriers) first. Compare origin with the exact tested candidates. The AP phase suite is isolated. The new inbox carries an owned result on the ordinary BSP and does not yet authorize concurrent entry.
+
 Start with the [repeat wake handoff](checkpoints/2026-12-29.md#repeat-wake-handoff). Inspect the exact successor production logs and workflow before promotion. Preserve the 806846f failure. Review separate child queue reservations and combined data preview independently. Neither enables ordinary AP execution or durable combined writes.
 
 Inspect the [range barrier incident](checkpoints/2026-12-29.md#range-barrier-incident) before interpreting later CI passes. Keep the original failure. Recheck the dirty-range export on the exact candidate, then pair the combined placement runner and kernel.

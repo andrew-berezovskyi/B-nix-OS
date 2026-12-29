@@ -1,5 +1,7 @@
 # B-nix OS 2.0 status
 
+See [the December 29 candidate evidence](checkpoints/2026-12-29.md#completion-delivery-and-barriers) for isolated AP phase verification, the first ordinary completion inbox measurements and the CI installation cancellation. Ordinary cross-CPU execution and durable combined namespace mutation remain open.
+
 M4 remains in progress. [AP repeat wake and storage placement](checkpoints/2026-12-29.md#repeat-wake-handoff) records a failed four-CPU boot and the subsequent candidate checks. Do not promote on host results alone.
 
 The [integration range replay](checkpoints/2026-12-29.md#range-barrier-incident) recorded a late backend FLUSH reply before the requested interruption. Dirty-range export reduces redundant host writes. The guest deadline and recovery criteria remain unchanged.

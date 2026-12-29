@@ -1,5 +1,7 @@
 # Task board
 
+[Active candidate work](../checkpoints/2026-12-29.md#completion-delivery-and-barriers) covers exact publication phases (lead), the linked two-owner return test (Kernel), failed sync ownership (Platform) and process heap class validation (QA). Preserve all prior evidence. Require native dispatch, storage and failure/reopen suites before acceptance.
+
 Current [repeat wake checkpoint](../checkpoints/2026-12-29.md#repeat-wake-handoff). Lead owns BSP/AP rendezvous and guard runner. Kernel separates child destination from parent execution. Platform checks both prospective data sectors without device writes. QA verifies owned return, guest receipts and fresh media independently. Serialize VM suites.
 
 Integration reached e81be41. See the [current handoff](../checkpoints/2026-12-29.md#dispatch-and-storage-handoff). Kernel owns AP idle and context entry. Platform owns bounded read-only placement. QA checks root withdrawal, guest returns and exact storage images. The lead owns IPC close, shutdown preflight, integration and guard verdicts. Pair the verdict with the matching kernel before publication.
