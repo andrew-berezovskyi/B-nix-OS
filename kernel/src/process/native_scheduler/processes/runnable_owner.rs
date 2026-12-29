@@ -67,11 +67,34 @@ impl AcceptedReturn {
     }
 }
 
+/// Preserve the reason under the same leaf that refused admission. A later
+/// observation of shutdown must never hide a pre-existing route failure.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AdmissionError {
+    Closed(Error),
+    Owner(Error),
+}
+
+impl AdmissionError {
+    fn cause(self) -> Error {
+        match self {
+            Self::Closed(error) | Self::Owner(error) => error,
+        }
+    }
+}
+
+/// One irreversible shutdown bit lives in the canonical queue leaf. Sampling
+/// an empty inbox is useful for teardown only after this gate is closed.
+struct AdmissionState<const N: usize, const C: usize, const Q: usize> {
+    table: Owners<N, C, Q>,
+    closed: bool,
+}
+
 pub(super) struct RunnableOwner<const N: usize, const C: usize, const Q: usize> {
     // Immutable physical ordinals, independent of admission and GDT addresses.
     // 0xff never aliases a slot in the at-most-64-entry affinity mask.
     physical: [u8; C],
-    owners: IrqLock<Owners<N, C, Q>>,
+    owners: IrqLock<AdmissionState<N, C, Q>>,
 }
 
 impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
@@ -79,7 +102,10 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
     pub(super) fn new() -> Result<Self, Error> {
         Ok(Self {
             physical: core::array::from_fn(|cpu| cpu as u8),
-            owners: IrqLock::new(Owners::new()?),
+            owners: IrqLock::new(AdmissionState {
+                table: Owners::new()?,
+                closed: false,
+            }),
         })
     }
 
@@ -107,7 +133,10 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         }
         Ok(Self {
             physical,
-            owners: IrqLock::new(owners),
+            owners: IrqLock::new(AdmissionState {
+                table: owners,
+                closed: false,
+            }),
         })
     }
 
@@ -121,7 +150,7 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         Ok(())
     }
 
-    fn transact<T>(&self, operation: impl FnOnce(&mut Owners<N, C, Q>) -> T) -> T {
+    fn access<T>(&self, operation: impl FnOnce(&mut AdmissionState<N, C, Q>) -> T) -> T {
         // All operations below are local bounded bookkeeping. No guard or
         // reference to the canonical table can leave this private method.
         loop {
@@ -132,13 +161,38 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         }
     }
 
+    fn transact<T>(&self, operation: impl FnOnce(&mut Owners<N, C, Q>) -> T) -> T {
+        self.access(|state| operation(&mut state.table))
+    }
+
+    fn admit<T>(
+        &self,
+        operation: impl FnOnce(&mut Owners<N, C, Q>) -> Result<T, Error>,
+    ) -> Result<T, AdmissionError> {
+        self.access(|state| {
+            if state.closed {
+                return Err(AdmissionError::Closed(Error::CpuUnavailable));
+            }
+            operation(&mut state.table).map_err(AdmissionError::Owner)
+        })
+    }
+
+    /// Linearize against registration, child reservations and queue removal
+    /// for execution. Never reopen on failed shutdown. Already issued grants
+    /// remain charged until their exact completion or cancellation.
+    pub(super) fn close_admission(&self) {
+        self.access(|state| state.closed = true);
+    }
+
     pub(super) fn register_balanced(&self, id: ThreadId, affinity: u64) -> Result<Cpu, Error> {
-        self.transact(|owners| owners.register_balanced(id, affinity))
+        self.admit(|owners| owners.register_balanced(id, affinity))
+            .map_err(AdmissionError::cause)
     }
 
     #[cfg(test)]
     pub(super) fn dispatch(&self, cpu: Cpu) -> Result<Option<Run>, Error> {
-        self.transact(|owners| owners.dispatch(cpu))
+        self.admit(|owners| owners.dispatch(cpu))
+            .map_err(AdmissionError::cause)
     }
 
     /// Resolve the observed physical slot through the immutable boot map.
@@ -171,7 +225,8 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         slot: DispatchSlot,
     ) -> Result<Option<BoundRun<DispatchSlot>>, Error> {
         self.check_route(cpu, slot)?;
-        self.transact(|owners| owners.dispatch(cpu))
+        self.admit(|owners| owners.dispatch(cpu))
+            .map_err(AdmissionError::cause)
             .map(|next| next.map(|run| BoundRun { run, slot }))
     }
 
@@ -278,8 +333,8 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         child: ThreadId,
         affinity: u64,
         child_cpu: Cpu,
-    ) -> Result<(), Error> {
-        self.transact(|owners| {
+    ) -> Result<(), AdmissionError> {
+        self.admit(|owners| {
             owners.validate_child_after_return(cpu, run, child, affinity, child_cpu)
         })
     }
@@ -291,10 +346,8 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         child: ThreadId,
         affinity: u64,
         child_cpu: Cpu,
-    ) -> Result<ChildGrant, Error> {
-        self.transact(|owners| {
-            owners.reserve_child_after_return(cpu, run, child, affinity, child_cpu)
-        })
+    ) -> Result<ChildGrant, AdmissionError> {
+        self.admit(|owners| owners.reserve_child_after_return(cpu, run, child, affinity, child_cpu))
     }
 
     pub(super) fn cancel_child(&self, cpu: Cpu, run: &Run, grant: ChildGrant) -> Result<(), Error> {
@@ -331,6 +384,209 @@ mod tests {
 
     fn id(raw: u64) -> ThreadId {
         ThreadId::new(raw).unwrap()
+    }
+
+    #[test]
+    fn closed_routes_refuse_every_new_grant_even_after_empty_revocation() {
+        let owner = RunnableOwner::<3, 3, 2>::from_routes(2, [None, Some(0), None]).unwrap();
+        owner.register_balanced(id(1), 1).unwrap();
+        owner.close_admission();
+        owner.close_admission();
+        assert_eq!(
+            owner.register_balanced(id(2), 1),
+            Err(Error::CpuUnavailable)
+        );
+        assert_eq!(owner.dispatch(0), Err(Error::CpuUnavailable));
+        assert_eq!(owner.dispatch_bound(0, 2), Err(Error::CpuUnavailable));
+        assert_eq!(owner.dispatch_local(2), Err(Error::CpuUnavailable));
+        assert_eq!(owner.dispatch_local(0), Err(Error::CpuUnavailable));
+        assert_eq!(owner.dispatch_local(1), Err(Error::NotOwner));
+        assert_eq!(owner.dispatch_bound(0, 0), Err(Error::NotOwner));
+        assert_eq!(owner.is_empty(0), Ok(false));
+        assert!(!owner.is_drained());
+        owner.revoke_inactive(0).unwrap();
+        assert!(owner.is_drained());
+        assert_eq!(
+            owner.register_balanced(id(1), 1),
+            Err(Error::CpuUnavailable)
+        );
+        assert_eq!(owner.dispatch_local(2), Err(Error::CpuUnavailable));
+        assert!(test_interrupts_enabled());
+    }
+
+    #[test]
+    fn close_between_child_preflight_and_reservation_does_not_disguise_a_route_error() {
+        let owner = RunnableOwner::<2, 2, 2>::from_routes(1, [None, Some(0)]).unwrap();
+        owner.register_balanced(id(1), 1).unwrap();
+        let parent = owner.dispatch(0).unwrap().unwrap();
+        owner
+            .validate_child_after_return(0, &parent, id(2), 1, 0)
+            .unwrap();
+        let parked = owner.reserve_child_after_return(0, &parent, id(2), 2, 1);
+        std::thread::scope(|scope| scope.spawn(|| owner.close_admission()).join().unwrap());
+        assert_eq!(parked, Err(AdmissionError::Owner(Error::CpuUnavailable)));
+        assert_eq!(
+            owner.reserve_child_after_return(0, &parent, id(2), 1, 0),
+            Err(AdmissionError::Closed(Error::CpuUnavailable))
+        );
+        owner.finish(0, &parent, Disposition::Ready).unwrap();
+        assert_eq!(owner.dispatch_local(1), Err(Error::CpuUnavailable));
+        owner.revoke_inactive(0).unwrap();
+        assert!(owner.is_drained());
+        assert!(test_interrupts_enabled());
+    }
+
+    #[test]
+    fn outstanding_child_is_resolved_but_no_new_child_can_be_admitted_on_close() {
+        for publish in [false, true] {
+            let owner = RunnableOwner::<3, 1, 3>::new().unwrap();
+            owner.register_balanced(id(1), 1).unwrap();
+            let parent = owner.dispatch(0).unwrap().unwrap();
+            let granted = owner
+                .reserve_child_after_return(0, &parent, id(2), 1, 0)
+                .unwrap();
+            owner.close_admission();
+            assert_eq!(owner.revoke_inactive(0), Err(Error::ActiveGrant));
+            assert_eq!(
+                owner.validate_child_after_return(0, &parent, id(3), 1, 0),
+                Err(AdmissionError::Closed(Error::CpuUnavailable))
+            );
+            assert_eq!(
+                owner.reserve_child_after_return(0, &parent, id(3), 1, 0),
+                Err(AdmissionError::Closed(Error::CpuUnavailable))
+            );
+            if publish {
+                owner
+                    .commit_child_after_return(0, &parent, granted)
+                    .unwrap();
+            } else {
+                owner.cancel_child(0, &parent, granted).unwrap();
+                assert_eq!(
+                    owner.reserve_child_after_return(0, &parent, id(2), 1, 0),
+                    Err(AdmissionError::Closed(Error::CpuUnavailable))
+                );
+                owner.finish(0, &parent, Disposition::Ready).unwrap();
+            }
+            assert_eq!(owner.dispatch_local(0), Err(Error::CpuUnavailable));
+            owner.revoke_inactive(0).unwrap();
+            assert!(owner.is_drained());
+            assert!(test_interrupts_enabled());
+        }
+    }
+
+    #[test]
+    fn closing_before_or_after_a_local_return_never_erases_the_execution_charge() {
+        for already_returned in [false, true] {
+            let owner = RunnableOwner::<2, 1, 2>::new().unwrap();
+            owner.register_balanced(id(1), 1).unwrap();
+            owner.register_balanced(id(2), 1).unwrap();
+            let grant = owner.dispatch_local(0).unwrap().unwrap();
+            let generation = grant.generation();
+            let close = || {
+                assert!(test_interrupts_enabled());
+                owner.close_admission();
+                assert!(test_interrupts_enabled());
+                assert_eq!(owner.revoke_inactive(0), Err(Error::ActiveGrant));
+                assert!(!owner.is_drained());
+            };
+            if !already_returned {
+                std::thread::scope(|scope| scope.spawn(close).join().unwrap());
+            }
+            let accepted = owner.accept_return(0, 0, grant).unwrap();
+            if already_returned {
+                std::thread::scope(|scope| scope.spawn(close).join().unwrap());
+            }
+            let masked = IrqLock::new(());
+            let guard = masked.try_lock().unwrap();
+            owner.close_admission();
+            assert!(!test_interrupts_enabled());
+            assert_eq!(owner.dispatch_local(0), Err(Error::CpuUnavailable));
+            let (run, _) = owner.accept_reduction(0, 0, Some(0), accepted).unwrap();
+            assert_eq!(run.generation(), generation);
+            assert_eq!(run.thread(), id(1));
+            assert_eq!(owner.revoke_inactive(0), Err(Error::ActiveGrant));
+            owner.finish(0, &run, Disposition::Retired).unwrap();
+            assert_eq!(owner.is_empty(0), Ok(false));
+            owner.revoke_inactive(0).unwrap();
+            assert!(owner.is_drained());
+            assert!(!test_interrupts_enabled());
+            drop(guard);
+            assert!(test_interrupts_enabled());
+        }
+    }
+
+    #[test]
+    fn racing_admission_either_joins_shutdown_or_observes_the_closed_leaf() {
+        let owner = RunnableOwner::<2, 1, 2>::new().unwrap();
+        let start = Barrier::new(2);
+        let admitted = std::thread::scope(|scope| {
+            let contender = scope.spawn(|| {
+                start.wait();
+                let result = owner.register_balanced(id(1), 1);
+                assert!(test_interrupts_enabled());
+                result
+            });
+            start.wait();
+            owner.close_admission();
+            contender.join().unwrap()
+        });
+        match admitted {
+            Ok(0) => assert!(!owner.is_drained()),
+            Err(Error::CpuUnavailable) => assert!(owner.is_drained()),
+            other => panic!("unexpected registration result {other:?}"),
+        }
+        assert_eq!(owner.dispatch_local(0), Err(Error::CpuUnavailable));
+        owner.revoke_inactive(0).unwrap();
+        assert!(owner.is_drained());
+        assert!(test_interrupts_enabled());
+    }
+
+    #[test]
+    fn shutdown_race_charges_every_prior_winner_and_never_issues_a_later_run() {
+        for _ in 0..16 {
+            let owner = RunnableOwner::<4, 2, 2>::new().unwrap();
+            for cpu in 0..2 {
+                owner
+                    .register_balanced(id(cpu as u64 + 1), 1 << cpu)
+                    .unwrap();
+            }
+            let start = Barrier::new(3);
+            std::thread::scope(|scope| {
+                let dispatch = |cpu| {
+                    start.wait();
+                    let result = owner.dispatch_local(cpu);
+                    assert!(test_interrupts_enabled());
+                    result
+                };
+                let local = scope.spawn(move || dispatch(0));
+                let peer = scope.spawn(move || dispatch(1));
+                start.wait();
+                owner.close_admission();
+                for (cpu, observed) in [(0, local.join().unwrap()), (1, peer.join().unwrap())] {
+                    assert_eq!(owner.dispatch_local(cpu), Err(Error::CpuUnavailable));
+                    match observed {
+                        Ok(Some(grant)) => {
+                            assert_eq!(grant.thread(), id(cpu as u64 + 1));
+                            assert_eq!(owner.revoke_inactive(0), Err(Error::ActiveGrant));
+                            let accepted = owner.accept_return(cpu, cpu, grant).unwrap();
+                            let (run, origin) =
+                                owner.accept_reduction(cpu, 0, Some(0), accepted).unwrap();
+                            assert_eq!(origin, cpu);
+                            owner.finish(cpu, &run, Disposition::Retired).unwrap();
+                        }
+                        Err(Error::CpuUnavailable) => {
+                            assert_eq!(owner.is_empty(cpu), Ok(false));
+                        }
+                        other => panic!("unexpected dispatch result {other:?}"),
+                    }
+                }
+                assert!(test_interrupts_enabled());
+            });
+            assert_eq!(
+                owner.register_balanced(id(3), 3),
+                Err(Error::CpuUnavailable)
+            );
+        }
     }
 
     #[test]

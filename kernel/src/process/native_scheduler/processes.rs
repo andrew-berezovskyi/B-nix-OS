@@ -83,12 +83,12 @@ use root_ledger::{Admission, Error as ReservationError, Reservation};
 #[cfg(not(feature = "vm-test"))]
 use root_registry::RootRegistry;
 #[cfg(not(feature = "vm-test"))]
-use runnable_owner::RunnableOwner;
+use runnable_owner::{AdmissionError, RunnableOwner};
 
 #[cfg(not(feature = "vm-test"))]
 enum SpawnAdmissionError {
     Lifecycle(LifecycleError),
-    Owner(OwnershipError),
+    Owner(AdmissionError),
 }
 
 #[cfg(not(feature = "vm-test"))]
@@ -96,11 +96,15 @@ impl SpawnAdmissionError {
     fn result(self) -> i64 {
         match self {
             Self::Lifecycle(LifecycleError::Full | LifecycleError::IdExhausted)
-            | Self::Owner(
+            // A previously dispatched parent may return across the close.
+            // Only the exact shutdown refusal is retryable; an unavailable
+            // live route remains an invariant failure below.
+            | Self::Owner(AdmissionError::Closed(OwnershipError::CpuUnavailable))
+            | Self::Owner(AdmissionError::Owner(
                 OwnershipError::TableFull
                 | OwnershipError::QueueFull
                 | OwnershipError::GenerationExhausted,
-            ) => -11, // EAGAIN
+            )) => -11, // EAGAIN
             Self::Lifecycle(error) => panic!("active parent disappeared during spawn: {error:?}"),
             Self::Owner(error) => panic!("active parent lost ready admission: {error:?}"),
         }
@@ -988,6 +992,10 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         }
         #[cfg(not(feature = "vm-test"))]
         {
+            // Stop new work under the dispatch leaf before observing any
+            // other owner. A prior Run stays charged through publication and
+            // reduction, including when shutdown must return an error.
+            self.owners.close_admission();
             let cpu = crate::process::idle_native_owner()
                 .ok_or(Error::Control("shutdown requires an idle local context"))?;
             if !self.completions.is_empty() {
