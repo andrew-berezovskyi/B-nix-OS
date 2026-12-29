@@ -11,7 +11,7 @@ fn publish_child<const N: usize, const C: usize, const Q: usize>(
     child: ThreadId,
     affinity: u64,
 ) -> Result<(), Error> {
-    let grant = table.reserve_child_after_return(cpu, run, child, affinity)?;
+    let grant = table.reserve_child_after_return(cpu, run, child, affinity, cpu)?;
     table.commit_child_after_return(cpu, run, grant)
 }
 
@@ -756,11 +756,11 @@ fn child_preflight_preserves_the_actual_parent_first_fifo_and_generation() {
     let parent = table.dispatch(0).unwrap().unwrap();
     let stamp = table.generation;
     assert_eq!(
-        table.validate_child_after_return(0, &parent, id(2), 1),
+        table.validate_child_after_return(0, &parent, id(2), 1, 0),
         Ok(())
     );
     assert_eq!(
-        table.validate_child_after_return(0, &parent, id(2), 1),
+        table.validate_child_after_return(0, &parent, id(2), 1, 0),
         Ok(())
     );
     assert_eq!(table.generation, stamp);
@@ -771,7 +771,7 @@ fn child_preflight_preserves_the_actual_parent_first_fifo_and_generation() {
     assert_eq!(resumed.thread(), id(1));
     let stamp = table.generation;
     assert_eq!(
-        table.validate_child_after_return(0, &parent, id(3), 1),
+        table.validate_child_after_return(0, &parent, id(3), 1, 0),
         Err(Error::StaleGrant)
     );
     assert_eq!(table.generation, stamp);
@@ -791,23 +791,23 @@ fn child_preflight_rejects_capacity_affinity_and_wrong_owner_without_mutation() 
     let parent = table.dispatch(0).unwrap().unwrap();
     let stamp = table.generation;
     assert_eq!(
-        table.validate_child_after_return(1, &parent, id(4), 3),
+        table.validate_child_after_return(1, &parent, id(4), 3, 1),
         Err(Error::NotOwner)
     );
     assert_eq!(
-        table.validate_child_after_return(0, &parent, id(2), 1),
+        table.validate_child_after_return(0, &parent, id(2), 1, 0),
         Err(Error::Duplicate)
     );
     assert_eq!(
-        table.validate_child_after_return(0, &parent, id(4), 0),
+        table.validate_child_after_return(0, &parent, id(4), 0, 0),
         Err(Error::InvalidAffinity)
     );
     assert_eq!(
-        table.validate_child_after_return(0, &parent, id(4), 2),
+        table.validate_child_after_return(0, &parent, id(4), 2, 0),
         Err(Error::ForbiddenCpu)
     );
     assert_eq!(
-        table.validate_child_after_return(0, &parent, id(4), 3),
+        table.validate_child_after_return(0, &parent, id(4), 3, 0),
         Err(Error::QueueFull)
     );
     assert_eq!(table.generation, stamp);
@@ -830,7 +830,7 @@ fn child_preflight_requires_both_publication_stamps_without_wrapping() {
     let parent = exhausted.dispatch(0).unwrap().unwrap();
     exhausted.generation = u64::MAX - 1;
     assert_eq!(
-        exhausted.validate_child_after_return(0, &parent, id(2), 1),
+        exhausted.validate_child_after_return(0, &parent, id(2), 1, 0),
         Err(Error::GenerationExhausted)
     );
     assert_eq!(exhausted.generation, u64::MAX - 1);
@@ -846,7 +846,7 @@ fn child_preflight_requires_both_publication_stamps_without_wrapping() {
     let parent = exact.dispatch(0).unwrap().unwrap();
     exact.generation = u64::MAX - 2;
     assert_eq!(
-        exact.validate_child_after_return(0, &parent, id(2), 1),
+        exact.validate_child_after_return(0, &parent, id(2), 1, 0),
         Ok(())
     );
     assert_eq!(exact.generation, u64::MAX - 2);
@@ -997,7 +997,7 @@ fn wake_and_child_claims_conserve_shared_future_stamp_capacity() {
     let wake = table.park(1, &reader).unwrap();
     table.generation = u64::MAX - 3;
     let child = table
-        .reserve_child_after_return(0, &parent, id(3), 3)
+        .reserve_child_after_return(0, &parent, id(3), 3, 0)
         .unwrap();
     let claim = table.reserve_wake(1, &wake).unwrap();
     assert_eq!(table.register(id(4), 3, 1), Err(Error::GenerationExhausted));
@@ -1022,7 +1022,7 @@ fn pending_child_reserves_slot_and_rejects_separate_parent_disposition_until_can
     let parent = table.dispatch(0).unwrap().unwrap();
     let stamp = table.generation;
     let grant = table
-        .reserve_child_after_return(0, &parent, id(2), 1)
+        .reserve_child_after_return(0, &parent, id(2), 1, 0)
         .unwrap();
     assert_eq!(table.generation, stamp);
     assert_eq!(table.runnable_load(0), 2);
@@ -1046,7 +1046,7 @@ fn pending_child_reserves_slot_and_rejects_separate_parent_disposition_until_can
         Err(Error::ActiveGrant)
     );
     assert_eq!(
-        table.reserve_child_after_return(0, &parent, id(3), 1),
+        table.reserve_child_after_return(0, &parent, id(3), 1, 0),
         Err(Error::ActiveGrant)
     );
     assert_eq!(table.register(id(3), 1, 0), Err(Error::QueueFull));
@@ -1077,7 +1077,7 @@ fn pending_child_protects_two_future_stamps_from_ordinary_peers() {
     let parent = table.dispatch(0).unwrap().unwrap();
     table.generation = u64::MAX - 2;
     let grant = table
-        .reserve_child_after_return(0, &parent, id(4), 3)
+        .reserve_child_after_return(0, &parent, id(4), 3, 0)
         .unwrap();
     assert_eq!(table.generation, u64::MAX - 2);
     assert_eq!(table.dispatch(1), Err(Error::GenerationExhausted));
@@ -1106,10 +1106,10 @@ fn two_pending_children_conserve_independent_cpu_slots_and_shared_stamp_capacity
     let second = table.dispatch(1).unwrap().unwrap();
     table.generation = u64::MAX - 4;
     let first_grant = table
-        .reserve_child_after_return(0, &first, id(3), 3)
+        .reserve_child_after_return(0, &first, id(3), 3, 0)
         .unwrap();
     let second_grant = table
-        .reserve_child_after_return(1, &second, id(4), 3)
+        .reserve_child_after_return(1, &second, id(4), 3, 1)
         .unwrap();
     assert_eq!(table.runnable_load(0), 2);
     assert_eq!(table.runnable_load(1), 2);
@@ -1135,6 +1135,201 @@ fn two_pending_children_conserve_independent_cpu_slots_and_shared_stamp_capacity
 }
 
 #[test]
+fn remote_child_does_not_charge_its_full_parent_queue_twice() {
+    let mut table = Owners::<4, 2, 1>::new().unwrap();
+    table.register(id(1), 2, 1).unwrap();
+    let parent = table.dispatch(1).unwrap().unwrap();
+    let before = table.generation;
+    assert_eq!(parent.queue(), 1);
+    table
+        .validate_child_after_return(1, &parent, id(2), 1, 0)
+        .unwrap();
+    let grant = table
+        .reserve_child_after_return(1, &parent, id(2), 1, 0)
+        .unwrap();
+    assert_eq!(table.generation, before);
+    assert_eq!(table.runnable_load(0), 1);
+    assert_eq!(table.runnable_load(1), 1);
+    assert_eq!(table.dispatch(0), Ok(None));
+    assert_eq!(table.register(id(3), 1, 0), Err(Error::QueueFull));
+    assert_eq!(
+        table.finish(1, &parent, Disposition::Ready),
+        Err(Error::ActiveGrant)
+    );
+    assert_eq!(table.park(1, &parent), Err(Error::ActiveGrant));
+    assert_eq!(
+        table.reserve_child_after_return(1, &parent, id(3), 1, 0),
+        Err(Error::ActiveGrant)
+    );
+    table.commit_child_after_return(1, &parent, grant).unwrap();
+    assert_eq!(table.generation, before + 2);
+    assert_eq!(
+        table.entry(table.find(id(1)).unwrap()).state,
+        State::Ready {
+            cpu: 1,
+            order: before + 1
+        }
+    );
+    assert_eq!(
+        table.entry(table.find(id(2)).unwrap()).state,
+        State::Ready {
+            cpu: 0,
+            order: before + 2
+        }
+    );
+    for (queue, expected) in [(0, 2), (1, 1)] {
+        let run = table.dispatch(queue).unwrap().unwrap();
+        assert_eq!(run.thread(), id(expected));
+        table.finish(queue, &run, Disposition::Retired).unwrap();
+    }
+    assert!(table.is_drained());
+}
+
+#[test]
+fn remote_child_denials_leave_the_active_parent_and_destination_fifo_unchanged() {
+    let mut table = Owners::<5, 2, 2>::new().unwrap();
+    table.register(id(1), 2, 1).unwrap();
+    table.register(id(2), 1, 0).unwrap();
+    table.register(id(3), 1, 0).unwrap();
+    let parent = table.dispatch(1).unwrap().unwrap();
+    let stamp = table.generation;
+    for (cpu, affinity, error) in [
+        (0, 1, Error::QueueFull),
+        (0, 2, Error::ForbiddenCpu),
+        (2, 1, Error::InvalidCpu),
+    ] {
+        assert_eq!(
+            table.reserve_child_after_return(1, &parent, id(4), affinity, cpu),
+            Err(error)
+        );
+        assert_eq!(table.generation, stamp);
+        assert_eq!(table.find(id(4)), Err(Error::UnknownThread));
+        assert_eq!(table.verify_running(1, &parent), Ok(()));
+    }
+    for expected in [2, 3] {
+        let next = table.dispatch(0).unwrap().unwrap();
+        assert_eq!(next.thread(), id(expected));
+        table.finish(0, &next, Disposition::Retired).unwrap();
+    }
+    table.begin_drain(0).unwrap();
+    assert_eq!(
+        table.reserve_child_after_return(1, &parent, id(4), 1, 0),
+        Err(Error::CpuUnavailable)
+    );
+    table.complete_drain(0).unwrap();
+    table.finish(1, &parent, Disposition::Retired).unwrap();
+    assert!(table.is_drained());
+}
+
+#[test]
+fn remote_child_grant_binds_both_queues_and_cancellation_releases_only_the_child() {
+    let mut table = Owners::<5, 3, 1>::new().unwrap();
+    table.register(id(1), 2, 1).unwrap();
+    let parent = table.dispatch(1).unwrap().unwrap();
+    let stamp = table.generation;
+    let exact = table
+        .reserve_child_after_return(1, &parent, id(2), 7, 0)
+        .unwrap();
+    for child_cpu in [1, 2, 256] {
+        let forged = ChildGrant { child_cpu, ..exact };
+        assert_eq!(
+            table.commit_child_after_return(1, &parent, forged),
+            Err(Error::StaleGrant)
+        );
+        let forged = ChildGrant { child_cpu, ..exact };
+        assert_eq!(
+            table.cancel_child(1, &parent, forged),
+            Err(Error::StaleGrant)
+        );
+    }
+    let wrong_owner = ChildGrant {
+        parent_cpu: 0,
+        ..exact
+    };
+    assert_eq!(
+        table.cancel_child(1, &parent, wrong_owner),
+        Err(Error::NotOwner)
+    );
+    let old = ChildGrant {
+        parent_generation: parent.generation - 1,
+        ..exact
+    };
+    assert_eq!(
+        table.commit_child_after_return(1, &parent, old),
+        Err(Error::StaleGrant)
+    );
+    assert_eq!(table.runnable_load(0), 1);
+    assert_eq!(table.runnable_load(1), 1);
+    assert_eq!(table.runnable_load(2), 0);
+    assert_eq!(table.generation, stamp);
+    table.begin_drain(0).unwrap();
+    table.begin_drain(1).unwrap();
+    for cpu in [0, 1] {
+        assert_eq!(table.complete_drain(cpu), Err(Error::ActiveGrant));
+    }
+    table.cancel_child(1, &parent, exact).unwrap();
+    assert_eq!(table.generation, stamp);
+    assert_eq!(table.runnable_load(0), 0);
+    table.complete_drain(0).unwrap();
+    assert_eq!(table.complete_drain(1), Err(Error::ActiveGrant));
+    table.finish(1, &parent, Disposition::Retired).unwrap();
+    table.complete_drain(1).unwrap();
+    assert!(table.is_drained());
+}
+
+#[test]
+fn remote_pending_child_preserves_queue_capacity_across_drain_and_rollback() {
+    let mut table = Owners::<6, 2, 2>::new().unwrap();
+    table.register(id(1), 2, 1).unwrap();
+    table.register(id(2), 3, 0).unwrap();
+    table.register(id(3), 2, 1).unwrap();
+    let moving = table.begin_migration(id(2), 0, 1).unwrap();
+    let parent = table.dispatch(1).unwrap().unwrap();
+    let pending = table
+        .reserve_child_after_return(1, &parent, id(4), 1, 0)
+        .unwrap();
+    assert_eq!(table.register(id(5), 1, 0), Err(Error::QueueFull));
+    assert_eq!(table.accept(1, &moving), Err(Error::QueueFull));
+    assert_eq!(table.accept(1, &moving), Err(Error::StaleGrant));
+    table.begin_drain(0).unwrap();
+    table.begin_drain(1).unwrap();
+    table
+        .commit_child_after_return(1, &parent, pending)
+        .unwrap();
+    for (cpu, fifo) in [(0, [2, 4]), (1, [3, 1])] {
+        for expected in fifo {
+            let next = table.dispatch(cpu).unwrap().unwrap();
+            assert_eq!(next.thread(), id(expected));
+            table.finish(cpu, &next, Disposition::Retired).unwrap();
+        }
+        table.complete_drain(cpu).unwrap();
+    }
+    assert!(table.is_drained());
+}
+
+#[test]
+fn production_route_registration_does_not_allow_child_placement_on_parked_or_absent_queues() {
+    let mut table = Owners::<2, 3, 2>::for_boot([None, Some(2), None]).unwrap();
+    table.register(id(1), 1, 0).unwrap();
+    let parent = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(
+        table.reserve_child_after_return(0, &parent, id(2), 2, 1),
+        Err(Error::CpuUnavailable)
+    );
+    assert_eq!(
+        table.reserve_child_after_return(0, &parent, id(2), 4, 2),
+        Err(Error::InvalidCpu)
+    );
+    publish_child(&mut table, 0, &parent, id(2), 1).unwrap();
+    for expected in [1, 2] {
+        let run = table.dispatch(0).unwrap().unwrap();
+        assert_eq!(run.thread(), id(expected));
+        table.finish(0, &run, Disposition::Retired).unwrap();
+    }
+    assert!(table.is_drained());
+}
+
+#[test]
 fn pending_child_cancel_restores_stamp_capacity_and_drain_allows_existing_grant() {
     let mut table = Owners::<4, 2, 2>::new().unwrap();
     table.register(id(1), 3, 0).unwrap();
@@ -1142,13 +1337,14 @@ fn pending_child_cancel_restores_stamp_capacity_and_drain_allows_existing_grant(
     let parent = table.dispatch(0).unwrap().unwrap();
     let peer = table.dispatch(1).unwrap().unwrap();
     let grant = table
-        .reserve_child_after_return(0, &parent, id(3), 3)
+        .reserve_child_after_return(0, &parent, id(3), 3, 0)
         .unwrap();
     let stamp = table.generation;
     let foreign = ChildGrant {
         child: id(3),
         parent: id(1),
-        cpu: 1,
+        parent_cpu: 1,
+        child_cpu: 0,
         parent_generation: parent.generation,
     };
     assert_eq!(
@@ -1158,7 +1354,8 @@ fn pending_child_cancel_restores_stamp_capacity_and_drain_allows_existing_grant(
     let stale = ChildGrant {
         child: id(3),
         parent: id(1),
-        cpu: 0,
+        parent_cpu: 0,
+        child_cpu: 0,
         parent_generation: parent.generation - 1,
     };
     assert_eq!(
@@ -1170,7 +1367,7 @@ fn pending_child_cancel_restores_stamp_capacity_and_drain_allows_existing_grant(
     assert_eq!(table.generation, stamp);
     table.generation = u64::MAX - 2;
     let grant = table
-        .reserve_child_after_return(0, &parent, id(3), 3)
+        .reserve_child_after_return(0, &parent, id(3), 3, 0)
         .unwrap();
     assert_eq!(
         table.finish(1, &peer, Disposition::Ready),
@@ -1185,7 +1382,7 @@ fn pending_child_cancel_restores_stamp_capacity_and_drain_allows_existing_grant(
     draining.register(id(1), 1, 0).unwrap();
     let parent = draining.dispatch(0).unwrap().unwrap();
     let grant = draining
-        .reserve_child_after_return(0, &parent, id(2), 1)
+        .reserve_child_after_return(0, &parent, id(2), 1, 0)
         .unwrap();
     draining.begin_drain(0).unwrap();
     assert_eq!(draining.complete_drain(0), Err(Error::ActiveGrant));

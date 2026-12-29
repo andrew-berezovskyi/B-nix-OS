@@ -673,7 +673,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             .preflight_spawn(run.thread())
             .map_err(SpawnAdmissionError::Lifecycle)?;
         self.owners
-            .validate_child_after_return(BSP_QUEUE, run, child, BSP_AFFINITY)
+            .validate_child_after_return(run.queue(), run, child, BSP_AFFINITY, BSP_QUEUE)
             .map_err(SpawnAdmissionError::Owner)?;
         Ok(child)
     }
@@ -756,17 +756,19 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             }
         }
         #[cfg(not(feature = "vm-test"))]
-        let child_grant =
-            match self
-                .owners
-                .reserve_child_after_return(BSP_QUEUE, run, predicted, BSP_AFFINITY)
-            {
-                Ok(grant) => grant,
-                Err(error) => {
-                    self.abort_admission(admission, task, frames);
-                    return SpawnAdmissionError::Owner(error).result();
-                }
-            };
+        let child_grant = match self.owners.reserve_child_after_return(
+            run.queue(),
+            run,
+            predicted,
+            BSP_AFFINITY,
+            BSP_QUEUE,
+        ) {
+            Ok(grant) => grant,
+            Err(error) => {
+                self.abort_admission(admission, task, frames);
+                return SpawnAdmissionError::Owner(error).result();
+            }
+        };
         // Registration remains canonical and rejects a failed admission by
         // destroying all provisional mappings. Its pending runnable grant is
         // unpublished until the exact root and lifecycle record are live.
@@ -797,7 +799,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     self.verify_live_root(child_index);
                     self.set_parked_result(parent, result);
                     self.owners
-                        .commit_child_after_return(BSP_QUEUE, run, child_grant)
+                        .commit_child_after_return(run.queue(), run, child_grant)
                         .expect("exact reserved native child publication");
                 }
                 result
@@ -805,7 +807,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             Err(error) => {
                 #[cfg(not(feature = "vm-test"))]
                 self.owners
-                    .cancel_child(BSP_QUEUE, run, child_grant)
+                    .cancel_child(run.queue(), run, child_grant)
                     .expect("cancel exact unpublished child after root rollback");
                 match error {
                     LifecycleError::Full | LifecycleError::IdExhausted => -11,

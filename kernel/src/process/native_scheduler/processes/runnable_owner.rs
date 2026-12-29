@@ -277,8 +277,11 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         run: &Run,
         child: ThreadId,
         affinity: u64,
+        child_cpu: Cpu,
     ) -> Result<(), Error> {
-        self.transact(|owners| owners.validate_child_after_return(cpu, run, child, affinity))
+        self.transact(|owners| {
+            owners.validate_child_after_return(cpu, run, child, affinity, child_cpu)
+        })
     }
 
     pub(super) fn reserve_child_after_return(
@@ -287,8 +290,11 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         run: &Run,
         child: ThreadId,
         affinity: u64,
+        child_cpu: Cpu,
     ) -> Result<ChildGrant, Error> {
-        self.transact(|owners| owners.reserve_child_after_return(cpu, run, child, affinity))
+        self.transact(|owners| {
+            owners.reserve_child_after_return(cpu, run, child, affinity, child_cpu)
+        })
     }
 
     pub(super) fn cancel_child(&self, cpu: Cpu, run: &Run, grant: ChildGrant) -> Result<(), Error> {
@@ -394,6 +400,46 @@ mod tests {
     }
 
     #[test]
+    fn remote_parent_reservation_charges_the_receiver_until_resolution() {
+        for publish in [false, true] {
+            let owner = RunnableOwner::<3, 2, 1>::new().unwrap();
+            owner.register_balanced(id(1), 2).unwrap();
+            let parent = owner.dispatch(1).unwrap().unwrap();
+            owner
+                .validate_child_after_return(parent.queue(), &parent, id(2), 1, 0)
+                .unwrap();
+            let grant = owner
+                .reserve_child_after_return(parent.queue(), &parent, id(2), 1, 0)
+                .unwrap();
+            assert!(test_interrupts_enabled());
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    assert!(test_interrupts_enabled());
+                    assert_eq!(owner.dispatch(0), Ok(None));
+                    assert_eq!(owner.register_balanced(id(3), 1), Err(Error::QueueFull));
+                    assert!(test_interrupts_enabled());
+                });
+            });
+            if publish {
+                owner
+                    .commit_child_after_return(parent.queue(), &parent, grant)
+                    .unwrap();
+            } else {
+                owner.cancel_child(parent.queue(), &parent, grant).unwrap();
+                owner.finish(1, &parent, Disposition::Ready).unwrap();
+                assert_eq!(owner.register_balanced(id(3), 1), Ok(0));
+            }
+            for (cpu, expected) in [(1, id(1)), (0, if publish { id(2) } else { id(3) })] {
+                let run = owner.dispatch(cpu).unwrap().unwrap();
+                assert_eq!(run.thread(), expected);
+                owner.finish(cpu, &run, Disposition::Retired).unwrap();
+            }
+            assert!(test_interrupts_enabled());
+            assert!(owner.is_drained());
+        }
+    }
+
+    #[test]
     fn separate_handles_reserve_and_resolve_child_grants_with_independent_bookkeeping() {
         let owner = RunnableOwner::<4, 2, 2>::new().unwrap();
         assert_eq!(owner.register_balanced(id(1), 1), Ok(0));
@@ -409,10 +455,10 @@ mod tests {
                     let child = id(cpu as u64 + 3);
                     let affinity = 1 << cpu;
                     owner
-                        .validate_child_after_return(cpu, &parent, child, affinity)
+                        .validate_child_after_return(cpu, &parent, child, affinity, cpu)
                         .unwrap();
                     let grant = owner
-                        .reserve_child_after_return(cpu, &parent, child, affinity)
+                        .reserve_child_after_return(cpu, &parent, child, affinity, cpu)
                         .unwrap();
                     assert!(test_interrupts_enabled());
                     phase.wait();
