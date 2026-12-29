@@ -199,6 +199,21 @@ pub(crate) fn authorize_stage(
     Ok(())
 }
 
+// The generic map guard accepts a nonempty prefix. The report fixture must
+// have all five staged sectors before its first barrier and exactly one
+// checkpoint write since that barrier before the second can be submitted.
+#[cfg(test)]
+pub(crate) fn authorize_patch_flush(
+    counts: bnix_rootfs::publication_guard::Counts,
+) -> Result<bnix_rootfs::publication_guard::FlushKind, &'static str> {
+    use bnix_rootfs::publication_guard::FlushKind;
+    match (counts.writes, counts.flushes, counts.commits) {
+        (5, 0, 0) => Ok(FlushKind::Root),
+        (6, 1, 0) => Ok(FlushKind::Checkpoint),
+        _ => Err(BAD),
+    }
+}
+
 // Host admission gate until the combined write service owns the volume.
 // Only the proposed checkpoint is supplied by the planner. Both existing
 // slots and all five staged pages must still be read from the device.
