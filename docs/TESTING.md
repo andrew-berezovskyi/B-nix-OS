@@ -27,6 +27,19 @@ Run `cargo xtask test --suite storage-combined-service` on Linux with pinned dep
 
 Inspect `target/bnix/storage-combined-service/` and the corresponding `target/bnix/normal/stock-storage-probe-refusal-combined-ro-*` logs. Host-generated later generations test reads only. Native publication, interruption and recovery on this large layout require separate evidence.
 
+### Durability export regression
+
+Run `python3 -m unittest discover -s tools/qa -p test_durability_nbd.py` before the range matrix. Use a new short Linux path for each run. Keep both initial fixtures, the per-cut images and the timing sidecars.
+
+```bash
+set -euo pipefail
+scratch=$(mktemp -d)
+python3 tools/qa/virtio_write_at_crash.py --prepare-dir "$scratch/media"
+python3 tools/qa/virtio_write_at_crash.py --fixture-dir "$scratch/media" --run-dir "$scratch/matrix" --timing | tee "$scratch/result.log"
+```
+
+The export syncs a full regular-file copy before negotiation. Only accepted writes contribute dirty byte ranges. Adjacent and overlapping ranges share a write from the final staged bytes. Every writable FLUSH still calls fsync before the acknowledgment, even if the epoch is empty. Check all 34 interruption/restart pairs and full-media comparisons. An early timeout before the requested cut remains a failure. See the [range barrier incident](checkpoints/2026-12-29.md#range-barrier-incident).
+
 ### Combined publication preflight
 
 Run `cargo xtask test --suite storage-combined-guard` separately. Its private kernel selects `storage-read-guard` with `BNIX_STORAGE_SERVICE_PROFILE=q35-rootfs-combined-readonly-v1`. Keep the original service suite mandatory. The guard has no write authority. On each CPU model require the following eight disposable media cases under `target/bnix/storage-combined-guard/`.
