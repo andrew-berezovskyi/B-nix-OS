@@ -3,8 +3,8 @@
 //! has no access to the queue, other tasks, conditions, frame owner or files.
 
 use super::{
-    Completion, Error, FrameAccess, Live, Pid, Processes, ReturnedSlice, RootIdentity,
-    RootRegistry, Slice, Task, native_files,
+    Completion, Error, FrameAccess, Live, MappingLoan, Pid, Processes, ReturnedSlice, RootIdentity,
+    RootRegistry, Slice, native_files,
     root_ledger::ExecutionPin,
     runnable_owner::{BoundRun, RunnableOwner},
     service_slots::ServiceSlots,
@@ -77,7 +77,7 @@ pub(super) fn accept_completion<const N: usize>(
 /// guard spans execution. Dropping a lease cannot release an unverified pin.
 #[must_use]
 pub(super) struct ExecutionLease<'scope, 'kernel, const N: usize> {
-    task: &'scope mut Task<'kernel>,
+    loan: MappingLoan<'scope, 'kernel>,
     registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
     pin: ExecutionPin<RootIdentity, NativeCpuSlot>,
     run: BoundRun<NativeCpuSlot>,
@@ -114,7 +114,7 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
             })
             .expect("exact native root execution pin");
         ExecutionLease {
-            task: &mut assigned.record.task,
+            loan: assigned.record.task.loan_mappings(),
             registry,
             pin: assigned.pin,
             run,
@@ -133,12 +133,12 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         // the scheduler can withdraw the pin and retire the active grant.
         assert_eq!(idle_native_owner(), Some(self.run.slot()));
         let result =
-            self.task
+            self.loan
                 .run_with_console(self.run.slot(), self.can_read, self.external_files);
         assert_eq!(idle_native_owner(), Some(self.run.slot()));
         assert_eq!(paging::root(), self.kernel_root);
         assert!(paging::interrupts_disabled());
-        self.task
+        self.loan
             .space
             .require_dispatch_idle(self.run.slot())
             .expect("dispatch returned to the inactive root");
@@ -175,8 +175,11 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
                     if idle_native_owner() != Some(current_cpu) {
                         return None;
                     }
-                    self.task.space.require_dispatch_idle(current_cpu).ok()?;
-                    Some(Processes::<N>::root_reservation(self.task))
+                    self.loan.space.require_dispatch_idle(current_cpu).ok()?;
+                    Some(Processes::<N>::mapping_reservation(
+                        self.loan.space,
+                        self.loan.binding,
+                    ))
                 },
             )
             .expect("exact native root execution withdrawal");

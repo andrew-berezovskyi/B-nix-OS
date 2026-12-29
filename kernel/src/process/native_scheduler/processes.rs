@@ -923,15 +923,24 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
 
     #[cfg(not(feature = "vm-test"))]
     fn root_reservation(task: &Task<'kernel>) -> Reservation<RootIdentity> {
-        task.verify_continuation_root()
+        Self::mapping_reservation(&task.space, &task.continuation.binding)
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    fn mapping_reservation(
+        space: &AddressSpace<'kernel>,
+        binding: &super::MappingBinding,
+    ) -> Reservation<RootIdentity> {
+        binding
+            .verify(space)
             .expect("exact native reservation lifetime");
-        let count = task.admitted_frames();
+        let count = binding.admitted_frames;
         assert_eq!(
-            task.space.owned_frame_count(),
+            space.owned_frame_count(),
             count,
             "static native root reservation changed"
         );
-        Reservation::new(task.space.identity(), task.space.root(), count)
+        Reservation::new(space.identity(), space.root(), count)
     }
 
     #[cfg(not(feature = "vm-test"))]
