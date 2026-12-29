@@ -1200,8 +1200,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                         id.get()
                     ));
                 }
-                let index = scheduler.index(id).expect("ready process owns a live root");
-                assert!(scheduler.archive_files.owns(index, id));
+                // Never scan peer tasks for dispatch. ExecutionLease::prepare
+                // independently verifies the selected live ID before pinning.
+                let index = scheduler
+                    .archive_files
+                    .index_of(id)
+                    .expect("ready process owns an archive row");
                 (run, index, scheduler.console.may_read(id))
             };
 

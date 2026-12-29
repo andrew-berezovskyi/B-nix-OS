@@ -9,13 +9,19 @@ impl<K: Copy + Eq, T, const N: usize> ServiceSlots<K, T, N> {
     }
 
     pub(super) fn attach(&mut self, index: usize, id: K, files: T) -> bool {
-        if !matches!(self.0.get(index), Some(None))
-            || self.0.iter().flatten().any(|(owner, _)| *owner == id)
-        {
+        if !matches!(self.0.get(index), Some(None)) || self.index_of(id).is_some() {
             return false;
         }
         self.0[index] = Some((id, files));
         true
+    }
+
+    /// Locate a service owner without borrowing any executing task.
+    /// The selected live record must still authenticate the same ID.
+    pub(super) fn index_of(&self, id: K) -> Option<usize> {
+        self.0
+            .iter()
+            .position(|row| matches!(row, Some((owner, _)) if *owner == id))
     }
 
     pub(super) fn owns(&self, index: usize, id: K) -> bool {
