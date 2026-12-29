@@ -326,6 +326,23 @@ jobs:
           cargo xtask test --suite storage-native-nested-rename-service | tee target/bnix/storage-native-nested-rename.result.txt
           cargo xtask test --suite storage-native-nested-dir-service | tee target/bnix/storage-native-nested-dir.result.txt
           cargo xtask test --suite storage-nested-fixed-range-service | tee target/bnix/storage-native-nested-fixed-range.result.txt
+      - name: Verify recovery after a durable final FLUSH reports EIO
+        run: |
+          set -o pipefail
+          scratch=$(mktemp -d)
+          evidence="$PWD/target/bnix/native-volume-final-ack-evidence.tar"
+          trap '
+            status=$?
+            archive_status=0
+            (cd "$scratch" && tar -cf "$evidence" .) || archive_status=$?
+            if [ "$status" -eq 0 ]; then status=$archive_status; fi
+            exit "$status"
+          ' EXIT
+          python3 -B tools/qa/native_volume_release_failure.py \
+            --write-iso target/bnix/storage-native-write/bnix.iso \
+            --read-iso target/bnix/storage-reopen-service/bnix.iso \
+            --initial-dir target/bnix/storage-native-write \
+            --run-dir "$scratch/run" --expect-final-flush-error | tee target/bnix/native-volume-final-ack.result.txt
       - name: Upload ordinary storage evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -360,6 +377,8 @@ jobs:
             target/bnix/native-volume-timeout-evidence.tar
             target/bnix/native-volume-write-error.result.txt
             target/bnix/native-volume-write-error-evidence.tar
+            target/bnix/native-volume-final-ack.result.txt
+            target/bnix/native-volume-final-ack-evidence.tar
             target/bnix/storage-native-nested-fixed-range/*.log
             target/bnix/storage-native-nested-fixed-range/*.result.txt
             target/bnix/storage-native-nested-fixed-range/commit/bnix.iso

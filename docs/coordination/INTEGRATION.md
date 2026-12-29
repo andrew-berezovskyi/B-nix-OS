@@ -1,5 +1,9 @@
 # Integration record
 
+## December 29
+
+Merged the audited final FLUSH error harness at `bb976f8`. The mandatory ordinary-storage gate requires a published-state reopen even when the last acknowledgment reports EIO. See [evidence and outstanding gates](../checkpoints/2026-12-29.md).
+
 ## December 21 evening resumption
 
 The [checkpoint's evening resumption](../checkpoints/2026-12-21.md) records a clean 147-worktree audit, pinned local environment, exact four green CI matrices, restored full host gate and independent 14-guest execution-pin verification. Native scoped HeapGuard `2f74e87`, execution pin `29d88a1` and closing-retirement handoff `913d2c3` were merged into `c86fdd8` on the M4 integration lane only. The next combined regression verifies their interaction; neither ordinary multicore scheduling nor generalized persistence has reached acceptance.

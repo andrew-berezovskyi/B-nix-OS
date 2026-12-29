@@ -1,5 +1,7 @@
 # Task board
 
+See the [December 29 dependency list](../checkpoints/2026-12-29.md#dependencies) for active Kernel, Platform, QA and integration work. Serialize timed storage guests and preserve the main approval gate.
+
 The starting baseline is `0d2d8b7`. M0–M3 are verified. Native M4 work and later portable preparation run in parallel under the [owner's execution plan](EXECUTION_PLAN.md). Milestone acceptance follows [the master specification](../SPEC.md) and [the M5 specification](../M5_DESKTOP_SPEC.md).
 
 ## December 20 M4 lane
