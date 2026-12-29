@@ -711,9 +711,12 @@ fn drain_requires_resolution_of_inbound_and_outbound_migration_grants() {
     table.cancel(0, &outbound).unwrap();
     assert_eq!(table.generation, stamp);
     assert_eq!(table.complete_drain(0), Err(Error::ActiveGrant));
-    let later = table.begin_migration(id(2), 0, 2).unwrap();
-    assert_eq!(table.accept(2, &outbound), Err(Error::StaleGrant));
-    table.accept(2, &later).unwrap();
+    let entry = table.entry(table.find(id(2)).unwrap());
+    let destination = table.least_loaded(entry.affinity).unwrap();
+    assert_eq!(destination, 2);
+    let later = table.begin_migration(entry.id, 0, destination).unwrap();
+    assert_eq!(table.accept(destination, &outbound), Err(Error::StaleGrant));
+    table.accept(destination, &later).unwrap();
     table.complete_drain(0).unwrap();
     assert_eq!(
         table.admission,
@@ -724,6 +727,150 @@ fn drain_requires_resolution_of_inbound_and_outbound_migration_grants() {
     assert_eq!(transferred.thread(), id(2));
     table.finish(2, &transferred, Disposition::Retired).unwrap();
     assert!(table.is_drained());
+}
+
+#[test]
+fn draining_ready_uses_the_least_charged_allowed_queue_and_preserves_each_fifo() {
+    let mut table = Owners::<8, 4, 3>::new().unwrap();
+    // Queue three is empty but not allowed. Queue zero has an active run
+    // and a ready peer. Queue two contains one previously admitted task.
+    for (thread, cpu, affinity) in [
+        (1, 0, 5),
+        (2, 0, 1),
+        (3, 1, 2),
+        (4, 1, 7),
+        (5, 1, 2),
+        (6, 2, 4),
+    ] {
+        table.register(id(thread), affinity, cpu).unwrap();
+    }
+    let running = table.dispatch(0).unwrap().unwrap();
+    table.begin_drain(1).unwrap();
+    let ready = table.entry(table.find(id(4)).unwrap());
+    let before = table.generation;
+    let target = table.least_loaded(ready.affinity).unwrap();
+    assert_eq!(target, 2);
+    assert_eq!(
+        table.begin_migration(ready.id, 0, target),
+        Err(Error::NotOwner)
+    );
+    assert_eq!(
+        table.begin_migration(running.thread(), 0, target),
+        Err(Error::WrongState)
+    );
+    assert_eq!(table.generation, before);
+    assert_eq!(table.reservations, [0; 4]);
+    let grant = table.begin_migration(ready.id, 1, target).unwrap();
+    assert_eq!(table.complete_drain(1), Err(Error::ActiveGrant));
+    assert_eq!(table.accept(3, &grant), Err(Error::NotOwner));
+    table.accept(target, &grant).unwrap();
+    assert_eq!(table.generation, before + 2);
+    assert_eq!(table.reservations, [0; 4]);
+    assert_eq!(table.accept(target, &grant), Err(Error::StaleGrant));
+    table.finish(0, &running, Disposition::Retired).unwrap();
+    for (cpu, fifo) in [(1, &[3, 5][..]), (2, &[6, 4][..]), (0, &[2][..])] {
+        for &thread in fifo {
+            let run = table.dispatch(cpu).unwrap().unwrap();
+            assert_eq!(run.thread(), id(thread));
+            table.finish(cpu, &run, Disposition::Retired).unwrap();
+        }
+    }
+    table.complete_drain(1).unwrap();
+    assert!(table.is_drained());
+}
+
+#[test]
+fn draining_placement_refuses_exhausted_and_unavailable_destinations_before_removal() {
+    let mut table = Owners::<5, 3, 2>::new().unwrap();
+    table.register(id(1), 3, 0).unwrap();
+    table.register(id(2), 1, 0).unwrap();
+    table.register(id(3), 2, 1).unwrap();
+    table.register(id(4), 2, 1).unwrap();
+    table.begin_drain(0).unwrap();
+    let ready = table.entry(table.find(id(1)).unwrap());
+    let pinned = table.entry(table.find(id(2)).unwrap());
+    let stamp = table.generation;
+    assert_eq!(
+        table.least_loaded(pinned.affinity),
+        Err(Error::CpuUnavailable)
+    );
+    assert_eq!(table.least_loaded(ready.affinity), Err(Error::QueueFull));
+    table.begin_drain(1).unwrap();
+    assert_eq!(
+        table.least_loaded(ready.affinity),
+        Err(Error::CpuUnavailable)
+    );
+    assert_eq!(
+        table.begin_migration(ready.id, 0, 1),
+        Err(Error::CpuUnavailable)
+    );
+    assert_eq!(table.generation, stamp);
+    assert_eq!(table.reservations, [0; 3]);
+    assert_eq!(
+        table.entry(table.find(ready.id).unwrap()).state,
+        ready.state
+    );
+    for (queue, fifo) in [(0, [1, 2]), (1, [3, 4])] {
+        for thread in fifo {
+            let run = table.dispatch(queue).unwrap().unwrap();
+            assert_eq!(run.thread(), id(thread));
+            table.finish(queue, &run, Disposition::Retired).unwrap();
+        }
+        table.complete_drain(queue).unwrap();
+    }
+    assert!(table.is_drained());
+}
+
+#[test]
+fn draining_grant_rolls_back_on_late_capacity_or_admission_loss_at_the_exact_old_order() {
+    for close in [false, true] {
+        let mut table = Owners::<6, 3, 3>::new().unwrap();
+        for thread in 1..=3 {
+            table.register(id(thread), 7, 2).unwrap();
+        }
+        table.begin_drain(2).unwrap();
+        let ready = table.entry(table.find(id(2)).unwrap());
+        let target = table.least_loaded(ready.affinity).unwrap();
+        assert_eq!(target, 0);
+        let moving = table.begin_migration(ready.id, 2, target).unwrap();
+        assert_eq!(table.reservations, [0, 0, 1]);
+        let error = if close {
+            table.begin_drain(target).unwrap();
+            Error::CpuUnavailable
+        } else {
+            for thread in 4..=6 {
+                table.register(id(thread), 1, target).unwrap();
+            }
+            Error::QueueFull
+        };
+        let stamp = table.generation;
+        assert_eq!(table.accept(target, &moving), Err(error));
+        assert_eq!(table.generation, stamp);
+        assert_eq!(table.reservations, [0; 3]);
+        assert_eq!(
+            table.entry(table.find(ready.id).unwrap()).state,
+            ready.state
+        );
+        assert_eq!(table.accept(target, &moving), Err(Error::StaleGrant));
+        let new_target = table.least_loaded(ready.affinity).unwrap();
+        assert_eq!(new_target, 1);
+        for thread in 1..=3 {
+            let run = table.dispatch(2).unwrap().unwrap();
+            assert_eq!(run.thread(), id(thread));
+            table.finish(2, &run, Disposition::Retired).unwrap();
+        }
+        table.complete_drain(2).unwrap();
+        if close {
+            table.complete_drain(target).unwrap();
+        } else {
+            for thread in 4..=6 {
+                let run = table.dispatch(target).unwrap().unwrap();
+                assert_eq!(run.thread(), id(thread));
+                table.finish(target, &run, Disposition::Retired).unwrap();
+            }
+        }
+        assert!(table.is_drained());
+    }
 }
 
 #[test]
