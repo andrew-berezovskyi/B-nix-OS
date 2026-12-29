@@ -2,6 +2,8 @@
 
 ## December 29
 
+Advanced through f422a42 after its exact candidate passed. Keep the later [slot retirement and split root](../checkpoints/2026-12-29.md#slot-retirement-and-split-root) exports separate. Never transfer a VM verdict between different source commits.
+
 Fast-forwarded 76c2265 to 21f2acf after both AP phase and inbox candidate checks passed. See [exact evidence and successor scope](../checkpoints/2026-12-29.md#reducer-and-service-ownership).
 
 The [76c2265 promotion](../checkpoints/2026-12-29.md#completion-delivery-and-barriers) supersedes the 806846f hold. Keep candidate and replay verdicts separate. Require independent review and exact CI for each successor. Keep main unchanged.

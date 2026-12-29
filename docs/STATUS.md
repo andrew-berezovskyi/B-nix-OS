@@ -1,6 +1,6 @@
 # B-nix OS 2.0 status
 
-Integration reached 21f2acf. See [reducer and service ownership](checkpoints/2026-12-29.md#reducer-and-service-ownership) for later guest evidence, the remaining execution boundary and storage validation. M4 remains open.
+M4 remains open. See [slot retirement and split root](checkpoints/2026-12-29.md#slot-retirement-and-split-root) for the integration baseline and later candidate evidence. Service identity lookup and retirement are narrower, but ordinary user execution is still on the BSP. Split root leaf support is portable. The combined guest cannot publish a checkpoint.
 
 See [the December 29 candidate evidence](checkpoints/2026-12-29.md#completion-delivery-and-barriers) for isolated AP phase verification, the first ordinary completion inbox measurements and the CI installation cancellation. Ordinary cross-CPU execution and durable combined namespace mutation remain open.
 

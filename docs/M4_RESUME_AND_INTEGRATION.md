@@ -1,5 +1,9 @@
 # M4 resumption and native integration
 
+See [slot retirement and split root](checkpoints/2026-12-29.md#slot-retirement-and-split-root). The next concurrency boundary is a grant issued before inbox reservation. Closing the queue and observing an empty inbox cannot alone authorize a whole-table inspection. Require inactive grants before scanning, then validate every root and service row before revocation. A separate task loan must never coexist with an exclusive reference to its enclosing table.
+
+Keep split directory extents distinct from a multi-page inode index. Portable child edits can preserve split root leaves but adding or removing an inode still needs an index space plan. The native single-page guard must stay closed until sector admission, both generations, staged writes, barriers and reopen checks cover the larger layout.
+
 Read [reducer and service ownership](checkpoints/2026-12-29.md#reducer-and-service-ownership) before extending dispatch. A close rejects new grants atomically while allowing outstanding reservations to settle. A mounted read failure retires publication before a second transport attempt. Raw snapshot reads have a separate bounded lifetime. Preserve the generic recovery fallback.
 
 Keep the descriptor table and lifecycle records on the BSP. Check every service slot against the live PID before revoking any owner, including during cancellation. A slot number alone is insufficient after reuse. Both the execution grant and the consumer endpoint must remain on their respective CPU. Only an accepted result with its exact withdrawn root receipt can cross that boundary. Never make AddressSpace transferable to bypass the BSP mapping restriction.
