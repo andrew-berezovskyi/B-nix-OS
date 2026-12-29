@@ -1035,13 +1035,16 @@ pub(in crate::process) struct BootReport {
 #[cfg(not(feature = "vm-test"))]
 impl<'kernel, const N: usize> Processes<'kernel, N> {
     pub(in crate::process) fn run_boot(
-        &mut self,
+        mut owner: alloc::vec::Vec<Self>,
         tables: &'kernel crate::memory::paging::Tables,
         frames: &mut impl FrameAccess,
         archive: &bnix_initramfs::Archive<'kernel>,
         mut external: Option<&mut dyn native_files::ExternalService>,
-    ) -> Result<BootReport, Error> {
-        assert!(self.index(INIT).is_some());
+    ) -> (alloc::vec::Vec<Self>, Result<BootReport, Error>) {
+        // Own the existing stable single-element allocation. A mutable loan
+        // of the whole process table never spans the native continuation.
+        assert_eq!(owner.len(), 1);
+        assert!(owner[0].index(INIT).is_some());
         let timer = PreemptionTimer::unmask();
         let mut preemptions = 0;
         let mut parked_waits = 0;
@@ -1050,106 +1053,125 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let mut sleep_idle_ticks = 0;
         let mut trace_yield_successor = false;
         let outcome = 'schedule: loop {
-            let now = timer.ticks();
-            loop {
-                match self
-                    .waiting
-                    .expire_claim_with(now, |grant| self.owners.reserve_wake(BSP_QUEUE, &grant))
-                {
-                    Ok(Some((grant, claim))) => {
-                        // Sleep already saved its result on entry. Publish it
-                        // only after consuming the matching deadline.
-                        self.owners
-                            .commit_wake(BSP_QUEUE, claim)
-                            .expect("reserved native deadline publication");
-                        sleep_woke += 1;
-                        if TRACE_NATIVE_SLEEP {
-                            crate::arch::serial::line(format_args!(
-                                "BNIX_BOOT_SLEEP_WAKE pid={} at={now}",
-                                grant.thread().get()
+            let (run, index, can_read) = {
+                let scheduler = &mut owner[0];
+                let now = timer.ticks();
+                loop {
+                    match scheduler.waiting.expire_claim_with(now, |grant| {
+                        scheduler.owners.reserve_wake(BSP_QUEUE, &grant)
+                    }) {
+                        Ok(Some((grant, claim))) => {
+                            // Sleep already saved its result on entry. Publish it
+                            // only after consuming the matching deadline.
+                            scheduler
+                                .owners
+                                .commit_wake(BSP_QUEUE, claim)
+                                .expect("reserved native deadline publication");
+                            sleep_woke += 1;
+                            if TRACE_NATIVE_SLEEP {
+                                crate::arch::serial::line(format_args!(
+                                    "BNIX_BOOT_SLEEP_WAKE pid={} at={now}",
+                                    grant.thread().get()
+                                ));
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            break 'schedule Err(Error::Control(
+                                "native deadline wake ownership failed",
                             ));
                         }
                     }
-                    Ok(None) => break,
-                    Err(_) => {
-                        break 'schedule Err(Error::Control(
-                            "native deadline wake ownership failed",
-                        ));
+                }
+                scheduler.poll_console();
+                if scheduler
+                    .owners
+                    .is_empty(BSP_QUEUE)
+                    .expect("logical BSP ready queue")
+                    && (scheduler.console.waiting() || scheduler.waiting.has_deadline())
+                {
+                    let before = timer.ticks();
+                    let after = timer.idle_until_tick();
+                    let elapsed = after - before;
+                    if scheduler.console.waiting() {
+                        scheduler.console.record_idle(elapsed);
                     }
+                    if scheduler.waiting.has_deadline() {
+                        sleep_idle_ticks += elapsed;
+                    }
+                    continue;
                 }
-            }
-            self.poll_console();
-            if self
-                .owners
-                .is_empty(BSP_QUEUE)
-                .expect("logical BSP ready queue")
-                && (self.console.waiting() || self.waiting.has_deadline())
-            {
-                let before = timer.ticks();
-                let after = timer.idle_until_tick();
-                let elapsed = after - before;
-                if self.console.waiting() {
-                    self.console.record_idle(elapsed);
+                let trace = core::mem::take(&mut trace_yield_successor);
+                let run = match scheduler.next_run() {
+                    Ok(dispatch) => dispatch,
+                    Err(error) => break 'schedule Err(error),
+                };
+                let id = run.thread();
+                if TRACE_NATIVE_YIELD && trace {
+                    crate::arch::serial::line(format_args!(
+                        "BNIX_BOOT_YIELD_DISPATCH pid={}",
+                        id.get()
+                    ));
                 }
-                if self.waiting.has_deadline() {
-                    sleep_idle_ticks += elapsed;
-                }
-                continue;
-            }
-            let trace = core::mem::take(&mut trace_yield_successor);
-            let run = match self.next_run() {
-                Ok(dispatch) => dispatch,
-                Err(error) => break 'schedule Err(error),
+                let index = scheduler.index(id).expect("ready process owns a live root");
+                (run, index, scheduler.console.may_read(id))
             };
-            let id = run.thread();
-            if TRACE_NATIVE_YIELD && trace {
-                crate::arch::serial::line(format_args!(
-                    "BNIX_BOOT_YIELD_DISPATCH pid={}",
-                    id.get()
-                ));
-            }
-            let index = self.index(id).expect("ready process owns a live root");
-            // Only task-local execution authority enters this call. Establish
-            // frame and filesystem service loans after verified withdrawal.
-            let completion = execution::ExecutionLease::enter(
-                run,
-                index,
-                &mut self.live,
-                &self.root_ledger,
-                self.console.may_read(id),
-                external.is_some(),
-            )
-            .complete(&self.owners);
+
+            // End the table-wide borrow before entry. Only the selected
+            // task and registry are in the execution lease. The disjoint
+            // shared queue handle is used only after the slice returns.
+            let (lease, ready_owner) = {
+                let Self {
+                    live,
+                    root_ledger,
+                    owners,
+                    ..
+                } = &mut owner[0];
+                let lease = execution::ExecutionLease::prepare(
+                    run,
+                    index,
+                    &mut live[index],
+                    root_ledger,
+                    can_read,
+                    external.is_some(),
+                );
+                (lease, &*owners)
+            };
+            let restored = lease.execute();
+            let completion = restored.complete(ready_owner);
+            // Borrow services, frame authority and the whole scheduler only
+            // after exact owner validation and execution withdrawal.
+            let scheduler = &mut owner[0];
             let images = Some((tables, archive));
             let event = match external.as_mut() {
                 Some(service) => {
-                    self.resolve_slice(completion, frames, images, Some(&mut **service))
+                    scheduler.resolve_slice(completion, frames, images, Some(&mut **service))
                 }
-                None => self.resolve_slice(completion, frames, images, None),
+                None => scheduler.resolve_slice(completion, frames, images, None),
             };
             match event {
                 Ok(Event::Yielded(id)) => {
-                    assert!(self.space(id).is_some());
+                    assert!(scheduler.space(id).is_some());
                     if TRACE_NATIVE_YIELD {
                         trace_yield_successor = true;
                         crate::arch::serial::line(format_args!("BNIX_BOOT_YIELD pid={}", id.get()));
                     }
                 }
                 Ok(Event::Preempted(id)) => {
-                    assert!(self.space(id).is_some());
+                    assert!(scheduler.space(id).is_some());
                     preemptions += 1;
                 }
                 Ok(Event::Terminal(id, note)) => {
-                    assert!(self.space(id).is_none() && note.parent == INIT);
+                    assert!(scheduler.space(id).is_none() && note.parent == INIT);
                 }
                 Ok(Event::WaitParked(parent, child)) => {
-                    assert!(parent == INIT && self.space(child).is_some());
+                    assert!(parent == INIT && scheduler.space(child).is_some());
                     parked_waits += 1;
                 }
-                Ok(Event::WaitResolved(id)) => assert!(self.space(id).is_some()),
-                Ok(Event::ConsoleParked(id)) => assert!(self.console.may_read(id)),
+                Ok(Event::WaitResolved(id)) => assert!(scheduler.space(id).is_some()),
+                Ok(Event::ConsoleParked(id)) => assert!(scheduler.console.may_read(id)),
                 Ok(Event::SleepParked(id, at, deadline)) => {
-                    assert!(self.space(id).is_some());
+                    assert!(scheduler.space(id).is_some());
                     sleep_parked += 1;
                     if TRACE_NATIVE_SLEEP {
                         crate::arch::serial::line(format_args!(
@@ -1158,23 +1180,23 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                         ));
                     }
                 }
-                Ok(Event::IpcParked(id)) => assert!(self.console.owned_by(id)),
+                Ok(Event::IpcParked(id)) => assert!(scheduler.console.owned_by(id)),
                 Ok(Event::IpcResolved(id, status)) => {
-                    assert!(self.space(id).is_some());
+                    assert!(scheduler.space(id).is_some());
                     assert!(status <= crate::process::IPC_LIMIT as i64);
                 }
                 Ok(Event::SpawnReturned(parent, result)) => {
                     if result > 0 {
                         assert_eq!(parent, INIT);
-                        assert!(self.space(Pid::new(result as u64).unwrap()).is_some());
+                        assert!(scheduler.space(Pid::new(result as u64).unwrap()).is_some());
                     }
                 }
                 Ok(Event::FileReturned) => {}
                 Ok(Event::InitTerminal(outcome)) => {
                     if TRACE_SLEEP_CANCEL && let Outcome::Exited(status) = &outcome {
-                        let root_retired = self.space(INIT).is_none();
+                        let root_retired = scheduler.space(INIT).is_none();
                         let credentials_revoked =
-                            self.credentials(INIT) == Err(LifecycleError::AlreadyExited);
+                            scheduler.credentials(INIT) == Err(LifecycleError::AlreadyExited);
                         crate::arch::serial::line(format_args!(
                             "BNIX_BOOT_SLEEP_INIT_TERMINAL status={status} root_retired={} credentials_revoked={} at={}",
                             u8::from(root_retired),
@@ -1182,12 +1204,15 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                             timer.ticks()
                         ));
                     }
-                    if self.spawned != self.reaped || !self.identities.shutdown_complete() {
+                    if scheduler.spawned != scheduler.reaped
+                        || !scheduler.identities.shutdown_complete()
+                    {
                         break Err(Error::Control(
                             "boot init exited before reaping every child",
                         ));
                     }
-                    if !self.owners.is_drained() || self.live.iter().any(Option::is_some) {
+                    if !scheduler.owners.is_drained() || scheduler.live.iter().any(Option::is_some)
+                    {
                         break Err(Error::Control(
                             "boot native ownership remained after terminal reap",
                         ));
@@ -1198,16 +1223,17 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             }
         };
         drop(timer);
-        let (spawned, reaped) = (self.spawned, self.reaped);
-        let (console_reads, console_bytes, console_idle_ticks) = self.console.totals();
-        let sleep_cancelled = self.waiting.deadline_count() as u64;
-        if let Err(cleanup) = self.drain_live(frames, external) {
+        let scheduler = &mut owner[0];
+        let (spawned, reaped) = (scheduler.spawned, scheduler.reaped);
+        let (console_reads, console_bytes, console_idle_ticks) = scheduler.console.totals();
+        let sleep_cancelled = scheduler.waiting.deadline_count() as u64;
+        if let Err(cleanup) = scheduler.drain_live(frames, external) {
             // A failed authority release must not make retained roots or
             // external handles available to a new owner. Preserve both the
             // original scheduler outcome and cleanup failure for diagnosis.
             panic!("native scheduler shutdown after {outcome:?}: {cleanup:?}");
         }
-        if self.waiting.deadline_count() != 0
+        if scheduler.waiting.deadline_count() != 0
             || sleep_woke.checked_add(sleep_cancelled) != Some(sleep_parked)
         {
             panic!("native sleep membership cleanup failed after {outcome:?}");
@@ -1215,9 +1241,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         if TRACE_SLEEP_CANCEL {
             crate::arch::serial::line(format_args!(
                 "BNIX_BOOT_SLEEP_CANCEL_OWNER spawned={spawned} reaped={reaped} owners_drained={} roots_live={} deadlines={}",
-                u8::from(self.owners.is_drained()),
-                self.live.iter().flatten().count(),
-                self.waiting.deadline_count()
+                u8::from(scheduler.owners.is_drained()),
+                scheduler.live.iter().flatten().count(),
+                scheduler.waiting.deadline_count()
             ));
         }
         if TRACE_NATIVE_SLEEP && sleep_parked != 0 && (outcome.is_ok() || TRACE_SLEEP_CANCEL) {
@@ -1225,8 +1251,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 "BNIX_BOOT_SLEEP parked={sleep_parked} woke={sleep_woke} cancelled={sleep_cancelled} idle_ticks={sleep_idle_ticks}"
             ));
         }
-        Ok(BootReport {
-            outcome: outcome?,
+        let report = outcome.map(|outcome| BootReport {
+            outcome,
             preemptions,
             parked_waits,
             spawned,
@@ -1234,6 +1260,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             console_reads,
             console_bytes,
             console_idle_ticks,
-        })
+        });
+        (owner, report)
     }
 }

@@ -641,12 +641,12 @@ fn boot_init_inner<'kernel>(
         let heap_before = heap::usage();
         let requested = core::mem::size_of::<Processes<'_, 8>>();
         let result = match Processes::<8>::try_heap(task, frames) {
-            Ok(mut owner) => {
+            Ok(owner) => {
                 let held = heap::usage();
                 let address = owner.as_ptr().addr();
-                // The vector is never resized and the entire real scheduler
-                // borrows its single live element at this stable heap address.
-                let result = owner[0].run_boot(kernel, frames, archive, external);
+                // Move only the vector handle. Dispatch borrows one selected
+                // record, and both scheduler outcomes return the allocation.
+                let (owner, result) = Processes::run_boot(owner, kernel, frames, archive, external);
                 let stable = owner.as_ptr().addr() == address && owner.len() == 1;
                 // Even an error drains the task roots inside run_boot. Drop
                 // the scheduler allocation before measuring conservation.
