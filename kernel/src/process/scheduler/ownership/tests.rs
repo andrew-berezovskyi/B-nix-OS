@@ -1202,6 +1202,95 @@ fn pending_child_cancel_restores_stamp_capacity_and_drain_allows_existing_grant(
 }
 
 #[test]
+fn remote_pair_rejects_old_routes_and_protects_publication_budget_during_drain() {
+    for replied in [false, true] {
+        let mut table = Owners::<4, 3, 2>::new().unwrap();
+        table.register(id(1), 3, 1).unwrap();
+        let first = table.dispatch(1).unwrap().unwrap();
+        let old = table.park(1, &first).unwrap();
+        table.wake(1, &old).unwrap();
+        let receiver = table.dispatch(1).unwrap().unwrap();
+        let peer = table.park(1, &receiver).unwrap();
+        table.register(id(2), 1, 0).unwrap();
+        let sender = table.dispatch(0).unwrap().unwrap();
+        table.generation = u64::MAX - 3;
+        for invalid in [&old, &Wake { cpu: 0, ..peer }] {
+            assert_eq!(
+                table.reserve_return_with_wake(0, &sender, Some(invalid)),
+                Err(Error::StaleGrant)
+            );
+        }
+        assert_eq!(table.generation, u64::MAX - 3);
+        table.begin_drain(1).unwrap();
+        let grant = table
+            .reserve_return_with_wake(0, &sender, Some(&peer))
+            .unwrap();
+        assert!(table.complete_drain(1).is_err());
+        table.register(id(3), 4, 2).unwrap();
+        assert_eq!(table.register(id(4), 4, 2), Err(Error::GenerationExhausted));
+        table.commit_return(0, grant, replied).unwrap();
+        assert_eq!(table.generation, u64::MAX - u64::from(!replied));
+        if !replied {
+            table.wake(1, &peer).unwrap();
+        }
+        assert_eq!(table.generation, u64::MAX);
+        assert_eq!(table.ready[1].slots[table.ready[1].index(0)], Some(id(1)));
+        assert!(table.complete_drain(1).is_err());
+    }
+}
+
+#[test]
+fn ipc_pair_reserves_the_receivers_queue_and_preserves_both_affinities() {
+    for replied in [false, true] {
+        let mut table = Owners::<4, 2, 1>::new().unwrap();
+        table.register(id(1), 2, 1).unwrap();
+        let receiver = table.dispatch(1).unwrap().unwrap();
+        let peer = table.park(1, &receiver).unwrap();
+        table.register(id(2), 1, 0).unwrap();
+        let sender = table.dispatch(0).unwrap().unwrap();
+        table.register(id(3), 2, 1).unwrap();
+        let stamp = table.generation;
+        assert_eq!(
+            table.reserve_return_with_wake(0, &sender, Some(&peer)),
+            Err(Error::QueueFull)
+        );
+        assert_eq!(table.generation, stamp);
+        assert!(table.blocked_index(1, &peer).is_ok());
+        let busy = table.dispatch(1).unwrap().unwrap();
+        assert_eq!(busy.thread(), id(3));
+        assert_eq!(
+            table.reserve_return_with_wake(0, &sender, Some(&peer)),
+            Err(Error::QueueFull)
+        );
+        table.finish(1, &busy, Disposition::Retired).unwrap();
+        let forged = Wake { cpu: 0, ..peer };
+        assert_eq!(
+            table.reserve_return_with_wake(0, &sender, Some(&forged)),
+            Err(Error::ForbiddenCpu)
+        );
+        let grant = table
+            .reserve_return_with_wake(0, &sender, Some(&peer))
+            .unwrap();
+        assert_eq!(table.register(id(4), 2, 1), Err(Error::QueueFull));
+        assert!(table.dispatch(1).unwrap().is_none());
+        assert_eq!(table.wake(1, &peer), Err(Error::StaleGrant));
+        let stamp = table.generation;
+        table.commit_return(0, grant, replied).unwrap();
+        assert_eq!(table.generation, stamp + 1 + u64::from(replied));
+        if !replied {
+            assert!(table.dispatch(1).unwrap().is_none());
+            table.wake(1, &peer).unwrap();
+        }
+        for (queue, expected) in [(0, id(2)), (1, id(1))] {
+            let run = table.dispatch(queue).unwrap().unwrap();
+            assert_eq!(run.thread(), expected);
+            table.finish(queue, &run, Disposition::Retired).unwrap();
+        }
+        assert!(table.is_drained());
+    }
+}
+
+#[test]
 fn ipc_preflight_preserves_receiver_first_publication_and_existing_fifo() {
     let mut table = Owners::<4, 1, 4>::new().unwrap();
     for thread in 1..=3 {

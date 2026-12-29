@@ -377,6 +377,42 @@ mod tests {
     }
 
     #[test]
+    fn remote_ipc_owner_cannot_consume_an_unpublished_reply() {
+        let owner = RunnableOwner::<3, 2, 1>::new().unwrap();
+        owner.register_balanced(id(1), 2).unwrap();
+        owner.register_balanced(id(2), 1).unwrap();
+        let receiver = owner.dispatch(1).unwrap().unwrap();
+        let wake = owner.park(1, &receiver).unwrap();
+        let sender = owner.dispatch(0).unwrap().unwrap();
+        let claim = owner
+            .reserve_return_with_wake(0, &sender, Some(&wake))
+            .unwrap();
+        assert!(test_interrupts_enabled());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert_eq!(owner.dispatch_bound(1, 1), Ok(None));
+                assert_eq!(owner.wake(1, &wake), Err(Error::StaleGrant));
+                assert_eq!(owner.register_balanced(id(3), 2), Err(Error::QueueFull));
+                assert!(test_interrupts_enabled());
+            });
+        });
+        owner.commit_return(0, claim, true).unwrap();
+        std::thread::scope(|scope| {
+            for (cpu, expected) in [(0, sender.thread()), (1, receiver.thread())] {
+                let owner = &owner;
+                scope.spawn(move || {
+                    let bound = owner.dispatch_bound(cpu, cpu).unwrap().unwrap();
+                    assert_eq!(bound.thread(), expected);
+                    let run = owner.accept_return(cpu, cpu, bound).unwrap();
+                    owner.finish(cpu, &run, Disposition::Retired).unwrap();
+                    assert!(test_interrupts_enabled());
+                });
+            }
+        });
+        assert!(owner.is_drained());
+    }
+
+    #[test]
     fn physical_routes_are_injective_and_do_not_grant_parked_execution() {
         type Table = RunnableOwner<2, 4, 2>;
         for (bsp, routes) in [

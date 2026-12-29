@@ -492,9 +492,9 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         Ok(())
     }
 
-    /// Validate a running return and its optional same-owner peer wake as
-    /// one publication budget, before payload or continuation changes. The
-    /// active Run already owns a slot, so only its blocked peer needs room.
+    /// Validate both halves under the same scheduler lock. The caller owns
+    /// the sender. Only the exact suspended generation identifies the peer's
+    /// destination. Its capacity cannot be borrowed from the sender's queue.
     #[cfg(any(not(feature = "vm-test"), test))]
     pub(crate) fn validate_return_with_wake(
         &self,
@@ -505,8 +505,8 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         self.running_index(cpu, run)?;
         self.require_no_pending_child(run)?;
         if let Some(grant) = peer {
-            self.blocked_index(cpu, grant)?;
-            self.require_room(cpu)?;
+            self.blocked_index(grant.cpu, grant)?;
+            self.require_room(grant.cpu)?;
         }
         self.require_stamps(1 + u64::from(peer.is_some()))
     }
@@ -522,7 +522,9 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
     ) -> Result<ReturnGrant, Error> {
         self.validate_return_with_wake(cpu, run, peer)?;
         let index = self.running_index(cpu, run)?;
-        let peer = peer.map(|wake| self.reserve_wake(cpu, wake)).transpose()?;
+        let peer = peer
+            .map(|wake| self.reserve_wake(wake.cpu, wake))
+            .transpose()?;
         self.set_state(
             index,
             State::Returning {
@@ -568,7 +570,7 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         let receiver = grant
             .peer
             .as_ref()
-            .map(|claim| self.waking_index(cpu, claim))
+            .map(|claim| self.waking_index(claim.wake.cpu, claim))
             .transpose()?;
         self.require_stamps(0)?;
         let last = self
@@ -577,13 +579,15 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
             .ok_or(Error::GenerationExhausted)?;
         assert!(self.runnable_load(cpu) <= Q);
         if let (Some(index), Some(claim)) = (receiver, grant.peer) {
+            let destination = claim.wake.cpu;
+            assert!(self.runnable_load(destination) <= Q);
             if peer_replied {
-                self.enqueue_ready(index, cpu, last - 1);
+                self.enqueue_ready(index, destination, last - 1);
             } else {
                 self.set_state(
                     index,
                     State::Blocked {
-                        cpu,
+                        cpu: destination,
                         generation: claim.wake.generation,
                     },
                 );
