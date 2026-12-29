@@ -1078,9 +1078,11 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     }
 
     fn index(&self, id: Pid) -> Option<usize> {
-        self.live
-            .iter()
-            .position(|entry| entry.as_ref().is_some_and(|record| record.id == id))
+        // Service rows span the exact lifetime of live records, not zombies.
+        // Resolve only the requested IPC, wait or address-space participant.
+        let index = self.archive_files.index_of(id)?;
+        assert_eq!(self.live[index].as_ref().map(|entry| entry.id), Some(id));
+        Some(index)
     }
 }
 
