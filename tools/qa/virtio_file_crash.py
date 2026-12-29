@@ -274,17 +274,19 @@ def check_unlink_order(events, boundary, ordinal):
     require(seen == expected, "unexpected unlink mutation order, durability or acknowledgment")
 
 
-def check_flush_completion(serial, failure, flushes):
-    """An injected disconnect must reach the guest as a completed I/O error."""
+def check_flush_completion(serial, failure, flushes, *, cut_on_flush=True):
+    """Require EIO on the cut FLUSH and only success on previous barriers."""
     lines = serial.splitlines()
-    records = [line for line in lines if line.startswith("BNIX_VIRTIO_FLUSH_TIMING")]
-    require(records and not any(line.startswith("BNIX_VIRTIO_POST_TIMEOUT") for line in lines),
-            "missing FLUSH completion or unexpected post-timeout sample")
+    records = [(i, line) for i, line in enumerate(lines) if line.startswith("BNIX_VIRTIO_FLUSH_TIMING")]
+    require(not any(line.startswith("BNIX_VIRTIO_POST_TIMEOUT") for line in lines),
+            "unexpected post-timeout sample")
+    require(not cut_on_flush or records, "missing FLUSH completion")
     # Successful requests may be silent. A root cut has no previous barrier.
     require(len(records) <= flushes, "extra FLUSH receipt before the cut")
     previous_end = 0
-    for index, row in enumerate(records):
-        expected = ("status=Some(1) result=RequestError" if index == len(records) - 1
+    for index, (position, row) in enumerate(records):
+        require(position < lines.index(failure), "FLUSH receipt follows the error")
+        expected = ("status=Some(1) result=RequestError" if cut_on_flush and index == len(records) - 1
                     else "status=Some(0) result=Complete")
         match = re.fullmatch(
             r"BNIX_VIRTIO_FLUSH_TIMING begin_tsc=(\d+) end_tsc=Some\((\d+)\) polls=(\d+) "
@@ -296,7 +298,6 @@ def check_flush_completion(serial, failure, flushes):
                 and 0 < polls <= 1 << 24 and used < 65536 and last == (used + 1) % 65536,
                 "invalid FLUSH clock or completion cursor")
         previous_end = end
-    require(lines.index(records[-1]) < lines.index(failure), "FLUSH receipt follows the error")
 
 
 def check_cut(result, boundary, ordinal, profile="replacement"):
@@ -309,8 +310,8 @@ def check_cut(result, boundary, ordinal, profile="replacement"):
     family = "File replacement " if profile == "replacement" else "Namespace edit:"
     errors = [line for line in serial.splitlines() if line.startswith(family)]
     require(errors == [failure], "expected exactly one file operation error")
-    if operations(profile)[ordinal - 1] is None:
-        check_flush_completion(serial, failure, operations(profile)[:ordinal].count(None))
+    sequence = operations(profile)[:ordinal]
+    check_flush_completion(serial, failure, sequence.count(None), cut_on_flush=sequence[-1] is None)
     if profile == "unlink":
         check_unlink_order(events, boundary, ordinal)
     requests = [(item["operation"], item["offset"], item["length"])

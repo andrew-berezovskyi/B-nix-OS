@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import test_durability_nbd as nbd
 import virtio_file_crash as oracle
+import virtio_write_at_crash as ranges
 from virtio_root_crash import SECTOR, SIZE, TEARDOWN, crc32c
 
 HEADER = "BNIX_VIRTIO_NAMESPACE_EDIT bdf=01:00.0 phase=unlink-reopen "
@@ -74,6 +75,40 @@ def events(boundary, ordinal):
         else:
             log.append(dict(key, event="reply"))
     return log
+
+
+class RangeTests(unittest.TestCase):
+    def test_checkpoint_write_cannot_conceal_an_earlier_failed_barrier(self):
+        failure = ranges.exact_failure("partial", 7)
+        success = RECEIPT.replace("Some(1) result=RequestError", "Some(0) result=Complete")
+        for prior in ["", success]:
+            oracle.check_flush_completion(prior + failure, failure, 1, cut_on_flush=False)
+        for serial in [RECEIPT + failure, success * 2 + failure, failure + "\n" + success,
+                       "BNIX_VIRTIO_POST_TIMEOUT\n" + failure]:
+            with self.assertRaises(ValueError):
+                oracle.check_flush_completion(serial, failure, 1, cut_on_flush=False)
+
+    def test_barrier_disconnect_requires_guest_completion_on_both_layouts(self):
+        for profile in ranges.PROFILES:
+            events = []
+            for ordinal, lba in enumerate(ranges.operations(profile), 1):
+                events.append(dict(event="request", ordinal=ordinal,
+                                   operation="flush" if lba is None else "write",
+                                   offset=(lba or 0) * SECTOR, length=0 if lba is None else SECTOR))
+                if lba is None:
+                    prefix = events + [dict(event="cut", ordinal=ordinal, boundary="before")]
+                    failure = (ranges.exact_failure(profile, ordinal) +
+                               "\nBNIX_PANIC panicked at kernel/src/drivers/pci_read.rs:1:2:\n"
+                               "VirtIO fixture failed: write-at publication refused\n")
+                    result = (35, 0, prefix, RECEIPT + failure, "disk")
+                    self.assertEqual(ranges.check_cut(profile, result, "before", ordinal), "disk")
+                    for bad in ["", RECEIPT.replace("Some(94)", "Some(93)"),
+                                RECEIPT.replace("RequestError", "Timeout"),
+                                RECEIPT + "BNIX_VIRTIO_POST_TIMEOUT\n"]:
+                        with self.subTest(profile=profile, ordinal=ordinal, bad=bad), self.assertRaises(ValueError):
+                            ranges.check_cut(profile, (35, 0, prefix, bad + failure, "disk"),
+                                             "before", ordinal)
+                events.extend([dict(event=kind, ordinal=ordinal) for kind in ("applied", "reply")])
 
 
 class UnlinkTests(unittest.TestCase):

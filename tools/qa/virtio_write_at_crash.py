@@ -17,7 +17,8 @@ import sys
 import zlib
 from pathlib import Path
 
-from virtio_file_crash import check_initial, checked_record, checksum, expected_bytes, sector
+from virtio_file_crash import (check_flush_completion, check_initial, checked_record,
+                               checksum, expected_bytes, sector)
 from virtio_root_crash import CHECKPOINT_LBA, SECTOR, SIZE, TEARDOWN, crc32c, image, launch, require
 
 PROFILES = ("partial", "gap")
@@ -123,6 +124,8 @@ def check_cut(profile, result, boundary, ordinal):
     failure = exact_failure(profile, ordinal)
     require([line for line in lines if line.startswith(FAILURE)] == [failure]
             and not any(line.startswith(PREFIX) for line in lines), f"missing exact failure: {failure}")
+    sequence = operations(profile)[:ordinal]
+    check_flush_completion(serial, failure, sequence.count(None), cut_on_flush=sequence[-1] is None)
     panics = [index for index, line in enumerate(lines) if line.startswith("BNIX_PANIC ")]
     require(len(panics) == 1 and panics[0] + 1 < len(lines)
             and lines[panics[0]].startswith("BNIX_PANIC panicked at kernel/src/drivers/pci_read.rs:")
@@ -131,7 +134,7 @@ def check_cut(profile, result, boundary, ordinal):
     requests = [(item["operation"], item["offset"], item["length"])
                 for item in events if item["event"] == "request"]
     expected = [("flush", 0, 0) if lba is None else ("write", lba * SECTOR, SECTOR)
-                for lba in operations(profile)[:ordinal]]
+                for lba in sequence]
     require(requests == expected, f"unexpected NBD operation prefix: {requests}")
     cuts = [item for item in events if item["event"] == "cut"]
     require(len(cuts) == 1 and cuts[0]["ordinal"] == ordinal and cuts[0]["boundary"] == boundary,
