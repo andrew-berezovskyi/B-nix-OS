@@ -7,7 +7,7 @@ use super::{
     planner::{self, Banks, Enrollment},
 };
 use bnix_gpt::Geometry;
-#[cfg(feature = "storage-write-service")]
+#[cfg(any(feature = "storage-read-guard", feature = "storage-write-service"))]
 use bnix_rootfs::publication_guard::{HeapError, HeapGuard};
 use bnix_rootfs::{inventory::Summary, publication_guard::Snapshot, space::Extent};
 
@@ -65,7 +65,7 @@ pub(crate) fn validate<'a>(
     })
 }
 
-#[cfg(feature = "storage-write-service")]
+#[cfg(any(feature = "storage-read-guard", feature = "storage-write-service"))]
 impl Verified<'_> {
     pub(crate) fn heap_guard(&self) -> Result<HeapGuard, HeapError> {
         let partition = super::contract::geometry();

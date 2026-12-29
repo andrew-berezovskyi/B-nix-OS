@@ -141,6 +141,16 @@ pub(crate) unsafe fn run_service<T>(
         &mut FrameAllocator<'_>,
     ) -> Result<T, &'static str>,
 ) -> Option<T> {
+    // The inventory preflight image accepts exactly the existing read-only
+    // combined selector. A mismatched image cannot fall back to another scope.
+    #[cfg(feature = "storage-read-guard")]
+    if !matches!(
+        option_env!("BNIX_STORAGE_SERVICE_PROFILE"),
+        Some(COMBINED_PROFILE)
+    ) || option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE").is_some()
+    {
+        return None;
+    }
     let profile = match option_env!("BNIX_STORAGE_SERVICE_PROFILE") {
         Some(COMBINED_PROFILE) if option_env!("BNIX_STORAGE_WRITE_SERVICE_PROFILE").is_none() => {
             read::ReadProfile::Combined

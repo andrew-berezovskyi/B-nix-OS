@@ -11,6 +11,10 @@ use super::{
 #[path = "pci_storage_native/shape/wire.rs"]
 mod wire;
 
+#[cfg(feature = "storage-read-guard")]
+#[path = "pci_read_combined/guard.rs"]
+mod guard;
+
 pub(super) const DISK_BLOCKS: u64 = 143_360;
 pub(super) const LAST: u64 = 64 + 131_072 - 1;
 
@@ -50,6 +54,16 @@ fn validate(
     let selected = TreeView::from_scan(state.current, scratch.root, &summary, scratch.claims)?;
     contract::check_views(device.geometry(), state.slot, &selected, &retained, limits)?;
     wire::inspect(device, state.current.generation.get())?;
+    #[cfg(feature = "storage-read-guard")]
+    guard::verify(
+        device.geometry(),
+        *state,
+        inventory,
+        &mut peer_claims,
+        &peer_root,
+        [&summary, &peer_summary],
+        limits.lookup,
+    )?;
     // The retained bank drops before the reader callback.
     Ok(summary)
 }
@@ -81,7 +95,19 @@ pub(super) fn mount<T, D: BlockDevice>(
     {
         return Err("combined-identity");
     }
+    #[cfg(feature = "storage-read-guard")]
+    if generation != 8 {
+        return Err("combined-initial-generation");
+    }
     let limits = contract::resources(generation);
+    #[cfg(feature = "storage-read-guard")]
+    let limits = contract::Scratch {
+        // Keep the existing generation-eight reader and path budgets. Only
+        // the two claim banks receive the two additional spare scan records.
+        planner: contract::resources(9).planner,
+        previous_claims: contract::resources(9).previous_claims,
+        ..limits
+    };
     let mut inventory = Inventory::with_capacity(
         limits.planner.nodes,
         limits.planner.jobs,
