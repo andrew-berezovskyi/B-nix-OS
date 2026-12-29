@@ -11,6 +11,14 @@ use super::{
 #[path = "pci_storage_native/shape/wire.rs"]
 mod wire;
 
+// Import the same source projection as the portable planner test. It takes
+// a read-only partition and never inspects staged sectors on fresh media.
+#[cfg(feature = "storage-read-guard")]
+use contract::WIDTH;
+#[cfg(feature = "storage-read-guard")]
+#[path = "pci_storage_native/shape/wire/report_patch.rs"]
+mod report_patch;
+
 #[cfg(feature = "storage-read-guard")]
 #[path = "pci_read_combined/guard.rs"]
 mod guard;
@@ -54,6 +62,8 @@ fn validate(
     let selected = TreeView::from_scan(state.current, scratch.root, &summary, scratch.claims)?;
     contract::check_views(device.geometry(), state.slot, &selected, &retained, limits)?;
     wire::inspect(device, state.current.generation.get())?;
+    #[cfg(feature = "storage-read-guard")]
+    report_patch::preflight(device)?;
     #[cfg(feature = "storage-read-guard")]
     guard::verify(
         device.geometry(),
