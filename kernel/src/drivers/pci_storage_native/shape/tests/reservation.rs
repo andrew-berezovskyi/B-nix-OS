@@ -88,6 +88,63 @@ fn held() -> Heap {
 }
 
 #[test]
+fn first_patch_reserves_both_scan_banks_then_all_four_guard_maps() {
+    let [mounted, prospective, _] = fixture_demands();
+    let plan = Reservation::checked(
+        geometry(),
+        [mounted, mounted, prospective],
+        prospective.nodes,
+    )
+    .unwrap();
+    let mut arena = held();
+    let before = arena.usage();
+    let mut addresses = [0; COUNT];
+    for (address, request) in addresses[..5].iter_mut().zip(&plan.requests[..5]) {
+        *address = arena.allocate(*request).unwrap();
+    }
+    let owner = arena.usage();
+    assert_eq!(owner.allocations, before.allocations + 5);
+    for bank in [2, 3] {
+        assert_eq!(plan.requests[bank].size(), 16_368);
+        assert_eq!(plan.requests[bank].size().next_power_of_two(), 16_384);
+    }
+    // RootFS rounds 131072 partition blocks to 2048 words per bitmap.
+    // Measure just the four guard charges, keeping both full owners live.
+    for (address, request) in addresses[5..9].iter_mut().zip(&plan.requests[5..9]) {
+        assert_eq!(request.size(), 2048 * 8);
+        *address = arena.allocate(*request).unwrap();
+    }
+    let active = arena.usage();
+    assert_eq!(
+        (
+            active.live_bytes - owner.live_bytes,
+            active.allocations - owner.allocations
+        ),
+        (65_536, 4)
+    );
+    println!(
+        "partition={} maps=4 words_per_map={} guard_charge={} guard_allocations={} claims_live={}",
+        geometry().block_count(),
+        geometry().block_count().div_ceil(64),
+        active.live_bytes - owner.live_bytes,
+        active.allocations - owner.allocations,
+        2 * plan.requests[2].size().next_power_of_two()
+    );
+    for i in (5..9).rev() {
+        assert!(arena.release(addresses[i], plan.requests[i]));
+    }
+    assert_eq!(
+        (arena.usage().live_bytes, arena.usage().allocations),
+        (owner.live_bytes, owner.allocations)
+    );
+    plan.retire(&mut arena, &addresses[..5]);
+    assert_eq!(
+        (arena.usage().live_bytes, arena.usage().allocations),
+        (before.live_bytes, before.allocations)
+    );
+}
+
+#[test]
 fn physical_reservation_replays_both_capacity_steps_and_retires_exact_owner() {
     let [initial, patched, grown] = fixture_demands();
     assert_eq!(Heap::CAPACITY, 262_144);
