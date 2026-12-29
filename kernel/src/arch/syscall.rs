@@ -53,6 +53,7 @@ const LSTAR: u32 = 0xc000_0082;
 const FMASK: u32 = 0xc000_0084;
 const KERNEL_GS_BASE: u32 = 0xc000_0102;
 const SYS_ENABLE: u32 = 1;
+const CONTROLS: [u32; 4] = [STAR, LSTAR, FMASK, EFER];
 const USER_FLAGS: u64 = 0x8d5; // CF, PF, AF, ZF, SF, OF.
 
 #[repr(C)]
@@ -127,7 +128,9 @@ pub fn init() {
     unsafe {
         scratch.write(EntryScratch::new(rsp0 as u64, scratch.addr() as u64));
     }
-    install_entry(scratch);
+    let installed = install_entry(scratch);
+    // Read back the complete BSP policy, including preserved EFER bits.
+    assert_eq!(CONTROLS.map(read_msr), installed);
     assert!(bsp_entry(EntryPhase::Idle).is_some());
 }
 
@@ -148,17 +151,22 @@ pub(crate) fn bsp_entry(phase: EntryPhase) -> Option<(super::mp::NativeCpuSlot, 
     entry_bound(&BSP_ENTRY, top, phase).then_some((slot, top))
 }
 
-fn install_entry(scratch: *mut EntryScratch) {
+fn install_entry(scratch: *mut EntryScratch) -> [u64; 4] {
     write_msr(KERNEL_GS_BASE, scratch.addr() as u64);
     assert_eq!(read_msr(KERNEL_GS_BASE), scratch.addr() as u64);
     let entry = bnix_syscall_entry as *const ();
     // STAR selects kernel CS 0x08 and SS 0x10. IRETQ uses explicit user selectors.
-    write_msr(STAR, 0x08_u64 << 32);
-    write_msr(LSTAR, entry.addr() as u64);
+    let star = 0x08_u64 << 32;
+    let lstar = entry.addr() as u64;
     // Mask TF, IF, DF, IOPL, NT, RF, and AC before touching any kernel state.
-    write_msr(FMASK, 0x0005_7700);
+    let fmask = 0x0005_7700;
+    let efer = read_msr(EFER) | u64::from(SYS_ENABLE);
+    write_msr(STAR, star);
+    write_msr(LSTAR, lstar);
+    write_msr(FMASK, fmask);
     // CPUID confirmed SYSCALL in long mode. STAR/LSTAR/FMASK are live.
-    write_msr(EFER, read_msr(EFER) | u64::from(SYS_ENABLE));
+    write_msr(EFER, efer);
+    [star, lstar, fmask, efer]
 }
 
 /// Reserve the ordinary CPU entry scratch during real boot control admission.
@@ -172,15 +180,21 @@ pub(super) fn register_parked_ap(slot: usize, lapic: u32, rsp0: u64, bytes: u64)
         return false;
     }
     let scratch = AP_ENTRY[slot].0.get();
-    let unchanged = [STAR, LSTAR, FMASK, EFER].map(read_msr);
+    #[cfg(not(feature = "vm-test"))]
+    let Some(root) = super::mp::parked_control_root(slot, lapic) else {
+        return false;
+    };
+    let unchanged = CONTROLS.map(read_msr);
+    #[cfg(not(feature = "vm-test"))]
+    let initial = EntryScratch::parked(rsp0, scratch.addr() as u64, root, unchanged);
+    #[cfg(feature = "vm-test")]
+    let initial = EntryScratch::new(rsp0, scratch.addr() as u64);
     // SAFETY: The actual local AP claimed its first control generation under
     // its registered guarded TSS, with IRQs masked. This disjoint scratch
     // is stable and no user entry can access it before ordinary admission.
-    unsafe { scratch.write(EntryScratch::new(rsp0, scratch.addr() as u64)) };
+    unsafe { scratch.write(initial) };
     write_msr(KERNEL_GS_BASE, scratch.addr() as u64);
-    if read_msr(KERNEL_GS_BASE) != scratch.addr() as u64
-        || [STAR, LSTAR, FMASK, EFER].map(read_msr) != unchanged
-    {
+    if read_msr(KERNEL_GS_BASE) != scratch.addr() as u64 || CONTROLS.map(read_msr) != unchanged {
         return false;
     }
     AP_PREPARED[slot].store(true, Ordering::Release);
@@ -194,7 +208,23 @@ pub(super) fn parked_ap_entry_valid(slot: usize, lapic: u32, rsp0: u64, bytes: u
     {
         return false;
     }
-    entry_bound(&AP_ENTRY[slot], rsp0, EntryPhase::Idle)
+    let entry = &AP_ENTRY[slot];
+    if !entry_bound(entry, rsp0, EntryPhase::Idle) {
+        return false;
+    }
+    #[cfg(not(feature = "vm-test"))]
+    {
+        let Some(root) = super::mp::parked_control_root(slot, lapic) else {
+            return false;
+        };
+        let actual = CONTROLS.map(read_msr);
+        // SAFETY: AP_PREPARED acquired the publication of this immutable local
+        // snapshot. The verified AP has IF clear and no active continuation.
+        // Firmware values are compared only, never installed as an entry.
+        unsafe { (&*entry.0.get()).dormant_matches(root, actual) }
+    }
+    #[cfg(feature = "vm-test")]
+    true
 }
 
 pub(super) fn parked_ap_entries() -> usize {

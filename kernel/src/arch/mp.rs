@@ -495,7 +495,7 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
     } else {
         // Each retired control pair includes the AP's local policy readback.
         report(format_args!(
-            " fxsave={entry_registered} tls=clear policy=matched protection_readbacks={entry_registered}"
+            " fxsave={entry_registered} tls=clear policy=matched protection_readbacks={entry_registered} dormant_msrs={entry_registered}"
         ));
     }
     Ok(())
@@ -596,6 +596,27 @@ fn run_boot_control(slot: usize, lapic: u32, root: u64, rsp0: u64) -> bool {
     // Unsupported APIC modes or PAT leave observational authority unavailable.
     super::local_apic::observe_cpu(slot, lapic, false);
     queue.retire(slot, RETIRE_BOOT)
+}
+
+/// Recover the local supervisor root only while the AP retains its published
+/// parking IDT. Without a LAPIC mapping the 32-vector parked IDT is expected.
+/// Neither descriptor is a native process-entry IDT.
+#[cfg(not(feature = "vm-test"))]
+pub(super) fn parked_control_root(slot: usize, lapic: u32) -> Option<u64> {
+    let index = secondary_route(slot, lapic)?.secondary_index()?;
+    let cpu = CPUS.0.get().cast::<Cpu>().wrapping_add(index);
+    // SAFETY: The confirmed dense descriptor contains the immutable root and
+    // supervisor IDT published once by the BSP before launch.
+    let (root, expected) = unsafe { ((*cpu).root, (*cpu).idtr) };
+    let mut actual = DescriptorPointer::EMPTY;
+    // SAFETY: SIDT writes only the local descriptor buffer at CPL0.
+    unsafe { asm!("sidt [{}]", in(reg) &mut actual, options(nostack, preserves_flags)) };
+    (paging::interrupts_disabled()
+        && paging::root() == root
+        && paging::protections_enabled()
+        && actual.base == expected.base
+        && actual.limit == expected.limit)
+        .then_some(root)
 }
 
 /// Validate the registered same-CPL AP main stack and the immutable local
