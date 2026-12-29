@@ -21,6 +21,55 @@ pub(crate) mod planner;
 #[path = "shape/planner/workspace.rs"]
 mod workspace;
 
+/// A single native snapshot precedes guard installation or verifies a
+/// publication. RootFS still evaluates both copies, but a failed transfer
+/// ends physical submissions for this snapshot, including the peer probe.
+#[cfg(any(test, feature = "storage-write-service"))]
+pub(crate) struct SnapshotReads<'a, D> {
+    device: &'a mut D,
+    retired: bool,
+}
+
+#[cfg(any(test, feature = "storage-write-service"))]
+impl<'a, D> SnapshotReads<'a, D> {
+    pub(crate) fn new(device: &'a mut D) -> Self {
+        Self {
+            device,
+            retired: false,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "storage-write-service"))]
+impl<D: bnix_gpt::block::BlockDevice> bnix_gpt::block::BlockDevice for SnapshotReads<'_, D> {
+    // Some preserves the first device error. None is a local refusal.
+    type Error = Option<D::Error>;
+
+    fn geometry(&self) -> bnix_gpt::Geometry {
+        self.device.geometry()
+    }
+
+    fn read_blocks(
+        &mut self,
+        range: core::ops::Range<u64>,
+        output: &mut [u8],
+    ) -> Result<usize, Self::Error> {
+        // All native snapshot metadata is read one sector at a time.
+        if self.retired
+            || range.end.checked_sub(range.start) != Some(1)
+            || range.end > self.geometry().block_count()
+            || output.len() != self.geometry().block_bytes() as usize
+        {
+            return Err(None);
+        }
+        let result = self.device.read_blocks(range, output);
+        if !matches!(&result, Ok(count) if *count == output.len()) {
+            self.retired = true;
+        }
+        result.map_err(Some)
+    }
+}
+
 /// Recovery may try the other checkpoint after a read error. Retire the
 /// physical owner and its independent publication maps on transport failure
 /// before that fallback can submit another command. An exactly transferred
