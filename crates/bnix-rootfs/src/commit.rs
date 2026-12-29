@@ -29,6 +29,7 @@ pub enum Error<E> {
     ScratchSize,
     RootSize,
     GeometryChanged,
+    SnapshotChanged,
     Recovery(RecoveryError<E>),
     AlternateUncertain(CopyError<E>),
     Format(FormatError),
@@ -67,7 +68,32 @@ pub fn publish<D: WritableBlockDevice>(
     root: &[u8],
     scratch: &mut [u8],
 ) -> Result<Committed, Error<D::Error>> {
-    let geometry = device.geometry();
+    publish_inner(device, device.geometry(), None, root_lba, root, scratch)
+}
+
+/// Staged edits rely on allocation proofs for both original roots. Never
+/// rebase them onto another pair, even if recovery could repair that pair.
+/// The caller still needs exclusive ownership throughout the transaction.
+pub fn publish_from<D: WritableBlockDevice>(
+    device: &mut D,
+    geometry: Geometry,
+    snapshot: crate::publication_guard::Snapshot,
+    root_lba: u64,
+    root: &[u8],
+    scratch: &mut [u8],
+) -> Result<Committed, Error<D::Error>> {
+    check_geometry(device, geometry)?;
+    publish_inner(device, geometry, Some(snapshot), root_lba, root, scratch)
+}
+
+fn publish_inner<D: WritableBlockDevice>(
+    device: &mut D,
+    geometry: Geometry,
+    expected: Option<crate::publication_guard::Snapshot>,
+    root_lba: u64,
+    root: &[u8],
+    scratch: &mut [u8],
+) -> Result<Committed, Error<D::Error>> {
     let sector_bytes = geometry.block_bytes() as usize;
     let record = scratch.get_mut(..sector_bytes).ok_or(Error::ScratchSize)?;
     if root.len() != sector_bytes {
@@ -79,15 +105,20 @@ pub fn publish<D: WritableBlockDevice>(
 
     let recovered = recover(device, record).map_err(Error::Recovery)?;
     let prior = recovered.checkpoint;
-    let other_root = match recovered.other {
-        Ok(other) => Some(other.root_lba),
+    let peer = match recovered.other {
+        Ok(other) => Some(other),
         Err(
             CopyError::Format(FormatError::Header | FormatError::Checksum)
             | CopyError::RootChecksum,
         ) => None,
         Err(error) => return Err(Error::AlternateUncertain(error)),
     };
-    if root_lba == prior.root_lba || other_root == Some(root_lba) {
+    if expected.is_some_and(|pair| {
+        pair.slot != recovered.slot || pair.current != prior || Some(pair.previous) != peer
+    }) {
+        return Err(Error::SnapshotChanged);
+    }
+    if root_lba == prior.root_lba || peer.is_some_and(|other| other.root_lba == root_lba) {
         return Err(Error::RootInUse);
     }
 

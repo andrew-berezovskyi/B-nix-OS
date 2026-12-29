@@ -1,5 +1,7 @@
 # Build and test
 
+For [retirement and split directories](checkpoints/2026-12-29.md#slot-retirement-and-split-root), bind the exact export directory and the manifest digest before checking individual logs. Run the service matrix below plus storage-combined-guard, storage-native-nested-rename-service, storage-nested-fixed-range-service, storage-nested-large-fixed-range-service, storage-native-nested-dir-service and storage-nested-create-service serially. Keep the split_root_nested host cases separate from the guest single-page write profiles.
+
 For [service ownership](checkpoints/2026-12-29.md#reducer-and-service-ownership), retain the host checks for stale PIDs and partial tables. Run production, apic-refusal, supervision, native-sleep-cancel, spawn, spawn-args, vfs, lifecycle, wait, ipc and storage-lifecycle on a fresh export. Compare actual heap requests with the existing 16 KiB class. Check the terminal serial after the guest stops. A cancellation panic must match its explicit negative profile and have one owner report. Keep ordinary success, expected cancellation and isolated VM exits separate.
 
 Count guest executions separately from whole-image and digest verdicts. For generation six, watchdog_eoi_observed=1 proves a validated fallback interrupt and EOI, never a repeat wake. Zero is a snapshot and cannot exclude later delivery. See the [combined checks](checkpoints/2026-12-29.md#completion-delivery-and-barriers).

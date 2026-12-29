@@ -529,9 +529,20 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
     if rewrites_index {
         stage(device, geometry, new_index_lba, new_index)?;
     }
-    commit::publish(device, new_root_lba, root_sector, transfer)
-        .map(Outcome::Committed)
-        .map_err(Error::Publish)
+    commit::publish_from(
+        device,
+        geometry,
+        crate::publication_guard::Snapshot {
+            slot: recovered.slot,
+            current: checkpoint,
+            previous,
+        },
+        new_root_lba,
+        root_sector,
+        transfer,
+    )
+    .map(Outcome::Committed)
+    .map_err(Error::Publish)
 }
 
 /// Native creation IDs are injective over representable next generations.

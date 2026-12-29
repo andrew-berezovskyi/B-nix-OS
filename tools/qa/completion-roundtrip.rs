@@ -436,10 +436,13 @@ fn slot_reuse_rejects_stale_withdrawal_and_preserves_a_running_peers_files() {
     let retired = registry.detach(slot, 0, reservation).unwrap();
     assert_eq!(retired.record.id, old);
     assert!(files.retire(0, old));
+    assert_eq!(files.index_of(old), None);
+    assert_eq!(files.index_of(peer), Some(1));
     assert_eq!(closed.each_ref().map(Cell::get), [1, 0, 0]);
     registry.commit_retirement(retired.retirement).unwrap();
 
     attach(slot, &mut files, 0, next, replacement, 2);
+    assert_eq!(files.index_of(old), None);
     assert!(!files.owns(0, old));
     assert!(files.get(0, old).is_none());
     assert!(!files.retire(0, old));
@@ -448,8 +451,10 @@ fn slot_reuse_rejects_stale_withdrawal_and_preserves_a_running_peers_files() {
 
     owners.register_balanced(next, 1 << BSP).unwrap();
     let local = owners.dispatch_local(BSP).unwrap().unwrap();
+    let index = files.index_of(local.thread()).unwrap();
+    assert_eq!(index, 0);
     let assigned = registry
-        .assign(slot, 0, BSP, local.generation(), reservation)
+        .assign(slot, index, BSP, local.generation(), reservation)
         .unwrap();
     assert_eq!(assigned.record.id, local.thread());
     // A stale inactive-root observation consumes no authority to detach.

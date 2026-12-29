@@ -1019,6 +1019,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     "shutdown with an outstanding native completion",
                 ));
             }
+            // A peer can hold a run before reserving an inbox. Prove
+            // quiescence before borrowing any live task, without revoking
+            // ownership until the independent root and service checks pass.
+            self.owners.verify_quiescent(BSP_QUEUE).map_err(|_| {
+                Error::Control("native shutdown has outstanding execution authority")
+            })?;
             self.root_ledger
                 .verify_shutdown(&self.live, |entry| {
                     entry.task.space.require_dispatch_idle(cpu).ok()?;
@@ -1078,9 +1084,11 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     }
 
     fn index(&self, id: Pid) -> Option<usize> {
-        self.live
-            .iter()
-            .position(|entry| entry.as_ref().is_some_and(|record| record.id == id))
+        // Service rows span the exact lifetime of live records, not zombies.
+        // Resolve only the requested IPC, wait or address-space participant.
+        let index = self.archive_files.index_of(id)?;
+        assert_eq!(self.live[index].as_ref().map(|entry| entry.id), Some(id));
+        Some(index)
     }
 }
 
@@ -1200,8 +1208,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                         id.get()
                     ));
                 }
-                let index = scheduler.index(id).expect("ready process owns a live root");
-                assert!(scheduler.archive_files.owns(index, id));
+                // Never scan peer tasks for dispatch. ExecutionLease::prepare
+                // independently verifies the selected live ID before pinning.
+                let index = scheduler
+                    .archive_files
+                    .index_of(id)
+                    .expect("ready process owns an archive row");
                 (run, index, scheduler.console.may_read(id))
             };
 

@@ -2,6 +2,8 @@
 
 ## Current baseline
 
+Start with [slot retirement and split root](checkpoints/2026-12-29.md#slot-retirement-and-split-root). Resolve the remote integration tip separately from the candidate branches. Match each archive ID and log manifest before counting boots. Keep main untouched. The reducer still owns ordinary execution on the BSP.
+
 Resume from [reducer and service ownership](checkpoints/2026-12-29.md#reducer-and-service-ownership). Check origin and exact workflows first. Separate the last fast-forward from the newer validation trees. The BSP still owns all ordinary user dispatch. Retain the negative sleep cancellation and the two earlier intermittent storage failures.
 
 Read [completion delivery and barriers](checkpoints/2026-12-29.md#completion-delivery-and-barriers) first. Compare origin with the exact tested candidates. The AP phase suite is isolated. The new inbox carries an owned result on the ordinary BSP and does not yet authorize concurrent entry.

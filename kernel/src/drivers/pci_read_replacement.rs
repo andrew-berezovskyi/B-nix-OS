@@ -6,7 +6,7 @@ use bnix_gpt::{
 };
 use bnix_rootfs::{
     Checkpoint,
-    commit::{WritableBlockDevice, publish},
+    commit::{WritableBlockDevice, publish_from},
     directory::{self, Kind},
     file::Credentials,
     inode, inode_index, recover,
@@ -223,11 +223,23 @@ fn commit_fixture(adapter: &mut BlockConfiguration<ReadBus<'_>>) -> Result<(), &
     if written != BYTES {
         return Err("replacement index write did not complete");
     }
-    let published =
-        publish(&mut volume, PLACEMENT.root_lba, &root, &mut scratch).map_err(|error| {
-            serial::line(format_args!("File replacement publication: {error:?}"));
-            "replacement publication failed"
-        })?;
+    let pair = bnix_rootfs::publication_guard::Snapshot {
+        slot: 1,
+        current,
+        previous,
+    };
+    let published = publish_from(
+        &mut volume,
+        geometry,
+        pair,
+        PLACEMENT.root_lba,
+        &root,
+        &mut scratch,
+    )
+    .map_err(|error| {
+        serial::line(format_args!("File replacement publication: {error:?}"));
+        "replacement publication failed"
+    })?;
     if published.slot != 0 || !NEW.matches(published.checkpoint) || volume.next != ORDER.len() {
         return Err("replacement publication did not complete the exact sequence");
     }
