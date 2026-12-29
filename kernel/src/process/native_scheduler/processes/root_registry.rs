@@ -227,9 +227,14 @@ mod tests {
             Err(Error::Mismatch)
         );
         assert_eq!(
-            registry.verify_shutdown(&table, |_| None),
+            registry.verify_shutdown(&table, |r| (*r != b).then_some(*r)),
             Err(Error::ActiveRoot)
         );
+        assert_eq!(
+            registry.verify_shutdown(&[Some(a), Some(root(0x2000, 2, 9))], inspect),
+            Err(Error::Mismatch)
+        );
+        registry.verify_shutdown(&table, inspect).unwrap();
         let pin = registry.pin(1, b, 1, 12).unwrap();
         assert_eq!(
             registry.verify_shutdown(&table, inspect),
