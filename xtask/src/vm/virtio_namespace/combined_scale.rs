@@ -6,6 +6,8 @@
 #[path = "../../../../kernel/src/drivers/pci_storage_native/shape/layout.rs"]
 mod layout;
 #[cfg(test)]
+mod patch_plan;
+#[cfg(test)]
 #[path = "../../../../kernel/src/drivers/pci_storage_native/shape/wire.rs"]
 mod wire;
 
