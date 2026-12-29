@@ -387,10 +387,12 @@ impl Queue {
         self.matches(owner, generation, Self::IDLE_JOINED)
     }
 
-    /// The watchdog never stands in for the directed vector. Closing READY
-    /// excludes a sender. After the send claim we cannot prove non-delivery.
+    /// Reject a failed local preparation before it can publish READY.
+    /// Closing READY excludes a sender. After the send claim we cannot
+    /// prove non-delivery. No expiry can stand in for a directed receipt.
     pub(super) fn expire_idle(&self, owner: usize, generation: u64) -> bool {
-        self.change(owner, generation, Self::IDLE_READY, Self::IDLE_EXPIRED)
+        self.change(owner, generation, Self::IDLE_PREP, Self::IDLE_EXPIRED)
+            || self.change(owner, generation, Self::IDLE_READY, Self::IDLE_EXPIRED)
             || self.change(
                 owner,
                 generation,
@@ -800,7 +802,7 @@ mod tests {
         }
     }
 
-    fn after_directed(q: &Queue) {
+    fn preparing_idle(q: &Queue) {
         handoff(q, 1);
         assert!(!q.claim_idle(1, 5));
         assert!(q.offer_wake(1, 5));
@@ -826,6 +828,36 @@ mod tests {
         assert!(!q.begin_idle_send(1, 6));
         assert!(!q.idle_reparked(1, 6));
         assert!(!q.idle_sent(1, 6));
+    }
+
+    #[test]
+    fn failed_preparation_is_visible_before_ready_and_denies_late_send() {
+        let q = Queue::new();
+        preparing_idle(&q);
+        assert!(!q.expire_idle(2, 6));
+        assert!(!q.expire_idle(1, 5));
+        assert!(!q.idle_failed(1, 6));
+        assert!(!q.idle_ready(1, 6));
+        assert!(q.expire_idle(1, 6));
+        // The BSP's READY-or-failure wait can now terminate immediately.
+        assert!(q.idle_failed(1, 6));
+        assert!(q.matches(1, 6, Queue::IDLE_EXPIRED));
+        assert!(!q.idle_ready(1, 6));
+        assert!(!q.owns_idle(1, 6));
+        assert!(!q.arm_idle(1, 6));
+        assert!(!q.begin_idle_send(1, 6));
+        assert!(!q.idle_command_live(1, 6));
+        assert!(!q.idle_sent(1, 6));
+        assert!(!q.idle_reparked(1, 6));
+        assert!(!q.idle_joined(1, 6));
+        assert!(!q.claim_idle(1, 6));
+        assert!(!q.expire_idle(1, 6));
+        assert!(q.observed_wake_done(1, 5));
+        assert!(!q.observed_wake_done(2, 5));
+    }
+
+    fn after_directed(q: &Queue) {
+        preparing_idle(q);
         assert!(q.arm_idle(1, 6));
         assert!(q.idle_ready(1, 6));
         assert!(q.observed_wake_done(1, 5));
