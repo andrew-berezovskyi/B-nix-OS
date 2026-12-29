@@ -100,15 +100,18 @@ impl<Identity: Copy + Eq + Send, Cpu: Copy + Eq + Send, const N: usize>
         Ok(Assigned { record, pin })
     }
 
-    /// The exclusive Option borrow prevents replacement between immutable
-    /// preflight and withdrawal. A denied close leaves the live slot intact.
+    /// Borrow only the canonical retiring slot, as for assignment. The exact
+    /// ledger reservation must match that index before taking its record.
+    /// A rejected close leaves the entry intact and never borrows its peers.
     pub(super) fn detach<Record>(
         &self,
-        table: &mut [Option<Record>; N],
+        entry: &mut Option<Record>,
         slot: usize,
         inspect: impl FnOnce(&Record) -> Reservation<Identity>,
     ) -> Result<Detached<Record, Identity>, Error> {
-        let entry = table.get_mut(slot).ok_or(Error::InvalidSlot)?;
+        if slot >= N {
+            return Err(Error::InvalidSlot);
+        }
         let reservation = inspect(entry.as_ref().ok_or(Error::Missing)?);
         let retirement = self.begin_retirement(slot, reservation)?;
         let record = entry.take().expect("exclusive occupied slot preflight");
@@ -344,7 +347,7 @@ mod tests {
             assigned.pin
         };
         assert!(matches!(
-            registry.detach(&mut table, 0, inspect),
+            registry.detach(&mut table[0], 0, inspect),
             Err(Error::Pinned)
         ));
         assert_eq!(table, [Some((first, 1))]);
@@ -354,7 +357,7 @@ mod tests {
             registry.assign(&mut table[0], 0, 0, 1, inspect),
             Err(Error::StalePin)
         ));
-        let detached = registry.detach(&mut table, 0, inspect).unwrap();
+        let detached = registry.detach(&mut table[0], 0, inspect).unwrap();
         assert_eq!(detached.record, (first, 1));
         assert_eq!(detached.reservation, first);
         assert_eq!(table, [None]);
@@ -381,27 +384,40 @@ mod tests {
             Err(Error::Mismatch)
         ));
         assert!(matches!(
-            registry.detach(&mut table, 0, |entry| *entry),
+            registry.detach(&mut table[0], 0, |entry| *entry),
             Err(Error::Mismatch)
         ));
         assert!(matches!(
-            registry.detach(&mut table, 1, |entry| *entry),
+            registry.detach(&mut table[1], 1, |entry| *entry),
             Err(Error::Missing)
         ));
         assert!(matches!(
             registry.assign(&mut table[0], 2, 0, 1, |entry| *entry),
             Err(Error::InvalidSlot)
         ));
+        assert!(matches!(
+            registry.detach(&mut table[0], usize::MAX, |_| panic!(
+                "invalid slot inspected a record"
+            )),
+            Err(Error::InvalidSlot)
+        ));
         assert_eq!(table, [Some(second), None]);
         registry.verify(0, first).unwrap();
         table[0] = Some(first);
-        let old = registry.detach(&mut table, 0, |entry| *entry).unwrap();
+        let old = registry.detach(&mut table[0], 0, |entry| *entry).unwrap();
         assert_eq!(old.record, first);
         registry.commit_retirement(old.retirement).unwrap();
 
         let admission = registry.begin_admission(0, second).unwrap();
         table[0] = Some(second);
         registry.commit_admission(admission).unwrap();
+        let mut prior_lifetime = Some(old.record);
+        assert!(matches!(
+            registry.detach(&mut prior_lifetime, 0, |entry| *entry),
+            Err(Error::Mismatch)
+        ));
+        assert_eq!(prior_lifetime, Some(first));
+        registry.verify(0, second).unwrap();
         let assigned = registry
             .assign(&mut table[0], 0, 0, 1, |entry| *entry)
             .unwrap();
@@ -410,9 +426,80 @@ mod tests {
             .withdraw(assigned.pin, 0, 0, 1, || Some(second))
             .unwrap();
         assert_eq!(registry.consume_return(receipt, 0, 1, second), Ok(0));
-        let new = registry.detach(&mut table, 0, |entry| *entry).unwrap();
+        let new = registry.detach(&mut table[0], 0, |entry| *entry).unwrap();
         registry.commit_retirement(new.retirement).unwrap();
         assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn retiring_one_record_preserves_the_peers_exact_live_task_loan() {
+        let registry = RootRegistry::<_, usize, 2>::new();
+        let active = root(0x1000, 11, 7);
+        let closing = root(0x2000, 12, 9);
+        for (slot, root) in [active, closing].into_iter().enumerate() {
+            let admission = registry.begin_admission(slot, root).unwrap();
+            registry.commit_admission(admission).unwrap();
+        }
+        let mut table = [Some((active, 0)), Some((closing, 0))];
+        let [peer, target] = &mut table;
+        let inspect = |entry: &(Reservation<Identity>, usize)| {
+            assert!(test_interrupts_enabled());
+            assert!(registry.ledger.try_lock().is_some());
+            entry.0
+        };
+        let running = registry.assign(peer, 0, 3, 41, inspect).unwrap();
+        running.record.1 += 1;
+        // Valid physical identity at a different canonical slot cannot
+        // displace the borrowed peer, even though that peer is still pinned.
+        assert!(matches!(
+            registry.detach(target, 0, inspect),
+            Err(Error::Mismatch)
+        ));
+        assert_eq!(*target, Some((closing, 0)));
+        let slice = registry.assign(target, 1, 5, 42, inspect).unwrap();
+        slice.record.1 += 1;
+        let receipt = registry
+            .withdraw(slice.pin, 5, 1, 42, || Some(closing))
+            .unwrap();
+        assert!(matches!(
+            registry.detach(target, 1, inspect),
+            Err(Error::PendingReturn)
+        ));
+        assert_eq!(registry.consume_return(receipt, 5, 42, closing), Ok(1));
+        assert!(matches!(
+            registry.assign(target, 1, 5, 42, inspect),
+            Err(Error::StalePin)
+        ));
+        assert_eq!(*target, Some((closing, 1)));
+
+        let detached = registry.detach(target, 1, inspect).unwrap();
+        assert_eq!(detached.record, (closing, 1));
+        assert!(target.is_none());
+        assert_eq!(registry.verify(1, closing), Err(Error::Closing));
+        assert_eq!(
+            registry.validate_unpublished(closing),
+            Err(Error::Duplicate)
+        );
+        assert!(registry.ledger.try_lock().is_some());
+        registry.commit_retirement(detached.retirement).unwrap();
+        assert_eq!(registry.validate_unpublished(closing), Ok(()));
+        assert_eq!(registry.validate_unpublished(active), Err(Error::Duplicate));
+
+        // Use the actual mutable peer loan *after* unrelated retirement.
+        // An exclusive borrow of the whole live table cannot meet this test.
+        running.record.1 += 1;
+        assert_eq!(*running.record, (active, 2));
+        let receipt = registry
+            .withdraw(running.pin, 3, 0, 41, || Some(running.record.0))
+            .unwrap();
+        assert_eq!(registry.consume_return(receipt, 3, 41, active), Ok(0));
+        assert_eq!(table, [Some((active, 2)), None]);
+        let last = registry.detach(&mut table[0], 0, inspect).unwrap();
+        assert_eq!(last.record, (active, 2));
+        assert_eq!(last.reservation.frames + detached.reservation.frames, 16);
+        registry.commit_retirement(last.retirement).unwrap();
+        assert!(registry.is_empty());
+        assert!(test_interrupts_enabled());
     }
 
     #[test]
@@ -481,10 +568,8 @@ mod tests {
             .unwrap();
         assert_eq!(registry.consume_return(receipt, 0, 1, primary), Ok(0));
         assert_eq!(table, [Some((primary, 1)), Some((other, 3))]);
-        for index in 0..2 {
-            let detached = registry
-                .detach(&mut table, index, |record| record.0)
-                .unwrap();
+        for (index, entry) in table.iter_mut().enumerate() {
+            let detached = registry.detach(entry, index, |record| record.0).unwrap();
             registry.commit_retirement(detached.retirement).unwrap();
         }
         assert!(registry.is_empty());
