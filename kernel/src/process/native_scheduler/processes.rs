@@ -110,7 +110,10 @@ impl SpawnAdmissionError {
 #[must_use]
 struct Completion {
     run: Run,
+    #[cfg(feature = "vm-test")]
     index: usize,
+    #[cfg(not(feature = "vm-test"))]
+    receipt: root_ledger::Withdrawn<RootIdentity, crate::arch::mp::NativeCpuSlot>,
     result: Result<Slice, Error>,
 }
 
@@ -476,8 +479,29 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         )>,
         external: Option<&mut dyn native_files::ExternalService>,
     ) -> Result<Event, Error> {
-        let Completion { run, index, result } = completion;
+        let Completion {
+            run,
+            #[cfg(feature = "vm-test")]
+            index,
+            #[cfg(not(feature = "vm-test"))]
+            receipt,
+            result,
+        } = completion;
         let id = run.thread();
+        #[cfg(not(feature = "vm-test"))]
+        let index = {
+            // No continuation, condition, file operation or retirement may
+            // consume this slice until the exact result owner accepts it.
+            let cpu = Self::dispatch_cpu().expect("masked completion owner");
+            let entry = self.live[receipt.slot()]
+                .as_ref()
+                .expect("registered return slot");
+            assert_eq!(entry.id, id);
+            let current = Self::root_reservation(&entry.task);
+            self.root_ledger
+                .consume_return(receipt, cpu, run.generation(), current)
+                .expect("exact inactive continuation handoff")
+        };
         match result {
             Ok(Slice::Preempted) => {
                 self.finish(&run, Disposition::Ready);

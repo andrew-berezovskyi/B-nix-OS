@@ -13,6 +13,7 @@ pub(super) enum Error {
     Pinned,
     StalePin,
     ActiveRoot,
+    PendingReturn,
     Pending,
     StaleAdmission,
     Closing,
@@ -49,6 +50,7 @@ struct Execution<Cpu> {
 enum Registration {
     Pending,
     Live,
+    Returning,
     Closing,
 }
 
@@ -85,6 +87,22 @@ pub(super) struct ExecutionPin<Identity, Cpu> {
     slot: usize,
     root: Reservation<Identity>,
     execution: Execution<Cpu>,
+}
+
+/// Consuming evidence of the exact execution that left the root inactive.
+/// Losing this value leaves the slot charged and unavailable for reuse.
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct Withdrawn<Identity, Cpu> {
+    slot: usize,
+    root: Reservation<Identity>,
+    execution: Execution<Cpu>,
+}
+
+impl<Identity, Cpu> Withdrawn<Identity, Cpu> {
+    pub(super) fn slot(&self) -> usize {
+        self.slot
+    }
 }
 
 /// An exact inactive reservation is closed before its Task can reclaim any
@@ -204,6 +222,7 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq, const N: usize> RootLedger<Identity, C
         match self.exact_entry(slot, root)?.registration {
             Registration::Pending => Err(Error::Pending),
             Registration::Live => Ok(()),
+            Registration::Returning => Err(Error::PendingReturn),
             Registration::Closing => Err(Error::Closing),
         }
     }
@@ -252,26 +271,58 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq, const N: usize> RootLedger<Identity, C
         slot: usize,
         generation: u64,
         inactive: Reservation<Identity>,
-    ) -> Result<(), Error> {
+    ) -> Result<Withdrawn<Identity, Cpu>, Error> {
         if slot != pin.slot || generation != pin.execution.generation {
             return Err(Error::StalePin);
         }
         if inactive != pin.root {
             return Err(Error::Mismatch);
         }
-        self.unpin(pin, cpu)
-    }
-
-    /// The caller must have verified the same hardware CPU and inactive local
-    /// address-space scope after the actual user continuation returns.
-    fn unpin(&mut self, pin: ExecutionPin<Identity, Cpu>, cpu: Cpu) -> Result<(), Error> {
         self.verify(pin.slot, pin.root)?;
         let entry = self.entries[pin.slot].as_mut().unwrap();
         if pin.execution.cpu != cpu || entry.executing != Some(pin.execution) {
             return Err(Error::StalePin);
         }
         entry.executing = None;
-        Ok(())
+        entry.registration = Registration::Returning;
+        Ok(Withdrawn {
+            slot,
+            root: pin.root,
+            execution: pin.execution,
+        })
+    }
+
+    /// Resolve the original scheduler continuation against the exact live
+    /// reservation. Nothing can dispatch or close this root between the two
+    /// transactions, even though the original CPU no longer executes it.
+    pub(super) fn consume_return(
+        &mut self,
+        receipt: Withdrawn<Identity, Cpu>,
+        cpu: Cpu,
+        generation: u64,
+        current: Reservation<Identity>,
+    ) -> Result<usize, Error> {
+        if receipt.root != current {
+            return Err(Error::Mismatch);
+        }
+        let entry = self.exact_entry(receipt.slot, current)?;
+        if receipt.execution != (Execution { cpu, generation })
+            || entry.registration != Registration::Returning
+            || entry.last_generation != generation
+            || entry.executing.is_some()
+        {
+            return Err(Error::StalePin);
+        }
+        self.entries[receipt.slot].as_mut().unwrap().registration = Registration::Live;
+        Ok(receipt.slot)
+    }
+
+    #[cfg(test)]
+    fn unpin(&mut self, pin: ExecutionPin<Identity, Cpu>, cpu: Cpu) -> Result<(), Error> {
+        let (slot, root, generation) = (pin.slot, pin.root, pin.execution.generation);
+        let receipt = self.withdraw(pin, cpu, slot, generation, root)?;
+        self.consume_return(receipt, cpu, generation, root)
+            .map(|_| ())
     }
 
     fn retirement_total(&self, root: Reservation<Identity>) -> Result<usize, Error> {
@@ -379,13 +430,31 @@ mod tests {
             root: original.root,
             execution: original.execution,
         };
-        ledger.withdraw(original, 2, 0, 17, first).unwrap();
+        let receipt = ledger.withdraw(original, 2, 0, 17, first).unwrap();
+        assert_eq!(receipt.slot(), 0);
+        assert!(matches!(
+            ledger.pin(0, first, 5, 18),
+            Err(Error::PendingReturn)
+        ));
+        assert_eq!(ledger.begin_retirement(0, first), Err(Error::PendingReturn));
+        let previous = Withdrawn {
+            slot: receipt.slot,
+            root: receipt.root,
+            execution: receipt.execution,
+        };
+        assert_eq!(ledger.consume_return(receipt, 2, 17, first), Ok(0));
         assert!(matches!(ledger.pin(0, first, 5, 17), Err(Error::StalePin)));
         let successor = ledger.pin(0, first, 5, 18).unwrap();
         assert_eq!(ledger.withdraw(late, 2, 0, 17, first), Err(Error::StalePin));
         assert_eq!(ledger.begin_retirement(0, first), Err(Error::Pinned));
         assert!(matches!(ledger.pin(0, first, 2, 19), Err(Error::Pinned)));
-        ledger.withdraw(successor, 5, 0, 18, first).unwrap();
+        let next = ledger.withdraw(successor, 5, 0, 18, first).unwrap();
+        assert_eq!(
+            ledger.consume_return(previous, 2, 17, first),
+            Err(Error::StalePin)
+        );
+        assert_eq!(ledger.begin_retirement(0, first), Err(Error::PendingReturn));
+        assert_eq!(ledger.consume_return(next, 5, 18, first), Ok(0));
         retire(&mut ledger, 0, first);
         assert!(ledger.is_empty());
     }
