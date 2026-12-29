@@ -1271,7 +1271,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 let run = returned.run;
                 let id = run.thread();
                 owners
-                    .finish(run.queue(), &run, Disposition::Ready)
+                    .requeue_after_slice(&run)
                     .expect("exact native dispatch grant");
                 if matches!(returned.result, Ok(Slice::Preempted)) {
                     preemptions += 1;

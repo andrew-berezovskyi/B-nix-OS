@@ -459,6 +459,30 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
         }))
     }
 
+    /// The reducer has already verified the inactive root for this exact
+    /// preempted or yielding Run. Move only its next ready publication:
+    /// never transfer an executing grant or borrow a pending child's slot.
+    /// The source still pays for the Run, so a gap of one would only swap
+    /// the imbalance. A full or unavailable peer preserves the local FIFO.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn requeue_after_slice(&mut self, cpu: Cpu, run: &Run) -> Result<Cpu, Error> {
+        let index = self.running_index(cpu, run)?;
+        self.require_no_pending_child(run)?;
+        let peers = self.entry(index).affinity & !(1_u64 << cpu);
+        let target = if peers != 0
+            && let Ok(peer) = self.least_loaded(peers)
+            && self.runnable_load(peer) + 1 < self.runnable_load(cpu)
+        {
+            peer
+        } else {
+            cpu
+        };
+        // One stamp replaces the exact Run under the same queue leaf.
+        // A refused publication leaves the original grant fully charged.
+        self.publish_ready(index, target)?;
+        Ok(target)
+    }
+
     pub(crate) fn finish(
         &mut self,
         cpu: Cpu,
