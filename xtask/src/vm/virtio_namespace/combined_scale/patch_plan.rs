@@ -16,12 +16,14 @@ mod workspace;
 use super::*;
 use bnix_rootfs::{
     Checkpoint,
-    commit::WritableBlockDevice,
+    commit::{self, Phase, WritableBlockDevice},
     file::Access,
     file_write::{self, PlannerWorkspace},
     mounted::ReadScratch,
     publication_guard::{Counts, FlushKind, Guard, Snapshot},
-    writable_mount::{LookupScratch, MountSectors, WritableMount, WriteOptions},
+    writable_mount::{
+        Error as MountError, LookupScratch, MountSectors, WritableMount, WriteOptions,
+    },
 };
 
 struct Banks {
@@ -116,6 +118,7 @@ struct Fixture<'a> {
     identity: [(usize, usize, usize); 4],
     loans: usize,
     guard: Guard<2048>,
+    withhold_ack: Option<FlushKind>,
 }
 
 impl BlockDevice for Fixture<'_> {
@@ -215,17 +218,26 @@ impl WritableBlockDevice for Fixture<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         assert_eq!(self.banks.identity(), self.identity);
+        let expected = wire::authorize_patch_flush(self.guard.counts()).map_err(|reason| {
+            self.guard.poison();
+            io::Error::other(reason)
+        })?;
         let barrier = self.guard.begin_flush().unwrap();
+        assert_eq!(barrier, expected);
         assert_eq!(self.guard.snapshot().current.generation.get(), 8);
         self.media.file.sync_all()?;
+        // Model a lost reply after ordinary file sync. The bytes are stable
+        // in this host test, but neither owner may infer an acknowledgement.
+        if self.withhold_ack == Some(barrier) {
+            self.guard.poison();
+            return Err(io::Error::other("combined-host-unacknowledged-flush"));
+        }
         match barrier {
             FlushKind::Root => {
-                assert_eq!(self.guard.counts().writes, 5);
                 assert_eq!(recovered(&mut self.media), self.guard.snapshot());
                 self.guard.ack_root_flush().unwrap();
             }
             FlushKind::Checkpoint => {
-                assert_eq!(self.guard.counts().writes, 6);
                 let observed = recovered(&mut self.media);
                 self.guard.ack_final_flush(observed).unwrap();
             }
@@ -275,6 +287,32 @@ fn combined_scale_stage_requires_exact_position_bytes_and_no_prior_barrier() {
     }
 }
 
+#[test]
+fn combined_scale_exact_flush_policy_rejects_partial_extra_and_late_barriers() {
+    let mut accepted = Vec::new();
+    for writes in (0..=7).chain([u64::MAX]) {
+        for flushes in [0, 1, 2, u64::MAX] {
+            for commits in [0, 1, u64::MAX] {
+                let counts = Counts {
+                    writes,
+                    flushes,
+                    commits,
+                };
+                if let Ok(kind) = wire::authorize_patch_flush(counts) {
+                    accepted.push(((writes, flushes, commits), kind));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        accepted,
+        [
+            ((5, 0, 0), FlushKind::Root),
+            ((6, 1, 0), FlushKind::Checkpoint)
+        ]
+    );
+}
+
 struct Lookup {
     index: Vec<Option<inode_index::Entry>>,
     root: [u8; WIDTH],
@@ -299,6 +337,7 @@ impl Lookup {
 }
 
 fn patch(device: &mut Fixture<'_>) -> Checkpoint {
+    let withheld = device.withhold_ack;
     let mut lookup = Lookup {
         index: vec![None; contract::resources(9).lookup],
         root: [0; WIDTH],
@@ -349,34 +388,58 @@ fn patch(device: &mut Fixture<'_>) -> Checkpoint {
         }
         at += count;
     }
-    assert_eq!(
-        owner
-            .write_streaming_range_path_with_workspace(
-                id(1),
-                fd,
-                PATCH,
-                lookup.scratch(),
-                file_write::StreamSectors {
-                    root: &mut [0; WIDTH],
-                    leaf: &mut [0; WIDTH],
-                    index: &mut [0; WIDTH],
-                    inode: &mut [0; WIDTH],
-                    new_index: &mut [0; WIDTH],
-                    transfer: &mut [0; WIDTH],
-                    stage: &mut [0; 2 * WIDTH],
-                },
-                WriteOptions {
-                    pinned: &[],
-                    inventory_budget: limits.scan,
-                    transfer: limits.path.data_transfer,
-                },
-            )
-            .unwrap(),
-        PATCH.len()
+    let outcome = owner.write_streaming_range_path_with_workspace(
+        id(1),
+        fd,
+        PATCH,
+        lookup.scratch(),
+        file_write::StreamSectors {
+            root: &mut [0; WIDTH],
+            leaf: &mut [0; WIDTH],
+            index: &mut [0; WIDTH],
+            inode: &mut [0; WIDTH],
+            new_index: &mut [0; WIDTH],
+            transfer: &mut [0; WIDTH],
+            stage: &mut [0; 2 * WIDTH],
+        },
+        WriteOptions {
+            pinned: &[],
+            inventory_budget: limits.scan,
+            transfer: limits.path.data_transfer,
+        },
     );
+    if let Some(missing) = withheld {
+        let Err(MountError::StreamWrite(file_write::StreamError::AfterStage {
+            error: file_write::Error::Publish(commit::Error::Device { phase, error }),
+            completed_data_blocks: 2,
+        })) = outcome
+        else {
+            panic!("unexpected report publication verdict: {outcome:?}");
+        };
+        assert_eq!(
+            phase,
+            match missing {
+                FlushKind::Root => Phase::RootFlush,
+                FlushKind::Checkpoint => Phase::CheckpointFlush,
+            }
+        );
+        assert_eq!(error.to_string(), "combined-host-unacknowledged-flush");
+        assert!(owner.requires_recovery());
+        assert_eq!(owner.checkpoint().generation.get(), 8);
+        assert!(matches!(
+            owner.open_path(id(1), "report", Access::ReadOnly, lookup.scratch()),
+            Err(MountError::RecoveryRequired)
+        ));
+        assert!(matches!(
+            owner.register(id(2), OWNER),
+            Err(MountError::RecoveryRequired)
+        ));
+    } else {
+        assert_eq!(outcome.unwrap(), PATCH.len());
+    }
     owner.remove(id(1)).unwrap();
     let release = owner.finish_release().unwrap();
-    assert!(!release.recovery_required);
+    assert_eq!(release.recovery_required, withheld.is_some());
     assert_eq!(allocation(&lookup.index), index);
     release.last_verified_checkpoint
 }
@@ -533,6 +596,17 @@ fn check_projected_pair(
 
 #[test]
 fn combined_scale_mounted_range_uses_exact_banks_and_publishes_the_wire_oracle() {
+    exercise_patch(None);
+}
+
+#[test]
+fn combined_scale_mounted_patch_requires_recovery_after_either_unacknowledged_barrier() {
+    for kind in [FlushKind::Root, FlushKind::Checkpoint] {
+        exercise_patch(Some(kind));
+    }
+}
+
+fn exercise_patch(withhold_ack: Option<FlushKind>) {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -623,6 +697,7 @@ fn combined_scale_mounted_range_uses_exact_banks_and_publishes_the_wire_oracle()
     drop(preview_device);
     assert_eq!(full_compare(&path, &image), INITIAL_SHA256);
     // From here on only the mounted writer changes the fixture.
+    let inactive: [u8; WIDTH] = sector(&mut image, 0).try_into().unwrap();
     expected_patch(&mut image);
     assert_eq!(sector(&mut image, 0), projected_slot);
     assert_eq!(sector(&mut image, 1109), projected_root);
@@ -634,46 +709,83 @@ fn combined_scale_mounted_range_uses_exact_banks_and_publishes_the_wire_oracle()
         identity,
         loans: 0,
         guard,
+        withhold_ack,
     };
     let checkpoint = patch(&mut disk);
     assert_eq!(disk.loans, 2);
     assert_eq!(disk.banks.identity(), identity);
-    assert_eq!(
-        disk.guard.finish().unwrap(),
-        Counts {
-            writes: 6,
-            flushes: 2,
-            commits: 1
-        }
-    );
-    let observed = recovered(&mut disk.media);
-    assert_eq!(observed, disk.guard.snapshot());
-    assert_eq!(observed.current, checkpoint);
-    assert_eq!(
-        observed,
-        Snapshot {
-            slot: old.slot ^ 1,
-            current: next,
-            previous: old.current
-        }
-    );
-    assert_eq!(disk.banks.check(&mut disk.media, observed), (1023, 1021));
+    let root_only = withhold_ack == Some(FlushKind::Root);
+    if withhold_ack.is_some() {
+        use bnix_rootfs::publication_guard::Error as GuardError;
+        assert_eq!(checkpoint, old.current);
+        assert_eq!(disk.guard.finish(), Err(GuardError::Poisoned));
+        assert_eq!(disk.guard.snapshot(), old);
+        assert_eq!(
+            disk.guard.counts(),
+            Counts {
+                writes: if root_only { 5 } else { 6 },
+                flushes: u64::from(!root_only),
+                commits: 0,
+            }
+        );
+        assert_eq!(disk.guard.begin_flush(), Err(GuardError::Poisoned));
+    } else {
+        assert_eq!(
+            disk.guard.finish().unwrap(),
+            Counts {
+                writes: 6,
+                flushes: 2,
+                commits: 1
+            }
+        );
+        assert_eq!(recovered(&mut disk.media), disk.guard.snapshot());
+        assert_eq!(checkpoint, next);
+    }
+    // The failed owner is terminal. Only a fresh read-only descriptor can
+    // determine which of the two complete pairs is actually on this file.
     drop(disk);
+    let observed = recovered(&mut open_media(&path, false));
+    let published = Snapshot {
+        slot: old.slot ^ 1,
+        current: next,
+        previous: old.current,
+    };
+    assert_eq!(observed, if root_only { old } else { published });
+    if root_only {
+        // The first barrier covers all five staged blocks, no slot change.
+        sector(&mut image, 0).copy_from_slice(&inactive);
+    }
     let reopened = ExpectedTree {
-        generation: 9,
-        root: 1109,
+        generation: observed.current.generation.get(),
+        root: observed.current.root_lba,
         files: FILES,
-        claims: 1023,
+        claims: if root_only { 1021 } else { 1023 },
     };
     let retained = ExpectedTree {
-        generation: 8,
-        root: 3,
+        generation: observed.previous.generation.get(),
+        root: observed.previous.root_lba,
         files: FILES,
         claims: 1021,
     };
     let scratch = verify_pair(&path, reopened, retained);
-    assert_eq!(logical_crc(&path, &scratch, true, false), PUBLISHED_CRC);
-    assert_eq!(full_compare(&path, &image), PATCHED_SHA256);
+    let report_crc = logical_crc(&path, &scratch, !root_only, false);
+    assert_eq!(
+        report_crc,
+        if root_only {
+            INITIAL_CRC
+        } else {
+            PUBLISHED_CRC
+        }
+    );
+    let digest = full_compare(&path, &image);
+    if !root_only {
+        assert_eq!(digest, PATCHED_SHA256);
+    }
+    println!(
+        "combined retained barrier={withhold_ack:?} selected={} peer={} crc={report_crc:08x} raw={digest}",
+        observed.current.generation.get(),
+        observed.previous.generation.get()
+    );
     fs::remove_file(path).unwrap();
     fs::remove_dir(directory).unwrap();
 }
