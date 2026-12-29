@@ -200,7 +200,15 @@ fn run(profile: Profile) -> Result {
 
 const GUARD: &str = "BNIX_STORAGE_COMBINED_GUARD_RO generation=8 peer=7 capacity=1023 current=1021 previous=1021 maps=4 lookup=1015 writes=0 flushes=0 commits=0";
 
+const PREFLIGHT: &str = "BNIX_STORAGE_COMBINED_PREFLIGHT_RO generation=8 peer=7 report=2 offset=16777214 length=5 data_start=1105 data_end=1107 inode=1107 index=1108 root=1109 lookup=1015 budget=86 scratch_bytes=20480 scratch_allocations=2 restored=1 read_only=1";
+
 fn guard_verdict(log: &str, required: bool) -> Result {
+    let mut placements = log
+        .lines()
+        .filter(|line| line.contains("BNIX_STORAGE_COMBINED_PREFLIGHT"));
+    if placements.next() != required.then_some(PREFLIGHT) || placements.next().is_some() {
+        return Err("missing, unexpected or invalid read-only planner receipt".into());
+    }
     let mut lines = log
         .lines()
         .filter(|line| line.contains("BNIX_STORAGE_COMBINED_GUARD"));
@@ -243,7 +251,7 @@ fn guard_verdict(log: &str, required: bool) -> Result {
         || before != after
         || peak.checked_sub(count) != Some(4)
         || count != retired
-        || !matches!((log.find(DEVICE_CLAIM_PREFIX), log.find(line), log.find(INIT_STARTED)), (Some(a),Some(b),Some(c)) if a < b && b < c)
+        || !matches!((log.find(DEVICE_CLAIM_PREFIX), log.find(PREFLIGHT), log.find(line), log.find(INIT_STARTED)), (Some(a),Some(p),Some(b),Some(c)) if a < p && p < b && b < c)
     {
         return Err("invalid combined guard allocation or retirement order".into());
     }
@@ -255,14 +263,22 @@ fn guard_requires_a_unique_balanced_allocation_before_init() {
     let row = format!(
         "{GUARD} live_before=84000 live_held=149536 live_after=84000 allocations_before=7 allocations_held=11 allocations_after=7"
     );
-    let good = format!("{DEVICE_CLAIM_PREFIX}\n{row}\n{INIT_STARTED}");
+    let good = format!("{DEVICE_CLAIM_PREFIX}\n{PREFLIGHT}\n{row}\n{INIT_STARTED}");
     guard_verdict(&good, true).unwrap();
     guard_verdict("", false).unwrap();
     assert!(guard_verdict(&good, false).is_err());
+    assert!(guard_verdict(PREFLIGHT, false).is_err());
     for bad in [
         String::new(),
         format!("{good}\n{row}"),
-        format!("{DEVICE_CLAIM_PREFIX}\n{INIT_STARTED}\n{row}"),
+        format!("{DEVICE_CLAIM_PREFIX}\n{PREFLIGHT}\n{INIT_STARTED}\n{row}"),
+        format!("{DEVICE_CLAIM_PREFIX}\n{row}\n{PREFLIGHT}\n{INIT_STARTED}"),
+        format!("{PREFLIGHT}\n{good}"),
+        good.replace(PREFLIGHT, ""),
+        good.replace("data_end=1107", "data_end=1108"),
+        good.replace("scratch_bytes=20480", "scratch_bytes=20481"),
+        good.replace("restored=1", "restored=0"),
+        good.replace("read_only=1", "read_only=0"),
         good.replace("writes=0", "writes=1"),
         good.replace(" live_before=", "live_before="),
         good.replace("live_before=", "live_before=+"),
