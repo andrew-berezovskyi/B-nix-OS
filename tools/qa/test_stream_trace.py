@@ -48,6 +48,42 @@ def order(trace, serial=CLOCK + ERROR):
 
 
 class StreamTrace(unittest.TestCase):
+    def test_unlink_requires_its_own_phase_and_write_order(self):
+        error = "Namespace edit: Publish(Device { phase: RootFlush, error: Timeout })\n"
+        serial = CLOCK + error
+        guest = evidence.guest(serial, "", "commit", "unlink")
+        self.assertEqual(guest["classification"], "guest-barrier-deadline")
+        self.assertEqual(evidence.guest(serial, "", "commit")["classification"], "unclassified")
+        self.assertEqual(evidence.guest(serial, "", "reopen", "unlink")["classification"],
+                         "inconsistent-guest-evidence")
+        trace = "".join(request(i) for i in (78, 79, 80)) + NOTIFY + SUBMIT + uart(CLOCK)
+        trace += COMPLETE + request().split(COMPLETE)[1] + request(64) + request()
+
+        def inspect(text):
+            return evidence.trace_requests(io.BytesIO(text.encode()), "commit", guest, "unlink")
+
+        result = inspect(trace)
+        self.assertEqual(result["shape"], "two-status-only-publications")
+        self.assertEqual(result["uart_deadline"]["ordering"], "event-logged-after-report-start")
+        wrong = inspect(trace.replace("sector 79 ", "sector 80 "))
+        self.assertEqual(wrong["shape"], "inconsistent")
+        self.assertEqual(wrong["uart_deadline"]["ordering"], "indeterminate")
+
+    def test_unlink_media_rejects_wrong_geometry_and_foreign_peer(self):
+        raw = bytearray(evidence.UNLINK_SIZE)
+        for slot in (64, 65):
+            base = slot * 512
+            raw[base:base + 8] = b"BNIXROOT"
+            raw[base + 40:base + 56] = bytes.fromhex("030038b4696e00408000000000000001")
+        report = evidence.media(io.BytesIO(raw), "unlink")
+        self.assertEqual(report["sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(set(report["staged_sector_sha256"]), {78, 79, 80})
+        with self.assertRaises(ValueError):
+            evidence.media(io.BytesIO(raw[:-1]), "unlink")
+        raw[65 * 512 + 42] = 0x39
+        with self.assertRaises(ValueError):
+            evidence.media(io.BytesIO(raw), "unlink")
+
     def test_qemu_log_order_is_relative_to_first_report_byte(self):
         prefix = request(evidence.DATA) + NOTIFY + SUBMIT
         # DLAB writes are divisor configuration. Pool completion interrupts the report.

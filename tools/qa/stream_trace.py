@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline BNIX 0x39 streaming evidence. Exit 0 means analysis completed only.
+"""Offline BNIX streaming or unlink evidence. Exit 0 means analysis completed only.
 
 Supply the retained phase-specific serial and optionally its result, QEMU log
 and disposable write-probe.raw. Use --phase reopen for a fresh read-only boot.
@@ -25,6 +25,7 @@ DATA = FIRST + 66769
 SECTORS = 65536
 ROOT_WRITES = SECTORS + 3
 DISK_SIZE = 143360 * SECTOR
+UNLINK_SIZE = 4096 * SECTOR
 
 
 @contextmanager
@@ -43,7 +44,7 @@ def regular(path, maximum):
             raise ValueError(f"evidence changed while reading: {path}")
 
 
-def guest(serial, report, phase):
+def guest(serial, report, phase, fixture="streaming"):
     """Keep launcher cutoff and guest barrier failure as independent facts."""
     host = re.fullmatch(r"timeout after [0-9]+(?:\.[0-9]+)?s", report.strip())
     errors = re.findall(
@@ -51,6 +52,19 @@ def guest(serial, report, phase):
         r"(RootFlush|CheckpointFlush), error: ([A-Za-z]+(?:\([A-Za-z]+\))?) \}\), "
         r"completed_data_blocks: ([0-9]+) \}$", serial, re.M
     )
+    prefix = "Streaming write: AfterStage "
+    marker = "BNIX_VIRTIO_STREAMING "
+    operation = phase
+    if fixture == "unlink":
+        # The failure line names the operation family only. Select this mode
+        # from the unlink job evidence, never infer it from a timeout.
+        prefix = "Namespace edit: Publish("
+        marker = "BNIX_VIRTIO_NAMESPACE_EDIT "
+        operation = "unlink" if phase == "commit" else "unlink-reopen"
+        errors = re.findall(
+            r"^Namespace edit: Publish\(Device \{ phase: (RootFlush|CheckpointFlush), "
+            r"error: ([A-Za-z]+(?:\([A-Za-z]+\))?) \}\)$", serial, re.M
+        )
     timings = [line for line in serial.splitlines()
                if line.startswith("BNIX_VIRTIO_FLUSH_TIMING ")]
     deadlines = []
@@ -64,19 +78,19 @@ def guest(serial, report, phase):
             start, end, polls, used, last, deadline = map(int, match.groups())
             if start < deadline <= end and polls and used == last:
                 deadlines.append(line)
-    barriers = [p for p, _, _ in errors]
+    barriers = [error[0] for error in errors]
     contradiction = bool(errors and (phase != "commit" or len(errors) != 1
-                                     or int(errors[0][2]) != SECTORS))
+                                     or (fixture == "streaming" and int(errors[0][2]) != SECTORS)))
     if contradiction:
         result = "inconsistent-guest-evidence"
     elif errors:
         result = "guest-publication-error"
         if (errors[0][1] == "Timeout" and len(deadlines) == 1 and timings[-1] == deadlines[0]
-                and serial.index(deadlines[0]) < serial.index("Streaming write: AfterStage ")):
+                and serial.index(deadlines[0]) < serial.index(prefix)):
             result = "guest-barrier-deadline"
     elif host:
         result = "host-cutoff"
-    elif any(line.startswith("BNIX_VIRTIO_STREAMING ") and f" phase={phase} " in line
+    elif any(line.startswith(marker) and f" phase={operation} " in line
              for line in serial.splitlines()):
         result = "guest-marker-observed"
     else:
@@ -122,7 +136,7 @@ class DeadlineUART:
         elif len(self.buffer) <= len(self.expected) + 1:
             self.buffer.append(value)
 
-    def correlate(self, requests, observation, invalid):
+    def correlate(self, requests, observation, invalid, root_writes):
         # Compare trace line numbers only. Neither host/guest clock alignment
         # nor an earlier host event establishes what the guest saw in time.
         evidence = {"ordering": "indeterminate", "later_events": {}}
@@ -130,7 +144,7 @@ class DeadlineUART:
             return evidence
         first = self.matches[0]
         phase = observation["guest_barriers"][0]
-        count = ROOT_WRITES + int(phase == "CheckpointFlush")
+        count = root_writes + int(phase == "CheckpointFlush")
         evidence.update(first_byte_line=first, barrier=phase)
         for request in requests:
             if request["after_writes"] != count:
@@ -141,8 +155,11 @@ class DeadlineUART:
         return evidence
 
 
-def trace_requests(lines, phase, observation=None):
+def trace_requests(lines, phase, observation=None, fixture="streaming"):
     """Follow one serial VirtIO request at a time from notification to publication."""
+    # Unlink stages leaf, inode index and root at relative LBAs 14..16
+    # before publishing slot zero of the partition beginning at LBA 64.
+    data_lba, root_writes, slot = (78, 3, 64) if fixture == "unlink" else (DATA, ROOT_WRITES, FIRST)
     uart = DeadlineUART(observation)
     events = Counter()
     faults = Counter()
@@ -190,8 +207,8 @@ def trace_requests(lines, phase, observation=None):
             active.update(op=event.removeprefix("virtio_blk_handle_"), req=request,
                           lba=lba, count=count)
             if active["op"] == "write":
-                expected = DATA + writes if writes < ROOT_WRITES else FIRST
-                if first_mismatch is None and (phase == "reopen" or writes > ROOT_WRITES
+                expected = data_lba + writes if writes < root_writes else slot
+                if first_mismatch is None and (phase == "reopen" or writes > root_writes
                                                or lba != expected or count != 1):
                     first_mismatch = {"ordinal": writes + 1, "lba": lba, "count": count}
                 writes += 1
@@ -263,7 +280,7 @@ def trace_requests(lines, phase, observation=None):
     if phase == "reopen" and candidates:
         faults["untyped_reopen"] += 1
     if candidates and [e["after_writes"] for e in candidates] != [
-            ROOT_WRITES, ROOT_WRITES + 1][:len(candidates)]:
+            root_writes, root_writes + 1][:len(candidates)]:
         faults["untyped_order"] += 1
     if faults or first_mismatch:
         state = "inconsistent"
@@ -275,11 +292,11 @@ def trace_requests(lines, phase, observation=None):
         state = "no-ring-evidence"
     elif phase == "reopen":
         state = "read-only-observed"
-    elif writes < ROOT_WRITES:
+    elif writes < root_writes:
         state = "prefix-before-root-barrier"
     elif len(candidates) == 2:
         state = "two-status-only-publications"
-    elif writes > ROOT_WRITES and not candidates:
+    elif writes > root_writes and not candidates:
         state = "missing-root-publication"
     else:
         state = "partial-publication"
@@ -287,7 +304,8 @@ def trace_requests(lines, phase, observation=None):
     if active and active["op"] == "unknown":
         observations.append({"after_writes": writes, "notification": active["line"],
                              "events": active["events"]})
-    return {"uart_deadline": uart.correlate(observations, observation, faults or first_mismatch or partial),
+    return {"uart_deadline": uart.correlate(observations, observation, faults or first_mismatch or partial,
+                                            root_writes),
             "shape": state, "pending_pool": len(pool), "tail": tail,
             "sha256": digest.hexdigest(), "events": dict(events),
             "empty_notifications": empty_notifications,
@@ -297,25 +315,32 @@ def trace_requests(lines, phase, observation=None):
             "first_write_mismatch": first_mismatch}
 
 
-def media(file):
+def media(file, fixture="streaming"):
     """Observe bytes only. Stop short of asserting a valid checkpoint or recovery."""
     sha = hashlib.sha256()
     for block in iter(lambda: file.read(1024 * 1024), b""):
         sha.update(block)
-    if file.tell() != DISK_SIZE:
-        raise ValueError("unexpected streaming fixture size")
+    unlink = fixture == "unlink"
+    if file.tell() != (UNLINK_SIZE if unlink else DISK_SIZE):
+        raise ValueError(f"unexpected {fixture} fixture size")
 
     def block(lba):
         file.seek(lba * SECTOR)
         return file.read(SECTOR)
 
     generation = []
-    for slot in (FIRST, FIRST + 1):
+    first = 64 if unlink else FIRST
+    tag = "38" if unlink else "39"
+    for slot in (first, first + 1):
         sector = block(slot)
         if sector[:8] != b"BNIXROOT" or sector[40:56] != bytes.fromhex(
-                "030039b4696e00408000000000000001"):
-            raise ValueError("not the streaming checkpoint fixture")
+                f"0300{tag}b4696e00408000000000000001"):
+            raise ValueError(f"not the {fixture} checkpoint fixture")
         generation.append([int.from_bytes(sector[i:i + 8], "little") for i in (24, 32)])
+    if unlink:
+        return {"sha256": sha.hexdigest(), "slot_generation_root_fields": generation,
+                "staged_sector_sha256": {i: hashlib.sha256(block(i)).hexdigest()
+                                         for i in (78, 79, 80)}}
     # Compare all sectors, including the tail beyond the first mismatch.
     file.seek(DATA * SECTOR)
     prefix = matches = empty = 0
@@ -338,6 +363,7 @@ def media(file):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fixture", choices=("streaming", "unlink"), default="streaming")
     parser.add_argument("--phase", choices=("commit", "reopen"), default="commit")
     parser.add_argument("--serial", required=True, type=Path)
     for name in ("trace", "raw", "result"):
@@ -348,15 +374,15 @@ def main(argv=None):
             with regular(path, 1024 * 1024) as file:
                 return file.read().decode("utf-8", errors="replace").replace("\r", "")
 
-        evidence = {"phase": args.phase, "guest": guest(read(args.serial),
-                    read(args.result) if args.result else "", args.phase),
+        evidence = {"phase": args.phase, "fixture": args.fixture, "guest": guest(read(args.serial),
+                    read(args.result) if args.result else "", args.phase, args.fixture),
                     "trace": None, "media": None, "diagnostic_only": True}
         if args.trace:
             with regular(args.trace, 512 * 1024 * 1024) as file:
-                evidence["trace"] = trace_requests(file, args.phase, evidence["guest"])
+                evidence["trace"] = trace_requests(file, args.phase, evidence["guest"], args.fixture)
         if args.raw:
-            with regular(args.raw, DISK_SIZE) as file:
-                evidence["media"] = media(file)
+            with regular(args.raw, UNLINK_SIZE if args.fixture == "unlink" else DISK_SIZE) as file:
+                evidence["media"] = media(file, args.fixture)
         print(json.dumps(evidence, sort_keys=True))
         return 0
     except (OSError, ValueError) as error:
