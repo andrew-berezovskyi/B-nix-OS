@@ -5,6 +5,23 @@ use super::Result;
 
 pub(super) fn verdict(log: &str, cpus: u8, authority: bool) -> Result {
     let aps = cpus.checked_sub(1).ok_or("invalid CPU count")?;
+    // A complete but late handoff must not authorize earlier userspace.
+    if log
+        .lines()
+        .skip_while(|line| {
+            !line.starts_with("BNIX_INITRAMFS_READY ")
+                && *line != "init: native userspace started"
+                && *line != super::READY
+        })
+        .any(|line| {
+            line.starts_with("BNIX_AP_TIMER_")
+                || line.starts_with("BNIX_AP_PARKED_HANDOFF")
+                || line.starts_with("BNIX_AP_DIRECTED_WAKE")
+                || line.starts_with("BNIX_AP_REPEAT_WAKE")
+        })
+    {
+        return Err("AP handoff occurred after the boot boundary".into());
+    }
     let timer = if aps == 0 {
         format!("BNIX_AP_TIMER_OWNER_SKIP cpus={cpus} aps=0 reason=no-ap")
     } else if !authority {
@@ -91,6 +108,19 @@ mod tests {
     const REPEAT: &str = "BNIX_AP_REPEAT_WAKE_OK cpus=4 aps=3 generation=6 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded idle=sti-hlt-cli watchdog=masked if=masked joined=1 routes=unchanged user_owners=1";
     const REGISTRY: &str =
         "BNIX_CPU_REGISTRY_OK cpus=4 bsp_slot=0 registered=4 ap_rsp0=3 native_owners=1";
+
+    #[test]
+    fn even_a_complete_wake_chain_must_precede_init() {
+        let chain = format!("{REGISTRY}\n{TIMER}\n{REARM}\n{HANDOFF}\n{WAKE}\n{REPEAT}");
+        for boundary in [
+            "BNIX_INITRAMFS_READY path=/sbin/init mapping=ro-nx",
+            "init: native userspace started",
+            super::super::READY,
+        ] {
+            verdict(&format!("{chain}\n{boundary}"), 4, true).unwrap();
+            assert!(verdict(&format!("{boundary}\n{chain}"), 4, true).is_err());
+        }
+    }
 
     #[test]
     fn watchdog_sample_never_replaces_or_coexists_with_a_joined_repeat() {
