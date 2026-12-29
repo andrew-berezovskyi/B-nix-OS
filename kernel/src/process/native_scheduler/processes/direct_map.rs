@@ -1,7 +1,7 @@
-//! Exclude native ELF construction (including rollback) from an active
+//! Exclude native ELF construction, rollback and terminal reduction from an active
 //! slice's use of the shared upper-half direct map. This is an admission
 //! interlock, not a page-table lock or a remote TLB invalidation protocol.
-//! Ordinary retirement still needs the single BSP's separate cleanup phase.
+//! Shutdown drain still needs the single BSP's separate cleanup phase.
 
 use core::{
     marker::PhantomData,
@@ -40,8 +40,28 @@ impl<const CPUS: usize> DirectMap<CPUS> {
 
     /// Spawn has no parked edit state. Try once and cancel on contention
     /// before the caller reports EAGAIN to the parent.
-    pub(super) fn try_spawn(&self) -> Option<SpawnPermit<'_>> {
+    pub(super) fn try_spawn(&self) -> Option<EditPermit<'_>> {
         self.try_close()?.try_upgrade().ok()
+    }
+
+    /// The sole BSP reducer has already withdrawn its own slice. Keep its
+    /// terminal result on the caller's stack, before borrowing the live table
+    /// or invoking a service. No queue lock may cross the timer wait. A peer
+    /// must be able to release its slice without waiting for this reducer.
+    pub(super) fn terminal_edit(&self, mut idle: impl FnMut()) -> EditPermit<'_> {
+        let mut pending = loop {
+            if let Some(request) = self.try_close() {
+                break request;
+            }
+            idle();
+        };
+        loop {
+            match pending.try_upgrade() {
+                Ok(permit) => return permit,
+                Err(request) => pending = request,
+            }
+            idle();
+        }
     }
 }
 
@@ -64,11 +84,11 @@ impl<'a> PendingEdit<'a> {
     /// One observation, no waiting. Only this token can reopen the gate,
     /// so once the last reader releases, the zero count is stable. Acquire
     /// observes the chain of reader release operations before any edit.
-    pub(super) fn try_upgrade(self) -> Result<SpawnPermit<'a>, Self> {
+    pub(super) fn try_upgrade(self) -> Result<EditPermit<'a>, Self> {
         if self.0.load(Ordering::Acquire) != CLOSED {
             return Err(self);
         }
-        Ok(SpawnPermit { _closed: self })
+        Ok(EditPermit { _closed: self })
     }
 }
 
@@ -82,13 +102,44 @@ impl Drop for PendingEdit<'_> {
 
 /// The unique closed request is moved, never released and reacquired.
 #[must_use]
-pub(super) struct SpawnPermit<'a> {
+pub(super) struct EditPermit<'a> {
     _closed: PendingEdit<'a>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_editor_closes_admission_until_both_readers_return() {
+        let domain = DirectMap::<3>::new();
+        let mut readers = [domain.try_slice().unwrap(), domain.try_slice().unwrap()].into_iter();
+        let permit = domain.terminal_edit(|| {
+            assert!(domain.try_slice().is_none());
+            assert!(domain.try_spawn().is_none());
+            drop(readers.next().expect("idle only while a reader remains"));
+        });
+        assert_eq!(readers.len(), 0);
+        assert!(domain.try_slice().is_none());
+        drop(permit);
+        assert!(domain.try_slice().is_some());
+    }
+
+    #[test]
+    fn terminal_editor_waits_for_an_existing_edit_and_releases_on_error() {
+        let domain = DirectMap::<1>::new();
+        let mut writer = domain.try_spawn();
+        let mut retire = || {
+            let _edit = domain.terminal_edit(|| drop(writer.take().expect("one wait")));
+            assert!(domain.try_slice().is_none());
+            Err::<(), _>("service failure")
+        };
+        assert_eq!(retire(), Err("service failure"));
+        assert!(writer.is_none());
+        let permit = domain.terminal_edit(|| panic!("uncontended edit must not sleep"));
+        drop(permit);
+        assert!(domain.try_slice().is_some());
+    }
 
     #[test]
     fn only_the_pending_editor_can_upgrade_after_the_last_return() {

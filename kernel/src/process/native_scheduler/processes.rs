@@ -1280,6 +1280,13 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 }
                 continue;
             }
+            // The accepted Run stays charged across any timer wait. Never
+            // repeat finish, external retirement or detach on contention.
+            let retirement = matches!(&returned.result, Ok(Slice::Terminated(_))).then(|| {
+                NATIVE_MAPS.terminal_edit(|| {
+                    timer.idle_until_tick();
+                })
+            });
             // Only service and terminal handling need the full scheduler.
             let scheduler = &mut owner[0];
             let images = Some((tables, archive));
@@ -1289,6 +1296,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 }
                 None => scheduler.resolve_slice(returned, frames, images, None),
             };
+            drop(retirement);
             match event {
                 Ok(Event::Terminal(id, note)) => {
                     assert!(scheduler.space(id).is_none() && note.parent == INIT);
