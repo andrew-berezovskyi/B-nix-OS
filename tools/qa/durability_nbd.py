@@ -133,7 +133,8 @@ def await_timeout(serial, watchdog_ns=FLUSH_HOLD_NS):
 
 class Export:
     def __init__(self, data, durable, trace, readonly, cut_before, cut_after, timing=None,
-                 fail_first_flush=False, timeout_serial=None, fail_second_write=False):
+                 fail_first_flush=False, timeout_serial=None, fail_second_write=False,
+                 fail_final_flush_after_durable=False):
         self.staged = data
         self.durable = durable
         self.trace = trace
@@ -147,9 +148,22 @@ class Export:
         self.failed_flush = False
         self.fail_second_write = fail_second_write
         self.failed_write = False
+        self.fail_final_flush_after_durable = fail_final_flush_after_durable
+        self.failed_final_flush = False
 
     def record(self, event, **fields):
         print(json.dumps({"event": event, **fields}), file=self.trace, flush=True)
+
+    def reject_final_ack(self, channel, handle, ordinal, operation, timing_key):
+        first_failure = not self.failed_final_flush
+        self.failed_final_flush = True
+        if timing_key:
+            self.record_timing("error_reply_start", errno=errno.EIO, **timing_key)
+        self.reply(channel, handle, errno.EIO)
+        if timing_key:
+            self.record_timing("error_reply_end", errno=errno.EIO, **timing_key)
+        self.record("error_reply", ordinal=ordinal, operation=operation,
+                    errno=errno.EIO, first_final_flush=int(first_failure))
 
     def record_timing(self, event, **fields):
         if self.timing is not None:
@@ -197,6 +211,13 @@ class Export:
                 self.record_timing("request", **timing_key)
             else:
                 timing_key = {}
+            if self.fail_final_flush_after_durable:
+                if self.failed_final_flush:
+                    self.reject_final_ack(channel, handle, ordinal, operation, timing_key)
+                    continue
+                expected = FLUSH if ordinal in (6, 8) else WRITE
+                if ordinal > 8 or command != expected:
+                    raise ValueError("unexpected staged transaction before final durable FLUSH")
             if self.fail_second_write and not self.failed_write and ordinal <= 2 and command != WRITE:
                 raise ValueError("expected two staged WRITE requests before the explicit error")
             if self.fail_second_write and (self.failed_write or ordinal == 2):
@@ -248,6 +269,11 @@ class Export:
                 if timing_key:
                     self.record_timing("fsync_end", **timing_key)
             self.record("applied", ordinal=ordinal, operation=operation, durable=command == FLUSH)
+            if self.fail_final_flush_after_durable and ordinal == 8:
+                # The real fsync has succeeded. Return an error instead of a
+                # successful acknowledgment, and never publish later requests.
+                self.reject_final_ack(channel, handle, ordinal, operation, timing_key)
+                continue
             if ordinal == self.cut_after:
                 self.record("cut", ordinal=ordinal, operation=operation, boundary="after")
                 if timing_key:
@@ -296,7 +322,8 @@ def run(args):
         durable.flush()
         os.fsync(durable.fileno())
         export = Export(staged, durable, trace, args.readonly, args.cut_before, args.cut_after,
-                        timing, args.fail_first_flush, timeout_serial, args.fail_second_write)
+                        timing, args.fail_first_flush, timeout_serial, args.fail_second_write,
+                        args.fail_final_flush_after_durable)
         listener.bind(os.fspath(socket_path))
         listener.listen(1)
         try:
@@ -321,6 +348,8 @@ def run(args):
                 raise ValueError("session ended before requested FLUSH error")
             if args.fail_second_write and not export.failed_write:
                 raise ValueError("session ended before requested staged WRITE error")
+            if args.fail_final_flush_after_durable and not export.failed_final_flush:
+                raise ValueError("session ended before requested final durable FLUSH error")
         finally:
             socket_path.unlink()
 
@@ -349,9 +378,12 @@ def main():
                      help="hold first FLUSH until its guest deadline timeout, then reject it and later mutations")
     cut.add_argument("--fail-second-write", action="store_true",
                      help="reply EIO before applying the second staged WRITE and refuse later mutations")
+    cut.add_argument("--fail-final-flush-after-durable", action="store_true",
+                     help="sync the final ordered FLUSH then return EIO and refuse later mutations")
     args = parser.parse_args()
     if args.readonly and (args.cut_before or args.cut_after or args.fail_first_flush
-                          or args.fail_first_flush_after_timeout or args.fail_second_write):
+                          or args.fail_first_flush_after_timeout or args.fail_second_write
+                          or args.fail_final_flush_after_durable):
         parser.error("fault modes require a writable export")
     if args.fail_first_flush_after_timeout and not args.timing:
         parser.error("timeout mode requires monotonic timing evidence")

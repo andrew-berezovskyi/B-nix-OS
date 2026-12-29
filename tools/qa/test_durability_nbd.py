@@ -164,6 +164,43 @@ class DurabilityTest(unittest.TestCase):
                     self.assertEqual((folder / "durable.raw").read_bytes(), expected)
             self.assertEqual(original.read_bytes(), ORIGINAL)
 
+    def test_durable_final_flush_error_keeps_new_image_without_success_ack(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            original = root / "fresh.raw"
+            original.write_bytes(ORIGINAL)
+            with self.fixture(root, "final-ack", original, "--timing", "--fail-final-flush-after-durable") as (folder, path):
+                with connect(path) as channel:
+                    for _ in range(5):
+                        self.assertEqual(exchange(channel, 1, 2 * SECTOR, SECTOR, ROOT), 0)
+                    self.assertEqual(exchange(channel, 3), 0)
+                    staged_root = bytes(2 * SECTOR) + ROOT + bytes(SECTOR)
+                    self.assertEqual((folder / "durable.raw").read_bytes(), staged_root)
+                    self.assertEqual(exchange(channel, 1, 0, SECTOR, CHECKPOINT), 0)
+                    self.assertEqual((folder / "durable.raw").read_bytes(), staged_root)
+                    self.assertEqual(exchange(channel, 3), errno.EIO)
+                    published = CHECKPOINT + bytes(SECTOR) + ROOT + bytes(SECTOR)
+                    self.assertEqual((folder / "durable.raw").read_bytes(), published)
+                    self.assertEqual(exchange(channel, 1, SECTOR, SECTOR, ROOT), errno.EIO)
+                    self.assertEqual(exchange(channel, 3), errno.EIO)
+                    self.assertIsNone(exchange(channel, 2))
+            trace = [json.loads(line) for line in (folder / "trace.jsonl").read_text().splitlines()]
+            self.assertEqual([e["ordinal"] for e in trace if e["event"] == "applied"], list(range(1, 9)))
+            self.assertEqual([e["ordinal"] for e in trace if e["event"] == "applied" and e["durable"]], [6, 8])
+            self.assertEqual([e["ordinal"] for e in trace if e["event"] == "reply"], list(range(1, 8)))
+            self.assertEqual([e["first_final_flush"] for e in trace if e["event"] == "error_reply"], [1, 0, 0])
+            timing = [json.loads(line) for line in (folder / "timing.jsonl").read_text().splitlines()]
+            self.assertEqual([e["ordinal"] for e in timing if e["event"] == "fsync_end"], [6, 8])
+            sync_end = next(e["mono_ns"] for e in timing if e["event"] == "fsync_end" and e["ordinal"] == 8)
+            reply_start = next(e["mono_ns"] for e in timing if e["event"] == "error_reply_start" and e["ordinal"] == 8)
+            self.assertLessEqual(sync_end, reply_start)
+            with self.fixture(root, "fresh-reopen", folder / "durable.raw", "--readonly") as (reopened, path):
+                with connect(path) as channel:
+                    self.assertEqual(exchange(channel, 0, 0, len(ORIGINAL)), published)
+                    self.assertIsNone(exchange(channel, 2))
+            self.assertEqual((reopened / "durable.raw").read_bytes(), published)
+            self.assertEqual(original.read_bytes(), ORIGINAL)
+
     def test_second_write_error_preserves_staged_and_durable_boundaries(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -367,6 +404,34 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
                           b"BNIX_STORAGE_SCOPED_WRITE_FAILURE lba=15 completed_writes=1 completed_flushes=0 attempted_writes=2")
                  .replace(b"storage-rw-flush-failure-ok", b"storage-rw-stage-failure-ok"))
         check_failure(stage, expect_write_error=True)
+        final = raw.replace(b"phase=root completed_writes=5 completed_flushes=0 attempted_flushes=1",
+                            b"phase=checkpoint completed_writes=6 completed_flushes=1 attempted_flushes=2")
+        check_failure(final, expect_final_flush_error=True)
+        for changed in (raw, final.replace(b"Request(Io)", b"Timeout"),
+                        final.replace(b"completed_flushes=1", b"completed_flushes=0"),
+                        final.replace(RELEASE + b"1", RELEASE + b"0"), final + b"BNIX_BOOT_OK\n"):
+            with self.assertRaises(ValueError):
+                check_failure(changed, expect_final_flush_error=True)
+        with self.assertRaises(ValueError):
+            check_failure(final)
+        from native_volume_release_failure import (
+            check_reopen, ORIGINAL as ORIGINAL_REPORT, PUBLISHED, PUBLISHED_RELEASE, PUBLISHED_REOPEN, REOPENED,
+        )
+        reopen = b"\n".join([
+            BOOT_REGISTRY, ROUTE, memory, prefetch, HOTPLUG_READY, claim, INIT_STARTED, PUBLISHED,
+            b"init: native child reaped status=23", INIT_RETIRED, PUBLISHED_RELEASE + b"0 owners=0 descriptors=0",
+            b"BNIX_STORAGE_NATIVE_FILES owners=1 retired=1 archive_opens=0 persistent_opens=1 persistent_read_bytes=600 retired_open=0 descriptors=0",
+            DEVICE_RELEASE, PUBLISHED_REOPEN, b"BNIX_BOOT_OK",
+        ]) + b"\n"
+        check_reopen(reopen, published=True)
+        old_reopen = (reopen.replace(PUBLISHED, ORIGINAL_REPORT)
+                      .replace(PUBLISHED_RELEASE, RELEASE)
+                      .replace(PUBLISHED_REOPEN, REOPENED))
+        check_reopen(old_reopen)
+        for changed in (old_reopen, reopen.replace(PUBLISHED, ORIGINAL_REPORT),
+                        reopen.replace(PUBLISHED_RELEASE, RELEASE), reopen.replace(PUBLISHED_REOPEN, REOPENED)):
+            with self.assertRaises(ValueError):
+                check_reopen(changed, published=True)
         for changed in (raw, stage.replace(b"error=Request(Io)", b"error=Timeout"),
                         stage.replace(b"completed_writes=1", b"completed_writes=2"),
                         stage.replace(b"lba=15", b"lba=14"),
@@ -405,6 +470,51 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
         records[retired], records[primary] = records[primary], records[retired]
         with self.assertRaises(ValueError):
             check_failure(b"\n".join(records) + b"\n")
+
+    def test_exact_final_durable_flush_error_chronology_and_reopen(self):
+        from native_volume_release_failure import check_final_flush_requests
+        expected = [("write", lba * SECTOR, SECTOR) for lba in range(78, 83)]
+        expected += [("flush", 0, 0), ("write", 64 * SECTOR, SECTOR), ("flush", 0, 0),
+                     ("flush", 0, 0), ("flush", 0, 0)]
+        requests = [{"event": "request", "ordinal": i, "operation": operation,
+                     "offset": offset, "length": size} for i, (operation, offset, size) in enumerate(expected, 1)]
+        trace = requests + [{"event": "applied", "ordinal": i, "operation": op, "durable": op == "flush"}
+                            for i, (op, _, _) in enumerate(expected[:8], 1)]
+        trace += [{"event": "reply", "ordinal": i, "operation": op}
+                  for i, (op, _, _) in enumerate(expected[:7], 1)]
+        trace += [{"event": "error_reply", "ordinal": i, "operation": "flush", "errno": errno.EIO,
+                   "first_final_flush": int(i == 8)} for i in (8, 9, 10)]
+        trace += [{"event": "end", "result": "disconnect", "mutations": 10}]
+        timing = [{"event": "request", "ordinal": e["ordinal"], "operation": e["operation"],
+                   "mono_ns": e["ordinal"] * 100, "handle": "1"} for e in requests]
+        timing += [{"event": "reply_end", "ordinal": e["ordinal"], "operation": e["operation"],
+                    "mono_ns": e["ordinal"] * 100 + 30, "handle": "1"} for e in requests[:7]]
+        timing += [{"event": event, "ordinal": ordinal, "operation": "flush", "handle": "1",
+                    "mono_ns": ordinal * 100 + delta}
+                   for ordinal in (6, 8) for event, delta in (("fsync_start", 5), ("fsync_end", 15))]
+        timing += [{"event": "error_reply_end", "ordinal": ordinal, "operation": "flush", "handle": "1",
+                    "mono_ns": ordinal * 100 + 30, "errno": errno.EIO} for ordinal in (8, 9, 10)]
+        timing += [{"event": "error_reply_start", "ordinal": 8, "operation": "flush", "handle": "1",
+                    "mono_ns": 820, "errno": errno.EIO}]
+        write = "nbd_send_request Sending request: { .type = 1 (write) }"
+        flush = "nbd_send_request Sending request: { .type = 3 (flush) }"
+        reply = "nbd_receive_simple_reply Got simple reply: { .error = 5 (EIO) }"
+        qemu = "\n".join([write] * 5 + [flush, write, flush, reply,
+                         "virtio_blk_req_complete vdev 0 req 0 status 1", flush, reply, flush, reply,
+                         "nbd_send_request Sending request: { .type = 2 (disconnect) }"])
+        check_final_flush_requests(trace, timing, qemu, 850)
+        for bad in ([e for e in timing if not (e["event"] == "fsync_end" and e["ordinal"] == 8)],
+                    [{**e, "mono_ns": 821} if e["event"] == "fsync_end" and e["ordinal"] == 8 else e for e in timing],
+                    [{**e, "mono_ns": 849} if e["event"] == "request" and e["ordinal"] == 9 else e for e in timing]):
+            with self.assertRaises(ValueError):
+                check_final_flush_requests(trace, bad, qemu, 850)
+        with self.assertRaises(ValueError):
+            check_final_flush_requests(trace, timing, qemu, 950)
+        with self.assertRaises(ValueError):
+            check_final_flush_requests([e for e in trace if not (e["event"] == "applied" and e["ordinal"] == 8)],
+                                       timing, qemu, 850)
+        with self.assertRaises(ValueError):
+            check_final_flush_requests(trace, timing, qemu + "\nvirtio_queue_notify vdev 0 n 0", 850)
 
     def test_exact_staged_write_failure_prefix_and_teardown(self):
         from native_volume_release_failure import check_write_requests
