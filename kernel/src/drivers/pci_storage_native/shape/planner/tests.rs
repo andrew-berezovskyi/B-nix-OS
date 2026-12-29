@@ -121,6 +121,62 @@ fn a_replaced_vacant_slot_cannot_be_overwritten_on_return() {
 }
 
 #[test]
+fn publication_bounds_are_independent_per_bank_and_phase() {
+    assert_eq!(
+        publication_demand([SINGLE_PAGE; 3], SINGLE_PAGE.nodes),
+        Ok(SINGLE_PAGE)
+    );
+    let phases = [
+        Demand {
+            nodes: 9,
+            jobs: 1,
+            claims: 13,
+        },
+        Demand {
+            nodes: 8,
+            jobs: 2,
+            claims: 14,
+        },
+        Demand {
+            nodes: 7,
+            jobs: 1,
+            claims: 15,
+        },
+    ];
+    for at in 0..3 {
+        let mut rotated = phases;
+        rotated.rotate_left(at);
+        assert_eq!(
+            publication_demand(rotated, 9),
+            Ok(Demand {
+                nodes: 9,
+                jobs: 2,
+                claims: 15
+            })
+        );
+        assert!(publication_demand(rotated, 8).is_err());
+        for invalid in [
+            Demand {
+                nodes: 0,
+                ..phases[at]
+            },
+            Demand {
+                jobs: 0,
+                ..phases[at]
+            },
+            Demand {
+                claims: 0,
+                ..phases[at]
+            },
+        ] {
+            let mut malformed = phases;
+            malformed[at] = invalid;
+            assert!(publication_demand(malformed, 9).is_err());
+        }
+    }
+}
+
+#[test]
 fn fixed_length_patch_reserves_prospective_capacity_before_the_first_loan() {
     use super::super::contract::resources;
 
@@ -130,7 +186,14 @@ fn fixed_length_patch_reserves_prospective_capacity_before_the_first_loan() {
     // map even though the file count and index page count remain unchanged.
     let mounted = resources(8);
     let patched = resources(9);
-    let limits = patched.planner;
+    assert_eq!(mounted.previous_claims, mounted.planner.claims);
+    let phases = [mounted.planner, mounted.planner, patched.planner];
+    let limits = publication_demand(phases, mounted.lookup).unwrap();
+    assert_eq!(limits, patched.planner);
+    assert_eq!(
+        publication_demand(phases, mounted.lookup - 1),
+        Err("native-planner-capacity")
+    );
     assert_eq!(
         limits,
         Demand {
