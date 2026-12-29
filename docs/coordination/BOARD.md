@@ -1,6 +1,6 @@
 # Task board
 
-Review order after eda81c2: b3cfc62, 77673a9, 74a0bfd, then the joint entry-mount-policy candidate. Kernel owns privileged CPU entry and local timer control, Platform owns fixed-range resource policy and QA verifies guest evidence and full-image digests. The lead owns CI and promotion. No writable extension follows solely from a successful read.
+After b3cfc62 check 77673a9. Hold 74a0bfd following the direct multi-operation failure. Review 53154a0 and the rearm successor separately. Kernel owns AP FP/TLS policy, Platform owns the paired tag43 planner and QA owns offline native-multi analysis. The lead owns entry verdicts, pre-publication wire verification, CI and promotion. No writable extension follows solely from a successful read.
 
 See the [December 29 dependency list](../checkpoints/2026-12-29.md#dependencies) for active Kernel, Platform, QA and integration work. Serialize timed storage guests and preserve the main approval gate.
 

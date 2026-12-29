@@ -1,5 +1,19 @@
 # Build and test
 
+## Seventh publication and missing acknowledgments
+
+Run `cargo xtask test --suite storage-seventh-recovery` on Linux. Four fresh 2 MiB regular images are attached read-only under qemu64 and max. Before publication only absolute sectors 88 through 90 differ from generation 18. After publication sector 64 changes as well. Require the pinned whole-image hashes before and after each boot, the exact generation pair and root, descriptor teardown, the 600-byte report and the ordinary shell verdict. The published image is byte-identical to the failed native-multi-max archive 18142182213. This checks recovery from both complete records. It neither injects a lost completion nor tests a torn record.
+
+For a new failure retain the original result and run the offline analyzer on the matching writer only:
+
+```sh
+p=target/bnix/storage-native-multi/native-multi-max
+python3 -B tools/qa/stream_trace.py --fixture native-multi --serial "$p.serial.log" \
+  --result "$p.result.txt" --trace "$p.qemu.trace.log"
+```
+
+Use `--raw` only with an explicitly identified regular fixture. The job does not guess the disk by modification time. Set `BNIX_STORAGE_QEMU_TRACE=1` before running `storage-native-service` or `storage-rename-service` to include UART and queue events in writer traces. The parser checks the operation, outstanding barrier and counters. Its success reports analysis only. Never convert a missing guest completion to success from later queue activity.
+
 ## Combined read-only volume
 
 Run `cargo xtask test --suite storage-combined-service` on Linux with pinned dependencies. The runner creates new regular files and checks their complete SHA-256 before and after each guest. Never pass a host device. The private shell uses the ordinary scheduler and descriptor path with an explicit Q35 read-only profile. For both qemu64 and max require:
