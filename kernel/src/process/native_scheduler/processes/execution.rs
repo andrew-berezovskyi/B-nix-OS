@@ -109,26 +109,32 @@ impl<const N: usize> PendingCompletion<'_, '_, N> {
     ) -> Completion {
         assert!(paging::interrupts_disabled());
         let current_cpu = idle_native_owner().expect("return requires its verified idle owner");
-        let run = owners
+        let accepted = owners
             .accept_return(BSP_QUEUE, current_cpu, self.bound)
             .expect("exact running generation and physical owner on return");
         // Only the value grant escaped the queue leaf. A mismatch above
         // must leave the execution pin charged, even on a failed slice.
         let receipt = self
             .registry
-            .withdraw(self.pin, current_cpu, self.index, run.generation(), || {
-                if idle_native_owner() != Some(current_cpu) {
-                    return None;
-                }
-                self.restored
-                    .space
-                    .require_dispatch_idle(current_cpu)
-                    .ok()?;
-                Some(Processes::<N>::root_reservation(self.restored))
-            })
+            .withdraw(
+                self.pin,
+                current_cpu,
+                self.index,
+                accepted.generation(),
+                || {
+                    if idle_native_owner() != Some(current_cpu) {
+                        return None;
+                    }
+                    self.restored
+                        .space
+                        .require_dispatch_idle(current_cpu)
+                        .ok()?;
+                    Some(Processes::<N>::root_reservation(self.restored))
+                },
+            )
             .expect("exact native root execution withdrawal");
         Completion {
-            run,
+            accepted,
             receipt,
             result: self.result,
         }
