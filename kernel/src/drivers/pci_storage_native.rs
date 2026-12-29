@@ -11,6 +11,9 @@ use core::num::NonZeroU64;
 
 use super::{BYTES, storage_fixture, storage_nested};
 
+#[path = "pci_storage_native/shape.rs"]
+mod shape;
+
 pub(super) const FIRST: u64 = 64;
 pub(super) const LAST: u64 = 2047;
 const DISK_BLOCKS: u64 = 4096;
@@ -239,17 +242,22 @@ impl Inventory {
         current: Checkpoint,
         peer: Checkpoint,
     ) -> Result<inventory::Summary, &'static str> {
+        let pair = shape::Pair::admit(
+            device.geometry(),
+            scope.geometry(),
+            scope.guid(3),
+            current,
+            peer,
+        )?;
         // The general profile permits no child directory leaves. The explicit
         // nested fixture adds exactly two bounded directory leaf blocks.
         let summary = inventory::scan(device, current, Some(peer), self.scratch(), scope.budget())
             .map_err(|_| "native-volume-inventory")?;
-        let descriptor = volume::Root::parse(device.geometry(), current.root_lba, &self.root)
-            .map_err(|_| "native-root-format")?;
-        let leaf = single(descriptor.directory_extents()).ok_or("native-root-shape")?;
-        let index = single(descriptor.index_extents()).ok_or("native-root-shape")?;
-        if descriptor.directory != OWNER {
-            return Err("native-root-shape");
-        }
+        // Every enrolled profile still requires one root leaf and one index
+        // page. Never pass only the first block of a longer map to a verifier.
+        let (leaf, index) = pair
+            .inspect(device.geometry(), &self.root, OWNER, scope.budget())?
+            .single_pages()?;
         if scope == Scope::NestedGeneral {
             if summary.directories != 3 {
                 return Err("native-nested-directory-shape");
@@ -283,11 +291,6 @@ impl Inventory {
         }
         Ok(summary)
     }
-}
-
-fn single(mut extents: impl Iterator<Item = Extent>) -> Option<u64> {
-    let extent = extents.next()?;
-    (extent.end - extent.start == 1 && extents.next().is_none()).then_some(extent.start)
 }
 
 #[derive(Debug)]
