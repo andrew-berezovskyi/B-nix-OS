@@ -368,6 +368,18 @@ jobs:
             --read-iso target/bnix/storage-reopen-service/bnix.iso \
             --initial-dir target/bnix/storage-native-write \
             --run-dir "$scratch/run" --expect-final-flush-error | tee target/bnix/native-volume-final-ack.result.txt
+      - name: Correlate direct multi-operation failures with QEMU publication
+        if: failure()
+        run: |
+          for cpu in qemu64 max; do
+            prefix=target/bnix/storage-native-multi/native-multi-$cpu
+            [[ -f "$prefix.serial.log" ]] || continue
+            args=(--fixture native-multi --serial "$prefix.serial.log")
+            if [[ -f "$prefix.result.txt" ]]; then args+=(--result "$prefix.result.txt"); fi
+            if [[ -f "$prefix.qemu.trace.log" ]]; then args+=(--trace "$prefix.qemu.trace.log"); fi
+            python3 -B tools/qa/stream_trace.py "${args[@]}" > "$prefix.analysis.part"
+            mv -- "$prefix.analysis.part" "$prefix.analysis.json"
+          done
       - name: Upload ordinary storage evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -444,6 +456,7 @@ jobs:
             target/bnix/storage-native-rmdir.result.txt
             target/bnix/storage-native-multi/*.log
             target/bnix/storage-native-multi/*.qemu.trace.events
+            target/bnix/storage-native-multi/*.analysis.json
             target/bnix/storage-native-multi/*.result.txt
             target/bnix/storage-native-multi/commit/bnix.iso
             target/bnix/storage-native-multi/reopen/bnix.iso
