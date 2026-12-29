@@ -119,7 +119,7 @@ impl<const N: usize> Processes<'_, N> {
 
         let Ok(claim) = self
             .owners
-            .reserve_return_with_wake(super::BSP_QUEUE, run, Some(&wake))
+            .reserve_return_with_wake(run.queue(), run, Some(&wake))
         else {
             return Err(self.reject_ipc_return(run));
         };
@@ -137,7 +137,7 @@ impl<const N: usize> Processes<'_, N> {
         };
         source.set_syscall_result(result);
         self.owners
-            .commit_return(super::BSP_QUEUE, claim, peer_replied)
+            .commit_return(run.queue(), claim, peer_replied)
             .expect("reserved paired IPC publication");
         if TRACE_WAKE && peer_replied {
             crate::arch::serial::line(format_args!(
@@ -214,7 +214,7 @@ impl<const N: usize> Processes<'_, N> {
     #[cfg(not(feature = "vm-test"))]
     fn reserve_ipc_return(&mut self, run: &Run) -> Result<ReturnGrant, Error> {
         self.owners
-            .reserve_return_with_wake(super::BSP_QUEUE, run, None)
+            .reserve_return_with_wake(run.queue(), run, None)
             .map_err(|_| self.reject_ipc_return(run))
     }
 
@@ -223,7 +223,7 @@ impl<const N: usize> Processes<'_, N> {
         let id = run.thread();
         self.set_parked_result(id, result);
         self.owners
-            .commit_return(super::BSP_QUEUE, claim, false)
+            .commit_return(run.queue(), claim, false)
             .expect("reserved native IPC publication");
         Event::IpcResolved(id, result)
     }

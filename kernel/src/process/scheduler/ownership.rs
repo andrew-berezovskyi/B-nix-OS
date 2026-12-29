@@ -108,6 +108,12 @@ pub(crate) struct Run {
 }
 
 impl Run {
+    /// Logical owner of this exact generation, independent of the CPU
+    /// currently reducing its result. Never use it as a physical slot.
+    pub(crate) fn queue(&self) -> Cpu {
+        self.cpu
+    }
+
     pub(crate) fn thread(&self) -> ThreadId {
         self.id
     }

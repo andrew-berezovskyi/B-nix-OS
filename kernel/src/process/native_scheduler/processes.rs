@@ -326,13 +326,13 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
 
     fn finish(&mut self, run: &Run, disposition: Disposition) {
         self.owners
-            .finish(BSP_QUEUE, run, disposition)
+            .finish(run.queue(), run, disposition)
             .expect("exact native dispatch grant");
     }
 
     fn park(&mut self, run: &Run) -> Wake {
         self.owners
-            .park(BSP_QUEUE, run)
+            .park(run.queue(), run)
             .expect("exact native park grant")
     }
 
@@ -507,7 +507,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             let (run, origin) = self
                 .owners
                 .accept_reduction(
-                    BSP_QUEUE,
+                    accepted.queue(),
                     reducer,
                     crate::arch::mp::native_bsp_slot(),
                     accepted,

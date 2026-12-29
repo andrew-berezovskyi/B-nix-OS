@@ -54,6 +54,10 @@ pub(super) struct AcceptedReturn {
 }
 
 impl AcceptedReturn {
+    pub(super) fn queue(&self) -> Cpu {
+        self.run.queue()
+    }
+
     pub(super) fn generation(&self) -> u64 {
         self.run.generation()
     }
@@ -560,6 +564,43 @@ mod tests {
         let (run, origin) = owner.accept_reduction(0, 5, Some(5), accepted).unwrap();
         assert_eq!(origin, 5);
         owner.finish(0, &run, Disposition::Retired).unwrap();
+        assert!(owner.is_drained());
+    }
+
+    #[test]
+    fn reducer_routes_park_resume_and_retirement_to_the_original_queue() {
+        let owner = RunnableOwner::<2, 2, 1>::new().unwrap();
+        owner.register_balanced(id(1), 1).unwrap();
+        owner.register_balanced(id(2), 2).unwrap();
+        for cycle in 0..3 {
+            let bound = owner.dispatch_bound(1, 1).unwrap().unwrap();
+            let accepted = owner.accept_return(1, 1, bound).unwrap();
+            let (run, origin) = owner
+                .accept_reduction(accepted.queue(), 0, Some(0), accepted)
+                .unwrap();
+            assert_eq!((origin, run.queue(), run.thread()), (1, 1, id(2)));
+            match cycle {
+                0 => {
+                    let peer = owner.park(run.queue(), &run).unwrap();
+                    let claim = owner.reserve_condition(&peer).unwrap();
+                    owner.commit_condition(claim).unwrap();
+                }
+                1 => {
+                    let claim = owner
+                        .reserve_return_with_wake(run.queue(), &run, None)
+                        .unwrap();
+                    owner.commit_return(run.queue(), claim, false).unwrap();
+                }
+                _ => owner
+                    .finish(run.queue(), &run, Disposition::Retired)
+                    .unwrap(),
+            }
+        }
+        let local = owner.dispatch(0).unwrap().unwrap();
+        assert_eq!(local.thread(), id(1));
+        owner
+            .finish(local.queue(), &local, Disposition::Retired)
+            .unwrap();
         assert!(owner.is_drained());
     }
 
