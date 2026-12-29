@@ -55,6 +55,8 @@ pub(super) const TIMER_CONTROL: u64 = 3;
 #[cfg(not(feature = "vm-test"))]
 pub(super) const PARKED_HANDOFF: u64 = TIMER_CONTROL + 1;
 #[cfg(not(feature = "vm-test"))]
+pub(super) const DIRECTED_WAKE: u64 = PARKED_HANDOFF + 1;
+#[cfg(not(feature = "vm-test"))]
 const TIMER_WAIT: usize = 250_000_000;
 #[cfg(not(feature = "vm-test"))]
 const RESOLVE_AVAILABLE: u32 = 1;
@@ -341,6 +343,10 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
         unsafe {
             *timer = core::array::from_fn(parked_gate);
             (*timer)[super::local_apic_timer::VECTOR as usize] =
+                Gate::interrupt(super::local_apic_timer::bnix_ap_boot_timer_gate, 0, 0);
+            // The same bounded CPL0 frame handler requires the exact armed
+            // vector alone in ISR. No gate can change after AP release.
+            (*timer)[super::local_apic_timer::WAKE_VECTOR as usize] =
                 Gate::interrupt(super::local_apic_timer::bnix_ap_boot_timer_gate, 0, 0);
             (*timer)[super::local_apic_timer::SPURIOUS as usize] =
                 Gate::interrupt(super::local_apic_timer::bnix_ap_boot_timer_spurious, 0, 0);
@@ -646,8 +652,83 @@ pub(super) fn timer_control_owned(slot: usize, lapic: u32, generation: u64) -> b
         && match generation {
             TIMER_CONTROL => CONTROL[slot].pair_running(slot, generation),
             PARKED_HANDOFF => CONTROL[slot].parked_running(slot, generation),
+            DIRECTED_WAKE => {
+                directed_destination(NATIVE_BSP.load(Ordering::Acquire), slot)
+                    && CONTROL[slot].wake_owner(slot, generation)
+            }
             _ => false,
         }
+}
+
+/// Select by firmware slot order, not a presumed LAPIC number. Both peers
+/// have already checked that the secondary belongs to the full dense set.
+#[cfg(not(feature = "vm-test"))]
+pub(super) fn directed_destination(bsp: usize, slot: usize) -> bool {
+    bsp < MAX_CPUS && slot == usize::from(bsp == 0)
+}
+
+#[cfg(not(feature = "vm-test"))]
+fn bounded_wait(ready: impl Fn() -> bool) -> bool {
+    (0..TIMER_WAIT).any(|_| {
+        let success = ready();
+        if !success {
+            core::hint::spin_loop();
+        }
+        success
+    })
+}
+
+#[cfg(not(feature = "vm-test"))]
+pub(super) fn claim_directed_send(slot: usize) -> bool {
+    let Some(owner) = native_bsp_slot() else {
+        return false;
+    };
+    paging::interrupts_disabled()
+        && directed_destination(owner.index(), slot)
+        && CONTROL[slot].begin_send(slot, DIRECTED_WAKE)
+}
+
+#[cfg(not(feature = "vm-test"))]
+pub(super) fn directed_send_observed(slot: usize) -> bool {
+    CONTROL[slot].sent(slot, DIRECTED_WAKE)
+}
+
+/// Only the verified target reaches this point, after masking every local
+/// source and clearing stale requests. It stays IF=0 through ICR completion.
+#[cfg(not(feature = "vm-test"))]
+pub(super) fn wait_for_directed_send(slot: usize, lapic: u32) -> bool {
+    paging::interrupts_disabled()
+        && timer_control_owned(slot, lapic, DIRECTED_WAKE)
+        && CONTROL[slot].listen(slot, DIRECTED_WAKE)
+        && bounded_wait(|| directed_send_observed(slot))
+}
+
+#[cfg(not(feature = "vm-test"))]
+fn wake_after_handoff(boot: &Boot, slot: usize) -> Result<(), &'static str> {
+    let queue = &CONTROL[slot];
+    if !queue.offer_wake(slot, DIRECTED_WAKE)
+        || !bounded_wait(|| queue.listening(slot, DIRECTED_WAKE))
+    {
+        return Err("directed wake target not armed after parked handoff");
+    }
+    local_apic_timer::send(boot, slot)?;
+    if !queue.issued(slot, DIRECTED_WAKE)
+        || !bounded_wait(|| queue.wake_done(slot, DIRECTED_WAKE))
+        || !paging::interrupts_disabled()
+    {
+        return Err("directed wake did not retire on its registered CPU");
+    }
+    let (deliveries, eois) = local_apic_timer::counts(slot, Pulse::Wake);
+    if (deliveries, eois) != (1, 1) {
+        return Err("directed wake lacks the exact frame and EOI");
+    }
+    let cpus = boot.cpus().len();
+    let aps = cpus - 1;
+    let id = boot.cpus()[slot];
+    super::serial::line(format_args!(
+        "BNIX_AP_DIRECTED_WAKE_OK cpus={cpus} aps={aps} generation=5 target_slot={slot} target_lapic={id} deliveries={deliveries} eois={eois} frames=guarded lvt=masked if=masked routes=unchanged user_owners=1"
+    ));
+    Ok(())
 }
 
 #[cfg(not(feature = "vm-test"))]
@@ -672,8 +753,14 @@ pub(crate) fn scheduler_routes() -> Option<KernelRoutes<MAX_CPUS>> {
     IDENTITIES.kernel_routes(bsp, IDENTITIES.active_count(), |slot| {
         available
             && TIMER_OUTCOME[slot].load(Ordering::Acquire) == TIMER_DELIVERED
-            && CONTROL[slot].acknowledged(slot, PARKED_HANDOFF)
             && local_apic_timer::counts(slot, Pulse::Rearm) == (1, 1)
+            && if directed_destination(bsp, slot) {
+                CONTROL[slot].wake_done(slot, DIRECTED_WAKE)
+                    && local_apic_timer::counts(slot, Pulse::Wake) == (1, 1)
+            } else {
+                CONTROL[slot].acknowledged(slot, PARKED_HANDOFF)
+                    && local_apic_timer::counts(slot, Pulse::Wake) == (0, 0)
+            }
     })
 }
 
@@ -788,13 +875,7 @@ pub(crate) fn complete_timer_boot(boot: &Boot) -> Result<(), &'static str> {
         if TIMER_OUTCOME[slot].load(Ordering::Acquire) != TIMER_DELIVERED {
             continue;
         }
-        if !(0..TIMER_WAIT).any(|_| {
-            let acknowledged = CONTROL[slot].acknowledged(slot, PARKED_HANDOFF);
-            if !acknowledged {
-                core::hint::spin_loop();
-            }
-            acknowledged
-        }) {
+        if !bounded_wait(|| CONTROL[slot].acknowledged(slot, PARKED_HANDOFF)) {
             return Err("AP timer rearm and handoff timed out");
         }
         let evidence = local_apic_timer::counts(slot, Pulse::Rearm);
@@ -804,6 +885,7 @@ pub(crate) fn complete_timer_boot(boot: &Boot) -> Result<(), &'static str> {
         rearmed += evidence.0;
         second_eois += evidence.1;
     }
+    let target = owners().next().ok_or("directed wake has no secondary")?;
     if rearmed == aps {
         super::serial::line(format_args!(
             "BNIX_AP_TIMER_REARM_OK cpus={cpus} aps={aps} generation=4 deliveries={rearmed} eois={second_eois} frames=guarded lvt=masked if=masked routes=unchanged"
@@ -811,6 +893,11 @@ pub(crate) fn complete_timer_boot(boot: &Boot) -> Result<(), &'static str> {
         super::serial::line(format_args!(
             "BNIX_AP_PARKED_HANDOFF_OK cpus={cpus} aps={aps} generation=4 acknowledged={rearmed} irq=masked user_owners=1"
         ));
+        wake_after_handoff(boot, target)?;
+    } else if TIMER_OUTCOME[target].load(Ordering::Acquire) == TIMER_DELIVERED
+        && !CONTROL[target].skip_wake(target, DIRECTED_WAKE)
+    {
+        return Err("incomplete AP cohort could not seal its skipped wake");
     }
     Ok(())
 }
@@ -878,6 +965,24 @@ fn run_timer_control(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64) {
     if !local_apic_timer::run(slot, lapic, root, top, bytes, Pulse::Rearm)
         || !parked()
         || !queue.acknowledge_parked(slot, PARKED_HANDOFF)
+    {
+        super::halt();
+    }
+    // Only the selected peer keeps a bounded IF-clear polling window across
+    // the parked ACK. All other APs return directly to permanent masked halt.
+    if !directed_destination(NATIVE_BSP.load(Ordering::Acquire), slot) {
+        return;
+    }
+    let granted = bounded_wait(|| {
+        queue.claim_wake(slot, DIRECTED_WAKE) || queue.skipped_wake(slot, DIRECTED_WAKE)
+    });
+    if !granted || queue.skipped_wake(slot, DIRECTED_WAKE) {
+        return;
+    }
+    if !parked()
+        || !local_apic_timer::run(slot, lapic, root, top, bytes, Pulse::Wake)
+        || !parked()
+        || !queue.finish_wake(slot, DIRECTED_WAKE)
     {
         super::halt();
     }

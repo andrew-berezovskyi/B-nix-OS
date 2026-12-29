@@ -1,37 +1,41 @@
-//! One immutable pair of supervisor one-shots per registered local owner.
+//! Two supervisor one-shots, then one conditional directed wake on its exact owner.
 //! Each transition sets a distinct bit. A later arm cannot erase an earlier
 //! receipt even when the BSP samples the slot during the second window.
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU16, Ordering};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Pulse {
     Boot,
     Rearm,
+    Wake,
 }
 
-const FIRST_ARM: u8 = 1;
-const NEXT_ARM: u8 = 8;
-const NEXT_ARMED: u8 = NEXT_ARM | (NEXT_ARM - 1);
-const CLOSED: u8 = 128;
+const FIRST_ARM: u16 = 1;
+const NEXT_ARM: u16 = 8;
+const NEXT_ARMED: u16 = NEXT_ARM | (NEXT_ARM - 1);
+const WAKE_ARM: u16 = 64;
+const WAKE_ARMED: u16 = WAKE_ARM | (WAKE_ARM - 1);
+const CLOSED: u16 = 1 << 15;
 
 impl Pulse {
-    fn arm_bit(self) -> u8 {
+    fn arm_bit(self) -> u16 {
         match self {
             Self::Boot => FIRST_ARM,
             Self::Rearm => NEXT_ARM,
+            Self::Wake => WAKE_ARM,
         }
     }
 }
 
-pub(crate) struct Receipt(AtomicU8);
+pub(crate) struct Receipt(AtomicU16);
 
 impl Receipt {
     pub(crate) const fn new() -> Self {
-        Self(AtomicU8::new(0))
+        Self(AtomicU16::new(0))
     }
 
-    fn record(&self, bit: u8) -> bool {
+    fn record(&self, bit: u16) -> bool {
         // All lower bits, and no other bits, must have been published.
         self.0
             .compare_exchange(
@@ -51,6 +55,7 @@ impl Receipt {
         match self.0.load(Ordering::Acquire) {
             FIRST_ARM => Some(Pulse::Boot),
             NEXT_ARMED => Some(Pulse::Rearm),
+            WAKE_ARMED => Some(Pulse::Wake),
             _ => None,
         }
     }
@@ -82,7 +87,7 @@ impl Receipt {
 #[cfg(test)]
 mod tests {
     use super::{
-        Pulse::{Boot, Rearm},
+        Pulse::{Boot, Rearm, Wake},
         Receipt,
     };
 
@@ -143,5 +148,33 @@ mod tests {
         assert!(!r.record_delivery(Rearm));
         assert!(!r.record_eoi(Rearm));
         assert!(!r.arm(Boot));
+    }
+
+    #[test]
+    fn third_vector_needs_both_prior_eois_and_cannot_reuse_either_timer() {
+        let r = Receipt::new();
+        for prior in [Boot, Rearm] {
+            assert!(!r.arm(Wake));
+            assert!(r.arm(prior));
+            assert!(!r.record_delivery(Wake));
+            assert!(r.record_delivery(prior));
+            assert!(!r.arm(Wake));
+            assert!(r.record_eoi(prior));
+        }
+        assert_eq!(r.counts(Wake), (0, 0));
+        assert!(r.arm(Wake));
+        assert_eq!(r.armed(), Some(Wake));
+        assert!(!r.record_delivery(Rearm));
+        assert!(!r.record_eoi(Wake));
+        assert!(r.record_delivery(Wake));
+        assert!(!r.record_eoi(Rearm));
+        assert!(r.record_eoi(Wake));
+        assert_eq!(r.armed(), None);
+        for phase in [Boot, Rearm, Wake] {
+            assert_eq!(r.counts(phase), (1, 1));
+            assert!(!r.arm(phase));
+            assert!(!r.record_delivery(phase));
+            assert!(!r.record_eoi(phase));
+        }
     }
 }

@@ -173,6 +173,82 @@ impl Queue {
     pub(super) fn acknowledged(&self, owner: usize, generation: u64) -> bool {
         self.matches(owner, generation, Self::PARK_ACK)
     }
+
+    // A post-park wake has one target, one sender and one command. These
+    // phases cannot be acquired by ordinary queue publication or retirement.
+    const WAKE_READY: u64 = 11;
+    const WAKE_CLAIMED: u64 = 12;
+    const WAKE_LISTENING: u64 = 13;
+    const WAKE_ISSUED: u64 = 14;
+    const WAKE_DONE: u64 = 15;
+    const WAKE_SKIPPED: u64 = 16;
+    const WAKE_SENDING: u64 = 17;
+
+    fn after_ack(&self, owner: usize, generation: u64, phase: u64) -> bool {
+        let Some(previous) = generation
+            .checked_sub(1)
+            .and_then(|prior| Self::state(owner, prior, Self::PARK_ACK))
+        else {
+            return false;
+        };
+        let Some(next) = Self::state(owner, generation, phase) else {
+            return false;
+        };
+        self.0
+            .compare_exchange(previous, next, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    pub(super) fn offer_wake(&self, owner: usize, generation: u64) -> bool {
+        self.after_ack(owner, generation, Self::WAKE_READY)
+    }
+
+    pub(super) fn skip_wake(&self, owner: usize, generation: u64) -> bool {
+        self.after_ack(owner, generation, Self::WAKE_SKIPPED)
+    }
+
+    pub(super) fn skipped_wake(&self, owner: usize, generation: u64) -> bool {
+        self.matches(owner, generation, Self::WAKE_SKIPPED)
+    }
+
+    pub(super) fn claim_wake(&self, owner: usize, generation: u64) -> bool {
+        self.change(owner, generation, Self::WAKE_READY, Self::WAKE_CLAIMED)
+    }
+
+    pub(super) fn listen(&self, owner: usize, generation: u64) -> bool {
+        self.change(owner, generation, Self::WAKE_CLAIMED, Self::WAKE_LISTENING)
+    }
+
+    pub(super) fn listening(&self, owner: usize, generation: u64) -> bool {
+        self.matches(owner, generation, Self::WAKE_LISTENING)
+    }
+
+    pub(super) fn begin_send(&self, owner: usize, generation: u64) -> bool {
+        self.change(owner, generation, Self::WAKE_LISTENING, Self::WAKE_SENDING)
+    }
+
+    pub(super) fn issued(&self, owner: usize, generation: u64) -> bool {
+        self.change(owner, generation, Self::WAKE_SENDING, Self::WAKE_ISSUED)
+    }
+
+    pub(super) fn sent(&self, owner: usize, generation: u64) -> bool {
+        self.matches(owner, generation, Self::WAKE_ISSUED)
+    }
+
+    pub(super) fn wake_owner(&self, owner: usize, generation: u64) -> bool {
+        self.matches(owner, generation, Self::WAKE_CLAIMED)
+            || self.listening(owner, generation)
+            || self.matches(owner, generation, Self::WAKE_SENDING)
+            || self.sent(owner, generation)
+    }
+
+    pub(super) fn finish_wake(&self, owner: usize, generation: u64) -> bool {
+        self.change(owner, generation, Self::WAKE_ISSUED, Self::WAKE_DONE)
+    }
+
+    pub(super) fn wake_done(&self, owner: usize, generation: u64) -> bool {
+        self.matches(owner, generation, Self::WAKE_DONE)
+    }
 }
 
 #[cfg(test)]
@@ -375,5 +451,71 @@ mod tests {
             assert!(queues[slot].acknowledged(slot, 4));
             assert!(!queues[1].acknowledged(slot, 4));
         }
+    }
+
+    #[test]
+    fn a_post_acknowledgment_wake_needs_an_exact_armed_receiver_before_send() {
+        let q = Queue::new();
+        for generation in [1, 2] {
+            assert!(q.publish(1, generation));
+            assert!(q.claim(1, generation));
+            assert!(q.retire(1, generation));
+        }
+        assert!(q.offer_pair(1, 3));
+        assert!(q.claim_pair(1, 3));
+        assert!(q.resolve_pair(1, 3, true));
+        assert!(q.claim_parked(1, 4));
+        assert!(!q.offer_wake(1, 5));
+        assert!(q.acknowledge_parked(1, 4));
+        assert!(!q.offer_wake(2, 5));
+        assert!(!q.offer_wake(1, 4));
+        assert!(!q.offer_wake(1, 6));
+        assert!(!q.offer_wake(1, 0));
+        assert!(!q.offer_wake(1, u64::MAX));
+        assert!(q.offer_wake(1, 5));
+        assert!(!q.claim(1, 5));
+        assert!(!q.claim_wake(2, 5));
+        assert!(!q.claim_wake(1, 4));
+        assert!(!q.issued(1, 5));
+        assert!(!q.wake_owner(1, 5));
+        assert!(q.claim_wake(1, 5));
+        assert!(!q.claim_wake(1, 5));
+        assert!(q.wake_owner(1, 5));
+        assert!(!q.issued(1, 5));
+        assert!(q.listen(1, 5));
+        assert!(q.listening(1, 5));
+        assert!(!q.begin_send(2, 5));
+        assert!(!q.issued(1, 5));
+        assert!(q.begin_send(1, 5));
+        assert!(!q.begin_send(1, 5));
+        assert!(!q.issued(2, 5));
+        assert!(!q.finish_wake(1, 5));
+        assert!(!q.retire(1, 5));
+        assert!(q.issued(1, 5));
+        assert!(q.sent(1, 5));
+        assert!(!q.issued(1, 5));
+        assert!(!q.finish_wake(2, 5));
+        assert!(!q.finish_wake(1, 4));
+        assert!(q.finish_wake(1, 5));
+        assert!(q.wake_done(1, 5));
+        assert!(!q.wake_owner(1, 5));
+        assert!(!q.finish_wake(1, 5));
+        assert!(!q.offer_wake(1, 5));
+        assert!(!q.publish(1, 6));
+    }
+
+    #[test]
+    fn a_skipped_peer_cannot_be_claimed_or_counted_as_awake() {
+        let q = Queue::new();
+        assert!(q.offer_pair(2, 1));
+        assert!(q.claim_pair(2, 1));
+        assert!(q.resolve_pair(2, 1, true));
+        assert!(q.claim_parked(2, 2));
+        assert!(q.acknowledge_parked(2, 2));
+        assert!(q.skip_wake(2, 3));
+        assert!(q.skipped_wake(2, 3));
+        assert!(!q.offer_wake(2, 3));
+        assert!(!q.claim_wake(2, 3));
+        assert!(!q.wake_done(2, 3));
     }
 }
