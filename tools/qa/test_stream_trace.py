@@ -164,6 +164,110 @@ class NativeMulti(unittest.TestCase):
             evidence.media(io.BytesIO(image[:-1]), "native-multi")
 
 
+class NativeRestart(unittest.TestCase):
+    ERROR = ("BNIX_STORAGE_NATIVE_FLUSH_FAILURE phase=root completed_writes=3 "
+             "completed_flushes=0 completed_commits=0 error=Timeout\n")
+    TIMING = CLOCK.replace("144", "3")
+    PREFIX = request(88) + request(89) + request(90) + request()
+
+    def test_two_local_barriers_in_every_fresh_boot(self):
+        start = 0
+        for step, end in enumerate(NativeMulti.CUTS[1::2], 1):
+            row = NativeMulti.WRITES[start:end]
+            start = end
+            prefix = "".join(request(lba) for lba in row[:-1]) + request()
+            for ordinal, phase in enumerate(("root", "checkpoint"), 1):
+                writes = len(row) - 2 + ordinal
+                serial = (f"BNIX_STORAGE_NATIVE_FLUSH_FAILURE phase={phase} completed_writes={writes} "
+                          f"completed_flushes={ordinal - 1} completed_commits=0 error=Timeout\n")
+                boot = evidence.guest(serial, "", "commit", "native-restart", step)
+                with self.subTest(step=step, phase=phase):
+                    self.assertEqual(boot["native_barrier"]["attempted_generation"], 12 + step)
+                    self.assertEqual(boot["native_barrier"]["ordinal"], ordinal)
+                    trace = evidence.trace_requests(io.BytesIO(prefix.encode()), "commit", boot,
+                                                    "native-restart", step)
+                    self.assertEqual(trace["native_candidate"]["after_writes"], writes)
+                    self.assertEqual(trace["native_candidate"]["used_before"], writes + ordinal - 1)
+                    if ordinal == 2:
+                        self.assertEqual(trace["shape"], "two-status-only-publications")
+                prefix += request(row[-1]) + request()
+
+    def test_seventh_requires_local_counters_and_sector_order(self):
+        for error in (self.ERROR.replace("commits=0", "commits=6"),
+                      self.ERROR.replace("flushes=0", "flushes=12"),
+                      self.ERROR.replace("writes=3", "writes=32"), self.ERROR.replace("root", "checkpoint")):
+            boot = evidence.guest(error, "", "commit", "native-restart", 7)
+            self.assertEqual(boot["classification"], "inconsistent-guest-evidence")
+            self.assertNotIn("native_barrier", boot)
+        boot = evidence.guest(self.TIMING + self.ERROR, "", "commit", "native-restart", 7)
+        self.assertEqual(boot["classification"], "guest-barrier-deadline")
+        self.assertEqual(boot["native_barrier"]["operation"], "unlink-trash")
+        for text in (self.PREFIX.replace("sector 88 ", "sector 89 "),
+                     self.PREFIX + request(64), NativeMulti().prefix(32)):
+            report = evidence.trace_requests(io.BytesIO(text.encode()), "commit", boot, "native-restart", 7)
+            self.assertIsNone(report["native_candidate"])
+            self.assertEqual(report["shape"], "inconsistent")
+
+    def test_step_phase_and_fixture_are_not_inferred_from_timeouts(self):
+        for args in (["--fixture", "native-restart"], ["--step", "7"],
+                     ["--fixture", "native-multi", "--step", "7"],
+                     ["--fixture", "native-restart", "--step", "0"],
+                     ["--fixture", "native-restart", "--step", "9"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                evidence.main(["--serial", "unused", *args])
+        with tempfile.TemporaryDirectory() as folder:
+            serial = Path(folder) / "serial"
+            serial.write_text(self.TIMING + self.ERROR)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(evidence.main(["--fixture", "native-restart", "--step", "7",
+                                                "--serial", str(serial)]), 0)
+            item = json.loads(out.getvalue())
+            self.assertEqual(item["step"], 7)
+            self.assertIsNone(item["media"])
+            self.assertIsNone(item["trace"])
+            self.assertTrue(item["diagnostic_only"])
+        for job in ("native-restart-7-reopen-max", "native-restart-8-commit-qemu64", "native-multi-max"):
+            with self.assertRaises(ValueError):
+                evidence.guest(self.ERROR, "FAIL " + job, "commit", "native-restart", 7)
+        commit = ("BNIX_STORAGE_NATIVE_SERVICE outcome=ready initial_generation=18 generation=19 "
+                  "commits=1 writes=4 flushes=2")
+        with self.assertRaises(ValueError):
+            evidence.guest(commit.replace("commits=1", "commits=7"), "", "commit", "native-restart", 7)
+        marker = "BNIX_STORAGE_SERVICE outcome=native-reopened bdf=01:00.0 generation=19 slot=0"
+        with self.assertRaises(ValueError):
+            evidence.guest(marker, "", "reopen", "native-restart", 6)
+        boot = evidence.guest(marker, "", "reopen", "native-restart", 7)
+        self.assertEqual(boot["classification"], "guest-marker-observed")
+        for text in (request(88), request()):
+            trace = evidence.trace_requests(io.BytesIO(text.encode()), "reopen", boot, "native-restart", 7)
+            self.assertEqual(trace["shape"], "inconsistent")
+
+    def test_stage_is_not_a_whole_published_generation(self):
+        image = bytearray(evidence.UNLINK_SIZE)
+        for slot in (64, 65):
+            base = slot * 512
+            image[base:base + 8] = b"BNIXROOT"
+            image[base + 40:base + 56] = bytes.fromhex("03003ab4696e00408000000000000001")
+
+        def inspect(step):
+            return evidence.media(io.BytesIO(image), "native-restart", step)
+
+        sha = hashlib.sha256(image).hexdigest()
+        with patch.object(evidence, "STAGED_SEVENTH", sha):
+            self.assertIsNone(inspect(7)["whole_fixture_generation"])
+            self.assertEqual(inspect(7)["restart_bytes"], "step-7-staged-with-generation-18-slots")
+            with self.assertRaises(ValueError):
+                inspect(6)
+            image[-1] ^= 1
+            self.assertEqual(inspect(7)["restart_bytes"], "unknown")
+        with patch.object(evidence, "NATIVE_DIGESTS", (".",) * 7 + (hashlib.sha256(image).hexdigest(),)):
+            self.assertEqual(inspect(7)["restart_bytes"], "exact-published")
+            self.assertEqual(inspect(8)["restart_bytes"], "exact-prior")
+            with self.assertRaises(ValueError):
+                inspect(5)
+
+
 class UnlinkDirectory(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
