@@ -2,7 +2,7 @@
 
 ## Current baseline
 
-Start with the [December 29 integration record](checkpoints/2026-12-29.md). The restored 1580ca0 host regression passed. The final FLUSH error harness is merged on the M4 branch. Check the latest exact CI before relying on the added native gate. Main remains owner-gated.
+Start with the [December 29 integration record](checkpoints/2026-12-29.md). The restored 1580ca0 host regression passed and 6e0ce54 passed 7/7 including final FLUSH EIO and reopen. Compare the integration tip with a044816 on the combined verification branch before applying later candidates. Main remains owner-gated.
 
 ## Previous handoffs
 
