@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Offline BNIX streaming or unlink evidence. Exit 0 means analysis completed only.
 
-Supply the retained phase-specific serial and optionally its result, QEMU log
+Use --unlink-dir for one retained namespace unlink pair, or supply the
+phase-specific serial and optionally its result, QEMU log
 and disposable write-probe.raw. Use --phase reopen for a fresh read-only boot.
 The plain text QEMU backend has no common clock with the guest. A status-only
 completion can be consistent with a block barrier, but virtqueue_flush itself
@@ -361,21 +362,90 @@ def media(file, fixture="streaming"):
             "metadata_nonzero": [any(block(DATA + i)) for i in range(SECTORS, SECTORS + 3)]}
 
 
+def read_log(path):
+    with regular(path, 1024 * 1024) as file:
+        return file.read().decode("utf-8", errors="replace").replace("\r", "")
+
+
+def unlink_report(directory):
+    """Summarize a single runner directory. Missing inputs stay explicit."""
+    phases = {}
+    report = {"fixture": "unlink", "diagnostic_only": True, "phases": phases,
+              "media": None, "media_phase": None, "media_status": "missing"}
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise ValueError("expected an unlink evidence directory")
+    paths = set(directory.iterdir())
+    for phase in ("commit", "reopen"):
+        prefix = f"virtio-unlink-{phase}."
+        errors = {}
+
+        def observe(suffix, load):
+            path = directory / (prefix + suffix)
+            if path not in paths:
+                errors[suffix] = "missing"
+                return None
+            try:
+                return load(path)
+            except (OSError, ValueError) as error:
+                errors[suffix] = str(error)
+                return None
+
+        serial = observe("serial.log", read_log)
+        result = observe("result.txt", read_log)
+        observation = guest(serial or "", result or "", phase, "unlink")
+
+        def inspect(path):
+            with regular(path, 512 * 1024 * 1024) as file:
+                return trace_requests(file, phase, observation, "unlink")
+
+        phases[phase] = {"guest": observation, "trace": observe("qemu.trace.log", inspect),
+                         "unavailable": errors}
+
+    # The runner retains one final file. Even an incomplete reopen precludes
+    # assigning that observation to the earlier writer. Never use timestamps.
+    disks = sorted(p for p in paths if p.match("disk-*"))
+    report["disk_directories"] = [p.name for p in disks]
+    if len(disks) > 1:
+        report["media_status"] = "ambiguous"
+    elif disks:
+        try:
+            if not stat.S_ISDIR(disks[0].lstat().st_mode):
+                raise ValueError("expected a regular fixture directory")
+            with regular(disks[0] / "write-probe.raw", UNLINK_SIZE) as file:
+                report["media"] = media(file, "unlink")
+            report["media_status"] = "observed"
+            for phase in ("reopen", "commit"):
+                if any(p.name.startswith(f"virtio-unlink-{phase}.") for p in paths):
+                    report["media_phase"] = phase
+                    break
+        except (OSError, ValueError) as error:
+            report["media_status"] = "unavailable"
+            report["media_error"] = str(error)
+    return report
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fixture", choices=("streaming", "unlink"), default="streaming")
-    parser.add_argument("--phase", choices=("commit", "reopen"), default="commit")
-    parser.add_argument("--serial", required=True, type=Path)
+    parser.add_argument("--fixture", choices=("streaming", "unlink"))
+    parser.add_argument("--phase", choices=("commit", "reopen"))
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--serial", type=Path)
+    source.add_argument("--unlink-dir", type=Path, help="inspect a retained virtio-unlink directory")
     for name in ("trace", "raw", "result"):
         parser.add_argument("--" + name, type=Path)
     args = parser.parse_args(argv)
     try:
-        def read(path):
-            with regular(path, 1024 * 1024) as file:
-                return file.read().decode("utf-8", errors="replace").replace("\r", "")
+        if args.unlink_dir is not None:
+            if args.raw or args.trace or args.result or args.fixture or args.phase:
+                parser.error("--unlink-dir selects both unlink phases and their own inputs")
+            print(json.dumps(unlink_report(args.unlink_dir), sort_keys=True))
+            return 0
 
-        evidence = {"phase": args.phase, "fixture": args.fixture, "guest": guest(read(args.serial),
-                    read(args.result) if args.result else "", args.phase, args.fixture),
+        args.phase = args.phase or "commit"
+        args.fixture = args.fixture or "streaming"
+        observation = guest(read_log(args.serial), read_log(args.result) if args.result else "",
+                            args.phase, args.fixture)
+        evidence = {"phase": args.phase, "fixture": args.fixture, "guest": observation,
                     "trace": None, "media": None, "diagnostic_only": True}
         if args.trace:
             with regular(args.trace, 512 * 1024 * 1024) as file:
