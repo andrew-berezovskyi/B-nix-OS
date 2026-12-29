@@ -79,6 +79,8 @@ pub(crate) enum CombinedPhase {
     Created,
     RetainedName,
     InitialName,
+    MaskedLeft,
+    MaskedRight,
     WrongTag,
 }
 
@@ -86,6 +88,8 @@ impl CombinedPhase {
     pub(crate) fn sha256(self) -> Option<&'static str> {
         Some(match self {
             Self::Initial => INITIAL_SHA256,
+            Self::MaskedLeft => "71b3acf96a1c9d24ee655f5969e9361324716a2de6bccdc4ab69a4621c359910",
+            Self::MaskedRight => "5f48b6e2adf2ec8d983b5b5587aab0b60bfe4d951e50d010abb33c5ac7cb17e1",
             Self::Patched => PATCHED_SHA256,
             Self::Created => CREATED_SHA256,
             Self::InitialName => "7f679b5021baff270eb21e9bae5bcc13cb3bcf1211dcf244d05dedead847dc5c",
@@ -108,6 +112,13 @@ impl CombinedPhase {
         }
         if matches!(self, Self::RetainedName | Self::InitialName) {
             alternate_retained_leaf(sector(&mut image, 54));
+        }
+        // Flip only a byte the prospective five-byte patch would hide.
+        // Source validation must precede projection onto either fragment.
+        match self {
+            Self::MaskedLeft => sector(&mut image, 102_767)[510] ^= 1,
+            Self::MaskedRight => sector(&mut image, 2_000)[2] ^= 1,
+            _ => {}
         }
         let mut reference = Vec::new();
         reference.try_reserve_exact(image.len())?;
