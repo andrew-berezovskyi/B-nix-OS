@@ -6,6 +6,8 @@
 #[path = "../../../../kernel/src/drivers/pci_storage_native/shape/layout.rs"]
 mod layout;
 #[cfg(test)]
+mod patch_plan;
+#[cfg(test)]
 #[path = "../../../../kernel/src/drivers/pci_storage_native/shape/wire.rs"]
 mod wire;
 
@@ -970,6 +972,73 @@ fn combined_scale_new_regular_fixture_guid_control_is_immutable() {
     fs::remove_dir(path.parent().unwrap()).unwrap();
     fs::remove_dir(directory).unwrap();
     assert_eq!(phase.sha256(), Some(digest.as_str()));
+}
+
+#[test]
+fn combined_scale_prospective_patch_requires_intact_pair_and_all_staged_bytes() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path =
+        std::env::temp_dir().join(format!("bnix-precommit-{}-{nonce}.raw", std::process::id()));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let mut image = initial_image(TAG);
+    let previous: [u8; WIDTH] = sector(&mut image, 0).try_into().unwrap();
+    expected_patch(&mut image);
+    let next: [u8; WIDTH] = sector(&mut image, 0).try_into().unwrap();
+    sector(&mut image, 0).copy_from_slice(&previous);
+    file.write_all(&image).unwrap();
+    file.sync_all().unwrap();
+    let check = |slot, candidate: &[u8; WIDTH]| {
+        wire::before_patch_commit(&mut open_media(&path, false), slot, candidate)
+    };
+    let rejected = Err("combined-wire");
+    assert_eq!(check(0, &next), Ok(()));
+    assert_eq!(check(1, &next), rejected);
+    assert_eq!(check(0, &previous), rejected);
+    let mut torn = next;
+    torn[60] ^= 1;
+    assert_eq!(check(0, &torn), rejected);
+    let mut overwrite = |lba, bytes: &[u8]| {
+        file.seek(SeekFrom::Start((FIRST + lba) * WIDTH as u64))
+            .unwrap();
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
+    };
+    for (lba, offset) in [
+        (0, 60),
+        (1, 60),
+        (2, 0),
+        (3, 0),
+        (54, 4),
+        (90, 30),
+        (1105, 0),
+        (1105, WIDTH - 1),
+        (1106, 0),
+        (1106, WIDTH - 1),
+        (1107, 32),
+        (1108, 31),
+        (1109, 30),
+    ] {
+        let page = sector(&mut image, lba);
+        page[offset] ^= 1;
+        overwrite(lba, page);
+        assert_eq!(check(0, &next), rejected, "block {lba} byte {offset}");
+        page[offset] ^= 1;
+        overwrite(lba, page);
+    }
+    assert_eq!(check(0, &next), Ok(()));
+    full_compare(&path, &image);
+    overwrite(0, &next);
+    assert_eq!(check(0, &next), rejected);
+    wire::inspect(&mut open_media(&path, false), 9).unwrap();
+    drop(file);
+    fs::remove_file(path).unwrap();
 }
 
 #[test]

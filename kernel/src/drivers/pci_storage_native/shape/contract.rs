@@ -3,7 +3,9 @@
 //! This predicate cannot select a guest profile, authorize a write, or check
 //! payload bytes. Complete media and logical byte checks remain separate.
 
+#[cfg(test)]
 extern crate alloc;
+#[cfg(test)]
 use self::alloc::vec::Vec;
 use super::*;
 use bnix_rootfs::volume_read::Limits;
@@ -33,11 +35,39 @@ pub(crate) fn extent(start: u64, end: u64) -> Extent {
     Extent { start, end }
 }
 
+/// Owned independent host observation. Unlike reusable scan banks, its
+/// claim list must have exactly the reported length.
+#[cfg(test)]
 pub(crate) struct Tree {
     pub(crate) point: Checkpoint,
     pub(crate) sector: [u8; WIDTH],
     pub(crate) summary: inventory::Summary,
     pub(crate) claims: Vec<Extent>,
+}
+
+/// Borrow only the used prefix of a completed scan. The retained and
+/// selected banks may be larger than their summaries, and stay with the owner.
+pub(crate) struct TreeView<'a> {
+    point: Checkpoint,
+    sector: &'a [u8; WIDTH],
+    summary: &'a inventory::Summary,
+    claims: &'a [Extent],
+}
+
+impl<'a> TreeView<'a> {
+    pub(crate) fn from_scan(
+        point: Checkpoint,
+        sector: &'a [u8],
+        summary: &'a inventory::Summary,
+        bank: &'a [Extent],
+    ) -> Result<Self, &'static str> {
+        Ok(Self {
+            point,
+            sector: sector.try_into().map_err(|_| "combined-scratch")?,
+            summary,
+            claims: bank.get(..summary.extent_count).ok_or("combined-scratch")?,
+        })
+    }
 }
 
 pub(crate) struct Scratch {
@@ -51,7 +81,7 @@ pub(crate) struct Scratch {
 // The two checkpoint sectors are implicit. Roots, including the separately
 // retained peer, are explicit one-block claims. Compare the exact used prefix
 // rather than total bytes: a moved unrelated inode can preserve every count.
-fn exact_claims(tree: &Tree, retained: u64) -> bool {
+fn exact_claims(tree: &TreeView<'_>, retained: u64) -> bool {
     let patched = tree.point.generation.get() >= 9;
     let created = tree.point.generation.get() == 10;
     let one = |lba| extent(lba, lba + 1);
@@ -89,6 +119,7 @@ fn exact_claims(tree: &Tree, retained: u64) -> bool {
         && observed.next().is_none()
 }
 
+#[cfg(test)]
 pub(crate) fn check_pair(
     observed: Geometry,
     slot: u8,
@@ -96,63 +127,100 @@ pub(crate) fn check_pair(
     retained: &Tree,
     scratch: &Scratch,
 ) -> Result<(), &'static str> {
-    const MISMATCH: &str = "combined-metadata";
-    let key = |tree: &Tree| (tree.point.generation.get(), tree.point.root_lba);
-    match (slot, key(selected), key(retained)) {
-        (1, (8, 3), (7, 2)) | (0, (9, 1109), (8, 3)) | (1, (10, 1114), (9, 1109)) => {}
+    fn view(tree: &Tree) -> Result<TreeView<'_>, &'static str> {
+        if tree.claims.len() != tree.summary.extent_count {
+            return Err("combined-metadata");
+        }
+        TreeView::from_scan(tree.point, &tree.sector, &tree.summary, &tree.claims)
+    }
+    check_views(observed, slot, &view(selected)?, &view(retained)?, scratch)
+}
+
+const MISMATCH: &str = "combined-metadata";
+
+fn expected_slot(selected: Checkpoint, retained: Checkpoint) -> Option<u8> {
+    let key = |point: Checkpoint| (point.generation.get(), point.root_lba);
+    match (key(selected), key(retained)) {
+        ((8, 3), (7, 2)) | ((10, 1114), (9, 1109)) => Some(1),
+        ((9, 1109), (8, 3)) => Some(0),
+        _ => None,
+    }
+}
+
+pub(crate) fn check_views(
+    observed: Geometry,
+    slot: u8,
+    selected: &TreeView<'_>,
+    retained: &TreeView<'_>,
+    scratch: &Scratch,
+) -> Result<(), &'static str> {
+    if expected_slot(selected.point, retained.point) != Some(slot) {
+        return Err(MISMATCH);
+    }
+    check_tree(observed, selected, retained.point, scratch)?;
+    check_tree(observed, retained, selected.point, scratch)
+}
+
+/// Check one completed inventory against its exact companion root. This
+/// cannot establish slot order or validate the companion's own inventory.
+pub(crate) fn check_tree(
+    observed: Geometry,
+    tree: &TreeView<'_>,
+    peer: Checkpoint,
+    scratch: &Scratch,
+) -> Result<(), &'static str> {
+    if expected_slot(tree.point, peer).is_none() && expected_slot(peer, tree.point).is_none() {
+        return Err(MISMATCH);
+    }
+    let pair = Pair::admit(observed, geometry(), guid(3), tree.point, peer)?;
+    let layout = pair.inspect(observed, tree.sector, OWNER, scratch.scan)?;
+    let generation = tree.point.generation.get();
+    let (files, claims, owned, leaves, index): (_, _, _, &[_], &[_]) = match generation {
+        7 | 8 => (1015, 1021, 66641, &[extent(4, 55)], &[extent(55, 90)]),
+        9 => (
+            1015,
+            1023,
+            66641,
+            &[extent(4, 55)],
+            &[extent(1108, 1109), extent(56, 90)],
+        ),
+        10 => (
+            1016,
+            1026,
+            66643,
+            &[extent(4, 54), extent(1110, 1111)],
+            &[extent(1108, 1109), extent(56, 89), extent(1111, 1113)],
+        ),
         _ => return Err(MISMATCH),
+    };
+    if !layout.root.directory_extents().eq(leaves.iter().copied())
+        || !layout.root.index_extents().eq(index.iter().copied())
+        || layout.leaves > scratch.path.directory_blocks.get()
+        || layout.index > scratch.path.index_blocks.get()
+        || *tree.summary
+            != (inventory::Summary {
+                directories: 1,
+                files,
+                file_bytes: 32 * 1024 * 1024,
+                owned_blocks: owned,
+                extent_count: claims,
+            })
+        || tree.claims.len() != claims
+        || !exact_claims(tree, peer.root_lba)
+    {
+        return Err(MISMATCH);
     }
-    for (tree, peer) in [(selected, retained), (retained, selected)] {
-        let pair = Pair::admit(observed, geometry(), guid(3), tree.point, peer.point)?;
-        let layout = pair.inspect(observed, &tree.sector, OWNER, scratch.scan)?;
-        let generation = tree.point.generation.get();
-        let (files, claims, owned, leaves, index): (_, _, _, &[_], &[_]) = match generation {
-            7 | 8 => (1015, 1021, 66641, &[extent(4, 55)], &[extent(55, 90)]),
-            9 => (
-                1015,
-                1023,
-                66641,
-                &[extent(4, 55)],
-                &[extent(1108, 1109), extent(56, 90)],
-            ),
-            10 => (
-                1016,
-                1026,
-                66643,
-                &[extent(4, 54), extent(1110, 1111)],
-                &[extent(1108, 1109), extent(56, 89), extent(1111, 1113)],
-            ),
-            _ => return Err(MISMATCH),
-        };
-        if !layout.root.directory_extents().eq(leaves.iter().copied())
-            || !layout.root.index_extents().eq(index.iter().copied())
-            || layout.leaves > scratch.path.directory_blocks.get()
-            || layout.index > scratch.path.index_blocks.get()
-            || tree.summary
-                != (inventory::Summary {
-                    directories: 1,
-                    files,
-                    file_bytes: 32 * 1024 * 1024,
-                    owned_blocks: owned,
-                    extent_count: claims,
-                })
-            || tree.claims.len() != claims
-            || !exact_claims(tree, peer.point.root_lba)
-        {
-            return Err(MISMATCH);
-        }
-        // The normal shallow verifier must keep refusing every combined root.
-        if layout.single_pages().is_ok() {
-            return Err(MISMATCH);
-        }
-        let demand = layout.demand(&tree.summary)?;
-        demand.require_capacity(
-            scratch.planner.nodes,
-            scratch.planner.jobs,
-            scratch.planner.claims.min(scratch.previous_claims),
-            scratch.lookup,
-        )?;
+    // The normal shallow verifier must keep refusing every combined root.
+    if layout.single_pages().is_ok() {
+        return Err(MISMATCH);
     }
+    let demand = layout.demand(tree.summary)?;
+    demand.require_capacity(
+        scratch.planner.nodes,
+        scratch.planner.jobs,
+        scratch.planner.claims.min(scratch.previous_claims),
+        scratch.lookup,
+    )?;
     Ok(())
 }
 
