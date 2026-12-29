@@ -138,7 +138,7 @@ pub(crate) fn check_pair(
 
 const MISMATCH: &str = "combined-metadata";
 
-fn expected_slot(selected: Checkpoint, retained: Checkpoint) -> Option<u8> {
+pub(crate) fn expected_slot(selected: Checkpoint, retained: Checkpoint) -> Option<u8> {
     let key = |point: Checkpoint| (point.generation.get(), point.root_lba);
     match (key(selected), key(retained)) {
         ((8, 3), (7, 2)) | ((10, 1114), (9, 1109)) => Some(1),
