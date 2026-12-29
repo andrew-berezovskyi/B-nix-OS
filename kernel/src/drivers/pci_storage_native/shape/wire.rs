@@ -143,6 +143,58 @@ fn root_sector(lba: u64, output: &mut [u8]) -> Result<(), &'static str> {
     volume::encode(geometry(), lba, OWNER, leaves, index, output).map_err(|_| BAD)
 }
 
+fn patch_pages(
+    device: &mut impl BlockDevice,
+    sector: &mut [u8; WIDTH],
+) -> Result<(), &'static str> {
+    metadata(1107, sector)?;
+    verify(device, 1107, sector)?;
+    index_page(1108, 0, 29, sector)?;
+    verify(device, 1108, sector)
+}
+
+// Host admission gate until the combined write service owns the volume.
+// Only the proposed checkpoint is supplied by the planner. Both existing
+// slots and all five staged pages must still be read from the device.
+#[cfg(test)]
+pub(crate) fn before_patch_commit(
+    device: &mut impl BlockDevice,
+    slot: u64,
+    proposed: &[u8; WIDTH],
+) -> Result<(), &'static str> {
+    if slot != 0 {
+        return Err(BAD);
+    }
+    inspect(device, 8)?;
+    let mut sector = [0; WIDTH];
+    root_sector(1109, &mut sector)?;
+    verify(device, 1109, &sector)?;
+    Checkpoint {
+        volume: VOLUME,
+        generation: identity(9),
+        root_lba: 1109,
+        root_checksum: root_checksum(&sector),
+    }
+    .encode(geometry(), &mut sector)
+    .map_err(|_| BAD)?;
+    if proposed != &sector {
+        return Err(BAD);
+    }
+    patch_pages(device, &mut sector)?;
+    const HALF: usize = 16 * 1024 * 1024;
+    for (block, start) in [(1105, HALF - WIDTH), (1106, HALF)] {
+        for (offset, byte) in sector.iter_mut().enumerate() {
+            let pos = start + offset;
+            *byte = match pos.checked_sub(HALF - 2) {
+                Some(i @ 0..=4) => b"RANGE"[i],
+                _ => (pos * 31 + pos / 257 * 17 + pos / 1_048_576 * 113) as u8,
+            };
+        }
+        verify(device, block, &sector)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn inspect(device: &mut impl BlockDevice, generation: u64) -> Result<(), &'static str> {
     let (even, odd) = match generation {
         8 => ((7, 2), (8, 3)),
@@ -179,10 +231,7 @@ pub(crate) fn inspect(device: &mut impl BlockDevice, generation: u64) -> Result<
         verify(device, lba, &sector)?;
     }
     if generation >= 9 {
-        metadata(1107, &mut sector)?;
-        verify(device, 1107, &sector)?;
-        index_page(1108, 0, 29, &mut sector)?;
-        verify(device, 1108, &sector)?;
+        patch_pages(device, &mut sector)?;
     }
     if generation == 10 {
         directory_page(1000, 16, &mut sector)?;
