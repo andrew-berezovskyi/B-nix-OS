@@ -2,6 +2,9 @@
 
 use super::{Disposition, Event, Pid, Processes, Run, Wake};
 #[cfg(not(feature = "vm-test"))]
+const TRACE_WAKE: bool =
+    matches!(option_env!("BNIX_NATIVE_IPC_WAKE_TRACE"), Some(v) if matches!(v.as_bytes(), [b'1']));
+#[cfg(not(feature = "vm-test"))]
 use crate::memory::paging::space::RootIdentity;
 #[cfg(not(feature = "vm-test"))]
 use crate::process::scheduler::ownership::ReturnGrant;
@@ -166,6 +169,13 @@ impl<const N: usize> Processes<'_, N> {
                 assert!(mailbox.waiting.is_none());
                 let grant = self.park(run);
                 self.mailbox.as_mut().unwrap().waiting = Some((grant, target));
+                #[cfg(not(feature = "vm-test"))]
+                if TRACE_WAKE {
+                    crate::arch::serial::line(format_args!(
+                        "BNIX_IPC_WAKE parked={}",
+                        receiver.get()
+                    ));
+                }
                 Ok(Event::IpcParked(receiver))
             }
             Err(error) => self.reply_single(run, error),
@@ -208,6 +218,12 @@ impl<const N: usize> Processes<'_, N> {
         self.owners
             .commit_return(super::BSP_QUEUE, claim, false)
             .expect("reserved native IPC publication");
+        if TRACE_WAKE && peer_replied {
+            crate::arch::serial::line(format_args!(
+                "BNIX_IPC_WAKE committed_sender={} bytes={result}",
+                id.get()
+            ));
+        }
         Event::IpcResolved(id, result)
     }
 

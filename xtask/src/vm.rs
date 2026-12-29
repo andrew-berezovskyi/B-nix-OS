@@ -84,6 +84,7 @@ pub enum Profile {
     NativeSleep,
     NativeSleepCancel,
     NativeYield,
+    NativeIpcWake,
     Lifecycle {
         hardened: bool,
         syscall: bool,
@@ -285,6 +286,7 @@ impl Profile {
             Self::NativeSleep => "native-sleep",
             Self::NativeSleepCancel => "native-sleep-cancel",
             Self::NativeYield => "native-yield",
+            Self::NativeIpcWake => "native-ipc-wake",
             Self::Lifecycle { syscall: false, .. } => "lifecycle",
             Self::Lifecycle { syscall: true, .. } => "wait",
             Self::ConsoleRead { .. } => "console-read",
@@ -374,6 +376,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
         .env_remove("BNIX_NATIVE_SLEEP_TRACE")
         .env_remove("BNIX_NATIVE_SLEEP_CANCEL_TRACE")
         .env_remove("BNIX_NATIVE_YIELD_TRACE")
+        .env_remove("BNIX_NATIVE_IPC_WAKE_TRACE")
         .env_remove("BNIX_LIFECYCLE_TEST")
         .env_remove("BNIX_WAIT_TEST")
         .env_remove("BNIX_CONSOLE_READ_TEST")
@@ -433,6 +436,7 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             | Profile::NativeSleep
             | Profile::NativeSleepCancel
             | Profile::NativeYield
+            | Profile::NativeIpcWake
             | Profile::StorageService
             | Profile::StorageInventoryService
             | Profile::StorageWriteService
@@ -463,6 +467,10 @@ pub fn build(profile: Profile) -> Result<PathBuf> {
             | Profile::StorageNativeNestedDirectoryReopenService
     ) {
         cargo.args(["--features", "bnix-kernel/vm-test"]);
+    } else if matches!(profile, Profile::NativeIpcWake) {
+        cargo
+            .args(["--features", "bnix-init/ipc-wake-probe"])
+            .env("BNIX_NATIVE_IPC_WAKE_TRACE", "1");
     } else if matches!(profile, Profile::NativeYield) {
         cargo
             .args(["--features", "bnix-init/yield-probe,bnix-shell/yield-probe"])
