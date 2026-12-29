@@ -29,8 +29,9 @@ pub(crate) struct NestedEdit<'a> {
 /// For rename, relocating the child's descriptor requires replacing only
 /// its index page, even if the source file's index record is on another
 /// page. Ancestor directory leaves remain unchanged because references use
-/// stable inode IDs. Other namespace edits remain limited to one-page
-/// roots and indexes. Each replacement block is outside both complete trees.
+/// stable inode IDs. Other nested edits still require a single index page.
+/// Root directory leaves are unchanged regardless of their extent count.
+/// Each replacement block is outside both complete trees.
 pub(crate) fn edit_child<D: WritableBlockDevice>(
     device: &mut D,
     request: NestedEdit<'_>,
@@ -88,10 +89,6 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
         NestedChange::Rename { inode, .. } => Some(inode),
         _ => None,
     };
-    if rename_inode.is_none() && (root_leaf.is_none() || legacy_index.is_none()) {
-        return Err(Error::Layout);
-    }
-
     let parent = request.parent.metadata();
     let (index_lba, source_record) = if let Some(index_lba) = legacy_index {
         read(device, index_lba, index_sector)?;
@@ -109,6 +106,8 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
             }),
         )
     } else {
+        // Only rename preserves the global record count and can relocate
+        // just the parent's page without inserting or removing a record.
         let source = rename_inode.ok_or(Error::Layout)?;
         let (parent_page, source_record) = locate_rename_index(
             device,

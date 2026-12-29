@@ -2908,6 +2908,124 @@ fn multipage_nested_disk() -> Disk {
     disk
 }
 
+fn split_root_single_index() -> Disk {
+    let mut disk = multipage_nested_disk();
+    let geometry = disk.geometry();
+    // Keep both non-contiguous directory leaves. Sector 5 still contains
+    // the original complete index from nested_write_disk.
+    for (slot, lba) in [(0, 2), (1, 3)] {
+        let root = volume::Root::parse(geometry, lba, &disk.sectors[lba as usize])
+            .unwrap()
+            .directory;
+        volume::encode(
+            geometry,
+            lba,
+            root,
+            &[extent(4, 5), extent(18, 19)],
+            &[extent(5, 6)],
+            &mut disk.sectors[lba as usize],
+        )
+        .unwrap();
+        Checkpoint {
+            volume: VOLUME,
+            generation: id(7 + slot as u64),
+            root_lba: lba,
+            root_checksum: root_checksum(&disk.sectors[lba as usize]),
+        }
+        .encode(geometry, &mut disk.sectors[slot])
+        .unwrap();
+    }
+    disk
+}
+
+#[test]
+fn split_root_nested_create_and_remove_preserve_both_leaf_pages_across_reopen() {
+    let mut disk = split_root_single_index();
+    let original = disk.sectors;
+    let geometry = disk.geometry();
+    for generation in [9, 10] {
+        let mut owner = mount(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        if generation == 9 {
+            create_nested(&mut owner, id(1), "docs/notes", "fresh", 0o640, &[]).unwrap();
+        } else {
+            remove_nested(&mut owner, id(1), "docs/notes", "fresh", &[]).unwrap();
+        }
+        let point = owner.checkpoint();
+        assert_eq!(point.generation, id(generation));
+        let root = volume::Root::parse(
+            geometry,
+            point.root_lba,
+            &owner.device.sectors[point.root_lba as usize],
+        )
+        .unwrap();
+        assert!(root.directory_extents().eq([extent(4, 5), extent(18, 19)]));
+        for lba in [4, 18, 13, 14] {
+            assert_eq!(owner.device.sectors[lba], original[lba]);
+        }
+        let mut reopened = mount(&mut disk);
+        assert_eq!(reopened.checkpoint(), point);
+        reopened.register(id(1), OWNER).unwrap();
+        let result = reopened.open_path(
+            id(1),
+            "docs/notes/fresh",
+            Access::ReadOnly,
+            nested_tree_lookup(&mut Lookup::new()),
+        );
+        if generation == 9 {
+            result.unwrap();
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::Lookup(volume_read::Error::Missing))
+            ));
+        }
+        reopened
+            .open_path(
+                id(1),
+                "sibling",
+                Access::ReadOnly,
+                nested_tree_lookup(&mut Lookup::new()),
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn split_root_nested_directory_edits_preserve_peers_and_refuse_unconfirmed_roots() {
+    for fail in [true, false] {
+        let mut disk = split_root_single_index();
+        let original = disk.sectors;
+        disk.fail_flush = fail;
+        let mut owner = mount(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        let mkdir = edit_nested_directory(&mut owner, id(1), "docs/notes", "new", Some(0o700), &[]);
+        if fail {
+            assert!(matches!(
+                mkdir,
+                Err(Error::Namespace(namespace_edit::Error::Publish(
+                    crate::commit::Error::Device {
+                        phase: crate::commit::Phase::RootFlush,
+                        error: "flush refused",
+                    }
+                )))
+            ));
+            assert!(owner.requires_recovery());
+            assert_eq!(&owner.device.sectors[..4], &original[..4]);
+            assert_eq!(mount(&mut disk).checkpoint().generation, id(8));
+        } else {
+            mkdir.unwrap();
+            let mut reopened = mount(&mut disk);
+            reopened.register(id(1), OWNER).unwrap();
+            edit_nested_directory(&mut reopened, id(1), "docs/notes", "new", None, &[]).unwrap();
+            assert_eq!(mount(&mut disk).checkpoint().generation, id(10));
+        }
+        for lba in [4, 18, 13, 14] {
+            assert_eq!(disk.sectors[lba], original[lba]);
+        }
+    }
+}
+
 fn multipage_lookup(lookup: &mut Lookup) -> LookupScratch<'_> {
     let mut scratch = lookup.scratch();
     scratch.limits.directory_blocks = NonZeroU32::new(4).unwrap();
