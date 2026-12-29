@@ -34,6 +34,10 @@ pub(crate) enum Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Admission {
     Eligible,
+    #[cfg(any(not(feature = "vm-test"), test))]
+    ParkedKernel,
+    #[cfg(any(not(feature = "vm-test"), test))]
+    Absent,
     #[cfg(test)]
     Draining,
     #[cfg(test)]
@@ -187,6 +191,25 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
             admission: [Admission::Eligible; C],
             generation: 0,
         })
+    }
+
+    /// Install the bootstrap policy before any task exists. The canonical
+    /// table distinguishes parked kernel participants from nonexistent lanes.
+    /// Neither class may admit, dispatch or receive a native task.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn for_boot(secondary: [Option<usize>; C]) -> Result<Self, Error> {
+        let mut table = Self::new()?;
+        if secondary[0].is_some() {
+            return Err(Error::InvalidCpu);
+        }
+        for (cpu, physical) in secondary.into_iter().enumerate().skip(1) {
+            table.admission[cpu] = if physical.is_some() {
+                Admission::ParkedKernel
+            } else {
+                Admission::Absent
+            };
+        }
+        Ok(table)
     }
 
     pub(crate) fn register(&mut self, id: ThreadId, affinity: u64, cpu: Cpu) -> Result<(), Error> {
@@ -372,6 +395,10 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
     /// or its sequence; no second context can become Running on that CPU.
     pub(crate) fn dispatch(&mut self, cpu: Cpu) -> Result<Option<Run>, Error> {
         self.require_cpu(cpu)?;
+        #[cfg(any(not(feature = "vm-test"), test))]
+        if self.admission[cpu] == Admission::ParkedKernel {
+            return Err(Error::CpuUnavailable);
+        }
         if self.has_active(cpu) {
             return Err(Error::ActiveGrant);
         }
@@ -907,11 +934,14 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
     }
 
     fn require_cpu(&self, cpu: Cpu) -> Result<(), Error> {
-        if cpu < C {
-            Ok(())
-        } else {
-            Err(Error::InvalidCpu)
+        if cpu >= C {
+            return Err(Error::InvalidCpu);
         }
+        #[cfg(any(not(feature = "vm-test"), test))]
+        if self.admission[cpu] == Admission::Absent {
+            return Err(Error::InvalidCpu);
+        }
+        Ok(())
     }
 
     fn require_eligible(&self, cpu: Cpu) -> Result<(), Error> {

@@ -21,6 +21,15 @@ const WAIT_INVALID_RETURN_TAG: i64 = 2_i64 << 60;
 // BSP is checked on every dispatch; AP task placement remains disabled.
 const BSP_QUEUE: usize = crate::arch::mp::BSP_QUEUE;
 const BSP_AFFINITY: u64 = 1;
+#[cfg(not(feature = "vm-test"))]
+const OWNER_QUEUES: usize = crate::boot::mp::MAX_CPUS;
+
+// Keep the existing single allocation and its calibrated 16 KiB heap class.
+#[cfg(not(feature = "vm-test"))]
+const _: () = {
+    let bytes = core::mem::size_of::<Processes<'static, 8>>();
+    assert!(bytes > 8192 && bytes <= 16384);
+};
 // The boot supervisor and its explicitly allowlisted shell role retain the
 // existing fixed identities. A pathname or caller-provided uid cannot select
 // a credential: only trusted admission here may assign one.
@@ -117,7 +126,7 @@ pub(in crate::process) struct Processes<'kernel, const N: usize> {
     #[cfg(feature = "vm-test")]
     owners: Owners<N, 1, N>,
     #[cfg(not(feature = "vm-test"))]
-    owners: RunnableOwner<N, 1, N>,
+    owners: RunnableOwner<N, OWNER_QUEUES, N>,
     waiting: WaitQueue<N, Wake>,
     #[cfg(not(feature = "vm-test"))]
     console: console::Console,
@@ -175,7 +184,10 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         #[cfg(feature = "vm-test")]
         let mut owners = Owners::new().expect("single logical BSP owner");
         #[cfg(not(feature = "vm-test"))]
-        let owners = RunnableOwner::new().expect("single logical BSP owner");
+        let owners = RunnableOwner::from_boot(
+            crate::arch::mp::scheduler_routes().expect("confirmed bootstrap route"),
+        )
+        .expect("bootstrap-only native task placement");
         assert_eq!(
             owners
                 .register_balanced(INIT, BSP_AFFINITY)

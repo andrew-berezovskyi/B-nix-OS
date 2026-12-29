@@ -15,6 +15,9 @@ mod control;
 mod registry;
 use registry::{Registry, Route};
 
+#[cfg(not(feature = "vm-test"))]
+pub(crate) use registry::KernelRoutes;
+
 pub(crate) const BSP_QUEUE: usize = Route::Bootstrap.queue();
 
 global_asm!(include_str!("mp.S"));
@@ -534,6 +537,20 @@ fn wait_timer_outcome(slot: usize) -> Result<u32, &'static str> {
         core::hint::spin_loop();
     }
     Err("AP timer control acknowledgement timed out")
+}
+
+/// Transfer an immutable snapshot of the completed firmware population to
+/// the ordinary scheduler. Descriptor identities are immutable after the
+/// confirmed boot rendezvous. No second registration table is maintained.
+#[cfg(not(feature = "vm-test"))]
+pub(crate) fn scheduler_routes() -> Option<KernelRoutes<MAX_CPUS>> {
+    let bsp = native_bsp_slot()?.index();
+    let available = TIMER_RESOLUTION.load(Ordering::Acquire) == RESOLVE_AVAILABLE;
+    IDENTITIES.kernel_routes(bsp, IDENTITIES.active_count(), |slot| {
+        available
+            && TIMER_OUTCOME[slot].load(Ordering::Acquire) == TIMER_DELIVERED
+            && CONTROL[slot].acknowledged(slot, PARKED_HANDOFF)
+    })
 }
 
 /// Resolve all dormant AP bootstrap waits after live firmware topology has

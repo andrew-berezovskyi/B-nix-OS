@@ -44,9 +44,17 @@ pub(super) struct RunnableOwner<const N: usize, const C: usize, const Q: usize> 
 }
 
 impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
+    #[cfg(test)]
     pub(super) fn new() -> Result<Self, Error> {
         Ok(Self {
             owners: IrqLock::new(Owners::new()?),
+        })
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn from_boot(routes: crate::arch::mp::KernelRoutes<C>) -> Result<Self, Error> {
+        Ok(Self {
+            owners: IrqLock::new(Owners::for_boot(routes.into_secondary())?),
         })
     }
 
