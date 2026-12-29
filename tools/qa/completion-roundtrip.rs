@@ -207,3 +207,136 @@ fn two_executors_return_out_of_order_and_the_bootstrap_retires_exactly_once() {
     registry.verify_shutdown(&live, inactive).unwrap();
     assert!(test_interrupts_enabled());
 }
+
+#[test]
+fn close_between_dispatch_and_inbox_reservation_cannot_retire_a_late_return() {
+    let owners = Scheduler::new().unwrap();
+    let mut registry = Registry::new();
+    let inbox = Inbox::<Completion, 2>::new();
+    let id = ThreadId::new(41).unwrap();
+    let root = Root::new((0x3000, 19), 0x3000, 11);
+    let pending = registry.begin_admission(0, root).unwrap();
+    let mut live = [
+        Some(Live {
+            id,
+            root,
+            slices: 0,
+        }),
+        None,
+    ];
+    registry.commit_admission(pending).unwrap();
+    assert_eq!(owners.register_balanced(id, 1 << PEER), Ok(PEER));
+
+    // Dispatch wins the leaf, but its producer has not reserved a delivery
+    // row or pinned a root yet. Both other shutdown preflights can pass.
+    let bound = owners.dispatch_local(PEER).unwrap().unwrap();
+    let (cpu, queue, generation) = (bound.slot(), bound.queue(), bound.generation());
+    owners.close_admission();
+    assert_eq!(owners.dispatch_local(BSP), Err(OwnerError::CpuUnavailable));
+    assert_eq!(owners.dispatch_local(PEER), Err(OwnerError::CpuUnavailable));
+    assert!(inbox.is_empty());
+    registry.verify_shutdown(&live, inactive).unwrap();
+    assert_eq!(owners.revoke_inactive(BSP), Err(OwnerError::ActiveGrant));
+    assert!(!owners.is_drained());
+
+    // The earlier grant still needs its original delivery charge and root.
+    let ticket = inbox.reserve(cpu, queue, generation).unwrap();
+    assert!(!inbox.is_empty());
+    let assigned = registry
+        .assign(&mut live[0], 0, cpu, generation, reservation)
+        .unwrap();
+    assert_eq!(assigned.record.id, bound.thread());
+    assigned.record.slices += 1;
+    let pin = assigned.pin;
+    assert_eq!(
+        registry.verify_shutdown(&live, inactive),
+        Err(RootError::Pinned)
+    );
+    assert!(matches!(
+        registry.detach(&mut live, 0, reservation),
+        Err(RootError::Pinned)
+    ));
+    let accepted = owners.accept_return(queue, cpu, bound).unwrap();
+    let receipt = registry
+        .withdraw(pin, cpu, 0, accepted.generation(), || {
+            inactive(live[0].as_ref().unwrap())
+        })
+        .unwrap();
+    assert!(test_interrupts_enabled());
+
+    // Never send a task loan to the late publisher. The reducer explicitly
+    // pauses this thread after withdrawal. A failed assertion drops the
+    // sender so the scoped join cannot wait forever for publication.
+    std::thread::scope(|scope| {
+        let (release, allowed) = std::sync::mpsc::sync_channel(0);
+        let publisher = scope.spawn(move || {
+            allowed.recv().unwrap();
+            assert!(test_interrupts_enabled());
+            ticket.publish(Completion { accepted, receipt }).unwrap();
+            assert!(test_interrupts_enabled());
+        });
+        owners.close_admission();
+        assert!(!inbox.is_empty());
+        assert!(inbox.take(cpu, queue, generation).is_none());
+        assert_eq!(
+            registry.verify_shutdown(&live, inactive),
+            Err(RootError::PendingReturn)
+        );
+        assert_eq!(owners.revoke_inactive(BSP), Err(OwnerError::ActiveGrant));
+        assert!(test_interrupts_enabled());
+        release.send(()).unwrap();
+        publisher.join().unwrap();
+    });
+
+    assert!(!inbox.is_empty());
+    assert!(inbox.take(cpu, queue, generation - 1).is_none());
+    assert!(inbox.take(cpu, BSP, generation).is_none());
+    assert!(matches!(
+        registry.detach(&mut live, 0, reservation),
+        Err(RootError::PendingReturn)
+    ));
+    let Completion { accepted, receipt } = inbox.take(cpu, queue, generation).unwrap();
+    assert!(inbox.take(cpu, queue, generation).is_none());
+    assert!(inbox.reserve(cpu, queue, generation).is_none());
+    assert!(inbox.is_empty());
+    // Empty delivery storage alone says nothing about unconsumed authority.
+    assert_eq!(
+        registry.verify_shutdown(&live, inactive),
+        Err(RootError::PendingReturn)
+    );
+    let (run, origin) = owners
+        .accept_reduction(accepted.queue(), BSP, Some(BSP), accepted)
+        .unwrap();
+    assert_eq!(
+        (run.thread(), run.generation(), origin),
+        (id, generation, PEER)
+    );
+    let slot = receipt.slot();
+    let current = reservation(live[slot].as_ref().unwrap());
+    assert_eq!(
+        registry.consume_return(receipt, origin, run.generation(), current),
+        Ok(0)
+    );
+    registry.verify_shutdown(&live, inactive).unwrap();
+    assert_eq!(owners.revoke_inactive(BSP), Err(OwnerError::ActiveGrant));
+    owners
+        .finish(run.queue(), &run, Disposition::Retired)
+        .unwrap();
+    owners.revoke_inactive(BSP).unwrap();
+    let closed = registry.detach(&mut live, slot, reservation).unwrap();
+    assert_eq!(closed.record.slices, 1);
+    assert_eq!(closed.reservation, root);
+    assert_eq!(
+        registry.validate_unpublished(root),
+        Err(RootError::Duplicate)
+    );
+    registry.commit_retirement(closed.retirement).unwrap();
+    assert!(matches!(
+        registry.detach(&mut live, slot, reservation),
+        Err(RootError::Missing)
+    ));
+    assert_eq!(owners.dispatch_local(BSP), Err(OwnerError::CpuUnavailable));
+    assert!(inbox.is_empty() && owners.is_drained() && registry.is_empty());
+    registry.verify_shutdown(&live, inactive).unwrap();
+    assert!(test_interrupts_enabled());
+}
