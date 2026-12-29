@@ -835,7 +835,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 if grant.thread() != parent {
                     return Err(OwnershipError::NotOwner);
                 }
-                self.owners.reserve_wake(BSP_QUEUE, &grant)
+                self.owners.reserve_condition(&grant)
             })
             .expect("reserved ready slot for blocked parent")
         else {
@@ -859,7 +859,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         self.set_parked_result(parent, encode_wait_status(status));
         #[cfg(not(feature = "vm-test"))]
         self.owners
-            .commit_wake(BSP_QUEUE, claim)
+            .commit_condition(claim)
             .expect("publish exact reserved parent wait result");
     }
 
@@ -1072,15 +1072,16 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 let scheduler = &mut owner[0];
                 let now = timer.ticks();
                 loop {
-                    match scheduler.waiting.expire_claim_with(now, |grant| {
-                        scheduler.owners.reserve_wake(BSP_QUEUE, &grant)
-                    }) {
+                    match scheduler
+                        .waiting
+                        .expire_claim_with(now, |grant| scheduler.owners.reserve_condition(&grant))
+                    {
                         Ok(Some((grant, claim))) => {
                             // Sleep already saved its result on entry. Publish it
                             // only after consuming the matching deadline.
                             scheduler
                                 .owners
-                                .commit_wake(BSP_QUEUE, claim)
+                                .commit_condition(claim)
                                 .expect("reserved native deadline publication");
                             sleep_woke += 1;
                             if TRACE_NATIVE_SLEEP {

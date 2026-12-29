@@ -321,13 +321,13 @@ impl<const N: usize> Processes<'_, N> {
                 #[cfg(not(feature = "vm-test"))]
                 self.verify_ipc_destination(grant.thread(), _target.root);
                 self.owners
-                    .reserve_wake(grant.destination(), &grant)
+                    .reserve_condition(&grant)
                     .map_err(|_| Error::Control("cannot reserve IPC closure wake"))?
             };
             self.mailbox = None;
             self.set_parked_result(grant.thread(), IPC_BROKEN);
             self.owners
-                .commit_wake(grant.destination(), claim)
+                .commit_condition(claim)
                 .expect("publish reserved IPC closure result");
         }
         Ok(())

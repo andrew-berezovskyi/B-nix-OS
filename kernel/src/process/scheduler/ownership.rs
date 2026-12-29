@@ -158,6 +158,12 @@ pub(crate) struct WakeClaim {
     wake: Wake,
 }
 
+impl WakeClaim {
+    pub(crate) fn destination(&self) -> Cpu {
+        self.wake.destination()
+    }
+}
+
 /// Consuming IPC return authority. The Run remains the CPU's sole active
 /// context, but cannot finish or park independently during publication.
 #[cfg(any(not(feature = "vm-test"), test))]
@@ -619,6 +625,14 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
     pub(crate) fn wake(&mut self, cpu: Cpu, grant: &Wake) -> Result<(), Error> {
         let index = self.blocked_index(cpu, grant)?;
         self.publish_ready(index, cpu)
+    }
+
+    pub(crate) fn reserve_condition(&mut self, grant: &Wake) -> Result<WakeClaim, Error> {
+        self.reserve_wake(grant.destination(), grant)
+    }
+
+    pub(crate) fn commit_condition(&mut self, claim: WakeClaim) -> Result<(), Error> {
+        self.commit_wake(claim.destination(), claim)
     }
 
     /// Reserve a blocked task's exact ready slot and future stamp before a

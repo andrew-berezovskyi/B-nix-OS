@@ -99,7 +99,7 @@ impl<const N: usize> Processes<'_, N> {
         // the owner lock while validating/copying the actual destination.
         let claim = self
             .owners
-            .reserve_wake(super::BSP_QUEUE, &grant)
+            .reserve_condition(&grant)
             .expect("exact pending console wake reservation");
         let (grant, read) = self.console.pending.take().unwrap();
         let space = &mut self.live[index].as_mut().unwrap().task.space;
@@ -110,7 +110,7 @@ impl<const N: usize> Processes<'_, N> {
                 if count == 0 {
                     self.console.pending = Some((grant, read));
                     self.owners
-                        .cancel_wake(super::BSP_QUEUE, claim)
+                        .cancel_wake(claim)
                         .expect("restore exact blocked console reader");
                     return;
                 }
@@ -128,7 +128,7 @@ impl<const N: usize> Processes<'_, N> {
         };
         self.set_parked_result(pid, result);
         self.owners
-            .commit_wake(super::BSP_QUEUE, claim)
+            .commit_condition(claim)
             .expect("publish exact reserved console wake");
     }
 }

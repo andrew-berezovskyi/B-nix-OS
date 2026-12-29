@@ -169,16 +169,18 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         self.transact(|owners| owners.wake(cpu, grant))
     }
 
-    pub(super) fn reserve_wake(&self, cpu: Cpu, grant: &Wake) -> Result<WakeClaim, Error> {
-        self.transact(|owners| owners.reserve_wake(cpu, grant))
+    // The condition consumer is not necessarily the suspended owner.
+    // Only the canonical blocked generation can select a ready queue.
+    pub(super) fn reserve_condition(&self, grant: &Wake) -> Result<WakeClaim, Error> {
+        self.transact(|owners| owners.reserve_condition(grant))
     }
 
-    pub(super) fn cancel_wake(&self, cpu: Cpu, claim: WakeClaim) -> Result<(), Error> {
-        self.transact(|owners| owners.cancel_wake(cpu, claim))
+    pub(super) fn cancel_wake(&self, claim: WakeClaim) -> Result<(), Error> {
+        self.transact(|owners| owners.cancel_wake(claim.destination(), claim))
     }
 
-    pub(super) fn commit_wake(&self, cpu: Cpu, claim: WakeClaim) -> Result<(), Error> {
-        self.transact(|owners| owners.commit_wake(cpu, claim))
+    pub(super) fn commit_condition(&self, claim: WakeClaim) -> Result<(), Error> {
+        self.transact(|owners| owners.commit_condition(claim))
     }
 
     pub(super) fn reserve_return_with_wake(
@@ -256,6 +258,28 @@ mod tests {
     }
 
     #[test]
+    fn condition_completion_retains_the_suspended_queue_across_cancellation() {
+        let owner = RunnableOwner::<3, 2, 1>::new().unwrap();
+        assert_eq!(owner.register_balanced(id(1), 2), Ok(1));
+        let receiver = owner.dispatch(1).unwrap().unwrap();
+        let waiter = owner.park(1, &receiver).unwrap();
+        assert_eq!(owner.register_balanced(id(2), 1), Ok(0));
+        let claim = owner.reserve_condition(&waiter).unwrap();
+        assert_eq!(owner.register_balanced(id(3), 2), Err(Error::QueueFull));
+        owner.cancel_wake(claim).unwrap();
+        let claim = owner.reserve_condition(&waiter).unwrap();
+        assert!(owner.dispatch(1).unwrap().is_none());
+        owner.commit_condition(claim).unwrap();
+        assert_eq!(owner.reserve_condition(&waiter), Err(Error::StaleGrant));
+        for (queue, expected) in [(0, id(2)), (1, id(1))] {
+            let run = owner.dispatch(queue).unwrap().unwrap();
+            assert_eq!(run.thread(), expected);
+            owner.finish(queue, &run, Disposition::Retired).unwrap();
+        }
+        assert!(owner.is_drained());
+    }
+
+    #[test]
     fn contending_handles_restore_local_if_and_one_dispatch_grant() {
         let owner = RunnableOwner::<2, 1, 2>::new().unwrap();
         assert_eq!(owner.register_balanced(id(1), 1), Ok(0));
@@ -274,12 +298,12 @@ mod tests {
                 assert_eq!(owner.dispatch(0), Err(Error::ActiveGrant));
                 let grant = owner.park(0, &run).unwrap();
                 owner.validate_wake(0, &grant).unwrap();
-                let claim = owner.reserve_wake(0, &grant).unwrap();
+                let claim = owner.reserve_condition(&grant).unwrap();
                 assert!(test_interrupts_enabled());
                 assert!(owner.owners.try_lock().is_some());
-                owner.cancel_wake(0, claim).unwrap();
-                let claim = owner.reserve_wake(0, &grant).unwrap();
-                owner.commit_wake(0, claim).unwrap();
+                owner.cancel_wake(claim).unwrap();
+                let claim = owner.reserve_condition(&grant).unwrap();
+                owner.commit_condition(claim).unwrap();
                 assert!(test_interrupts_enabled());
                 let run = owner.dispatch(0).unwrap().unwrap();
                 let grant = owner.park(0, &run).unwrap();
