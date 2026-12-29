@@ -521,21 +521,22 @@ pub(crate) fn apply_guarded<D: WritableBlockDevice>(
     )
     .map_err(Error::Root)?;
 
-    if creating {
-        // Reopening needs one additional index node and, for mkdir, a child
-        // job. The summary includes the unindexed root directory.
-        let nodes = active.files + active.directories;
+    if creating || matches!(change, Change::Rename(_)) {
+        // The unindexed root needs neither a node nor a job. A rename
+        // keeps the child counts but can separate two mirrored roots.
+        let nodes = active.files + active.directories - 1 + usize::from(creating);
         let jobs = active.directories - 1 + usize::from(directory_operation);
-        // Both single-page runs keep their shape. Charge the empty inode and
-        // a second physical root if the old checkpoints shared one block.
-        let claims =
-            active.extent_count + 1 + usize::from(checkpoint.root_lba == previous.root_lba);
+        let claims = active.extent_count
+            + usize::from(creating)
+            + usize::from(checkpoint.root_lba == previous.root_lba);
         if nodes > scratch.nodes.len()
             || jobs > scratch.jobs.len()
             || claims > scratch.current_claims.len()
         {
             return Err(Error::Inventory(inventory::Error::Budget));
         }
+    }
+    if creating {
         stage(device, geometry, allocated.start + 2, index_sector)?;
     }
     stage(device, geometry, allocated.start, new_leaf)?;

@@ -18,7 +18,7 @@ fn open(disk: &mut Disk, [nodes, jobs, claims]: [usize; 3]) -> Owner<'_> {
     .unwrap()
 }
 
-fn check(creation: Creation, mirrored: bool, limits: [usize; 3]) {
+fn fixture(mirrored: bool) -> Disk {
     let mut disk = disk(0o640);
     if mirrored {
         Checkpoint {
@@ -30,6 +30,11 @@ fn check(creation: Creation, mirrored: bool, limits: [usize; 3]) {
         .encode(disk.geometry(), &mut disk.sectors[0])
         .unwrap();
     }
+    disk
+}
+
+fn check(creation: Creation, mirrored: bool, limits: [usize; 3]) {
+    let mut disk = fixture(mirrored);
     let original = disk.sectors;
     let [nodes, jobs, claims] = limits;
     let mut owner = open(&mut disk, limits);
@@ -68,6 +73,55 @@ fn check(creation: Creation, mirrored: bool, limits: [usize; 3]) {
         assert_eq!((disk.writes, disk.flushes), (0, 0));
         assert_eq!(disk.sectors, original);
         assert_eq!(open(&mut disk, limits).checkpoint().generation, id(8));
+    }
+}
+
+#[test]
+fn mirrored_single_rename_reserves_a_second_physical_root() {
+    for claims in [5, 6] {
+        let mut disk = fixture(true);
+        let original = disk.sectors;
+        let limits = [1, 0, claims];
+        let mut owner = open(&mut disk, limits);
+        owner.register(id(1), OWNER).unwrap();
+        let fd = owner
+            .open(id(1), "report", Access::ReadOnly, Lookup::new().scratch())
+            .unwrap();
+        let result = owner.rename_open(
+            id(1),
+            fd,
+            "renamed",
+            &[],
+            namespace_edit::Scratch {
+                nodes: &mut [inventory::Node::default(); 1],
+                jobs: &mut [],
+                current_claims: &mut [EMPTY; 6][..claims],
+                previous_claims: &mut [EMPTY; 5],
+                root: &mut [0; WIDTH],
+                leaf: &mut [0; WIDTH],
+                index: &mut [0; WIDTH],
+                new_leaf: &mut [0; WIDTH],
+                new_index: &mut [0; WIDTH],
+                transfer: &mut [0; WIDTH],
+            },
+            2,
+        );
+        if claims == 5 {
+            assert_eq!(
+                result,
+                Err(Error::Namespace(namespace_edit::Error::Inventory(
+                    inventory::Error::Budget
+                )))
+            );
+            assert_eq!((disk.writes, disk.flushes), (0, 0));
+            assert_eq!(disk.sectors, original);
+            assert_eq!(open(&mut disk, limits).checkpoint().generation, id(8));
+        } else {
+            assert!(matches!(result, Ok(namespace_edit::Outcome::Committed(_))));
+            let next = open(&mut disk, limits).checkpoint();
+            assert_eq!(next.generation, id(9));
+            assert_eq!(named_inode(&disk, next, "renamed"), id(9));
+        }
     }
 }
 
