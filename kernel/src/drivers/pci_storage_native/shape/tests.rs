@@ -3,9 +3,10 @@
 //! Reproduce from the workspace root with the pinned offline host toolchain:
 //! ```sh
 //! d=target/bnix/inventory-shape-host
-//! cargo build --locked --offline -p bnix-gpt -p bnix-rootfs --lib --target-dir "$d/deps"
+//! cargo build --locked --offline -p bnix-gpt -p bnix-rootfs -p bnix-memory --lib --target-dir "$d/deps"
 //! rustc --edition=2024 --test -D warnings kernel/src/drivers/pci_storage_native/shape.rs \
 //!   -L "dependency=$d/deps/debug/deps" --extern "bnix_gpt=$d/deps/debug/libbnix_gpt.rlib" \
+//!   --extern "bnix_memory=$d/deps/debug/libbnix_memory.rlib" \
 //!   --extern "bnix_rootfs=$d/deps/debug/libbnix_rootfs.rlib" -o "$d/check"
 //! "$d/check" --nocapture
 //! ```
@@ -247,11 +248,7 @@ fn extent_count_and_total_cannot_wrap_or_use_missing_page_kinds() {
     }
 }
 
-#[test]
-fn namespace_extent_demand_uses_complete_claim_counts_and_fixed_lookups() {
-    use bnix_rootfs::inode_index;
-    use core::mem::size_of;
-
+fn fixture_demands() -> [Demand; 3] {
     let g = geometry();
     let directory = [extent(4, 55)];
     let split = [extent(4, 54), extent(1110, 1111)];
@@ -274,6 +271,45 @@ fn namespace_extent_demand_uses_complete_claim_counts_and_fixed_lookups() {
         ),
         (10, 1114, 1109, &split[..], &grown[..], 1016, 1026, 66_643),
     ];
+    states.map(
+        |(generation, selected, retained, leaves, indexes, files, count, blocks)| {
+            let sector = root(g, selected, leaves, indexes);
+            let pair = Pair::admit(
+                g,
+                g,
+                VOLUME,
+                checkpoint(selected, generation, &sector),
+                checkpoint(retained, generation - 1, &sector),
+            )
+            .unwrap();
+            let layout = pair.inspect(g, &sector, OWNER, 87).unwrap();
+            let summary = inventory::Summary {
+                directories: 1,
+                files,
+                file_bytes: 32 * 1024 * 1024,
+                owned_blocks: blocks,
+                extent_count: count,
+            };
+            let demand = layout.demand(&summary).unwrap();
+            assert_eq!(
+                demand,
+                Demand {
+                    nodes: files,
+                    jobs: 1,
+                    claims: count
+                }
+            );
+            assert!(layout.single_pages().is_err());
+            demand
+        },
+    )
+}
+
+#[test]
+fn namespace_extent_demand_uses_complete_claim_counts_and_fixed_lookups() {
+    use bnix_rootfs::inode_index;
+    use core::mem::size_of;
+
     let mut lookup = filled(1016, None::<inode_index::Entry>).unwrap();
     let mut claims = filled(1026, extent(0, 0)).unwrap();
     let mut peer = filled(1026, extent(0, 0)).unwrap();
@@ -281,33 +317,9 @@ fn namespace_extent_demand_uses_complete_claim_counts_and_fixed_lookups() {
     let capacities = (lookup.capacity(), claims.capacity(), peer.capacity());
     assert_eq!(size_of::<Option<inode_index::Entry>>(), 16);
     assert_eq!(size_of::<Extent>(), 16);
-    for (generation, selected, retained, leaves, indexes, files, count, blocks) in states {
-        let sector = root(g, selected, leaves, indexes);
-        let pair = Pair::admit(
-            g,
-            g,
-            VOLUME,
-            checkpoint(selected, generation, &sector),
-            checkpoint(retained, generation - 1, &sector),
-        )
-        .unwrap();
-        let layout = pair.inspect(g, &sector, OWNER, 87).unwrap();
-        let summary = inventory::Summary {
-            directories: 1,
-            files,
-            file_bytes: 32 * 1024 * 1024,
-            owned_blocks: blocks,
-            extent_count: count,
-        };
-        let demand = layout.demand(&summary).unwrap();
-        assert_eq!(
-            demand,
-            Demand {
-                nodes: files,
-                jobs: 1,
-                claims: count
-            }
-        );
+    for (phase, demand) in fixture_demands().into_iter().enumerate() {
+        let files = demand.nodes;
+        let count = demand.claims;
         demand
             .require_capacity(files, 1, claims.len(), lookup.len())
             .unwrap();
@@ -318,7 +330,7 @@ fn namespace_extent_demand_uses_complete_claim_counts_and_fixed_lookups() {
         assert!(demand.require_capacity(29, 29, 845, 29).is_err());
         assert_eq!(
             demand.require_capacity(1016, 1, 1024, 1016).is_ok(),
-            generation < 10
+            phase < 2
         );
         // These are resource bounds only. Initialize independent typed tables
         // once and reuse only checked prefixes, without growing any vector.
@@ -330,7 +342,6 @@ fn namespace_extent_demand_uses_complete_claim_counts_and_fixed_lookups() {
             capacities,
             (lookup.capacity(), claims.capacity(), peer.capacity())
         );
-        assert!(layout.single_pages().is_err());
     }
     assert_eq!(
         filled(usize::MAX, None::<inode_index::Entry>).err(),
@@ -406,3 +417,6 @@ fn legacy_single_page_demand_refuses_inconsistent_totals_without_resizing() {
         assert_eq!(layout.demand(&invalid), Err("native-inventory-capacity"));
     }
 }
+
+#[path = "tests/reservation.rs"]
+mod reservation;
