@@ -131,19 +131,18 @@ pub(super) fn apply<D: WritableBlockDevice>(
             budget,
             creating.then_some(inode),
         )
-        .map(|summary| summary.extent_count)
         .map_err(|error| match error {
             inventory::Error::InodeInUse(id) => Error::InodeInUse(id),
             other => Error::Inventory(other),
         })
     };
-    let current_count = scan(
+    let current = scan(
         snapshot.current,
         snapshot.previous,
         scratch.current_claims,
         selected_budget,
     )?;
-    let previous_count = scan(
+    let previous = scan(
         snapshot.previous,
         snapshot.current,
         scratch.previous_claims,
@@ -152,8 +151,8 @@ pub(super) fn apply<D: WritableBlockDevice>(
     let allocated = space::find_free(
         geometry,
         NonZeroU64::new(1 + directory_pages + index_pages + u64::from(creating)).unwrap(),
-        &scratch.current_claims[..current_count],
-        &scratch.previous_claims[..previous_count],
+        &scratch.current_claims[..current.extent_count],
+        &scratch.previous_claims[..previous.extent_count],
         pinned,
     )
     .map_err(|error| match error {
@@ -225,10 +224,9 @@ pub(super) fn apply<D: WritableBlockDevice>(
     .map_err(Error::Directory)?;
     read(device, index.old_page, scratch.index)?;
     let old_index = Index::parse(geometry, index.old_page, scratch.index).map_err(Error::Index)?;
+    let existing = old_index.lookup(inode);
     if creating {
-        if old_index.lookup(inode).is_some()
-            || old_index.is_full(geometry) != (growth == NamespaceGrowth::Index)
-        {
+        if existing.is_some() || old_index.is_full(geometry) != (growth == NamespaceGrowth::Index) {
             return Err(Error::Stale);
         }
         let entry = inode_index::Entry {
@@ -260,7 +258,7 @@ pub(super) fn apply<D: WritableBlockDevice>(
             inode_index::encode_entries(geometry, index.new_page, entries, scratch.new_index)
         }
     } else {
-        if old_index.lookup(inode).is_none() {
+        if existing.is_none() {
             return Err(Error::Stale);
         }
         inode_index::encode_entries(
@@ -297,6 +295,41 @@ pub(super) fn apply<D: WritableBlockDevice>(
     old_root
         .encode_replaced_namespace_pages(geometry, root_lba, leaf, index, growth, scratch.root)
         .map_err(Error::Root)?;
+
+    // Count the encoded runs, not just the extra blocks. Relocating a
+    // page can split a contiguous run even when the page count is fixed.
+    let next = Root::parse(geometry, root_lba, scratch.root).map_err(Error::Root)?;
+    let runs = |root: &Root<'_>| root.directory_extents().len() + root.index_extents().len();
+    let mirrored = snapshot.current.root_lba == snapshot.previous.root_lba;
+    let unchanged = current
+        .extent_count
+        .checked_sub(runs(&old_root))
+        .ok_or(Error::Stale)?;
+    let claims = unchanged + runs(&next) + usize::from(mirrored);
+    if let Some(lba) = existing {
+        // Unlink releases one inode and its data extents. Only reread the
+        // inode when those extents decide whether the new tree fits.
+        let after_inode = claims.checked_sub(1).ok_or(Error::Stale)?;
+        if after_inode > scratch.current_claims.len() {
+            read(device, lba, scratch.transfer)?;
+            let removed =
+                inode::Inode::parse(geometry, lba, scratch.transfer).map_err(Error::Inode)?;
+            if removed.metadata().inode != inode {
+                return Err(Error::Stale);
+            }
+            if after_inode - scratch.current_claims.len() > removed.extents().len() {
+                return Err(Error::Inventory(inventory::Error::Budget));
+            }
+        }
+    } else {
+        // The summary includes the root directory, which has no index node.
+        // Its count exactly offsets the one new file node.
+        if current.files + current.directories > scratch.nodes.len()
+            || claims >= scratch.current_claims.len()
+        {
+            return Err(Error::Inventory(inventory::Error::Budget));
+        }
+    }
 
     let observed = recover(device, scratch.leaf).map_err(Error::Recovery)?;
     if device.geometry() != geometry {

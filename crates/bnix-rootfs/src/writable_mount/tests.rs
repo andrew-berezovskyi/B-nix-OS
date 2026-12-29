@@ -7,6 +7,8 @@ use crate::{
 use bnix_gpt::block::BlockDevice;
 use core::ops::Range;
 
+mod root_reopen_budget;
+
 const WIDTH: usize = 512;
 const VOLUME: [u8; 16] = [0x59; 16];
 const OWNER: Credentials = Credentials {
