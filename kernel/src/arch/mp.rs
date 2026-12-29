@@ -834,7 +834,9 @@ fn repeat_after_wake(boot: &Boot, slot: usize) -> Result<(usize, usize), &'stati
         || !queue.idle_joined(slot, IDLE_WAKE)
         || !paging::interrupts_disabled()
     {
-        return Err("post-wake sender and receiver did not join");
+        return Err(queue
+            .idle_failure(slot, IDLE_WAKE)
+            .unwrap_or("post-wake sender and receiver did not join"));
     }
     let evidence = local_apic_timer::counts(slot, Pulse::Repeat);
     if evidence != (1, 1) {

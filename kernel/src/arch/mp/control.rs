@@ -431,7 +431,7 @@ impl Queue {
             Self::IDLE_MISSED => Some("post-wake offer missed the masked receiver"),
             Self::IDLE_PREP_FAILED => Some("post-wake preparation failed before READY"),
             Self::IDLE_EXPIRED => Some("post-wake receiver expired after READY before send"),
-            Self::IDLE_UNCONFIRMED => Some("post-wake receiver could not confirm issued command"),
+            Self::IDLE_UNCONFIRMED => Some("post-wake delivery unconfirmed after send claim"),
             _ => None,
         }
     }
@@ -859,6 +859,12 @@ mod tests {
             assert!(q.expire_idle_offer(1, 6));
             assert!(q.observed_wake_done(1, 5));
             assert!(q.idle_failed(1, 6));
+            assert_eq!(
+                q.idle_failure(1, 6),
+                Some("post-wake offer missed the masked receiver")
+            );
+            assert_eq!(q.idle_failure(2, 6), None);
+            assert_eq!(q.idle_failure(1, 5), None);
             assert!(!q.offer_idle(1, 6));
             assert!(!q.claim_idle(1, 6));
             assert!(!q.arm_idle(1, 6));
@@ -902,6 +908,10 @@ mod tests {
         // The BSP's READY-or-failure wait can now terminate immediately.
         assert!(q.idle_failed(1, 6));
         assert!(q.matches(1, 6, Queue::IDLE_PREP_FAILED));
+        assert_eq!(
+            q.idle_failure(1, 6),
+            Some("post-wake preparation failed before READY")
+        );
         assert!(!q.idle_ready(1, 6));
         assert!(!q.owns_idle(1, 6));
         assert!(!q.arm_idle(1, 6));
@@ -991,6 +1001,12 @@ mod tests {
             );
             assert!(q.observed_wake_done(1, 5));
             assert!(q.idle_failed(1, 6));
+            let reason = if phase == Queue::IDLE_READY {
+                "post-wake receiver expired after READY before send"
+            } else {
+                "post-wake delivery unconfirmed after send claim"
+            };
+            assert_eq!(q.idle_failure(1, 6), Some(reason));
             assert!(!q.owns_idle(1, 6));
             assert!(!q.expire_idle(1, 6));
             assert!(!q.begin_idle_send(1, 6));
