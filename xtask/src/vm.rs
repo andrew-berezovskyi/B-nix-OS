@@ -11,6 +11,7 @@ mod initramfs;
 mod ipc;
 mod lifecycle;
 mod nested_syscall;
+mod parked_handoff;
 mod pci_assignment;
 mod pci_hotplug;
 pub(crate) mod production;

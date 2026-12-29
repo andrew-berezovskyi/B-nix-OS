@@ -5,6 +5,7 @@ use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::parked_handoff::verdict as ap_timer_verdict;
 use super::{
     Profile, READY, Result, TIMEOUT, copy_vars, image, image_with_archive, initramfs, qemu,
     qemu_firmware,
@@ -108,30 +109,13 @@ fn apic_refusal_verdict(log: &str) -> Result {
     Ok(())
 }
 
-fn ap_timer_verdict(log: &str, cpus: u8, authority: bool) -> Result {
-    let aps = cpus.checked_sub(1).ok_or("invalid CPU count")?;
-    let expected = if aps == 0 {
-        format!("BNIX_AP_TIMER_OWNER_SKIP cpus={cpus} aps=0 reason=no-ap")
-    } else if !authority {
-        format!("BNIX_AP_TIMER_OWNER_SKIP cpus={cpus} aps={aps} reason=authority-unavailable")
-    } else {
-        format!(
-            "BNIX_AP_TIMER_OWNER_OK cpus={cpus} aps={aps} generation=3 deliveries={aps} eois={aps} frames=guarded lvt=masked if=masked routes=unchanged"
-        )
-    };
-    let mut markers = log
-        .lines()
-        .filter(|line| line.starts_with("BNIX_AP_TIMER_OWNER_"));
-    if markers.next() != Some(expected.as_str()) || markers.next().is_some() {
-        return Err(format!("missing exact AP timer ownership evidence {expected:?}").into());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[test]
 fn ap_timer_requires_a_delivery_and_eoi_for_each_ap() {
-    let success = "BNIX_AP_TIMER_OWNER_OK cpus=4 aps=3 generation=3 deliveries=3 eois=3 frames=guarded lvt=masked if=masked routes=unchanged";
+    let success = concat!(
+        "BNIX_AP_TIMER_OWNER_OK cpus=4 aps=3 generation=3 deliveries=3 eois=3 frames=guarded lvt=masked if=masked routes=unchanged\n",
+        "BNIX_AP_PARKED_HANDOFF_OK cpus=4 aps=3 generation=4 acknowledged=3 irq=masked user_owners=1"
+    );
     let refused = "BNIX_AP_TIMER_OWNER_SKIP cpus=4 aps=3 reason=authority-unavailable";
     assert!(ap_timer_verdict(success, 4, true).is_ok());
     assert!(ap_timer_verdict(refused, 4, false).is_ok());
