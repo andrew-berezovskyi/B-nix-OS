@@ -5,6 +5,25 @@ use super::{Demand, alloc::vec::Vec};
 use bnix_rootfs::{file_write::PlannerScratch, inventory, space::Extent};
 use core::{mem, num::NonZeroUsize};
 
+/// Size the reusable scan and loan arrays from trusted profile bounds before
+/// either retained tree is read. Each claim bank must also fit the independently
+/// scanned prospective tree. The lookup belongs to the mount and cannot grow.
+pub(crate) fn publication_demand(
+    states: [Demand; 3],
+    lookup: usize,
+) -> Result<Demand, &'static str> {
+    let mut limits = states[0];
+    for state in states {
+        if state.nodes == 0 || state.jobs == 0 || state.claims == 0 || state.nodes > lookup {
+            return Err("native-planner-capacity");
+        }
+        limits.nodes = limits.nodes.max(state.nodes);
+        limits.jobs = limits.jobs.max(state.jobs);
+        limits.claims = limits.claims.max(state.claims);
+    }
+    Ok(limits)
+}
+
 pub(crate) struct Banks<'a> {
     pub(crate) nodes: &'a mut Vec<inventory::Node>,
     pub(crate) jobs: &'a mut Vec<inventory::DirectoryJob>,

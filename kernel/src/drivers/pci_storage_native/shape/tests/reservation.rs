@@ -23,15 +23,11 @@ impl Reservation {
     /// Bound all allocations before planning any operation. Each generation
     /// uses the largest typed array independently; arrays are reused between
     /// admission, preflight and prospective validation, never grown in place.
-    fn checked(geometry: Geometry, retained: [Demand; 3]) -> Option<Self> {
-        let demand = Demand {
-            nodes: retained.iter().map(|entry| entry.nodes).max()?,
-            jobs: retained.iter().map(|entry| entry.jobs).max()?,
-            claims: retained.iter().map(|entry| entry.claims).max()?,
-        };
+    fn checked(geometry: Geometry, retained: [Demand; 3], lookup: usize) -> Option<Self> {
+        let demand = planner::publication_demand(retained, lookup).ok()?;
         let blocks = usize::try_from(geometry.block_count()).ok()?;
         let words = blocks.div_ceil(64);
-        if demand.nodes == 0 || demand.jobs == 0 || demand.claims == 0 || words == 0 {
+        if words == 0 {
             return None;
         }
         let guard = Allocation::array::<u64>(words).ok()?;
@@ -51,7 +47,7 @@ impl Reservation {
                 guard,
                 guard,
                 guard,
-                Allocation::array::<Option<inode_index::Entry>>(demand.nodes).ok()?,
+                Allocation::array::<Option<inode_index::Entry>>(lookup).ok()?,
                 Allocation::from_size_align(16_352, 8).ok()?,
                 Allocation::from_size_align(10_416, 8).ok()?,
             ],
@@ -99,7 +95,7 @@ fn physical_reservation_replays_both_capacity_steps_and_retires_exact_owner() {
         ([initial, initial, patched], 198_688),
         ([patched, initial, grown], 231_456),
     ] {
-        let plan = Reservation::checked(geometry(), states).unwrap();
+        let plan = Reservation::checked(geometry(), states, states[2].nodes).unwrap();
         let mut arena = held();
         let addresses = plan.admit(&mut arena).unwrap();
         let usage = arena.usage();
@@ -140,7 +136,7 @@ fn physical_reservation_preserves_existing_measured_selected_owners() {
     };
     for (blocks, expected) in [(1984, 103_936), (69_632, 168_448)] {
         let geometry = Geometry::new(WIDTH as u32, blocks).unwrap();
-        let plan = Reservation::checked(geometry, [demand; 3]).unwrap();
+        let plan = Reservation::checked(geometry, [demand; 3], demand.nodes).unwrap();
         let mut arena = held();
         let addresses = plan.admit(&mut arena).unwrap();
         // A compact shallow table has a 512-byte rather than 1024-byte charge.
@@ -153,6 +149,7 @@ fn physical_reservation_preserves_existing_measured_selected_owners() {
 #[test]
 fn physical_reservation_checks_layout_failure_and_releases_partial_prefixes() {
     let phases = fixture_demands();
+    assert!(Reservation::checked(geometry(), phases, phases[2].nodes - 1).is_none());
     for invalid in [
         Demand {
             nodes: usize::MAX,
@@ -167,19 +164,19 @@ fn physical_reservation_checks_layout_failure_and_releases_partial_prefixes() {
             ..phases[0]
         },
     ] {
-        assert!(Reservation::checked(geometry(), [invalid; 3]).is_none());
+        assert!(Reservation::checked(geometry(), [invalid; 3], invalid.nodes).is_none());
     }
     let mut arena = held();
     // One additional bitmap word crosses a buddy boundary in all four banks.
     let wider = Geometry::new(WIDTH as u32, geometry().block_count() + 1).unwrap();
-    let denied = Reservation::checked(wider, phases).unwrap();
+    let denied = Reservation::checked(wider, phases, phases[2].nodes).unwrap();
     assert!(denied.admit(&mut arena).is_err());
     assert_eq!(
         (arena.usage().live_bytes, arena.usage().allocations),
         (32_768, 2)
     );
     // No rejected allocation leaks or silently substitutes a smaller bank.
-    let full = Reservation::checked(geometry(), phases).unwrap();
+    let full = Reservation::checked(geometry(), phases, phases[2].nodes).unwrap();
     let admitted = full.admit(&mut arena).unwrap();
     full.retire(&mut arena, &admitted);
 }
@@ -196,7 +193,7 @@ fn physical_reservation_rejects_fragmented_arena_even_with_nominal_free_space() 
     }
     let before = arena.usage();
     assert_eq!(before.live_bytes, 32_768);
-    let full = Reservation::checked(geometry(), fixture_demands()).unwrap();
+    let full = Reservation::checked(geometry(), fixture_demands(), 1016).unwrap();
     // No order-15 block is available even though total free bytes are ample.
     assert_eq!(full.admit(&mut arena), Err(2));
     assert_eq!(arena.usage(), before);

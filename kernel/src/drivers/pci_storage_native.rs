@@ -89,10 +89,18 @@ impl Scope {
     }
 
     #[cfg(feature = "storage-write-service")]
-    pub(super) const fn planner_capacity(self) -> Option<shape::Demand> {
+    pub(super) fn planner_capacity(self) -> Result<Option<shape::Demand>, &'static str> {
         match self {
-            Self::NestedFixedRange | Self::NestedLargeFixedRange => Some(shape::SINGLE_PAGE),
-            _ => None,
+            // Both retained trees and the fixed-length replacement use the
+            // same single-page ceiling in the two enrolled planner scopes.
+            Self::NestedFixedRange | Self::NestedLargeFixedRange => {
+                shape::planner::publication_demand(
+                    [shape::SINGLE_PAGE; 3],
+                    shape::SINGLE_PAGE.nodes,
+                )
+                .map(Some)
+            }
+            _ => Ok(None),
         }
     }
 

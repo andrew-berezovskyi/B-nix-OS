@@ -950,10 +950,13 @@ impl NativeAuthority {
         {
             return Err("nested-initial-generation");
         }
-        let mut inventory = Inventory::new()?;
+        let capacity = scope.planner_capacity()?;
+        let mut inventory = match capacity {
+            Some(limits) => Inventory::with_capacity(limits.nodes, limits.jobs, limits.claims)?,
+            None => Inventory::new()?,
+        };
         let current = inventory.scan(&mut partition, scope, state.current, state.previous)?;
         let mut current_claims = Vec::new();
-        let capacity = scope.planner_capacity();
         let claim_capacity = capacity.map_or(current.extent_count, |limits| limits.claims);
         current_claims
             .try_reserve_exact(claim_capacity)
