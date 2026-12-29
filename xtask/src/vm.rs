@@ -1913,11 +1913,13 @@ fn storage_trace_options(
             let name = id
                 .strip_suffix("-max")
                 .or_else(|| id.strip_suffix("-qemu64"));
-            matches!(name, Some("native-multi" | "native-rename"))
-                || name
-                    .and_then(|s| s.strip_prefix("native-restart-"))
-                    .and_then(|s| s.strip_suffix("-commit"))
-                    .is_some_and(|s| matches!(s.as_bytes(), [b'1'..=b'8']))
+            matches!(
+                name,
+                Some("native-multi" | "native-rename" | "native-nested-create")
+            ) || name
+                .and_then(|s| s.strip_prefix("native-restart-"))
+                .and_then(|s| s.strip_suffix("-commit"))
+                .is_some_and(|s| matches!(s.as_bytes(), [b'1'..=b'8']))
         }
     };
     // Record notifications, file backend activity and used-ring publication
@@ -1939,12 +1941,16 @@ fn storage_trace_options(
     let events = events_path.to_string_lossy().replace(',', ",,");
     let trace = trace_path.to_string_lossy().replace(',', ",,");
     // QEMU's log backend prefixes traced events with the host wall clock.
-    // Keep that diagnostic format opt-in for both streaming phases only.
-    if matches!(
+    // Keep the clock opt-in and scoped to supported trace consumers.
+    let timed = matches!(
         source,
         TraceSource::Fixture(Profile::VirtioStreaming { .. })
-    ) && timestamps == Some(std::ffi::OsStr::new("1"))
-    {
+    ) || (matches!(source, TraceSource::Hotplug)
+        && matches!(
+            id,
+            "native-nested-create-qemu64" | "native-nested-create-max"
+        ));
+    if timed && timestamps == Some(std::ffi::OsStr::new("1")) {
         command.args(["-msg", "timestamp=on"]);
     }
     command.args(["-trace", &format!("events={events},file={trace}")]);
@@ -3245,6 +3251,24 @@ mod tests {
             ("unlink-off", unlink(false), None, None),
             ("hotplug", TraceSource::Hotplug, Some("1"), Some("")),
             (
+                "native-nested-create-max",
+                TraceSource::Hotplug,
+                Some("1"),
+                Some("serial_write\n"),
+            ),
+            (
+                "native-nested-create-qemu64",
+                TraceSource::Hotplug,
+                Some("1"),
+                Some("serial_write\n"),
+            ),
+            (
+                "native-nested-create-readonly-refused-max",
+                TraceSource::Hotplug,
+                Some("1"),
+                Some(""),
+            ),
+            (
                 "native-restart-7-commit-qemu64",
                 TraceSource::Hotplug,
                 Some("1"),
@@ -3328,7 +3352,14 @@ mod tests {
                     let target = format!(
                         "events={dir}/{id}.qemu.trace.events,file={dir}/{id}.qemu.trace.log"
                     );
-                    if matches!(id, "commit" | "reopen") && timestamps == Some("1") {
+                    if matches!(
+                        id,
+                        "commit"
+                            | "reopen"
+                            | "native-nested-create-max"
+                            | "native-nested-create-qemu64"
+                    ) && timestamps == Some("1")
+                    {
                         assert_eq!(args.next(), Some(std::ffi::OsStr::new("-msg")));
                         assert_eq!(args.next(), Some(std::ffi::OsStr::new("timestamp=on")));
                     }

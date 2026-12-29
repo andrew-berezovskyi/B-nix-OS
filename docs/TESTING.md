@@ -77,6 +77,19 @@ python3 -B tools/qa/stream_trace.py --phase commit --serial "$prefix.serial.log"
 
 Set `retained_disk` to the exact archived image path first. For the paired guest use `--phase reopen` and its own prefix. Exit zero indicates successful parsing only. Use the original guest verdict and separate whole-disk checks for acceptance.
 
+### Nested creation evidence
+
+Run `BNIX_STORAGE_QEMU_TRACE=1 BNIX_STORAGE_TRACE_TIMESTAMPS=1 cargo xtask test --suite storage-nested-create-service`. Only the qemu64 and max commit guests request timestamped UART events in this suite. The failure step reports each writer separately and never guesses which disk it used. For an explicitly identified disk:
+
+```bash
+prefix=target/bnix/storage-native-nested-create/native-nested-create-max
+python3 -B tools/qa/stream_trace.py --fixture native-nested-create --phase commit \
+  --serial "$prefix.serial.log" --result "$prefix.result.txt" \
+  --trace "$prefix.qemu.trace.log" --raw "$retained_disk"
+```
+
+Omit --raw when the job did not name the disk. The byte classifier recognizes only the three exact 2 MiB images documented in the [barrier incident record](checkpoints/2026-12-29-barriers.md). It cannot establish a guest acknowledgment. The archival max trace lacks UART timestamps and must retain indeterminate timing.
+
 ### Unlink evidence
 
 The mutable create job first runs the full namespace suite. Identify the actual writer from the failed case. For an unlink timeout, use only its own serial, result, trace and regular-file disk from the same run. The namespace error alone does not identify a specific operation. For a missing trace or disk omit the corresponding argument.

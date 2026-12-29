@@ -47,6 +47,46 @@ def order(trace, serial=CLOCK + ERROR):
         return requests["uart_deadline"]
 
 
+class NativeNestedCreate(unittest.TestCase):
+    fixture = "native-nested-create"
+    failure = ("BNIX_STORAGE_NATIVE_FLUSH_FAILURE phase=root completed_writes=5 "
+               "completed_flushes=0 completed_commits=0 error=Timeout\n")
+
+    def test_root_timeout_requires_exact_nested_order_and_cursor(self):
+        clock = CLOCK.replace("144", "5")
+        serial = clock + self.failure
+        guest = evidence.guest(serial, "FAIL native-nested-create-max host stopped the guest",
+                               "commit", self.fixture)
+        self.assertEqual(guest["classification"], "guest-barrier-deadline")
+        self.assertEqual(guest["native_barrier"]["attempted_generation"], 13)
+        prefix = "".join(request(i) for i in (81, 79, 80, 82, 83))
+
+        def analyze(trace):
+            return evidence.trace_requests(io.BytesIO(trace.encode()), "commit", guest, self.fixture)
+
+        trace = prefix + request()
+        self.assertEqual(analyze(trace)["native_candidate"]["after_writes"], 5)
+        self.assertIsNone(analyze(trace.replace("sector 81 ", "sector 80 "))["native_candidate"])
+        self.assertIsNone(analyze(request(1, "read") + trace)["native_candidate"])
+        self.assertIsNone(analyze(trace + request(64))["native_candidate"])
+        for value in ("4", "6", "0" * 5000 + "5"):
+            invalid = serial.replace("writes=5", "writes=" + value)
+            self.assertEqual(evidence.guest(invalid, "", "commit", self.fixture)["classification"],
+                             "inconsistent-guest-evidence")
+        with self.assertRaises(ValueError):
+            evidence.guest(serial, "FAIL native-rename-max", "commit", self.fixture)
+
+    def test_nested_commit_and_reopen_are_separate_phases(self):
+        serial = "BNIX_STORAGE_SERVICE outcome=nested-create-reopened generation=13\n"
+        self.assertEqual(evidence.guest(serial, "", "reopen", self.fixture)["classification"],
+                         "guest-marker-observed")
+        self.assertEqual(evidence.guest(serial, "", "commit", self.fixture)["classification"],
+                         "unclassified")
+        trace = "".join(request(i) for i in (81, 79, 80, 82, 83, None, 64, None))
+        result = evidence.trace_requests(io.BytesIO(trace.encode()), "commit", fixture=self.fixture)
+        self.assertEqual(result["shape"], "two-status-only-publications")
+
+
 class NativeMulti(unittest.TestCase):
     def test_deadline_counters_must_fit_the_guest_wire_types(self):
         valid = CLOCK.replace("144", "65535").replace("polls=100", "polls=16777216")
