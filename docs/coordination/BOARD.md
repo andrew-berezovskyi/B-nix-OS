@@ -1,5 +1,7 @@
 # Task board
 
+Latest [drain checks](../checkpoints/2026-12-29.md#completion-delivery-and-barriers) follow integration at 76c2265. Lead runs the exact combined export. Kernel reviews the watchdog IRQ and dispatch close. Platform isolates native snapshot retirement. QA audits transport counts and recovery images. Earlier allocations below are historical.
+
 [Active candidate work](../checkpoints/2026-12-29.md#completion-delivery-and-barriers) covers exact publication phases (lead), the linked two-owner return test (Kernel), failed sync ownership (Platform) and process heap class validation (QA). Preserve all prior evidence. Require native dispatch, storage and failure/reopen suites before acceptance.
 
 Current [repeat wake checkpoint](../checkpoints/2026-12-29.md#repeat-wake-handoff). Lead owns BSP/AP rendezvous and guard runner. Kernel separates child destination from parent execution. Platform checks both prospective data sectors without device writes. QA verifies owned return, guest receipts and fresh media independently. Serialize VM suites.

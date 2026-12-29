@@ -1,5 +1,7 @@
 # M4 resumption and native integration
 
+Validate 252ada1 before extending dispatch. A close must reject new grants atomically while allowing outstanding reservations to settle. A mounted read failure must retire publication before a second transport attempt. Test raw snapshot reads separately from mounted callbacks and preserve the generic recovery fallback.
+
 Review [the completion delivery checkpoint](checkpoints/2026-12-29.md#completion-delivery-and-barriers). Before a second producer is admitted, separate shared endpoints from mutable table access, stop dispatch before checking drain, and retain each root reservation through reducer consumption. Check independent interrupt and continuation ownership and remote retirement before enabling migration.
 
 The [repeat wake candidate](checkpoints/2026-12-29.md#repeat-wake-handoff) moves sender agreement before watchdog setup. Require exact generation, owner, EOI and joined delivery before park. A send claim alone cannot prove delivery. The queued return still needs a cross-CPU transport, quiescence proof and safe per-CPU service access before ordinary AP dispatch.

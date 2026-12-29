@@ -2,7 +2,7 @@
 
 ## December 29
 
-Hold promotion after the [806846f production failure](../checkpoints/2026-12-29.md#repeat-wake-handoff) until the successor passes ordinary boot, relevant regressions, independent review and exact CI. Keep main unchanged.
+The [76c2265 promotion](../checkpoints/2026-12-29.md#completion-delivery-and-barriers) supersedes the 806846f hold. Keep candidate and replay verdicts separate. Require independent review and exact CI for each successor. Keep main unchanged.
 
 Preserve the [e81be41 range failure](../checkpoints/2026-12-29.md#range-barrier-incident). Its local reproduction workload on b15b8ff uses the same guest deadline, a fully initialized regular file and a smaller dirty write set. Require exact remote checks before further promotion.
 
