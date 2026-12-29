@@ -80,22 +80,21 @@ impl<Identity: Copy + Eq + Send, Cpu: Copy + Eq + Send, const N: usize>
         self.transact(|ledger| ledger.verify(slot, root))
     }
 
-    /// Inspect immutable metadata while the enclosing scheduler still owns
-    /// the slot. Grant mutable execution access only after exact admission.
-    /// No callback or task access occurs inside the registry lock.
+    /// Borrow only the selected slot. The scheduler supplies its canonical
+    /// index; the ledger independently requires the exact root at that index.
+    /// The inspection runs before pinning and outside the leaf lock.
     pub(super) fn assign<'a, Record>(
         &self,
-        table: &'a mut [Option<Record>; N],
+        entry: &'a mut Option<Record>,
         slot: usize,
         cpu: Cpu,
         generation: u64,
         inspect: impl FnOnce(&Record) -> Reservation<Identity>,
     ) -> Result<Assigned<'a, Record, Identity, Cpu>, Error> {
-        let record = table
-            .get_mut(slot)
-            .ok_or(Error::InvalidSlot)?
-            .as_mut()
-            .ok_or(Error::Missing)?;
+        if slot >= N {
+            return Err(Error::InvalidSlot);
+        }
+        let record = entry.as_mut().ok_or(Error::Missing)?;
         let root = inspect(record);
         let pin = self.pin(slot, root, cpu, generation)?;
         Ok(Assigned { record, pin })
@@ -256,7 +255,7 @@ mod tests {
         let admission = registry.begin_admission(0, first).unwrap();
         let mut table = [Some((first, 0))];
         assert!(matches!(
-            registry.assign(&mut table, 0, 0, 1, |entry| entry.0),
+            registry.assign(&mut table[0], 0, 0, 1, |entry| entry.0),
             Err(Error::Pending)
         ));
         registry.commit_admission(admission).unwrap();
@@ -266,7 +265,7 @@ mod tests {
             entry.0
         };
         let pin = {
-            let assigned = registry.assign(&mut table, 0, 0, 1, inspect).unwrap();
+            let assigned = registry.assign(&mut table[0], 0, 0, 1, inspect).unwrap();
             assert!(registry.ledger.try_lock().is_some());
             assigned.record.1 += 1;
             assigned.pin
@@ -279,7 +278,7 @@ mod tests {
         let receipt = registry.withdraw(pin, 0, 0, 1, || Some(first)).unwrap();
         assert_eq!(registry.consume_return(receipt, 0, 1, first), Ok(0));
         assert!(matches!(
-            registry.assign(&mut table, 0, 0, 1, inspect),
+            registry.assign(&mut table[0], 0, 0, 1, inspect),
             Err(Error::StalePin)
         ));
         let detached = registry.detach(&mut table, 0, inspect).unwrap();
@@ -305,7 +304,7 @@ mod tests {
         registry.commit_admission(first_admission).unwrap();
         let mut table = [Some(second), None];
         assert!(matches!(
-            registry.assign(&mut table, 0, 0, 1, |entry| *entry),
+            registry.assign(&mut table[0], 0, 0, 1, |entry| *entry),
             Err(Error::Mismatch)
         ));
         assert!(matches!(
@@ -317,7 +316,7 @@ mod tests {
             Err(Error::Missing)
         ));
         assert!(matches!(
-            registry.assign(&mut table, 2, 0, 1, |entry| *entry),
+            registry.assign(&mut table[0], 2, 0, 1, |entry| *entry),
             Err(Error::InvalidSlot)
         ));
         assert_eq!(table, [Some(second), None]);
@@ -331,7 +330,7 @@ mod tests {
         table[0] = Some(second);
         registry.commit_admission(admission).unwrap();
         let assigned = registry
-            .assign(&mut table, 0, 0, 1, |entry| *entry)
+            .assign(&mut table[0], 0, 0, 1, |entry| *entry)
             .unwrap();
         assert_eq!(*assigned.record, second);
         let receipt = registry
@@ -379,6 +378,43 @@ mod tests {
         });
         assert!(registry.is_empty());
         assert!(test_interrupts_enabled());
+    }
+
+    #[test]
+    fn assigning_one_selected_slot_leaves_unrelated_records_independently_borrowable() {
+        let registry = RootRegistry::<_, usize, 2>::new();
+        let primary = root(0x1000, 1, 7);
+        let other = root(0x2000, 2, 6);
+        for (index, root) in [primary, other].into_iter().enumerate() {
+            let admission = registry.begin_admission(index, root).unwrap();
+            registry.commit_admission(admission).unwrap();
+        }
+        let mut table = [Some((primary, 1)), Some((other, 2))];
+        let [peer, selected] = table.get_disjoint_mut([1, 0]).unwrap();
+        assert!(matches!(
+            registry.assign(selected, 1, 0, 1, |record| record.0),
+            Err(Error::Mismatch)
+        ));
+        let assigned = registry
+            .assign(selected, 0, 0, 1, |record| record.0)
+            .unwrap();
+        // Both loans are statically disjoint; no scheduler authority or
+        // second task loan is needed to mutate the peer's local bookkeeping.
+        peer.as_mut().unwrap().1 += 1;
+        assert_eq!(*assigned.record, (primary, 1));
+        assert!(registry.ledger.try_lock().is_some());
+        let receipt = registry
+            .withdraw(assigned.pin, 0, 0, 1, || Some(primary))
+            .unwrap();
+        assert_eq!(registry.consume_return(receipt, 0, 1, primary), Ok(0));
+        assert_eq!(table, [Some((primary, 1)), Some((other, 3))]);
+        for index in 0..2 {
+            let detached = registry
+                .detach(&mut table, index, |record| record.0)
+                .unwrap();
+            registry.commit_retirement(detached.retirement).unwrap();
+        }
+        assert!(registry.is_empty());
     }
 
     #[test]

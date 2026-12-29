@@ -30,14 +30,14 @@ pub(super) struct ExecutionLease<'scope, 'kernel, const N: usize> {
 impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
     /// Verify the exact slot before pinning. Only its task, rather than any
     /// file or process table authority, may be borrowed during execution.
-    pub(super) fn enter(
+    pub(super) fn prepare(
         run: BoundRun<NativeCpuSlot>,
         index: usize,
-        live: &'scope mut [Option<Live<'kernel>>; N],
+        live: &'scope mut Option<Live<'kernel>>,
         registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
         can_read: bool,
         external_files: bool,
-    ) -> PendingCompletion<'scope, 'kernel, N> {
+    ) -> Self {
         let cpu = native_bsp_slot().expect("entry requires verified BSP");
         assert_eq!(cpu, run.slot());
         assert!(paging::interrupts_disabled());
@@ -63,10 +63,9 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
             external_files,
             _local: core::marker::PhantomData,
         }
-        .execute()
     }
 
-    fn execute(self) -> PendingCompletion<'scope, 'kernel, N> {
+    pub(super) fn execute(self) -> PendingCompletion<'scope, 'kernel, N> {
         // Even a failed native entry must restore the kernel context before
         // the scheduler can withdraw the pin and retire the active grant.
         let result = self
