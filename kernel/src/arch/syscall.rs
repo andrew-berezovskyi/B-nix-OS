@@ -7,6 +7,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "vm-test")]
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
 
+pub(crate) use super::syscall_entry::EntryPhase;
+
 use super::{
     syscall_entry::{self, EntryScratch},
     user,
@@ -126,6 +128,24 @@ pub fn init() {
         scratch.write(EntryScratch::new(rsp0 as u64, scratch.addr() as u64));
     }
     install_entry(scratch);
+    assert!(bsp_entry(EntryPhase::Idle).is_some());
+}
+
+/// Inspect only CPU-owned storage selected by the verified GDT/TSS owner.
+/// The alternate GS value is compared, never converted into a pointer.
+fn entry_bound(entry: &CpuEntry, top: u64, phase: EntryPhase) -> bool {
+    let alternate = read_msr(KERNEL_GS_BASE);
+    // SAFETY: Callers established this local CPU's registered entry and masked
+    // IRQs. Assembly cannot mutate the scratch during this short observation.
+    unsafe { (&*entry.0.get()).bound(top, alternate, phase) }
+}
+
+pub(crate) fn bsp_entry(phase: EntryPhase) -> Option<(super::mp::NativeCpuSlot, u64)> {
+    if !super::paging::interrupts_disabled() {
+        return None;
+    }
+    let (slot, top) = super::mp::registered_bsp_rsp0()?;
+    entry_bound(&BSP_ENTRY, top, phase).then_some((slot, top))
 }
 
 fn install_entry(scratch: *mut EntryScratch) {
@@ -174,11 +194,7 @@ pub(super) fn parked_ap_entry_valid(slot: usize, lapic: u32, rsp0: u64, bytes: u
     {
         return false;
     }
-    let scratch = AP_ENTRY[slot].0.get();
-    // SAFETY: The verified local owner alone initialized its immutable scratch.
-    // A parked AP observes this only with IRQs masked outside every user slice.
-    let matches = unsafe { (&*scratch).parked_matches(rsp0, scratch.addr() as u64) };
-    matches && read_msr(KERNEL_GS_BASE) == scratch.addr() as u64
+    entry_bound(&AP_ENTRY[slot], rsp0, EntryPhase::Idle)
 }
 
 pub(super) fn parked_ap_entries() -> usize {
@@ -283,10 +299,14 @@ pub(super) fn ap_exception_frame(address: usize, bytes: usize) -> bool {
 #[unsafe(no_mangle)]
 extern "C" fn bnix_syscall_dispatch(raw: *mut Frame, scratch: *const EntryScratch) -> u64 {
     assert!(super::paging::interrupts_disabled());
-    let bsp = super::mp::native_bsp_slot().is_some();
-    if bsp {
+    if let Some((_, top)) = bsp_entry(EntryPhase::Running) {
         assert!(core::ptr::eq(scratch, BSP_ENTRY.0.get()));
         assert!(raw.is_aligned() && user::on_rsp0(raw.addr(), size_of::<Frame>()));
+        // The entry assembly pushes exactly one normalized frame from RSP0.
+        assert_eq!(
+            raw.addr().checked_add(size_of::<Frame>()),
+            Some(top as usize)
+        );
     } else {
         #[cfg(feature = "vm-test")]
         assert!(valid_ap_frame(raw, scratch));
