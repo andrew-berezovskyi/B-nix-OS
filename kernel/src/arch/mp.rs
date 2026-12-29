@@ -210,6 +210,13 @@ impl DescriptorPointer {
     const EMPTY: Self = Self { limit: 0, base: 0 };
 }
 
+#[cfg(not(feature = "vm-test"))]
+#[derive(Clone, Copy)]
+struct BootPolicy {
+    fsgsbase: bool,
+    protections: paging::Policy,
+}
+
 #[repr(C)]
 struct Cpu {
     stack_top: u64,
@@ -224,7 +231,7 @@ struct Cpu {
     rsp0: u64,
     topology_slot: usize,
     #[cfg(not(feature = "vm-test"))]
-    bsp_fsgsbase: bool,
+    boot_policy: BootPolicy,
 }
 
 impl Cpu {
@@ -242,7 +249,10 @@ impl Cpu {
             rsp0: 0,
             topology_slot: usize::MAX,
             #[cfg(not(feature = "vm-test"))]
-            bsp_fsgsbase: false,
+            boot_policy: BootPolicy {
+                fsgsbase: false,
+                protections: paging::Policy::from_leaf7(0),
+            },
         }
     }
 }
@@ -391,7 +401,11 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
     // Freeze the BSP's user-visible feature floor before any secondary
     // CPU receives its private launch descriptor.
     #[cfg(not(feature = "vm-test"))]
-    let bsp_fsgsbase = super::cpu::detect()?.fsgsbase;
+    let policy = BootPolicy {
+        fsgsbase: super::cpu::detect()?.fsgsbase,
+        // The loader root is still active on the BSP. Only observe CPUID.
+        protections: paging::user_capabilities(),
+    };
     let stacks = guarded_stacks();
     for (ap_index, (slot, &lapic_id)) in boot
         .cpus()
@@ -410,7 +424,7 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
         // SAFETY: The BSP still exclusively owns this unpublished descriptor.
         // Its immutable policy accompanies the existing CPU release.
         unsafe {
-            addr_of_mut!((*slot_state).bsp_fsgsbase).write(bsp_fsgsbase);
+            addr_of_mut!((*slot_state).boot_policy).write(policy);
         }
         IDENTITIES
             .reserve(slot, gdt)
@@ -481,7 +495,7 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
     } else {
         // Each retired control pair includes the AP's local policy readback.
         report(format_args!(
-            " fxsave={entry_registered} tls=clear policy=matched"
+            " fxsave={entry_registered} tls=clear policy=matched protection_readbacks={entry_registered}"
         ));
     }
     Ok(())
@@ -505,12 +519,12 @@ fn wait_control_retired(
 }
 
 #[cfg(not(feature = "vm-test"))]
-fn boot_fsgsbase(slot: usize, lapic: u32) -> Option<bool> {
+fn boot_policy(slot: usize, lapic: u32) -> Option<BootPolicy> {
     let index = secondary_route(slot, lapic)?.secondary_index()?;
     let cpu = CPUS.0.get().cast::<Cpu>().wrapping_add(index);
     // SAFETY: The confirmed secondary's dense descriptor was published
     // before launch and this field has no writer after the release.
-    Some(unsafe { (*cpu).bsp_fsgsbase })
+    Some(unsafe { (*cpu).boot_policy })
 }
 
 fn run_boot_control(slot: usize, lapic: u32, root: u64, rsp0: u64) -> bool {
@@ -532,11 +546,13 @@ fn run_boot_control(slot: usize, lapic: u32, root: u64, rsp0: u64) -> bool {
         return false;
     };
     #[cfg(not(feature = "vm-test"))]
-    let Some(policy) = boot_fsgsbase(slot, lapic) else {
+    let Some(policy) = boot_policy(slot, lapic) else {
         return false;
     };
     #[cfg(not(feature = "vm-test"))]
-    if !super::user::init_parked_state(policy, features.fsgsbase) {
+    if !super::user::init_parked_state(policy.fsgsbase, features.fsgsbase)
+        || !paging::apply_user_policy(policy.protections)
+    {
         return false;
     }
     #[cfg(feature = "vm-test")]
@@ -571,7 +587,9 @@ fn run_boot_control(slot: usize, lapic: u32, root: u64, rsp0: u64) -> bool {
         return false;
     }
     #[cfg(not(feature = "vm-test"))]
-    if !super::user::idle_extended_state(policy) {
+    if !super::user::idle_extended_state(policy.fsgsbase)
+        || !paging::user_policy_confirmed(policy.protections)
+    {
         return false;
     }
     // This read-only local hardware observation grants no interrupt owner.
@@ -658,6 +676,20 @@ pub(crate) fn complete_timer_boot(boot: &Boot) -> Result<(), &'static str> {
         return Ok(());
     }
     let owners = || (0..cpus).filter(|&slot| slot != boot.bsp());
+    // Every owner retired both registration jobs under its published policy.
+    // Compare the actual BSP readback to that same immutable launch snapshot
+    // before resolving either local timers or authority-unavailable parking.
+    if aps > AP_COUNT {
+        return Err("AP policies exceed the descriptor capacity");
+    }
+    for index in 0..aps {
+        let cpu = CPUS.0.get().cast::<Cpu>().wrapping_add(index);
+        // SAFETY: The BSP published exactly one immutable policy per dense
+        // secondary descriptor. Handoff is complete and no AP writes it.
+        if !paging::user_policy_confirmed(unsafe { (*cpu).boot_policy.protections }) {
+            return Err("BSP/AP supervisor protection policy disagreement");
+        }
+    }
     if super::local_apic::observation().is_none() {
         TIMER_RESOLUTION.store(RESOLVE_UNAVAILABLE, Ordering::Release);
         let mut skipped = 0;
@@ -794,14 +826,15 @@ fn run_timer_control(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64) {
     {
         super::halt();
     }
-    let Some(policy) = boot_fsgsbase(slot, lapic) else {
+    let Some(policy) = boot_policy(slot, lapic) else {
         super::halt();
     };
     let bytes = STACK_BYTES as u64;
     let parked = || {
         paging::root() == root
             && normal_timer_stack_valid(slot, lapic, top, bytes)
-            && super::user::idle_extended_state(policy)
+            && super::user::idle_extended_state(policy.fsgsbase)
+            && paging::user_policy_confirmed(policy.protections)
             && super::syscall::parked_ap_entry_valid(slot, lapic, rsp0, bytes)
     };
     let delivered = parked() && local_apic_timer::run(slot, lapic, root, top, bytes, Pulse::Boot);
