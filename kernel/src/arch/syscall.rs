@@ -249,6 +249,17 @@ pub(crate) fn ap_native_slot() -> Option<super::mp::NativeCpuSlot> {
     (read_msr(KERNEL_GS_BASE) == entry.0.get().addr() as u64).then_some(owner)
 }
 
+/// A scoped CPU identity alone does not establish whether a continuation
+/// exists. Check the same local scratch contract used at BSP boundaries.
+#[cfg(feature = "vm-test")]
+pub(crate) fn ap_entry(phase: EntryPhase) -> Option<super::mp::NativeCpuSlot> {
+    let slot = ap_native_slot()?;
+    // The scoped owner published the verified stack before releasing AP_SLOT.
+    // Do not inspect live SS here: exception entry can be mid-transition.
+    let top = AP_TOP.load(Ordering::Relaxed);
+    entry_bound(&AP_ENTRY[slot.index()], top, phase).then_some(slot)
+}
+
 /// Install a short-lived ordinary entry owner on the checked private AP.
 /// The caller is the AP dispatcher that validated this TSS RSP0 at rendezvous.
 #[cfg(feature = "vm-test")]
@@ -283,11 +294,17 @@ pub(super) fn with_ap_entry<T>(
     AP_TOP.store(rsp0, Ordering::Relaxed);
     AP_BYTES.store(bytes, Ordering::Relaxed);
     AP_SLOT.store(slot, Ordering::Release);
+    assert_eq!(
+        ap_entry(EntryPhase::Idle).map(|cpu| cpu.index()),
+        Some(slot)
+    );
+    assert!(ap_entry(EntryPhase::Running).is_none());
     let result = operation();
-    // SAFETY: This same owner just returned from the ordinary continuation
-    // with masked IRQs. No user entry or later access can run concurrently.
-    let clear = unsafe { (&*scratch).continuation_clear() };
-    assert!(clear && ap_native_slot().is_some());
+    assert_eq!(
+        ap_entry(EntryPhase::Idle).map(|cpu| cpu.index()),
+        Some(slot)
+    );
+    assert!(ap_entry(EntryPhase::Running).is_none());
     assert_eq!(AP_SLOT.swap(usize::MAX - 1, Ordering::AcqRel), slot);
     for (register, previous) in [KERNEL_GS_BASE, STAR, LSTAR, FMASK, EFER]
         .into_iter()
@@ -302,7 +319,7 @@ pub(super) fn with_ap_entry<T>(
 
 #[cfg(feature = "vm-test")]
 fn valid_ap_frame(raw: *mut Frame, scratch: *const EntryScratch) -> bool {
-    let Some(slot) = ap_native_slot() else {
+    let Some(slot) = ap_entry(EntryPhase::Running) else {
         return false;
     };
     core::ptr::eq(scratch, AP_ENTRY[slot.index()].0.get())
@@ -323,7 +340,7 @@ fn exact_ap_rsp0(address: usize, frame_bytes: usize) -> bool {
 /// the same scoped ordinary AP owner and exact complete normalized frame.
 #[cfg(feature = "vm-test")]
 pub(super) fn ap_exception_frame(address: usize, bytes: usize) -> bool {
-    ap_native_slot().is_some()
+    ap_entry(EntryPhase::Running).is_some()
         && address.is_multiple_of(size_of::<u64>())
         && exact_ap_rsp0(address, bytes)
 }

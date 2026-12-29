@@ -133,7 +133,7 @@ fn current_native_slot(phase: arch::syscall::EntryPhase) -> Option<arch::mp::Nat
     }
     let bsp = arch::syscall::bsp_entry(phase).map(|(slot, _)| slot);
     #[cfg(feature = "vm-test")]
-    let bsp = bsp.or_else(arch::syscall::ap_native_slot);
+    let bsp = bsp.or_else(|| arch::syscall::ap_entry(phase));
     bsp
 }
 
@@ -244,7 +244,7 @@ pub(crate) fn run_ap_terminal(
     entry: u64,
     stack: u64,
 ) -> Result<Outcome, Error> {
-    let slot = arch::syscall::ap_native_slot()
+    let slot = arch::syscall::ap_entry(arch::syscall::EntryPhase::Idle)
         .ok_or(Error::Control("missing scoped ordinary AP entry"))?;
     assert!(NATIVE_ACTIVE.vacant(slot.index()));
     let result = run(space, entry, stack);
