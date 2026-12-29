@@ -2,7 +2,7 @@
 
 ## Current baseline
 
-Start at [scoped successor](checkpoints/2026-12-29.md#scoped-successor). Confirm the current remote codex/m4-dec20-integration SHA before advancing. It reached eda81c2 after successful unlink verification. Check candidates in ancestry order under codex/m4-dec29-: reclaim-combined (b3cfc62), scope-recovery (77673a9), timer-owner (starts with 587bc44). Require all eight jobs including ordinary-combined-storage from b3cfc62 onward. Verify the pinned host suite and focused guests on the actual combined commit. Preserve separate failing logs and check CPU and storage manifests in ~/bnix-m4-<short-sha>/target/.
+Start at [direct multi-operation failure and AP rearm](checkpoints/2026-12-29.md#direct-multi-operation-failure-and-ap-rearm). Check the remote codex/m4-dec20-integration SHA against b3cfc62 and scope-recovery (77673a9). The timer-owner candidate 74a0bfd failed ordinary storage. Keep the failure even if entry-mount-policy (53154a0) passes. Require all eight jobs including ordinary-combined-storage. Verify the pinned host suite and focused guests on the actual combined commit. Check CPU and storage manifests in ~/bnix-m4-<short-sha>/target/.
 
 The ordinary execution owner remains the BSP. Next establish CPU-local privileged entry and IRQ ownership, a local preemption and wake path, then concurrent dispatch with checked mapping lifetime, IPC and migration. In parallel reserve both current and prospective planner capacity, then prove native staged publication and interruption safety before allowing writes. Never infer writable tag 0x43 support from the portable mounted planner or inline guard.
 
