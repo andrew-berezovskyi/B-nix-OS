@@ -630,6 +630,14 @@ fn mounted_regular_file_32_mib_and_1_015_entry_namespace_survive_actual_reopen()
                 LENGTH
             );
             verify_payload(&data, false);
+            // Reading the entire file on the writer must leave the peer's
+            // identical descriptor ordinal at its own starting position.
+            assert_eq!(
+                owner
+                    .seek(id(2), peer, FileSeek::Current(0), lookup.writable())
+                    .unwrap(),
+                0
+            );
             assert_eq!(
                 owner
                     .seek(id(1), writer, FileSeek::Absolute(OFFSET), lookup.writable())
