@@ -6,10 +6,13 @@
 use core::arch::global_asm;
 use core::mem::size_of;
 use core::ptr::{addr_of, read_volatile, with_exposed_provenance_mut, write_volatile};
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+mod receipt;
 use super::{local_apic, mp, paging};
 use crate::boot::mp::MAX_CPUS;
+pub(super) use receipt::Pulse;
+use receipt::Receipt;
 
 pub(super) const VECTOR: u8 = 0xf2;
 pub(super) const SPURIOUS: u8 = 0xff;
@@ -28,10 +31,15 @@ const CURRENT: usize = 0x390;
 const DIVIDE: usize = 0x3e0;
 const LVTS: [usize; 7] = [TIMER, 0x330, 0x340, 0x350, 0x360, 0x370, 0x2f0];
 const POLLS: usize = 20_000_000;
-const EMPTY: u8 = 0;
-const ARMED: u8 = 1;
-const DELIVERED: u8 = 2;
-const CLOSED: u8 = 3;
+
+impl Pulse {
+    fn generation(self) -> u64 {
+        match self {
+            Self::Boot => mp::TIMER_CONTROL,
+            Self::Rearm => mp::PARKED_HANDOFF,
+        }
+    }
+}
 
 global_asm!(include_str!("local_apic_timer.S"));
 
@@ -43,39 +51,43 @@ unsafe extern "C" {
 }
 
 struct Slot {
-    phase: AtomicU8,
+    receipt: Receipt,
     lapic: AtomicU32,
     root: AtomicU64,
     stack_top: AtomicU64,
     stack_bytes: AtomicU64,
-    generation: AtomicU64,
 }
 
 impl Slot {
     const fn new() -> Self {
         Self {
-            phase: AtomicU8::new(EMPTY),
+            receipt: Receipt::new(),
             lapic: AtomicU32::new(u32::MAX),
             root: AtomicU64::new(0),
             stack_top: AtomicU64::new(0),
             stack_bytes: AtomicU64::new(0),
-            generation: AtomicU64::new(0),
         }
     }
 }
 
 static SLOTS: [Slot; MAX_CPUS] = [const { Slot::new() }; MAX_CPUS];
 
+/// The BSP reads only the per-generation events. It separately requires
+/// publication after the AP's masked restoration and queue transition.
+pub(super) fn counts(slot: usize, pulse: Pulse) -> (usize, usize) {
+    SLOTS[slot].receipt.counts(pulse)
+}
+
 /// A private local register accessor. Creation requires the CPU-local root,
 /// registry identity, current physical base/PAT, and published observation.
 struct Controller;
 
 impl Controller {
-    fn local(slot: usize, id: u32) -> Option<Self> {
+    fn local(slot: usize, id: u32, pulse: Pulse) -> Option<Self> {
         let observation = local_apic::observation()?;
         let hardware = local_apic::detect(false).ok()?;
         if slot >= observation.cpus
-            || !mp::timer_control_owned(slot, id)
+            || !mp::timer_control_owned(slot, id, pulse.generation())
             || !paging::interrupts_disabled()
             || hardware.physical() != observation.physical
             || hardware.id() != id
@@ -210,10 +222,27 @@ impl ParkedRegisters {
 /// Return false only when local access was never enabled or the private
 /// controller is demonstrably parked again. Failed mask restoration halts
 /// this AP and never retires its owner generation.
-pub(super) fn run(slot: usize, id: u32, root: u64, stack_top: u64, stack_bytes: u64) -> bool {
-    let Some(device) = Controller::local(slot, id) else {
+pub(super) fn run(
+    slot: usize,
+    id: u32,
+    root: u64,
+    stack_top: u64,
+    stack_bytes: u64,
+    pulse: Pulse,
+) -> bool {
+    let Some(device) = Controller::local(slot, id, pulse) else {
         return false;
     };
+    let owner = &SLOTS[slot];
+    if pulse == Pulse::Rearm
+        && (owner.receipt.counts(Pulse::Boot) != (1, 1)
+            || owner.lapic.load(Ordering::Relaxed) != id
+            || owner.root.load(Ordering::Relaxed) != root
+            || owner.stack_top.load(Ordering::Relaxed) != stack_top
+            || owner.stack_bytes.load(Ordering::Relaxed) != stack_bytes)
+    {
+        return false;
+    }
     let Some(saved) = ParkedRegisters::capture(&device) else {
         return false;
     };
@@ -242,14 +271,21 @@ pub(super) fn run(slot: usize, id: u32, root: u64, stack_top: u64, stack_bytes: 
         }
         return false;
     }
-    let owner = &SLOTS[slot];
-    assert_eq!(owner.phase.load(Ordering::Acquire), EMPTY);
-    owner.lapic.store(id, Ordering::Relaxed);
-    owner.root.store(root, Ordering::Relaxed);
-    owner.stack_top.store(stack_top, Ordering::Relaxed);
-    owner.stack_bytes.store(stack_bytes, Ordering::Relaxed);
-    owner.generation.store(mp::TIMER_CONTROL, Ordering::Relaxed);
-    owner.phase.store(ARMED, Ordering::Release);
+    // Only the registered AP can reach this point, with local IF clear.
+    // The first arm publishes the immutable binding. Its successor cannot
+    // replace the CPU, root, or stack, or consume an incomplete receipt.
+    if pulse == Pulse::Boot {
+        owner.lapic.store(id, Ordering::Relaxed);
+        owner.root.store(root, Ordering::Relaxed);
+        owner.stack_top.store(stack_top, Ordering::Relaxed);
+        owner.stack_bytes.store(stack_bytes, Ordering::Relaxed);
+    }
+    if !owner.receipt.arm(pulse) {
+        if !saved.restore(&device) {
+            super::halt();
+        }
+        return false;
+    }
     device.write(TIMER, u32::from(VECTOR));
     device.write(INITIAL, 250_000);
     let armed = device.read(TIMER) & (MASKED | 0xff | 3 << 17) == u32::from(VECTOR)
@@ -260,7 +296,7 @@ pub(super) fn run(slot: usize, id: u32, root: u64, stack_top: u64, stack_bytes: 
             // sources are masked, the exact owner and guarded stack are live.
             // The window has no HLT and closes with CLI on every return.
             unsafe { bnix_ap_boot_timer_window() };
-            let delivered = owner.phase.load(Ordering::Acquire) == DELIVERED;
+            let delivered = owner.receipt.counts(pulse) == (1, 1);
             if !delivered {
                 core::hint::spin_loop();
             }
@@ -276,10 +312,10 @@ pub(super) fn run(slot: usize, id: u32, root: u64, stack_top: u64, stack_bytes: 
         && device.no_pending()
         && device.no_in_service()
         && paging::root() == root
-        && mp::timer_control_owned(slot, id)
+        && mp::timer_control_owned(slot, id, pulse.generation())
         && paging::interrupts_disabled();
     if !success {
-        owner.phase.store(CLOSED, Ordering::Release);
+        owner.receipt.close();
     }
     success
 }
@@ -299,14 +335,14 @@ extern "C" fn bnix_ap_boot_timer_irq(frame: *const HardwareFrame) {
         super::halt();
     };
     let id = hardware.id();
-    let Some((slot, owner)) = SLOTS.iter().enumerate().find(|(slot, owner)| {
-        owner.phase.load(Ordering::Acquire) == ARMED
-            && owner.lapic.load(Ordering::Relaxed) == id
-            && mp::registered_ap(*slot, id)
+    let Some((slot, owner, pulse)) = SLOTS.iter().enumerate().find_map(|(slot, owner)| {
+        let pulse = owner.receipt.armed()?;
+        (owner.lapic.load(Ordering::Relaxed) == id && mp::registered_ap(slot, id))
+            .then_some((slot, owner, pulse))
     }) else {
         super::halt();
     };
-    let Some(device) = Controller::local(slot, id) else {
+    let Some(device) = Controller::local(slot, id, pulse) else {
         super::halt();
     };
     let top = owner.stack_top.load(Ordering::Relaxed);
@@ -317,7 +353,6 @@ extern "C" fn bnix_ap_boot_timer_irq(frame: *const HardwareFrame) {
         && end.is_some_and(|end| end <= top)
         && frame.is_aligned();
     let context_valid = on_stack
-        && owner.generation.load(Ordering::Relaxed) == mp::TIMER_CONTROL
         && owner.root.load(Ordering::Relaxed) == paging::root()
         && mp::normal_timer_stack_valid(slot, id, top, bytes)
         && paging::interrupts_disabled();
@@ -338,15 +373,11 @@ extern "C" fn bnix_ap_boot_timer_irq(frame: *const HardwareFrame) {
         false
     };
     let masked = device.mask_timer();
+    let delivered = frame_valid && masked && owner.receipt.record_delivery(pulse);
+    // Write EOI only for the sole in-service timer, and publish its distinct
+    // receipt only after the hardware confirms that the ISR is empty.
     let acknowledged = device.acknowledge_timer();
-    if !frame_valid || !masked || !acknowledged {
-        super::halt();
-    }
-    if owner
-        .phase
-        .compare_exchange(ARMED, DELIVERED, Ordering::Release, Ordering::Relaxed)
-        .is_err()
-    {
+    if !delivered || !acknowledged || !owner.receipt.record_eoi(pulse) {
         super::halt();
     }
 }
