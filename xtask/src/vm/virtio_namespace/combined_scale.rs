@@ -618,7 +618,8 @@ fn publish_expected(
     println!("slot={checkpoint} staged={} mixed={rejected}", order.len());
     let patched = before.checkpoint.generation.get() == 9;
     let expected = if patched { PUBLISHED_CRC } else { INITIAL_CRC };
-    assert_eq!(logical_crc(path, patched, false), expected);
+    let prior_scratch = contract::resources(before.checkpoint.generation.get());
+    assert_eq!(logical_crc(path, &prior_scratch, patched, false), expected);
     file.seek(SeekFrom::Start((FIRST + checkpoint) * WIDTH as u64))
         .unwrap();
     file.write_all(sector(image, checkpoint)).unwrap();
@@ -660,7 +661,8 @@ fn verify_scale_fallback(path: &Path, file: &mut File, image: &mut [u8]) {
         } else {
             assert!(matches!(state.other, Err(CopyError::RootChecksum)));
         }
-        assert_eq!(logical_crc(path, true, false), PUBLISHED_CRC);
+        let scratch = contract::resources(state.checkpoint.generation.get());
+        assert_eq!(logical_crc(path, &scratch, true, false), PUBLISHED_CRC);
         assert_ne!(full_compare(path, image), CREATED_SHA256);
         if lba == 1114 {
             flip(file, image, 1109);
