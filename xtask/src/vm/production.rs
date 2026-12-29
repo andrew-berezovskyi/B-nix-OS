@@ -3058,6 +3058,13 @@ fn terminal_boot(log: &str, allow_user_fault: bool) -> Result {
     if archive.next() != Some(ARCHIVE_READY) || archive.next().is_some() {
         return Err("missing or conflicting read-only init archive evidence".into());
     }
+    if log
+        .lines()
+        .take_while(|line| *line != ARCHIVE_READY)
+        .any(|line| line == INIT_STARTED || line.starts_with("BNIX_INIT_READY ") || line == READY)
+    {
+        return Err("native execution preceded init archive validation".into());
+    }
     if !log.ends_with('\n')
         || log.lines().next_back() != Some(READY)
         || log.lines().filter(|line| *line == READY).count() != 1
@@ -3329,6 +3336,9 @@ mod tests {
         assert!(terminal_boot(&format!("{READY}\n"), false).is_err());
         assert!(terminal_boot(&format!("{ARCHIVE_READY}\n{boot}"), false).is_err());
         assert!(terminal_boot(&boot.replace("ro-nx", "rw-nx"), false).is_err());
+        for marker in [INIT_STARTED, "BNIX_INIT_READY abi=1 exit=0 frames=restored"] {
+            assert!(terminal_boot(&format!("{marker}\n{boot}"), false).is_err());
+        }
         for suffix in ["BNIX_PANIC", "BNIX_AP_REPEAT_WAKE_FAILURE\n", READY, "\n"] {
             assert!(terminal_boot(&format!("{boot}{suffix}"), false).is_err());
         }
