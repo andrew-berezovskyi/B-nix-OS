@@ -432,6 +432,105 @@ fn combined_scale_enrollment_requires_both_full_banks_before_either_loan() {
     assert_eq!(banks.identity(), identity);
 }
 
+// The retained slot must still be accessed through the real reader. The
+// planner never reads either unallocated destination from the underlying file.
+struct PeerReader<'a> {
+    media: &'a mut Media,
+    requests: Vec<u64>,
+    short: Option<u64>,
+}
+
+impl BlockDevice for PeerReader<'_> {
+    type Error = io::Error;
+
+    fn geometry(&self) -> Geometry {
+        self.media.geometry()
+    }
+
+    fn read_blocks(&mut self, range: Range<u64>, output: &mut [u8]) -> io::Result<usize> {
+        let lba = range.start;
+        assert_eq!(range.end, lba + 1);
+        assert!(matches!(lba, 1 | 3));
+        self.requests.push(lba);
+        let count = self.media.read_blocks(range, output)?;
+        Ok(if Some(lba) == self.short {
+            count - 1
+        } else {
+            count
+        })
+    }
+}
+
+fn check_projected_pair(
+    media: &mut Media,
+    old: Snapshot,
+    record: &[u8; WIDTH],
+    root: &[u8; WIDTH],
+) -> Checkpoint {
+    let mut reader = PeerReader {
+        media,
+        requests: Vec::new(),
+        short: None,
+    };
+    let mut scratch = [0; WIDTH];
+    let next = Checkpoint::decode(geometry(), record).unwrap();
+    assert_eq!((next.generation.get(), next.root_lba), (9, 1109));
+    assert_eq!(next.root_checksum, bnix_rootfs::root_checksum(root));
+    preflight::verify_pair(&mut reader, old, record, root, &mut scratch).unwrap();
+    assert_eq!(reader.requests, [1, 3]);
+
+    // Valid separately encoded records cannot substitute a different point
+    // or bind the new root to the old peer checksum.
+    for other in [
+        old.current,
+        Checkpoint {
+            generation: core::num::NonZeroU64::new(10).unwrap(),
+            ..next
+        },
+        Checkpoint {
+            root_lba: 1108,
+            ..next
+        },
+        Checkpoint {
+            root_checksum: old.current.root_checksum,
+            ..next
+        },
+        Checkpoint {
+            volume: guid(TAG, 2),
+            ..next
+        },
+    ] {
+        let mut displaced = [0; WIDTH];
+        other.encode(geometry(), &mut displaced).unwrap();
+        assert_eq!(
+            preflight::verify_pair(&mut reader, old, &displaced, root, &mut scratch),
+            Err("combined-preview-checkpoint")
+        );
+    }
+    assert_eq!(reader.requests, [1, 3]);
+    let mut different = old;
+    different.current.root_checksum = old.previous.root_checksum;
+    assert_eq!(
+        preflight::verify_pair(&mut reader, different, record, root, &mut scratch),
+        Err("combined-preview-peer")
+    );
+    let wrong_slot = Snapshot { slot: 0, ..old };
+    assert_eq!(
+        preflight::verify_pair(&mut reader, wrong_slot, record, root, &mut scratch),
+        Err("combined-preview-retained")
+    );
+    // Ordinary recovery allows just one good slot; the projection requires
+    // both. Even a correct-looking sector with a short count cannot qualify.
+    for lba in [1, 3] {
+        reader.short = Some(lba);
+        assert_eq!(
+            preflight::verify_pair(&mut reader, old, record, root, &mut scratch),
+            Err("combined-preview-peer")
+        );
+    }
+    next
+}
+
 #[test]
 fn combined_scale_mounted_range_uses_exact_banks_and_publishes_the_wire_oracle() {
     let nonce = SystemTime::now()
@@ -484,6 +583,7 @@ fn combined_scale_mounted_range_uses_exact_banks_and_publishes_the_wire_oracle()
     let mut preview = |lookup: &mut [Option<inode_index::Entry>], pages: &mut [[u8; WIDTH]]| {
         preflight::check(
             &mut preview_device,
+            old,
             file_write::PlannerScratch {
                 nodes: &mut banks.nodes,
                 jobs: &mut banks.jobs,
@@ -515,12 +615,17 @@ fn combined_scale_mounted_range_uses_exact_banks_and_publishes_the_wire_oracle()
         (view.inode, view.offset, view.length, view.scan),
         (2, OFFSET as u64, PATCH.len() as u64, 86)
     );
+    let projected_slot = pages[5];
+    let projected_root = pages[0];
+    let next = check_projected_pair(&mut preview_device, old, &projected_slot, &projected_root);
     assert_eq!(banks.identity(), identity);
     assert_eq!(banks.check(&mut preview_device, old), counts);
     drop(preview_device);
     assert_eq!(full_compare(&path, &image), INITIAL_SHA256);
     // From here on only the mounted writer changes the fixture.
     expected_patch(&mut image);
+    assert_eq!(sector(&mut image, 0), projected_slot);
+    assert_eq!(sector(&mut image, 1109), projected_root);
     let mut disk = Fixture {
         media,
         expected: &mut image,
@@ -544,6 +649,14 @@ fn combined_scale_mounted_range_uses_exact_banks_and_publishes_the_wire_oracle()
     let observed = recovered(&mut disk.media);
     assert_eq!(observed, disk.guard.snapshot());
     assert_eq!(observed.current, checkpoint);
+    assert_eq!(
+        observed,
+        Snapshot {
+            slot: old.slot ^ 1,
+            current: next,
+            previous: old.current
+        }
+    );
     assert_eq!(disk.banks.check(&mut disk.media, observed), (1023, 1021));
     drop(disk);
     let reopened = ExpectedTree {

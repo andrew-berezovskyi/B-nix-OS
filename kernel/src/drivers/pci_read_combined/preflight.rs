@@ -2,10 +2,13 @@
 //! Only an immutable patch and a reader are accepted; pages never reach a write path.
 
 use super::{contract, report_patch, wire};
-use bnix_gpt::block::BlockDevice;
+use bnix_gpt::{Geometry, block::BlockDevice};
 use bnix_rootfs::{
+    Checkpoint,
     file::Credentials,
     file_write::{self, PlannerScratch, Request, StreamScratch},
+    publication_guard::Snapshot,
+    recover, root_checksum,
     volume_read::PathScratch,
 };
 use contract::{WIDTH, extent};
@@ -27,6 +30,7 @@ pub(super) struct Preview {
 #[inline(never)]
 pub(super) fn check(
     device: &mut impl BlockDevice,
+    retained: Snapshot,
     planner: PlannerScratch<'_>,
     path: PathScratch<'_>,
     sectors: &mut [[u8; WIDTH]],
@@ -131,6 +135,25 @@ pub(super) fn check(
     if root != transfer {
         return Err("combined-preview-root");
     }
+    // Reuse the transfer page for the candidate record and the obsolete
+    // leaf for recovery scratch. The real selected slot stays on the reader.
+    let generation = retained
+        .current
+        .generation
+        .get()
+        .checked_add(1)
+        .and_then(NonZeroU64::new)
+        .ok_or("combined-preview-generation")?;
+    let candidate = Checkpoint {
+        volume: retained.current.volume,
+        generation,
+        root_lba: plan.root_lba,
+        root_checksum: root_checksum(root),
+    };
+    candidate
+        .encode(device.geometry(), transfer)
+        .map_err(|_| "combined-preview-encode")?;
+    verify_pair(device, retained, transfer, root, leaf)?;
     Ok(Preview {
         stages,
         inode: inode_id,
@@ -139,4 +162,80 @@ pub(super) fn check(
         data_checked,
         scan: limits.scan,
     })
+}
+
+// A private two-sector overlay, never a writable backend. Recovery reads the
+// proposed slot and planned root from memory. The retained slot and its exact
+// root still come from the exclusive reader. No other LBA is in this view.
+struct Prospective<'a, D> {
+    device: &'a mut D,
+    record: &'a [u8; WIDTH],
+    root: &'a [u8; WIDTH],
+}
+
+impl<D: BlockDevice> BlockDevice for Prospective<'_, D> {
+    type Error = ();
+
+    fn geometry(&self) -> Geometry {
+        self.device.geometry()
+    }
+
+    fn read_blocks(&mut self, range: core::ops::Range<u64>, out: &mut [u8]) -> Result<usize, ()> {
+        if out.len() != WIDTH || range.end.checked_sub(range.start) != Some(1) {
+            return Err(());
+        }
+        match range.start {
+            0 => out.copy_from_slice(self.record),
+            1109 => out.copy_from_slice(self.root),
+            1 | 3 => return self.device.read_blocks(range, out).map_err(|_| ()),
+            _ => return Err(()),
+        }
+        Ok(WIDTH)
+    }
+}
+
+/// Recovery may accept a single surviving checkpoint. This projection must
+/// instead select the new page and retain the *complete* prior selected point.
+/// No other staged pages, allocation summaries or durability are inferred.
+pub(super) fn verify_pair(
+    device: &mut impl BlockDevice,
+    retained: Snapshot,
+    record: &[u8; WIDTH],
+    root: &[u8; WIDTH],
+    scratch: &mut [u8; WIDTH],
+) -> Result<(), &'static str> {
+    let geometry = device.geometry();
+    if geometry != contract::geometry()
+        || retained.slot != 1
+        || retained.current.volume != contract::VOLUME
+        || retained.previous.volume != contract::VOLUME
+        || retained.current.generation.get() != 8
+        || contract::expected_slot(retained.current, retained.previous) != Some(retained.slot)
+    {
+        return Err("combined-preview-retained");
+    }
+    let proposed =
+        Checkpoint::decode(geometry, record).map_err(|_| "combined-preview-checkpoint")?;
+    if contract::expected_slot(proposed, retained.current) != Some(retained.slot ^ 1)
+        || proposed.volume != retained.current.volume
+        || proposed.root_checksum != root_checksum(root)
+    {
+        return Err("combined-preview-checkpoint");
+    }
+    let observed = recover(
+        &mut Prospective {
+            device,
+            record,
+            root,
+        },
+        scratch,
+    )
+    .map_err(|_| "combined-preview-recovery")?;
+    if observed.slot != (retained.slot ^ 1)
+        || observed.checkpoint != proposed
+        || observed.other.ok() != Some(retained.current)
+    {
+        return Err("combined-preview-peer");
+    }
+    Ok(())
 }

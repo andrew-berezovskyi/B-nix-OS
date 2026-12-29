@@ -57,6 +57,7 @@ pub(super) fn verify(
     let scan = inventory.scratch();
     let result = preflight::check(
         &mut PlannerRead::new(device),
+        state,
         arrays.scratch(),
         PathScratch {
             index: &mut index,
