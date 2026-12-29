@@ -1,4 +1,6 @@
-use super::super::layout::contract::{Scratch, Tree, check_pair, resources};
+use super::super::layout::contract::{
+    Scratch, Tree, TreeView, check_pair, check_tree, check_views, resources,
+};
 use super::*;
 use core::num::NonZeroU32;
 
@@ -91,6 +93,73 @@ fn both_recovered_roots_need_the_exact_combined_maps_in_logical_order() {
             )
             .is_err()
         );
+    }
+}
+
+#[test]
+fn reusable_banks_keep_their_full_allocation_and_validate_only_the_completed_prefix() {
+    let limits = resources(9);
+    for phase in [8, 9] {
+        let (slot, mut selected, mut peer) = observations(phase);
+        // Reserve both banks to fit the larger tree before scanning either one.
+        // A tail from the other scan is not part of this inventory.
+        for tree in [&mut selected, &mut peer] {
+            tree.claims.resize(limits.planner.claims, extent(90, 91));
+        }
+        let identity = |tree: &Tree| {
+            (
+                tree.claims.as_ptr(),
+                tree.claims.len(),
+                tree.claims.capacity(),
+            )
+        };
+        let before = (identity(&selected), identity(&peer));
+        fn view(tree: &Tree) -> Result<TreeView<'_>, &'static str> {
+            TreeView::from_scan(tree.point, &tree.sector, &tree.summary, &tree.claims)
+        }
+        {
+            let current = view(&selected).unwrap();
+            let retained = view(&peer).unwrap();
+            check_views(geometry(), slot, &current, &retained, &limits).unwrap();
+            check_tree(geometry(), &current, peer.point, &limits).unwrap();
+            check_tree(geometry(), &retained, selected.point, &limits).unwrap();
+            // The G8 tree keeps root 2 when scanning with G7 and root
+            // 1109 when scanning with G9. The peer key alone is insufficient.
+            if phase == 9 {
+                let (_, _, old_peer) = observations(8);
+                assert!(check_tree(geometry(), &retained, old_peer.point, &limits).is_err());
+            }
+        }
+        assert_eq!((identity(&selected), identity(&peer)), before);
+        assert!(check_pair(geometry(), slot, &selected, &peer, &limits).is_err());
+        for tree in [&selected, &peer] {
+            let short = tree.summary.extent_count - 1;
+            assert!(
+                TreeView::from_scan(
+                    tree.point,
+                    &tree.sector,
+                    &tree.summary,
+                    &tree.claims[..short]
+                )
+                .is_err()
+            );
+            assert!(
+                TreeView::from_scan(tree.point, &tree.sector[..511], &tree.summary, &tree.claims)
+                    .is_err()
+            );
+        }
+        peer.claims[0] = extent(1106, 1107);
+        assert!(
+            check_views(
+                geometry(),
+                slot,
+                &view(&selected).unwrap(),
+                &view(&peer).unwrap(),
+                &limits
+            )
+            .is_err()
+        );
+        assert_eq!((identity(&selected), identity(&peer)), before);
     }
 }
 

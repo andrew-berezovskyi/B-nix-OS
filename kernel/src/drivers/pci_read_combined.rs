@@ -1,11 +1,10 @@
 //! One read-only synthetic 0x43 volume. Never used by writable admission.
 use super::{
-    BYTES, BlockDevice, Checkpoint, EMPTY_EXTENT, FrameAllocator, Inventory, MountedVolume,
-    Snapshot, Tables, inventory, prepare_native_mount, recover, release_rejected_mount,
-    run_read_callback,
+    BYTES, BlockDevice, EMPTY_EXTENT, FrameAllocator, Inventory, MountedVolume, Snapshot, Tables,
+    inventory, prepare_native_mount, recover, release_rejected_mount, run_read_callback,
     storage_native::{
         self,
-        contract::{self, Tree},
+        contract::{self, TreeView},
     },
 };
 
@@ -16,58 +15,43 @@ pub(super) const DISK_BLOCKS: u64 = 143_360;
 pub(super) const LAST: u64 = 64 + 131_072 - 1;
 
 #[inline(never)]
-fn scan(
-    device: &mut impl BlockDevice,
-    inventory: &mut Inventory,
-    point: Checkpoint,
-    other: Checkpoint,
-    budget: u32,
-) -> Result<Tree, &'static str> {
-    let summary = inventory::scan(device, point, Some(other), inventory.scratch(), budget)
-        .map_err(|_| "combined-inventory")?;
-    let mut sector = [0; BYTES];
-    sector.copy_from_slice(inventory.scratch().root);
-    let mut claims = core::mem::take(&mut inventory.claims);
-    if summary.extent_count > claims.len() {
-        return Err("combined-scratch");
-    }
-    claims.truncate(summary.extent_count);
-    Ok(Tree {
-        point,
-        sector,
-        summary,
-        claims,
-    })
-}
-
-#[inline(never)]
 fn validate(
     device: &mut impl BlockDevice,
     inventory: &mut Inventory,
     state: &Snapshot,
     limits: &contract::Scratch,
 ) -> Result<inventory::Summary, &'static str> {
-    let retained = scan(
+    // Only the claims and root sector must survive the second scan. Keep
+    // the selected bank in place for the later independent mounted scan.
+    let mut peer_claims = storage_native::filled(limits.previous_claims, EMPTY_EXTENT)?;
+    let peer_summary = inventory::scan(
         device,
-        inventory,
         state.previous,
-        state.current,
+        Some(state.current),
+        inventory::Scratch {
+            claims: &mut peer_claims,
+            ..inventory.scratch()
+        },
         limits.scan,
-    )?;
-    inventory.claims = storage_native::filled(limits.planner.claims, EMPTY_EXTENT)?;
-    let selected = scan(
+    )
+    .map_err(|_| "combined-inventory")?;
+    let mut peer_root = [0; BYTES];
+    peer_root.copy_from_slice(inventory.scratch().root);
+    let retained = TreeView::from_scan(state.previous, &peer_root, &peer_summary, &peer_claims)?;
+    let summary = inventory::scan(
         device,
-        inventory,
         state.current,
-        state.previous,
+        Some(state.previous),
+        inventory.scratch(),
         limits.scan,
-    )?;
-    contract::check_pair(device.geometry(), state.slot, &selected, &retained, limits)?;
+    )
+    .map_err(|_| "combined-inventory")?;
+    let scratch = inventory.scratch();
+    let selected = TreeView::from_scan(state.current, scratch.root, &summary, scratch.claims)?;
+    contract::check_views(device.geometry(), state.slot, &selected, &retained, limits)?;
     wire::inspect(device, state.current.generation.get())?;
-    // Reuse the selected storage for the independent mounted-owner scan.
     // The retained bank drops before the reader callback.
-    inventory.claims = selected.claims;
-    Ok(selected.summary)
+    Ok(summary)
 }
 
 #[inline(never)]
@@ -101,7 +85,7 @@ pub(super) fn mount<T, D: BlockDevice>(
     let mut inventory = Inventory::with_capacity(
         limits.planner.nodes,
         limits.planner.jobs,
-        limits.previous_claims,
+        limits.planner.claims,
     )?;
     let summary = validate(device, &mut inventory, &state, &limits)?;
     let mut root = [0; BYTES];
