@@ -89,19 +89,20 @@ impl Scope {
     }
 
     #[cfg(feature = "storage-write-service")]
-    pub(super) fn planner_capacity(self) -> Result<Option<shape::Demand>, &'static str> {
+    pub(super) fn fixed_range_policy(self) -> Option<FixedRangePolicy> {
         match self {
-            // Both retained trees and the fixed-length replacement use the
-            // same single-page ceiling in the two enrolled planner scopes.
-            Self::NestedFixedRange | Self::NestedLargeFixedRange => {
-                shape::planner::publication_demand(
-                    [shape::SINGLE_PAGE; 3],
-                    shape::SINGLE_PAGE.nodes,
-                )
-                .map(Some)
-            }
-            _ => Ok(None),
+            Self::NestedFixedRange | Self::NestedLargeFixedRange => Some(FixedRangePolicy(())),
+            _ => None,
         }
+    }
+
+    #[cfg(feature = "storage-write-service")]
+    pub(super) fn planner_capacity(self) -> Result<Option<shape::Demand>, &'static str> {
+        self.fixed_range_policy()
+            .map(|policy| {
+                shape::planner::publication_demand([shape::SINGLE_PAGE; 3], policy.lookup())
+            })
+            .transpose()
     }
 
     pub(super) const fn fixed_stage_count(self) -> Option<u64> {
@@ -121,6 +122,33 @@ impl Scope {
             | Self::NestedDirectory
             | Self::NestedFixedRange
             | Self::NestedLargeFixedRange => 4,
+        }
+    }
+}
+
+/// A fixed-range mount can only carry the shallow policy selected by its
+/// enrolled authority. The driver checks each tree separately with Scope::budget.
+/// The mounted reader and planner retain their existing conservative ceilings.
+#[cfg(feature = "storage-write-service")]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct FixedRangePolicy(());
+
+#[cfg(feature = "storage-write-service")]
+impl FixedRangePolicy {
+    pub(crate) fn lookup(self) -> usize {
+        shape::SINGLE_PAGE.nodes
+    }
+
+    pub(crate) fn inventory_budget(self) -> u32 {
+        8
+    }
+
+    pub(crate) fn path(self) -> bnix_rootfs::volume_read::Limits {
+        use core::num::NonZeroU32;
+        bnix_rootfs::volume_read::Limits {
+            directory_blocks: NonZeroU32::new(4).unwrap(),
+            index_blocks: NonZeroU32::new(38).unwrap(),
+            data_transfer: NonZeroU32::MIN,
         }
     }
 }

@@ -221,6 +221,28 @@ impl StorageWritable<'_, '_> {
         )
     }
 
+    // A missing enrollment must stop boot before the mount callback. Never
+    // fall through to the less restrictive generic nested mode.
+    pub(crate) fn fixed_range_policy(
+        &self,
+    ) -> Result<storage_native::FixedRangePolicy, &'static str> {
+        let Some([authority]) = self.native.as_deref() else {
+            return Err("native-fixed-range-owner");
+        };
+        if self.poisoned
+            || self.planner_loan_active
+            || !self.nested_fixed_range_profile()
+            || authority.scope.guid(3) != self.volume_id()
+            || authority.planner.is_none()
+        {
+            return Err("native-fixed-range-owner");
+        }
+        authority
+            .scope
+            .fixed_range_policy()
+            .ok_or("native-fixed-range-owner")
+    }
+
     // Extraction requires a temporary authority value. Keep its frame off
     // the suspended ordinary userspace owner stack until the callback exits.
     #[inline(never)]

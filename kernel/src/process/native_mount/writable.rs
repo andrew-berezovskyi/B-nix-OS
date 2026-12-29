@@ -18,6 +18,8 @@ use bnix_rootfs::{
 use bnix_vfs::Seek;
 use core::num::{NonZeroU32, NonZeroU64};
 
+use crate::drivers::pci::FixedRangePolicy;
+
 use super::{
     BAD_ARGUMENT, BAD_HANDLE, CAPACITY, CreateKind, Error, FrameAllocator, IO_ERROR, MOUNT_PREFIX,
     MountBackend, OpenAccess, RemoveKind, SECTOR, Tables, boot_backend, elf, limits,
@@ -43,7 +45,25 @@ pub(crate) enum WriteMode {
     NestedCreate,
     NestedGeneral,
     NestedDirectory,
-    NestedFixedRange,
+    NestedFixedRange(FixedRangePolicy),
+}
+
+// The selected policy is a zero-sized proof of admission, carried by the
+// existing discriminator. It adds no owner field or new allocation.
+const _: () = assert!(core::mem::size_of::<WriteMode>() == 1);
+
+impl WriteMode {
+    fn fixed_range(self) -> Option<FixedRangePolicy> {
+        match self {
+            Self::NestedFixedRange(policy) => Some(policy),
+            _ => None,
+        }
+    }
+
+    fn inventory_budget(self) -> u32 {
+        self.fixed_range()
+            .map_or(8, FixedRangePolicy::inventory_budget)
+    }
 }
 
 struct FilesystemBuffers {
@@ -194,7 +214,7 @@ impl<I: AsMut<[Option<inode_index::Entry>]>> LookupBuffers<I> {
             index,
         }
     }
-    fn scratch(&mut self) -> LookupScratch<'_> {
+    fn scratch(&mut self, mode: WriteMode) -> LookupScratch<'_> {
         LookupScratch {
             root: &mut self.root,
             path: PathScratch {
@@ -203,7 +223,9 @@ impl<I: AsMut<[Option<inode_index::Entry>]>> LookupBuffers<I> {
                 sector: &mut self.sector,
                 inode: &mut self.inode,
             },
-            limits: limits(),
+            limits: mode
+                .fixed_range()
+                .map_or_else(limits, FixedRangePolicy::path),
         }
     }
 }
@@ -237,7 +259,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
         if self.mode == WriteMode::NestedDirectory && !matches!(access, Access::ReadOnly) {
             return Err(UNSUPPORTED);
         }
-        if self.mode == WriteMode::NestedFixedRange
+        if self.mode.fixed_range().is_some()
             && !matches!(access, Access::ReadOnly)
             && path != FIXED_RANGE_REPORT
         {
@@ -252,12 +274,13 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                 | WriteMode::NestedCreate
                 | WriteMode::NestedGeneral
                 | WriteMode::NestedDirectory
-                | WriteMode::NestedFixedRange
+                | WriteMode::NestedFixedRange(_)
         ) {
             self.volume
-                .open_path(id, path, access, self.lookup.scratch())
+                .open_path(id, path, access, self.lookup.scratch(self.mode))
         } else {
-            self.volume.open(id, path, access, self.lookup.scratch())
+            self.volume
+                .open(id, path, access, self.lookup.scratch(self.mode))
         };
         result.map_err(mount_error)
     }
@@ -267,7 +290,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                 id,
                 descriptor,
                 output,
-                self.lookup.scratch(),
+                self.lookup.scratch(self.mode),
                 ReadScratch {
                     inode: &mut [0; SECTOR],
                     sector: &mut [0; SECTOR],
@@ -278,7 +301,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
     }
     fn seek(&mut self, id: NonZeroU64, descriptor: usize, position: Seek) -> Result<u64, i64> {
         self.volume
-            .seek(id, descriptor, position, self.lookup.scratch())
+            .seek(id, descriptor, position, self.lookup.scratch(self.mode))
             .map_err(mount_error)
     }
     fn close(&mut self, id: NonZeroU64, descriptor: usize) -> Result<(), i64> {
@@ -287,7 +310,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
     fn write(&mut self, id: NonZeroU64, descriptor: usize, input: &[u8]) -> Result<usize, i64> {
         let options = WriteOptions {
             pinned: &[],
-            inventory_budget: 8,
+            inventory_budget: self.mode.inventory_budget(),
             transfer: NonZeroU32::MIN,
         };
         let result = match self.mode {
@@ -295,11 +318,11 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                 id,
                 descriptor,
                 input,
-                self.lookup.scratch(),
+                self.lookup.scratch(self.mode),
                 self.buffers.streaming(),
                 options,
             ),
-            WriteMode::NestedFixedRange => {
+            WriteMode::NestedFixedRange(_) => {
                 // The only writable open in this profile is the exact report.
                 // Reading the owner-bound current cursor with delta zero does
                 // not touch the device or advance it. The range writer then
@@ -309,7 +332,12 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                     || input != FIXED_RANGE_PATCH
                     || self
                         .volume
-                        .seek(id, descriptor, Seek::Current(0), self.lookup.scratch())
+                        .seek(
+                            id,
+                            descriptor,
+                            Seek::Current(0),
+                            self.lookup.scratch(self.mode),
+                        )
                         .map_err(mount_error)?
                         != FIXED_RANGE_OFFSET
                 {
@@ -319,7 +347,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                     id,
                     descriptor,
                     input,
-                    self.lookup.scratch(),
+                    self.lookup.scratch(self.mode),
                     self.buffers.stream_sectors(),
                     options,
                 )
@@ -356,7 +384,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                         name,
                     },
                     &[],
-                    self.lookup.scratch(),
+                    self.lookup.scratch(self.mode),
                     self.buffers.namespace(),
                     8,
                 )
@@ -372,7 +400,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                 | WriteMode::NestedCreate
                 | WriteMode::NestedGeneral
                 | WriteMode::NestedDirectory
-                | WriteMode::NestedFixedRange
+                | WriteMode::NestedFixedRange(_)
         ) {
             return Err(UNSUPPORTED);
         }
@@ -402,7 +430,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                         name: "folder",
                     },
                     &[],
-                    self.lookup.scratch(),
+                    self.lookup.scratch(self.mode),
                     self.buffers.namespace(),
                     8,
                 )
@@ -420,7 +448,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                     id,
                     NestedRemoval { parent, name },
                     &[],
-                    self.lookup.scratch(),
+                    self.lookup.scratch(self.mode),
                     self.buffers.namespace(),
                     8,
                 )
@@ -433,7 +461,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                 | WriteMode::NestedCreate
                 | WriteMode::NestedGeneral
                 | WriteMode::NestedDirectory
-                | WriteMode::NestedFixedRange
+                | WriteMode::NestedFixedRange(_)
         ) {
             return Err(UNSUPPORTED);
         }
@@ -473,14 +501,14 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                             mode,
                         },
                         &[],
-                        self.lookup.scratch(),
+                        self.lookup.scratch(self.mode),
                         self.buffers.namespace(),
                         8,
                     )
                     .map(|_| ())
                     .map_err(mount_error);
             }
-            WriteMode::Nested | WriteMode::NestedFixedRange => return Err(UNSUPPORTED),
+            WriteMode::Nested | WriteMode::NestedFixedRange(_) => return Err(UNSUPPORTED),
             WriteMode::NestedCreate | WriteMode::NestedGeneral => {
                 if !matches!(kind, CreateKind::File) {
                     return Err(UNSUPPORTED);
@@ -496,7 +524,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                         id,
                         NestedCreation { parent, name, mode },
                         &[],
-                        self.lookup.scratch(),
+                        self.lookup.scratch(self.mode),
                         self.buffers.namespace(),
                         8,
                     )
@@ -590,9 +618,9 @@ pub(crate) fn boot<'kernel, D: PlannerWorkspace>(
     volume_id: [u8; 16],
     mode: WriteMode,
 ) -> Result<(), elf::LoadError> {
-    if mode == WriteMode::NestedFixedRange {
+    if let Some(policy) = mode.fixed_range() {
         let mut backend = prepare_backend(device, volume_id, mode, || {
-            filled_buffer(SHALLOW_NODES, None)
+            filled_buffer(policy.lookup(), None)
         })?;
         boot_backend(tables, frames, executable, archive, &mut backend[0], true)
     } else {
@@ -613,7 +641,7 @@ fn prepare_backend<'device, D: PlannerWorkspace, I: AsMut<[Option<inode_index::E
     allocate_index: impl FnOnce() -> Result<I, Error>,
 ) -> Result<Vec<Backend<'device, D, I>>, elf::LoadError> {
     let native = mode != WriteMode::Scoped;
-    let loaned = mode == WriteMode::NestedFixedRange;
+    let loaned = mode.fixed_range().is_some();
     let mut buffers = FilesystemBuffers::new(native, loaned)?;
     let payload = if native {
         Vec::new()
@@ -632,7 +660,7 @@ fn prepare_backend<'device, D: PlannerWorkspace, I: AsMut<[Option<inode_index::E
             device,
             volume_id,
             buffers.mount_sectors(&mut [0; SECTOR]),
-            8,
+            mode.inventory_budget(),
         )
     } else {
         WritableMount::mount(device, volume_id, &mut [0; SECTOR], buffers.inventory(), 8)

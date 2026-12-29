@@ -37,7 +37,7 @@ mod storage;
 #[cfg(feature = "storage-service")]
 pub(crate) use read::StorageVolume;
 #[cfg(feature = "storage-write-service")]
-pub(crate) use read::StorageWritable;
+pub(crate) use read::{FixedRangePolicy, StorageWritable};
 #[cfg(all(feature = "storage-service", not(feature = "vm-test")))]
 pub(crate) use storage::combined_lookup;
 #[cfg(feature = "storage-service")]

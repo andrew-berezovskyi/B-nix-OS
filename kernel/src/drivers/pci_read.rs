@@ -142,6 +142,8 @@ pub(super) use storage_fixture::WriteProfile;
 #[path = "pci_read_write_service.rs"]
 mod write_service;
 #[cfg(feature = "storage-write-service")]
+pub(crate) use storage_native::FixedRangePolicy;
+#[cfg(feature = "storage-write-service")]
 pub(crate) use write_service::StorageWritable;
 const RESET_ATTEMPTS: NonZeroU16 = NonZeroU16::new(64).unwrap();
 #[cfg(feature = "vm-test")]
