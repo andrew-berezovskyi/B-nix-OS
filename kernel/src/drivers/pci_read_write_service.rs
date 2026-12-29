@@ -9,6 +9,7 @@ use bnix_rootfs::{
     Checkpoint,
     commit::WritableBlockDevice,
     file::Credentials,
+    file_write::{PlannerRead, PlannerScratch, PlannerWorkspace},
     inventory,
     publication_guard::{Counts, FlushKind, HeapError, HeapGuard},
     recover,
@@ -170,6 +171,7 @@ pub(crate) struct StorageWritable<'configuration, 'dma> {
     initial: Snapshot,
     next: usize,
     poisoned: bool,
+    planner_loan_active: bool,
     native: Option<Vec<NativeAuthority>>,
 }
 
@@ -227,6 +229,13 @@ impl StorageWritable<'_, '_> {
         owner.pop().expect("native authority").release();
     }
 
+    fn poison_planner_loan(&mut self) {
+        self.poisoned = true;
+        if let Some(authority) = self.native.as_mut().and_then(|owners| owners.first_mut()) {
+            authority.guard.poison();
+        }
+    }
+
     fn begin(&mut self, event: Mutation) -> Result<(), DeviceError> {
         if self.poisoned
             || self.initial != Snapshot::Initial
@@ -268,8 +277,80 @@ impl BlockDevice for StorageWritable<'_, '_> {
     }
 }
 
+impl PlannerWorkspace for StorageWritable<'_, '_> {
+    fn with_planner<R>(
+        &mut self,
+        run: impl FnOnce(PlannerRead<'_, Self>, PlannerScratch<'_>) -> R,
+    ) -> Option<R> {
+        if !self.nested_fixed_range_profile() || self.poisoned || self.planner_loan_active {
+            self.poison_planner_loan();
+            return None;
+        }
+        let Some(mut arrays) = self
+            .native
+            .as_mut()
+            .and_then(|owners| owners.first_mut())
+            .and_then(|authority| {
+                if !authority.scope.planner_workspace() {
+                    return None;
+                }
+                authority
+                    .inventory
+                    .take_planner(&mut authority.planner_peer_claims)
+            })
+        else {
+            self.poison_planner_loan();
+            return None;
+        };
+        self.planner_loan_active = true;
+        let identity = arrays.identity();
+        #[cfg(not(feature = "vm-test"))]
+        let before_heap = crate::memory::heap::usage();
+
+        // The read-only view cannot move the native owner or mutate storage.
+        // R may be an ordinary error; restore the exact arrays before handing
+        // that result back, and before any independent candidate scan.
+        let result = run(PlannerRead::new(self), arrays.scratch());
+        let same_storage = arrays.identity() == identity;
+        let restored = match self.native.as_mut().and_then(|owners| owners.first_mut()) {
+            Some(authority) => authority
+                .inventory
+                .restore_planner(&mut authority.planner_peer_claims, arrays),
+            None => false,
+        };
+        self.planner_loan_active = false;
+        if !restored || !same_storage {
+            self.poison_planner_loan();
+            return None;
+        }
+        #[cfg(not(feature = "vm-test"))]
+        {
+            let after_heap = crate::memory::heap::usage();
+            let [
+                (_, nodes, node_capacity),
+                (_, jobs, job_capacity),
+                (_, current, current_capacity),
+                (_, previous, previous_capacity),
+            ] = identity;
+            crate::arch::serial::line(format_args!(
+                "BNIX_STORAGE_PLANNER_LOAN nodes={nodes} jobs={jobs} current_claims={current} previous_claims={previous} node_capacity={node_capacity} job_capacity={job_capacity} current_capacity={current_capacity} previous_capacity={previous_capacity} same_storage=1 restored=1 poisoned={} live_before={} live_after={} allocations_before={} allocations_after={}",
+                u8::from(self.poisoned),
+                before_heap.live_bytes,
+                after_heap.live_bytes,
+                before_heap.allocations,
+                after_heap.allocations,
+            ));
+        }
+        Some(result)
+    }
+}
+
 impl WritableBlockDevice for StorageWritable<'_, '_> {
     fn write_block(&mut self, lba: u64, sector: &[u8]) -> Result<usize, Self::Error> {
+        if self.planner_loan_active {
+            self.poison_planner_loan();
+            return Err(ReadError::Bus("native storage poisoned"));
+        }
         if let Some(native) = self.native.as_mut() {
             if self.poisoned {
                 return Err(ReadError::Bus("native storage poisoned"));
@@ -342,6 +423,10 @@ impl WritableBlockDevice for StorageWritable<'_, '_> {
     }
 
     fn flush(&mut self) -> Result<(), Self::Error> {
+        if self.planner_loan_active {
+            self.poison_planner_loan();
+            return Err(ReadError::Bus("native storage poisoned"));
+        }
         if let Some(native) = self.native.as_mut() {
             if self.poisoned {
                 return Err(ReadError::Bus("native storage poisoned"));
@@ -441,13 +526,14 @@ pub(super) fn mount_and_write<T>(
         initial: Snapshot::Published,
         next: 0,
         poisoned: false,
+        planner_loan_active: false,
         native: None,
     };
     if let Some(scope) = scope {
         volume.native = Some(NativeAuthority::prepare(&mut volume.disk, scope)?);
         let result = operation(&mut volume, tables, frames);
         let outcome = result.and_then(|result| {
-            if volume.poisoned {
+            if volume.poisoned || volume.planner_loan_active {
                 return Err("native-write-uncertain");
             }
             let evidence = volume.native.as_mut().unwrap()[0].finish(&mut volume.disk)?;
@@ -803,6 +889,7 @@ struct NativeAuthority {
     scope: Scope,
     guard: HeapGuard,
     inventory: Inventory,
+    planner_peer_claims: Vec<Extent>,
     initial_generation: u64,
 }
 
@@ -857,10 +944,16 @@ impl NativeAuthority {
         let mut inventory = Inventory::new()?;
         let current = inventory.scan(&mut partition, scope, state.current, state.previous)?;
         let mut current_claims = Vec::new();
+        let claim_capacity = if scope.planner_workspace() {
+            inventory.claims.len()
+        } else {
+            current.extent_count
+        };
         current_claims
-            .try_reserve_exact(current.extent_count)
+            .try_reserve_exact(claim_capacity)
             .map_err(|_| "native-claims-allocation")?;
         current_claims.extend_from_slice(&inventory.claims[..current.extent_count]);
+        current_claims.resize(claim_capacity, EMPTY);
         let previous = inventory.scan(&mut partition, scope, state.previous, state.current)?;
         if scope == Scope::NestedLargeFixedRange {
             storage_nested::verify_large_media(&mut partition, state)?;
@@ -876,7 +969,7 @@ impl NativeAuthority {
         let guard = HeapGuard::new_heap(
             partition.geometry(),
             state,
-            &current_claims,
+            &current_claims[..current.extent_count],
             &inventory.claims[..previous.extent_count],
             scope.partition_blocks(),
         );
@@ -893,10 +986,19 @@ impl NativeAuthority {
             HeapError::Guard(_) => "native-retained-inventory",
             HeapError::Allocation => "native-guard-allocation",
         })?;
+        // All four planner arrays are already allocated before admission.
+        // Keep the former temporary current-claim bank for the two fixed
+        // range profiles; other native scopes keep the existing scratch path.
+        let planner_peer_claims = if scope.planner_workspace() {
+            current_claims
+        } else {
+            Vec::new()
+        };
         owner.push(Self {
             scope,
             guard,
             inventory,
+            planner_peer_claims,
             initial_generation: state.current.generation.get(),
         });
         Ok(owner)
@@ -904,7 +1006,10 @@ impl NativeAuthority {
 
     fn release(self) {
         let Self {
-            guard, inventory, ..
+            guard,
+            inventory,
+            planner_peer_claims,
+            ..
         } = self;
         #[cfg(not(feature = "vm-test"))]
         let before = crate::memory::heap::usage();
@@ -912,6 +1017,7 @@ impl NativeAuthority {
         #[cfg(not(feature = "vm-test"))]
         report_guard_heap("retire", before);
         drop(inventory);
+        drop(planner_peer_claims);
     }
 
     fn write(

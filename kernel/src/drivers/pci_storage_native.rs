@@ -2,6 +2,8 @@
 
 use alloc::vec::Vec;
 use bnix_gpt::{Geometry, block::BlockDevice};
+#[cfg(feature = "storage-write-service")]
+use bnix_rootfs::file_write::PlannerScratch;
 use bnix_rootfs::{
     Checkpoint, inventory, publication_guard::Snapshot, recover, space::Extent, volume,
 };
@@ -82,6 +84,11 @@ impl Scope {
         self.fixed_stage_count().is_some()
     }
 
+    #[cfg(feature = "storage-write-service")]
+    pub(super) const fn planner_workspace(self) -> bool {
+        matches!(self, Self::NestedFixedRange | Self::NestedLargeFixedRange)
+    }
+
     pub(super) const fn fixed_stage_count(self) -> Option<u64> {
         match self {
             Self::Nested | Self::NestedCreate => Some(5),
@@ -110,6 +117,43 @@ pub(super) struct Inventory {
     root: [u8; BYTES],
     leaf: [u8; BYTES],
     inode: [u8; BYTES],
+}
+
+/// The two enrolled fixed-range profiles lend only heap-owned arrays. The
+/// driver's fixed scan sectors stay at their existing location throughout.
+#[cfg(feature = "storage-write-service")]
+pub(super) struct PlannerArrays {
+    nodes: Vec<inventory::Node>,
+    jobs: Vec<inventory::DirectoryJob>,
+    current_claims: Vec<Extent>,
+    previous_claims: Vec<Extent>,
+}
+
+#[cfg(feature = "storage-write-service")]
+impl PlannerArrays {
+    pub(super) fn scratch(&mut self) -> PlannerScratch<'_> {
+        PlannerScratch {
+            nodes: &mut self.nodes,
+            jobs: &mut self.jobs,
+            current_claims: &mut self.current_claims,
+            previous_claims: &mut self.previous_claims,
+        }
+    }
+
+    // Addresses are compared privately to verify that the same four Vec
+    // allocations returned; diagnostic output contains only lengths, capacities
+    // and the comparison result.
+    pub(super) fn identity(&self) -> [(usize, usize, usize); 4] {
+        fn allocation<T>(buffer: &Vec<T>) -> (usize, usize, usize) {
+            (buffer.as_ptr() as usize, buffer.len(), buffer.capacity())
+        }
+        [
+            allocation(&self.nodes),
+            allocation(&self.jobs),
+            allocation(&self.current_claims),
+            allocation(&self.previous_claims),
+        ]
+    }
 }
 
 pub(super) fn filled<T: Clone>(length: usize, value: T) -> Result<Vec<T>, &'static str> {
@@ -152,6 +196,40 @@ impl Inventory {
             leaf: &mut self.leaf,
             inode: &mut self.inode,
         }
+    }
+
+    #[cfg(feature = "storage-write-service")]
+    pub(super) fn take_planner(&mut self, peer: &mut Vec<Extent>) -> Option<PlannerArrays> {
+        if self.nodes.len() != NODES
+            || self.jobs.len() != NODES
+            || self.claims.len() != CLAIMS
+            || peer.len() != CLAIMS
+        {
+            return None;
+        }
+        Some(PlannerArrays {
+            nodes: core::mem::take(&mut self.nodes),
+            jobs: core::mem::take(&mut self.jobs),
+            current_claims: core::mem::take(&mut self.claims),
+            previous_claims: core::mem::take(peer),
+        })
+    }
+
+    #[cfg(feature = "storage-write-service")]
+    pub(super) fn restore_planner(
+        &mut self,
+        peer: &mut Vec<Extent>,
+        arrays: PlannerArrays,
+    ) -> bool {
+        let empty = self.nodes.capacity() == 0
+            && self.jobs.capacity() == 0
+            && self.claims.capacity() == 0
+            && peer.capacity() == 0;
+        self.nodes = arrays.nodes;
+        self.jobs = arrays.jobs;
+        self.claims = arrays.current_claims;
+        *peer = arrays.previous_claims;
+        empty
     }
 
     pub(super) fn scan(
