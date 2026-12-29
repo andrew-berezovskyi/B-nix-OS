@@ -35,6 +35,7 @@ pub(super) fn verify(
         bnix_rootfs::publication_guard::HeapError::Guard(_) => "combined-guard-inventory",
     })?;
     let held = crate::memory::heap::usage();
+    verified.check_stages(&guard, &patch::REPORT_STAGES)?;
     // Revalidate the completed owner prefixes through the ordered bound banks.
     // Restore every bank before propagating a metadata failure. This closure
     // never receives a device, writer or publication authority.
