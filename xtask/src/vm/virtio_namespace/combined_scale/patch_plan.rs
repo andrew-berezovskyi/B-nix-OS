@@ -8,6 +8,8 @@ extern crate alloc;
 use super::layout::Demand;
 #[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/planner/owner.rs"]
 mod planner;
+#[path = "../../../../../kernel/src/drivers/pci_read_combined/preflight.rs"]
+mod preflight;
 #[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/planner/workspace.rs"]
 mod workspace;
 
@@ -451,8 +453,6 @@ fn combined_scale_mounted_range_uses_exact_banks_and_publishes_the_wire_oracle()
     file.write_all(&image).unwrap();
     file.sync_all().unwrap();
     assert_eq!(full_compare(&path, &image), INITIAL_SHA256);
-    // From here on only the planner writes the file. The oracle is memory-only.
-    expected_patch(&mut image);
     let mut media = Media {
         file,
         first: FIRST,
@@ -472,6 +472,54 @@ fn combined_scale_mounted_range_uses_exact_banks_and_publishes_the_wire_oracle()
         &banks.previous[..counts.1],
     )
     .unwrap();
+    // Exercise the same reader-only planner as the pre-mount guard on a
+    // separate, read-only descriptor. No source or publication can run here.
+    let mut preview_device = Media {
+        file: File::open(&path).unwrap(),
+        first: FIRST,
+        geometry: geometry(),
+    };
+    let mut lookup = vec![None; contract::resources(9).lookup];
+    let mut pages = vec![[0; WIDTH]; preflight::SECTORS];
+    let mut preview = |lookup: &mut [Option<inode_index::Entry>], pages: &mut [[u8; WIDTH]]| {
+        preflight::check(
+            &mut preview_device,
+            file_write::PlannerScratch {
+                nodes: &mut banks.nodes,
+                jobs: &mut banks.jobs,
+                current_claims: &mut banks.current,
+                previous_claims: &mut banks.previous,
+            },
+            PathScratch {
+                index: lookup,
+                extents: &mut [EMPTY; 8],
+                sector: &mut [0; WIDTH],
+                inode: &mut [0; WIDTH],
+            },
+            pages,
+        )
+    };
+    let short = lookup.len() - 1;
+    assert_eq!(
+        preview(&mut lookup[..short], &mut pages).err(),
+        Some("combined-preview-capacity")
+    );
+    assert_eq!(
+        preview(&mut lookup, &mut pages[..preflight::SECTORS - 1]).err(),
+        Some("combined-preview-capacity")
+    );
+    let view = preview(&mut lookup, &mut pages).unwrap();
+    assert_eq!(view.stages, [1105, 1106, 1107, 1108, 1109]);
+    assert_eq!(
+        (view.inode, view.offset, view.length, view.scan),
+        (2, OFFSET as u64, PATCH.len() as u64, 86)
+    );
+    assert_eq!(banks.identity(), identity);
+    assert_eq!(banks.check(&mut preview_device, old), counts);
+    drop(preview_device);
+    assert_eq!(full_compare(&path, &image), INITIAL_SHA256);
+    // From here on only the mounted writer changes the fixture.
+    expected_patch(&mut image);
     let mut disk = Fixture {
         media,
         expected: &mut image,

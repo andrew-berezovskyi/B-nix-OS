@@ -30,6 +30,13 @@ impl<T, const N: usize> ActiveSlots<T, N> {
             .is_some_and(|row| row.load(Ordering::Acquire).is_null())
     }
 
+    /// Both coordinates are physical topology slots. A secondary's queue
+    /// number or dense stack index may instead refer to the bootstrap row.
+    /// Parking is a read-only check and does not reserve a future dispatch.
+    pub(super) fn secondary_vacant(&self, slot: usize, bootstrap: usize) -> bool {
+        bootstrap < N && slot != bootstrap && self.vacant(slot)
+    }
+
     pub(super) fn publish(&self, owner: usize, pointer: NonNull<T>) -> Option<Published<'_, T>> {
         let row = self.0.get(owner)?;
         row.compare_exchange(
@@ -67,6 +74,32 @@ impl<T, const N: usize> ActiveSlots<T, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secondary_parking_observes_the_physical_row_until_exact_egress() {
+        let slots = ActiveSlots::<u64, 4>::new();
+        // Nonzero bootstrap: slot 0 is secondary queue 1; slot 3 uses
+        // dense secondary record 2. Neither translation is a context index.
+        let bsp = 2;
+        assert!(!slots.secondary_vacant(bsp, bsp));
+        assert!(!slots.secondary_vacant(0, usize::MAX));
+        assert!(!slots.secondary_vacant(4, bsp));
+        let records = [1, 2, 3];
+        let primary = slots.publish(bsp, NonNull::from(&records[0])).unwrap();
+        let a = slots.publish(0, NonNull::from(&records[1])).unwrap();
+        assert!(!slots.secondary_vacant(0, bsp));
+        assert!(slots.secondary_vacant(1, bsp));
+        assert!(slots.secondary_vacant(3, bsp));
+        let b = slots.publish(3, NonNull::from(&records[2])).unwrap();
+        assert!(!slots.secondary_vacant(3, bsp));
+        assert!(slots.withdraw(Some(0), a));
+        assert!(slots.secondary_vacant(0, bsp));
+        assert!(!slots.secondary_vacant(3, bsp));
+        assert!(slots.withdraw(Some(3), b));
+        assert!(slots.secondary_vacant(3, bsp));
+        assert!(slots.withdraw(Some(bsp), primary));
+        assert!(!slots.secondary_vacant(bsp, bsp));
+    }
 
     #[test]
     fn nonzero_owner_has_an_independent_ingress_and_egress() {

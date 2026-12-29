@@ -22,6 +22,9 @@ mod report_patch;
 #[cfg(feature = "storage-read-guard")]
 #[path = "pci_read_combined/guard.rs"]
 mod guard;
+#[cfg(feature = "storage-read-guard")]
+#[path = "pci_read_combined/preflight.rs"]
+mod preflight;
 
 pub(super) const DISK_BLOCKS: u64 = 143_360;
 pub(super) const LAST: u64 = 64 + 131_072 - 1;
@@ -66,7 +69,7 @@ fn validate(
     report_patch::preflight(device)?;
     #[cfg(feature = "storage-read-guard")]
     guard::verify(
-        device.geometry(),
+        device,
         *state,
         inventory,
         &mut peer_claims,

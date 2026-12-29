@@ -1,17 +1,22 @@
-//! Single-use, read-only publication-map preflight on the already scanned trees.
-//! This helper has no device handle, staged requests or writable callback.
+//! Read-only planning on the already validated current and retained trees.
+//! The owner lends only partition reads, metadata scratch and immutable maps.
 
-use super::{BYTES, Inventory, Snapshot, contract, inventory, storage_native::patch};
+use super::{
+    BYTES, Inventory, Snapshot, contract, inventory, preflight,
+    storage_native::{self, patch},
+};
 use alloc::vec::Vec;
-use bnix_gpt::Geometry;
-use bnix_rootfs::{publication_guard::Counts, space::Extent};
+use bnix_gpt::block::BlockDevice;
+use bnix_rootfs::{
+    file_write::PlannerRead, publication_guard::Counts, space::Extent, volume_read::PathScratch,
+};
 
 #[cfg(any(feature = "storage-write-service", feature = "vm-test"))]
 compile_error!("the storage read guard requires an exclusive ordinary read-only build");
 
 #[inline(never)]
 pub(super) fn verify(
-    geometry: Geometry,
+    device: &mut impl BlockDevice,
     state: Snapshot,
     inventory: &mut Inventory,
     retained: &mut Vec<Extent>,
@@ -19,6 +24,7 @@ pub(super) fn verify(
     summaries: [&inventory::Summary; 2],
     lookup: usize,
 ) -> Result<(), &'static str> {
+    let geometry = device.geometry();
     let [selected, previous] = summaries;
     let mut root = [0; BYTES];
     root.copy_from_slice(inventory.scratch().root);
@@ -36,37 +42,62 @@ pub(super) fn verify(
     })?;
     let held = crate::memory::heap::usage();
     verified.check_stages(&guard, &patch::REPORT_STAGES)?;
-    // Revalidate the completed owner prefixes through the ordered bound banks.
-    // Restore every bank before propagating a metadata failure. This closure
-    // never receives a device, writer or publication authority.
+    // The bound prefix slices are no longer needed: the guard copied each
+    // retained map. Reserve both extra buffers before detaching any array.
     let enrollment = verified.enrollment;
+    let mut index = storage_native::filled(lookup, None)?;
+    let mut sectors = storage_native::filled(preflight::SECTORS, [0u8; BYTES])?;
+    let active = crate::memory::heap::usage();
     let mut arrays = enrollment
         .take(inventory.banks(retained))
         .ok_or("combined-guard-owner")?;
     let identity = arrays.identity();
-    let scratch = arrays.scratch();
-    let current =
-        contract::TreeView::from_scan(state.current, &root, selected, scratch.current_claims);
-    let peer =
-        contract::TreeView::from_scan(state.previous, peer_root, previous, scratch.previous_claims);
-    let result = current.and_then(|current| {
-        peer.and_then(|peer| {
-            contract::check_views(
-                geometry,
-                state.slot,
-                &current,
-                &peer,
-                &contract::resources(9),
-            )
-        })
-    });
+    // Reuse the inventory leaf and inode sectors for canonical path lookup.
+    // No early exit between take and restore, including ordinary I/O errors.
+    let scan = inventory.scratch();
+    let result = preflight::check(
+        &mut PlannerRead::new(device),
+        arrays.scratch(),
+        PathScratch {
+            index: &mut index,
+            extents: &mut [super::EMPTY_EXTENT; 8],
+            sector: scan.leaf,
+            inode: scan.inode,
+        },
+        &mut sectors,
+    );
     let same = arrays.identity() == identity;
     if !enrollment.restore(inventory.banks(retained), arrays) || !same {
         return Err("combined-guard-owner");
     }
-    result?;
+    let preview = result?;
+    if preview.stages != patch::REPORT_STAGES {
+        return Err("combined-stage-order");
+    }
+    // Check the actual paired claim prefixes again after the independent
+    // preparation scans. The owner must be intact before mount admission.
+    let current = contract::TreeView::from_scan(state.current, &root, selected, &inventory.claims)?;
+    let peer = contract::TreeView::from_scan(state.previous, peer_root, previous, retained)?;
+    contract::check_views(
+        geometry,
+        state.slot,
+        &current,
+        &peer,
+        &contract::resources(9),
+    )?;
     if guard.snapshot() != state || guard.finish() != Ok(Counts::default()) {
         return Err("combined-guard-state");
+    }
+    drop(sectors);
+    drop(index);
+    let retired = crate::memory::heap::usage();
+    let bytes = active.live_bytes.checked_sub(held.live_bytes);
+    let allocations = active.allocations.checked_sub(held.allocations);
+    if bytes != Some(20_480)
+        || allocations != Some(2)
+        || (retired.live_bytes, retired.allocations) != (held.live_bytes, held.allocations)
+    {
+        return Err("combined-preview-heap");
     }
     drop(guard);
     let after = crate::memory::heap::usage();
@@ -76,6 +107,24 @@ pub(super) fn verify(
     {
         return Err("combined-guard-heap");
     }
+    let [first, last, inode, page, root] = preview.stages;
+    crate::arch::serial::line(format_args!(
+        "BNIX_STORAGE_COMBINED_PREFLIGHT_RO generation={} peer={} report={} offset={} length={} data_start={} data_end={} inode={} index={} root={} lookup={} budget={} scratch_bytes={} scratch_allocations={} restored=1 read_only=1",
+        state.current.generation.get(),
+        state.previous.generation.get(),
+        preview.inode,
+        preview.offset,
+        preview.length,
+        first,
+        last + 1,
+        inode,
+        page,
+        root,
+        lookup,
+        preview.scan,
+        active.live_bytes - held.live_bytes,
+        active.allocations - held.allocations,
+    ));
     crate::arch::serial::line(format_args!(
         "BNIX_STORAGE_COMBINED_GUARD_RO generation={} peer={} capacity={} current={} previous={} maps=4 lookup={} writes=0 flushes=0 commits=0 live_before={} live_held={} live_after={} allocations_before={} allocations_held={} allocations_after={}",
         state.current.generation.get(),

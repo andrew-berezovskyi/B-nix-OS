@@ -137,6 +137,13 @@ fn current_native_slot(phase: arch::syscall::EntryPhase) -> Option<arch::mp::Nat
     bsp
 }
 
+/// A parked AP has no native publication, independently of its dormant
+/// syscall scratch. Hardware attestation and queue readiness stay with arch.
+/// Only observe the row; the context is never borrowed on this path.
+pub(crate) fn secondary_context_vacant(slot: usize, bsp: usize) -> bool {
+    NATIVE_ACTIVE.secondary_vacant(slot, bsp)
+}
+
 /// Fresh physical owner observation at ordinary scheduler boundaries.
 /// This grants neither a queue nor a mapping. The only production hardware
 /// resolver above still admits the BSP exclusively. Recheck after every run.
