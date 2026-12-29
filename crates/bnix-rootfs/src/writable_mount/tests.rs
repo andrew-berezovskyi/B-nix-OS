@@ -3169,6 +3169,7 @@ fn multipage_child_edit<D: WritableBlockDevice>(
     name: &str,
     change: Change<'_>,
     budget: u32,
+    claims: usize,
 ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
     let parent = "docs/notes";
     let mut lookup = Lookup::new();
@@ -3176,7 +3177,7 @@ fn multipage_child_edit<D: WritableBlockDevice>(
     let scratch = namespace_edit::Scratch {
         nodes: &mut [inventory::Node::default(); 8],
         jobs: &mut [inventory::DirectoryJob::default(); 4],
-        current_claims: &mut [EMPTY; 24],
+        current_claims: &mut [EMPTY; 24][..claims],
         previous_claims: &mut [EMPTY; 24],
         root: &mut [0; WIDTH],
         leaf: &mut [0; WIDTH],
@@ -3222,7 +3223,7 @@ fn multipage_nested_same_index_reopens_created_and_removed_children_with_retaine
             let counts = (disk.writes, disk.flushes);
             let mut owner = mount(&mut disk);
             owner.register(id(1), OWNER).unwrap();
-            multipage_child_edit(&mut owner, "fresh", change, 8).unwrap();
+            multipage_child_edit(&mut owner, "fresh", change, 8, 24).unwrap();
             let published = owner.checkpoint();
             assert_eq!(published.generation, id(generation));
             assert_eq!(
@@ -3337,7 +3338,7 @@ fn multipage_nested_same_index_refuses_cross_page_reuse_budget_and_failed_public
         } else {
             "fresh"
         };
-        let result = multipage_child_edit(&mut owner, name, operation, budget);
+        let result = multipage_child_edit(&mut owner, name, operation, budget, 24);
         let expected = if fail {
             namespace_edit::Error::Publish(crate::commit::Error::Device {
                 phase: crate::commit::Phase::RootFlush,
@@ -4140,6 +4141,175 @@ fn nested_create_relocates_only_parent_descriptor_index_and_root() {
     let mut guard = [0; 5];
     assert_eq!(read(&mut owner, 1, sibling, &mut guard), Ok(5));
     assert_eq!(&guard, b"guard");
+}
+
+fn admit_nested(
+    disk: &mut Disk,
+    nodes: usize,
+    jobs: usize,
+    claims: usize,
+    budget: u32,
+) -> Result<Owner<'_>, Error<&'static str>> {
+    WritableMount::mount(
+        disk,
+        VOLUME,
+        &mut [0; WIDTH],
+        inventory::Scratch {
+            nodes: &mut [inventory::Node::default(); 8][..nodes],
+            jobs: &mut [inventory::DirectoryJob::default(); 4][..jobs],
+            claims: &mut [EMPTY; 24][..claims],
+            root: &mut [0; WIDTH],
+            leaf: &mut [0; WIDTH],
+            inode: &mut [0; WIDTH],
+        },
+        budget,
+    )
+}
+
+#[test]
+fn nested_create_reserves_first_leaf_and_inventory_for_same_size_reopen() {
+    // The existing report and empty folder need two nodes, one directory
+    // job, seven claims (including the peer root), and two traversal pages.
+    // Only mkdir needs an additional directory job for the new empty child.
+    for (directory, mirrored, nodes, jobs, claims, budget, fits) in [
+        (false, false, 3, 1, 9, 2, false),
+        (false, false, 2, 1, 9, 3, false),
+        (false, false, 3, 1, 8, 3, false),
+        (true, false, 3, 1, 9, 3, false),
+        (false, true, 3, 1, 8, 3, false),
+        (false, true, 3, 1, 9, 3, true),
+        (false, false, 3, 1, 9, 3, true),
+        (true, false, 3, 2, 9, 3, true),
+    ] {
+        let mut disk = disk(0o640);
+        let mut owner = mount(&mut disk);
+        owner.register(id(1), OWNER).unwrap();
+        create_name(
+            &mut owner,
+            1,
+            "folder",
+            Creation::Directory { mode: 0o750 },
+            &[],
+        )
+        .unwrap();
+        // Equal valid slots initially claim only one root sector. The
+        // selected replacement will have a distinct retained peer again.
+        if mirrored {
+            disk.sectors[1] = disk.sectors[0];
+        }
+        let original = disk.sectors;
+        let counts = (disk.writes, disk.flushes);
+        let mut owner = admit_nested(&mut disk, nodes, jobs, claims, budget).unwrap();
+        let prior = owner.checkpoint();
+        assert_eq!(prior.generation, id(9));
+        owner.register(id(1), OWNER).unwrap();
+        let mut lookup = Lookup::new();
+        let path = nested_tree_lookup(&mut lookup);
+        let scratch = namespace_edit::Scratch {
+            nodes: &mut [inventory::Node::default(); 3][..nodes],
+            jobs: &mut [inventory::DirectoryJob::default(); 2][..jobs],
+            current_claims: &mut [EMPTY; 9][..claims],
+            previous_claims: &mut [EMPTY; 6],
+            root: &mut [0; WIDTH],
+            leaf: &mut [0; WIDTH],
+            index: &mut [0; WIDTH],
+            new_leaf: &mut [0; WIDTH],
+            new_index: &mut [0; WIDTH],
+            transfer: &mut [0; WIDTH],
+        };
+        let request = NestedCreation {
+            parent: "folder",
+            name: "empty",
+            mode: 0o700,
+        };
+        let result = if directory {
+            owner.create_dir_in(id(1), request, &[], path, scratch, budget)
+        } else {
+            owner.create_file_in(id(1), request, &[], path, scratch, budget)
+        };
+        let selected = owner.checkpoint();
+        assert_eq!(owner.requires_recovery(), !fits);
+        let reopened =
+            admit_nested(&mut disk, nodes, jobs, claims, budget).map(|owner| owner.checkpoint());
+        if fits {
+            result.unwrap();
+            assert_eq!(selected.generation, id(10));
+            assert_eq!((disk.writes, disk.flushes), (counts.0 + 6, counts.1 + 2));
+        } else {
+            assert_eq!(
+                result,
+                Err(Error::Namespace(namespace_edit::Error::Inventory(
+                    inventory::Error::Budget
+                ))),
+                "directory={directory}, mirrored={mirrored}, nodes={nodes}, jobs={jobs}, claims={claims}, budget={budget}, reopen={reopened:?}"
+            );
+            assert_eq!(selected, prior);
+            assert_eq!((disk.writes, disk.flushes), counts);
+            assert_eq!(disk.sectors, original);
+        }
+        assert_eq!(reopened, Ok(selected));
+    }
+}
+
+#[test]
+fn nested_create_reserves_actual_index_extent_splits_but_no_extra_traversal_pages() {
+    // The nonempty parent already has a leaf. Its logical index page is
+    // selected by the first imported key above native_id(9), even before
+    // an empty trailing page. Relocating the end adds one claim; moving the
+    // middle leaves two runs and adds two. The original tree has 13 claims.
+    for (selected, exact) in [(17, 15), (16, 16)] {
+        for claims in [exact - 1, exact] {
+            let mut disk = same_index_nested_disk(native_id(100));
+            if selected == 16 {
+                let geometry = disk.geometry();
+                let last = disk.sectors[17];
+                let entries = inode_index::Index::parse(geometry, 17, &last).unwrap();
+                inode_index::encode_entries(geometry, 16, entries.entries(), &mut disk.sectors[16])
+                    .unwrap();
+                inode_index::encode(geometry, 17, &[], &mut disk.sectors[17]).unwrap();
+            }
+            let original = disk.sectors;
+            let mut owner = admit_nested(&mut disk, 8, 4, claims, 7).unwrap();
+            let prior = owner.checkpoint();
+            owner.register(id(1), OWNER).unwrap();
+            let result = multipage_child_edit(
+                &mut owner,
+                "fresh",
+                Change::Create { mode: 0o600 },
+                7,
+                claims,
+            );
+            let point = owner.checkpoint();
+            if claims == exact {
+                result.unwrap();
+                assert_eq!(point.generation, id(9));
+                let descriptor = volume::Root::parse(
+                    disk.geometry(),
+                    point.root_lba,
+                    &disk.sectors[point.root_lba as usize],
+                )
+                .unwrap();
+                assert_eq!(descriptor.index_extents().len(), exact - 13);
+                assert_eq!((disk.writes, disk.flushes), (6, 2));
+            } else {
+                assert_eq!(
+                    result,
+                    Err(Error::Namespace(namespace_edit::Error::Inventory(
+                        inventory::Error::Budget
+                    )))
+                );
+                assert_eq!(point, prior);
+                assert_eq!((disk.writes, disk.flushes), (0, 0));
+                assert_eq!(disk.sectors, original);
+            }
+            assert_eq!(
+                admit_nested(&mut disk, 8, 4, claims, 7)
+                    .unwrap()
+                    .checkpoint(),
+                point
+            );
+        }
+    }
 }
 
 #[test]

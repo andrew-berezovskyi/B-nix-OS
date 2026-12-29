@@ -86,6 +86,7 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
     let root_directory = root.directory;
     let root_leaf = single_block(root.directory_extents());
     let legacy_index = single_block(root.index_extents());
+    let old_index_claims = root.index_extents().len();
     let rename_inode = match request.change {
         NestedChange::Rename { inode, .. } => Some(inode),
         _ => None,
@@ -252,7 +253,13 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
         selected.page
     };
 
-    let mut scan = |root, peer, claims| {
+    // Only the selected tree gains a traversal page when this edit adds
+    // the first leaf. The retained tree still gets its original budget.
+    let first_leaf = creating && request.parent.leaf().is_none();
+    let selected_budget = inventory_budget
+        .checked_sub(u32::from(first_leaf))
+        .ok_or(Error::Inventory(inventory::Error::Budget))?;
+    let mut scan = |root, peer, claims, budget| {
         inventory::scan_requiring_unused(
             device,
             root,
@@ -265,17 +272,28 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
                 leaf: leaf_sector,
                 inode: index_sector,
             },
-            inventory_budget,
+            budget,
             creating.then_some(inode),
         )
-        .map(|summary| summary.extent_count)
         .map_err(|error| match error {
             inventory::Error::InodeInUse(identity) => Error::InodeInUse(identity),
             _ => Error::Inventory(error),
         })
     };
-    let current_count = scan(checkpoint, previous, scratch.current_claims)?;
-    let previous_count = scan(previous, checkpoint, scratch.previous_claims)?;
+    let current = scan(
+        checkpoint,
+        previous,
+        scratch.current_claims,
+        selected_budget,
+    )?;
+    let previous_count = scan(
+        previous,
+        checkpoint,
+        scratch.previous_claims,
+        inventory_budget,
+    )?
+    .extent_count;
+    let current_count = current.extent_count;
     if matches!(request.change, NestedChange::Rmdir) {
         require_empty_child(
             device,
@@ -423,6 +441,31 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
         old_root
             .encode_replaced_index_page(geometry, root_lba, index_lba, new_index_lba, root_sector)
             .map_err(Error::Root)?;
+    }
+
+    if creating {
+        // Reopening scans the new tree with its retained peer. Relocating
+        // one index page can split an old extent into up to three claims,
+        // even though it adds no traversal blocks. Count the encoded result.
+        let next = Root::parse(geometry, root_lba, root_sector).map_err(Error::Root)?;
+        let index_growth = next
+            .index_extents()
+            .len()
+            .checked_sub(old_index_claims)
+            .ok_or(Error::Layout)?;
+        // One new metadata sector, an optional first leaf, and a separate
+        // peer root if the two old records shared one physical root.
+        let extra = 1
+            + usize::from(first_leaf)
+            + usize::from(checkpoint.root_lba == previous.root_lba)
+            + index_growth;
+        // The root directory is counted but uses neither a node nor a job.
+        if current.files + current.directories > scratch.nodes.len()
+            || directory_operation && current.directories > scratch.jobs.len()
+            || scratch.current_claims.len() - current_count < extra
+        {
+            return Err(Error::Inventory(inventory::Error::Budget));
+        }
     }
 
     // Before staging anything, require the same recoverable checkpoint pair.
