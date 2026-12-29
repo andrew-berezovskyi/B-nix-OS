@@ -183,6 +183,8 @@ impl Queue {
     const WAKE_DONE: u64 = 15;
     const WAKE_SKIPPED: u64 = 16;
     const WAKE_SENDING: u64 = 17;
+    const WAKE_EXPIRED: u64 = 18;
+    const WAKE_UNCONFIRMED: u64 = 19;
 
     fn after_ack(&self, owner: usize, generation: u64, phase: u64) -> bool {
         let Some(previous) = generation
@@ -199,7 +201,65 @@ impl Queue {
             .is_ok()
     }
 
-    pub(super) fn offer_wake(&self, owner: usize, generation: u64) -> bool {
+    /// A receiver sealing an unclaimed successor does not revoke the
+    /// completed masked handoff. Only exact, unspent ACKs can be offered.
+    pub(super) fn handoff_observed(&self, owner: usize, generation: u64) -> bool {
+        self.acknowledged(owner, generation)
+            || generation
+                .checked_add(1)
+                .is_some_and(|next| self.matches(owner, next, Self::WAKE_EXPIRED))
+    }
+
+    /// The boot CPU must have acquired every physical predecessor on the
+    /// same firmware snapshot. Missing peers and non-selected targets cannot
+    /// consume an ACK. Only the selected receiver may race this final CAS.
+    pub(super) fn offer_after_handoff(
+        cohort: &[Self],
+        bsp: usize,
+        target: usize,
+        generation: u64,
+    ) -> bool {
+        let Some(prior) = generation.checked_sub(1) else {
+            return false;
+        };
+        cohort.len() > 1
+            && bsp < cohort.len()
+            && target == usize::from(bsp == 0)
+            && cohort
+                .iter()
+                .enumerate()
+                .all(|(owner, queue)| owner == bsp || queue.acknowledged(owner, prior))
+            && cohort[target].offer_wake(target, generation)
+    }
+
+    /// The IF-clear receiver exhausted the existing bounded grant poll.
+    /// A concurrent BSP offer can only change ACK to READY, so either CAS
+    /// seals the exact grant without creating a live listening window.
+    pub(super) fn expire_offer(&self, owner: usize, generation: u64) -> bool {
+        self.after_ack(owner, generation, Self::WAKE_EXPIRED)
+            || self.change(owner, generation, Self::WAKE_READY, Self::WAKE_EXPIRED)
+    }
+
+    /// Closing LISTENING excludes the BSP's send CAS. If the sender has
+    /// already claimed the command, it may be in flight. Seal that case
+    /// separately: a late publication can never certify a masked receiver.
+    pub(super) fn expire_listener(&self, owner: usize, generation: u64) -> bool {
+        self.change(owner, generation, Self::WAKE_LISTENING, Self::WAKE_EXPIRED)
+            || self.change(
+                owner,
+                generation,
+                Self::WAKE_SENDING,
+                Self::WAKE_UNCONFIRMED,
+            )
+            || self.change(owner, generation, Self::WAKE_ISSUED, Self::WAKE_UNCONFIRMED)
+    }
+
+    pub(super) fn expired(&self, owner: usize, generation: u64) -> bool {
+        self.matches(owner, generation, Self::WAKE_EXPIRED)
+            || self.matches(owner, generation, Self::WAKE_UNCONFIRMED)
+    }
+
+    fn offer_wake(&self, owner: usize, generation: u64) -> bool {
         self.after_ack(owner, generation, Self::WAKE_READY)
     }
 
@@ -498,6 +558,13 @@ mod tests {
         assert!(!q.finish_wake(1, 4));
         assert!(q.finish_wake(1, 5));
         assert!(q.wake_done(1, 5));
+        assert!(!q.wake_done(1, 4));
+        assert!(!q.wake_done(1, 6));
+        assert!(!q.wake_done(2, 5));
+        assert!(!q.expire_listener(1, 5));
+        assert!(!q.expire_offer(1, 5));
+        assert!(!q.issued(1, 5));
+        assert!(q.wake_done(1, 5));
         assert!(!q.wake_owner(1, 5));
         assert!(!q.finish_wake(1, 5));
         assert!(!q.offer_wake(1, 5));
@@ -517,5 +584,124 @@ mod tests {
         assert!(!q.offer_wake(2, 3));
         assert!(!q.claim_wake(2, 3));
         assert!(!q.wake_done(2, 3));
+    }
+
+    fn handoff(q: &Queue, owner: usize) {
+        for generation in [1, 2] {
+            assert!(q.publish(owner, generation));
+            assert!(q.claim(owner, generation));
+            assert!(q.retire(owner, generation));
+        }
+        assert!(q.offer_pair(owner, 3));
+        assert!(q.claim_pair(owner, 3));
+        assert!(q.resolve_pair(owner, 3, true));
+        assert!(q.claim_parked(owner, 4));
+        assert!(q.acknowledge_parked(owner, 4));
+    }
+
+    #[test]
+    fn a_missing_receiver_or_partial_peer_never_consumes_an_ack() {
+        let slots = [const { Queue::new() }; 4];
+        assert!(!Queue::offer_after_handoff(&[], 0, 1, 5));
+        assert!(!Queue::offer_after_handoff(&slots[..1], 0, 1, 5));
+        handoff(&slots[2], 2);
+        handoff(&slots[3], 3);
+        assert!(!Queue::offer_after_handoff(&slots, 0, 1, 5));
+        assert!(!Queue::offer_after_handoff(&slots, 0, 2, 5));
+        handoff(&slots[1], 1);
+        assert!(!Queue::offer_after_handoff(&slots, 4, 1, 5));
+        assert!(!Queue::offer_after_handoff(&slots, 0, 2, 5));
+        assert!(!Queue::offer_after_handoff(&slots, 0, 1, 4));
+        assert!(!Queue::offer_after_handoff(&slots, 0, 1, 6));
+        for (owner, q) in slots.iter().enumerate().skip(1) {
+            assert!(q.acknowledged(owner, 4));
+        }
+        assert!(Queue::offer_after_handoff(&slots, 0, 1, 5));
+        assert!(!Queue::offer_after_handoff(&slots, 0, 1, 5));
+        assert!(slots[1].claim_wake(1, 5));
+        assert!(!slots[2].claim_wake(2, 5));
+        assert!(slots[3].acknowledged(3, 4));
+    }
+
+    #[test]
+    fn publication_uses_the_first_secondary_even_with_a_nonzero_boot_owner() {
+        for count in [2, 4, 8] {
+            for bsp in 0..count {
+                let slots = [const { Queue::new() }; 8];
+                let cohort = &slots[..count];
+                for (owner, q) in cohort.iter().enumerate() {
+                    if owner != bsp {
+                        handoff(q, owner);
+                    }
+                }
+                let secondary = (0..count).find(|&index| index != bsp).unwrap();
+                assert!(!Queue::offer_after_handoff(cohort, bsp, bsp, 5));
+                assert!(Queue::offer_after_handoff(cohort, bsp, secondary, 5));
+                assert!(slots[secondary].claim_wake(secondary, 5));
+            }
+        }
+    }
+
+    #[test]
+    fn last_poll_racing_an_offer_cannot_leave_a_grant_for_an_absent_peer() {
+        for offered in [false, true] {
+            let slots = [Queue::new(), Queue::new()];
+            let target = &slots[1];
+            handoff(target, 1);
+            if offered {
+                assert!(Queue::offer_after_handoff(&slots, 0, 1, 5));
+            }
+            assert!(!target.expire_offer(0, 5));
+            assert!(!target.expire_offer(1, 6));
+            assert!(target.expire_offer(1, 5));
+            assert!(target.expired(1, 5));
+            assert!(target.handoff_observed(1, 4));
+            assert!(!target.acknowledged(1, 4));
+            assert!(!target.handoff_observed(2, 4));
+            assert!(!target.handoff_observed(1, 5));
+            assert!(!Queue::offer_after_handoff(&slots, 0, 1, 5));
+            assert!(!target.claim_wake(1, 5));
+            assert!(!target.listen(1, 5));
+            assert!(!target.begin_send(1, 5));
+            assert!(!target.issued(1, 5));
+            assert!(!target.finish_wake(1, 5));
+            assert!(!target.wake_done(1, 5));
+        }
+    }
+
+    #[test]
+    fn no_send_after_listener_expiry_and_no_receipt_for_an_inflight_timeout() {
+        for prior in [
+            Queue::WAKE_LISTENING,
+            Queue::WAKE_SENDING,
+            Queue::WAKE_ISSUED,
+        ] {
+            let slots = [Queue::new(), Queue::new()];
+            let q = &slots[1];
+            handoff(q, 1);
+            assert!(Queue::offer_after_handoff(&slots, 0, 1, 5));
+            assert!(q.claim_wake(1, 5));
+            assert!(q.listen(1, 5));
+            if prior != Queue::WAKE_LISTENING {
+                assert!(q.begin_send(1, 5));
+            }
+            if prior == Queue::WAKE_ISSUED {
+                assert!(q.issued(1, 5));
+            }
+            assert!(!q.expire_listener(1, 4));
+            assert!(!q.expire_listener(0, 5));
+            assert!(q.expire_listener(1, 5));
+            assert_eq!(
+                q.matches(1, 5, Queue::WAKE_EXPIRED),
+                prior == Queue::WAKE_LISTENING
+            );
+            assert!(q.expired(1, 5));
+            assert!(!q.listening(1, 5));
+            assert!(!q.begin_send(1, 5));
+            assert!(!q.issued(1, 5));
+            assert!(!q.sent(1, 5));
+            assert!(!q.finish_wake(1, 5));
+            assert!(!q.wake_done(1, 5));
+        }
     }
 }
