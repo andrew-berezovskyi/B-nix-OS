@@ -5,6 +5,7 @@ use super::{native_sleep::fields, native_sleep::unique_line, *};
 const INVALID: &str = "native-sleep: invalid delays and legacy refused";
 const RETIRE: &str = "native-sleep-cancel: init retiring without reap";
 const TERMINAL: &str = "BNIX_BOOT_SLEEP_INIT_TERMINAL ";
+const OWNER_PREFIX: &str = "BNIX_BOOT_SLEEP_CANCEL_OWNER";
 const OWNER: &str =
     "BNIX_BOOT_SLEEP_CANCEL_OWNER spawned=1 reaped=0 owners_drained=1 roots_live=0 deadlines=0";
 const EXPECTED_ERROR: &str =
@@ -17,7 +18,7 @@ pub(crate) fn native_sleep_cancel() -> Result {
     let stock_archive = fs::read(Profile::Normal.output().join("initramfs.bnix"))?;
     for marker in [
         TERMINAL.trim_end(),
-        OWNER.split_ascii_whitespace().next().unwrap(),
+        OWNER_PREFIX,
         "BNIX_BOOT_SLEEP_CANCEL_RESOURCES",
     ] {
         if stock_kernel
@@ -202,6 +203,9 @@ fn verdict(log: &str, expect_smap: bool) -> Result {
     else {
         return Err("missing unique initial process terminal evidence".into());
     };
+    if log.matches(OWNER_PREFIX).count() != 1 {
+        return Err("expected exactly one sleep cancellation owner report".into());
+    }
     let owner = unique_line(log, OWNER)?;
     let error = unique_line(log, EXPECTED_ERROR)?;
     if parks.len() != 2
@@ -276,6 +280,9 @@ mod tests {
             "native init: Memory(Control(\"boot init exited before reaping every child\"))\n",
         );
         assert!(verdict(log, true).is_ok());
+        let conflict = OWNER.replace("owners_drained=1", "owners_drained=0");
+        assert!(verdict(&format!("{log}{conflict}\n"), true).is_err());
+        assert!(verdict(&log.replace(OWNER, &format!("{conflict}\n{OWNER}")), true).is_err());
         for (old, new) in [
             ("at=48\n", "at=47\n"),
             ("cancelled=1", "cancelled=0"),
