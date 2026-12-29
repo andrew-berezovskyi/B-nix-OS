@@ -84,6 +84,31 @@ fn root_create_reserves_the_reopened_tree_before_staging() {
     }
 }
 
+fn unlink_report<D: WritableBlockDevice>(
+    owner: &mut WritableMount<'_, D, 3, 2>,
+    claims: usize,
+) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+    owner.remove_name(
+        id(1),
+        "f029",
+        Removal::Unlink,
+        &[],
+        namespace_edit::Scratch {
+            nodes: &mut [inventory::Node::default(); 30],
+            jobs: &mut [],
+            current_claims: &mut [EMPTY; 35][..claims],
+            previous_claims: &mut [EMPTY; 35],
+            root: &mut [0; WIDTH],
+            leaf: &mut [0; WIDTH],
+            index: &mut [0; WIDTH],
+            new_leaf: &mut [0; WIDTH],
+            new_index: &mut [0; WIDTH],
+            transfer: &mut [0; WIDTH],
+        },
+        5,
+    )
+}
+
 #[test]
 fn root_unlink_must_fit_the_reopened_tree_even_when_relocation_fragments_it() {
     for (data, claims) in [(false, 34), (false, 35), (true, 35)] {
@@ -107,25 +132,7 @@ fn root_unlink_must_fit_the_reopened_tree_even_when_relocation_fragments_it() {
         let original = disk.sectors;
         let mut owner = open(&mut disk, 30, claims);
         owner.register(id(1), OWNER).unwrap();
-        let result = owner.remove_name(
-            id(1),
-            "f029",
-            Removal::Unlink,
-            &[],
-            namespace_edit::Scratch {
-                nodes: &mut [inventory::Node::default(); 30],
-                jobs: &mut [],
-                current_claims: &mut [EMPTY; 35][..claims],
-                previous_claims: &mut [EMPTY; 35],
-                root: &mut [0; WIDTH],
-                leaf: &mut [0; WIDTH],
-                index: &mut [0; WIDTH],
-                new_leaf: &mut [0; WIDTH],
-                new_index: &mut [0; WIDTH],
-                transfer: &mut [0; WIDTH],
-            },
-            5,
-        );
+        let result = unlink_report(&mut owner, claims);
         if claims == 34 {
             assert_eq!(
                 result,
@@ -140,5 +147,88 @@ fn root_unlink_must_fit_the_reopened_tree_even_when_relocation_fragments_it() {
             assert!(matches!(result, Ok(namespace_edit::Outcome::Committed(_))));
             assert_eq!(open(&mut disk, 30, claims).checkpoint().generation, id(9));
         }
+    }
+}
+
+#[test]
+fn root_unlink_conditional_inode_read_failure_stops_before_staging() {
+    struct Tracked {
+        disk: Disk<80>,
+        inode_reads: usize,
+        short: bool,
+    }
+    impl BlockDevice for Tracked {
+        type Error = &'static str;
+        fn geometry(&self) -> Geometry {
+            self.disk.geometry()
+        }
+        fn read_blocks(
+            &mut self,
+            range: Range<u64>,
+            output: &mut [u8],
+        ) -> Result<usize, Self::Error> {
+            if range.contains(&39) {
+                self.inode_reads += 1;
+                // Both inventories must see the original inode. Fail only
+                // the optional reread deciding whether relocation fits.
+                if self.inode_reads == 3 {
+                    self.disk.read_fault = Some((39, self.short));
+                }
+            }
+            self.disk.read_blocks(range, output)
+        }
+    }
+    impl WritableBlockDevice for Tracked {
+        fn write_block(&mut self, lba: u64, bytes: &[u8]) -> Result<usize, Self::Error> {
+            self.disk.write_block(lba, bytes)
+        }
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.disk.flush()
+        }
+    }
+    for (claims, short) in [(35, false), (34, false), (34, true)] {
+        let mut device = Tracked {
+            disk: wide_root_create_disk(false),
+            inode_reads: 0,
+            short,
+        };
+        let original = device.disk.sectors;
+        let mut owner = mount_wide_root(&mut device, 5);
+        owner.register(id(1), OWNER).unwrap();
+        let prior = owner.checkpoint();
+        assert_eq!(prior.generation, id(8));
+        owner.device.inode_reads = 0;
+        let result = unlink_report(&mut owner, claims);
+        if claims == 35 {
+            result.unwrap();
+            assert_eq!(owner.device.inode_reads, 2);
+            assert_eq!(owner.checkpoint().generation, id(9));
+            continue;
+        }
+        let failure = if short {
+            namespace_edit::Error::ShortRead {
+                lba: 39,
+                actual: WIDTH - 1,
+            }
+        } else {
+            namespace_edit::Error::Read {
+                lba: 39,
+                error: "read refused",
+            }
+        };
+        assert_eq!(result, Err(Error::Namespace(failure)));
+        assert_eq!(owner.device.inode_reads, 3);
+        assert_eq!(owner.checkpoint(), prior);
+        assert!(owner.requires_recovery());
+        let reads = owner.device.disk.reads;
+        assert_eq!(
+            unlink_report(&mut owner, claims),
+            Err(Error::RecoveryRequired)
+        );
+        assert_eq!(device.disk.reads, reads);
+        assert_eq!((device.disk.writes, device.disk.flushes), (0, 0));
+        assert_eq!(device.disk.sectors, original);
+        device.disk.read_fault = None;
+        assert_eq!(open(&mut device.disk, 30, claims).checkpoint(), prior);
     }
 }
