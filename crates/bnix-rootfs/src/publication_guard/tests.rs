@@ -1,6 +1,57 @@
 use super::*;
 use core::num::NonZeroU64;
 
+#[test]
+fn exact_barriers_require_every_acknowledged_stage_and_prior_commit() {
+    use FlushKind::{Checkpoint, Root};
+    for writes in 0..=12 {
+        for flushes in 0..=5 {
+            for commits in 0..=3 {
+                let counts = Counts {
+                    writes,
+                    flushes,
+                    commits,
+                };
+                let pair = (writes, flushes, commits);
+                let expected = match pair {
+                    (5, 0, 0) | (10, 2, 1) => Some(Root),
+                    (6, 1, 0) | (11, 3, 1) => Some(Checkpoint),
+                    _ => None,
+                };
+                assert_eq!(counts.expected_flush(&[5, 4]), expected);
+                assert_eq!(
+                    counts.expected_flush(&[5]),
+                    expected.filter(|_| commits == 0)
+                );
+                let fixed = match pair {
+                    (4, 0, 0) => Some(Root),
+                    (5, 1, 0) => Some(Checkpoint),
+                    _ => None,
+                };
+                assert_eq!(counts.expected_flush(&[4]), fixed);
+            }
+        }
+    }
+    for (writes, flushes, commits, plan) in [
+        (0, 0, 0, &[][..]),
+        (0, 0, 0, &[0]),
+        (5, 2, 1, &[0, 4]),
+        (u64::MAX, 0, 0, &[u64::MAX]),
+        (1, 2, 1, &[u64::MAX, 1]),
+        (1, 0, u64::MAX, &[1]),
+    ] {
+        assert_eq!(
+            Counts {
+                writes,
+                flushes,
+                commits
+            }
+            .expected_flush(plan),
+            None
+        );
+    }
+}
+
 const VOLUME: [u8; 16] = [0x3a; 16];
 fn checkpoint(generation: u64, root_lba: u64) -> Checkpoint {
     Checkpoint {

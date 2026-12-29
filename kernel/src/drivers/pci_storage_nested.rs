@@ -2,7 +2,7 @@
 
 use bnix_gpt::{Geometry, block::BlockDevice};
 #[cfg(feature = "storage-write-service")]
-use bnix_rootfs::publication_guard::Counts;
+use bnix_rootfs::publication_guard::{Counts, FlushKind};
 use bnix_rootfs::{
     Checkpoint,
     directory::{self, Entry, Kind},
@@ -496,13 +496,11 @@ pub(super) fn authorize_write(
 }
 
 #[cfg(feature = "storage-write-service")]
-pub(super) fn authorize_flush(scope: Scope, counts: Counts) -> Result<(), &'static str> {
+pub(super) fn authorize_flush(scope: Scope, counts: Counts) -> Result<FlushKind, &'static str> {
     let stage_count = scope.fixed_stage_count().ok_or("nested-scope")?;
-    match (counts.writes, counts.flushes, counts.commits) {
-        (writes, 0, 0) if writes == stage_count => Ok(()),
-        (writes, 1, 0) if writes == stage_count + 1 => Ok(()),
-        _ => Err("nested-flush-order"),
-    }
+    counts
+        .expected_flush(&[stage_count])
+        .ok_or("nested-flush-order")
 }
 
 // The directory profile has two exact publications. The stage bytes are
@@ -696,11 +694,10 @@ pub(super) fn authorize_directory_write(
 }
 
 #[cfg(feature = "storage-write-service")]
-pub(super) fn authorize_directory_flush(counts: Counts) -> Result<(), &'static str> {
-    match (counts.writes, counts.flushes, counts.commits) {
-        (5, 0, 0) | (6, 1, 0) | (10, 2, 1) | (11, 3, 1) => Ok(()),
-        _ => Err("nested-directory-flush-order"),
-    }
+pub(super) fn authorize_directory_flush(counts: Counts) -> Result<FlushKind, &'static str> {
+    counts
+        .expected_flush(&[5, 4])
+        .ok_or("nested-directory-flush-order")
 }
 
 // Exact one-sector fixed-range publication for the separately enrolled

@@ -44,6 +44,31 @@ pub enum FlushKind {
     Checkpoint,
 }
 
+impl Counts {
+    /// Match an exact publication prefix before submitting a barrier. Each
+    /// entry counts staged sectors only, followed by one checkpoint sector.
+    /// Counts reflect acknowledged operations. This does not grant access
+    /// to a sector or replace the guard's phase and in-flight checks.
+    pub fn expected_flush(self, stages: &[u64]) -> Option<FlushKind> {
+        let index = usize::try_from(self.commits).ok()?;
+        let (&current, previous) = stages.get(..=index)?.split_last()?;
+        if current == 0 || previous.contains(&0) {
+            return None;
+        }
+        let writes = previous
+            .iter()
+            .try_fold(self.commits, |sum, &n| sum.checked_add(n))?;
+        let root = writes.checked_add(current)?;
+        let checkpoint = root.checked_add(1)?;
+        let barriers = self.commits.checked_mul(2)?;
+        match (self.writes, self.flushes.checked_sub(barriers)?) {
+            (n, 0) if n == root => Some(FlushKind::Root),
+            (n, 1) if n == checkpoint => Some(FlushKind::Checkpoint),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
     Staging,

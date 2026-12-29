@@ -1102,18 +1102,27 @@ impl NativeAuthority {
     }
 
     fn flush(&mut self, disk: &mut WritableDisk<'_, '_>) -> Result<(), DeviceError> {
-        if self.scope.fixed_nested() {
-            storage_nested::authorize_flush(self.scope, self.guard.counts())
-                .map_err(ReadError::Bus)?;
-        }
-        if self.scope == Scope::NestedDirectory {
-            storage_nested::authorize_directory_flush(self.guard.counts())
-                .map_err(ReadError::Bus)?;
-        }
+        let expected = if self.scope.fixed_nested() {
+            Some(
+                storage_nested::authorize_flush(self.scope, self.guard.counts())
+                    .map_err(ReadError::Bus)?,
+            )
+        } else if self.scope == Scope::NestedDirectory {
+            Some(
+                storage_nested::authorize_directory_flush(self.guard.counts())
+                    .map_err(ReadError::Bus)?,
+            )
+        } else {
+            None
+        };
         let kind = self
             .guard
             .begin_flush()
             .map_err(|_| ReadError::Bus("native-flush-order"))?;
+        if expected.is_some_and(|phase| phase != kind) {
+            self.guard.poison();
+            return Err(ReadError::Bus("native-flush-phase"));
+        }
         if let Err(error) = disk.flush() {
             // The in-flight barrier has no acknowledgement. Report only prior
             // completions, then propagate the original error for poisoning.

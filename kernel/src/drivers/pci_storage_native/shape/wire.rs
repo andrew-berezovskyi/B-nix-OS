@@ -206,12 +206,7 @@ pub(crate) fn authorize_stage(
 pub(crate) fn authorize_patch_flush(
     counts: bnix_rootfs::publication_guard::Counts,
 ) -> Result<bnix_rootfs::publication_guard::FlushKind, &'static str> {
-    use bnix_rootfs::publication_guard::FlushKind;
-    match (counts.writes, counts.flushes, counts.commits) {
-        (5, 0, 0) => Ok(FlushKind::Root),
-        (6, 1, 0) => Ok(FlushKind::Checkpoint),
-        _ => Err(BAD),
-    }
+    counts.expected_flush(&[5]).ok_or(BAD)
 }
 
 // Host admission gate until the combined write service owns the volume.
