@@ -115,7 +115,8 @@ impl<const N: usize> PendingCompletion<'_, '_, N> {
             .expect("exact running generation and physical owner on return");
         // Only the value grant escaped the queue leaf. A mismatch above
         // must leave the execution pin charged, even on a failed slice.
-        self.registry
+        let receipt = self
+            .registry
             .withdraw(self.pin, current_cpu, self.index, run.generation(), || {
                 self.restored.space.require_inactive().ok()?;
                 Some(Processes::<N>::root_reservation(self.restored))
@@ -123,7 +124,7 @@ impl<const N: usize> PendingCompletion<'_, '_, N> {
             .expect("exact native root execution withdrawal");
         Completion {
             run,
-            index: self.index,
+            receipt,
             result: self.result,
         }
     }

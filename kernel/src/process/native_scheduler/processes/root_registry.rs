@@ -6,7 +6,9 @@
 //! callback or I/O path. The enclosing ordinary scheduler still owns all
 //! process admission and execution on the verified BSP.
 
-use super::root_ledger::{Admission, Error, ExecutionPin, Reservation, Retirement, RootLedger};
+use super::root_ledger::{
+    Admission, Error, ExecutionPin, Reservation, Retirement, RootLedger, Withdrawn,
+};
 use crate::arch::irq_lock::IrqLock;
 
 /// A typed loan into the actual live table, not another task record.
@@ -138,9 +140,19 @@ impl<Identity: Copy + Eq + Send, Cpu: Copy + Eq + Send, const N: usize>
         slot: usize,
         generation: u64,
         inactive: impl FnOnce() -> Option<Reservation<Identity>>,
-    ) -> Result<(), Error> {
+    ) -> Result<Withdrawn<Identity, Cpu>, Error> {
         let root = inactive().ok_or(Error::ActiveRoot)?;
         self.transact(|ledger| ledger.withdraw(pin, cpu, slot, generation, root))
+    }
+
+    pub(super) fn consume_return(
+        &self,
+        receipt: Withdrawn<Identity, Cpu>,
+        cpu: Cpu,
+        generation: u64,
+        reservation: Reservation<Identity>,
+    ) -> Result<usize, Error> {
+        self.transact(|ledger| ledger.consume_return(receipt, cpu, generation, reservation))
     }
 
     fn begin_retirement(
@@ -170,6 +182,39 @@ mod tests {
 
     fn root(physical: u64, lifetime: u64, frames: usize) -> Reservation<Identity> {
         Reservation::new((physical, lifetime), physical, frames)
+    }
+
+    #[test]
+    fn retained_return_denies_early_close_reassignment_and_mismatched_consumers() {
+        let first = root(0x1000, 1, 7);
+        for (cpu, stamp, observed, error) in [
+            (1, 21, first, Error::StalePin),
+            (0, 22, first, Error::StalePin),
+            (0, 21, root(0x1000, 2, 7), Error::Mismatch),
+            (0, 21, root(0x2000, 1, 7), Error::Mismatch),
+            (0, 21, root(0x1000, 1, 8), Error::Mismatch),
+        ] {
+            let registry = RootRegistry::<_, usize, 1>::new();
+            let admission = registry.begin_admission(0, first).unwrap();
+            registry.commit_admission(admission).unwrap();
+            let pin = registry.pin(0, first, 0, 21).unwrap();
+            let receipt = registry.withdraw(pin, 0, 0, 21, || Some(first)).unwrap();
+            assert_eq!(receipt.slot(), 0);
+            assert_eq!(
+                registry.consume_return(receipt, cpu, stamp, observed),
+                Err(error)
+            );
+            assert_eq!(registry.verify(0, first), Err(Error::PendingReturn));
+            assert!(matches!(
+                registry.pin(0, first, 2, 22),
+                Err(Error::PendingReturn)
+            ));
+            assert!(matches!(
+                registry.begin_retirement(0, first),
+                Err(Error::PendingReturn)
+            ));
+            assert!(!registry.is_empty());
+        }
     }
 
     #[test]
@@ -231,7 +276,8 @@ mod tests {
             Err(Error::Pinned)
         ));
         assert_eq!(table, [Some((first, 1))]);
-        registry.withdraw(pin, 0, 0, 1, || Some(first)).unwrap();
+        let receipt = registry.withdraw(pin, 0, 0, 1, || Some(first)).unwrap();
+        assert_eq!(registry.consume_return(receipt, 0, 1, first), Ok(0));
         assert!(matches!(
             registry.assign(&mut table, 0, 0, 1, inspect),
             Err(Error::StalePin)
@@ -288,9 +334,10 @@ mod tests {
             .assign(&mut table, 0, 0, 1, |entry| *entry)
             .unwrap();
         assert_eq!(*assigned.record, second);
-        registry
+        let receipt = registry
             .withdraw(assigned.pin, 0, 0, 1, || Some(second))
             .unwrap();
+        assert_eq!(registry.consume_return(receipt, 0, 1, second), Ok(0));
         let new = registry.detach(&mut table, 0, |entry| *entry).unwrap();
         registry.commit_retirement(new.retirement).unwrap();
         assert!(registry.is_empty());
@@ -315,7 +362,8 @@ mod tests {
                 assert!(test_interrupts_enabled());
                 assert!(registry.ledger.try_lock().is_some());
                 assert_eq!(registry.begin_retirement(0, first), Err(Error::Pinned));
-                registry.withdraw(pin, 0, 0, 1, || Some(first)).unwrap();
+                let receipt = registry.withdraw(pin, 0, 0, 1, || Some(first)).unwrap();
+                assert_eq!(registry.consume_return(receipt, 0, 1, first), Ok(0));
                 let retirement = registry.begin_retirement(0, first).unwrap();
                 assert!(test_interrupts_enabled());
                 assert!(registry.ledger.try_lock().is_some());
@@ -360,9 +408,13 @@ mod tests {
                             registry.pin(slot, initial, slot, generation),
                             Err(Error::Pinned)
                         ));
-                        registry
+                        let receipt = registry
                             .withdraw(pin, slot, slot, generation, || Some(initial))
                             .unwrap();
+                        assert_eq!(
+                            registry.consume_return(receipt, slot, generation, initial),
+                            Ok(slot)
+                        );
                         let retirement = registry.begin_retirement(slot, initial).unwrap();
                         assert!(test_interrupts_enabled());
                         assert_eq!(registry.begin_admission(slot, reused), Err(Error::Occupied));
