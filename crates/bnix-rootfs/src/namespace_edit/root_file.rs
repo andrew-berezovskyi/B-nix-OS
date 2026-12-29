@@ -26,9 +26,9 @@ struct LeafSelection {
 }
 
 #[derive(Clone, Copy)]
-struct IndexSelection {
-    page: u64,
-    full: bool,
+pub(super) struct IndexSelection {
+    pub(super) page: u64,
+    pub(super) full: bool,
 }
 
 /// The caller already validated the complete current checkpoint and permission
@@ -389,7 +389,7 @@ fn select_leaf<D: BlockDevice>(
 
 /// Use the equivalent logical ordering rule for the global inode index. The
 /// complete inventory later verifies every metadata target and both trees.
-fn select_index<D: BlockDevice>(
+pub(super) fn select_index<D: BlockDevice>(
     device: &mut D,
     root: &Root<'_>,
     inode: NonZeroU64,

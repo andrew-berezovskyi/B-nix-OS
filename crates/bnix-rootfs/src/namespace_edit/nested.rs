@@ -29,7 +29,8 @@ pub(crate) struct NestedEdit<'a> {
 /// For rename, relocating the child's descriptor requires replacing only
 /// its index page, even if the source file's index record is on another
 /// page. Ancestor directory leaves remain unchanged because references use
-/// stable inode IDs. Other nested edits still require a single index page.
+/// stable inode IDs. Insertion and removal require the selected global
+/// index page to contain the parent record as well as the edited position.
 /// Root directory leaves are unchanged regardless of their extent count.
 /// Each replacement block is outside both complete trees.
 pub(crate) fn edit_child<D: WritableBlockDevice>(
@@ -90,14 +91,14 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
         _ => None,
     };
     let parent = request.parent.metadata();
-    let (index_lba, source_record) = if let Some(index_lba) = legacy_index {
+    let (known_page, source_record) = if let Some(index_lba) = legacy_index {
         read(device, index_lba, index_sector)?;
         let index = Index::parse(geometry, index_lba, index_sector).map_err(Error::Index)?;
         if index.lookup(parent.directory.inode) != Some(request.parent.lba()) {
             return Err(Error::Stale);
         }
         (
-            index_lba,
+            Some(index_lba),
             rename_inode.and_then(|inode| {
                 index.lookup(inode).map(|metadata_lba| IndexRecordLocation {
                     page: index_lba,
@@ -105,10 +106,7 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
                 })
             }),
         )
-    } else {
-        // Only rename preserves the global record count and can relocate
-        // just the parent's page without inserting or removing a record.
-        let source = rename_inode.ok_or(Error::Layout)?;
+    } else if let Some(source) = rename_inode {
         let (parent_page, source_record) = locate_rename_index(
             device,
             &root,
@@ -117,7 +115,10 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
             index_sector,
             inventory_budget,
         )?;
-        (parent_page, Some(source_record))
+        (Some(parent_page), Some(source_record))
+    } else {
+        // The target key for removal comes from the authorized leaf below.
+        (None, None)
     };
     verify_parent(device, geometry, request.parent, transfer)?;
 
@@ -227,6 +228,28 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
             .map_err(Error::Directory)?;
             (inode, true)
         }
+    };
+
+    let index_lba = if let Some(page) = known_page {
+        page
+    } else {
+        // The root and every child share one logically ordered inode index.
+        // Use its canonical insertion/removal page, even for imported keys
+        // above a generated identity or empty trailing pages. Changing a
+        // second page or splitting a full one needs a different COW plan.
+        let mut remaining = inventory_budget;
+        let selected =
+            root_file::select_index(device, &root, inode, creating, index_sector, &mut remaining)?;
+        read(device, selected.page, index_sector)?;
+        let index = Index::parse(geometry, selected.page, index_sector).map_err(Error::Index)?;
+        let location = index.lookup(parent.directory.inode).ok_or(Error::Layout)?;
+        if location != request.parent.lba() {
+            return Err(Error::Stale);
+        }
+        if creating && selected.full {
+            return Err(Error::Index(inode_index::Error::Full));
+        }
+        selected.page
     };
 
     let mut scan = |root, peer, claims| {
