@@ -1,5 +1,9 @@
 # M4 resumption and native integration
 
+Start with the [December 29 checkpoint](checkpoints/2026-12-29.md) and check exact branch ancestry before taking an outstanding candidate. The parent wait publication and final-barrier EIO test are on the integration branch. The native planner now has scoped tag40 and tag42 evidence. Do not assume those measurements apply to the compact node layout or the combined large namespace.
+
+## December 21 baseline
+
 Begin with the final evening pause section of the [December 21 checkpoint](checkpoints/2026-12-21.md) for exact refs, independent validation and remaining acceptance. The preserved HeapGuard, execution pin and closing-retirement candidates passed their scoped ordinary guest gates and were integrated. Ordinary root ownership, bounded child and console-wake publication, and native 32 MiB fixed-range publication plus complete fresh read-only verification pass scoped gates. Combined 1,015-entry portable storage now shares its workspace across mount and write; native adoption is retained separately and uncompiled. The integrated normal scheduler remains BSP-owned. General device and volume lifecycle, ordinary SMP execution, combined large mutable namespace and broader interruption recovery remain open. M4 remains in progress; retain the owner approval gate for main.
 
 M4 remains in progress. On December 20 the owner authorized resuming M4 implementation and testing in the repository and controlled QEMU guests. The integration candidate starts at verified `fda17bdf3d5ef5b5d00db7f872969c0537825eff` on `codex/m4-dec20-integration`. Present the exact verified candidate for owner review before merging main. Preserve current high-level progress and defer unrelated features. Read the [December 20 checkpoint](checkpoints/2026-12-20.md) for new test evidence and current retained refs.
