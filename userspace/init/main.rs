@@ -86,6 +86,14 @@ fn supervise() {
         let Ok(child) = spawn(b"/bin/shell", &[b"--interactive"]) else {
             exit(5);
         };
+        // Let the stock interactive shell reach its short receive. The
+        // runner independently requires an actual blocked peer publication.
+        #[cfg(feature = "ipc-wake-probe")]
+        if bnix_runtime::sleep_ticks(32).is_err()
+            || write_console(b"init: IPC sender resumed\n").is_err()
+        {
+            exit(11);
+        }
         if send_message(child, b"console-ready").is_err() {
             exit(10);
         }

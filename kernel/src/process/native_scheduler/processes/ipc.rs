@@ -2,7 +2,12 @@
 
 use super::{Disposition, Event, Pid, Processes, Run, Wake};
 #[cfg(not(feature = "vm-test"))]
+const TRACE_WAKE: bool =
+    matches!(option_env!("BNIX_NATIVE_IPC_WAKE_TRACE"), Some(v) if matches!(v.as_bytes(), [b'1']));
+#[cfg(not(feature = "vm-test"))]
 use crate::memory::paging::space::RootIdentity;
+#[cfg(not(feature = "vm-test"))]
+use crate::process::scheduler::ownership::ReturnGrant;
 use crate::{
     memory::paging::Error,
     process::{
@@ -35,9 +40,7 @@ impl<const N: usize> Processes<'_, N> {
     ) -> Result<Event, Error> {
         let sender = run.thread();
         let Some(mailbox) = self.mailbox.as_ref() else {
-            #[cfg(not(feature = "vm-test"))]
-            self.preflight_ipc_return(run, None)?;
-            return Ok(self.reply_running(run, IPC_ACCESS));
+            return self.reply_single(run, IPC_ACCESS);
         };
         let waiting = mailbox.waiting.as_ref().map(|(grant, _)| *grant);
         let authorized_wait = waiting
@@ -53,7 +56,7 @@ impl<const N: usize> Processes<'_, N> {
             self.verify_ipc_destination(grant.thread(), mailbox.waiting.as_ref().unwrap().1.root);
         }
         #[cfg(not(feature = "vm-test"))]
-        self.preflight_ipc_return(run, authorized_wait.as_ref())?;
+        let claim = self.reserve_ipc_return(run, authorized_wait.as_ref())?;
         let len = match self
             .mailbox
             .as_mut()
@@ -62,14 +65,28 @@ impl<const N: usize> Processes<'_, N> {
             .send(sender, peer, message)
         {
             Ok(len) => len as i64,
-            Err(error) => return Ok(self.reply_running(run, error)),
+            Err(error) => {
+                #[cfg(feature = "vm-test")]
+                return Ok(self.reply_running(run, error));
+                #[cfg(not(feature = "vm-test"))]
+                return Ok(self.publish_reply(run, claim, error, false));
+            }
         };
-        if waiting.is_some() {
+        if let Some(expected) = authorized_wait {
             let (grant, target) = self.mailbox.as_mut().unwrap().waiting.take().unwrap();
+            assert_eq!(expected, grant);
             let result = self.deliver_ipc(grant.thread(), target);
+            #[cfg(feature = "vm-test")]
             self.reply_wake(&grant, result);
+            #[cfg(not(feature = "vm-test"))]
+            self.set_parked_result(grant.thread(), result);
         }
-        Ok(self.reply_running(run, len))
+        #[cfg(feature = "vm-test")]
+        {
+            Ok(self.reply_running(run, len))
+        }
+        #[cfg(not(feature = "vm-test"))]
+        Ok(self.publish_reply(run, claim, len, authorized_wait.is_some()))
     }
 
     pub(super) fn receive_ipc(
@@ -82,28 +99,46 @@ impl<const N: usize> Processes<'_, N> {
         #[cfg(not(feature = "vm-test"))]
         self.verify_ipc_destination(receiver, target.root);
         let Some(mailbox) = self.mailbox.as_ref() else {
-            #[cfg(not(feature = "vm-test"))]
-            self.preflight_ipc_return(run, None)?;
-            return Ok(self.reply_running(run, IPC_ACCESS));
+            return self.reply_single(run, IPC_ACCESS);
         };
         match mailbox.slot.payload_for(receiver, peer) {
             Ok(Some(_)) => {
                 #[cfg(not(feature = "vm-test"))]
-                self.preflight_ipc_return(run, None)?;
+                let claim = self.reserve_ipc_return(run, None)?;
                 let result = self.deliver_ipc(receiver, target);
-                Ok(self.reply_running(run, result))
+                #[cfg(feature = "vm-test")]
+                {
+                    Ok(self.reply_running(run, result))
+                }
+                #[cfg(not(feature = "vm-test"))]
+                Ok(self.publish_reply(run, claim, result, false))
             }
             Ok(None) => {
                 assert!(mailbox.waiting.is_none());
                 let grant = self.park(run);
                 self.mailbox.as_mut().unwrap().waiting = Some((grant, target));
+                #[cfg(not(feature = "vm-test"))]
+                if TRACE_WAKE {
+                    crate::arch::serial::line(format_args!(
+                        "BNIX_IPC_WAKE parked={}",
+                        receiver.get()
+                    ));
+                }
                 Ok(Event::IpcParked(receiver))
             }
-            Err(error) => {
-                #[cfg(not(feature = "vm-test"))]
-                self.preflight_ipc_return(run, None)?;
-                Ok(self.reply_running(run, error))
-            }
+            Err(error) => self.reply_single(run, error),
+        }
+    }
+
+    fn reply_single(&mut self, run: &Run, result: i64) -> Result<Event, Error> {
+        #[cfg(feature = "vm-test")]
+        {
+            Ok(self.reply_running(run, result))
+        }
+        #[cfg(not(feature = "vm-test"))]
+        {
+            let claim = self.reserve_ipc_return(run, None)?;
+            Ok(self.publish_reply(run, claim, result, false))
         }
     }
 
@@ -112,16 +147,38 @@ impl<const N: usize> Processes<'_, N> {
     /// the ordinary scheduler's existing error path can drain without
     /// resuming either continuation.
     #[cfg(not(feature = "vm-test"))]
-    fn preflight_ipc_return(&mut self, run: &Run, peer: Option<&Wake>) -> Result<(), Error> {
-        if self
-            .owners
-            .validate_return_with_wake(super::BSP_QUEUE, run, peer)
-            .is_err()
-        {
-            self.finish(run, Disposition::Retired);
-            return Err(Error::Control("native IPC ready publication failed"));
+    fn reserve_ipc_return(&mut self, run: &Run, peer: Option<&Wake>) -> Result<ReturnGrant, Error> {
+        self.owners
+            .reserve_return_with_wake(super::BSP_QUEUE, run, peer)
+            .map_err(|_| {
+                self.finish(run, Disposition::Retired);
+                Error::Control("native IPC ready publication failed")
+            })
+    }
+
+    /// A receiver reply includes short-buffer or copy errors. In either
+    /// case the peer resumes and the queued message survives for a retry.
+    /// Only a refused send can roll back a claimed receiver without a reply.
+    #[cfg(not(feature = "vm-test"))]
+    fn publish_reply(
+        &mut self,
+        run: &Run,
+        claim: ReturnGrant,
+        result: i64,
+        peer_replied: bool,
+    ) -> Event {
+        let id = run.thread();
+        self.set_parked_result(id, result);
+        self.owners
+            .commit_return(super::BSP_QUEUE, claim, peer_replied)
+            .expect("reserved native IPC publication");
+        if TRACE_WAKE && peer_replied {
+            crate::arch::serial::line(format_args!(
+                "BNIX_IPC_WAKE committed_sender={} bytes={result}",
+                id.get()
+            ));
         }
-        Ok(())
+        Event::IpcResolved(id, result)
     }
 
     /// The scheduler holds the live task and mailbox exclusively through
@@ -168,6 +225,7 @@ impl<const N: usize> Processes<'_, N> {
         len
     }
 
+    #[cfg(feature = "vm-test")]
     fn reply_running(&mut self, run: &Run, result: i64) -> Event {
         let id = run.thread();
         self.set_parked_result(id, result);
