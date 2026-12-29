@@ -203,7 +203,18 @@ jobs:
           scratch=$(mktemp -d)
           mkdir -p target/bnix
           export evidence="$PWD/target/bnix/mutable-crash-evidence.tar"
-          trap '(cd "$scratch" && find . -type f \( -name "*.log" -o -name "*.jsonl" \) -print0 | tar --null -T - -cf "$evidence")' EXIT
+          save_file_cuts() {
+            local status=$? archive_status=0
+            (
+              cd "$scratch" || exit 1
+              find . -type f \( -name "*.log" -o -name "*.jsonl" -o -name "qemu.trace" \
+                -o -name "qemu-trace-events.txt" -o -name "durable.raw" -o -name "initial.raw" \
+                -o -name "published.raw" \) -print0 | tar --null -T - -cf "$evidence"
+            ) || archive_status=$?
+            if [ "$status" -eq 0 ]; then status=$archive_status; fi
+            exit "$status"
+          }
+          trap save_file_cuts EXIT
           capture=()
           if [[ "$PROFILE" == create ]]; then
             capture=(--also-unlink-dir "$scratch/unlink-media")
@@ -214,14 +225,14 @@ jobs:
             --reopen-iso "$scratch/media/reopen.iso" \
             --initial "$scratch/media/initial.raw" \
             --published "$scratch/media/published.raw" \
-            --run-dir "$scratch/matrix" | tee target/bnix/mutable-crash.result.txt
+            --timing --run-dir "$scratch/matrix" | tee target/bnix/mutable-crash.result.txt
           if [[ "$PROFILE" == create ]]; then
             python3 tools/qa/virtio_file_crash.py --profile unlink \
               --commit-iso "$scratch/unlink-media/commit.iso" \
               --reopen-iso "$scratch/unlink-media/reopen.iso" \
               --initial "$scratch/unlink-media/initial.raw" \
               --published "$scratch/unlink-media/published.raw" \
-              --run-dir "$scratch/unlink-matrix" | tee target/bnix/unlink-crash.result.txt
+              --timing --run-dir "$scratch/unlink-matrix" | tee target/bnix/unlink-crash.result.txt
           fi
       - name: Report retained unlink phases after a failed create job
         if: failure() && matrix.profile == 'create'

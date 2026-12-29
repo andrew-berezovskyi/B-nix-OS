@@ -122,7 +122,8 @@ def launch(args, working, source, iso, cut=None):
                 events_path = working / "qemu-trace-events.txt"
                 events_path.write_text(
                     "virtio_queue_notify\nvirtio_blk_req_complete\n"
-                    "nbd_send_request\nnbd_receive_simple_reply\nnbd_co_request_fail\n",
+                    "nbd_send_request\nnbd_receive_simple_reply\nnbd_co_request_fail\n"
+                    "virtqueue_fill\nvirtqueue_flush\nserial_write\n",
                     encoding="utf-8",
                 )
                 commands.extend(["-trace", f"events={events_path},file={working / 'qemu.trace'}"])

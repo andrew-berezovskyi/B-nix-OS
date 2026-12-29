@@ -435,6 +435,8 @@ def main():
     parser.add_argument("--initial", type=Path)
     parser.add_argument("--published", type=Path)
     parser.add_argument("--run-dir", type=Path)
+    parser.add_argument("--timing", action="store_true",
+                        help="record per-boot QEMU events and monotonic NBD cut timing during replay")
     parser.add_argument("--ovmf", type=Path, default=Path("/usr/share/OVMF"))
     args = parser.parse_args()
     replay_paths = ("commit_iso", "reopen_iso", "initial", "published", "run_dir")
@@ -445,6 +447,7 @@ def main():
             args.also_unlink_dir = args.also_unlink_dir.absolute()
             require(args.also_unlink_dir != args.prepare_dir.absolute(), "capture directories must differ")
         if args.prepare_dir is not None:
+            require(not args.timing, "--timing requires replay mode")
             require(not any(getattr(args, field) for field in replay_paths), "prepare and replay are exclusive")
             prepare(args.prepare_dir.absolute(), args.profile, args.also_unlink_dir)
             return 0
