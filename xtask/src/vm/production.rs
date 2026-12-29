@@ -3151,6 +3151,8 @@ struct HeapReservation {
 }
 
 fn heap_owner_verdict(log: &str) -> Result<HeapReservation> {
+    // Match the native Processes<8> size assertion and the buddy block it owns.
+    const OWNER_BLOCK: u64 = 16 * 1024;
     const PREFIX: &str = "BNIX_BOOT_HEAP_OWNER ";
     const NAMES: [&str; 9] = [
         "requested",
@@ -3193,8 +3195,9 @@ fn heap_owner_verdict(log: &str) -> Result<HeapReservation> {
     ] = values;
     if fields.next() != Some("stable=1")
         || fields.next().is_some()
-        || requested == 0
-        || reserved < requested
+        || requested <= OWNER_BLOCK / 2
+        || requested > reserved
+        || reserved != OWNER_BLOCK
         || reserved > free_before
         || before.checked_add(reserved) != Some(held)
         || before != after
@@ -3339,6 +3342,33 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn scheduler_owner_requires_the_single_16_kib_heap_class() {
+        for (requested, reserved, valid) in [
+            (0, 16_384, false),
+            (8_192, 8_192, false),
+            (8_192, 16_384, false),
+            (8_193, 16_384, true),
+            (16_384, 16_384, true),
+            (16_385, 16_384, false),
+            (10_928, 32_768, false),
+            (16_385, 32_768, false),
+        ] {
+            // Keep every accounting field balanced so only the size class can fail.
+            let log = format!(
+                "BNIX_BOOT_HEAP_OWNER requested={requested} reserved={reserved} \
+                 live_before=0 live_held={reserved} live_after=0 free_before=262144 \
+                 free_after=262144 allocations_before=0 allocations_after=0 stable=1\n\
+                 BNIX_BOOT_LIFECYCLE spawned=1 reaped=1\n"
+            );
+            assert_eq!(
+                heap_owner_verdict(&log).is_ok(),
+                valid,
+                "requested={requested} reserved={reserved}"
+            );
+        }
     }
 
     #[test]
