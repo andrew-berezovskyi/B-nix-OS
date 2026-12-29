@@ -491,15 +491,25 @@ jobs:
           shopt -s nullglob
           dir=target/bnix/virtio-streaming-write
           disks=("$dir"/disk-*/write-probe.raw)
+          analysis_status=0
           for phase in commit reopen; do
             prefix="$dir/virtio-streaming-write-$phase"
             if [[ ! -f "$prefix.serial.log" ]]; then continue; fi
             args=(--phase "$phase" --serial "$prefix.serial.log")
             if [[ -f "$prefix.result.txt" ]]; then args+=(--result "$prefix.result.txt"); fi
             if [[ -f "$prefix.qemu.trace.log" ]]; then args+=(--trace "$prefix.qemu.trace.log"); fi
-            if (( ${#disks[@]} == 1 )); then args+=(--raw "${disks[0]}"); fi
-            python3 -B tools/qa/stream_trace.py "${args[@]}" > "$prefix.analysis.json"
+            # The retained disk represents only the last attempted phase.
+            if (( ${#disks[@]} == 1 )) && [[ "$phase" == reopen || ! -e "$dir/virtio-streaming-write-reopen.serial.log" ]]; then
+              args+=(--raw "${disks[0]}")
+            fi
+            if python3 -B tools/qa/stream_trace.py "${args[@]}" > "$prefix.analysis.part" &&
+                mv -- "$prefix.analysis.part" "$prefix.analysis.json"; then
+              echo "Recorded $phase evidence"
+            else
+              analysis_status=1
+            fi
           done
+          exit "$analysis_status"
       - name: Upload streaming storage evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
