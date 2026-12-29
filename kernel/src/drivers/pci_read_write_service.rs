@@ -286,17 +286,20 @@ impl PlannerWorkspace for StorageWritable<'_, '_> {
             self.poison_planner_loan();
             return None;
         }
+        let volume = self.volume_id();
         let Some(mut arrays) = self
             .native
             .as_mut()
             .and_then(|owners| owners.first_mut())
             .and_then(|authority| {
-                if !authority.scope.planner_workspace() {
+                if authority.scope.guid(3) != volume {
                     return None;
                 }
-                authority
-                    .inventory
-                    .take_planner(&mut authority.planner_peer_claims)
+                authority.planner.as_ref()?.take(
+                    authority
+                        .inventory
+                        .banks(&mut authority.planner_peer_claims),
+                )
             })
         else {
             self.poison_planner_loan();
@@ -313,9 +316,14 @@ impl PlannerWorkspace for StorageWritable<'_, '_> {
         let result = run(PlannerRead::new(self), arrays.scratch());
         let same_storage = arrays.identity() == identity;
         let restored = match self.native.as_mut().and_then(|owners| owners.first_mut()) {
-            Some(authority) => authority
-                .inventory
-                .restore_planner(&mut authority.planner_peer_claims, arrays),
+            Some(authority) => authority.planner.as_ref().is_some_and(|planner| {
+                planner.restore(
+                    authority
+                        .inventory
+                        .banks(&mut authority.planner_peer_claims),
+                    arrays,
+                )
+            }),
             None => false,
         };
         self.planner_loan_active = false;
@@ -890,6 +898,7 @@ struct NativeAuthority {
     guard: HeapGuard,
     inventory: Inventory,
     planner_peer_claims: Vec<Extent>,
+    planner: Option<storage_native::Enrollment>,
     initial_generation: u64,
 }
 
@@ -944,11 +953,8 @@ impl NativeAuthority {
         let mut inventory = Inventory::new()?;
         let current = inventory.scan(&mut partition, scope, state.current, state.previous)?;
         let mut current_claims = Vec::new();
-        let claim_capacity = if scope.planner_workspace() {
-            inventory.claims.len()
-        } else {
-            current.extent_count
-        };
+        let capacity = scope.planner_capacity();
+        let claim_capacity = capacity.map_or(current.extent_count, |limits| limits.claims);
         current_claims
             .try_reserve_exact(claim_capacity)
             .map_err(|_| "native-claims-allocation")?;
@@ -958,6 +964,15 @@ impl NativeAuthority {
         if scope == Scope::NestedLargeFixedRange {
             storage_nested::verify_large_media(&mut partition, state)?;
         }
+        // Bind only after both complete scans and the exact profile checks.
+        // A failed enrollment still precedes guard allocation and the callback.
+        let planner = match capacity {
+            Some(limits) => Some(
+                storage_native::Enrollment::bind(limits, inventory.banks(&mut current_claims))
+                    .ok_or("native-planner-capacity")?,
+            ),
+            None => None,
+        };
         // Reserve the sole owner before measuring guard creation so a logged
         // successful creation has no remaining fallible admission step.
         let mut owner = Vec::new();
@@ -989,7 +1004,7 @@ impl NativeAuthority {
         // All four planner arrays are already allocated before admission.
         // Keep the former temporary current-claim bank for the two fixed
         // range profiles; other native scopes keep the existing scratch path.
-        let planner_peer_claims = if scope.planner_workspace() {
+        let planner_peer_claims = if planner.is_some() {
             current_claims
         } else {
             Vec::new()
@@ -999,6 +1014,7 @@ impl NativeAuthority {
             guard,
             inventory,
             planner_peer_claims,
+            planner,
             initial_generation: state.current.generation.get(),
         });
         Ok(owner)

@@ -2,8 +2,6 @@
 
 use alloc::vec::Vec;
 use bnix_gpt::{Geometry, block::BlockDevice};
-#[cfg(feature = "storage-write-service")]
-use bnix_rootfs::file_write::PlannerScratch;
 use bnix_rootfs::{
     Checkpoint, inventory, publication_guard::Snapshot, recover, space::Extent, volume,
 };
@@ -15,6 +13,8 @@ use super::{BYTES, storage_fixture, storage_nested};
 mod shape;
 
 pub(super) use shape::filled;
+#[cfg(feature = "storage-write-service")]
+pub(super) use shape::planner::Enrollment;
 
 pub(super) const FIRST: u64 = 64;
 pub(super) const LAST: u64 = 2047;
@@ -22,8 +22,6 @@ const DISK_BLOCKS: u64 = 4096;
 const LARGE_DISK_BLOCKS: u64 = 73_728;
 const LARGE_LAST: u64 = 69_695;
 pub(super) const LARGE_REPORT_BYTES: u64 = 32 * 1024 * 1024;
-const NODES: usize = 29;
-const CLAIMS: usize = 4 + NODES * 29;
 const EMPTY: Extent = Extent { start: 0, end: 0 };
 const OWNER: volume::RootDirectory = volume::RootDirectory {
     inode: NonZeroU64::MIN,
@@ -90,8 +88,11 @@ impl Scope {
     }
 
     #[cfg(feature = "storage-write-service")]
-    pub(super) const fn planner_workspace(self) -> bool {
-        matches!(self, Self::NestedFixedRange | Self::NestedLargeFixedRange)
+    pub(super) const fn planner_capacity(self) -> Option<shape::Demand> {
+        match self {
+            Self::NestedFixedRange | Self::NestedLargeFixedRange => Some(shape::SINGLE_PAGE),
+            _ => None,
+        }
     }
 
     pub(super) const fn fixed_stage_count(self) -> Option<u64> {
@@ -124,46 +125,10 @@ pub(super) struct Inventory {
     inode: [u8; BYTES],
 }
 
-/// The two enrolled fixed-range profiles lend only heap-owned arrays. The
-/// driver's fixed scan sectors stay at their existing location throughout.
-#[cfg(feature = "storage-write-service")]
-pub(super) struct PlannerArrays {
-    nodes: Vec<inventory::Node>,
-    jobs: Vec<inventory::DirectoryJob>,
-    current_claims: Vec<Extent>,
-    previous_claims: Vec<Extent>,
-}
-
-#[cfg(feature = "storage-write-service")]
-impl PlannerArrays {
-    pub(super) fn scratch(&mut self) -> PlannerScratch<'_> {
-        PlannerScratch {
-            nodes: &mut self.nodes,
-            jobs: &mut self.jobs,
-            current_claims: &mut self.current_claims,
-            previous_claims: &mut self.previous_claims,
-        }
-    }
-
-    // Addresses are compared privately to verify that the same four Vec
-    // allocations returned; diagnostic output contains only lengths, capacities
-    // and the comparison result.
-    pub(super) fn identity(&self) -> [(usize, usize, usize); 4] {
-        fn allocation<T>(buffer: &Vec<T>) -> (usize, usize, usize) {
-            (buffer.as_ptr() as usize, buffer.len(), buffer.capacity())
-        }
-        [
-            allocation(&self.nodes),
-            allocation(&self.jobs),
-            allocation(&self.current_claims),
-            allocation(&self.previous_claims),
-        ]
-    }
-}
-
 impl Inventory {
     pub(super) fn new() -> Result<Self, &'static str> {
-        Self::with_capacity(NODES, NODES, CLAIMS)
+        let limits = shape::SINGLE_PAGE;
+        Self::with_capacity(limits.nodes, limits.jobs, limits.claims)
     }
 
     // Only the explicitly enrolled immutable inventory fixture uses this
@@ -195,37 +160,13 @@ impl Inventory {
     }
 
     #[cfg(feature = "storage-write-service")]
-    pub(super) fn take_planner(&mut self, peer: &mut Vec<Extent>) -> Option<PlannerArrays> {
-        if self.nodes.len() != NODES
-            || self.jobs.len() != NODES
-            || self.claims.len() != CLAIMS
-            || peer.len() != CLAIMS
-        {
-            return None;
+    pub(super) fn banks<'a>(&'a mut self, peer: &'a mut Vec<Extent>) -> shape::planner::Banks<'a> {
+        shape::planner::Banks {
+            nodes: &mut self.nodes,
+            jobs: &mut self.jobs,
+            current: &mut self.claims,
+            previous: peer,
         }
-        Some(PlannerArrays {
-            nodes: core::mem::take(&mut self.nodes),
-            jobs: core::mem::take(&mut self.jobs),
-            current_claims: core::mem::take(&mut self.claims),
-            previous_claims: core::mem::take(peer),
-        })
-    }
-
-    #[cfg(feature = "storage-write-service")]
-    pub(super) fn restore_planner(
-        &mut self,
-        peer: &mut Vec<Extent>,
-        arrays: PlannerArrays,
-    ) -> bool {
-        let empty = self.nodes.capacity() == 0
-            && self.jobs.capacity() == 0
-            && self.claims.capacity() == 0
-            && peer.capacity() == 0;
-        self.nodes = arrays.nodes;
-        self.jobs = arrays.jobs;
-        self.claims = arrays.current_claims;
-        *peer = arrays.previous_claims;
-        empty
     }
 
     pub(super) fn scan(
@@ -250,7 +191,12 @@ impl Inventory {
         // page. Never pass only the first block of a longer map to a verifier.
         let layout = pair.inspect(device.geometry(), &self.root, OWNER, scope.budget())?;
         let demand = layout.demand(&summary)?;
-        demand.require_capacity(self.nodes.len(), self.jobs.len(), self.claims.len(), NODES)?;
+        demand.require_capacity(
+            self.nodes.len(),
+            self.jobs.len(),
+            self.claims.len(),
+            shape::SINGLE_PAGE.nodes,
+        )?;
         let (leaf, index) = layout.single_pages()?;
         if scope == Scope::NestedGeneral {
             if summary.directories != 3 {
