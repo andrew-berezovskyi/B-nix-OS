@@ -10,14 +10,12 @@ struct ScaleWorkspace {
 }
 
 impl ScaleWorkspace {
-    fn new() -> Self {
-        // The independent inventory oracle measures 1021 initial and 1023
-        // patched claims. Both fit this bounded power-of-two reservation.
+    fn new(claims: usize) -> Self {
         Self {
             nodes: vec![inventory::Node::default(); FILES],
             jobs: [inventory::DirectoryJob::default(); 1],
-            current: vec![EMPTY; 1024],
-            previous: vec![EMPTY; 1024],
+            current: vec![EMPTY; claims],
+            previous: vec![EMPTY; claims],
         }
     }
 
@@ -70,7 +68,7 @@ impl WritableBlockDevice for ScaleDisk {
                     leaf: &mut [0; WIDTH],
                     inode: &mut [0; WIDTH],
                 },
-                BUDGET,
+                PATCH_BUDGET,
             )
             .unwrap();
             assert_eq!(
@@ -113,12 +111,31 @@ impl file_write::PlannerWorkspace for ScaleDisk {
     }
 }
 
+const PATCH_BUDGET: u32 = (LEAVES + INDEX_PAGES) as u32;
+const PATCH_CLAIMS: usize = 1023;
+
 #[test]
 fn planner_workspace_regular_file_patch_at_32_mib_and_1015_entries_reopens() {
+    run_patch(1024);
+}
+
+#[test]
+fn planner_workspace_exact_reservation_covers_both_generations_and_candidate() {
+    run_patch(PATCH_CLAIMS);
+}
+
+fn patch_lookup(lookup: &mut Lookup) -> LookupScratch<'_> {
+    let mut path = lookup.writable();
+    path.limits.index_blocks = limit(INDEX_PAGES as u32);
+    path.limits.data_transfer = limit(1);
+    path
+}
+
+fn run_patch(claims: usize) {
     let image = initial_image();
     let mut disk = ScaleDisk {
         raw: reopen(&image, true),
-        workspace: Some(ScaleWorkspace::new()),
+        workspace: Some(ScaleWorkspace::new(claims)),
         loans: 0,
         scans: 0,
     };
@@ -126,7 +143,13 @@ fn planner_workspace_regular_file_patch_at_32_mib_and_1015_entries_reopens() {
     let mut shadow = vec![0; BLOCKS as usize * WIDTH];
     read_media(&mut disk.raw, &mut shadow);
     let before = verify_inventory(&mut disk.raw, 8, FILES, FILES);
-    let mut lookup = Lookup::new();
+    assert_eq!((before.current.len(), before.previous.len()), (1021, 1021));
+    let mut lookup = Lookup::bounded(FILES);
+    let lookup_identity = (
+        lookup.index.as_ptr(),
+        lookup.index.len(),
+        lookup.index.capacity(),
+    );
     let published;
     {
         // Mount admission and fixed-range planning share the same bounded
@@ -140,22 +163,37 @@ fn planner_workspace_regular_file_patch_at_32_mib_and_1015_entries_reopens() {
                 inventory_leaf: &mut [0; WIDTH],
                 inventory_inode: &mut [0; WIDTH],
             },
-            BUDGET,
+            PATCH_BUDGET,
         )
         .unwrap();
         owner.register(id(1), OWNER).unwrap();
         owner.register(id(2), MEMBER).unwrap();
         let writer = owner
-            .open(id(1), "report", Access::ReadWrite, lookup.writable())
+            .open(
+                id(1),
+                "report",
+                Access::ReadWrite,
+                patch_lookup(&mut lookup),
+            )
             .unwrap();
         let peer = owner
-            .open(id(2), "report", Access::ReadOnly, lookup.writable())
+            .open(id(2), "report", Access::ReadOnly, patch_lookup(&mut lookup))
             .unwrap();
         owner
-            .seek(id(1), writer, FileSeek::Absolute(OFFSET), lookup.writable())
+            .seek(
+                id(1),
+                writer,
+                FileSeek::Absolute(OFFSET),
+                patch_lookup(&mut lookup),
+            )
             .unwrap();
         owner
-            .seek(id(2), peer, FileSeek::Absolute(OFFSET), lookup.writable())
+            .seek(
+                id(2),
+                peer,
+                FileSeek::Absolute(OFFSET),
+                patch_lookup(&mut lookup),
+            )
             .unwrap();
         assert_eq!(
             owner
@@ -163,7 +201,7 @@ fn planner_workspace_regular_file_patch_at_32_mib_and_1015_entries_reopens() {
                     id(1),
                     writer,
                     PATCH,
-                    lookup.writable(),
+                    patch_lookup(&mut lookup),
                     file_write::StreamSectors {
                         root: &mut [0; WIDTH],
                         leaf: &mut [0; WIDTH],
@@ -175,7 +213,7 @@ fn planner_workspace_regular_file_patch_at_32_mib_and_1015_entries_reopens() {
                     },
                     WriteOptions {
                         pinned: &PINS,
-                        inventory_budget: BUDGET,
+                        inventory_budget: PATCH_BUDGET,
                         transfer: limit(1)
                     }
                 )
@@ -184,13 +222,18 @@ fn planner_workspace_regular_file_patch_at_32_mib_and_1015_entries_reopens() {
         );
         assert_eq!(
             owner
-                .seek(id(1), writer, FileSeek::Current(0), lookup.writable())
+                .seek(
+                    id(1),
+                    writer,
+                    FileSeek::Current(0),
+                    patch_lookup(&mut lookup)
+                )
                 .unwrap(),
             OFFSET + PATCH.len() as u64
         );
         assert_eq!(
             owner
-                .seek(id(2), peer, FileSeek::Current(0), lookup.writable())
+                .seek(id(2), peer, FileSeek::Current(0), patch_lookup(&mut lookup))
                 .unwrap(),
             OFFSET
         );
@@ -219,10 +262,72 @@ fn planner_workspace_regular_file_patch_at_32_mib_and_1015_entries_reopens() {
         ),
         published
     );
+    let mut banks = disk.workspace.take().unwrap();
     drop(disk);
     let mut disk = reopen(&image, false);
     let state = verify_inventory(&mut disk, 9, FILES, FILES);
     assert_eq!(state.state.current, published);
+    assert_eq!(
+        (state.current.len(), state.previous.len()),
+        (PATCH_CLAIMS, 1021)
+    );
+    // Probe the exact boundary on a fresh read-only reopen. A short bank
+    // must fail the complete prospective scan, independently of the summary
+    // measured by the larger oracle above. This is not a failed write.
+    let mut scan_with = |point, peer, claims: &mut [Extent]| {
+        inventory::scan(
+            &mut disk,
+            point,
+            Some(peer),
+            inventory::Scratch {
+                nodes: &mut banks.nodes,
+                jobs: &mut banks.jobs,
+                claims,
+                root: &mut [0; WIDTH],
+                leaf: &mut [0; WIDTH],
+                inode: &mut [0; WIDTH],
+            },
+            PATCH_BUDGET,
+        )
+    };
+    assert!(matches!(
+        scan_with(
+            state.state.current,
+            state.state.previous,
+            &mut banks.current[..PATCH_CLAIMS - 1]
+        ),
+        Err(inventory::Error::Budget)
+    ));
+    for (selected, other, bank, expected) in [
+        (
+            state.state.current,
+            state.state.previous,
+            &mut banks.current,
+            &state.current,
+        ),
+        (
+            state.state.previous,
+            state.state.current,
+            &mut banks.previous,
+            &state.previous,
+        ),
+    ] {
+        let summary = scan_with(selected, other, bank).unwrap();
+        assert_eq!(&bank[..summary.extent_count], expected);
+    }
+    assert_eq!(banks.addresses(), addresses);
+    assert_eq!(
+        lookup_identity,
+        (
+            lookup.index.as_ptr(),
+            lookup.index.len(),
+            lookup.index.capacity()
+        )
+    );
+    assert_eq!(
+        (banks.current.len(), banks.previous.len()),
+        (claims, claims)
+    );
     let mut data = vec![0; LENGTH];
     for (position, extent) in OLD_DATA.into_iter().enumerate() {
         disk.read_blocks(
@@ -235,9 +340,11 @@ fn planner_workspace_regular_file_patch_at_32_mib_and_1015_entries_reopens() {
     {
         let mut reader =
             crate::volume_read::Reader::open(&mut disk, VOLUME, &mut lookup.root).unwrap();
-        let mut path = Lookup::new();
+        let mut path = Lookup::bounded(FILES);
+        let mut reopen_limits = limits();
+        reopen_limits.index_blocks = limit(INDEX_PAGES as u32);
         let opened = reader
-            .open_path("report", OWNER, path.path(), limits())
+            .open_path("report", OWNER, path.path(), reopen_limits)
             .unwrap();
         assert_eq!(
             reader
