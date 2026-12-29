@@ -259,9 +259,11 @@ pub(super) fn verify_pair(
     }
     let proposed =
         Checkpoint::decode(geometry, record).map_err(|_| "combined-preview-checkpoint")?;
-    if contract::expected_slot(proposed, retained.current) != Some(retained.slot ^ 1)
-        || proposed.volume != retained.current.volume
-        || proposed.root_checksum != root_checksum(root)
+    let canonical = wire::checkpoint_for_slot(9, u64::from(retained.slot ^ 1), scratch)
+        .map_err(|_| "combined-preview-checkpoint")?;
+    if proposed != canonical
+        || root != scratch
+        || contract::expected_slot(proposed, retained.current) != Some(retained.slot ^ 1)
     {
         return Err("combined-preview-checkpoint");
     }
