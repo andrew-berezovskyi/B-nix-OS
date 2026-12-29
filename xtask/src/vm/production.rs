@@ -2869,7 +2869,7 @@ fn boot_case_with_budget(
     let serial_path = output.join(format!("{id}.serial.log"));
     let stderr_path = output.join(format!("{id}.qemu.log"));
     if hotplug.is_some() {
-        super::storage_trace(&mut command, output, id)?;
+        super::storage_trace(&mut command, output, id, false)?;
     }
     let mut guest = command
         .args(["-serial", "stdio"])
