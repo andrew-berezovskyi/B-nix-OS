@@ -52,6 +52,7 @@ const OWNER: Credentials = Credentials {
     uid: 1001,
     gid: 2002,
 };
+#[cfg(test)]
 const EMPTY: Extent = Extent { start: 0, end: 0 };
 const OLD_DATA: [Extent; 2] = [extent(70_000, 102_768), extent(2_000, 34_768)];
 const GUARDS: [(u64, u8); 4] = [(1999, 0x47), (34768, 0x48), (69999, 0x49), (102768, 0x4a)];
