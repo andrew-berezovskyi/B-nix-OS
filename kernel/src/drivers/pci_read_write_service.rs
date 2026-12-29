@@ -1093,7 +1093,20 @@ impl NativeAuthority {
             .guard
             .begin_flush()
             .map_err(|_| ReadError::Bus("native-flush-order"))?;
-        disk.flush()?;
+        if let Err(error) = disk.flush() {
+            // The in-flight barrier has no acknowledgement. Report only prior
+            // completions, then propagate the original error for poisoning.
+            let phase = match kind {
+                FlushKind::Root => "root",
+                FlushKind::Checkpoint => "checkpoint",
+            };
+            let completed = self.guard.counts();
+            crate::arch::serial::line(format_args!(
+                "BNIX_STORAGE_NATIVE_FLUSH_FAILURE phase={} completed_writes={} completed_flushes={} completed_commits={} error={:?}",
+                phase, completed.writes, completed.flushes, completed.commits, error,
+            ));
+            return Err(error);
+        }
         match kind {
             FlushKind::Root => self
                 .guard

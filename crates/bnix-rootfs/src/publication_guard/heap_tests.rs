@@ -118,6 +118,44 @@ fn checkpoint_flush<B: AsRef<[u64]> + AsMut<[u64]>>(
 }
 
 #[test]
+fn failed_second_publication_counts_only_acknowledged_barriers() {
+    for checkpoint_phase in [false, true] {
+        let mut guard = heap();
+        for lba in [15, 16, 17, 18] {
+            stage(&mut guard, lba);
+        }
+        root_flush(&mut guard);
+        let first = checkpoint_flush(&mut guard, checkpoint(13, 18), &FIRST);
+        guard.ack_final_flush(first).unwrap();
+        for lba in [2, 65] {
+            stage(&mut guard, lba);
+        }
+        let pending = if checkpoint_phase {
+            root_flush(&mut guard);
+            Some(checkpoint_flush(&mut guard, checkpoint(14, 2), &SECOND))
+        } else {
+            assert_eq!(guard.begin_flush(), Ok(FlushKind::Root));
+            None
+        };
+        let completed = Counts {
+            writes: 7 + u64::from(checkpoint_phase),
+            flushes: 2 + u64::from(checkpoint_phase),
+            commits: 1,
+        };
+        assert_eq!(guard.counts(), completed);
+        guard.poison();
+        let late = match pending {
+            Some(observed) => guard.ack_final_flush(observed),
+            None => guard.ack_root_flush(),
+        };
+        assert_eq!(late, Err(Error::Poisoned));
+        assert_eq!(guard.snapshot(), first);
+        assert_eq!(guard.counts(), completed);
+        assert_eq!(guard.finish(), Err(Error::Poisoned));
+    }
+}
+
+#[test]
 fn heap_and_inline_rotate_exact_large_fixture_inventories_twice_without_reallocation() {
     let (mut inline, mut heap) = (inline(), heap());
     let storage = banks(&heap);
