@@ -1,5 +1,7 @@
 # Task board
 
+Review order after 1c238da: unlink recovery, then the combined read-only profile with inactive return receipts. Kernel owns simultaneous root ownership checks, Platform owns metadata rejection cases and QA verifies guest evidence and full-image digests. The lead owns CI and promotion. A clean read must precede any writable extension.
+
 See the [December 29 dependency list](../checkpoints/2026-12-29.md#dependencies) for active Kernel, Platform, QA and integration work. Serialize timed storage guests and preserve the main approval gate.
 
 Kernel must verify the parked secondary CPU handoff before ordinary process dispatch. Platform checks exact current and retained metadata, claims and scratch for the combined large fixture before adding any new writable scope. QA checks acknowledgment ordering, skip paths and retained raw images independently. Integration validates the [combined ownership candidates](../checkpoints/2026-12-29.md#dispatch-and-volume-ownership) in order. Keep the intermittent streaming barrier open. Never infer a native multi-page write path from portable image tests.

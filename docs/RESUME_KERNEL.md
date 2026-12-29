@@ -2,6 +2,8 @@
 
 ## Current baseline
 
+Integration reached `1c238dab114d7be45d84aba79607a089fc64d00e` after [seven successful jobs](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/52505676640). Check the [integration run](https://github.com/andrew-berezovskyi/B-nix-OS/actions/runs/52509632986) separately. Do not promote the failed stock-proof tip alone. Next check [unlink recovery](checkpoints/2026-12-29.md#unlink-recovery) and then codex/m4-dec29-reclaim-combined. Require the additional combined read-only job on the latter. Keep ordinary application dispatch on the BSP until the shared runtime and migration gates pass.
+
 Start with the [December 29 integration record](checkpoints/2026-12-29.md#dispatch-and-volume-ownership). Confirm `codex/m4-dec20-integration` on GitHub before replaying any merge. The ordered candidate chain from `8399558e6a0abb3f5b07cc5d5027470dad699a79` is guarded-recovery (cc76ebc), scale-cuts (1ef3fa8), stock-proof (c4e89da), route-loans (09c8377), all under `codex/m4-dec29-`. Require exact green CI, relevant local checks and independent review before advancing. Investigate the [separate streaming failures](checkpoints/2026-12-29.md#traced-streaming-control) using fresh media on Linux. Main remains owner-gated.
 
 ## Previous handoffs
