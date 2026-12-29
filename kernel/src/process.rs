@@ -20,7 +20,7 @@ use crate::arch::{self, paging, syscall::Frame, user};
 #[cfg(feature = "vm-test")]
 use crate::memory::paging::Permissions;
 #[cfg(not(feature = "vm-test"))]
-use crate::memory::paging::space::RootIdentity;
+use crate::memory::paging::space::{ActiveRoot, RootIdentity};
 use crate::memory::paging::{Error, Tables, space::AddressSpace};
 use ipc_slot::{IPC_LIMIT, IpcMessage};
 
@@ -112,7 +112,7 @@ pub(crate) enum Outcome {
 struct Context<'space, 'kernel> {
     space: &'space AddressSpace<'kernel>,
     #[cfg(not(feature = "vm-test"))]
-    root_identity: RootIdentity,
+    activation: ActiveRoot,
     outcome: Cell<Option<Outcome>>,
     preemptible: bool,
     console_read: bool,
@@ -147,7 +147,7 @@ impl<'context> ContextPublication<'context> {
             "native process publication requires its authorized CPU with IRQs masked",
         ))?;
         #[cfg(not(feature = "vm-test"))]
-        if context.space.active_identity() != Some(context.root_identity) {
+        if context.space.active_on(slot) != Some(context.activation) {
             return Err(Error::Control(
                 "native context publication requires its active root lifetime",
             ));
@@ -198,7 +198,7 @@ fn with_context<T>(operation: impl FnOnce(&Context<'_, '_>) -> T) -> Option<T> {
     let context = unsafe { &*context };
     assert_eq!(paging::root(), context.space.root());
     #[cfg(not(feature = "vm-test"))]
-    assert_eq!(context.space.active_identity(), Some(context.root_identity));
+    assert_eq!(context.space.active_on(slot), Some(context.activation));
     Some(operation(context))
 }
 
@@ -456,7 +456,7 @@ pub(crate) fn dispatch(frame: &mut Frame) -> Disposition {
                                 address: frame.rsi,
                                 len,
                                 #[cfg(not(feature = "vm-test"))]
-                                root: context.root_identity,
+                                root: context.activation.identity(),
                             })));
                             frame.rax = 0;
                             frame.enable_preemptible_return();
@@ -779,6 +779,7 @@ fn run_scheduled(
 fn run_scheduled_with_console(
     space: &AddressSpace<'_>,
     continuation: &mut user::UserContinuation,
+    #[cfg(not(feature = "vm-test"))] cpu: arch::mp::NativeCpuSlot,
     console_read: bool,
     external_files: bool,
 ) -> Result<Slice, Error> {
@@ -786,10 +787,10 @@ fn run_scheduled_with_console(
     if !paging::interrupts_disabled() || !space.valid_return(ip, sp) {
         return Err(Error::InvalidAddress);
     }
-    let context = Context {
+    let make_context = |#[cfg(not(feature = "vm-test"))] activation: ActiveRoot| Context {
         space,
         #[cfg(not(feature = "vm-test"))]
-        root_identity: space.identity(),
+        activation,
         outcome: Cell::new(None),
         preemptible: true,
         console_read,
@@ -801,24 +802,27 @@ fn run_scheduled_with_console(
     // reviewed blocking syscalls may suspend a slice. Faults and exits
     // resume this same owner without retaining its published context.
     #[cfg(not(feature = "vm-test"))]
-    unsafe {
-        space.with_active(|| {
+    let context = unsafe {
+        space.dispatch_on(cpu, |activation| {
+            let context = make_context(activation);
             let active = ContextPublication::new(&context)?;
             continuation.run();
             // Withdraw the native context while its exact root is still
-            // active. Only then may with_active restore the kernel root.
-            assert_eq!(space.active_identity(), Some(context.root_identity));
+            // active. Only then may dispatch_on restore the kernel root.
+            assert_eq!(space.active_on(cpu), Some(context.activation));
             drop(active);
-            Ok::<(), Error>(())
-        })??;
-    }
+            Ok::<_, Error>(context)
+        })??
+    };
     #[cfg(feature = "vm-test")]
-    {
+    let context = {
+        let context = make_context();
         let active = ContextPublication::new(&context)?;
         let result = unsafe { space.with_active(|| continuation.run()) };
         drop(active);
         result?;
-    }
+        context
+    };
     Ok(match (context.outcome.take(), context.blocking.take()) {
         (Some(outcome), None) => Slice::Terminated(outcome),
         (None, Some(request)) => Slice::Blocked(request),
