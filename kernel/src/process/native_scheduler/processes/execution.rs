@@ -3,8 +3,8 @@
 //! has no access to the queue, other tasks, conditions, frame owner or files.
 
 use super::{
-    Completion, Error, FrameAccess, Live, Pid, Processes, RootIdentity, RootRegistry, Slice, Task,
-    native_files,
+    Completion, Error, FrameAccess, Live, Pid, Processes, ReturnedSlice, RootIdentity,
+    RootRegistry, Slice, Task, native_files,
     root_ledger::ExecutionPin,
     runnable_owner::{BoundRun, RunnableOwner},
     service_slots::ServiceSlots,
@@ -36,6 +36,41 @@ pub(super) fn retire_task<'kernel, const N: usize>(
         .commit_retirement(detached.retirement)
         .expect("withdraw exact closed reservation before root release");
     assert_eq!(retained.release(frames), detached.reservation.frames);
+}
+
+/// Only the masked BSP may turn a published return into scheduler work.
+/// Verify the queue grant before reading the selected record. Even a failed
+/// slice must consume its exact inactive root receipt before error handling.
+pub(super) fn accept_completion<const N: usize>(
+    live: &Option<Live<'_>>,
+    owners: &RunnableOwner<N, { super::OWNER_QUEUES }, N>,
+    files: &ServiceSlots<Pid, native_files::Files<'_>, N>,
+    registry: &RootRegistry<RootIdentity, NativeCpuSlot, N>,
+    completion: Completion,
+) -> ReturnedSlice {
+    let Completion {
+        accepted,
+        receipt,
+        result,
+    } = completion;
+    let reducer = Processes::<N>::dispatch_cpu().expect("masked completion reducer");
+    let (run, origin) = owners
+        .accept_reduction(
+            accepted.queue(),
+            reducer,
+            crate::arch::mp::native_bsp_slot(),
+            accepted,
+        )
+        .expect("verified bootstrap reducer and exact returning generation");
+    let id = run.thread();
+    let entry = live.as_ref().expect("registered return slot");
+    assert_eq!(entry.id, id);
+    assert!(files.owns(receipt.slot(), id));
+    let current = Processes::<N>::root_reservation(&entry.task);
+    let index = registry
+        .consume_return(receipt, origin, run.generation(), current)
+        .expect("exact inactive continuation handoff");
+    ReturnedSlice { run, index, result }
 }
 
 /// A private, consuming lease tied to the original verified BSP. No lock
