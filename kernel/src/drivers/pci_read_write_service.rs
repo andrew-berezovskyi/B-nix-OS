@@ -283,19 +283,32 @@ impl BlockDevice for StorageWritable<'_, '_> {
         self.geometry
     }
     fn read_blocks(&mut self, range: Range<u64>, data: &mut [u8]) -> Result<usize, Self::Error> {
-        if self.poisoned || range.start >= range.end || range.end > self.geometry.block_count() {
+        if range.start >= range.end || range.end > self.geometry.block_count() {
             return Err(ReadError::BufferLength);
         }
-        let expected = usize::try_from(range.end - range.start)
-            .ok()
-            .and_then(|blocks| blocks.checked_mul(BYTES));
-        let result = self
-            .disk
-            .read_blocks(FIRST + range.start..FIRST + range.end, data);
-        if self.native_profile() && !matches!(&result, Ok(actual) if Some(*actual) == expected) {
-            self.poisoned = true;
+        let blocks = FIRST + range.start..FIRST + range.end;
+        if self.native_profile() {
+            let Some([authority]) = self.native.as_deref_mut() else {
+                self.poison_planner_loan();
+                return Err(ReadError::Bus("native storage poisoned"));
+            };
+            let expected = usize::try_from(range.end - range.start)
+                .ok()
+                .and_then(|blocks| blocks.checked_mul(BYTES));
+            return storage_native::guarded_read(
+                &mut self.poisoned,
+                &mut authority.guard,
+                expected,
+                super::blocks::GPT_ARRAY_BYTES,
+                data,
+                ReadError::BufferLength,
+                |output| self.disk.read_blocks(blocks, output),
+            );
         }
-        result
+        if self.poisoned {
+            return Err(ReadError::BufferLength);
+        }
+        self.disk.read_blocks(blocks, data)
     }
 }
 

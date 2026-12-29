@@ -10,7 +10,7 @@ use core::ops::Range;
 
 use super::{BYTES, ReadBus};
 
-const GPT_ARRAY_BYTES: usize = 128 * 128;
+pub(super) const GPT_ARRAY_BYTES: usize = 128 * 128;
 
 pub(crate) struct NativeBlocks<'borrow, 'configuration, 'dma> {
     reader: &'borrow mut Reader<'configuration, ReadBus<'dma>>,

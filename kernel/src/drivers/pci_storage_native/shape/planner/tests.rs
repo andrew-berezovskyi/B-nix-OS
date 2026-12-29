@@ -56,6 +56,174 @@ impl bnix_gpt::block::BlockDevice for Probe {
 }
 
 #[test]
+fn failed_planner_read_restores_the_loan_but_cannot_submit_the_recovery_peer() {
+    use bnix_gpt::{Geometry, block::BlockDevice};
+    use bnix_rootfs::{
+        Checkpoint, CopyError, RecoveryError,
+        publication_guard::{Error, Snapshot},
+        recover,
+    };
+    use core::num::NonZeroU64;
+
+    #[cfg(feature = "storage-write-service")]
+    type TestGuard = bnix_rootfs::publication_guard::HeapGuard;
+    #[cfg(not(feature = "storage-write-service"))]
+    type TestGuard = bnix_rootfs::publication_guard::Guard<1088>;
+
+    struct Reader {
+        workspace: Probe,
+        geometry: Geometry,
+        poisoned: bool,
+        guard: TestGuard,
+        completion: Result<usize, &'static str>,
+        attempts: usize,
+    }
+
+    impl BlockDevice for Reader {
+        type Error = &'static str;
+
+        fn geometry(&self) -> Geometry {
+            self.geometry
+        }
+
+        fn read_blocks(
+            &mut self,
+            range: core::ops::Range<u64>,
+            output: &mut [u8],
+        ) -> Result<usize, Self::Error> {
+            self.attempts += 1;
+            super::super::guarded_read(
+                &mut self.poisoned,
+                &mut self.guard,
+                Some(output.len()),
+                32 * 512,
+                output,
+                "retired",
+                |output| {
+                    assert!(
+                        self.workspace
+                            .slots
+                            .identity()
+                            .iter()
+                            .all(|&(_, len, cap)| (len, cap) == (0, 0))
+                    );
+                    self.workspace.reads += 1;
+                    assert_eq!(
+                        range,
+                        self.workspace.reads as u64 - 1..self.workspace.reads as u64
+                    );
+                    output.fill(0);
+                    self.completion
+                },
+            )
+        }
+    }
+
+    // Match the two fixed-range partition sizes. The second geometry alone
+    // needs more than 31 words per guard bank. All sectors stay in memory.
+    for blocks in [1984, 69632] {
+        let geometry = Geometry::new(512, blocks).unwrap();
+        let point = |gen_value, root_lba| Checkpoint {
+            volume: [0x4a; 16],
+            generation: NonZeroU64::new(gen_value).unwrap(),
+            root_lba,
+            root_checksum: 0,
+        };
+        let pair = Snapshot {
+            slot: 1,
+            current: point(8, 3),
+            previous: point(7, 2),
+        };
+        let claims = [Extent { start: 2, end: 4 }];
+        for completion in [Err("transport"), Ok(511), Ok(512)] {
+            #[cfg(feature = "storage-write-service")]
+            let guard = TestGuard::new_heap(geometry, pair, &claims, &claims, blocks).unwrap();
+            #[cfg(not(feature = "storage-write-service"))]
+            let guard = TestGuard::new(geometry, pair, &claims, &claims).unwrap();
+            let mut device = Reader {
+                workspace: Probe::new(SINGLE_PAGE),
+                geometry,
+                poisoned: false,
+                guard,
+                completion,
+                attempts: 0,
+            };
+            // The fixture supplies a single-sector local transport ceiling;
+            // even a correctly sized two-sector request is too large for it.
+            for (expected, actual) in [
+                (None, 512),
+                (Some(0), 0),
+                (Some(511), 512),
+                (Some(513), 512),
+                (Some(1024), 1024),
+            ] {
+                assert_eq!(
+                    super::super::guarded_read(
+                        &mut device.poisoned,
+                        &mut device.guard,
+                        expected,
+                        512,
+                        &mut [0; 1024][..actual],
+                        "local",
+                        |_| unreachable!("a locally invalid request cannot reach the transport"),
+                    ),
+                    Err("local")
+                );
+            }
+            assert!(!device.poisoned);
+            assert_eq!(device.guard.finish(), Ok(Default::default()));
+            let addresses = device.workspace.slots.identity();
+            let (result, sizes) = Enrollment::with_scratch(
+                &mut device,
+                |dev| dev.workspace.locate(),
+                |mut reader, _| recover(&mut reader, &mut [0; 512]),
+            )
+            .unwrap();
+            assert_eq!(device.workspace.slots.identity(), addresses);
+            assert_eq!(sizes, addresses.map(|(_, len, cap)| (len, cap)));
+            assert_eq!(device.attempts, 2);
+            if completion == Ok(512) {
+                // Complete sectors with invalid metadata exercise ordinary
+                // recovery. Both physical commands are still permitted.
+                assert!(matches!(
+                    result,
+                    Err(RecoveryError::BothInvalid(
+                        CopyError::Format(_),
+                        CopyError::Format(_)
+                    ))
+                ));
+                assert_eq!(device.workspace.reads, 2);
+                assert!(!device.poisoned);
+                assert_eq!(device.guard.finish(), Ok(Default::default()));
+                continue;
+            }
+            let first = match completion {
+                Ok(actual) => CopyError::TransferLength {
+                    expected: 512,
+                    actual,
+                },
+                Err(error) => CopyError::Device(error),
+            };
+            assert_eq!(
+                result,
+                Err(RecoveryError::BothInvalid(
+                    first,
+                    CopyError::Device("retired")
+                ))
+            );
+            assert_eq!(device.workspace.reads, 1);
+            assert!(device.poisoned);
+            assert_eq!(device.guard.snapshot(), pair);
+            assert_eq!(device.guard.finish(), Err(Error::Poisoned));
+            assert_eq!(device.guard.begin_stage(4), Err(Error::Poisoned));
+            assert_eq!(device.guard.begin_flush(), Err(Error::Poisoned));
+            assert_eq!(device.read_blocks(1..2, &mut [0; 512]), Err("retired"));
+            assert_eq!(device.workspace.reads, 1);
+        }
+    }
+}
+
+#[test]
 fn scoped_read_error_restores_the_same_complete_workspace_before_reuse() {
     use bnix_gpt::block::BlockDevice;
     for limits in [SINGLE_PAGE, super::super::contract::resources(9).planner] {

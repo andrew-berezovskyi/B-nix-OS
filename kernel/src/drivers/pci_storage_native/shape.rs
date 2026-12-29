@@ -21,6 +21,33 @@ pub(crate) mod planner;
 #[path = "shape/planner/workspace.rs"]
 mod workspace;
 
+/// Recovery may try the other checkpoint after a read error. Retire the
+/// physical owner and its independent publication maps on transport failure
+/// before that fallback can submit another command. An exactly transferred
+/// sector can still contain invalid metadata; only RootFS decides that case.
+#[cfg(any(test, feature = "storage-write-service"))]
+pub(crate) fn guarded_read<B: AsRef<[u64]> + AsMut<[u64]>, E>(
+    poisoned: &mut bool,
+    guard: &mut bnix_rootfs::publication_guard::GuardCore<B>,
+    expected: Option<usize>,
+    max_bytes: usize,
+    output: &mut [u8],
+    refused: E,
+    submit: impl FnOnce(&mut [u8]) -> Result<usize, E>,
+) -> Result<usize, E> {
+    if *poisoned || output.is_empty() || output.len() > max_bytes || expected != Some(output.len())
+    {
+        return Err(refused);
+    }
+    // Keep any short count for the BlockDevice caller's exact transfer error.
+    let result = submit(output);
+    if !matches!(&result, Ok(actual) if Some(*actual) == expected) {
+        *poisoned = true;
+        guard.poison();
+    }
+    result
+}
+
 // Only the explicit read-only preflight may exercise the first-patch
 // inventory contract in a guest. This does not opt in to writable PCI.
 #[cfg(any(test, feature = "storage-read-guard"))]
