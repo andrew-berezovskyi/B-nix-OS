@@ -2,6 +2,8 @@
 
 ## December 29
 
+See [candidate evidence](../checkpoints/2026-12-29.md#root-publication-and-processor-ownership). cae31fe combines a565342, 575d4e9 and eb5b075 in isolation. No promotion of the two failed storage branches.
+
 Advanced to 15be212. See [closed dispatch and terminal evidence](../checkpoints/2026-12-29.md#closed-dispatch-and-terminal-evidence) for the later return candidate and open storage incident.
 
 Promoted through 3714f87. Track [4fb0d24 and separate storage candidates](../checkpoints/2026-12-29.md#return-ownership-and-remount-capacity). No promotion of the failed 2426ef6 or unverified combinations.

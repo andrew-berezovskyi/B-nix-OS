@@ -1,5 +1,7 @@
 # B-nix OS 2.0 status
 
+The [guarded publication and return candidates](checkpoints/2026-12-29.md#root-publication-and-processor-ownership) have separate host and guest results. Both [barrier incidents](checkpoints/2026-12-29-barriers.md) remain open.
+
 M4 IN PROGRESS. Integration reached 15be212. [Later candidates and the streaming failure](checkpoints/2026-12-29.md#closed-dispatch-and-terminal-evidence) have separate evidence. Ordinary user execution remains BSP-only. Main stays at fda17bd pending owner review.
 
 ## Prior updates

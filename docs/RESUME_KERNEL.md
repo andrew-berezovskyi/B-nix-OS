@@ -2,9 +2,9 @@
 
 ## Current baseline
 
-Read [closed dispatch and terminal evidence](checkpoints/2026-12-29.md#closed-dispatch-and-terminal-evidence) first. Compare origin with 15be212. Check the closed-returns candidate and outstanding storage failure before merging any work.
+Start with [root publication and processor ownership](checkpoints/2026-12-29.md#root-publication-and-processor-ownership). Compare the actual integration tip with the isolated pair-and-observations branch and check each exact workflow. Preserve the [two held FLUSH failures](checkpoints/2026-12-29-barriers.md). Retest the combined image before promotion. Keep ordinary AP admission closed until exclusive task withdrawal and cross-CPU memory coherence are proven.
 
-Begin with [return ownership and remount capacity](checkpoints/2026-12-29.md#return-ownership-and-remount-capacity). The streaming barrier failure blocks promotion of 2426ef6. Verify remote tips and disk space before exporting more trees.
+Consult [closed dispatch](checkpoints/2026-12-29.md#closed-dispatch-and-terminal-evidence) and [remount capacity](checkpoints/2026-12-29.md#return-ownership-and-remount-capacity) for input evidence. Verify remote tips and free space before exporting more trees.
 
 ## Earlier checkpoints
 

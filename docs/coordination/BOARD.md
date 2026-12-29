@@ -1,5 +1,7 @@
 # Task board
 
+[Root publication and processor ownership](../checkpoints/2026-12-29.md#root-publication-and-processor-ownership). Lead validates the guarded publication and timing combination. Kernel owns inactive slice placement and execution loans. Platform owns sibling moves across distinct index pages. QA covers publication refusals and exact inventory admission. Keep guest timing runs serialized.
+
 [Return ownership and remount capacity](../checkpoints/2026-12-29.md#return-ownership-and-remount-capacity). Lead owns root edits and integration. Kernel owns the ELF edit boundary against execution loans. Platform owns nested shrink and rename. QA owns file-write admission and independent incident analysis. Serialize guest timing runs.
 
 [Slot retirement and split root](../checkpoints/2026-12-29.md#slot-retirement-and-split-root). Lead owns service identity lookup and serial guest verification. Kernel owns the close-to-inspection gap. Platform checks retained directory generations. QA binds each export to its own manifest and reviews slot reuse. Leave ordinary AP entry and combined write admission disabled.
