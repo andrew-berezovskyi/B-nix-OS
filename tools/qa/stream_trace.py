@@ -23,6 +23,8 @@ import re
 import stat
 import sys
 
+import nested_create_media
+
 SECTOR = 512
 FIRST = 2048
 DATA = FIRST + 66769
@@ -73,6 +75,14 @@ def native_plan(fixture, step):
         raise ValueError("--step applies only to native-restart")
     elif fixture == "native-multi":
         rows = range(1, 9)
+    elif fixture == "native-nested-create":
+        # Empty file inode, leaf, parent, index, root and slot zero.
+        boundary = {"operation": "nested-create", "completed_commits": 0,
+                    "attempted_generation": 13}
+        return [81, 79, 80, 82, 83, 64], {
+            5: dict(boundary, phase="root", completed_flushes=0),
+            6: dict(boundary, phase="checkpoint", completed_flushes=1),
+        }
     else:
         return (), {}
     writes, plan = [], {}
@@ -177,9 +187,16 @@ def guest(serial, report, phase, fixture="streaming", step=None):
     if native:
         prefix = "BNIX_STORAGE_NATIVE_FLUSH_FAILURE "
         marker = "BNIX_STORAGE_NATIVE_SERVICE " if phase == "commit" else "BNIX_STORAGE_SERVICE "
+        if fixture == "native-nested-create":
+            job = "native-nested-create-" + ("reopen-" if phase == "reopen" else "")
+            for label in re.findall(r"^(?:PASS|FAIL) (\S+)", report, re.M):
+                if label not in (job + "max", job + "qemu64"):
+                    raise ValueError("runner disagrees with nested creation phase")
+            if phase == "commit":
+                marker = "BNIX_STORAGE_NESTED_CREATE_SERVICE "
         errors = re.findall(
-            r"^BNIX_STORAGE_NATIVE_FLUSH_FAILURE phase=(root|checkpoint) completed_writes=(\d+) "
-            r"completed_flushes=(\d+) completed_commits=(\d+) error=(\S+)$", serial, re.M
+            r"^BNIX_STORAGE_NATIVE_FLUSH_FAILURE phase=(root|checkpoint) completed_writes=([0-9]{1,20}) "
+            r"completed_flushes=([0-9]{1,20}) completed_commits=([0-9]{1,20}) error=(\S+)$", serial, re.M
         )
     timings = [line for line in serial.splitlines()
                if line.startswith("BNIX_VIRTIO_FLUSH_TIMING ")]
@@ -214,6 +231,8 @@ def guest(serial, report, phase, fixture="streaming", step=None):
     token = f" phase={operation} "
     if native:
         token = " outcome=ready " if phase == "commit" else " outcome=native-reopened "
+        if phase == "reopen" and fixture == "native-nested-create":
+            token = " outcome=nested-create-reopened "
     if contradiction:
         result = "inconsistent-guest-evidence"
     elif errors:
@@ -249,8 +268,18 @@ class DeadlineUART:
 
     def __init__(self, observation):
         self.expected = None
+        self.sample = None
+        self.sample_count = 0
+        self.sample_end = None
+        self.previous_deadline = False
         if observation and observation["classification"] == "guest-barrier-deadline":
             self.expected = observation["flush_timing"][-1].encode("ascii")
+            post = observation.get("post_timeout", {})
+            if post.get("state") in ("unchanged", "advanced-once"):
+                self.sample = (
+                    f"BNIX_VIRTIO_POST_TIMEOUT before_tsc=Some({post['before_tsc']}) "
+                    f"used=Some({post['used']}) after_tsc=Some({post['after_tsc']})"
+                ).encode("ascii")
         self.divisor_latch = False
         self.invalid = False
         self.buffer = bytearray()
@@ -272,7 +301,13 @@ class DeadlineUART:
         if not self.buffer:
             self.start = number
         if value == 10:
-            if self.buffer.removesuffix(b"\r") == self.expected:
+            row = self.buffer.removesuffix(b"\r")
+            if row.startswith(b"BNIX_VIRTIO_POST_TIMEOUT"):
+                self.sample_count += 1
+                if self.previous_deadline and row == self.sample:
+                    self.sample_end = number
+            self.previous_deadline = row == self.expected
+            if self.previous_deadline:
                 self.matches.append(self.start)
             self.buffer.clear()
         elif len(self.buffer) <= len(self.expected) + 1:
@@ -295,7 +330,16 @@ class DeadlineUART:
             later = {name: n for name, n in request["events"].items() if n > first}
             if later:
                 evidence.update(ordering="event-logged-after-report-start", later_events=later)
+                if self.sample_end is not None and self.sample_count == 1:
+                    evidence.update(sample_end_line=self.sample_end, after_sample={
+                        name: n for name, n in later.items() if n > self.sample_end
+                    })
         return evidence
+
+
+HOST_STAMP = re.compile(r"[0-9]{1,20}@([0-9]{1,20})\.([0-9]{6}):")
+CLOCK_EVENTS = ("virtio_queue_notify", "thread_pool_submit", "thread_pool_complete",
+                "virtio_blk_req_complete", "virtqueue_fill", "virtqueue_flush")
 
 
 def trace_requests(lines, phase, observation=None, fixture="streaming", step=None):
@@ -320,13 +364,30 @@ def trace_requests(lines, phase, observation=None, fixture="streaming", step=Non
     tail = []
     digest = hashlib.sha256()
     partial = False
+    timed = True
+    windows = []
+    clock = {}
     for number, data in enumerate(lines, 1):
         digest.update(data)
         if not data.endswith(b"\n"):
             partial = True
             break
         line = data.decode("ascii", errors="replace").strip()
+        stamp = HOST_STAMP.match(line)
+        if stamp:
+            line = line[stamp.end():]
+        else:
+            timed = False
         event = line.partition(" ")[0]
+        if timed and event in CLOCK_EVENTS:
+            if event == "virtio_queue_notify":
+                clock = {}
+            # Retain only the current notification and its possible status
+            # request. Never buffer the entire large write trace.
+            if event == "virtio_queue_notify" or (active and active["op"] == "unknown"):
+                # Multiple pool requests cannot be attributed to one sync.
+                micros = int(stamp[1]) * 1_000_000 + int(stamp[2])
+                clock[event] = None if event in clock else (number, micros)
         if event == "serial_write":
             uart.write(line, number)
             continue
@@ -400,6 +461,7 @@ def trace_requests(lines, phase, observation=None, fixture="streaming", step=Non
                 published_writes += 1
             if active["op"] == "unknown":
                 if len(candidates) <= len(barriers):
+                    windows.append(clock)
                     candidates.append({"after_writes": writes, "line": number,
                                        "used_before": (events["virtqueue_flush"] - 1) & 0xffff,
                                        "events": active["events"],
@@ -463,7 +525,8 @@ def trace_requests(lines, phase, observation=None, fixture="streaming", step=Non
     elif native:
         state = "native-publication-prefix"
         if len(candidates) == len(barriers):
-            state = "two-status-only-publications" if step else "sixteen-status-only-publications"
+            state = ("two-status-only-publications" if len(barriers) == 2
+                     else "sixteen-status-only-publications")
     elif writes < root_writes:
         state = "prefix-before-root-barrier"
     elif len(candidates) == 2:
@@ -477,6 +540,23 @@ def trace_requests(lines, phase, observation=None, fixture="streaming", step=Non
         observations.append({"after_writes": writes, "notification": active["line"],
                              "events": active["events"]})
     invalid = bool(faults or first_mismatch or partial)
+    if timed and not invalid:
+        for item, window in zip(candidates, windows, strict=True):
+            # gettimeofday measures wall time in the QEMU process. A pool
+            # callback includes dispatch latency and is not a sync syscall.
+            rows = item["events"]
+            if not all(window.get(event) for event in CLOCK_EVENTS):
+                continue
+            numbers, times = zip(*(window[event] for event in CLOCK_EVENTS))
+            expected = (item["notification"], *(rows.get(key) for key in CLOCK_EVENTS[1:]))
+            if (numbers == expected and numbers == tuple(sorted(numbers))
+                    and times == tuple(sorted(times))):
+                start, submit, callback, _, _, ring = times
+                item["host_elapsed_us"] = {
+                    "notify_to_ring": ring - start,
+                    "pool_submit_to_callback": callback - submit,
+                    "callback_to_ring": ring - callback,
+                }
     result = {"uart_deadline": uart.correlate(observations, observation, invalid, root_writes),
               "shape": state, "pending_pool": len(pool), "tail": tail,
               "sha256": digest.hexdigest(), "events": dict(events),
@@ -494,6 +574,8 @@ def trace_requests(lines, phase, observation=None, fixture="streaming", step=Non
 
 def media(file, fixture="streaming", step=None):
     """Observe bytes only. Stop short of asserting a valid checkpoint or recovery."""
+    if fixture == "native-nested-create":
+        return nested_create_media.verify(file)
     sha = hashlib.sha256()
     for block in iter(lambda: file.read(1024 * 1024), b""):
         sha.update(block)
@@ -622,7 +704,8 @@ def unlink_report(directory):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fixture", choices=("streaming", "unlink", "native-multi", "native-restart"))
+    parser.add_argument("--fixture", choices=("streaming", "unlink", "native-multi",
+                                              "native-restart", "native-nested-create"))
     parser.add_argument("--step", type=int, choices=range(1, 9), help="native-restart operation number")
     parser.add_argument("--phase", choices=("commit", "reopen"))
     source = parser.add_mutually_exclusive_group(required=True)

@@ -61,7 +61,9 @@ Run `cargo xtask test --suite storage-combined-guard` separately. Its private ke
 
 For the smaller direct unlink fixture use `python3 -B tools/qa/stream_trace.py --unlink-dir target/bnix/virtio-unlink`. In a failed create job, inspect `unlink.analysis.json` alongside the original runner result. This report does not change the verdict. Unavailable events remain unknown. A single raw image can only describe the last attempted phase. Multiple disk directories are ambiguous. Do not infer backend timing from guest ticks.
 
-Use `BNIX_STORAGE_QEMU_TRACE=1 cargo xtask test --suite virtio-streaming-write` on a Linux filesystem. The streaming CI job preserves each phase's event selection, QEMU trace, serial output and the disposable raw disk under `target/bnix/virtio-streaming-write/`. A separate always-run step hashes the media even when the guest fails. A hash alone does not establish successful publication.
+Use `BNIX_STORAGE_QEMU_TRACE=1 BNIX_STORAGE_TRACE_TIMESTAMPS=1 cargo xtask test --suite virtio-streaming-write` on a Linux filesystem. The streaming CI job preserves each phase's event selection, QEMU trace, serial output and the disposable raw disk under `target/bnix/virtio-streaming-write/`. A separate always-run step hashes the media even when the guest fails. A hash alone does not establish successful publication.
+
+The second flag requests QEMU wall-clock prefixes for both traced streaming phases. Omit it for the earlier plain trace. In the offline JSON, inspect `trace.untyped_status_only[].host_elapsed_us` only for matched requests. A missing interval is unknown. The parser keeps the original byte hash and line numbering and requires a single ordered sequence from notification through ring publication. QEMU uses wall time, which can jump. Pool submission to callback includes scheduling, backend work and callback delivery. Never equate it with physical synchronization time, align it with the guest TSC or substitute it for the guest verdict. See [the paired barrier incidents](checkpoints/2026-12-29-barriers.md).
 
 Retain the first failure before another experiment. Distinguish a 120-second host stop from a guest FLUSH deadline using the serial output. Trace recording itself generates heavy I/O. Windows-mounted paths under WSL can distort timing. Compare matched runs with identical binaries, device options and budgets. A queue flush event publishes used descriptors and does not prove storage durability. A truncated trace can omit a completion even when bytes are present on disk. Require the original commit and fresh reopen checks.
 
@@ -74,6 +76,19 @@ python3 -B tools/qa/stream_trace.py --phase commit --serial "$prefix.serial.log"
 ```
 
 Set `retained_disk` to the exact archived image path first. For the paired guest use `--phase reopen` and its own prefix. Exit zero indicates successful parsing only. Use the original guest verdict and separate whole-disk checks for acceptance.
+
+### Nested creation evidence
+
+Run `BNIX_STORAGE_QEMU_TRACE=1 BNIX_STORAGE_TRACE_TIMESTAMPS=1 cargo xtask test --suite storage-nested-create-service`. Only the qemu64 and max commit guests request timestamped UART events in this suite. The failure step reports each writer separately and never guesses which disk it used. For an explicitly identified disk:
+
+```bash
+prefix=target/bnix/storage-native-nested-create/native-nested-create-max
+python3 -B tools/qa/stream_trace.py --fixture native-nested-create --phase commit \
+  --serial "$prefix.serial.log" --result "$prefix.result.txt" \
+  --trace "$prefix.qemu.trace.log" --raw "$retained_disk"
+```
+
+Omit --raw when the job did not name the disk. The byte classifier recognizes only the three exact 2 MiB images documented in the [barrier incident record](checkpoints/2026-12-29-barriers.md). It cannot establish a guest acknowledgment. The archival max trace lacks UART timestamps and must retain indeterminate timing.
 
 ### Unlink evidence
 

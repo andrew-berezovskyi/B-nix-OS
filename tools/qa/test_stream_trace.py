@@ -47,6 +47,46 @@ def order(trace, serial=CLOCK + ERROR):
         return requests["uart_deadline"]
 
 
+class NativeNestedCreate(unittest.TestCase):
+    fixture = "native-nested-create"
+    failure = ("BNIX_STORAGE_NATIVE_FLUSH_FAILURE phase=root completed_writes=5 "
+               "completed_flushes=0 completed_commits=0 error=Timeout\n")
+
+    def test_root_timeout_requires_exact_nested_order_and_cursor(self):
+        clock = CLOCK.replace("144", "5")
+        serial = clock + self.failure
+        guest = evidence.guest(serial, "FAIL native-nested-create-max host stopped the guest",
+                               "commit", self.fixture)
+        self.assertEqual(guest["classification"], "guest-barrier-deadline")
+        self.assertEqual(guest["native_barrier"]["attempted_generation"], 13)
+        prefix = "".join(request(i) for i in (81, 79, 80, 82, 83))
+
+        def analyze(trace):
+            return evidence.trace_requests(io.BytesIO(trace.encode()), "commit", guest, self.fixture)
+
+        trace = prefix + request()
+        self.assertEqual(analyze(trace)["native_candidate"]["after_writes"], 5)
+        self.assertIsNone(analyze(trace.replace("sector 81 ", "sector 80 "))["native_candidate"])
+        self.assertIsNone(analyze(request(1, "read") + trace)["native_candidate"])
+        self.assertIsNone(analyze(trace + request(64))["native_candidate"])
+        for value in ("4", "6", "0" * 5000 + "5"):
+            invalid = serial.replace("writes=5", "writes=" + value)
+            self.assertEqual(evidence.guest(invalid, "", "commit", self.fixture)["classification"],
+                             "inconsistent-guest-evidence")
+        with self.assertRaises(ValueError):
+            evidence.guest(serial, "FAIL native-rename-max", "commit", self.fixture)
+
+    def test_nested_commit_and_reopen_are_separate_phases(self):
+        serial = "BNIX_STORAGE_SERVICE outcome=nested-create-reopened generation=13\n"
+        self.assertEqual(evidence.guest(serial, "", "reopen", self.fixture)["classification"],
+                         "guest-marker-observed")
+        self.assertEqual(evidence.guest(serial, "", "commit", self.fixture)["classification"],
+                         "unclassified")
+        trace = "".join(request(i) for i in (81, 79, 80, 82, 83, None, 64, None))
+        result = evidence.trace_requests(io.BytesIO(trace.encode()), "commit", fixture=self.fixture)
+        self.assertEqual(result["shape"], "two-status-only-publications")
+
+
 class NativeMulti(unittest.TestCase):
     def test_deadline_counters_must_fit_the_guest_wire_types(self):
         valid = CLOCK.replace("144", "65535").replace("polls=100", "polls=16777216")
@@ -527,6 +567,49 @@ class StreamTrace(unittest.TestCase):
         self.assertEqual(result["later_events"]["thread_pool_complete"], prefix.count("\n") + 2)
         self.assertNotIn("thread_pool_submit", result["later_events"])
         self.assertIn("virtqueue_flush", result["later_events"])
+
+    def test_timestamped_status_request_keeps_raw_hash_and_distinct_host_intervals(self):
+        def stamped(times):
+            return "".join(f"{10 + i}@{t // 1000000}.{t % 1000000:06d}:{line}"
+                           for i, (t, line) in enumerate(zip(
+                               times, request().splitlines(keepends=True), strict=True)))
+
+        times = [999998, 999999, 1250001, 1250003, 1250004, 1250010]
+        trace = stamped(times)
+        with patch.object(evidence, "ROOT_WRITES", 0):
+            result = parse(trace)
+            self.assertEqual(result["sha256"], hashlib.sha256(trace.encode()).hexdigest())
+            self.assertEqual(result["issues"], {})
+            self.assertEqual(result["untyped_status_only"][0]["host_elapsed_us"], {
+                "notify_to_ring": 250012, "pool_submit_to_callback": 250002,
+                "callback_to_ring": 9})
+            for bad in (trace.replace("11@0.999999:", ""),
+                        trace.replace("12@1.250001:", "12@0.999997:"),
+                        trace.replace("10@0.999998:", "10@0.99999:"),
+                        trace[:-2], trace + COMPLETE, request()):
+                with self.subTest(trace=bad):
+                    for item in parse(bad)["untyped_status_only"]:
+                        self.assertNotIn("host_elapsed_us", item)
+
+    def test_completion_after_the_full_post_timeout_sample(self):
+        sample = "BNIX_VIRTIO_POST_TIMEOUT before_tsc=Some(66) used=Some(144) after_tsc=Some(67)\n"
+        prefix = request(evidence.DATA) + NOTIFY + SUBMIT
+        tail = request().split(COMPLETE)[1]
+        serial = CLOCK + sample + ERROR
+        observed = prefix + uart((CLOCK + sample).replace("\n", "\r\n"))
+        result = order(observed + COMPLETE + tail, serial)
+        self.assertEqual(result["sample_end_line"], observed.count("\n"))
+        self.assertEqual(result["after_sample"], result["later_events"])
+        self.assertIn("virtqueue_flush", result["after_sample"])
+        during = order(prefix + uart(CLOCK + sample[:-1]) + COMPLETE + uart("\n") + tail, serial)
+        self.assertNotIn("thread_pool_complete", during["after_sample"])
+        self.assertIn("thread_pool_complete", during["later_events"])
+        for lines in (CLOCK, sample + CLOCK, CLOCK + sample * 2, CLOCK + "x\n" + sample,
+                      CLOCK + sample.strip(), CLOCK + sample.replace("144", "145")):
+            with self.subTest(lines=lines):
+                result = order(prefix + uart(lines) + COMPLETE + tail, serial)
+                self.assertNotIn("after_sample", result)
+                self.assertEqual(result["ordering"], "event-logged-after-report-start")
 
     def test_earlier_missing_or_wrong_uart_text_gives_no_timing_verdict(self):
         log = request(evidence.DATA) + request()

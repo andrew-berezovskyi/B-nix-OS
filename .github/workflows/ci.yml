@@ -360,7 +360,7 @@ jobs:
           cargo xtask test --suite storage-native-full-service | tee target/bnix/storage-native-full.result.txt
           cargo xtask test --suite storage-native-restarts | tee target/bnix/storage-native-restarts.result.txt
           cargo xtask test --suite storage-nested-service | tee target/bnix/storage-native-nested.result.txt
-          cargo xtask test --suite storage-nested-create-service | tee target/bnix/storage-native-nested-create.result.txt
+          BNIX_STORAGE_TRACE_TIMESTAMPS=1 cargo xtask test --suite storage-nested-create-service | tee target/bnix/storage-native-nested-create.result.txt
           cargo xtask test --suite storage-native-nested-service | tee target/bnix/storage-native-nested-general.result.txt
           cargo xtask test --suite storage-native-nested-rename-service | tee target/bnix/storage-native-nested-rename.result.txt
           cargo xtask test --suite storage-native-nested-dir-service | tee target/bnix/storage-native-nested-dir.result.txt
@@ -397,6 +397,8 @@ jobs:
           }
           for cpu in qemu64 max; do
             report_writer "target/bnix/storage-native-multi/native-multi-$cpu" --fixture native-multi
+            report_writer "target/bnix/storage-native-nested-create/native-nested-create-$cpu" \
+              --fixture native-nested-create --phase commit
             for step in {1..8}; do
               report_writer "target/bnix/storage-native-restarts/native-restart-$step-commit-$cpu" \
                 --fixture native-restart --step "$step" --phase commit
@@ -501,6 +503,7 @@ jobs:
             target/bnix/storage-native-nested/reopen/bnix.iso
             target/bnix/storage-native-nested.result.txt
             target/bnix/storage-native-nested-create/*.log
+            target/bnix/storage-native-nested-create/*.analysis.json
             target/bnix/storage-native-nested-create/*.result.txt
             target/bnix/storage-native-nested-create/commit/bnix.iso
             target/bnix/storage-native-nested-create/reopen/bnix.iso
@@ -542,6 +545,7 @@ jobs:
       - name: Commit and reopen a real 32 MiB RootFS file in QEMU
         env:
           BNIX_STORAGE_QEMU_TRACE: "1"
+          BNIX_STORAGE_TRACE_TIMESTAMPS: "1"
         run: |
           set -o pipefail
           mkdir -p target/bnix
