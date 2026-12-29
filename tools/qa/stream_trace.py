@@ -235,7 +235,9 @@ def guest(serial, report, phase, fixture="streaming", step=None):
             contradiction |= (len(errors) != 1 or phase != "commit" or not boundary
                               or (kind, int(flushes), int(commits)) != (
                                   boundary["phase"], boundary["completed_flushes"], boundary["completed_commits"])
-                              or "BNIX_BOOT_OK" in lines or "storage-rw-native-ok" in lines
+                              or "BNIX_BOOT_OK" in lines
+                              or any(line in ("storage-rw-native-ok", "storage-rw-nested-dir-ok",
+                                              "storage-rw-nested-create-ok") for line in lines)
                               or any(line.startswith(marker + "outcome=ready ") for line in lines))
             errors = [(kind, error)]
     token = f" phase={operation} "
@@ -593,6 +595,8 @@ def media(file, fixture="streaming", step=None):
         sha.update(block)
     if fixture == "native-nested-dir":
         # Exact full-image oracles from virtio_namespace/nested_service.rs.
+        if file.tell() != UNLINK_SIZE:
+            raise ValueError("unexpected native-nested-dir fixture size")
         states = {
             "45976babc60f96f132eac8d8bf04575c3c456c101d798daf3a2ef1446e9f998c": 12,
             "50e7d9620d977051bc8e83665425c2db7fce3a20d66f4aac97ee456812af7c31": 13,

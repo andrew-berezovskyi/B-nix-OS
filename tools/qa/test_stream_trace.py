@@ -113,6 +113,15 @@ class NativeNestedCreate(unittest.TestCase):
             self.assertEqual(evidence.guest(invalid, "", "commit", fixture)["classification"],
                              "inconsistent-guest-evidence")
         self.assertIsNone(evidence.media(io.BytesIO(bytes(4096 * 512)), fixture)["exact_directory_image"])
+        for size in (0, 4096 * 512 - 1, 4096 * 512 + 1):
+            with self.assertRaises(ValueError):
+                evidence.media(io.BytesIO(bytes(size)), fixture)
+
+    def test_timeout_and_shell_success_disagree_for_each_nested_writer(self):
+        for name in ("nested-create", "nested-dir"):
+            serial = CLOCK + self.failure + f"storage-rw-{name}-ok\n"
+            result = evidence.guest(serial, "", "commit", "native-" + name)
+            self.assertEqual(result["classification"], "inconsistent-guest-evidence")
 
 
 class NativeMulti(unittest.TestCase):
