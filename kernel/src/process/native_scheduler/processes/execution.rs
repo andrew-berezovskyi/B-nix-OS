@@ -3,7 +3,7 @@
 //! has no access to the queue, other tasks, conditions, frame owner or files.
 
 use super::{
-    BSP_QUEUE, Completion, Error, Live, Processes, RootIdentity, RootRegistry, Slice, Task,
+    Completion, Error, Live, Processes, RootIdentity, RootRegistry, Slice, Task,
     root_ledger::ExecutionPin,
     runnable_owner::{BoundRun, RunnableOwner},
 };
@@ -94,8 +94,10 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         // Keep the task, local owner and pin here. The reducer cannot finish
         // a withdrawal using its own later hardware observation.
         let current_cpu = idle_native_owner().expect("return requires its verified idle owner");
+        // Use the queue that issued this generation. The independently
+        // observed hardware slot must still match its registered route.
         let accepted = owners
-            .accept_return(BSP_QUEUE, current_cpu, self.run)
+            .accept_return(self.run.queue(), current_cpu, self.run)
             .expect("exact running generation and physical owner on return");
         // Only the value grant escaped the queue leaf. A mismatch above
         // must leave the execution pin charged, even on a failed slice.

@@ -26,6 +26,10 @@ pub(super) struct BoundRun<Slot> {
 }
 
 impl<Slot: Copy> BoundRun<Slot> {
+    pub(super) fn queue(&self) -> Cpu {
+        self.run.queue()
+    }
+
     pub(super) fn slot(&self) -> Slot {
         self.slot
     }
@@ -473,7 +477,8 @@ mod tests {
                 scope.spawn(move || {
                     let bound = owner.dispatch_bound(cpu, cpu).unwrap().unwrap();
                     assert_eq!(bound.thread(), expected);
-                    let accepted = owner.accept_return(cpu, cpu, bound).unwrap();
+                    assert_eq!(bound.queue(), cpu);
+                    let accepted = owner.accept_return(bound.queue(), cpu, bound).unwrap();
                     let (run, origin) = owner.accept_reduction(cpu, 0, Some(0), accepted).unwrap();
                     assert_eq!(origin, cpu);
                     owner.finish(cpu, &run, Disposition::Retired).unwrap();
@@ -521,6 +526,7 @@ mod tests {
         assert_eq!(owner.dispatch_bound(1, 255), Err(Error::NotOwner));
         assert_eq!(owner.dispatch_bound(8, 7), Err(Error::InvalidCpu));
         let bound = owner.dispatch_bound(0, 7).unwrap().unwrap();
+        assert_eq!(bound.queue(), 0);
         assert_eq!(bound.slot(), 7);
         assert_eq!(bound.thread(), id(1));
         assert!(bound.generation() > 0);
