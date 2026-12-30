@@ -141,6 +141,21 @@ impl<const N: usize> Barrier<N> {
         }
     }
 
+    /// The BSP sealed the entire firmware cohort against every exact
+    /// retirement. No descriptor, caller-supplied command or dense AP ordinal
+    /// can replace that immutable hardware identity.
+    pub(super) fn sealed_peer(&self, slot: usize, root: u64) -> Option<u32> {
+        if self.phase.load(Ordering::Acquire) != JOINED
+            || self.root.load(Ordering::Relaxed) != root
+            || self.bsp.load(Ordering::Relaxed) == slot
+            || !self.queues.get(slot)?.retired(slot, GENERATION)
+        {
+            return None;
+        }
+        let id = self.owner[slot].load(Ordering::Relaxed);
+        (id < u32::from(u8::MAX)).then_some(id)
+    }
+
     pub(super) fn seal(&self, ids: &[u32], bsp: usize) -> Option<usize> {
         if !self.posted()
             || bsp != self.bsp.load(Ordering::Relaxed)
@@ -181,6 +196,8 @@ mod tests {
         assert!(!batch.serve(0, 42, ROOT, |_, _| panic!("BSP is not a target")));
         assert!(batch.wait_done(0));
         assert_eq!(batch.seal(&[42], 0), Some(0));
+        assert_eq!(batch.sealed_peer(0, ROOT), None);
+        assert_eq!(batch.sealed_peer(1, ROOT), None);
         assert_eq!(batch.seal(&[42], 0), None);
         assert!(!batch.publish(&[42], 0, ROOT, WINDOW, ALIAS));
     }
@@ -207,7 +224,16 @@ mod tests {
         assert_eq!(batch.seal(&IDS[..3], BSP), None);
         assert_eq!(batch.seal(&IDS, 1), None);
         assert_eq!(batch.seal(&[29, 41, 3, 76], BSP), None);
+        // Even an individually retired row needs a sealed cohort.
+        assert_eq!(batch.sealed_peer(1, ROOT), None);
         assert_eq!(batch.seal(&IDS, BSP), Some(3));
+        for slot in [0, 1, 3] {
+            assert_eq!(batch.sealed_peer(slot, ROOT), Some(IDS[slot]));
+        }
+        for slot in [BSP, IDS.len(), usize::MAX] {
+            assert_eq!(batch.sealed_peer(slot, ROOT), None);
+        }
+        assert_eq!(batch.sealed_peer(1, ROOT + 0x1000), None);
         assert!(!batch.publish(&IDS, BSP, ROOT, WINDOW, ALIAS));
     }
 

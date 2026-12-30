@@ -553,10 +553,10 @@ impl AliasBatch {
         true
     }
 
-    pub(super) fn finished_for(&self, slot: usize, root: u64) -> bool {
-        self.phase.load(Ordering::Acquire) == 6
-            && self.slot.load(Ordering::Relaxed) == slot
-            && self.root.load(Ordering::Relaxed) == root
+    /// Two local operations cannot attest the sender's final readback.
+    /// Only the exact joined second alias can qualify a parked peer.
+    pub(super) fn joined_for(&self, queue: &Queue, slot: usize, lapic: u32, root: u64) -> bool {
+        queue.idle_joined(slot, 8) && self.acknowledged(slot, lapic, root) == Some(2)
     }
 
     pub(super) fn acknowledged(&self, slot: usize, lapic: u32, root: u64) -> Option<usize> {
@@ -1085,6 +1085,61 @@ mod tests {
     }
 
     #[test]
+    fn finished_payload_cannot_replace_the_second_physical_send_confirmation() {
+        const ROOT: u64 = 0x4000;
+        let pages = [0xffff_8000_0000_9000, 0xffff_8000_0102_3000];
+        for (receiver_first, confirmed) in [(false, false), (true, false), (true, true)] {
+            let q = Queue::new();
+            let batch = AliasBatch::new();
+            preparing_idle(&q);
+            assert!(q.arm_idle(1, 6));
+            assert!(q.begin_idle_send(1, 6));
+            assert!(q.idle_sent(1, 6));
+            assert!(q.idle_reparked(1, 6));
+            assert!(q.idle_joined(1, 6));
+            assert!(batch.publish(1, 19, ROOT, pages));
+            for (generation, address) in [(7, pages[0]), (8, pages[1])] {
+                assert!(q.offer_alias(1, generation));
+                assert!(q.claim_idle(1, generation));
+                assert!(q.arm_idle(1, generation));
+                assert!(q.begin_idle_send(1, generation));
+                assert!(batch.apply(1, 19, ROOT, generation, |page| page == address));
+                if generation == 7 {
+                    assert!(q.idle_sent(1, 7));
+                    assert!(q.idle_reparked(1, 7));
+                    assert!(q.idle_joined(1, 7));
+                    assert_eq!(batch.acknowledged(1, 19, ROOT), Some(1));
+                }
+            }
+            // The peer completed both payloads while the second ICR sender
+            // still lacked its readback. Even a complete AP half is not JOIN.
+            assert_eq!(batch.acknowledged(1, 19, ROOT), Some(2));
+            assert!(!batch.joined_for(&q, 1, 19, ROOT));
+            if receiver_first {
+                assert!(q.idle_reparked(1, 8));
+                assert!(!batch.joined_for(&q, 1, 19, ROOT));
+            }
+            if confirmed {
+                assert!(q.idle_sent(1, 8));
+            } else {
+                // Mirror the sender error path. Failure to expire an already
+                // reparked peer cannot supply the missing sender proof.
+                assert_eq!(q.expire_idle(1, 8), !receiver_first);
+                assert!(!q.idle_reparked(1, 8));
+                assert!(!q.begin_idle_send(1, 8));
+                assert!(!q.offer_alias(1, 8));
+            }
+            assert_eq!(q.idle_joined(1, 8), confirmed);
+            assert_eq!(batch.joined_for(&q, 1, 19, ROOT), confirmed);
+            assert!(!batch.joined_for(&q, 1, 0, ROOT));
+            assert!(!batch.joined_for(&q, 1, 18, ROOT));
+            assert!(!batch.joined_for(&q, 1, 19, ROOT + 0x1000));
+            assert!(!batch.joined_for(&q, 2, 19, ROOT));
+            assert_eq!(batch.acknowledged(1, 19, ROOT), Some(2));
+        }
+    }
+
+    #[test]
     fn a_heap_alias_request_has_an_immutable_peer_root_and_ordered_local_payload() {
         let batch = AliasBatch::new();
         let pages = [0xffff_8000_0000_9000, 0xffff_8000_0102_3000];
@@ -1120,9 +1175,8 @@ mod tests {
             assert_eq!(batch.acknowledged(1, 19, 0x4000), Some(i + 1));
             assert_eq!(batch.acknowledged(1, 18, 0x4000), None);
         }
-        assert!(batch.finished_for(1, 0x4000));
-        assert!(!batch.finished_for(2, 0x4000));
-        assert!(!batch.finished_for(1, 0x5000));
+        assert_eq!(batch.acknowledged(2, 19, 0x4000), None);
+        assert_eq!(batch.acknowledged(1, 19, 0x5000), None);
         let failed = AliasBatch::new();
         assert!(failed.publish(1, 19, 0x4000, pages));
         assert!(!failed.apply(1, 19, 0x4000, 7, |_| false));

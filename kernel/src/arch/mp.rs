@@ -1015,8 +1015,10 @@ pub(crate) fn scheduler_routes() -> Option<KernelRoutes<MAX_CPUS>> {
             && if directed_destination(bsp, slot) {
                 // Each alias offer consumed its predecessor's exact join.
                 // The terminal receipt must include both local operations.
-                CONTROL[slot].idle_joined(slot, SECOND_ALIAS)
-                    && ALIASES.finished_for(slot, paging::root())
+                let root = paging::root();
+                PROBE_FLUSH.sealed_peer(slot, root).is_some_and(|lapic| {
+                    ALIASES.joined_for(&CONTROL[slot], slot, lapic, root)
+                })
                     && local_apic_timer::counts(slot, Pulse::Wake) == (1, 1)
                     && local_apic_timer::counts(slot, Pulse::Repeat) == (1, 1)
                     && local_apic_timer::counts(slot, Pulse::AliasFirst) == (1, 1)
