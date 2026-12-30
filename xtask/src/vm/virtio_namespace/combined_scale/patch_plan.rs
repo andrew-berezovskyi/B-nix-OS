@@ -9,6 +9,8 @@ extern crate alloc;
 use super::{layout::Demand, wire::report_patch};
 #[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/patch/heap.rs"]
 mod heap;
+#[path = "../../../../../kernel/src/process/native_mount/writable/owner.rs"]
+mod owner;
 #[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/patch.rs"]
 mod patch;
 #[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/planner/owner.rs"]
@@ -29,9 +31,7 @@ use bnix_rootfs::{
     file_write::{self, PlannerWorkspace},
     mounted::ReadScratch,
     publication_guard::{Counts, FlushKind, Guard, GuardCore, HeapError, HeapGuard, Snapshot},
-    writable_mount::{
-        Error as MountError, LookupScratch, MountSectors, WritableMount, WriteOptions,
-    },
+    writable_mount::{Error as MountError, WriteOptions},
 };
 
 struct Banks {
@@ -488,57 +488,124 @@ fn combined_scale_exact_flush_policy_rejects_partial_extra_and_late_barriers() {
     );
 }
 
-struct Lookup {
-    index: Vec<Option<inode_index::Entry>>,
-    root: [u8; WIDTH],
-    sector: [u8; WIDTH],
-    inode: [u8; WIDTH],
-    extents: [Extent; 8],
+// Match the real scheduler owner. The private test policy below only binds
+// trusted fixture limits to the already audited file and checkpoint pair;
+// no native driver or boot selector constructs this token.
+const SECTOR: usize = WIDTH;
+const CAPACITY: usize = 8;
+
+#[derive(Clone, Copy)]
+struct ReportInput(u8);
+
+impl owner::LoanPolicy for ReportInput {
+    fn loan(
+        self,
+        device: &impl PlannerWorkspace,
+        (volume, pair): ([u8; 16], Snapshot),
+    ) -> core::result::Result<owner::Loan, &'static str> {
+        if self.0 != TAG || volume != contract::VOLUME || device.geometry() != contract::geometry()
+        {
+            return Err("combined-input-identity");
+        }
+        wire::check_patch_owner(pair)?;
+        let limits = contract::resources(9);
+        Ok(owner::Loan {
+            lookup: limits.lookup,
+            budget: limits.scan,
+        })
+    }
 }
 
-impl Lookup {
-    fn scratch(&mut self) -> LookupScratch<'_> {
-        LookupScratch {
-            root: &mut self.root,
-            path: PathScratch {
-                extents: &mut self.extents,
-                index: &mut self.index,
-                sector: &mut self.sector,
-                inode: &mut self.inode,
-            },
-            limits: contract::resources(9).path,
-        }
-    }
+fn reject_workspace<B: AsRef<[u64]> + AsMut<[u64]>>(
+    device: &mut Fixture<'_, B>,
+    initial: Snapshot,
+) {
+    let volume_id = contract::VOLUME;
+    // A plausible neighboring tag and a changed retained identity must
+    // both fail before the workspace is lent or any staging occurs.
+    assert_eq!(
+        owner::prepare_loaned(device, (guid(0x42, 3), initial), ReportInput(TAG)).err(),
+        Some("combined-input-identity")
+    );
+    assert_eq!(
+        owner::prepare_loaned(device, (volume_id, initial), ReportInput(0x42)).err(),
+        Some("combined-input-identity")
+    );
+    let mut changed = initial;
+    changed.previous.root_checksum ^= 1;
+    assert_eq!(
+        owner::prepare_loaned(device, (volume_id, changed), ReportInput(TAG)).err(),
+        Some("combined-wire")
+    );
+    assert_eq!(
+        (
+            device.loans,
+            device.transport_writes,
+            device.transport_barriers
+        ),
+        (0, 0, 0)
+    );
+
+    // Keep the physical bank order fixed at mount. A token issued for
+    // reversed roles must fail even though each array has the right size.
+    core::mem::swap(&mut device.banks.current, &mut device.banks.previous);
+    let other = planner::Enrollment::bind(prospective_limits(), device.banks.binding()).unwrap();
+    core::mem::swap(&mut device.banks.current, &mut device.banks.previous);
+    let enrolled = core::mem::replace(&mut device.enrollment, other);
+    let refusal = owner::prepare_loaned(device, (volume_id, initial), ReportInput(TAG)).err();
+    device.enrollment = enrolled;
+    assert_eq!(refusal, Some("writable RootFS mount validation failed"));
+    assert_eq!(device.banks.identity(), device.identity);
+    assert_eq!(
+        (
+            device.loans,
+            device.transport_writes,
+            device.transport_barriers
+        ),
+        (0, 0, 0)
+    );
 }
 
 fn patch<B: AsRef<[u64]> + AsMut<[u64]>>(device: &mut Fixture<'_, B>) -> Checkpoint {
     let backend = device.backend;
     let withheld = backend.rejected_phase();
-    let mut lookup = Lookup {
-        index: vec![None; contract::resources(9).lookup],
-        root: [0; WIDTH],
-        sector: [0; WIDTH],
-        inode: [0; WIDTH],
-        extents: [EMPTY; 8],
-    };
-    let index = allocation(&lookup.index);
+    let initial = device.guard.snapshot();
+    let volume_id = contract::VOLUME;
+    if backend == BarrierBackend::Normal {
+        reject_workspace(device, initial);
+    }
+    let mut owners = owner::prepare_loaned(device, (volume_id, initial), ReportInput(TAG)).unwrap();
+    assert_eq!((owners.len(), owners.capacity()), (1, 1));
+    let entry = &mut owners[0];
+    let layout = core::alloc::Layout::for_value(entry);
+    // The kernel reservation replay includes a 16,352-byte request.
+    // Check the actual 8-by-8 owner and the 16 KiB buddy class together.
+    assert_eq!((layout.size(), layout.align()), (16_352, 8));
+    assert_eq!(layout.size().next_power_of_two(), 16_384);
+    assert!(
+        entry.payload.capacity() == 0
+            && entry.buffers.nodes.capacity() == 0
+            && entry.buffers.jobs.capacity() == 0
+            && entry.buffers.current_claims.capacity() == 0
+            && entry.buffers.previous_claims.capacity() == 0
+    );
+    assert_eq!(entry.mode.0, TAG);
+    assert_eq!(entry.buffers.new_leaf, [0; SECTOR]);
+    let owner = &mut entry.volume;
+    let lookup = &mut entry.lookup;
     let limits = contract::resources(9);
-    let mut owner = WritableMount::<_, 1, 1>::mount_with_workspace(
-        device,
-        guid(TAG, 3),
-        MountSectors {
-            root: &mut [0; WIDTH],
-            inventory_root: &mut [0; WIDTH],
-            inventory_leaf: &mut [0; WIDTH],
-            inventory_inode: &mut [0; WIDTH],
-        },
-        limits.scan,
-    )
-    .unwrap();
+    let index = allocation(&lookup.index);
+    assert_eq!((index.1, index.2), (limits.lookup, limits.lookup));
+    assert_eq!(core::mem::size_of_val(lookup.index.as_slice()), 16_240);
     assert_eq!(owner.checkpoint().generation.get(), 8);
     owner.register(id(1), OWNER).unwrap();
     let fd = owner
-        .open_path(id(1), "report", Access::ReadWrite, lookup.scratch())
+        .open_path(
+            id(1),
+            "report",
+            Access::ReadWrite,
+            lookup.scratch(contract::resources(9).path),
+        )
         .unwrap();
     // Advance the descriptor with bounded reads, checking the whole prefix.
     let mut buffer = [0; 32 * WIDTH];
@@ -550,7 +617,7 @@ fn patch<B: AsRef<[u64]> + AsMut<[u64]>>(device: &mut Fixture<'_, B>) -> Checkpo
                 id(1),
                 fd,
                 &mut buffer[..length],
-                lookup.scratch(),
+                lookup.scratch(contract::resources(9).path),
                 ReadScratch {
                     inode: &mut [0; WIDTH],
                     sector: &mut [0; WIDTH],
@@ -568,16 +635,8 @@ fn patch<B: AsRef<[u64]> + AsMut<[u64]>>(device: &mut Fixture<'_, B>) -> Checkpo
         id(1),
         fd,
         PATCH,
-        lookup.scratch(),
-        file_write::StreamSectors {
-            root: &mut [0; WIDTH],
-            leaf: &mut [0; WIDTH],
-            index: &mut [0; WIDTH],
-            inode: &mut [0; WIDTH],
-            new_index: &mut [0; WIDTH],
-            transfer: &mut [0; WIDTH],
-            stage: &mut [0; 2 * WIDTH],
-        },
+        lookup.scratch(contract::resources(9).path),
+        entry.buffers.stream_sectors(),
         WriteOptions {
             pinned: &[],
             inventory_budget: limits.scan,
@@ -610,7 +669,12 @@ fn patch<B: AsRef<[u64]> + AsMut<[u64]>>(device: &mut Fixture<'_, B>) -> Checkpo
         assert!(owner.requires_recovery());
         assert_eq!(owner.checkpoint().generation.get(), 8);
         assert!(matches!(
-            owner.open_path(id(1), "report", Access::ReadOnly, lookup.scratch()),
+            owner.open_path(
+                id(1),
+                "report",
+                Access::ReadOnly,
+                lookup.scratch(contract::resources(9).path)
+            ),
             Err(MountError::RecoveryRequired)
         ));
         assert!(matches!(
