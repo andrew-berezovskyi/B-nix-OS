@@ -6,11 +6,10 @@ use core::arch::x86_64::{__cpuid, __cpuid_count};
 const EFER: u32 = 0xc000_0080;
 const NXE: u32 = 1 << 11;
 const WP: u64 = 1 << 16;
-const PGE: u64 = 1 << 7;
-const PCIDE: u64 = 1 << 17;
 
 mod user_policy;
 pub(super) use user_policy::Policy;
+use user_policy::{PCIDE, PGE};
 
 pub fn stack_pointer() -> u64 {
     let rsp: u64;
@@ -162,6 +161,13 @@ fn read_cr4() -> u64 {
     // SAFETY: CPL0 permits reading CR4 without modifying machine state.
     unsafe { asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags)) };
     value
+}
+
+/// Only the executing CPU is observed here. The caller must separately
+/// establish the masked owner, the actual CR3 switch and root restoration.
+#[cfg(not(feature = "vm-test"))]
+pub(crate) fn local_root_flush_enabled() -> bool {
+    user_policy::flushes_on_root_switch(read_cr4())
 }
 
 pub fn clear_user_access() {
