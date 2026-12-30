@@ -56,6 +56,39 @@ impl Verified<'_> {
     }
 }
 
+/// Measure usable lengths, not spare Vec capacity. The first split index
+/// insertion needs room for three more records in both banks, even if the
+/// node and lookup tables are independently enlarged. Never grow a buffer
+/// to demonstrate refusal of a later operation.
+pub(crate) fn mount_budget(
+    banks: Banks<'_>,
+    lookup: usize,
+) -> Result<(usize, usize), &'static str> {
+    let patch = resources(9).planner;
+    let split = resources(10).planner;
+    let current = banks.current.len();
+    let previous = banks.previous.len();
+    let fits = |need: super::Demand| {
+        need.require_capacity(
+            banks.nodes.len(),
+            banks.jobs.len(),
+            current.min(previous),
+            lookup,
+        )
+    };
+    fits(patch)?;
+    // Refuse the later operation on the live workspace. Check each bank
+    // independently too: a short lookup must not mask oversized claim banks.
+    if fits(split).is_ok()
+        || current != patch.claims
+        || previous != patch.claims
+        || current.max(previous) >= split.claims
+    {
+        return Err("combined-split-capacity");
+    }
+    Ok((current, split.claims))
+}
+
 pub(crate) fn validate<'a>(
     observed: Geometry,
     state: Snapshot,

@@ -1,7 +1,7 @@
 //! One read-only synthetic 0x43 volume. Never used by writable admission.
 use super::{
     BYTES, BlockDevice, EMPTY_EXTENT, FrameAllocator, Inventory, MountedVolume, Snapshot, Tables,
-    inventory, prepare_native_mount, recover, release_rejected_mount, run_read_callback,
+    inventory, recover, release_rejected_mount, run_read_callback,
     storage_native::{
         self,
         contract::{self, TreeView},
@@ -24,13 +24,16 @@ mod preflight;
 pub(super) const DISK_BLOCKS: u64 = 143_360;
 pub(super) const LAST: u64 = 64 + 131_072 - 1;
 
+type Owner<'device, 'root, D> = alloc::vec::Vec<MountedVolume<'device, 'root, D, 8, 8>>;
+
 #[inline(never)]
-fn validate(
-    device: &mut impl BlockDevice,
+fn validate<'device, 'root, D: BlockDevice>(
+    device: &'device mut D,
+    root: &'root mut [u8; BYTES],
     inventory: &mut Inventory,
     state: &Snapshot,
     limits: &contract::Scratch,
-) -> Result<inventory::Summary, &'static str> {
+) -> Result<(inventory::Summary, Owner<'device, 'root, D>), &'static str> {
     // Only the claims and root sector must survive the second scan. Keep
     // the selected bank in place for the later independent mounted scan.
     let mut peer_claims = storage_native::filled(limits.previous_claims, EMPTY_EXTENT)?;
@@ -63,17 +66,25 @@ fn validate(
     #[cfg(feature = "storage-read-guard")]
     report_patch::preflight(device)?;
     #[cfg(feature = "storage-read-guard")]
-    guard::verify(
+    let owner = guard::mount(
         device,
+        root,
         *state,
         inventory,
         &mut peer_claims,
-        &peer_root,
-        [&summary, &peer_summary],
-        limits.lookup,
+        guard::Scans {
+            peer_root: &peer_root,
+            current: &summary,
+            previous: &peer_summary,
+        },
+        limits,
     )?;
-    // The retained bank drops before the reader callback.
-    Ok(summary)
+    #[cfg(not(feature = "storage-read-guard"))]
+    let owner = {
+        drop(peer_claims);
+        super::prepare_native_mount(device, root, inventory, contract::VOLUME, limits.scan)?
+    };
+    Ok((summary, owner))
 }
 
 #[inline(never)]
@@ -121,15 +132,8 @@ pub(super) fn mount<T, D: BlockDevice>(
         limits.planner.jobs,
         limits.planner.claims,
     )?;
-    let summary = validate(device, &mut inventory, &state, &limits)?;
     let mut root = [0; BYTES];
-    let mut owner = prepare_native_mount(
-        device,
-        &mut root,
-        &mut inventory,
-        contract::VOLUME,
-        limits.scan,
-    )?;
+    let (summary, mut owner) = validate(device, &mut root, &mut inventory, &state, &limits)?;
     let mounted = &mut owner[0];
     drop(inventory);
     if mounted.checkpoint() != state.current || *mounted.summary() != summary {

@@ -62,6 +62,59 @@ impl Workspace {
 }
 
 #[test]
+fn first_patch_banks_reject_split_growth_even_with_larger_node_and_lookup_tables() {
+    let (_, mut current, mut peer) = observations(8);
+    let mut work = Workspace::for_patch(&mut current, &mut peer);
+    let check = |work: &mut Workspace, current: &mut Tree, peer: &mut Tree| {
+        patch::mount_budget(
+            planner::Banks {
+                nodes: &mut work.nodes,
+                jobs: &mut work.jobs,
+                current: &mut current.claims,
+                previous: &mut peer.claims,
+            },
+            work.lookup,
+        )
+    };
+    assert_eq!(check(&mut work, &mut current, &mut peer), Ok((1023, 1026)));
+    work.lookup -= 1;
+    assert_eq!(
+        check(&mut work, &mut current, &mut peer),
+        Err("native-inventory-capacity")
+    );
+    work.lookup += 1;
+    // Remove the independent node/lookup bottleneck. Even oversized
+    // allocations retaining spare capacity must refuse a short usable slice.
+    let split = resources(10).planner;
+    work.nodes.resize(split.nodes, inventory::Node::default());
+    work.lookup = split.nodes;
+    for records in [1026, 1025, 1024, 1023, 1022] {
+        for retained in [false, true] {
+            let bank = if retained {
+                &mut peer.claims
+            } else {
+                &mut current.claims
+            };
+            bank.resize(records, EMPTY);
+            assert_eq!(
+                split
+                    .require_capacity(work.nodes.len(), work.jobs.len(), bank.len(), work.lookup)
+                    .is_ok(),
+                records == 1026
+            );
+            let expected = match records {
+                1022 => Err("native-inventory-capacity"),
+                1023 => Ok((1023, 1026)),
+                _ => Err("combined-split-capacity"),
+            };
+            assert_eq!(check(&mut work, &mut current, &mut peer), expected);
+            current.claims.resize(1023, EMPTY);
+            peer.claims.resize(1023, EMPTY);
+        }
+    }
+}
+
+#[test]
 fn initial_patch_requires_full_banks_and_exact_recovered_order() {
     for phase in [9, 10] {
         let (slot, mut current, mut peer) = observations(phase);

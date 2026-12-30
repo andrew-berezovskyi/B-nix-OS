@@ -2,7 +2,7 @@
 //! The owner lends only partition reads, metadata scratch and immutable maps.
 
 use super::{
-    BYTES, Inventory, Snapshot, contract, inventory, preflight,
+    BYTES, Inventory, Owner, Snapshot, contract, inventory, preflight, release_rejected_mount,
     storage_native::{self, patch},
 };
 use alloc::vec::Vec;
@@ -14,18 +14,29 @@ use bnix_rootfs::{
 #[cfg(any(feature = "storage-write-service", feature = "vm-test"))]
 compile_error!("the storage read guard requires an exclusive ordinary read-only build");
 
+pub(super) struct Scans<'a> {
+    pub(super) peer_root: &'a [u8; BYTES],
+    pub(super) current: &'a inventory::Summary,
+    pub(super) previous: &'a inventory::Summary,
+}
+
 #[inline(never)]
-pub(super) fn verify(
-    device: &mut impl BlockDevice,
+pub(super) fn mount<'device, 'root, D: BlockDevice>(
+    device: &'device mut D,
+    mounted_root: &'root mut [u8; BYTES],
     state: Snapshot,
     inventory: &mut Inventory,
     retained: &mut Vec<Extent>,
-    peer_root: &[u8; BYTES],
-    summaries: [&inventory::Summary; 2],
-    lookup: usize,
-) -> Result<(), &'static str> {
+    scans: Scans<'_>,
+    limits: &contract::Scratch,
+) -> Result<Owner<'device, 'root, D>, &'static str> {
     let geometry = device.geometry();
-    let [selected, previous] = summaries;
+    let Scans {
+        peer_root,
+        current: selected,
+        previous,
+    } = scans;
+    let lookup = limits.lookup;
     let mut root = [0; BYTES];
     root.copy_from_slice(inventory.scratch().root);
     let verified = patch::validate(
@@ -35,7 +46,16 @@ pub(super) fn verify(
         inventory.banks(retained),
         lookup,
     )?;
+    // Avoid a late growth request with four maps and the planner already live.
+    // Reserve the real mounted owner, not a surrogate allocation.
+    let initial = crate::memory::heap::usage();
+    let owner = super::super::reserve_native_owner()?;
     let before = crate::memory::heap::usage();
+    if before.live_bytes.checked_sub(initial.live_bytes) != Some(8192)
+        || before.allocations.checked_sub(initial.allocations) != Some(1)
+    {
+        return Err("combined-owner-heap");
+    }
     let guard = verified.heap_guard().map_err(|error| match error {
         bnix_rootfs::publication_guard::HeapError::Allocation => "combined-guard-allocation",
         bnix_rootfs::publication_guard::HeapError::Guard(_) => "combined-guard-inventory",
@@ -89,6 +109,50 @@ pub(super) fn verify(
     if guard.snapshot() != state || guard.finish() != Ok(Counts::default()) {
         return Err("combined-guard-state");
     }
+    let (claims, next_claims) = patch::mount_budget(inventory.banks(retained), index.len())?;
+    // The immutable reader performs its own recovery and full scan while
+    // both banks, all maps and every preview buffer still belong to us.
+    let mut owner = super::super::mount_reserved(
+        owner,
+        device,
+        mounted_root,
+        inventory,
+        contract::VOLUME,
+        limits.scan,
+    )?;
+    let mounted = crate::memory::heap::usage();
+    let reader = &mut owner[0];
+    if reader.checkpoint() != state.current || reader.summary() != selected {
+        return release_rejected_mount(reader, [false; 2], "combined-reopen-mount");
+    }
+    // MountedVolume::mount reused our current scan. Validate its *new*
+    // prefix and the surviving companion before discarding either map.
+    let verify = || {
+        let current = contract::TreeView::from_scan(
+            reader.checkpoint(),
+            &root,
+            reader.summary(),
+            &inventory.claims,
+        )?;
+        let peer = contract::TreeView::from_scan(state.previous, peer_root, previous, retained)?;
+        contract::check_views(
+            geometry,
+            state.slot,
+            &current,
+            &peer,
+            &contract::resources(9),
+        )?;
+        if guard.snapshot() != state || guard.finish() != Ok(Counts::default()) {
+            return Err("combined-guard-state");
+        }
+        if (mounted.live_bytes, mounted.allocations) != (active.live_bytes, active.allocations) {
+            return Err("combined-mount-heap");
+        }
+        Ok(())
+    };
+    if let Err(reason) = verify() {
+        return release_rejected_mount(reader, [false; 2], reason);
+    }
     drop(sectors);
     drop(index);
     let retired = crate::memory::heap::usage();
@@ -98,7 +162,7 @@ pub(super) fn verify(
         || allocations != Some(2)
         || (retired.live_bytes, retired.allocations) != (held.live_bytes, held.allocations)
     {
-        return Err("combined-preview-heap");
+        return release_rejected_mount(reader, [false; 2], "combined-preview-heap");
     }
     drop(guard);
     let after = crate::memory::heap::usage();
@@ -106,7 +170,7 @@ pub(super) fn verify(
         || held.allocations.checked_sub(before.allocations) != Some(4)
         || (before.live_bytes, before.allocations) != (after.live_bytes, after.allocations)
     {
-        return Err("combined-guard-heap");
+        return release_rejected_mount(reader, [false; 2], "combined-guard-heap");
     }
     let [first, last, inode, page, root] = preview.stages;
     crate::arch::serial::line(format_args!(
@@ -142,5 +206,17 @@ pub(super) fn verify(
         held.allocations,
         after.allocations,
     ));
-    Ok(())
+    crate::arch::serial::line(format_args!(
+        "BNIX_STORAGE_COMBINED_MOUNT_RO generation={} claims={} next_claims={} next_refused=1 live_before={} live_mounted={} live_after={} allocations_before={} allocations_mounted={} allocations_after={}",
+        state.current.generation.get(),
+        claims,
+        next_claims,
+        initial.live_bytes,
+        mounted.live_bytes,
+        after.live_bytes,
+        initial.allocations,
+        mounted.allocations,
+        after.allocations,
+    ));
+    Ok(owner)
 }
