@@ -210,6 +210,24 @@ pub(crate) fn restart_disk(output: &Path) -> Result<(Disk, Vec<Vec<u8>>)> {
     ))
 }
 
+/// Complete checkpoint alternatives for step two, the first HELLO write.
+/// The four relative stage blocks replace sectors of the retired generation
+/// seven tree. Slot zero still selects generation thirteen in the prefix.
+pub(crate) fn second_barrier() -> Result<[Vec<u8>; 2]> {
+    let (_, mut history) = images()?;
+    let (before, after) = history.split_at_mut(1);
+    let mut staged = before[0].clone();
+    for block in 2..=5 {
+        sector(&mut staged, block).copy_from_slice(sector(&mut after[0], block));
+    }
+    let mut published = staged.clone();
+    sector(&mut published, 1).copy_from_slice(sector(&mut after[0], 1));
+    if published != after[0] || staged == published || staged == before[0] {
+        return Err("unexpected second publication footprint".into());
+    }
+    Ok([staged, published])
+}
+
 /// Both possible complete checkpoint states after the seventh operation.
 /// In the older state only the three staged sectors may differ from step 6.
 pub(crate) fn seventh_barrier() -> Result<[Vec<u8>; 2]> {
@@ -228,17 +246,47 @@ pub(crate) fn seventh_barrier() -> Result<[Vec<u8>; 2]> {
 }
 
 #[cfg(test)]
+fn changed(left: &[u8], right: &[u8]) -> Vec<usize> {
+    assert_eq!(left.len(), right.len());
+    assert!(left.len().is_multiple_of(super::SECTOR));
+    left.chunks_exact(super::SECTOR)
+        .zip(right.chunks_exact(super::SECTOR))
+        .enumerate()
+        .filter_map(|(i, (a, b))| (a != b).then_some(i))
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn second_stage_preserves_creation_and_the_retained_report_before_slot_one() {
+    use bnix_rootfs::{Checkpoint, root_checksum};
+
+    let [mut staged, mut published] = second_barrier().unwrap();
+    let (_, history) = images().unwrap();
+    assert_eq!(changed(&history[0], &staged), [66, 67, 68, 69]);
+    assert_eq!(changed(&staged, &published), [65]);
+    assert_eq!(published, history[1]);
+    let mut payload = [0; super::SECTOR];
+    payload[..5].copy_from_slice(b"HELLO");
+    assert_eq!(sector(&mut staged, 2), payload);
+
+    // Decode both physical records including the unmodified peer and its
+    // actual root. The new data is unreachable while generation 12 survives.
+    for (image, other) in [(&mut staged, (12, 8)), (&mut published, (14, 5))] {
+        for (slot, point) in [(0, (13, 17)), (1, other)] {
+            let record = Checkpoint::decode(geometry(LAST), sector(image, slot)).unwrap();
+            assert_eq!(record.volume, guid(TAG, 3));
+            assert_eq!((record.generation.get(), record.root_lba), point);
+            assert_eq!(record.root_checksum, root_checksum(sector(image, point.1)));
+        }
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn seventh_stage_retains_both_slots_until_only_the_older_slot_is_replaced() {
     let [staged, published] = seventh_barrier().unwrap();
     let (_, history) = images().unwrap();
-    let changed = |left: &[u8], right: &[u8]| {
-        left.chunks_exact(512)
-            .zip(right.chunks_exact(512))
-            .enumerate()
-            .filter_map(|(i, (a, b))| (a != b).then_some(i))
-            .collect::<Vec<_>>()
-    };
     assert_eq!(changed(&history[5], &staged), [88, 89, 90]);
     assert_eq!(changed(&staged, &published), [64]);
     assert_eq!(published, history[6]);
