@@ -23,6 +23,8 @@ import re
 import stat
 import sys
 
+import restart_clock
+
 SECTOR = 512
 FIRST = 2048
 DATA = FIRST + 66769
@@ -737,6 +739,8 @@ def main(argv=None):
             with regular(args.trace, 512 * 1024 * 1024) as file:
                 evidence["trace"] = trace_requests(file, args.phase, observation,
                                                    args.fixture, args.step)
+                if args.fixture == "native-restart" and args.phase == "commit":
+                    evidence["host_clock"] = restart_clock.observe(file, evidence["trace"])
         if args.raw:
             with regular(args.raw, DISK_SIZE if args.fixture == "streaming" else UNLINK_SIZE) as file:
                 evidence["media"] = media(file, args.fixture, args.step)

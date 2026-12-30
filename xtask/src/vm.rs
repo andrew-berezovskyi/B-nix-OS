@@ -1985,6 +1985,12 @@ fn storage_trace(
     let trace_path = output.join(format!("{id}.qemu.trace.log"));
     let events = events_path.to_string_lossy().replace(',', ",,");
     let trace = trace_path.to_string_lossy().replace(',', ",,");
+    // QEMU's log backend can timestamp events in the host wall clock.
+    // Limit this to diagnostic, single-publication writers. No guest clock
+    // conversion or change to the FLUSH deadline is implied.
+    if trace_uart && id.starts_with("native-restart-") && matches!(source, TraceSource::Hotplug) {
+        command.args(["-msg", "timestamp=on"]);
+    }
     command.args(["-trace", &format!("events={events},file={trace}")]);
     Ok(())
 }
@@ -3338,6 +3344,12 @@ mod tests {
             ),
             ("native-multi-qemu64", TraceSource::Hotplug, None, None),
             (
+                "native-restart-2-commit-max",
+                TraceSource::Hotplug,
+                None,
+                None,
+            ),
+            (
                 "normal",
                 TraceSource::Fixture(Profile::Normal),
                 Some("1"),
@@ -3362,6 +3374,13 @@ mod tests {
                 let dir = output.to_string_lossy().replace(',', ",,");
                 let target =
                     format!("events={dir}/{id}.qemu.trace.events,file={dir}/{id}.qemu.trace.log");
+                if matches!(
+                    id,
+                    "native-restart-7-commit-qemu64" | "native-restart-8-commit-max"
+                ) {
+                    assert_eq!(args.next(), Some(std::ffi::OsStr::new("-msg")));
+                    assert_eq!(args.next(), Some(std::ffi::OsStr::new("timestamp=on")));
+                }
                 assert_eq!(args.next(), Some(std::ffi::OsStr::new("-trace")));
                 assert_eq!(args.next(), Some(std::ffi::OsStr::new(&target)));
                 fs::remove_file(path).unwrap();
