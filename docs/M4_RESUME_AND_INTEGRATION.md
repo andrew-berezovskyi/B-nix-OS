@@ -1,5 +1,7 @@
 # M4 resumption and native integration
 
+Review the [streaming barrier incident](checkpoints/2026-12-29.md#streaming-barrier-incident) before additional timing tests. Preserve the distinction between a late ring publication, a guest acknowledgment and durable media. Do not admit writable larger layouts until every operation fits the reopened inventory, including fragmented runs and formerly mirrored roots.
+
 See [slot retirement and split root](checkpoints/2026-12-29.md#slot-retirement-and-split-root). The next concurrency boundary is a grant issued before inbox reservation. Closing the queue and observing an empty inbox cannot alone authorize a whole-table inspection. Require inactive grants before scanning, then validate every root and service row before revocation. A separate task loan must never coexist with an exclusive reference to its enclosing table.
 
 Keep split directory extents distinct from a multi-page inode index. Portable child edits can preserve split root leaves but adding or removing an inode still needs an index space plan. The native single-page guard must stay closed until sector admission, both generations, staged writes, barriers and reopen checks cover the larger layout.

@@ -16,6 +16,192 @@ fn publish_child<const N: usize, const C: usize, const Q: usize>(
 }
 
 #[test]
+fn returned_slice_joins_the_least_charged_peer_tail_once_with_fresh_authority() {
+    let mut table = Owners::<6, 3, 3>::new().unwrap();
+    for (thread, queue) in [(1, 2), (2, 2), (3, 2), (4, 0), (5, 1)] {
+        table.register(id(thread), 7, queue).unwrap();
+    }
+    let run = table.dispatch(2).unwrap().unwrap();
+    let before = table.generation;
+    assert_eq!(table.requeue_after_slice(0, &run), Err(Error::NotOwner));
+    assert_eq!(table.generation, before);
+    assert_eq!(table.requeue_after_slice(2, &run), Ok(0));
+    assert_eq!(table.requeue_after_slice(2, &run), Err(Error::StaleGrant));
+    assert_eq!(table.generation, before + 1);
+    assert_eq!(table.runnable_load(0), 2);
+    assert_eq!(table.runnable_load(2), 2);
+    for (queue, expected) in [(0, 4), (0, 1), (1, 5), (2, 2), (2, 3)] {
+        let next = table.dispatch(queue).unwrap().unwrap();
+        assert_eq!(next.thread(), id(expected));
+        assert!(next.generation() > run.generation());
+        table.finish(queue, &next, Disposition::Retired).unwrap();
+    }
+    assert!(table.is_drained());
+}
+
+#[test]
+fn slice_return_preserves_an_exact_bsp_fifo_even_with_registered_parked_peers() {
+    for mask in [1, 0b1111] {
+        let mut observed = Owners::<3, 4, 3>::for_boot([None, Some(3), None, Some(0)]).unwrap();
+        let mut reference = Owners::<3, 1, 3>::new().unwrap();
+        for raw in 1..=3 {
+            observed.register(id(raw), mask, 0).unwrap();
+            reference.register(id(raw), 1, 0).unwrap();
+        }
+        for _ in 0..24 {
+            let grant = observed.dispatch(0).unwrap().unwrap();
+            let former = reference.dispatch(0).unwrap().unwrap();
+            assert_eq!(grant, former);
+            assert_eq!(observed.requeue_after_slice(0, &grant), Ok(0));
+            reference.finish(0, &former, Disposition::Ready).unwrap();
+            assert_eq!(observed.generation, reference.generation);
+        }
+        assert_eq!(observed.dispatch(1), Err(Error::CpuUnavailable));
+        assert_eq!(observed.dispatch(2), Err(Error::InvalidCpu));
+        observed.revoke_inactive(0).unwrap();
+        assert!(observed.is_drained());
+    }
+}
+
+#[test]
+fn slice_placement_respects_affinity_drain_and_preexisting_peer_charges() {
+    let mut table = Owners::<5, 4, 3>::new().unwrap();
+    // Lane 1 is idle but forbidden, lane 2 is draining. Lane 3 has one
+    // running owner and one reserved rollback, despite its empty FIFO.
+    for (thread, queue) in [(1, 0), (2, 0), (3, 0), (4, 3), (5, 3)] {
+        table.register(id(thread), 0b1101, queue).unwrap();
+    }
+    table.begin_drain(2).unwrap();
+    let busy = table.dispatch(3).unwrap().unwrap();
+    let rollback = table.begin_migration(id(5), 3, 0).unwrap();
+    let run = table.dispatch(0).unwrap().unwrap();
+    assert_eq!(table.runnable_load(3), 2);
+    assert_eq!(table.requeue_after_slice(0, &run), Ok(0));
+    assert_eq!(table.accept(0, &rollback), Err(Error::QueueFull));
+    table.finish(3, &busy, Disposition::Retired).unwrap();
+    for (queue, expected) in [(0, 2), (0, 3), (0, 1), (3, 5)] {
+        let next = table.dispatch(queue).unwrap().unwrap();
+        assert_eq!(next.thread(), id(expected));
+        table.finish(queue, &next, Disposition::Retired).unwrap();
+    }
+    assert!(table.is_drained());
+}
+
+#[test]
+fn failed_slice_return_preserves_the_run_and_unpublished_generation_budget() {
+    let mut table = Owners::<4, 2, 3>::new().unwrap();
+    table.register(id(1), 3, 0).unwrap();
+    table.register(id(2), 1, 0).unwrap();
+    let run = table.dispatch(0).unwrap().unwrap();
+    let grant = table
+        .reserve_child_after_return(0, &run, id(3), 2, 1)
+        .unwrap();
+    let stamp = table.generation;
+    assert_eq!(table.requeue_after_slice(0, &run), Err(Error::ActiveGrant));
+    assert_eq!(table.generation, stamp);
+    table.cancel_child(0, &run, grant).unwrap();
+    table.generation = u64::MAX;
+    assert_eq!(
+        table.requeue_after_slice(0, &run),
+        Err(Error::GenerationExhausted)
+    );
+    assert_eq!(table.generation, u64::MAX);
+    table.verify_running(0, &run).unwrap();
+    assert_eq!(table.runnable_load(0), 2);
+    assert_eq!(table.runnable_load(1), 0);
+    assert_eq!(table.is_empty(1), Ok(true));
+    table.finish(0, &run, Disposition::Retired).unwrap();
+    table.revoke_inactive(0).unwrap();
+    assert!(table.is_drained());
+}
+
+#[test]
+fn an_unrelated_slice_cannot_spend_an_admitted_remote_childs_last_two_stamps() {
+    let mut table = Owners::<6, 3, 4>::new().unwrap();
+    for thread in 1..=4 {
+        table.register(id(thread), 0b011, 0).unwrap();
+    }
+    table.register(id(5), 0b100, 2).unwrap();
+    let run = table.dispatch(0).unwrap().unwrap();
+    let parent = table.dispatch(2).unwrap().unwrap();
+    table.generation = u64::MAX - 2;
+    let child = table
+        .reserve_child_after_return(2, &parent, id(6), 0b010, 1)
+        .unwrap();
+    // Lane 1 has no visible work but owes one slot. Returning Run 1 there
+    // would improve balance, yet both remaining stamps belong to the pair.
+    assert_eq!(table.runnable_load(0), 4);
+    assert_eq!(table.runnable_load(1), 1);
+    let queues = table.ready.each_ref().map(|q| (q.head, q.len, q.slots));
+    assert_eq!(
+        table.requeue_after_slice(0, &run),
+        Err(Error::GenerationExhausted)
+    );
+    assert_eq!(table.generation, u64::MAX - 2);
+    assert_eq!(
+        table.ready.each_ref().map(|q| (q.head, q.len, q.slots)),
+        queues
+    );
+    table.verify_running(0, &run).unwrap();
+    table.verify_running(2, &parent).unwrap();
+    table.commit_child_after_return(2, &parent, child).unwrap();
+    assert_eq!(table.generation, u64::MAX);
+    for (thread, cpu, order) in [(5, 2, u64::MAX - 1), (6, 1, u64::MAX)] {
+        assert_eq!(
+            table.entry(table.find(id(thread)).unwrap()).state,
+            State::Ready { cpu, order }
+        );
+    }
+    table.finish(0, &run, Disposition::Retired).unwrap();
+}
+
+#[test]
+fn slice_placement_preserves_locality_at_one_and_breaks_peer_ties_by_queue_index() {
+    fn check<const C: usize>() {
+        for source in 0..C {
+            for gap in [1, 2] {
+                let mut table = Owners::<10, C, 3>::new().unwrap();
+                table.register(id(1), (1_u64 << C) - 1, source).unwrap();
+                for cpu in 0..C {
+                    table.register(id(2 + cpu as u64), 1 << cpu, cpu).unwrap();
+                }
+                if gap == 2 {
+                    table.register(id(10), 1 << source, source).unwrap();
+                }
+                let run = table.dispatch(source).unwrap().unwrap();
+                // Every peer owns one ready entry. Moving at gap one would
+                // merely reverse the imbalance, even for a lower-index peer.
+                let expected = if gap == 1 {
+                    source
+                } else {
+                    usize::from(source == 0)
+                };
+                let stamp = table.generation;
+                assert_eq!(table.requeue_after_slice(source, &run), Ok(expected));
+                assert_eq!(table.generation, stamp + 1);
+                assert_eq!(
+                    table.entry(table.find(id(1)).unwrap()).state,
+                    State::Ready {
+                        cpu: expected,
+                        order: stamp + 1
+                    }
+                );
+                let queue = &table.ready[expected];
+                assert_eq!(queue.slots[queue.index(0)], Some(id(2 + expected as u64)));
+                assert_eq!(queue.slots[queue.index(1)], Some(id(1)));
+            }
+        }
+    }
+    check::<2>();
+    check::<3>();
+    check::<4>();
+    check::<5>();
+    check::<6>();
+    check::<7>();
+    check::<8>();
+}
+
+#[test]
 fn one_cpu_dispatch_preserves_fifo_and_wake_rules() {
     let mut table = Owners::<4, 1, 4>::new().unwrap();
     for thread in 1..=4 {

@@ -1,8 +1,10 @@
 //! BSP-only capability for the supervised interactive shell's COM1 receive path.
 
-use super::{Error, Pid, Processes, Wake};
+use super::{
+    Error, Live, OWNER_QUEUES, Pid, Processes, RootIdentity, RootRegistry, RunnableOwner, Wake,
+};
 use crate::{
-    arch::serial,
+    arch::{mp::NativeCpuSlot, serial},
     process::{BAD_ADDRESS, ConsoleRead, READ_LIMIT},
 };
 
@@ -72,44 +74,48 @@ impl Console {
     pub(super) fn totals(&self) -> (u64, u64, u64) {
         (self.reads, self.bytes, self.idle_ticks)
     }
-}
 
-impl<const N: usize> Processes<'_, N> {
-    pub(super) fn poll_console(&mut self) {
-        if !self.console.waiting() || !serial::input_ready() {
-            return;
-        }
-        let (grant, read) = self.console.pending.as_ref().unwrap();
+    pub(super) fn ready_reader(&self) -> Option<Pid> {
+        let (grant, _) = self.pending.as_ref()?;
+        serial::input_ready().then_some(grant.thread())
+    }
+
+    /// The BSP supplies only the blocked reader. No descriptor table,
+    /// ready peer or unrelated address space is needed to deliver input.
+    pub(super) fn deliver<const N: usize>(
+        &mut self,
+        index: usize,
+        entry: &mut Live<'_>,
+        roots: &RootRegistry<RootIdentity, NativeCpuSlot, N>,
+        owners: &RunnableOwner<N, OWNER_QUEUES, N>,
+    ) {
+        let (grant, read) = self.pending.as_ref().expect("pending console reader");
         let grant = *grant;
         let pid = grant.thread();
-        assert!(self.console.may_read(pid));
+        assert!(self.may_read(pid));
+        assert_eq!(entry.id, pid);
         // Validate the original destination lifetime before reserving the
         // exact wake. The BSP scheduler still owns the live task and condition.
-        let index = self
-            .index(pid)
-            .expect("blocked console reader owns a live process");
-        self.verify_live_root(index);
-        self.live[index]
-            .as_ref()
-            .unwrap()
-            .task
-            .verify_deferred_root(read.root)
+        let task = &mut entry.task;
+        roots
+            .verify(index, Processes::<N>::root_reservation(task))
+            .expect("registered native root lifetime");
+        task.verify_deferred_root(read.root)
             .expect("exact pending console destination root lifetime");
         // Reserve runnable capacity before consuming UART data, then release
         // the owner lock while validating/copying the actual destination.
-        let claim = self
-            .owners
+        let claim = owners
             .reserve_condition(&grant)
             .expect("exact pending console wake reservation");
-        let (grant, read) = self.console.pending.take().unwrap();
-        let space = &mut self.live[index].as_mut().unwrap().task.space;
+        let (grant, read) = self.pending.take().unwrap();
+        let space = &mut task.space;
         let result = match space.validate_user_write(read.address, read.len) {
             Ok(()) => {
                 let mut bytes = [0; READ_LIMIT];
                 let count = serial::read_available(&mut bytes[..read.len]);
                 if count == 0 {
-                    self.console.pending = Some((grant, read));
-                    self.owners
+                    self.pending = Some((grant, read));
+                    owners
                         .cancel_wake(claim)
                         .expect("restore exact blocked console reader");
                     return;
@@ -119,15 +125,18 @@ impl<const N: usize> Processes<'_, N> {
                 space
                     .copy_to_user(read.address, &bytes[..count])
                     .expect("validated console destination");
-                self.console.reads += 1;
-                self.console.bytes += count as u64;
+                self.reads += 1;
+                self.bytes += count as u64;
                 count as i64
             }
             Err(Error::InvalidAddress | Error::NotMapped | Error::AccessDenied) => BAD_ADDRESS,
             Err(error) => panic!("console receive destination: {error:?}"),
         };
-        self.set_parked_result(pid, result);
-        self.owners
+        roots
+            .verify(index, Processes::<N>::root_reservation(task))
+            .expect("registered native root lifetime");
+        task.set_syscall_result(result);
+        owners
             .commit_condition(claim)
             .expect("publish exact reserved console wake");
     }

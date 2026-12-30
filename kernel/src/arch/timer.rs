@@ -80,8 +80,8 @@ impl PreemptionTimer {
         scheduled_ticks()
     }
 
-    /// Sleep while the ready queue is empty. The caller owns scheduling state
-    /// and checks that queue with interrupts masked before invoking this.
+    /// Sleep until the next scheduling tick. The BSP caller has checked
+    /// readiness or admission with interrupts masked and holds no queue lock.
     pub(crate) fn idle_until_tick(&self) -> u64 {
         self.require_owner();
         let before = self.ticks();

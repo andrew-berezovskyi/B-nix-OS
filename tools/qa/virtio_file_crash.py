@@ -18,6 +18,7 @@ import sys
 import zlib
 from pathlib import Path
 
+from flush_receipt import completion_end
 from virtio_root_crash import CHECKPOINT_LBA, SECTOR, SIZE, TEARDOWN, crc32c, image, launch, require
 
 OPERATIONS = (78, 79, 80, 81, 82, None, CHECKPOINT_LBA, None)
@@ -286,18 +287,8 @@ def check_flush_completion(serial, failure, flushes, *, cut_on_flush=True):
     previous_end = 0
     for index, (position, row) in enumerate(records):
         require(position < lines.index(failure), "FLUSH receipt follows the error")
-        expected = ("status=Some(1) result=RequestError" if cut_on_flush and index == len(records) - 1
-                    else "status=Some(0) result=Complete")
-        match = re.fullmatch(
-            r"BNIX_VIRTIO_FLUSH_TIMING begin_tsc=(\d+) end_tsc=Some\((\d+)\) polls=(\d+) "
-            r"used_start=(\d+) used_last=Some\((\d+)\) " + re.escape(expected) +
-            r" deadline_tsc=Some\((\d+)\) timeout=None deadline_resampled=[01]", row)
-        require(match is not None, "FLUSH lacks the expected completion status")
-        start, end, polls, used, last, deadline = map(int, match.groups())
-        require(previous_end <= start <= end < 1 << 64 and start < deadline < 1 << 64
-                and 0 < polls <= 1 << 24 and used < 65536 and last == (used + 1) % 65536,
-                "invalid FLUSH clock or completion cursor")
-        previous_end = end
+        terminal = cut_on_flush and index == len(records) - 1
+        previous_end = completion_end(row, failed=terminal, previous_end=previous_end)
 
 
 def check_cut(result, boundary, ordinal, profile="replacement"):

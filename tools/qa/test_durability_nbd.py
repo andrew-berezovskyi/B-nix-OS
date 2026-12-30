@@ -325,9 +325,13 @@ class DurabilityTest(unittest.TestCase):
         import io
         self.assertIsNone(timeout_marker(TIMEOUT_MARKER))
         self.assertEqual(timeout_marker(TIMEOUT_MARKER + b"\r\n"), TIMEOUT_MARKER)
+        last = TIMEOUT_MARKER.replace(b"polls=20", b"polls=16777216")
+        self.assertEqual(timeout_marker(last + b"\n"), last)
         with self.assertRaises(ValueError):
             await_timeout(io.BytesIO(), watchdog_ns=0)
         for bad in [TIMEOUT_MARKER.replace(b"Some(65535)", b"Some(0)"),
+                    TIMEOUT_MARKER.replace(b"polls=20", b"polls=4294967296"),
+                    TIMEOUT_MARKER.replace(b"polls=20", b"polls=16777217"),
                     TIMEOUT_MARKER.replace(b"Some(25001001)", b"Some(25000999)"),
                     TIMEOUT_MARKER.replace(b"status=None", b"status=Some(1)"),
                     TIMEOUT_MARKER.replace(b"resampled=1", b"resampled=0"),
@@ -472,6 +476,9 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
         final = raw.replace(b"phase=root completed_writes=5 completed_flushes=0 attempted_flushes=1",
                             b"phase=checkpoint completed_writes=6 completed_flushes=1 attempted_flushes=2")
         check_failure(final, expect_final_flush_error=True)
+        late = final.replace(b"end_tsc=Some(2)", b"end_tsc=Some(4)")
+        check_failure(late, expect_final_flush_error=True)
+        check_failure(late.replace(b"resampled=0", b"resampled=1"), expect_final_flush_error=True)
         for changed in (raw, final.replace(b"Request(Io)", b"Timeout"),
                         final.replace(b"completed_flushes=1", b"completed_flushes=0"),
                         final.replace(RELEASE + b"1", RELEASE + b"0"), final + b"BNIX_BOOT_OK\n"):
@@ -534,6 +541,13 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
                 check_failure(invalid, expect_timeout=mode)
         for old, changed in [
             (b"result=RequestError", b"result=Timeout"),
+            (b"deadline_resampled=0", b"deadline_resampled=1"),
+            (b"timeout=None", b"timeout=Some(Deadline)"),
+            (b"polls=1 ", b"polls=0 "),
+            (b"polls=1 ", b"polls=16777217 "),
+            (b"used_start=65535", b"used_start=131071"),
+            (b"end_tsc=Some(2)", b"end_tsc=Some(0)"),
+            (b"deadline_resampled=0", b"deadline_resampled=0 result=Timeout"),
             (b"used_last=Some(0)", b"used_last=Some(65535)"),
             (b"error=Request(Io)", b"error=Timeout"),
             (RELEASE + b"1", RELEASE + b"0"),
