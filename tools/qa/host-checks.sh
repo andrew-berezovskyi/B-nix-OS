@@ -129,6 +129,7 @@ cp kernel/src/process/native_scheduler/processes/root_registry.rs "$scheduler_di
 cp tools/qa/completion-roundtrip.rs "$scheduler_dir/completion_roundtrip.rs"
 printf '%s\n' 'mod arch { pub(crate) mod irq_lock; }' 'mod process { pub(crate) mod scheduler; pub(crate) mod wait_queue; }' 'mod runnable_owner;' 'mod completion_inbox;' 'mod root_ledger;' 'mod root_registry;' 'mod completion_roundtrip;' > "$scheduler_dir/harness.rs"
 printf '%s\n' 'mod service_slots;' 'mod direct_map;' 'mod shutdown;' >> "$scheduler_dir/harness.rs"
+printf '#[path = "%s/kernel/src/memory/paging/space/activity.rs"] mod root_activity;\n' "$PWD" >> "$scheduler_dir/harness.rs"
 rustc --edition 2024 --test -D warnings "$scheduler_dir/harness.rs" -o "$scheduler_dir/tests"
 "$scheduler_dir/tests"
 clippy-driver --edition 2024 --test -D warnings "$scheduler_dir/harness.rs" -o "$scheduler_dir/linted-tests"
