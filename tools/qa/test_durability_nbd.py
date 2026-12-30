@@ -46,7 +46,7 @@ def exchange(channel, command, offset=0, size=0, data=b""):
     return error
 
 
-def connect(path):
+def connect(path, expected_size=len(ORIGINAL)):
     channel = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     channel.settimeout(3)
     try:
@@ -56,7 +56,7 @@ def connect(path):
         _, option, reply, length = struct.unpack(">QIII", receive(channel, 20))
         assert (option, reply, length) == (7, 3, 12)
         kind, size, flags = struct.unpack(">HQH", receive(channel, length))
-        assert kind == 0 and size == len(ORIGINAL) and flags & 4
+        assert kind == 0 and size == expected_size and flags & 4
         assert struct.unpack(">QIII", receive(channel, 20))[1:] == (7, 1, 0)
         return channel
     except BaseException:
@@ -99,7 +99,7 @@ class DurabilityTest(unittest.TestCase):
             self.assertEqual(events.count("fsync_end"), 3)
 
     @contextmanager
-    def fixture(self, root, name, initial, *arguments):
+    def fixture(self, root, name, initial, *arguments, expected_error=None):
         folder = root / name
         channel_path = folder / "export.sock"
         with subprocess.Popen(
@@ -114,7 +114,11 @@ class DurabilityTest(unittest.TestCase):
                 self.assertTrue(channel_path.exists(), "fixture failed to bind its private socket")
                 yield folder, channel_path
                 _, stderr = process.communicate(timeout=5)
-                self.assertEqual(process.returncode, 0, stderr)
+                if expected_error is None:
+                    self.assertEqual(process.returncode, 0, stderr)
+                else:
+                    self.assertEqual(process.returncode, 1, stderr)
+                    self.assertIn(expected_error, stderr)
             finally:
                 if process.poll() is None:
                     process.kill()
@@ -197,6 +201,123 @@ class DurabilityTest(unittest.TestCase):
                     expected = ORIGINAL if boundary == "before" else bytes(1024) + ROOT + bytes(512)
                     self.assertEqual((folder / "durable.raw").read_bytes(), expected)
             self.assertEqual(original.read_bytes(), ORIGINAL)
+
+    # Model the ordinary request order with distinct, synthetic sector bytes.
+    # The guest suite independently checks the complete tag 0x3a image.
+    def publish_native(self, channel, durable, initial):
+        expected = bytearray(initial)
+        slot = 64 * SECTOR
+        for lba in range(78, 83):
+            data = bytes([lba]) * SECTOR
+            self.assertEqual(exchange(channel, 1, lba * SECTOR, SECTOR, data), 0)
+            expected[lba * SECTOR:(lba + 1) * SECTOR] = data
+        self.assertEqual(exchange(channel, 3), 0)
+        self.assertEqual(durable.read_bytes(), expected)
+        for lba in (82, 81, 73, 80, 64, 65):
+            self.assertEqual(exchange(channel, 0, lba * SECTOR, SECTOR),
+                             expected[lba * SECTOR:(lba + 1) * SECTOR])
+        self.assertEqual(exchange(channel, 1, slot, SECTOR, CHECKPOINT), 0)
+        self.assertEqual(durable.read_bytes(), expected)
+        self.assertEqual(exchange(channel, 3), 0)
+        expected[slot:slot + SECTOR] = CHECKPOINT
+        self.assertEqual(durable.read_bytes(), expected)
+        return expected
+
+    def test_precommit_read_still_fails_before_the_slot_write(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            initial = bytes(84 * SECTOR)
+            original = root / "base.raw"
+            original.write_bytes(initial)
+            with self.fixture(root, "early", original, "--fail-precommit-read") as (folder, path):
+                with connect(path, len(initial)) as channel:
+                    for lba in range(78, 83):
+                        self.assertEqual(exchange(channel, 1, lba * SECTOR, SECTOR, ROOT), 0)
+                    self.assertEqual(exchange(channel, 3), 0)
+                    self.assertEqual(exchange(channel, 0, 64 * SECTOR, SECTOR), errno.EIO)
+                    exchange(channel, 2)
+            trace = [json.loads(line) for line in (folder / "trace.jsonl").read_text().splitlines()]
+            self.assertEqual(trace[-2], dict(event="precommit_eio", offset=64 * SECTOR, length=SECTOR))
+            self.assertEqual(trace[-1]["mutations"], 6)
+            self.assertEqual((folder / "durable.raw").read_bytes(), bytes(78 * SECTOR) + ROOT * 5 + bytes(SECTOR))
+
+    def test_postcommit_read_error_follows_both_successful_barriers(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            original = root / "base.raw"
+            initial = bytes([0x39]) * (84 * SECTOR)
+            original.write_bytes(initial)
+            with self.fixture(root, "read-error", original, "--timing", "--fail-postcommit-read") as (folder, path):
+                durable = folder / "durable.raw"
+                with connect(path, len(initial)) as channel:
+                    expected = self.publish_native(channel, durable, initial)
+                    self.assertEqual(exchange(channel, 0, 64 * SECTOR, SECTOR), errno.EIO)
+                    self.assertEqual(exchange(channel, 3), errno.EIO)
+                    self.assertEqual(exchange(channel, 3), errno.EIO)
+                    exchange(channel, 2)
+            trace = [json.loads(line) for line in (folder / "trace.jsonl").read_text().splitlines()]
+            self.assertEqual([e["ordinal"] for e in trace if e["event"] == "reply"], list(range(1, 9)))
+            self.assertEqual([e["ordinal"] for e in trace if e.get("durable")], [6, 8])
+            self.assertEqual(trace[-5:], [
+                dict(event="reply", ordinal=8, operation="flush"),
+                dict(event="postcommit_eio", offset=64 * SECTOR, length=SECTOR),
+                dict(event="drain_refused", errno=errno.EIO),
+                dict(event="drain_refused", errno=errno.EIO),
+                dict(event="end", result="disconnect", mutations=8),
+            ])
+            timing = [json.loads(line) for line in (folder / "timing.jsonl").read_text().splitlines()]
+            self.assertEqual([e["ordinal"] for e in timing if e["event"] == "fsync_end"], [6, 8])
+            self.assertEqual([e["event"] for e in timing if e.get("ordinal") == 8][-3:],
+                             ["fsync_end", "reply_start", "reply_end"])
+            self.assertEqual(durable.read_bytes(), expected)
+            with self.fixture(root, "reopen", durable, "--observe-only") as (_, path):
+                with connect(path, len(initial)) as channel:
+                    self.assertEqual(exchange(channel, 0, 0, len(initial)), expected)
+                    exchange(channel, 2)
+            self.assertEqual(original.read_bytes(), initial)
+
+    def test_postcommit_fault_rejects_wrong_prefix_or_missing_slot_read(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            initial = bytes(84 * SECTOR)
+            original = root / "base.raw"
+            original.write_bytes(initial)
+            for label, args, message in [
+                ("early", (3,), "unexpected mutation"),
+                ("wrong-slot", (1, 65 * SECTOR, SECTOR, ROOT), "unexpected mutation"),
+                ("wrong-width", (1, 78 * SECTOR, 2 * SECTOR, ROOT * 2), "unexpected mutation"),
+                ("short-read", (0, 64 * SECTOR, SECTOR - 1), "unexpected checkpoint read size"),
+                ("overlap", (0, 63 * SECTOR, 2 * SECTOR), "unexpected overlapping"),
+                ("ninth", (3,), "unexpected mutation"),
+                ("missing", (2,), "missing post-barrier"),
+                ("retry", (0, 64 * SECTOR, SECTOR), "after terminal postcommit"),
+                ("late-write", (1, 64 * SECTOR, SECTOR, ROOT), "after terminal postcommit"),
+            ]:
+                with self.subTest(label=label), self.fixture(
+                        root, label, original, "--fail-postcommit-read", expected_error=message) as (folder, path):
+                    durable = folder / "durable.raw"
+                    expected = initial
+                    with connect(path, len(initial)) as channel:
+                        if label not in ("early", "wrong-slot", "wrong-width"):
+                            expected = self.publish_native(channel, durable, initial)
+                        if label in ("retry", "late-write"):
+                            self.assertEqual(exchange(channel, 0, 64 * SECTOR, SECTOR), errno.EIO)
+                        if label == "missing":
+                            exchange(channel, *args)
+                        else:
+                            with self.assertRaises(EOFError):
+                                exchange(channel, *args)
+                    self.assertEqual(durable.read_bytes(), expected)
+
+    def test_postcommit_mode_is_exclusive_and_requires_writable_export(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            for option in ("--fail-precommit-read", "--fail-final-flush-after-durable", "--observe-only", "--readonly"):
+                result = subprocess.run([sys.executable, str(SERVER), "--initial", str(root / "absent"),
+                                         "--run-dir", str(root / "unused"), "--fail-postcommit-read", option],
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse((root / "unused").exists())
 
     def test_durable_final_flush_error_keeps_new_image_without_success_ack(self):
         with tempfile.TemporaryDirectory() as name:
