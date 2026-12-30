@@ -256,6 +256,7 @@ struct Bus {
     completion_delay: u8,
     trace: std::vec::Vec<Access>,
     flush_tick: Option<u64>,
+    flush_deadlines: std::vec::Vec<Option<u64>>,
     deadline_remaining: Option<u8>,
     flush_reports: std::vec::Vec<crate::read::FlushWaitTrace>,
 }
@@ -282,6 +283,7 @@ impl Bus {
             completion_delay: 1,
             trace: std::vec::Vec::new(),
             flush_tick: None,
+            flush_deadlines: std::vec::Vec::new(),
             deadline_remaining: None,
             flush_reports: std::vec::Vec::new(),
         }
@@ -658,10 +660,13 @@ const READ_BUFFERS: [u64; 3] = [0x1_0000_3100, 0x1_0000_3500, 0x1_0000_4500];
 
 impl RequestBus for Bus {
     fn flush_deadline(&mut self) -> Result<Option<u64>, ()> {
-        Ok(self.deadline_remaining.map(u64::from))
+        let deadline = self.deadline_remaining.map(u64::from);
+        self.flush_deadlines.push(deadline);
+        Ok(deadline)
     }
 
-    fn flush_deadline_expired(&mut self, _: u64) -> Result<bool, ()> {
+    fn flush_deadline_expired(&mut self, deadline: u64) -> Result<bool, ()> {
+        assert_eq!(self.flush_deadlines.last(), Some(&Some(deadline)));
         let remaining = self.deadline_remaining.as_mut().ok_or(())?;
         *remaining = remaining.checked_sub(1).ok_or(())?;
         Ok(*remaining == 0)
@@ -2177,4 +2182,222 @@ fn pci_writer_stages_only_the_explicit_writes_and_barriers() {
             Write16(0x40c, 0),
         ],
     );
+}
+
+fn assert_writer_requires_reset(writer: &mut Writer<'_, Bus>) {
+    let mut output = [0xc3; 4096];
+    assert!(matches!(
+        writer.begin_flush(),
+        Err(ReadError::ResetRequired)
+    ));
+    assert_eq!(writer.flush(), Err(ReadError::ResetRequired));
+    assert_eq!(
+        writer.read(0..1, &mut output),
+        Err(ReadError::ResetRequired)
+    );
+    assert_eq!(output, [0xc3; 4096]);
+    assert_eq!(
+        writer.write_volatile(1..2, &[0x5a; 4096]),
+        Err(ReadError::ResetRequired)
+    );
+    assert_eq!(
+        writer.write_and_flush(1..2, &[0x5a; 4096]),
+        Err(ReadError::ResetRequired)
+    );
+}
+
+#[test]
+fn writer_polls_one_published_flush_before_reusing_the_ring() {
+    use crate::read::{FlushWaitResult, FlushWaitTrace};
+    use Access::*;
+
+    let attempts = 3.try_into().unwrap();
+    let mut bus = Bus::new(0);
+    bus.offered_low = 0x246;
+    bus.completion_delay = 2;
+    bus.flush_tick = Some(100);
+    let mut adapter =
+        BlockConfiguration::discover(&block_fixture(24), BARS, bus, attempts).unwrap();
+    let mut writer = Writer::start(&mut adapter, reader_layout(), attempts, attempts).unwrap();
+    let pending = writer.begin_flush().unwrap();
+    let pending = pending.poll().continue_value().expect("first poll empty");
+    let pending = pending.poll().continue_value().expect("second poll empty");
+    assert_eq!(pending.poll().break_value(), Some(Ok(())));
+    assert_eq!(writer.write_volatile(1..2, &[0x5a; 4096]), Ok(4096));
+
+    let bus = adapter.bus_mut();
+    let start = bus
+        .trace
+        .iter()
+        .position(|a| *a == PublishFlush(0, 1))
+        .unwrap();
+    assert_eq!(
+        &bus.trace[start..],
+        [
+            PublishFlush(0, 1),
+            Write16(0x40c, 0),
+            Read8(0x114),
+            UsedIndex(0),
+            Read8(0x114),
+            UsedIndex(0),
+            Read8(0x114),
+            UsedIndex(1),
+            UsedElement(0),
+            RequestStatus,
+            Read8(0x114),
+            Read8(0x114),
+            UsedIndex(1),
+            PublishWrite(1, 2),
+            Write16(0x40c, 0),
+            Read8(0x114),
+            UsedIndex(2),
+            UsedElement(1),
+            RequestStatus,
+            Read8(0x114),
+        ]
+    );
+    assert_eq!(
+        bus.flush_reports,
+        [FlushWaitTrace {
+            begin: 100,
+            end: Some(125),
+            deadline: None,
+            deadline_resampled: false,
+            polls: 3,
+            used_start: 0,
+            used_last: Some(1),
+            status: Some(0),
+            result: FlushWaitResult::Complete,
+            timeout: None,
+        }]
+    );
+}
+
+#[test]
+fn writer_wait_after_poll_keeps_the_original_deadline_and_one_terminal_report() {
+    use crate::read::{FlushTimeoutCause, FlushWaitResult, FlushWaitTrace};
+    use bnix_virtio_block::Error as BlockError;
+
+    let attempts = 1.try_into().unwrap();
+    for (behavior, verdict, result, status) in [
+        (
+            RequestBehavior::Good,
+            Ok(()),
+            FlushWaitResult::Complete,
+            Some(0),
+        ),
+        (
+            RequestBehavior::Io,
+            Err(ReadError::Request(BlockError::Io)),
+            FlushWaitResult::RequestError,
+            Some(1),
+        ),
+        (
+            RequestBehavior::Timeout,
+            Err(ReadError::Timeout),
+            FlushWaitResult::Timeout,
+            None,
+        ),
+    ] {
+        let mut bus = Bus::new(0);
+        bus.offered_low = 0x246;
+        bus.behavior = behavior;
+        bus.completion_delay = 2;
+        bus.deadline_remaining = Some(2);
+        bus.flush_tick = Some(100);
+        let mut adapter =
+            BlockConfiguration::discover(&block_fixture(24), BARS, bus, attempts).unwrap();
+        let mut writer = Writer::start(&mut adapter, reader_layout(), attempts, attempts).unwrap();
+        let pending = writer.begin_flush().unwrap();
+        let pending = pending.poll().continue_value().expect("first poll empty");
+        assert_eq!(pending.wait(), verdict);
+        if verdict.is_err() {
+            assert_writer_requires_reset(&mut writer);
+        }
+        let bus = adapter.bus_mut();
+        assert_eq!(bus.flush_deadlines, [Some(2)]);
+        assert_eq!(bus.deadline_remaining, Some(0));
+        assert_eq!(
+            bus.flush_reports,
+            [FlushWaitTrace {
+                begin: 100,
+                end: Some(125),
+                deadline: Some(2),
+                deadline_resampled: true,
+                polls: 2,
+                used_start: 0,
+                used_last: Some(u16::from(status.is_some())),
+                status,
+                result,
+                timeout: status.is_none().then_some(FlushTimeoutCause::Deadline),
+            }]
+        );
+    }
+}
+
+#[test]
+fn abandoned_writer_flush_freezes_every_io_path_from_publication_onward() {
+    use Access::*;
+
+    // Model a caller that can discard any token without invoking drop glue.
+    fn forget_token<T>(token: T) {
+        core::mem::forget(token);
+    }
+
+    let attempts = 2.try_into().unwrap();
+    for (poll_once, forget) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut bus = Bus::new(0);
+        bus.offered_low = 0x246;
+        bus.flush_tick = Some(100);
+        let mut adapter =
+            BlockConfiguration::discover(&block_fixture(24), BARS, bus, attempts).unwrap();
+        let mut writer = Writer::start(&mut adapter, reader_layout(), attempts, attempts).unwrap();
+        {
+            let pending = writer.begin_flush().unwrap();
+            let pending = if poll_once {
+                pending.poll().continue_value().expect("first poll empty")
+            } else {
+                pending
+            };
+            if forget {
+                forget_token(pending);
+            }
+        }
+        assert_writer_requires_reset(&mut writer);
+        let bus = adapter.bus_mut();
+        assert!(bus.flush_reports.is_empty());
+        let start = bus
+            .trace
+            .iter()
+            .position(|a| *a == PublishFlush(0, 1))
+            .unwrap();
+        let expected = [
+            PublishFlush(0, 1),
+            Write16(0x40c, 0),
+            Read8(0x114),
+            UsedIndex(0),
+        ];
+        let count = if poll_once { 4 } else { 2 };
+        assert_eq!(&bus.trace[start..], &expected[..count]);
+    }
+}
+
+#[test]
+fn writer_poll_limit_is_shared_with_wait_without_a_trace_clock() {
+    let attempts = 2.try_into().unwrap();
+    let mut bus = Bus::new(0);
+    bus.offered_low = 0x246;
+    // A restarted budget would incorrectly acknowledge the third observation.
+    bus.completion_delay = 2;
+    let mut adapter =
+        BlockConfiguration::discover(&block_fixture(24), BARS, bus, attempts).unwrap();
+    let mut writer = Writer::start(&mut adapter, reader_layout(), attempts, attempts).unwrap();
+    let pending = writer.begin_flush().unwrap();
+    let pending = pending.poll().continue_value().expect("first poll empty");
+    assert_eq!(pending.wait(), Err(ReadError::Timeout));
+    assert_writer_requires_reset(&mut writer);
+    let bus = adapter.bus_mut();
+    assert!(bus.issued);
+    assert_eq!(bus.completion_delay, 0);
+    assert_eq!(bus.used, 0);
 }
