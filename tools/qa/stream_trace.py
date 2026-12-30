@@ -58,6 +58,10 @@ NATIVE_DIGESTS = (
     "4b6f498b823752e06fbdcf805d05679cfb73d17a218f672051ad613723739e4f",
 )
 
+# Generation 13 with the four write-hello sectors (66..69) staged.
+# Both checkpoint slots retain generation 13/12 (CI run 52787653973).
+STAGED_SECOND = "fad78689eef2d1fcba150991a8f0d67ec957a05ff70312de305ece24cf288eac"
+
 # Generation 18 plus exactly the three unlink stage sectors (88..90)
 # from generation 19, before publishing sector 64. Neither slot was changed.
 STAGED_SEVENTH = "1d6df29f7865fa85f2e98d5f445f599e0cb88ed4a2147b793ebe551483d0f76c"
@@ -523,13 +527,15 @@ def media(file, fixture="streaming", step=None):
         if fixture == "native-restart":
             if step not in range(1, 9):
                 raise ValueError("native-restart needs a single --step 1..8")
-            if digest == STAGED_SEVENTH and step == 7:
+            if digest == STAGED_SECOND and step == 2:
+                result["restart_bytes"] = "step-2-staged-with-generation-13-slots"
+            elif digest == STAGED_SEVENTH and step == 7:
                 result["restart_bytes"] = "step-7-staged-with-generation-18-slots"
             elif generation_id == 11 + step:
                 result["restart_bytes"] = "exact-prior"
             elif generation_id == 12 + step:
                 result["restart_bytes"] = "exact-published"
-            elif generation_id is not None or digest == STAGED_SEVENTH:
+            elif generation_id is not None or digest in (STAGED_SECOND, STAGED_SEVENTH):
                 raise ValueError(f"media SHA-256 {digest} disagrees with restart step {step}")
             else:
                 result["restart_bytes"] = "unknown"

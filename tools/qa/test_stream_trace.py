@@ -354,6 +354,37 @@ class NativeRestart(unittest.TestCase):
             trace = evidence.trace_requests(io.BytesIO(text.encode()), "reopen", boot, "native-restart", 7)
             self.assertEqual(trace["shape"], "inconsistent")
 
+    def test_staged_second_is_step_specific_and_keeps_the_guest_deadline(self):
+        image = bytearray(evidence.UNLINK_SIZE)
+        for slot, generation, root in ((64, 13, 17), (65, 12, 8)):
+            base = slot * 512
+            image[base:base + 8] = b"BNIXROOT"
+            image[base + 24:base + 32] = generation.to_bytes(8, "little")
+            image[base + 32:base + 40] = root.to_bytes(8, "little")
+            image[base + 40:base + 56] = bytes.fromhex("03003ab4696e00408000000000000001")
+        image[66 * 512:66 * 512 + 5] = b"HELLO"
+        with patch.object(evidence, "STAGED_SECOND", hashlib.sha256(image).hexdigest()):
+            for step in (1, 3, 4, 5, 6, 7, 8):
+                with self.subTest(step=step), self.assertRaisesRegex(ValueError, "disagrees"):
+                    evidence.media(io.BytesIO(image), "native-restart", step)
+            with tempfile.TemporaryDirectory() as folder:
+                serial = Path(folder) / "serial"
+                raw = Path(folder) / "disk"
+                serial.write_text(CLOCK.replace("144", "137") + self.ERROR.replace("writes=3", "writes=4"))
+                raw.write_bytes(image)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(evidence.main(["--fixture", "native-restart", "--step", "2",
+                                                    "--serial", str(serial), "--raw", str(raw)]), 0)
+                report = json.loads(out.getvalue())
+                self.assertTrue(report["diagnostic_only"])
+                self.assertEqual(report["guest"]["classification"], "guest-barrier-deadline")
+                self.assertEqual(report["media"]["slot_generation_root_fields"], [[13, 17], [12, 8]])
+                self.assertIsNone(report["media"]["whole_fixture_generation"])
+                self.assertEqual(report["media"]["restart_bytes"], "step-2-staged-with-generation-13-slots")
+            image[-1] ^= 1
+            self.assertEqual(evidence.media(io.BytesIO(image), "native-restart", 2)["restart_bytes"], "unknown")
+
     def test_stage_is_not_a_whole_published_generation(self):
         image = bytearray(evidence.UNLINK_SIZE)
         for slot in (64, 65):
