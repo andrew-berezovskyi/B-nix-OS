@@ -24,6 +24,10 @@ Use `--raw` only with an explicitly identified regular fixture. The job does not
 
 The offline report's `post_timeout` field compares a single adjacent guest sample to the fixed terminal verdict. Missing older samples remain absent. Reject duplicate, out-of-order or malformed samples and impossible counter jumps. An advance by one, including 65535 to zero, only describes the later observation. The QEMU queue trace is not a guest index readback.
 
+## Binding a pre-scanned volume
+
+Run `cargo test --locked -p bnix-rootfs mounted_admission_binds` with and without `--features alloc`. A fresh open by volume alone accepts either valid slot layout. When the kernel already validated both trees, `mount_snapshot` must additionally match the selected slot, full selected checkpoint and full retained checkpoint before rescanning. The swapped-slot, new peer and new selected generation cases must stop after recovery without touching the output root. The ordinary read-only device must still be held exclusively. This check cannot authenticate media or replace the second recovery after inventory.
+
 ## Combined read-only volume
 
 Run `cargo xtask test --suite storage-combined-service` on Linux with pinned dependencies. The runner creates new regular files and checks their complete SHA-256 before and after each guest. Never pass a host device. The private shell uses the ordinary scheduler and descriptor path with an explicit Q35 read-only profile. For both qemu64 and max require:

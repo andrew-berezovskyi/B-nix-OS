@@ -118,6 +118,7 @@ pub(super) fn mount<'device, 'root, D: BlockDevice>(
         mounted_root,
         inventory,
         contract::VOLUME,
+        state,
         limits.scan,
     )?;
     let mounted = crate::memory::heap::usage();

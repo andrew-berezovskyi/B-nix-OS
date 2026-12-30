@@ -656,6 +656,7 @@ fn prepare_native_mount<'device, 'root, D: BlockDevice>(
     root: &'root mut [u8],
     inventory: &mut Inventory,
     identity: [u8; 16],
+    state: Snapshot,
     budget: u32,
 ) -> Result<Vec<MountedVolume<'device, 'root, D, 8, 8>>, &'static str> {
     mount_reserved(
@@ -664,6 +665,7 @@ fn prepare_native_mount<'device, 'root, D: BlockDevice>(
         root,
         inventory,
         identity,
+        state,
         budget,
     )
 }
@@ -677,13 +679,18 @@ fn mount_reserved<'device, 'root, D: BlockDevice>(
     root: &'root mut [u8],
     inventory: &mut Inventory,
     identity: [u8; 16],
+    state: Snapshot,
     budget: u32,
 ) -> Result<Vec<MountedVolume<'device, 'root, D, 8, 8>>, &'static str> {
     if !owner.is_empty() || owner.capacity() == 0 {
         return Err("native-volume-allocation");
     }
-    let mounted = MountedVolume::mount(device, identity, root, inventory.scratch(), budget)
-        .map_err(|_| "native-volume-inventory")?;
+    let mounted =
+        MountedVolume::mount_snapshot(device, identity, state, root, inventory.scratch(), budget)
+            .map_err(|error| match error {
+            bnix_rootfs::mounted::MountError::SnapshotChanged => "native-volume-snapshot",
+            _ => "native-volume-inventory",
+        })?;
     owner.push(mounted);
     Ok(owner)
 }
@@ -723,6 +730,7 @@ fn mount_native<T, D: BlockDevice>(
         &mut root,
         &mut inventory,
         scope.guid(3),
+        state,
         scope.budget(),
     )?;
     let mounted = &mut mount_owner[0];
@@ -819,6 +827,7 @@ fn mount_inventory<T, D: BlockDevice>(
         &mut root,
         &mut inventory,
         identity,
+        state,
         INVENTORY_BUDGET,
     )?;
     let mounted = &mut owner[0];

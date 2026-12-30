@@ -519,6 +519,79 @@ fn mount_fixture<'device, 'root>(
 }
 
 #[test]
+fn mounted_admission_binds_the_scanned_pair_and_physical_slot() {
+    use crate::{
+        inventory,
+        mounted::{MountError, MountedVolume},
+        publication_guard::Snapshot,
+        recover,
+    };
+    for change in 0..=3 {
+        let mut disk = clean_inventory_disk();
+        let observed = recover(&mut disk, &mut [0; LBS]).unwrap();
+        let expected = Snapshot {
+            slot: observed.slot,
+            current: observed.checkpoint,
+            previous: observed.other.unwrap(),
+        };
+        // Each replacement is independently valid. A fresh open by volume
+        // alone cannot tell it apart from the pair scanned by the caller.
+        let geometry = disk.geometry();
+        match change {
+            0 => (),
+            1 => disk.data.swap(0, 1),
+            2 => Checkpoint {
+                generation: id(8),
+                ..expected.previous
+            }
+            .encode(geometry, &mut disk.data[0])
+            .unwrap(),
+            3 => Checkpoint {
+                generation: id(13),
+                ..expected.current
+            }
+            .encode(geometry, &mut disk.data[1])
+            .unwrap(),
+            _ => unreachable!(),
+        }
+        assert!(mount_fixture(&mut disk, &mut [0; LBS]).is_ok());
+        let original = disk.data;
+        disk.reads.clear();
+        let mut root = [0x55; LBS];
+        let attempt = MountedVolume::<_, 2, 1>::mount_snapshot(
+            &mut disk,
+            VOLUME,
+            expected,
+            &mut root,
+            inventory::Scratch {
+                nodes: &mut [inventory::Node::default(); 3],
+                jobs: &mut [inventory::DirectoryJob::default(); 2],
+                claims: &mut [Extent { start: 0, end: 0 }; 16],
+                root: &mut [0; LBS],
+                leaf: &mut [0; LBS],
+                inode: &mut [0; LBS],
+            },
+            10,
+        );
+        if change == 0 {
+            let mut owner = attempt.unwrap();
+            assert_eq!(owner.checkpoint(), expected.current);
+            assert_eq!(owner.ownership(), Default::default());
+            assert!(!owner.finish_release().unwrap().recovery_required);
+        } else {
+            assert!(
+                matches!(attempt, Err(MountError::SnapshotChanged)),
+                "change {change}"
+            );
+            // Recovery reads the two records and their roots, nothing else.
+            assert_eq!(disk.reads.len(), 4);
+            assert_eq!(root, [0x55; LBS]);
+        }
+        assert_eq!(disk.data, original);
+    }
+}
+
+#[test]
 fn mounted_owner_rejects_denied_and_invalid_requests_without_additional_reads() {
     use crate::mounted::{Error as MountedError, ReadScratch};
     let mut disk = clean_inventory_disk();

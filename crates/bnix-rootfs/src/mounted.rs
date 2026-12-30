@@ -7,7 +7,9 @@ use core::num::{NonZeroU32, NonZeroU64};
 use crate::{
     Checkpoint, CopyError, RecoveryError,
     file::Credentials,
-    inventory, recover,
+    inventory,
+    publication_guard::Snapshot,
+    recover,
     volume_read::{self, Limits, OpenFile, PathScratch, Reader},
 };
 
@@ -134,12 +136,51 @@ impl<'device, 'root, D: BlockDevice, const PROCESSES: usize, const FILES: usize>
         scratch: inventory::Scratch<'_>,
         block_budget: u32,
     ) -> Result<Self, MountError<D::Error>> {
+        Self::open_pair(device, expected_volume, None, root, scratch, block_budget)
+    }
+
+    /// Require the exact physical slot and both checkpoint identities admitted
+    /// by the caller's earlier scans under this same exclusive device loan.
+    /// This supplements the mount's own inventory scan and second recovery.
+    pub fn mount_snapshot(
+        device: &'device mut D,
+        expected_volume: [u8; 16],
+        expected: Snapshot,
+        root: &'root mut [u8],
+        scratch: inventory::Scratch<'_>,
+        block_budget: u32,
+    ) -> Result<Self, MountError<D::Error>> {
+        Self::open_pair(
+            device,
+            expected_volume,
+            Some(expected),
+            root,
+            scratch,
+            block_budget,
+        )
+    }
+
+    fn open_pair(
+        device: &'device mut D,
+        expected_volume: [u8; 16],
+        expected: Option<Snapshot>,
+        root: &'root mut [u8],
+        scratch: inventory::Scratch<'_>,
+        block_budget: u32,
+    ) -> Result<Self, MountError<D::Error>> {
         let geometry = device.geometry();
         let recovered = recover(device, scratch.root).map_err(MountError::Recovery)?;
         if recovered.checkpoint.volume != expected_volume {
             return Err(MountError::VolumeMismatch);
         }
         let peer = recovered.other.map_err(MountError::Peer)?;
+        if expected.is_some_and(|pair| {
+            pair.slot != recovered.slot
+                || pair.current != recovered.checkpoint
+                || pair.previous != peer
+        }) {
+            return Err(MountError::SnapshotChanged);
+        }
         let summary = inventory::scan(
             device,
             recovered.checkpoint,
