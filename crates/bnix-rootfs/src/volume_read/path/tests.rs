@@ -592,6 +592,84 @@ fn mounted_admission_binds_the_scanned_pair_and_physical_slot() {
 }
 
 #[test]
+fn mounted_admission_binds_the_volume_before_scan_and_the_slot_after_scan() {
+    use crate::{
+        inventory,
+        mounted::{MountError, MountedVolume},
+        publication_guard::Snapshot,
+        recover,
+    };
+
+    struct SwapOnReopen(Disk);
+
+    impl BlockDevice for SwapOnReopen {
+        type Error = ();
+
+        fn geometry(&self) -> Geometry {
+            self.0.geometry()
+        }
+
+        fn read_blocks(&mut self, lbas: Range<u64>, bytes: &mut [u8]) -> Result<usize, ()> {
+            // Neither inventory nor payload can claim the two checkpoint sectors.
+            // Only the mount's second recovery sees the opposite physical order.
+            if lbas.start == 0 && self.0.reads.contains(&0) {
+                self.0.data.swap(0, 1);
+            }
+            self.0.read_blocks(lbas, bytes)
+        }
+    }
+
+    for volume in [VOLUME, [9; 16]] {
+        let mut disk = clean_inventory_disk();
+        let first = recover(&mut disk, &mut [0; LBS]).unwrap();
+        let expected = Snapshot {
+            slot: first.slot,
+            current: first.checkpoint,
+            previous: first.other.unwrap(),
+        };
+        assert_eq!(expected.current.volume, VOLUME);
+        assert_eq!(expected.previous.volume, VOLUME);
+        disk.reads.clear();
+        let mut media = SwapOnReopen(disk);
+        let mut root = [0x55; LBS];
+        let attempt = MountedVolume::<_, 2, 1>::mount_snapshot(
+            &mut media,
+            volume,
+            expected,
+            &mut root,
+            inventory::Scratch {
+                nodes: &mut [inventory::Node::default(); 3],
+                jobs: &mut [inventory::DirectoryJob::default(); 2],
+                claims: &mut [Extent { start: 0, end: 0 }; 16],
+                root: &mut [0; LBS],
+                leaf: &mut [0; LBS],
+                inode: &mut [0; LBS],
+            },
+            10,
+        );
+        if volume != VOLUME {
+            // Matching the caller's pair does not confer access to another volume.
+            assert!(matches!(attempt, Err(MountError::VolumeMismatch)));
+            assert_eq!(media.0.reads, [0, 2, 1, 3]);
+            assert_eq!(root, [0x55; LBS]);
+        } else {
+            assert!(matches!(attempt, Err(MountError::SnapshotChanged)));
+            let reads = &media.0.reads;
+            assert_eq!(&reads[..4], &[0, 2, 1, 3]);
+            // The deepest directory and its sole file were actually scanned.
+            let inventory = &reads[4..reads.len() - 4];
+            assert!(inventory.contains(&10) && inventory.contains(&11));
+            assert_eq!(&reads[reads.len() - 4..], &[0, 3, 1, 2]);
+            // Both records remain valid. Only their slot assignment changed.
+            let reopened = recover(&mut media.0, &mut [0; LBS]).unwrap();
+            assert_ne!(reopened.slot, expected.slot);
+            assert_eq!(reopened.checkpoint, expected.current);
+            assert_eq!(reopened.other.unwrap(), expected.previous);
+        }
+    }
+}
+
+#[test]
 fn mounted_owner_rejects_denied_and_invalid_requests_without_additional_reads() {
     use crate::mounted::{Error as MountedError, ReadScratch};
     let mut disk = clean_inventory_disk();
