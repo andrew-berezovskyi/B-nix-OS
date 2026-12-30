@@ -66,6 +66,10 @@ mod completion_inbox;
 #[cfg(not(feature = "vm-test"))]
 mod console;
 #[cfg(not(feature = "vm-test"))]
+mod direct_map;
+#[cfg(not(feature = "vm-test"))]
+static NATIVE_MAPS: direct_map::DirectMap<OWNER_QUEUES> = direct_map::DirectMap::new();
+#[cfg(not(feature = "vm-test"))]
 mod execution;
 mod ipc;
 #[cfg(not(feature = "vm-test"))]
@@ -74,6 +78,8 @@ mod root_ledger;
 mod root_registry;
 #[cfg(not(feature = "vm-test"))]
 mod runnable_owner;
+#[cfg(not(feature = "vm-test"))]
+mod shutdown;
 #[cfg(feature = "vm-test")]
 pub(in crate::process) use crate::process::ipc_slot::{
     IPC_ACCESS, IPC_BROKEN, IPC_FULL, IPC_SHORT,
@@ -113,16 +119,20 @@ impl SpawnAdmissionError {
 
 /// An owned completion carries no borrow of a task, service or queue.
 /// Native execution produces one only after verified return on the BSP.
+#[cfg(not(feature = "vm-test"))]
 #[must_use]
 struct Completion {
-    #[cfg(not(feature = "vm-test"))]
     accepted: runnable_owner::AcceptedReturn,
-    #[cfg(feature = "vm-test")]
-    run: Run,
-    #[cfg(feature = "vm-test")]
-    index: usize,
-    #[cfg(not(feature = "vm-test"))]
     receipt: root_ledger::Withdrawn<RootIdentity, crate::arch::mp::NativeCpuSlot>,
+    result: Result<Slice, Error>,
+}
+
+/// A reducer may see a native result only after consuming the exact return
+/// receipt. The VM scheduler already holds its local grant and slot.
+#[must_use]
+struct ReturnedSlice {
+    run: Run,
+    index: usize,
     result: Result<Slice, Error>,
 }
 
@@ -167,9 +177,8 @@ pub(in crate::process) struct Processes<'kernel, const N: usize> {
 
 #[derive(Debug)]
 pub(in crate::process) enum Event {
+    #[cfg(feature = "vm-test")]
     Preempted(Pid),
-    #[cfg(not(feature = "vm-test"))]
-    Yielded(Pid),
     Terminal(Pid, ExitNotification),
     WaitParked(Pid, Pid),
     WaitResolved(Pid),
@@ -461,9 +470,11 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     /// Queue zero is the only authorized BSP queue, regardless of the
     /// topology ordinal assigned to the verified hardware owner.
     #[cfg(not(feature = "vm-test"))]
-    fn next_run(&self) -> Result<runnable_owner::BoundRun<crate::arch::mp::NativeCpuSlot>, Error> {
+    fn next_run(
+        owners: &RunnableOwner<N, OWNER_QUEUES, N>,
+    ) -> Result<runnable_owner::BoundRun<crate::arch::mp::NativeCpuSlot>, Error> {
         let cpu = Self::dispatch_cpu()?;
-        self.owners
+        owners
             .dispatch_local(cpu)
             .map_err(|_| Error::Control("native queue dispatch ownership failed"))?
             .ok_or(Error::Control("process table has no runnable task"))
@@ -498,12 +509,17 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let result = task.run_with_console(false, external.is_some());
         assert_eq!(paging::root(), root);
         assert!(paging::interrupts_disabled());
-        self.resolve_slice(Completion { run, index, result }, frames, images, external)
+        self.resolve_slice(
+            ReturnedSlice { run, index, result },
+            frames,
+            images,
+            external,
+        )
     }
 
     fn resolve_slice(
         &mut self,
-        completion: Completion,
+        returned: ReturnedSlice,
         frames: &mut impl FrameAccess,
         images: Option<(
             &'kernel crate::memory::paging::Tables,
@@ -511,57 +527,17 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         )>,
         external: Option<&mut dyn native_files::ExternalService>,
     ) -> Result<Event, Error> {
-        let Completion {
-            #[cfg(not(feature = "vm-test"))]
-            accepted,
-            #[cfg(feature = "vm-test")]
-            run,
-            #[cfg(feature = "vm-test")]
-            index,
-            #[cfg(not(feature = "vm-test"))]
-            receipt,
-            result,
-        } = completion;
-        #[cfg(feature = "vm-test")]
+        let ReturnedSlice { run, index, result } = returned;
         let id = run.thread();
-        #[cfg(not(feature = "vm-test"))]
-        let (run, id, index) = {
-            // Only the masked BSP resolves conditions, files and retirement.
-            // Its current slot proves service authority, never who executed.
-            let reducer = Self::dispatch_cpu().expect("masked completion reducer");
-            let (run, origin) = self
-                .owners
-                .accept_reduction(
-                    accepted.queue(),
-                    reducer,
-                    crate::arch::mp::native_bsp_slot(),
-                    accepted,
-                )
-                .expect("verified bootstrap reducer and exact returning generation");
-            let id = run.thread();
-            let entry = self.live[receipt.slot()]
-                .as_ref()
-                .expect("registered return slot");
-            assert_eq!(entry.id, id);
-            assert!(self.archive_files.owns(receipt.slot(), id));
-            let current = Self::root_reservation(&entry.task);
-            let index = self
-                .root_ledger
-                .consume_return(receipt, origin, run.generation(), current)
-                .expect("exact inactive continuation handoff");
-            (run, id, index)
-        };
         match result {
+            #[cfg(feature = "vm-test")]
             Ok(Slice::Preempted) => {
                 self.finish(&run, Disposition::Ready);
                 Ok(Event::Preempted(id))
             }
             #[cfg(not(feature = "vm-test"))]
-            Ok(Slice::Blocked(Blocking::Yield)) => {
-                // The saved syscall continuation already contains result 0.
-                // Discard the exact Run and append its task to the ready FIFO.
-                self.finish(&run, Disposition::Ready);
-                Ok(Event::Yielded(id))
+            Ok(Slice::Preempted | Slice::Blocked(Blocking::Yield)) => {
+                unreachable!("ready returns are published before service reduction")
             }
             #[cfg(not(feature = "vm-test"))]
             Ok(Slice::Blocked(Blocking::NativeSleep { at, deadline })) => {
@@ -736,6 +712,13 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let predicted = match self.preflight_child(run) {
             Ok(child) => child,
             Err(error) => return error.result(),
+        };
+        // Both preflights are read-only. Refuse before allocating a root,
+        // reserving a live slot or publishing a PID. Keep this admission
+        // through ELF cleanup and every provisional child rollback below.
+        #[cfg(not(feature = "vm-test"))]
+        let Some(_edit) = NATIVE_MAPS.try_spawn() else {
+            return -11; // EAGAIN, like transient child admission refusal
         };
         let task = match elf::load(tables, frames, image, arguments.as_slice(), &[]) {
             Ok(loaded) => loaded.into_native_task(),
@@ -953,15 +936,24 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
 
     #[cfg(not(feature = "vm-test"))]
     fn root_reservation(task: &Task<'kernel>) -> Reservation<RootIdentity> {
-        task.verify_continuation_root()
+        Self::mapping_reservation(&task.space, &task.continuation.binding)
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    fn mapping_reservation(
+        space: &AddressSpace<'kernel>,
+        binding: &super::MappingBinding,
+    ) -> Reservation<RootIdentity> {
+        binding
+            .verify(space)
             .expect("exact native reservation lifetime");
-        let count = task.admitted_frames();
+        let count = binding.admitted_frames;
         assert_eq!(
-            task.space.owned_frame_count(),
+            space.owned_frame_count(),
             count,
             "static native root reservation changed"
         );
-        Reservation::new(task.space.identity(), task.space.root(), count)
+        Reservation::new(space.identity(), space.root(), count)
     }
 
     #[cfg(not(feature = "vm-test"))]
@@ -998,9 +990,14 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     /// frames. On rejection the caller must fail closed and keep the roots.
     fn drain_live(
         &mut self,
+        #[cfg(not(feature = "vm-test"))] permit: &shutdown::Permit<
+            '_,
+            crate::arch::mp::NativeCpuSlot,
+        >,
         frames: &mut impl FrameAccess,
-        external: Option<&mut dyn native_files::ExternalService>,
+        #[cfg(not(feature = "vm-test"))] external: Option<&mut dyn native_files::ExternalService>,
     ) -> Result<(), Error> {
+        #[cfg(feature = "vm-test")]
         if crate::arch::mp::native_bsp_slot().is_none() || !paging::interrupts_disabled() {
             return Err(Error::Control(
                 "native shutdown requires the verified masked BSP",
@@ -1008,23 +1005,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         }
         #[cfg(not(feature = "vm-test"))]
         {
-            // Stop new work under the dispatch leaf before observing any
-            // other owner. A prior Run stays charged through publication and
-            // reduction, including when shutdown must return an error.
-            self.owners.close_admission();
-            let cpu = crate::process::idle_native_owner()
-                .ok_or(Error::Control("shutdown requires an idle local context"))?;
-            if !self.completions.is_empty() {
-                return Err(Error::Control(
-                    "shutdown with an outstanding native completion",
-                ));
-            }
-            // A peer can hold a run before reserving an inbox. Prove
-            // quiescence before borrowing any live task, without revoking
-            // ownership until the independent root and service checks pass.
-            self.owners.verify_quiescent(BSP_QUEUE).map_err(|_| {
-                Error::Control("native shutdown has outstanding execution authority")
-            })?;
+            let cpu = permit.cpu;
             self.root_ledger
                 .verify_shutdown(&self.live, |entry| {
                     entry.task.space.require_dispatch_idle(cpu).ok()?;
@@ -1042,11 +1023,9 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         self.mailbox = None;
         #[cfg(not(feature = "vm-test"))]
         self.console.revoke();
+        #[cfg(not(feature = "vm-test"))]
         if let Some(service) = external {
-            for live in self.live.iter().flatten() {
-                // An externally unknown identity is an idempotent no-op.
-                service.retire(live.id)?;
-            }
+            permit.retire_services(&self.live, |entry| service.retire(entry.id))?;
         }
         // Do not move the large table onto the supervisor stack or publish
         // fabricated terminal records for abandoned, inactive tasks.
@@ -1079,8 +1058,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     /// publish a terminal status for init.
     #[cfg(feature = "vm-test")]
     pub(in crate::process) fn shutdown(mut self, frames: &mut FrameAllocator<'_>) {
-        self.drain_live(frames, None)
-            .expect("inactive fixture shutdown");
+        self.drain_live(frames).expect("inactive fixture shutdown");
     }
 
     fn index(&self, id: Pid) -> Option<usize> {
@@ -1128,6 +1106,13 @@ pub(in crate::process) struct BootReport {
 
 #[cfg(not(feature = "vm-test"))]
 impl<'kernel, const N: usize> Processes<'kernel, N> {
+    fn shutdown_failed(outcome: &Result<Outcome, Error>, cleanup: Error) -> ! {
+        // A failed authority release must not make retained roots or
+        // external handles available to a new owner. Preserve both the
+        // original scheduler outcome and cleanup failure for diagnosis.
+        panic!("native scheduler shutdown after {outcome:?}: {cleanup:?}");
+    }
+
     pub(in crate::process) fn run_boot(
         mut owner: alloc::vec::Vec<Self>,
         tables: &'kernel crate::memory::paging::Tables,
@@ -1147,19 +1132,26 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let mut sleep_idle_ticks = 0;
         let mut trace_yield_successor = false;
         let outcome = 'schedule: loop {
-            let (run, index, can_read) = {
-                let scheduler = &mut owner[0];
+            let (queue, generation);
+            let (run, mut selected, ready_owner, ticket, receiver, active, can_read) = {
+                let Self {
+                    owners,
+                    waiting,
+                    console,
+                    archive_files: files,
+                    live,
+                    root_ledger,
+                    completions,
+                    ..
+                } = &mut owner[0];
+                let owners = &*owners;
                 let now = timer.ticks();
                 loop {
-                    match scheduler
-                        .waiting
-                        .expire_claim_with(now, |grant| scheduler.owners.reserve_condition(&grant))
-                    {
+                    match waiting.expire_claim_with(now, |grant| owners.reserve_condition(&grant)) {
                         Ok(Some((grant, claim))) => {
                             // Sleep already saved its result on entry. Publish it
                             // only after consuming the matching deadline.
-                            scheduler
-                                .owners
+                            owners
                                 .commit_condition(claim)
                                 .expect("reserved native deadline publication");
                             sleep_woke += 1;
@@ -1178,26 +1170,38 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                         }
                     }
                 }
-                scheduler.poll_console();
-                if scheduler
-                    .owners
-                    .is_empty(BSP_QUEUE)
-                    .expect("logical BSP ready queue")
-                    && (scheduler.console.waiting() || scheduler.waiting.has_deadline())
+                if let Some(pid) = console.ready_reader() {
+                    let index = files
+                        .index_of(pid)
+                        .expect("blocked reader owns an archive row");
+                    let entry = live[index]
+                        .as_mut()
+                        .expect("blocked reader owns a live process");
+                    console.deliver(index, entry, root_ledger, owners);
+                }
+                if owners.is_empty(BSP_QUEUE).expect("logical BSP ready queue")
+                    && (console.waiting() || waiting.has_deadline())
                 {
                     let before = timer.ticks();
                     let after = timer.idle_until_tick();
                     let elapsed = after - before;
-                    if scheduler.console.waiting() {
-                        scheduler.console.record_idle(elapsed);
+                    if console.waiting() {
+                        console.record_idle(elapsed);
                     }
-                    if scheduler.waiting.has_deadline() {
+                    if waiting.has_deadline() {
                         sleep_idle_ticks += elapsed;
                     }
                     continue;
                 }
+                // No grant, root pin, inbox row or queue lock exists yet.
+                // A concurrent ELF editor must leave the ready FIFO intact.
+                // Only this BSP dispatcher owns the boot timer wake path.
+                let Some(active) = NATIVE_MAPS.try_slice() else {
+                    timer.idle_until_tick();
+                    continue;
+                };
                 let trace = core::mem::take(&mut trace_yield_successor);
-                let run = match scheduler.next_run() {
+                let run = match Self::next_run(owners) {
                     Ok(dispatch) => dispatch,
                     Err(error) => break 'schedule Err(error),
                 };
@@ -1210,43 +1214,39 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 }
                 // Never scan peer tasks for dispatch. ExecutionLease::prepare
                 // independently verifies the selected live ID before pinning.
-                let index = scheduler
-                    .archive_files
-                    .index_of(id)
-                    .expect("ready process owns an archive row");
-                (run, index, scheduler.console.may_read(id))
-            };
-
-            // End the table-wide borrow before entry. Only the selected
-            // task and registry are in the execution lease. The disjoint
-            // shared queue handle is used only after the slice returns.
-            let physical = run.slot().index();
-            let queue = run.queue();
-            let generation = run.generation();
-            let (lease, ready_owner, ticket, receiver) = {
-                let Self {
-                    live,
-                    root_ledger,
-                    owners,
-                    completions,
-                    ..
-                } = &mut owner[0];
+                let row = files.select(id).expect("ready process owns an archive row");
+                let selected = execution::ReturnSlot {
+                    record: &mut live[row.index()],
+                    row,
+                    registry: root_ledger,
+                };
+                let physical = run.slot().index();
+                queue = run.queue();
+                generation = run.generation();
                 // Reserve capacity before entry. No inbox guard crosses a
                 // root change, queue operation or call into the guest.
                 let (ticket, receiver) = completions
                     .reserve_pair(physical, queue, generation)
                     .expect("unique completion capacity for active dispatch");
-                let lease = execution::ExecutionLease::prepare(
+                (
                     run,
-                    index,
-                    &mut live[index],
-                    root_ledger,
-                    can_read,
-                    external.is_some(),
-                );
-                (lease, &*owners, ticket, receiver)
+                    selected,
+                    owners,
+                    ticket,
+                    receiver,
+                    active,
+                    console.may_read(id),
+                )
             };
-            let completion = lease.execute(ready_owner);
+            // The dispatch-side reborrow of this one task ends on withdrawal.
+            // No descriptor or table authority enters the guest lease.
+            let lease = execution::ExecutionLease::prepare(
+                run,
+                &mut selected,
+                can_read,
+                external.is_some(),
+            );
+            let completion = lease.execute(ready_owner, active);
             assert_eq!(completion.accepted.generation(), generation);
             assert_eq!(completion.accepted.queue(), queue);
             if let Err(_retained) = ticket.publish(completion) {
@@ -1259,28 +1259,42 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
             let Ok(completion) = receiver.try_receive() else {
                 panic!("missing exact native completion for bootstrap reduction");
             };
-            // Borrow services, frame authority and the whole scheduler only
-            // after exact owner validation and execution withdrawal.
+            // Consume the origin receipt against only the canonical slot.
+            // Requeue needs no frame or service authority, and must never
+            // inspect the continuation once it is visible on the ready FIFO.
+            let returned = execution::accept_completion(selected, ready_owner, completion);
+            if let Ok(Slice::Preempted | Slice::Blocked(Blocking::Yield)) = &returned.result {
+                let run = returned.run;
+                let id = run.thread();
+                ready_owner
+                    .requeue_after_slice(&run)
+                    .expect("exact native dispatch grant");
+                if matches!(returned.result, Ok(Slice::Preempted)) {
+                    preemptions += 1;
+                } else if TRACE_NATIVE_YIELD {
+                    trace_yield_successor = true;
+                    crate::arch::serial::line(format_args!("BNIX_BOOT_YIELD pid={}", id.get()));
+                }
+                continue;
+            }
+            // The accepted Run stays charged across any timer wait. Never
+            // repeat finish, external retirement or detach on contention.
+            let retirement = matches!(&returned.result, Ok(Slice::Terminated(_))).then(|| {
+                NATIVE_MAPS.terminal_edit(|| {
+                    timer.idle_until_tick();
+                })
+            });
+            // Only service and terminal handling need the full scheduler.
             let scheduler = &mut owner[0];
             let images = Some((tables, archive));
             let event = match external.as_mut() {
                 Some(service) => {
-                    scheduler.resolve_slice(completion, frames, images, Some(&mut **service))
+                    scheduler.resolve_slice(returned, frames, images, Some(&mut **service))
                 }
-                None => scheduler.resolve_slice(completion, frames, images, None),
+                None => scheduler.resolve_slice(returned, frames, images, None),
             };
+            drop(retirement);
             match event {
-                Ok(Event::Yielded(id)) => {
-                    assert!(scheduler.space(id).is_some());
-                    if TRACE_NATIVE_YIELD {
-                        trace_yield_successor = true;
-                        crate::arch::serial::line(format_args!("BNIX_BOOT_YIELD pid={}", id.get()));
-                    }
-                }
-                Ok(Event::Preempted(id)) => {
-                    assert!(scheduler.space(id).is_some());
-                    preemptions += 1;
-                }
                 Ok(Event::Terminal(id, note)) => {
                     assert!(scheduler.space(id).is_none() && note.parent == INIT);
                 }
@@ -1312,7 +1326,41 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     }
                 }
                 Ok(Event::FileReturned) => {}
-                Ok(Event::InitTerminal(outcome)) => {
+                Ok(Event::InitTerminal(outcome)) => break Ok(outcome),
+                Err(error) => break Err(error),
+            }
+        };
+        // Observe only the independent leaves while the BSP still holds
+        // the masked timer. On refusal the caller must retain the original
+        // allocation: returning a normal scheduler result would drop it.
+        let permit = {
+            let Self {
+                owners,
+                completions,
+                ..
+            } = &owner[0];
+            let ready =
+                if crate::arch::mp::native_bsp_slot().is_none() || !paging::interrupts_disabled() {
+                    Err("native shutdown requires the verified masked BSP")
+                } else {
+                    shutdown::preflight(
+                        owners,
+                        completions,
+                        &NATIVE_MAPS,
+                        BSP_QUEUE,
+                        crate::process::idle_native_owner,
+                    )
+                };
+            match ready {
+                Ok(proof) => proof,
+                Err(message) => Self::shutdown_failed(&outcome, Error::Control(message)),
+            }
+        };
+        // Only now may the init trace, terminal assertions and full drain
+        // inspect service rows and live slots. A prior scheduler error is
+        // never replaced by a successful cleanup.
+        let scheduler = &mut owner[0];
+        let outcome = outcome.and_then(|outcome| {
                     if TRACE_SLEEP_CANCEL && let Outcome::Exited(status) = &outcome {
                         let root_retired = scheduler.space(INIT).is_none();
                         let credentials_revoked =
@@ -1327,7 +1375,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     if scheduler.spawned != scheduler.reaped
                         || !scheduler.identities.shutdown_complete()
                     {
-                        break Err(Error::Control(
+                        return Err(Error::Control(
                             "boot init exited before reaping every child",
                         ));
                     }
@@ -1336,25 +1384,18 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                         || scheduler.live.iter().any(Option::is_some)
                         || !scheduler.archive_files.is_empty()
                     {
-                        break Err(Error::Control(
+                        return Err(Error::Control(
                             "boot native ownership remained after terminal reap",
                         ));
                     }
-                    break Ok(outcome);
-                }
-                Err(error) => break Err(error),
-            }
-        };
+            Ok(outcome)
+        });
         drop(timer);
-        let scheduler = &mut owner[0];
         let (spawned, reaped) = (scheduler.spawned, scheduler.reaped);
         let (console_reads, console_bytes, console_idle_ticks) = scheduler.console.totals();
         let sleep_cancelled = scheduler.waiting.deadline_count() as u64;
-        if let Err(cleanup) = scheduler.drain_live(frames, external) {
-            // A failed authority release must not make retained roots or
-            // external handles available to a new owner. Preserve both the
-            // original scheduler outcome and cleanup failure for diagnosis.
-            panic!("native scheduler shutdown after {outcome:?}: {cleanup:?}");
+        if let Err(cleanup) = scheduler.drain_live(&permit, frames, external) {
+            Self::shutdown_failed(&outcome, cleanup);
         }
         if scheduler.waiting.deadline_count() != 0
             || sleep_woke.checked_add(sleep_cancelled) != Some(sleep_parked)
@@ -1374,6 +1415,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 "BNIX_BOOT_SLEEP parked={sleep_parked} woke={sleep_woke} cancelled={sleep_cancelled} idle_ticks={sleep_idle_ticks}"
             ));
         }
+        drop(permit);
         let report = outcome.map(|outcome| BootReport {
             outcome,
             preemptions,

@@ -2,6 +2,12 @@
 
 ## December 29
 
+Advanced to 15be212. See [closed dispatch and terminal evidence](../checkpoints/2026-12-29.md#closed-dispatch-and-terminal-evidence) for the later return candidate and open storage incident.
+
+Promoted through 3714f87. Track [4fb0d24 and separate storage candidates](../checkpoints/2026-12-29.md#return-ownership-and-remount-capacity). No promotion of the failed 2426ef6 or unverified combinations.
+
+Fast-forwarded to 8c98892 and then 7f8dd8a after exact candidate verification. The [console handoff](../checkpoints/2026-12-29.md#console-handoff-and-queue-closure) distinguishes the later parallel branches and local guest results. Require matching CI on any subsequent combination.
+
 Advanced through f422a42 after its exact candidate passed. Keep the later [slot retirement and split root](../checkpoints/2026-12-29.md#slot-retirement-and-split-root) exports separate. Never transfer a VM verdict between different source commits.
 
 Fast-forwarded 76c2265 to 21f2acf after both AP phase and inbox candidate checks passed. See [exact evidence and successor scope](../checkpoints/2026-12-29.md#reducer-and-service-ownership).

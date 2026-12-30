@@ -3,11 +3,13 @@
 //! has no access to the queue, other tasks, conditions, frame owner or files.
 
 use super::{
-    Completion, Error, FrameAccess, Live, Pid, Processes, RootIdentity, RootRegistry, Slice, Task,
+    Completion, Error, FrameAccess, Live, MappingLoan, Pid, Processes, ReturnedSlice, RootIdentity,
+    RootRegistry, Slice,
+    direct_map::SlicePermit,
     native_files,
     root_ledger::ExecutionPin,
     runnable_owner::{BoundRun, RunnableOwner},
-    service_slots::ServiceSlots,
+    service_slots::{SelectedOwner, ServiceSlots},
 };
 use crate::arch::{mp::NativeCpuSlot, paging};
 use crate::process::idle_native_owner;
@@ -38,11 +40,69 @@ pub(super) fn retire_task<'kernel, const N: usize>(
     assert_eq!(retained.release(frames), detached.reservation.frames);
 }
 
+/// The reducer retains one canonical physical record and a borrow of the
+/// matching archive ID. Only the shorter mapping loan enters the executor;
+/// neither this slot nor a borrowed context can travel through the inbox.
+#[must_use]
+pub(super) struct ReturnSlot<'scope, 'kernel, const N: usize> {
+    pub(super) record: &'scope mut Option<Live<'kernel>>,
+    pub(super) row: SelectedOwner<'scope, Pid>,
+    pub(super) registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
+}
+
+// This local record is reducer bookkeeping, not an executor payload.
+// A future change to Live or to a row key must not turn it into one.
+const _: fn() = || {
+    trait Local<Marker> {
+        fn check() {}
+    }
+    struct Transfer;
+    struct Share;
+    impl<T> Local<()> for T {}
+    impl<T: Send> Local<Transfer> for T {}
+    impl<T: Sync> Local<Share> for T {}
+    let _ = <ReturnSlot<'static, 'static, 8> as Local<_>>::check;
+};
+
+/// Only the masked BSP may turn a published return into scheduler work.
+/// Verify the queue grant before reading the selected record. Even a failed
+/// slice must consume its exact inactive root receipt before error handling.
+pub(super) fn accept_completion<const N: usize>(
+    selected: ReturnSlot<'_, '_, N>,
+    owners: &RunnableOwner<N, { super::OWNER_QUEUES }, N>,
+    completion: Completion,
+) -> ReturnedSlice {
+    let Completion {
+        accepted,
+        receipt,
+        result,
+    } = completion;
+    let reducer = Processes::<N>::dispatch_cpu().expect("masked completion reducer");
+    let (run, origin) = owners
+        .accept_reduction(
+            accepted.queue(),
+            reducer,
+            crate::arch::mp::native_bsp_slot(),
+            accepted,
+        )
+        .expect("verified bootstrap reducer and exact returning generation");
+    let id = run.thread();
+    let entry = selected.record.as_ref().expect("registered return slot");
+    assert_eq!(entry.id, id);
+    assert!(selected.row.confirms(receipt.slot(), id));
+    let current = Processes::<N>::root_reservation(&entry.task);
+    let index = selected
+        .registry
+        .consume_return(receipt, origin, run.generation(), current)
+        .expect("exact inactive continuation handoff");
+    ReturnedSlice { run, index, result }
+}
+
 /// A private, consuming lease tied to the original verified BSP. No lock
 /// guard spans execution. Dropping a lease cannot release an unverified pin.
 #[must_use]
 pub(super) struct ExecutionLease<'scope, 'kernel, const N: usize> {
-    task: &'scope mut Task<'kernel>,
+    loan: MappingLoan<'scope, 'kernel>,
     registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
     pin: ExecutionPin<RootIdentity, NativeCpuSlot>,
     run: BoundRun<NativeCpuSlot>,
@@ -58,17 +118,18 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
     /// file or process table authority, may be borrowed during execution.
     pub(super) fn prepare(
         run: BoundRun<NativeCpuSlot>,
-        index: usize,
-        live: &'scope mut Option<Live<'kernel>>,
-        registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
+        selected: &'scope mut ReturnSlot<'_, 'kernel, N>,
         can_read: bool,
         external_files: bool,
     ) -> Self {
         let cpu = idle_native_owner().expect("entry requires its verified idle owner");
         assert_eq!(cpu, run.slot());
         assert!(paging::interrupts_disabled());
+        let index = selected.row.index();
+        assert!(selected.row.confirms(index, run.thread()));
+        let registry = selected.registry;
         let assigned = registry
-            .assign(live, index, cpu, run.generation(), |entry| {
+            .assign(selected.record, index, cpu, run.generation(), |entry| {
                 assert_eq!(run.thread(), entry.id);
                 entry
                     .task
@@ -79,7 +140,7 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
             })
             .expect("exact native root execution pin");
         ExecutionLease {
-            task: &mut assigned.record.task,
+            loan: assigned.record.task.loan_mappings(),
             registry,
             pin: assigned.pin,
             run,
@@ -98,12 +159,12 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         // the scheduler can withdraw the pin and retire the active grant.
         assert_eq!(idle_native_owner(), Some(self.run.slot()));
         let result =
-            self.task
+            self.loan
                 .run_with_console(self.run.slot(), self.can_read, self.external_files);
         assert_eq!(idle_native_owner(), Some(self.run.slot()));
         assert_eq!(paging::root(), self.kernel_root);
         assert!(paging::interrupts_disabled());
-        self.task
+        self.loan
             .space
             .require_dispatch_idle(self.run.slot())
             .expect("dispatch returned to the inactive root");
@@ -116,6 +177,7 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
     pub(super) fn execute(
         mut self,
         owners: &RunnableOwner<N, { super::OWNER_QUEUES }, N>,
+        active: SlicePermit<'_>,
     ) -> Completion {
         let result = self.run_local();
         assert!(paging::interrupts_disabled());
@@ -140,11 +202,17 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
                     if idle_native_owner() != Some(current_cpu) {
                         return None;
                     }
-                    self.task.space.require_dispatch_idle(current_cpu).ok()?;
-                    Some(Processes::<N>::root_reservation(self.task))
+                    self.loan.space.require_dispatch_idle(current_cpu).ok()?;
+                    Some(Processes::<N>::mapping_reservation(
+                        self.loan.space,
+                        self.loan.binding,
+                    ))
                 },
             )
             .expect("exact native root execution withdrawal");
+        // The kernel root, CPU and interrupt state were restored and
+        // verified before withdrawal. No guest loan survives publication.
+        drop(active);
         Completion {
             accepted,
             receipt,

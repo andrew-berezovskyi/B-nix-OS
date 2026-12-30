@@ -325,6 +325,20 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         Ok((run, origin))
     }
 
+    /// Linearize placement with closure. A returning slice is already
+    /// charged: shutdown permits its exact local finish, but cannot send
+    /// new ready work to a peer after observing the closed leaf.
+    pub(super) fn requeue_after_slice(&self, run: &Run) -> Result<Cpu, Error> {
+        self.access(|state| {
+            let cpu = run.queue();
+            if state.closed {
+                state.table.finish(cpu, run, Disposition::Ready)?;
+                return Ok(cpu);
+            }
+            state.table.requeue_after_slice(cpu, run)
+        })
+    }
+
     pub(super) fn finish(
         &self,
         cpu: Cpu,
@@ -1086,6 +1100,40 @@ mod tests {
         assert_eq!(origin, 5);
         owner.finish(0, &run, Disposition::Retired).unwrap();
         assert!(owner.is_drained());
+    }
+
+    #[test]
+    fn closed_reducer_charges_the_old_owner_without_publishing_peer_work() {
+        for closed in [false, true] {
+            let owner = RunnableOwner::<2, 2, 2>::new().unwrap();
+            owner.transact(|table| table.register(id(1), 3, 0)).unwrap();
+            owner.register_balanced(id(2), 1).unwrap();
+            let grant = owner.dispatch_local(0).unwrap().unwrap();
+            let origin = owner.accept_return(0, 0, grant).unwrap();
+            let (run, _) = owner.accept_reduction(0, 0, Some(0), origin).unwrap();
+            if closed {
+                owner.close_admission();
+            }
+            assert_eq!(owner.requeue_after_slice(&run), Ok(usize::from(!closed)));
+            assert_eq!(owner.requeue_after_slice(&run), Err(Error::StaleGrant));
+            if closed {
+                assert_eq!(owner.is_empty(1), Ok(true));
+                assert_eq!(owner.verify_quiescent(0), Ok(()));
+                owner.revoke_inactive(0).unwrap();
+            } else {
+                for (queue, expected) in [(1, 1), (0, 2)] {
+                    let next = owner.dispatch_local(queue).unwrap().unwrap();
+                    assert_eq!(next.thread(), id(expected));
+                    let origin = owner.accept_return(queue, queue, next).unwrap();
+                    let (returned, _) = owner.accept_reduction(queue, 0, Some(0), origin).unwrap();
+                    owner
+                        .finish(queue, &returned, Disposition::Retired)
+                        .unwrap();
+                }
+            }
+            assert!(owner.is_drained());
+            assert!(test_interrupts_enabled());
+        }
     }
 
     #[test]
