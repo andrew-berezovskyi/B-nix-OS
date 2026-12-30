@@ -8,7 +8,7 @@ use core::ops::Range;
 
 struct Partition {
     geometry: Geometry,
-    sectors: [[u8; WIDTH]; 4],
+    sectors: [[u8; WIDTH]; 6],
     submitted: Vec<u64>,
     fault: Option<(u64, Result<usize, &'static str>)>,
 }
@@ -16,7 +16,7 @@ struct Partition {
 impl Partition {
     fn new(blocks: u64) -> Self {
         let geometry = Geometry::new(WIDTH as u32, blocks).unwrap();
-        let mut sectors = [[0; WIDTH]; 4];
+        let mut sectors = [[0; WIDTH]; 6];
         for (slot, generation) in [(0, 7), (1, 12)] {
             let lba = slot + 2;
             let sector = root(geometry, lba, &[extent(4, 5)], &[extent(8, 9)]);
@@ -179,3 +179,6 @@ fn native_snapshot_complete_bad_root_checksum_still_reads_peer() {
         assert_eq!(partition.submitted, [0, 2, 1, 3]);
     }
 }
+
+#[path = "snapshot/publication.rs"]
+mod publication;
