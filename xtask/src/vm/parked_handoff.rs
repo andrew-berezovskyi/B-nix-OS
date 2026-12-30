@@ -301,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn both_alias_invalidations_must_join_on_the_same_peer_before_user_protection() {
+    fn both_alias_invalidations_must_join_on_the_same_peer_before_the_protection_report() {
         let chain = format!("{REGISTRY}\n{TIMER}\n{REARM}\n{HANDOFF}\n{WAKE}\n{REPEAT}");
         let good = format!("{chain}\n{WITHDRAW}");
         verdict(&good, 4, true).unwrap();

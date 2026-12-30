@@ -220,6 +220,7 @@ pub(crate) fn storage_service() -> Result {
                 hotplug.as_ref(),
                 |log| {
                     super::native_topology_verdict(log, cpus)?;
+                    ordinary_protection_verdict(log, cpu)?;
                     ap_timer_verdict(log, cpus, true)?;
                     storage_service_verdict(log, case)?;
                     storage_native_verdict(log, case, disk.path())?;
