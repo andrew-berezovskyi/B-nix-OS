@@ -105,6 +105,10 @@ pub(super) fn counts(slot: usize, pulse: Pulse) -> (usize, usize) {
     SLOTS[slot].receipt.counts(pulse)
 }
 
+pub(super) fn retired(slot: usize, pulse: Pulse) -> bool {
+    SLOTS[slot].receipt.retired(pulse)
+}
+
 pub(super) fn watchdog_acknowledged(slot: usize) -> bool {
     SLOTS[slot].receipt.watchdog_acknowledged()
 }
@@ -279,6 +283,38 @@ impl ParkedRegisters {
     }
 }
 
+/// A single AP control window, never a native process-entry grant. Retain
+/// the physical origin and supervisor root locally across the interrupt;
+/// an EOI alone does not establish restoration of this CPU's idle context.
+#[must_use]
+struct IdleDispatch {
+    slot: usize,
+    lapic: u32,
+    root: u64,
+    pulse: Pulse,
+    _local: core::marker::PhantomData<*mut ()>,
+}
+
+impl IdleDispatch {
+    fn begin(slot: usize, lapic: u32, root: u64, pulse: Pulse) -> Option<Self> {
+        mp::idle_timer_entry(slot, lapic, root).then_some(Self {
+            slot,
+            lapic,
+            root,
+            pulse,
+            _local: core::marker::PhantomData,
+        })
+    }
+
+    /// Called once, with IF clear, after the controller was restored and
+    /// both IRR and ISR were rechecked. Reobserve hardware on this CPU.
+    fn retire(self) -> bool {
+        Controller::local(self.slot, self.lapic, self.pulse).is_some()
+            && mp::idle_timer_entry(self.slot, self.lapic, self.root)
+            && SLOTS[self.slot].receipt.retire(self.pulse)
+    }
+}
+
 /// Return false only when local access was never enabled or the private
 /// controller is demonstrably parked again. Failed mask restoration halts
 /// this AP and never retires its owner generation.
@@ -290,6 +326,9 @@ pub(super) fn run(
     stack_bytes: u64,
     pulse: Pulse,
 ) -> bool {
+    let Some(dispatch) = IdleDispatch::begin(slot, id, root, pulse) else {
+        return false;
+    };
     let Some(device) = Controller::local(slot, id, pulse) else {
         return false;
     };
@@ -394,9 +433,8 @@ pub(super) fn run(
         && quiet
         && device.no_pending()
         && device.no_in_service()
-        && paging::root() == root
-        && mp::timer_control_owned(slot, id, pulse.generation())
-        && paging::interrupts_disabled();
+        && mp::normal_timer_stack_valid(slot, id, stack_top, stack_bytes)
+        && dispatch.retire();
     if !success {
         owner.receipt.close();
     }
@@ -436,9 +474,10 @@ extern "C" fn bnix_ap_boot_timer_irq(frame: *const HardwareFrame, gate: u8) {
         && end.is_some_and(|end| end <= top)
         && frame.is_aligned();
     let context_valid = on_stack
-        && owner.root.load(Ordering::Relaxed) == paging::root()
         && mp::normal_timer_stack_valid(slot, id, top, bytes)
-        && paging::interrupts_disabled();
+        // This independent observation covers both the normal IRQ and the
+        // watchdog. No receipt or native context is borrowed by the check.
+        && mp::idle_timer_entry(slot,id,owner.root.load(Ordering::Relaxed));
     let frame_valid = if context_valid {
         // SAFETY: The complete five-word hardware frame is aligned and
         // contained in the local registered supervisor stack. No user bytes
