@@ -300,12 +300,14 @@ pub(super) fn apply<D: WritableBlockDevice>(
     // page can split a contiguous run even when the page count is fixed.
     let next = Root::parse(geometry, root_lba, scratch.root).map_err(Error::Root)?;
     let runs = |root: &Root<'_>| root.directory_extents().len() + root.index_extents().len();
-    let mirrored = snapshot.current.root_lba == snapshot.previous.root_lba;
-    let unchanged = current
-        .extent_count
-        .checked_sub(runs(&old_root))
+    let claims = current
+        .projected_claims(
+            snapshot.current,
+            snapshot.previous,
+            runs(&old_root),
+            runs(&next),
+        )
         .ok_or(Error::Stale)?;
-    let claims = unchanged + runs(&next) + usize::from(mirrored);
     if let Some(lba) = existing {
         // Unlink releases one inode and its data extents. Only reread the
         // inode when those extents decide whether the new tree fits.
