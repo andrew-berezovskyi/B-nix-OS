@@ -353,16 +353,26 @@ impl Queue {
     /// A request can replace only an exact joined predecessor. Neither
     /// local restoration nor command readback alone allows another offer.
     pub(super) fn offer_alias(&self, owner: usize, generation: u64) -> bool {
-        matches!(generation, 7 | 8)
+        matches!(generation, 7 | 8) && self.offer_after_join(owner, generation)
+    }
+
+    /// Reserve only the command channel. A successor is never an IRQ grant.
+    /// The AP must independently arm its tagged receipt, prove the vector
+    /// banks empty and start a live watchdog before it can publish READY.
+    /// No ordinary sender currently offers a generation beyond boot aliases.
+    pub(super) fn offer_after_join(&self, owner: usize, generation: u64) -> bool {
+        (7..=u64::from(u32::MAX)).contains(&generation)
             && self.successor(owner, generation, Self::IDLE_JOINED, Self::IDLE_OFFER)
     }
 
     /// A receiver that misses the bounded offer races against publication.
-    /// Earlier history is never taken as permission to send a later vector.
-    pub(super) fn expire_alias_offer(&self, owner: usize, generation: u64) -> bool {
-        matches!(generation, 7 | 8)
-            && (self.successor(owner, generation, Self::IDLE_JOINED, Self::IDLE_MISSED)
-                || self.change(owner, generation, Self::IDLE_OFFER, Self::IDLE_MISSED))
+    /// Only boot aliases have bounded polling before publication. A future
+    /// idle timeout must never destroy the last JOIN while waiting for work.
+    pub(super) fn expire_joined_offer(&self, owner: usize, generation: u64) -> bool {
+        (matches!(generation, 7 | 8)
+            && self.successor(owner, generation, Self::IDLE_JOINED, Self::IDLE_MISSED))
+            || ((7..=u64::from(u32::MAX)).contains(&generation)
+                && self.change(owner, generation, Self::IDLE_OFFER, Self::IDLE_MISSED))
     }
 
     pub(super) fn claim_idle(&self, owner: usize, generation: u64) -> bool {
@@ -1077,11 +1087,95 @@ mod tests {
             if claimed {
                 assert!(q.offer_alias(1, 7));
             }
-            assert!(q.expire_alias_offer(1, 7));
+            assert!(q.expire_joined_offer(1, 7));
             assert!(!q.offer_alias(1, 7));
             assert!(!q.claim_idle(1, 7));
             assert!(!q.offer_alias(1, 8));
         }
+    }
+
+    #[test]
+    fn repeated_idle_rearm_requires_the_same_peer_and_both_exact_receipts() {
+        for peer_first in [false, true] {
+            let q = Queue::new();
+            preparing_idle(&q);
+            assert!(q.arm_idle(1, 6));
+            assert!(q.begin_idle_send(1, 6));
+            for generation in 6..=10 {
+                let next = generation + 1;
+                type Half = fn(&Queue, usize, u64) -> bool;
+                let (first, last): (Half, Half) = if peer_first {
+                    (Queue::idle_reparked, Queue::idle_sent)
+                } else {
+                    (Queue::idle_sent, Queue::idle_reparked)
+                };
+                assert!(!q.offer_after_join(1, next));
+                assert!(first(&q, 1, generation));
+                assert!(!q.offer_after_join(1, next));
+                assert!(last(&q, 1, generation));
+                assert!(!q.offer_after_join(2, next));
+                assert!(!q.offer_after_join(1, next + 1));
+                assert!(q.offer_after_join(1, next));
+                assert!(!q.offer_after_join(1, next));
+                assert!(!q.claim_idle(1, generation));
+                assert!(q.claim_idle(1, next));
+                assert!(!q.begin_idle_send(1, next));
+                assert!(q.arm_idle(1, next));
+                assert!(!q.begin_idle_send(2, next));
+                assert!(q.begin_idle_send(1, next));
+                assert!(!q.idle_sent(1, generation));
+                assert!(!q.idle_reparked(1, generation));
+            }
+        }
+    }
+
+    #[test]
+    fn recall_failure_is_terminal_and_cannot_consume_a_wrapped_generation() {
+        let joined = |generation| {
+            Queue(AtomicU64::new(
+                Queue::state(1, generation, Queue::IDLE_JOINED).unwrap(),
+            ))
+        };
+        for stop in 0..=4 {
+            let q = joined(8);
+            assert!(!q.offer_after_join(1, 0));
+            assert!(!q.offer_after_join(1, u64::MAX));
+            assert!(!q.expire_joined_offer(1, 9));
+            assert!(q.idle_joined(1, 8));
+            if stop == 0 {
+                assert!(q.offer_after_join(1, 9));
+                assert!(q.expire_joined_offer(1, 9));
+            } else {
+                assert!(q.offer_after_join(1, 9));
+                assert!(q.claim_idle(1, 9));
+                if stop >= 2 {
+                    assert!(q.arm_idle(1, 9));
+                }
+                if stop >= 3 {
+                    assert!(q.begin_idle_send(1, 9));
+                }
+                if stop >= 4 {
+                    assert!(q.idle_sent(1, 9));
+                }
+                assert!(q.expire_idle(1, 9));
+            }
+            assert!(q.idle_failed(1, 9));
+            assert!(!q.idle_joined(1, 9));
+            assert!(!q.idle_reparked(1, 9));
+            assert!(!q.idle_sent(1, 9));
+            assert!(!q.offer_after_join(1, 10));
+        }
+        let max = u64::from(u32::MAX);
+        let q = joined(max - 1);
+        assert!(q.offer_after_join(1, max));
+        assert!(q.claim_idle(1, max));
+        assert!(q.arm_idle(1, max));
+        assert!(q.begin_idle_send(1, max));
+        assert!(q.idle_sent(1, max));
+        assert!(q.idle_reparked(1, max));
+        assert!(!q.offer_after_join(1, max + 1));
+        assert!(!q.expire_joined_offer(1, max + 1));
+        assert!(q.idle_joined(1, max));
     }
 
     #[test]

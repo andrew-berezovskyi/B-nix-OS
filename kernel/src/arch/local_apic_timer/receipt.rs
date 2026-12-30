@@ -1,8 +1,8 @@
-//! Two supervisor one-shots and four directed pulses on the same parked owner.
-//! Each transition sets a distinct bit. A later arm cannot erase an earlier
-//! receipt even when the BSP samples a slot during its successor window.
+//! Six boot pulses retain immutable history. Later directed arms use an exact
+//! generation and one reusable four-bit receipt in the same atomic word.
+//! Neither an old IRQ nor a parked predecessor can retire the current arm.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Pulse {
@@ -12,23 +12,31 @@ pub(crate) enum Pulse {
     Repeat,
     AliasFirst,
     AliasSecond,
+    Recall(u32),
 }
 
 // Four ordered bits per pulse: arm, IRQ, EOI, masked supervisor retirement.
 // A successful EOI by itself cannot authorize a successor or a parked route.
-const FIRST_ARM: u32 = 1;
-const NEXT_ARM: u32 = 1 << 4;
-const NEXT_ARMED: u32 = NEXT_ARM | (NEXT_ARM - 1);
-const WAKE_ARM: u32 = 1 << 8;
-const WAKE_ARMED: u32 = WAKE_ARM | (WAKE_ARM - 1);
-const IDLE_ARM: u32 = 1 << 12;
-const IDLE_ARMED: u32 = IDLE_ARM | (IDLE_ARM - 1);
-const FIRST_ALIAS: u32 = 1 << 16;
-const SECOND_ALIAS: u32 = 1 << 20;
-const FIRST_ALIAS_ARMED: u32 = FIRST_ALIAS | (FIRST_ALIAS - 1);
-const SECOND_ALIAS_ARMED: u32 = SECOND_ALIAS | (SECOND_ALIAS - 1);
-const WATCHDOG_ACK: u32 = 1 << 24;
-const CLOSED: u32 = 1 << 31;
+const FIRST_ARM: u64 = 1;
+const NEXT_ARM: u64 = 1 << 4;
+const NEXT_ARMED: u64 = NEXT_ARM | (NEXT_ARM - 1);
+const WAKE_ARM: u64 = 1 << 8;
+const WAKE_ARMED: u64 = WAKE_ARM | (WAKE_ARM - 1);
+const IDLE_ARM: u64 = 1 << 12;
+const IDLE_ARMED: u64 = IDLE_ARM | (IDLE_ARM - 1);
+const FIRST_ALIAS: u64 = 1 << 16;
+const SECOND_ALIAS: u64 = 1 << 20;
+const FIRST_ALIAS_ARMED: u64 = FIRST_ALIAS | (FIRST_ALIAS - 1);
+const SECOND_ALIAS_ARMED: u64 = SECOND_ALIAS | (SECOND_ALIAS - 1);
+const WATCHDOG_ACK: u64 = 1 << 24;
+const CLOSED: u64 = 1 << 31;
+
+// Bits 0..23 remain the immutable boot prefix. Keep WATCHDOG_ACK and CLOSED
+// disjoint from both the reusable nibble and the 32-bit generation tag.
+const BOOT_RETIRED: u64 = (SECOND_ALIAS << 4) - 1;
+const RECALL_ARM: u64 = 1 << 25;
+const GENERATION_SHIFT: u32 = 32;
+const FIRST_RECALL: u32 = 9;
 
 impl Pulse {
     /// The local timer and the physical message use distinct IDT entries.
@@ -36,7 +44,9 @@ impl Pulse {
     pub(crate) const fn vector(self) -> u8 {
         match self {
             Self::Boot | Self::Rearm => 0xf2,
-            Self::Wake => 0xf3,
+            // A fixed IPI carries no generation. This gate is reusable only
+            // after the previous exact join and a fresh empty IRR/ISR check.
+            Self::Wake | Self::Recall(_) => 0xf3,
             Self::Repeat => 0xf5,
             Self::AliasFirst => 0xf6,
             Self::AliasSecond => 0xf7,
@@ -47,7 +57,7 @@ impl Pulse {
         gate == self.vector() && authorized
     }
 
-    fn arm_bit(self) -> u32 {
+    fn arm_bit(self) -> u64 {
         match self {
             Self::Boot => FIRST_ARM,
             Self::Rearm => NEXT_ARM,
@@ -55,69 +65,113 @@ impl Pulse {
             Self::Repeat => IDLE_ARM,
             Self::AliasFirst => FIRST_ALIAS,
             Self::AliasSecond => SECOND_ALIAS,
+            Self::Recall(_) => RECALL_ARM,
         }
+    }
+
+    fn prefix(self) -> Option<u64> {
+        match self {
+            Self::Recall(round) if round >= FIRST_RECALL => {
+                Some(BOOT_RETIRED | (u64::from(round) << GENERATION_SHIFT))
+            }
+            Self::Recall(_) => None,
+            _ => Some(self.arm_bit() - 1),
+        }
+    }
+
+    fn complete(self) -> Option<u64> {
+        Some(self.prefix()? | (self.arm_bit() * 15))
     }
 }
 
-pub(crate) struct Receipt(AtomicU32);
+pub(crate) struct Receipt(AtomicU64);
 
 impl Receipt {
     pub(crate) const fn new() -> Self {
-        Self(AtomicU32::new(0))
+        Self(AtomicU64::new(0))
     }
 
-    fn record(&self, bit: u32) -> bool {
-        // All lower bits, and no other bits, must have been published.
+    fn record(&self, pulse: Pulse, stage: u32) -> bool {
+        let Some(prefix) = pulse.prefix() else {
+            return false;
+        };
+        let bit = pulse.arm_bit();
+        let before = if stage == 0 {
+            match pulse {
+                Pulse::Recall(FIRST_RECALL) => BOOT_RETIRED,
+                // prefix() rejects rounds below FIRST_RECALL. A successor
+                // replaces only the exact prior masked retirement, never EOI.
+                Pulse::Recall(round) => {
+                    let Some(previous) = Pulse::Recall(round - 1).complete() else {
+                        return false;
+                    };
+                    previous
+                }
+                _ => prefix,
+            }
+        } else {
+            prefix | (bit * ((1 << stage) - 1))
+        };
+        let after = prefix | (bit * ((2 << stage) - 1));
         self.0
-            .compare_exchange(
-                bit - 1,
-                (bit - 1) | bit,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
+            .compare_exchange(before, after, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
     pub(crate) fn arm(&self, pulse: Pulse) -> bool {
-        self.record(pulse.arm_bit())
+        self.record(pulse, 0)
     }
 
-    pub(crate) fn armed(&self) -> Option<Pulse> {
-        match self.0.load(Ordering::Acquire) {
+    fn decode_armed(word: u64) -> Option<Pulse> {
+        match word {
             FIRST_ARM => Some(Pulse::Boot),
             NEXT_ARMED => Some(Pulse::Rearm),
             WAKE_ARMED => Some(Pulse::Wake),
             IDLE_ARMED => Some(Pulse::Repeat),
             FIRST_ALIAS_ARMED => Some(Pulse::AliasFirst),
             SECOND_ALIAS_ARMED => Some(Pulse::AliasSecond),
-            _ => None,
+            _ => {
+                let pulse = Pulse::Recall((word >> GENERATION_SHIFT) as u32);
+                (word == (pulse.prefix()? | RECALL_ARM)).then_some(pulse)
+            }
         }
     }
 
+    pub(crate) fn armed(&self) -> Option<Pulse> {
+        Self::decode_armed(self.0.load(Ordering::Acquire))
+    }
+
     pub(crate) fn record_delivery(&self, pulse: Pulse) -> bool {
-        self.record(pulse.arm_bit() << 1)
+        self.record(pulse, 1)
     }
 
     pub(crate) fn record_eoi(&self, pulse: Pulse) -> bool {
-        self.record(pulse.arm_bit() << 2)
+        self.record(pulse, 2)
     }
 
     /// Published by the resumed supervisor, never from the interrupt frame.
     /// The exact predecessor includes this generation's device EOI.
     pub(crate) fn retire(&self, pulse: Pulse) -> bool {
-        self.record(pulse.arm_bit() << 3)
+        self.record(pulse, 3)
     }
 
     /// A historical EOI remains observable in counts, but cannot stand in
     /// for the current idle CPU after rearm, a failed successor or closure.
     pub(crate) fn retired(&self, pulse: Pulse) -> bool {
-        self.0.load(Ordering::Acquire) == (pulse.arm_bit() << 4) - 1
+        pulse
+            .complete()
+            .is_some_and(|word| self.0.load(Ordering::Acquire) == word)
     }
 
     /// Read the actual per-round hardware-frame and EOI observations. A
     /// complete receipt alone does not authorize the final parked handoff.
     pub(crate) fn counts(&self, pulse: Pulse) -> (usize, usize) {
         let bits = self.0.load(Ordering::Acquire);
+        if let Pulse::Recall(round) = pulse
+            && (round < FIRST_RECALL || bits >> GENERATION_SHIFT != u64::from(round))
+        {
+            return (0, 0);
+        }
         let arm = pulse.arm_bit();
         (
             usize::from(bits & (arm << 1) != 0),
@@ -130,8 +184,11 @@ impl Receipt {
     pub(crate) fn record_watchdog(&self) -> bool {
         self.0
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |armed| {
-                matches!(armed, IDLE_ARMED | FIRST_ALIAS_ARMED | SECOND_ALIAS_ARMED)
-                    .then_some(armed | WATCHDOG_ACK | CLOSED)
+                matches!(
+                    Self::decode_armed(armed),
+                    Some(Pulse::Repeat | Pulse::AliasFirst | Pulse::AliasSecond | Pulse::Recall(_))
+                )
+                .then_some(armed | WATCHDOG_ACK | CLOSED)
             })
             .is_ok()
     }
@@ -151,6 +208,91 @@ mod tests {
         Pulse::{Boot, Rearm, Repeat, Wake},
         Receipt,
     };
+
+    fn after_aliases() -> Receipt {
+        let receipt = Receipt::new();
+        for pulse in [
+            Boot,
+            Rearm,
+            Wake,
+            Repeat,
+            super::Pulse::AliasFirst,
+            super::Pulse::AliasSecond,
+        ] {
+            assert!(receipt.arm(pulse));
+            assert!(receipt.record_delivery(pulse));
+            assert!(receipt.record_eoi(pulse));
+            assert!(receipt.retire(pulse));
+        }
+        receipt
+    }
+
+    #[test]
+    fn reused_wake_gate_keeps_the_boot_prefix_and_requires_a_fresh_ordered_receipt() {
+        use super::Pulse::{AliasSecond, Recall};
+        assert!(!Receipt::new().arm(Recall(9)));
+        let receipt = after_aliases();
+        for stale in [0, 7, 8, 10, u32::MAX] {
+            assert!(!receipt.arm(Recall(stale)));
+        }
+        for round in 9..=11 {
+            let pulse = Recall(round);
+            assert!(receipt.arm(pulse));
+            assert!(!receipt.retired(AliasSecond));
+            assert_eq!(receipt.armed(), Some(pulse));
+            assert!(pulse.accepts(Wake.vector(), true));
+            assert!(!pulse.accepts(AliasSecond.vector(), true));
+            assert!(!pulse.accepts(Wake.vector(), false));
+            assert!(!receipt.record_delivery(Wake));
+            assert!(!receipt.record_delivery(Recall(round - 1)));
+            assert!(!receipt.record_eoi(pulse));
+            assert_eq!(receipt.counts(pulse), (0, 0));
+            assert!(receipt.record_delivery(pulse));
+            assert!(!receipt.record_delivery(pulse));
+            assert!(!receipt.record_eoi(Recall(round + 1)));
+            assert!(!receipt.record_watchdog());
+            assert!(!receipt.retire(pulse));
+            assert!(receipt.record_eoi(pulse));
+            assert!(!receipt.arm(Recall(round + 1)));
+            assert!(!receipt.retire(Recall(round - 1)));
+            assert!(receipt.retire(pulse));
+            assert!(receipt.retired(pulse));
+            assert!(!receipt.arm(pulse));
+            assert_eq!(receipt.counts(pulse), (1, 1));
+            assert_eq!(receipt.counts(AliasSecond), (1, 1));
+            assert_eq!(receipt.counts(Wake), (1, 1));
+            assert_eq!(receipt.counts(Recall(round - 1)), (0, 0));
+        }
+    }
+
+    #[test]
+    fn closed_or_expired_recall_cannot_rearm_and_the_last_round_cannot_wrap() {
+        use super::Pulse::Recall;
+        for watchdog in [true, false] {
+            let receipt = after_aliases();
+            assert!(receipt.arm(Recall(9)));
+            if watchdog {
+                assert!(receipt.record_watchdog());
+            } else {
+                receipt.close();
+            }
+            assert_eq!(receipt.watchdog_acknowledged(), watchdog);
+            assert_eq!(receipt.armed(), None);
+            assert!(!receipt.record_delivery(Recall(9)));
+            assert!(!receipt.arm(Recall(10)));
+        }
+        let last = Recall(u32::MAX);
+        let receipt = Receipt(super::AtomicU64::new(
+            Recall(u32::MAX - 1).complete().unwrap(),
+        ));
+        assert!(receipt.arm(last));
+        assert!(receipt.record_delivery(last));
+        assert!(receipt.record_eoi(last));
+        assert!(receipt.retire(last));
+        assert!(!receipt.arm(Recall(0)));
+        assert!(!receipt.arm(Recall(9)));
+        assert!(receipt.retired(last));
+    }
 
     #[test]
     fn later_invalidations_need_new_frames_eois_and_exact_parked_restoration() {

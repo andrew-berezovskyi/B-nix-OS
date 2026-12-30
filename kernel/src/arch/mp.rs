@@ -728,6 +728,14 @@ pub(super) fn timer_control_owned(slot: usize, lapic: u32, generation: u64) -> b
                 directed_destination(NATIVE_BSP.load(Ordering::Acquire), slot)
                     && CONTROL[slot].owns_idle(slot, generation)
             }
+            round if round > SECOND_ALIAS && u32::try_from(round).is_ok() => {
+                // A reusable vector is never a fresh authority. Registration,
+                // sealed boot root and both immutable payloads must still agree.
+                directed_destination(NATIVE_BSP.load(Ordering::Acquire), slot)
+                    && CONTROL[slot].owns_idle(slot, generation)
+                    && PROBE_FLUSH.sealed_peer(slot, paging::root()) == Some(lapic)
+                    && ALIASES.acknowledged(slot, lapic, paging::root()) == Some(2)
+            }
             _ => false,
         }
 }
@@ -778,9 +786,15 @@ pub(super) fn directed_send_observed(slot: usize) -> bool {
 pub(super) fn arm_idle_receiver(slot: usize, lapic: u32, pulse: Pulse) -> bool {
     let generation = pulse.generation();
     paging::interrupts_disabled()
-        && matches!(generation, IDLE_WAKE | FIRST_ALIAS | SECOND_ALIAS)
         && timer_control_owned(slot, lapic, generation)
-        && (pulse == Pulse::Repeat || ALIASES.pending(slot, lapic, paging::root(), generation))
+        && match pulse {
+            Pulse::Repeat => true,
+            Pulse::AliasFirst | Pulse::AliasSecond => {
+                ALIASES.pending(slot, lapic, paging::root(), generation)
+            }
+            Pulse::Recall(_) => generation > SECOND_ALIAS,
+            _ => false,
+        }
         && CONTROL[slot].arm_idle(slot, generation)
 }
 
@@ -926,7 +940,7 @@ fn deliver_aliases(
             queue.idle_ready(slot, generation) || queue.idle_failed(slot, generation)
         }) || !queue.idle_ready(slot, generation)
         {
-            queue.expire_alias_offer(slot, generation);
+            queue.expire_joined_offer(slot, generation);
             queue.expire_idle(slot, generation);
             return Err("heap alias receiver not ready");
         }
@@ -1353,7 +1367,7 @@ fn run_timer_control(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64) {
     for pulse in [Pulse::AliasFirst, Pulse::AliasSecond] {
         let generation = pulse.generation();
         if !bounded_wait(|| queue.claim_idle(slot, generation)) {
-            queue.expire_alias_offer(slot, generation);
+            queue.expire_joined_offer(slot, generation);
             return;
         }
         let exact = || {
