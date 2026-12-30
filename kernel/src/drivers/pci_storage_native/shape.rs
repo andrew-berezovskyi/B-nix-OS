@@ -21,54 +21,35 @@ pub(crate) mod planner;
 #[path = "shape/planner/workspace.rs"]
 mod workspace;
 
-/// A single native snapshot precedes guard installation or verifies a
-/// publication. RootFS still evaluates both copies, but a failed transfer
-/// ends physical submissions for this snapshot, including the peer probe.
+/// Both pairs already passed the profile checks. A scoped operation either
+/// leaves the entire pair alone or publishes once into the other slot while
+/// retaining the exact admitted predecessor, including its root checksum.
 #[cfg(any(test, feature = "storage-write-service"))]
-pub(crate) struct SnapshotReads<'a, D> {
-    device: &'a mut D,
-    retired: bool,
-}
-
-#[cfg(any(test, feature = "storage-write-service"))]
-impl<'a, D> SnapshotReads<'a, D> {
-    pub(crate) fn new(device: &'a mut D) -> Self {
-        Self {
-            device,
-            retired: false,
-        }
+pub(crate) fn retains_scoped_pair(
+    admitted: &bnix_rootfs::publication_guard::Snapshot,
+    observed: &bnix_rootfs::publication_guard::Snapshot,
+    published: bool,
+) -> bool {
+    if published {
+        observed.slot != admitted.slot && observed.previous == admitted.current
+    } else {
+        observed == admitted
     }
 }
 
-#[cfg(any(test, feature = "storage-write-service"))]
-impl<D: bnix_gpt::block::BlockDevice> bnix_gpt::block::BlockDevice for SnapshotReads<'_, D> {
-    // Some preserves the first device error. None is a local refusal.
-    type Error = Option<D::Error>;
-
-    fn geometry(&self) -> bnix_gpt::Geometry {
-        self.device.geometry()
-    }
-
-    fn read_blocks(
-        &mut self,
-        range: core::ops::Range<u64>,
-        output: &mut [u8],
-    ) -> Result<usize, Self::Error> {
-        // All native snapshot metadata is read one sector at a time.
-        if self.retired
-            || range.end.checked_sub(range.start) != Some(1)
-            || range.end > self.geometry().block_count()
-            || output.len() != self.geometry().block_bytes() as usize
-        {
-            return Err(None);
-        }
-        let result = self.device.read_blocks(range, output);
-        if !matches!(&result, Ok(count) if *count == output.len()) {
-            self.retired = true;
-        }
-        result.map_err(Some)
-    }
-}
+#[cfg(any(
+    test,
+    feature = "storage-write-service",
+    feature = "storage-read-guard"
+))]
+#[path = "shape/snapshot_reads.rs"]
+mod snapshot_reads;
+#[cfg(any(
+    test,
+    feature = "storage-write-service",
+    feature = "storage-read-guard"
+))]
+pub(crate) use snapshot_reads::SnapshotReads;
 
 /// Recovery may try the other checkpoint after a read error. Retire the
 /// physical owner and its independent publication maps on transport failure
@@ -128,6 +109,74 @@ pub(crate) fn filled<T: Clone>(length: usize, value: T) -> Result<Vec<T>, &'stat
         .map_err(|_| "native-inventory-allocation")?;
     buffer.resize(length, value);
     Ok(buffer)
+}
+
+#[cfg(test)]
+mod scoped_pair_tests {
+    use super::retains_scoped_pair;
+    use bnix_rootfs::{Checkpoint, publication_guard::Snapshot};
+    use core::num::NonZeroU64;
+
+    fn record(generation: u64, root_lba: u64) -> Checkpoint {
+        Checkpoint {
+            volume: [3; 16],
+            generation: NonZeroU64::new(generation).unwrap(),
+            root_lba,
+            root_checksum: 0x1234_5678,
+        }
+    }
+
+    #[test]
+    fn scoped_publication_keeps_the_exact_predecessor_on_both_slot_transitions() {
+        for (slot, old, new) in [
+            (1, record(12, 8), record(13, 18)),
+            (0, record(13, 17), record(14, 4)),
+        ] {
+            let admitted = Snapshot {
+                slot,
+                current: old,
+                previous: if slot == 1 {
+                    record(7, 2)
+                } else {
+                    record(12, 8)
+                },
+            };
+            let mut observed = Snapshot {
+                slot: slot ^ 1,
+                current: new,
+                previous: old,
+            };
+            assert!(retains_scoped_pair(&admitted, &observed, true));
+            assert!(!retains_scoped_pair(&admitted, &observed, false));
+            observed.slot = slot;
+            assert!(!retains_scoped_pair(&admitted, &observed, true));
+            observed.slot ^= 1;
+            // Unchanged generation, root LBA and volume, different checksum.
+            observed.previous.root_checksum ^= 1;
+            assert!(!retains_scoped_pair(&admitted, &observed, true));
+        }
+    }
+
+    #[test]
+    fn reopened_range_with_no_mutation_requires_the_entire_admitted_pair() {
+        let admitted = Snapshot {
+            slot: 0,
+            current: record(13, 18),
+            previous: record(12, 8),
+        };
+        // Range replay can begin Published without issuing a single command.
+        assert!(retains_scoped_pair(&admitted, &admitted, false));
+        assert!(!retains_scoped_pair(&admitted, &admitted, true));
+        let mut observed = admitted;
+        observed.previous.root_checksum ^= 1;
+        assert!(!retains_scoped_pair(&admitted, &observed, false));
+        observed = admitted;
+        observed.current.root_checksum ^= 1;
+        assert!(!retains_scoped_pair(&admitted, &observed, false));
+        observed = admitted;
+        observed.slot ^= 1;
+        assert!(!retains_scoped_pair(&admitted, &observed, false));
+    }
 }
 
 #[cfg(test)]

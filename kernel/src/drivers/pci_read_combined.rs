@@ -12,6 +12,8 @@ use super::{
 mod wire;
 
 #[cfg(feature = "storage-read-guard")]
+use storage_native::SnapshotReads;
+#[cfg(feature = "storage-read-guard")]
 use wire::report_patch;
 
 #[cfg(feature = "storage-read-guard")]
@@ -82,7 +84,14 @@ fn validate<'device, 'root, D: BlockDevice>(
     #[cfg(not(feature = "storage-read-guard"))]
     let owner = {
         drop(peer_claims);
-        super::prepare_native_mount(device, root, inventory, contract::VOLUME, limits.scan)?
+        super::prepare_native_mount(
+            device,
+            root,
+            inventory,
+            contract::VOLUME,
+            *state,
+            limits.scan,
+        )?
     };
     Ok((summary, owner))
 }

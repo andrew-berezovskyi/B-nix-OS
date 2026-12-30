@@ -15,6 +15,9 @@ mod patch;
 mod planner;
 #[path = "../../../../../kernel/src/drivers/pci_read_combined/preflight.rs"]
 mod preflight;
+#[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/snapshot_reads.rs"]
+mod snapshot_reads;
+use snapshot_reads::SnapshotReads;
 #[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/planner/workspace.rs"]
 mod workspace;
 
@@ -165,6 +168,7 @@ enum BarrierBackend {
     Normal,
     Readback(Observation),
     PairScan(Observation),
+    LastPair(Observation),
     WithholdReply(FlushKind),
     Refuse(FlushKind),
 }
@@ -174,7 +178,7 @@ impl BarrierBackend {
         match self {
             Self::Normal => None,
             Self::Readback(_) => Some(Phase::RootFlush),
-            Self::PairScan(_) => Some(Phase::CheckpointWrite),
+            Self::PairScan(_) | Self::LastPair(_) => Some(Phase::CheckpointWrite),
             Self::WithholdReply(kind) | Self::Refuse(kind) => Some(match kind {
                 FlushKind::Root => Phase::RootFlush,
                 FlushKind::Checkpoint => Phase::CheckpointFlush,
@@ -311,6 +315,16 @@ impl<B: AsRef<[u64]> + AsMut<[u64]>> Fixture<'_, B> {
         if (selected, retained) != (1023, 1021) {
             return Err("combined-host-pair-counts");
         }
+        // Candidate and retained scans consume the mounted banks, but only
+        // the original physical slots still have publication authority.
+        SnapshotReads::new(&mut Readback {
+            source: &mut self.media,
+            observation: match self.backend {
+                BarrierBackend::LastPair(change) => Some(change),
+                _ => None,
+            },
+        })
+        .verify_pair(baseline)?;
         self.guard
             .begin_checkpoint(lba, bytes, &self.banks.current[..selected])
             .map_err(|_| "combined-host-checkpoint-inventory")
@@ -587,6 +601,8 @@ fn patch<B: AsRef<[u64]> + AsMut<[u64]>>(device: &mut Fixture<'_, B>) -> Checkpo
                 "combined-report-source"
             }
             BarrierBackend::PairScan(_) => "combined-preview-inventory",
+            BarrierBackend::LastPair(Observation::Different(_, _)) => "native-precommit-snapshot",
+            BarrierBackend::LastPair(_) => "native-precommit-read",
             BarrierBackend::Readback(_) => "combined-wire",
             BarrierBackend::Normal => unreachable!(),
         };
@@ -845,6 +861,20 @@ fn combined_scale_mounted_slot_requires_real_candidate_and_retained_rescans() {
         Observation::Short(3),
     ] {
         exercise_patch(BarrierBackend::PairScan(change));
+    }
+}
+
+#[test]
+fn combined_scale_refuses_last_pair_drift_after_both_inventory_scans() {
+    // Physical slot zero still names generation seven (root two). Slot one
+    // must still name generation eight (root three) until slot zero commits.
+    for change in [
+        Observation::Different(0, 56),
+        Observation::Unavailable(2),
+        Observation::Different(1, 56),
+        Observation::Short(3),
+    ] {
+        exercise_patch(BarrierBackend::LastPair(change));
     }
 }
 
@@ -1155,7 +1185,10 @@ fn exercise_with<B: AsRef<[u64]> + AsMut<[u64]>>(
         fs::remove_dir(directory).unwrap();
         return;
     }
-    if matches!(backend, BarrierBackend::PairScan(_)) {
+    if matches!(
+        backend,
+        BarrierBackend::PairScan(_) | BarrierBackend::LastPair(_)
+    ) {
         assert_eq!((disk.transport_writes, disk.transport_barriers), (5, 1));
     }
     // The failed owner is terminal. Only a fresh read-only descriptor can

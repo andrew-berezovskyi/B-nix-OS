@@ -157,19 +157,33 @@ impl<'kernel> AddressSpace<'kernel> {
         Ok(())
     }
 
+    // The BSP owns &mut AddressSpace. Live native records also require the
+    // scheduler's direct-map exclusion. Keep this per-root claim disjoint from
+    // the mutable tables and frame count throughout the operation.
+    #[cfg(not(feature = "vm-test"))]
+    fn reserve_edit(
+        activity: &RootActivity<RootIdentity, mp::NativeCpuSlot>,
+        identity: RootIdentity,
+    ) -> Result<impl Drop + '_, Error> {
+        activity.begin_edit(identity).ok_or(Error::Control(
+            "changing process mappings requires an inactive root",
+        ))
+    }
+
     /// Native execution has its own preflight and restoration boundary.
     /// Mapping, allocation and retirement remain subject to require_kernel.
     #[cfg(not(feature = "vm-test"))]
     pub(crate) fn require_dispatch_idle(&self, owner: mp::NativeCpuSlot) -> Result<(), Error> {
         if !paging::interrupts_disabled()
             || paging::root() != self.kernel.root
+            || !paging::local_root_flush_enabled()
             || !self.activity.inactive(self.identity())
             || crate::arch::syscall::bsp_entry(crate::arch::syscall::EntryPhase::Idle)
                 .map(|(slot, _)| slot)
                 != Some(owner)
         {
             return Err(Error::Control(
-                "dispatch requires its idle CPU and inactive process root",
+                "dispatch requires an idle CPU, local CR3 flush policy and inactive process root",
             ));
         }
         Ok(())
@@ -185,6 +199,10 @@ impl<'kernel> AddressSpace<'kernel> {
         assert!(
             paging::interrupts_disabled(),
             "root activation returned with IRQs enabled"
+        );
+        assert!(
+            paging::local_root_flush_enabled(),
+            "root activation lost local CR3 flush policy"
         );
         assert_eq!(
             paging::root(),
@@ -206,7 +224,9 @@ impl<'kernel> AddressSpace<'kernel> {
         permissions: Permissions,
         frames: &mut impl FrameAccess,
     ) -> Result<(), Error> {
-        self.require_inactive()?;
+        Self::require_kernel(self.kernel)?;
+        #[cfg(not(feature = "vm-test"))]
+        let _edit = Self::reserve_edit(&self.activity, self.identity())?;
         let indices = Self::user_indices(page)?;
         let before = self.owned_frames;
         let mut frames = AccountedFrames::new(frames, &mut self.owned_frames);
@@ -229,7 +249,9 @@ impl<'kernel> AddressSpace<'kernel> {
     }
 
     pub(crate) fn protect(&mut self, page: u64, permissions: Permissions) -> Result<(), Error> {
-        self.require_inactive()?;
+        Self::require_kernel(self.kernel)?;
+        #[cfg(not(feature = "vm-test"))]
+        let _edit = Self::reserve_edit(&self.activity, self.identity())?;
         let indices = Self::user_indices(page)?;
         let (table, entry) = self.user_leaf(indices, false)?;
         self.tables
@@ -239,7 +261,9 @@ impl<'kernel> AddressSpace<'kernel> {
     }
 
     pub(crate) fn unmap(&mut self, page: u64, frames: &mut impl FrameAccess) -> Result<(), Error> {
-        self.require_inactive()?;
+        Self::require_kernel(self.kernel)?;
+        #[cfg(not(feature = "vm-test"))]
+        let _edit = Self::reserve_edit(&self.activity, self.identity())?;
         let indices = Self::user_indices(page)?;
         let before = self.owned_frames;
         let mut frames = AccountedFrames::new(frames, &mut self.owned_frames);

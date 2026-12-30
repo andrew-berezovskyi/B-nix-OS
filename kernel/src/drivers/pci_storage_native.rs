@@ -12,12 +12,14 @@ use super::{BYTES, storage_fixture, storage_nested};
 #[path = "pci_storage_native/shape.rs"]
 mod shape;
 
+#[cfg(any(feature = "storage-write-service", feature = "storage-read-guard"))]
+pub(super) use shape::SnapshotReads;
 pub(in crate::drivers::pci) use shape::contract;
 pub(super) use shape::filled;
 #[cfg(feature = "storage-read-guard")]
 pub(super) use shape::patch;
 #[cfg(feature = "storage-write-service")]
-pub(super) use shape::{SnapshotReads, guarded_read, planner::Enrollment};
+pub(super) use shape::{guarded_read, planner::Enrollment, retains_scoped_pair};
 
 pub(super) const FIRST: u64 = 64;
 pub(super) const LAST: u64 = 2047;

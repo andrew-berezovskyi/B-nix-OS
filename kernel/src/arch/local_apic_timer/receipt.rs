@@ -2,7 +2,7 @@
 //! Each transition sets a distinct bit. A later arm cannot erase an earlier
 //! receipt even when the BSP samples a slot during its successor window.
 
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Pulse {
@@ -12,15 +12,17 @@ pub(crate) enum Pulse {
     Repeat,
 }
 
-const FIRST_ARM: u16 = 1;
-const NEXT_ARM: u16 = 8;
-const NEXT_ARMED: u16 = NEXT_ARM | (NEXT_ARM - 1);
-const WAKE_ARM: u16 = 64;
-const WAKE_ARMED: u16 = WAKE_ARM | (WAKE_ARM - 1);
-const IDLE_ARM: u16 = 1 << 9;
-const IDLE_ARMED: u16 = IDLE_ARM | (IDLE_ARM - 1);
-const WATCHDOG_ACK: u16 = 1 << 12;
-const CLOSED: u16 = 1 << 15;
+// Four ordered bits per pulse: arm, IRQ, EOI, masked supervisor retirement.
+// A successful EOI by itself cannot authorize a successor or a parked route.
+const FIRST_ARM: u32 = 1;
+const NEXT_ARM: u32 = 1 << 4;
+const NEXT_ARMED: u32 = NEXT_ARM | (NEXT_ARM - 1);
+const WAKE_ARM: u32 = 1 << 8;
+const WAKE_ARMED: u32 = WAKE_ARM | (WAKE_ARM - 1);
+const IDLE_ARM: u32 = 1 << 12;
+const IDLE_ARMED: u32 = IDLE_ARM | (IDLE_ARM - 1);
+const WATCHDOG_ACK: u32 = 1 << 16;
+const CLOSED: u32 = 1 << 31;
 
 impl Pulse {
     /// The local timer and the physical message use distinct IDT entries.
@@ -37,7 +39,7 @@ impl Pulse {
         gate == self.vector() && authorized
     }
 
-    fn arm_bit(self) -> u16 {
+    fn arm_bit(self) -> u32 {
         match self {
             Self::Boot => FIRST_ARM,
             Self::Rearm => NEXT_ARM,
@@ -47,14 +49,14 @@ impl Pulse {
     }
 }
 
-pub(crate) struct Receipt(AtomicU16);
+pub(crate) struct Receipt(AtomicU32);
 
 impl Receipt {
     pub(crate) const fn new() -> Self {
-        Self(AtomicU16::new(0))
+        Self(AtomicU32::new(0))
     }
 
-    fn record(&self, bit: u16) -> bool {
+    fn record(&self, bit: u32) -> bool {
         // All lower bits, and no other bits, must have been published.
         self.0
             .compare_exchange(
@@ -86,6 +88,18 @@ impl Receipt {
 
     pub(crate) fn record_eoi(&self, pulse: Pulse) -> bool {
         self.record(pulse.arm_bit() << 2)
+    }
+
+    /// Published by the resumed supervisor, never from the interrupt frame.
+    /// The exact predecessor includes this generation's device EOI.
+    pub(crate) fn retire(&self, pulse: Pulse) -> bool {
+        self.record(pulse.arm_bit() << 3)
+    }
+
+    /// A historical EOI remains observable in counts, but cannot stand in
+    /// for the current idle CPU after rearm, a failed successor or closure.
+    pub(crate) fn retired(&self, pulse: Pulse) -> bool {
+        self.0.load(Ordering::Acquire) == (pulse.arm_bit() << 4) - 1
     }
 
     /// Read the actual per-round hardware-frame and EOI observations. A
@@ -129,6 +143,77 @@ mod tests {
     };
 
     #[test]
+    fn exact_parked_retirement_is_distinct_from_the_irq_and_eoi() {
+        let r = Receipt::new();
+        for (pulse, next) in [(Boot, Rearm), (Rearm, Wake), (Wake, Repeat), (Repeat, Boot)] {
+            assert!(!r.retire(pulse));
+            assert!(r.arm(pulse));
+            assert!(!r.retire(pulse));
+            assert!(r.record_delivery(pulse));
+            assert!(!r.retire(pulse));
+            assert!(r.record_eoi(pulse));
+            assert_eq!(r.counts(pulse), (1, 1));
+            assert!(!r.retired(pulse));
+            assert!(!r.arm(next));
+            assert!(!r.retire(next));
+            assert!(r.retire(pulse));
+            assert!(!r.retire(pulse));
+            assert!(r.retired(pulse));
+            assert!(!r.retired(next));
+        }
+        r.close();
+        assert!(!r.retired(Boot) && !r.retired(Repeat));
+        assert_eq!(r.counts(Boot), (1, 1));
+        assert!(!r.arm(Boot));
+    }
+
+    #[test]
+    fn failed_restoration_after_eoi_cannot_retire_or_advance() {
+        let r = Receipt::new();
+        assert!(r.arm(Boot));
+        assert!(r.record_delivery(Boot));
+        assert!(r.record_eoi(Boot));
+        r.close();
+        assert_eq!(r.counts(Boot), (1, 1));
+        assert!(!r.retire(Boot));
+        assert!(!r.retired(Boot));
+        assert!(!r.arm(Rearm));
+    }
+
+    #[test]
+    fn closing_after_eoi_revokes_every_parked_predecessor() {
+        let phases = [Boot, Rearm, Wake, Repeat];
+        for (index, current) in phases.into_iter().enumerate() {
+            let r = Receipt::new();
+            for prior in &phases[..index] {
+                assert!(r.arm(*prior));
+                assert!(r.record_delivery(*prior));
+                assert!(r.record_eoi(*prior));
+                assert!(r.retire(*prior));
+                assert!(r.retired(*prior));
+            }
+            assert!(r.arm(current));
+            for pulse in phases {
+                assert!(!r.retired(pulse));
+            }
+            assert!(r.record_delivery(current));
+            assert!(r.record_eoi(current));
+            // A complete IRQ and EOI do not prove a masked supervisor return.
+            assert!(!r.record_watchdog());
+            r.close();
+            assert_eq!(r.armed(), None);
+            for (i, pulse) in phases.into_iter().enumerate() {
+                let seen = usize::from(i <= index);
+                assert_eq!(r.counts(pulse), (seen, seen));
+                assert!(!r.retired(pulse));
+                assert!(!r.retire(pulse));
+                assert!(!r.arm(pulse));
+            }
+            assert!(!r.watchdog_acknowledged());
+        }
+    }
+
+    #[test]
     fn watchdog_cannot_claim_a_closed_or_delivered_arm() {
         for outcome in 0..3 {
             let r = Receipt::new();
@@ -138,16 +223,30 @@ mod tests {
                 assert!(!r.record_watchdog());
                 assert!(r.record_delivery(pulse));
                 assert!(r.record_eoi(pulse));
+                assert!(r.retire(pulse));
             }
             assert!(!r.record_watchdog());
             assert!(r.arm(Repeat));
             match outcome {
                 0 => r.close(),
-                1 => assert!(r.record_watchdog()),
+                1 => {
+                    assert!(r.record_watchdog());
+                    // Check before close(): the fallback itself must be terminal.
+                    assert!(r.watchdog_acknowledged());
+                    assert_eq!(r.armed(), None);
+                    for pulse in [Boot, Rearm, Wake, Repeat] {
+                        assert!(!r.retired(pulse));
+                        assert!(!r.record_delivery(pulse));
+                        assert!(!r.record_eoi(pulse));
+                        assert!(!r.retire(pulse));
+                        assert!(!r.arm(pulse));
+                    }
+                }
                 _ => {
                     assert!(r.record_delivery(Repeat));
                     assert!(!r.record_watchdog());
                     assert!(r.record_eoi(Repeat));
+                    assert!(r.retire(Repeat));
                 }
             }
             assert!(!r.record_watchdog());
@@ -176,6 +275,7 @@ mod tests {
         assert!(!r.arm(Rearm));
         assert!(!r.record_eoi(Rearm));
         assert!(r.record_eoi(Boot));
+        assert!(r.retire(Boot));
         assert_eq!(r.counts(Boot), (1, 1));
         assert_eq!(r.counts(Rearm), (0, 0));
     }
@@ -186,7 +286,9 @@ mod tests {
         assert!(r.arm(Boot));
         assert!(r.record_delivery(Boot));
         assert!(r.record_eoi(Boot));
+        assert!(r.retire(Boot));
         assert!(r.arm(Rearm));
+        assert!(!r.retired(Boot));
         assert_eq!(r.armed(), Some(Rearm));
         assert_eq!(r.counts(Boot), (1, 1));
         assert!(!r.record_delivery(Boot));
@@ -195,6 +297,7 @@ mod tests {
         assert!(r.record_delivery(Rearm));
         assert_eq!(r.counts(Rearm), (1, 0));
         assert!(r.record_eoi(Rearm));
+        assert!(r.retire(Rearm));
         assert_eq!(r.armed(), None);
         for pulse in [Boot, Rearm] {
             assert_eq!(r.counts(pulse), (1, 1));
@@ -210,6 +313,7 @@ mod tests {
         assert!(r.arm(Boot));
         assert!(r.record_delivery(Boot));
         assert!(r.record_eoi(Boot));
+        assert!(r.retire(Boot));
         assert!(r.arm(Rearm));
         r.close();
         assert_eq!(r.armed(), None);
@@ -221,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn third_vector_needs_both_prior_eois_and_cannot_reuse_either_timer() {
+    fn third_vector_needs_both_prior_retirements_and_cannot_reuse_either_timer() {
         let r = Receipt::new();
         for prior in [Boot, Rearm] {
             assert!(!r.arm(Wake));
@@ -230,6 +334,7 @@ mod tests {
             assert!(r.record_delivery(prior));
             assert!(!r.arm(Wake));
             assert!(r.record_eoi(prior));
+            assert!(r.retire(prior));
         }
         assert_eq!(r.counts(Wake), (0, 0));
         assert!(r.arm(Wake));
@@ -239,6 +344,7 @@ mod tests {
         assert!(r.record_delivery(Wake));
         assert!(!r.record_eoi(Rearm));
         assert!(r.record_eoi(Wake));
+        assert!(r.retire(Wake));
         assert_eq!(r.armed(), None);
         for phase in [Boot, Rearm, Wake] {
             assert_eq!(r.counts(phase), (1, 1));
@@ -256,6 +362,7 @@ mod tests {
                 assert!(r.arm(pulse));
                 assert!(r.record_delivery(pulse));
                 assert!(r.record_eoi(pulse));
+                assert!(r.retire(pulse));
             }
             assert!(r.arm(Wake));
             assert!(!r.record_eoi(Boot));
@@ -288,6 +395,7 @@ mod tests {
                 assert!(r.record_delivery(previous));
                 assert!(!r.arm(Repeat));
                 assert!(r.record_eoi(previous));
+                assert!(r.retire(previous));
             }
             assert!(r.arm(Repeat));
             assert_eq!(r.armed(), Some(Repeat));
@@ -305,6 +413,7 @@ mod tests {
                 assert!(r.record_delivery(Repeat));
                 assert!(!r.record_eoi(Wake));
                 assert!(r.record_eoi(Repeat));
+                assert!(r.retire(Repeat));
                 assert_eq!(r.counts(Repeat), (1, 1));
             }
             assert_eq!(r.armed(), None);

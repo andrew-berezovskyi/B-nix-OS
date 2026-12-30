@@ -2,7 +2,7 @@
 
 ## December 30
 
-[Candidate and gates](../checkpoints/2026-12-30.md). Kernel owns BSP return witnesses, service isolation and AP withdrawal. Platform owns inventory projection and staged readback. QA owns independent traces and negative controls. Lead serializes VM runs and publishes exact validated commits. Preserve the archived December 29 handoff outside the stack.
+[Candidate and gates](../checkpoints/2026-12-30.md). Kernel owns BSP return witnesses, service isolation and AP withdrawal. Kernel must bind dispatch identity through local restore before remote TLB and AP admission. Platform owns inventory projection, staged readback and the shared combined-volume bootstrap. QA owns independent traces and negative controls. Lead serializes VM runs and publishes exact validated commits. Preserve the archived December 29 handoff outside the stack.
 
 ## Previous work
 

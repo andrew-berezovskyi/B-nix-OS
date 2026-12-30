@@ -1,9 +1,18 @@
 //! The optional supervisor protections required by one ordinary boot.
 //! Keep per-CPU feature availability distinct from the active control bits.
 
+pub(crate) const PGE: u64 = 1 << 7;
+pub(crate) const PCIDE: u64 = 1 << 17;
 const SMEP: u64 = 1 << 20;
 const SMAP: u64 = 1 << 21;
 const IF_AC: u64 = (1 << 9) | (1 << 18);
+
+/// Independent of the optional SMEP/SMAP policy. Native dispatch relies
+/// on a plain CR3 reload dropping all local translations for the old root.
+#[cfg(any(test, not(feature = "vm-test")))]
+pub(crate) fn flushes_on_root_switch(cr4: u64) -> bool {
+    cr4 & (PGE | PCIDE) == 0
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Policy {
@@ -73,6 +82,19 @@ mod tests {
         assert_eq!(NEITHER.target(BOTH, KERNEL), Some(KERNEL));
         assert_eq!(NEITHER.target(BOTH, KERNEL | SMAP), None);
         assert_eq!(NEITHER.target(BOTH, KERNEL | SMEP), None);
+    }
+
+    #[test]
+    fn optional_protections_cannot_attest_translation_retirement() {
+        for controls in [KERNEL, KERNEL | SMEP, KERNEL | SMAP, KERNEL | SMEP | SMAP] {
+            let policy = Policy::active(controls);
+            assert!(flushes_on_root_switch(controls));
+            for retained in [1 << 7, 1 << 17, (1 << 7) | (1 << 17)] {
+                let changed = controls | retained;
+                assert!(policy.confirms(changed, 2, true));
+                assert!(!flushes_on_root_switch(changed));
+            }
+        }
     }
 
     #[test]

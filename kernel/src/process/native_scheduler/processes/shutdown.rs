@@ -75,6 +75,26 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_without_an_inactive_root_receipt_blocks_reclamation_even_after_queue_drain() {
+        let owner = Owner::new().unwrap();
+        let inbox = Mail::new();
+        let maps = DirectMap::new();
+        let active = maps.try_slice(1).unwrap().bind(1).unwrap();
+        assert_eq!(
+            active.withdraw(1, || Err::<(), _>("active peer root")),
+            Err("active peer root")
+        );
+        assert!(owner.is_drained() && inbox.is_empty());
+        for _ in 0..2 {
+            assert_eq!(
+                ready(&owner, &inbox, &maps),
+                Err("shutdown with an active native map loan")
+            );
+            assert!(maps.try_spawn().is_none());
+        }
+    }
+
+    #[test]
     fn external_refusal_keeps_the_edit_and_every_live_record_until_retry_finishes() {
         let owner = Owner::new().unwrap();
         let inbox = Mail::new();
@@ -97,7 +117,7 @@ mod tests {
         assert_eq!(cleanup, Err("external retirement failed"));
         assert_eq!(attempts, [1, 2, 0]);
         assert_eq!(live, [Some(0), None, Some(1), Some(2)]);
-        assert!(maps.try_slice().is_none());
+        assert!(maps.try_slice(0).is_err());
         assert!(maps.try_spawn().is_none());
         drop(permit);
     }
@@ -109,7 +129,7 @@ mod tests {
         let maps = DirectMap::new();
         let id = ThreadId::new(7).unwrap();
         owner.register_balanced(id, 1).unwrap();
-        let held = maps.try_slice().unwrap();
+        let held = maps.try_slice(0).unwrap();
         assert_eq!(
             ready(&owner, &inbox, &maps),
             Err("shutdown with an active native map loan")
@@ -121,12 +141,12 @@ mod tests {
         drop(held);
         let proof = preflight(&owner, &inbox, &maps, 0, || Some(0)).unwrap();
         assert_eq!(proof.cpu, 0);
-        assert!(maps.try_slice().is_none());
+        assert!(maps.try_slice(0).is_err());
         assert!(maps.try_spawn().is_none());
         owner.revoke_inactive(0).unwrap();
         assert!(owner.is_drained());
         drop(proof);
-        assert!(maps.try_slice().is_some());
+        assert!(maps.try_slice(0).is_ok());
     }
 
     #[test]
@@ -146,7 +166,7 @@ mod tests {
             ready(&owner, &inbox, &maps),
             Err("shutdown with a native map editor")
         );
-        assert!(maps.try_slice().is_none());
+        assert!(maps.try_slice(0).is_err());
         drop(editor);
         assert_eq!(ready(&owner, &inbox, &maps), Ok(()));
     }
@@ -160,7 +180,7 @@ mod tests {
             .register_balanced(ThreadId::new(9).unwrap(), 1)
             .unwrap();
         let run = owner.dispatch(0).unwrap().unwrap();
-        let active = maps.try_slice().unwrap();
+        let active = maps.try_slice(0).unwrap().bind(0).unwrap();
         let (ticket, receiver) = inbox.reserve_pair(0, 0, run.generation()).unwrap();
         assert!(matches!(
             preflight(&owner, &inbox, &maps, 0, || None::<usize>),
@@ -185,7 +205,7 @@ mod tests {
             ready(&owner, &inbox, &maps),
             Err("shutdown with an active native map loan")
         );
-        drop(active);
+        active.withdraw(0, || Ok::<(), ()>(())).unwrap();
         assert_eq!(ready(&owner, &inbox, &maps), Ok(()));
     }
 }

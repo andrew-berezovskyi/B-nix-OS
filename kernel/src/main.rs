@@ -154,7 +154,7 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
                             boot_inventory.as_ref(),
                             &mut registry,
                             |device, tables, frames| {
-                                let identity = device.volume_id();
+                                let identity = device.mount_identity()?;
                                 use process::native_mount::WriteMode;
                                 let mode = if device.nested_fixed_range_profile() {
                                     WriteMode::NestedFixedRange(device.fixed_range_policy()?)

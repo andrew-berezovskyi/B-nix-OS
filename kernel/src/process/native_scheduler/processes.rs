@@ -191,6 +191,7 @@ pub(in crate::process) enum Event {
     #[cfg(not(feature = "vm-test"))]
     SleepParked(Pid, u64, u64),
     SpawnReturned(Pid, i64),
+    #[cfg(feature = "vm-test")]
     FileReturned,
 }
 
@@ -472,8 +473,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
     #[cfg(not(feature = "vm-test"))]
     fn next_run(
         owners: &RunnableOwner<N, OWNER_QUEUES, N>,
+        cpu: crate::arch::mp::NativeCpuSlot,
     ) -> Result<runnable_owner::BoundRun<crate::arch::mp::NativeCpuSlot>, Error> {
-        let cpu = Self::dispatch_cpu()?;
         owners
             .dispatch_local(cpu)
             .map_err(|_| Error::Control("native queue dispatch ownership failed"))?
@@ -592,9 +593,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 }
                 Ok(Event::SpawnReturned(id, result))
             }
+            #[cfg(not(feature = "vm-test"))]
+            Ok(Slice::Blocked(Blocking::File(_))) => {
+                unreachable!("native file replies are reduced on the originating slot")
+            }
+            #[cfg(feature = "vm-test")]
             Ok(Slice::Blocked(Blocking::File(request))) => {
-                #[cfg(not(feature = "vm-test"))]
-                self.verify_live_root(index);
                 let result = if let Some(service) = external {
                     let credentials = self.credentials(id).expect("dispatched process is live");
                     let live = self.live[index].as_mut().unwrap();
@@ -1133,12 +1137,14 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let mut trace_yield_successor = false;
         let outcome = 'schedule: loop {
             let selected_record;
-            let (lease, pending, ready_owner, active, descriptors, roots, selected_index) = {
+            let lifecycle;
+            let (lease, pending, ready_owner, descriptors, roots, selected_index) = {
                 let Self {
                     owners,
                     waiting,
                     console,
                     archive_files: files,
+                    identities,
                     live,
                     root_ledger,
                     completions,
@@ -1196,12 +1202,24 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 // No grant, root pin, inbox row or queue lock exists yet.
                 // A concurrent ELF editor must leave the ready FIFO intact.
                 // Only this BSP dispatcher owns the boot timer wake path.
-                let Some(active) = NATIVE_MAPS.try_slice() else {
-                    timer.idle_until_tick();
-                    continue;
+                let cpu = match Self::dispatch_cpu() {
+                    Ok(cpu) => cpu,
+                    Err(error) => break 'schedule Err(error),
+                };
+                let permit = match NATIVE_MAPS.try_slice(cpu.index()) {
+                    Ok(permit) => permit,
+                    Err(direct_map::Refusal::Closed) => {
+                        timer.idle_until_tick();
+                        continue;
+                    }
+                    Err(direct_map::Refusal::InvalidSlot | direct_map::Refusal::AlreadyCharged) => {
+                        break 'schedule Err(Error::Control(
+                            "invalid or occupied native map reader",
+                        ));
+                    }
                 };
                 let trace = core::mem::take(&mut trace_yield_successor);
-                let run = match Self::next_run(owners) {
+                let run = match Self::next_run(owners, cpu) {
                     Ok(dispatch) => dispatch,
                     Err(error) => break 'schedule Err(error),
                 };
@@ -1218,11 +1236,15 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 let row = descriptors.witness();
                 let index = row.index();
                 selected_record = &mut live[index];
+                // Keep identity lookup with the BSP. Neither credentials nor a
+                // lifecycle reference enter the lease or its completion.
+                lifecycle = &*identities;
                 let selected = execution::DispatchSlot {
                     record: &mut *selected_record,
                     row,
                     registry: root_ledger,
                     inbox: completions,
+                    permit,
                 };
                 let (lease, pending) = execution::ExecutionLease::prepare(
                     run,
@@ -1230,19 +1252,11 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     console.may_read(id),
                     external.is_some(),
                 );
-                (
-                    lease,
-                    pending,
-                    owners,
-                    active,
-                    descriptors,
-                    &*root_ledger,
-                    index,
-                )
+                (lease, pending, owners, descriptors, &*root_ledger, index)
             };
             // The BSP is still the only admitted executor. Its synchronous
             // publication must satisfy this particular reducer witness.
-            lease.execute(ready_owner, active);
+            lease.execute(ready_owner);
             let Ok(returned) = pending.try_reduce(ready_owner) else {
                 panic!("missing exact native completion for bootstrap reduction");
             };
@@ -1260,15 +1274,13 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 }
                 continue;
             }
-            // This archive-only reply needs one task and one disjoint BSP
-            // descriptor row. Descriptors stay with the reducer. The exact
-            // receiver and root receipt have both been consumed above.
-            if external.is_none()
-                && let Ok(Slice::Blocked(Blocking::File(request))) = returned.result
-            {
+            // A file reply needs one task and its exact service row. The
+            // BSP consumed both the receiver and the inactive root receipt;
+            // no mutable scheduler, peer record or leaf guard spans I/O.
+            if let Ok(Slice::Blocked(Blocking::File(request))) = returned.result {
                 let run = returned.run;
                 assert_eq!(selected_index, returned.index);
-                let record = selected_record.as_mut().expect("live archive caller");
+                let record = selected_record.as_mut().expect("live native file caller");
                 assert_eq!(record.id, run.thread());
                 let task = &mut record.task;
                 roots
@@ -1277,7 +1289,18 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 let files = descriptors
                     .for_return(returned.index, run.thread())
                     .expect("exact archive receipt owner");
-                let result = native_files::serve(files, &mut task.space, archive, request);
+                // Resolve only after validating the returned physical slot.
+                // A mounted service owns the whole request, including refusal
+                // and close. Never retry a failed request through the archive.
+                let result = if let Some(service) = external.as_deref_mut() {
+                    let id = run.thread();
+                    let credentials = lifecycle
+                        .credentials(id)
+                        .expect("dispatched process is live");
+                    service.serve(id, credentials, &mut task.space, request)
+                } else {
+                    native_files::serve(files, &mut task.space, archive, request)
+                };
                 roots
                     .verify(selected_index, Self::root_reservation(task))
                     .expect("registered native root lifetime");
@@ -1335,7 +1358,6 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                         assert!(scheduler.space(Pid::new(result as u64).unwrap()).is_some());
                     }
                 }
-                Ok(Event::FileReturned) => {}
                 Ok(Event::InitTerminal(outcome)) => break Ok(outcome),
                 Err(error) => break Err(error),
             }

@@ -1,0 +1,170 @@
+"""Negative controls for the post-barrier ordinary volume verifier."""
+
+import errno
+import unittest
+
+from native_precommit_failure import FAILED, RELEASE, Probe
+import native_volume_release_failure as base
+
+
+def sample():
+    events = [dict(event="ready", bytes=2097152, readonly=False)]
+    events.extend(dict(event="read", offset=lba * 512, length=512)
+                  for lba in (*range(34), 4095, *range(4063, 4095), 64, 66, 65, 72))
+    timing = []
+    for n, sector in enumerate([78, 79, 80, 81, 82, None], 1):
+        key = dict(ordinal=n, operation="write" if sector else "flush")
+        events.extend([dict(event="request", offset=(sector or 0) * 512, length=512 if sector else 0, **key),
+                       dict(event="applied", durable=sector is None, **key), dict(event="reply", **key)])
+        if sector is None:
+            for i, name in enumerate(("request", "fsync_start", "fsync_end", "reply_start")):
+                timing.append(dict(event=name, mono_ns=i + 6, **key))
+        timing.append(dict(event="reply_end", mono_ns=n if sector else 10, **key))
+    events.extend(dict(event="read", offset=sector * 512, length=512) for sector in [82, 81, 73, 80])
+    events.append(dict(event="precommit_eio", offset=32768, length=512))
+    for t in [12, 13]:
+        events.append(dict(event="drain_refused", errno=errno.EIO))
+        timing.append(dict(event="drain_refused", mono_ns=t))
+    events.append(dict(event="end", result="disconnect", mutations=6))
+    lines = []
+
+    def submit(offset, size, op, fail=False):
+        cookie = 0 if op == "2 (disconnect)" else 1
+        lines.append(f"nbd_send_request {{ .from = {offset}, .len = {size}, .cookie = {cookie}, "
+                     f".flags = 0x0, .type = {op} }}")
+        if cookie:
+            result = "5 (EIO)" if fail else "0 (success)"
+            lines.append(f"nbd_receive_simple_reply {{ .error = {result}, cookie = 1 }}")
+
+    for i, event in enumerate(e for e in events if e["event"] in ("request", "read", "precommit_eio")):
+        if i:
+            lines.extend(["virtio_queue_notify vdev"] * (2 if i == 1 else 1))
+        error = event["event"] == "precommit_eio"
+        op = {"write": "1 (write)", "flush": "3 (flush)"}.get(event.get("operation"), "0 (read)")
+        submit(event["offset"], event["length"], op, error)
+        if i:
+            lines.append(f"virtio_blk_req_complete status {int(error)}")
+    submit(0, 0, "3 (flush)", True)
+    submit(0, 0, "3 (flush)", True)
+    submit(0, 0, "2 (disconnect)")
+    return events, timing, "\n".join(lines) + "\n"
+
+
+def serial(reopen):
+    records = [
+        base.BOOT_REGISTRY, base.ROUTE,
+        b"BNIX_PCI_HOTPLUG_WINDOW kind=memory base=0000000081000000 end=0000000081100000",
+        b"BNIX_PCI_HOTPLUG_WINDOW kind=prefetch base=000000c000000000 end=000000c000100000",
+        base.HOTPLUG_READY,
+        b"BNIX_STORAGE_DEVICE_CLAIM generation=1 bdf=01:00.0 vendor=1af4 device=1042 first=01 last=02 "
+        b"memory_start=0000000081000000 memory_end=0000000081100000 "
+        b"prefetch_start=000000c000000000 prefetch_end=000000c000100000 active=1",
+        b"BNIX_STORAGE_GUARD_HEAP phase=allocate live_before=52864 live_after=53888 allocations_before=7 allocations_after=11",
+        base.INIT_STARTED, base.ORIGINAL if reopen else b"storage-rw-stage-failure-ok",
+        b"init: native child reaped status=23", base.INIT_RETIRED,
+    ]
+    if reopen:
+        records.extend([
+            RELEASE + b"0 owners=0 descriptors=0",
+            b"BNIX_STORAGE_NATIVE_WRITE_FILES owners=1 retired=1 archive_opens=0 persistent_opens=1 "
+            b"persistent_read_bytes=600 persistent_written_bytes=0 retired_open=0 descriptors=0",
+        ])
+    else:
+        records.extend([
+            b"BNIX_STORAGE_NATIVE_EXIT_FAILURE recovery_required=1 owners=1 retired=1 "
+            b"live_owners=0 live_descriptors=0 retired_open=1",
+            RELEASE + b"1 owners=0 descriptors=0", base.PRIMARY,
+        ])
+    records.extend([
+        b"BNIX_STORAGE_GUARD_HEAP phase=retire live_before=53760 live_after=52736 allocations_before=10 allocations_after=6",
+        base.DEVICE_RELEASE,
+    ])
+    if reopen:
+        records.extend([
+            b"BNIX_STORAGE_NATIVE_SERVICE outcome=ready bdf=01:00.0 initial_generation=12 generation=12 "
+            b"slot=1 previous_generation=7 root_lba=8 directories=1 files=1 file_bytes=600 "
+            b"commits=0 writes=0 flushes=0 readonly=0 " + base.TEARDOWN, b"BNIX_BOOT_OK",
+        ])
+    else:
+        records.extend([FAILED, b"BNIX_PANIC panicked at kernel/src/main.rs:187:45:", base.PANIC_MESSAGE])
+    return b"\n".join(records) + b"\n"
+
+
+class PrecommitEvidence(unittest.TestCase):
+    def test_barrier_and_post_stop_drains(self):
+        events, timing, qemu = sample()
+        probe = Probe(False)
+        probe.check_transcript(events, timing, qemu, 11)
+        for stop in (9, 12, 14):
+            with self.assertRaises(ValueError):
+                probe.check_transcript(events, timing, qemu, stop)
+        for i in range(len(timing)):
+            with self.assertRaises(ValueError):
+                probe.check_transcript(events, timing[:i] + timing[i + 1:], qemu, 11)
+
+    def test_each_read_and_response_is_required(self):
+        events, timing, qemu = sample()
+        for i in range(len(events)):
+            with self.assertRaises(ValueError):
+                Probe(False).check_transcript(events[:i] + events[i + 1:], timing, qemu, 11)
+
+    def test_late_guest_and_wrong_device_status_rejected(self):
+        events, timing, qemu = sample()
+        for bad in (qemu + "virtio_queue_notify late\n", qemu.replace("status 1", "status 0"),
+                    qemu.replace("32768", "33280"), qemu.replace("(EIO)", "(success)"),
+                    qemu.replace("1 (write)", "0 (read)", 1), qemu.split("\n", 4)[-1],
+                    qemu.replace("virtio_blk_req_complete status 0\n", "", 1)):
+            with self.assertRaises(ValueError):
+                Probe(False).check_transcript(events, timing, bad, 11)
+
+    def test_restart_rejects_mutation_and_unstaged_image(self):
+        events, timing, qemu = sample()
+        with self.assertRaises(ValueError):
+            Probe(True).check_transcript(events, timing, qemu, 11)
+        with self.assertRaises(ValueError):
+            Probe(False).check_media(events, timing, qemu, bytes(2097152), 11)
+
+    def test_serial_guard_deltas_and_retirement_order(self):
+        for reopen in (False, True):
+            probe = Probe(reopen)
+            raw = serial(reopen)
+            probe.check_serial(raw)
+            for before, after in ((b"live_after=53888", b"live_after=53887"),
+                                  (b"allocations_after=11", b"allocations_after=10"),
+                                  (b"live_after=52736", b"live_after=52737"),
+                                  (b"allocations_after=6", b"allocations_after=7")):
+                with self.subTest(reopen=reopen, field=before), self.assertRaisesRegex(ValueError, "guard memory"):
+                    probe.check_serial(raw.replace(before, after))
+            retire = next(line for line in base.lines(raw) if b"phase=retire" in line) + b"\n"
+            stripped = raw.replace(retire, b"")
+            for marker in (RELEASE, base.DEVICE_RELEASE + b"\n"):
+                misplaced = stripped.replace(marker, retire + marker if marker == RELEASE else marker + retire)
+                with self.subTest(reopen=reopen, marker=marker), self.assertRaises(ValueError):
+                    probe.check_serial(misplaced)
+
+    def test_serial_rejects_conflicting_duplicate_verdicts(self):
+        for reopen in (False, True):
+            probe = Probe(reopen)
+            raw = serial(reopen)
+            probe.check_serial(raw)
+            for prefix in (b"BNIX_STORAGE_VOLUME_RELEASE ", b"BNIX_STORAGE_NATIVE_SERVICE ",
+                           b"BNIX_STORAGE_NATIVE_WRITE_FILES " if reopen else b"BNIX_STORAGE_NATIVE_EXIT_FAILURE "):
+                line = next(record for record in base.lines(raw) if record.startswith(prefix))
+                conflicting = line.replace(b"retired=1", b"retired=0").replace(b"owners=0", b"owners=2")
+                conflicting = conflicting.replace(b"frames_restored=1", b"frames_restored=0")
+                self.assertNotEqual(line, conflicting)
+                with self.subTest(reopen=reopen, prefix=prefix), self.assertRaisesRegex(ValueError, "duplicate owner"):
+                    probe.check_serial(raw.replace(line, conflicting + b"\n" + line))
+
+    def test_restart_requires_original_report_and_zero_publication(self):
+        probe = Probe(True)
+        raw = serial(True)
+        probe.check_serial(raw)
+        for before, after in ((base.ORIGINAL, base.ORIGINAL[:-1] + b"!"),
+                              (base.ORIGINAL, base.ORIGINAL * 2), (b"slot=1", b"slot=0"),
+                              (b"generation=12 slot=", b"generation=13 slot="),
+                              (b"commits=0", b"commits=1"), (b"writes=0", b"writes=1"),
+                              (b"flushes=0", b"flushes=1"), (b"persistent_read_bytes=600", b"persistent_read_bytes=599"),
+                              (b"BNIX_BOOT_OK", b"BNIX_PANIC unexpected\nBNIX_BOOT_OK")):
+            with self.subTest(field=before[:24]), self.assertRaises(ValueError):
+                probe.check_serial(raw.replace(before, after))

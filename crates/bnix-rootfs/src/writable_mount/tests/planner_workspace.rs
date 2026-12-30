@@ -530,6 +530,84 @@ fn release_empty(mut owner: WritableMount<'_, LoanDisk, 3, 2>) -> ReleaseEvidenc
 }
 
 #[test]
+fn pre_scanned_writable_admission_rejects_a_new_pair_before_opening_the_owner() {
+    for loaned in [false, true] {
+        for case in 0..=4 {
+            let mut disk = LoanDisk::new();
+            let addresses = disk.workspace.as_ref().unwrap().addresses();
+            let state = crate::recover(&mut disk, &mut [0; WIDTH]).unwrap();
+            let mut pair = Snapshot {
+                slot: state.slot,
+                current: state.checkpoint,
+                previous: state.other.unwrap(),
+            };
+            let volume = match case {
+                1 => {
+                    disk.inner.sectors.swap(0, 1);
+                    VOLUME
+                }
+                2 => {
+                    pair.previous.root_checksum ^= 1;
+                    VOLUME
+                }
+                3 => {
+                    pair.current.root_checksum ^= 1;
+                    VOLUME
+                }
+                4 => [0xab; 16],
+                _ => VOLUME,
+            };
+            let original = disk.inner.sectors;
+            let before = disk.inner.reads;
+            let attempt = if loaned {
+                WritableMount::<_, 3, 2>::mount_workspace_snapshot(
+                    &mut disk,
+                    volume,
+                    pair,
+                    MountSectors {
+                        root: &mut [0; WIDTH],
+                        inventory_root: &mut [0; WIDTH],
+                        inventory_leaf: &mut [0; WIDTH],
+                        inventory_inode: &mut [0; WIDTH],
+                    },
+                    8,
+                )
+            } else {
+                WritableMount::<_, 3, 2>::mount_snapshot(
+                    &mut disk,
+                    volume,
+                    pair,
+                    &mut [0; WIDTH],
+                    inventory::Scratch {
+                        nodes: &mut [inventory::Node::default(); 8],
+                        jobs: &mut [inventory::DirectoryJob::default(); 2],
+                        claims: &mut [EMPTY; 24],
+                        root: &mut [0; WIDTH],
+                        leaf: &mut [0; WIDTH],
+                        inode: &mut [0; WIDTH],
+                    },
+                    8,
+                )
+            }
+            .map(release_empty);
+            match case {
+                0 => assert_eq!(attempt.unwrap().last_verified_checkpoint, pair.current),
+                4 => assert_eq!(attempt, Err(Error::Mount(MountError::VolumeMismatch))),
+                _ => assert_eq!(attempt, Err(Error::Mount(MountError::SnapshotChanged))),
+            }
+            if case != 0 {
+                assert_eq!(disk.inner.reads - before, 4);
+            }
+            disk.check_returned();
+            assert_eq!(disk.loans, usize::from(loaned));
+            assert_eq!(disk.workspace.as_ref().unwrap().addresses(), addresses);
+            assert!(disk.events.is_empty());
+            assert_eq!(disk.inner.sectors, original);
+        }
+    }
+}
+
+#[test]
 fn planner_workspace_mount_matches_explicit_admission_and_restores_on_errors() {
     // The exact old mount result and read count are the independent control
     // for ordinary validated media and failures at each admission phase.
