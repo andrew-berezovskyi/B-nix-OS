@@ -77,7 +77,7 @@ pub(super) fn project(
 /// are read. The projected boundary is compared in scratch and discarded.
 /// A caller must first establish the exact generation-eight report mapping.
 #[inline(never)]
-pub(super) fn preflight(device: &mut impl BlockDevice) -> Result<(), &'static str> {
+pub(in super::super) fn preflight(device: &mut impl BlockDevice) -> Result<(), &'static str> {
     let mut projected = [0; WIDTH];
     let mut oracle = [0; WIDTH];
     for destination in [1105, 1106] {

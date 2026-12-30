@@ -30,6 +30,7 @@ Run `cargo xtask test --suite storage-combined-service` on Linux with pinned dep
 
 - Reject a mismatched GPT identity and a writable attachment without serving the volume.
 - Reject a correctly re-encoded alternate name on the retained generation 9 leaf (partition LBA 54), even though generation 10 references leaf 1110. Require the specific combined-wire refusal with full teardown, two valid checkpoint/root bindings and no media changes. This exact fixture policy does not authenticate arbitrary volumes.
+- On the 9/8 pair, independently damage a retained source byte hidden under the edit (partition sector 102767, byte 510) and an active replacement byte (1106, byte 2). Both roots and checkpoint CRCs remain valid. Refuse the former with combined-report-source and the latter with combined-wire before serving userspace. For 10/9, check the replacement pages without relying on the two old sectors no longer referenced by either generation.
 - Admit only generation pairs 8/7, 9/8 and 10/9 under the tag 0x43 policy. Check both roots and the exact metadata layout. Read and verify the full 32 MiB file in 131072 calls with eight ordered progress records, EOF, owner retirement and device release.
 - Boot the stock image separately and reject all private commands. Do not count the shell probe as an ordinary stock mount.
 

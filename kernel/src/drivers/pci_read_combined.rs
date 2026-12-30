@@ -11,13 +11,8 @@ use super::{
 #[path = "pci_storage_native/shape/wire.rs"]
 mod wire;
 
-// Import the same source projection as the portable planner test. It takes
-// a read-only partition and never inspects staged sectors on fresh media.
 #[cfg(feature = "storage-read-guard")]
-use contract::WIDTH;
-#[cfg(feature = "storage-read-guard")]
-#[path = "pci_storage_native/shape/wire/report_patch.rs"]
-mod report_patch;
+use wire::report_patch;
 
 #[cfg(feature = "storage-read-guard")]
 #[path = "pci_read_combined/guard.rs"]

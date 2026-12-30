@@ -158,8 +158,7 @@ fn patch_pages(
     verify(device, 1108, sector)
 }
 
-// The read-only guest imports this same source projection independently.
-#[cfg(test)]
+// The reader and the portable pre-commit check share this projection.
 #[path = "wire/report_patch.rs"]
 pub(super) mod report_patch;
 
@@ -237,7 +236,7 @@ pub(crate) fn inspect(device: &mut impl BlockDevice, generation: u64) -> Result<
         verify(device, slot, &sector)?;
     }
     // The independently encoded oracle retains the original pages as well.
-    // Skip only report payload sectors; no payload is buffered here.
+    // Validate the boundary payload separately from this metadata walk.
     for lba in 4..=1104u64 {
         match lba {
             4..=54 => directory_page(
@@ -250,7 +249,18 @@ pub(crate) fn inspect(device: &mut impl BlockDevice, generation: u64) -> Result<
         }
         verify(device, lba, &sector)?;
     }
+    if generation == 9 {
+        // The retained generation still points at both original sectors.
+        // Reading only the active file would miss damage under the edit.
+        report_patch::preflight(device)?;
+    }
     if generation >= 9 {
+        // Generation ten retains generation nine, not eight. Its old source
+        // sectors may be free, so compare the shared new pages independently.
+        for destination in [1105, 1106] {
+            report_patch::expected(destination, &mut sector)?;
+            verify(device, destination, &sector)?;
+        }
         patch_pages(device, &mut sector)?;
     }
     if generation == 10 {

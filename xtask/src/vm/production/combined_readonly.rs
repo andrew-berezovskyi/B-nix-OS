@@ -98,9 +98,14 @@ fn run(profile: Profile) -> Result {
             ("masked-left", MaskedLeft, true, None),
             ("masked-right", MaskedRight, true, None),
         ];
+        let recovery_checks = [
+            ("retained-source", RetainedSource, true, None),
+            ("active-patch", ActivePatch, true, None),
+        ];
         for (name, phase, readonly, generation) in cases
             .into_iter()
             .chain(source_checks.into_iter().filter(|_| guarded))
+            .chain(recovery_checks.into_iter().filter(|_| !guarded))
         {
             let reject_generation = guarded && matches!(phase, Patched | Created);
             let generation = generation.filter(|_| !reject_generation);
@@ -140,6 +145,13 @@ fn run(profile: Profile) -> Result {
             } else if reject_generation {
                 checkpoint(disk.path(), if phase == Patched { 9 } else { 10 })?;
                 "refused reason=combined-initial-generation".to_owned()
+            } else if matches!(phase, RetainedSource | ActivePatch) {
+                checkpoint(disk.path(), 9)?;
+                if phase == RetainedSource {
+                    "refused reason=combined-report-source".to_owned()
+                } else {
+                    "refused reason=combined-wire".to_owned()
+                }
             } else if matches!(phase, MaskedLeft | MaskedRight) {
                 checkpoint(disk.path(), 8)?;
                 "refused reason=combined-report-source".to_owned()

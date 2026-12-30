@@ -81,6 +81,8 @@ pub(crate) enum CombinedPhase {
     InitialName,
     MaskedLeft,
     MaskedRight,
+    RetainedSource,
+    ActivePatch,
     WrongTag,
 }
 
@@ -90,6 +92,10 @@ impl CombinedPhase {
             Self::Initial => INITIAL_SHA256,
             Self::MaskedLeft => "71b3acf96a1c9d24ee655f5969e9361324716a2de6bccdc4ab69a4621c359910",
             Self::MaskedRight => "5f48b6e2adf2ec8d983b5b5587aab0b60bfe4d951e50d010abb33c5ac7cb17e1",
+            Self::RetainedSource => {
+                "8ad7c01837670b8db2b16d55c44ed5e822975e31ee02e28028e8580bf74778f3"
+            }
+            Self::ActivePatch => "0a9c3ebdf9f8c9c719280f749dfe88f61c338f30844ee3cfa94d8ea1fcd75f9f",
             Self::Patched => PATCHED_SHA256,
             Self::Created => CREATED_SHA256,
             Self::InitialName => "7f679b5021baff270eb21e9bae5bcc13cb3bcf1211dcf244d05dedead847dc5c",
@@ -104,7 +110,14 @@ impl CombinedPhase {
         // A different disk GUID also changes the derived partition GUID.
         // Both GPT copies and all inner volume sectors remain well-formed.
         let mut image = initial_image(if self == Self::WrongTag { 0x42 } else { TAG });
-        if matches!(self, Self::Patched | Self::Created | Self::RetainedName) {
+        if matches!(
+            self,
+            Self::Patched
+                | Self::Created
+                | Self::RetainedName
+                | Self::RetainedSource
+                | Self::ActivePatch
+        ) {
             expected_patch(&mut image);
         }
         if matches!(self, Self::Created | Self::RetainedName) {
@@ -116,7 +129,8 @@ impl CombinedPhase {
         // Flip only a byte the prospective five-byte patch would hide.
         // Source validation must precede projection onto either fragment.
         match self {
-            Self::MaskedLeft => sector(&mut image, 102_767)[510] ^= 1,
+            Self::MaskedLeft | Self::RetainedSource => sector(&mut image, 102_767)[510] ^= 1,
+            Self::ActivePatch => sector(&mut image, 1106)[2] ^= 1,
             Self::MaskedRight => sector(&mut image, 2_000)[2] ^= 1,
             _ => {}
         }
@@ -1093,6 +1107,26 @@ fn combined_scale_prospective_patch_requires_intact_pair_and_all_staged_bytes() 
     full_compare(&path, &image);
     overwrite(0, &next);
     assert_eq!(check(0, &next), rejected);
+    wire::inspect(&mut open_media(&path, false), 9).unwrap();
+    // After slot zero changes, generation eight is still a recovery root.
+    // Its two replaced sectors are invisible to a generation-nine file read.
+    for (lba, offset, reason) in [
+        (102_767, WIDTH - 2, "combined-report-source"),
+        (2_000, 2, "combined-report-source"),
+        (1105, WIDTH - 2, "combined-wire"),
+        (1106, 2, "combined-wire"),
+    ] {
+        let page = sector(&mut image, lba);
+        page[offset] ^= 1;
+        overwrite(lba, page);
+        assert_eq!(
+            wire::inspect(&mut open_media(&path, false), 9),
+            Err(reason),
+            "corrupted report boundary at {lba}"
+        );
+        page[offset] ^= 1;
+        overwrite(lba, page);
+    }
     wire::inspect(&mut open_media(&path, false), 9).unwrap();
     drop(file);
     fs::remove_file(path).unwrap();
