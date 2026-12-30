@@ -49,11 +49,15 @@ impl Pulse {
             Self::Repeat => mp::IDLE_WAKE,
             Self::AliasFirst => mp::FIRST_ALIAS,
             Self::AliasSecond => mp::SECOND_ALIAS,
+            Self::Recall(round) => u64::from(round),
         }
     }
 
     fn guarded_idle(self) -> bool {
-        matches!(self, Self::Repeat | Self::AliasFirst | Self::AliasSecond)
+        matches!(
+            self,
+            Self::Repeat | Self::AliasFirst | Self::AliasSecond | Self::Recall(_)
+        )
     }
 
     fn resume(self) -> u64 {
@@ -523,7 +527,7 @@ extern "C" fn bnix_ap_boot_timer_irq(frame: *const HardwareFrame, gate: u8) {
     let authorized = match pulse {
         Pulse::Boot | Pulse::Rearm => true,
         Pulse::Wake => mp::directed_send_observed(slot),
-        Pulse::Repeat | Pulse::AliasFirst | Pulse::AliasSecond => {
+        Pulse::Repeat | Pulse::AliasFirst | Pulse::AliasSecond | Pulse::Recall(_) => {
             mp::idle_send_authorized(slot, pulse)
         }
     };

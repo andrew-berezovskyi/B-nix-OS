@@ -73,6 +73,16 @@ pub(in crate::arch) fn send(boot: &Boot, slot: usize, pulse: Pulse) -> Result<()
         Pulse::Repeat => Pulse::Wake,
         Pulse::AliasFirst => Pulse::Repeat,
         Pulse::AliasSecond => Pulse::AliasFirst,
+        // The receiver can advance the reused gate only from masked retirement
+        // of its exact predecessor. Its current arm must still be live; neither
+        // the historical alias nor the original wake counts can stand alone.
+        Pulse::Recall(_)
+            if super::SLOTS
+                .get(slot)
+                .is_some_and(|owner| owner.receipt.armed() == Some(pulse)) =>
+        {
+            Pulse::AliasSecond
+        }
         _ => return Err("only exact directed generations can issue a physical command"),
     };
     let sender = local_apic::detect(true)?;
