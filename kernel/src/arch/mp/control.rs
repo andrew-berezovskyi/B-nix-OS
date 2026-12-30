@@ -444,11 +444,18 @@ impl Queue {
                 && self.change(owner, generation, Self::FINAL_REPARKED, Self::FINAL_JOINED))
     }
 
-    /// Boot accounting needs both halves even for an irrevocably parked
-    /// peer. Only the open JOIN can satisfy offer_after_join's CAS.
-    pub(super) fn idle_joined(&self, owner: usize, generation: u64) -> bool {
+    fn reusable_joined(&self, owner: usize, generation: u64) -> bool {
         self.matches(owner, generation, Self::IDLE_JOINED)
-            || (generation == 8 && self.matches(owner, generation, Self::FINAL_JOINED))
+    }
+
+    /// Boot needs the sealed receiver for the last alias. A reusable JOIN
+    /// could still be consumed by another sender just after observation.
+    pub(super) fn idle_joined(&self, owner: usize, generation: u64) -> bool {
+        if generation == 8 {
+            self.matches(owner, generation, Self::FINAL_JOINED)
+        } else {
+            self.reusable_joined(owner, generation)
+        }
     }
 
     /// Reject a failed local preparation before it can publish READY.
@@ -590,10 +597,11 @@ impl AliasBatch {
     /// Two local operations cannot attest the sender's final readback.
     /// Only the exact joined second alias can qualify a parked peer.
     pub(super) fn joined_for(&self, queue: &Queue, slot: usize, lapic: u32, root: u64) -> bool {
-        queue.idle_joined(slot, 8) && self.acknowledged(slot, lapic, root) == Some(2)
+        queue.idle_joined(slot, 8) && self.applied_count(slot, lapic, root) == Some(2)
     }
 
-    pub(super) fn acknowledged(&self, slot: usize, lapic: u32, root: u64) -> Option<usize> {
+    /// AP-local payload history alone never attests BSP readback or closure.
+    pub(super) fn applied_count(&self, slot: usize, lapic: u32, root: u64) -> Option<usize> {
         let count = match self.phase.load(Ordering::Acquire) {
             2 => 0,
             4 => 1,
@@ -1072,16 +1080,13 @@ mod tests {
             assert!(q.begin_idle_send(1, 6));
             for current in 6..=8 {
                 let next = current + 1;
-                let first = if peer_first {
+                let repark: fn(&Queue, usize, u64) -> bool = if current == 6 {
                     Queue::idle_reparked
                 } else {
-                    Queue::idle_sent
+                    Queue::alias_reparked
                 };
-                let last = if peer_first {
-                    Queue::idle_sent
-                } else {
-                    Queue::idle_reparked
-                };
+                let first = if peer_first { repark } else { Queue::idle_sent };
+                let last = if peer_first { Queue::idle_sent } else { repark };
                 assert!(!q.offer_alias(1, next));
                 assert!(first(&q, 1, current));
                 assert!(!q.offer_alias(1, next));
@@ -1165,7 +1170,7 @@ mod tests {
             assert!(!q.offer_after_join(1, 0));
             assert!(!q.offer_after_join(1, u64::MAX));
             assert!(!q.expire_joined_offer(1, 9));
-            assert!(q.idle_joined(1, 8));
+            assert!(q.reusable_joined(1, 8));
             if stop == 0 {
                 assert!(q.offer_after_join(1, 9));
                 assert!(q.expire_joined_offer(1, 9));
@@ -1224,6 +1229,7 @@ mod tests {
 
     fn sealed_eighth(q: &Queue) {
         assert!(q.idle_joined(1, 8));
+        assert!(!q.reusable_joined(1, 8));
         assert!(!q.idle_joined(2, 8));
         assert!(!q.idle_joined(1, 9));
         assert!(!q.idle_sent(1, 8));
@@ -1282,6 +1288,26 @@ mod tests {
     }
 
     #[test]
+    fn a_reusable_join_with_both_local_invalidations_is_not_a_halted_boot_route() {
+        const ROOT: u64 = 0x4000;
+        let pages = [0xffff_8000_0000_9000, 0xffff_8000_0102_3000];
+        let q = sending_last_alias();
+        let batch = AliasBatch::new();
+        assert!(batch.publish(1, 19, ROOT, pages));
+        for (generation, expected) in [(7, pages[0]), (8, pages[1])] {
+            assert!(batch.apply(1, 19, ROOT, generation, |page| page == expected));
+        }
+        assert!(q.idle_sent(1, 8));
+        assert!(q.idle_reparked(1, 8));
+        assert!(q.reusable_joined(1, 8));
+        assert_eq!(batch.applied_count(1, 19, ROOT), Some(2));
+        assert!(!q.idle_joined(1, 8));
+        assert!(!batch.joined_for(&q, 1, 19, ROOT));
+        assert!(q.offer_after_join(1, 9));
+        assert!(!batch.joined_for(&q, 1, 19, ROOT));
+    }
+
+    #[test]
     fn finished_payload_cannot_replace_the_second_physical_send_confirmation() {
         const ROOT: u64 = 0x4000;
         let pages = [0xffff_8000_0000_9000, 0xffff_8000_0102_3000];
@@ -1305,12 +1331,12 @@ mod tests {
                     assert!(q.idle_sent(1, 7));
                     assert!(q.idle_reparked(1, 7));
                     assert!(q.idle_joined(1, 7));
-                    assert_eq!(batch.acknowledged(1, 19, ROOT), Some(1));
+                    assert_eq!(batch.applied_count(1, 19, ROOT), Some(1));
                 }
             }
             // The peer completed both payloads while the second ICR sender
             // still lacked its readback. Even a complete AP half is not JOIN.
-            assert_eq!(batch.acknowledged(1, 19, ROOT), Some(2));
+            assert_eq!(batch.applied_count(1, 19, ROOT), Some(2));
             assert!(!batch.joined_for(&q, 1, 19, ROOT));
             if receiver_first {
                 assert!(q.alias_reparked(1, 8));
@@ -1332,7 +1358,7 @@ mod tests {
             assert!(!batch.joined_for(&q, 1, 18, ROOT));
             assert!(!batch.joined_for(&q, 1, 19, ROOT + 0x1000));
             assert!(!batch.joined_for(&q, 2, 19, ROOT));
-            assert_eq!(batch.acknowledged(1, 19, ROOT), Some(2));
+            assert_eq!(batch.applied_count(1, 19, ROOT), Some(2));
         }
     }
 
@@ -1341,7 +1367,7 @@ mod tests {
         let batch = AliasBatch::new();
         let pages = [0xffff_8000_0000_9000, 0xffff_8000_0102_3000];
         let denied = |_| panic!("no foreign operation");
-        assert_eq!(batch.acknowledged(1, 19, 0x4000), None);
+        assert_eq!(batch.applied_count(1, 19, 0x4000), None);
         assert!(!batch.publish(1, 19, 0x4000, [pages[0]; 2]));
         assert!(!batch.publish(1, 19, 0x4000, [1, pages[1]]));
         assert!(!batch.publish(1, 19, 0, pages));
@@ -1358,28 +1384,28 @@ mod tests {
         ] {
             assert!(!batch.apply(slot, id, root, generation, denied));
         }
-        assert_eq!(batch.acknowledged(1, 19, 0x4000), Some(0));
+        assert_eq!(batch.applied_count(1, 19, 0x4000), Some(0));
         for (i, page) in pages.into_iter().enumerate() {
             let generation = 7 + i as u64;
             assert!(batch.pending(1, 19, 0x4000, generation));
             assert!(batch.apply(1, 19, 0x4000, generation, |address| {
                 assert_eq!(address, page);
-                assert_eq!(batch.acknowledged(1, 19, 0x4000), None);
+                assert_eq!(batch.applied_count(1, 19, 0x4000), None);
                 assert!(!batch.apply(1, 19, 0x4000, generation, denied));
                 true
             }));
             assert!(!batch.apply(1, 19, 0x4000, generation, denied));
-            assert_eq!(batch.acknowledged(1, 19, 0x4000), Some(i + 1));
-            assert_eq!(batch.acknowledged(1, 18, 0x4000), None);
+            assert_eq!(batch.applied_count(1, 19, 0x4000), Some(i + 1));
+            assert_eq!(batch.applied_count(1, 18, 0x4000), None);
         }
-        assert_eq!(batch.acknowledged(2, 19, 0x4000), None);
-        assert_eq!(batch.acknowledged(1, 19, 0x5000), None);
+        assert_eq!(batch.applied_count(2, 19, 0x4000), None);
+        assert_eq!(batch.applied_count(1, 19, 0x5000), None);
         let failed = AliasBatch::new();
         assert!(failed.publish(1, 19, 0x4000, pages));
         assert!(!failed.apply(1, 19, 0x4000, 7, |_| false));
         assert!(!failed.apply(1, 19, 0x4000, 7, denied));
         assert!(!failed.apply(1, 19, 0x4000, 8, denied));
-        assert_eq!(failed.acknowledged(1, 19, 0x4000), None);
+        assert_eq!(failed.applied_count(1, 19, 0x4000), None);
     }
 
     #[test]
