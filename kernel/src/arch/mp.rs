@@ -1393,7 +1393,7 @@ fn run_timer_control(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64) {
             queue.expire_idle(slot, generation);
             return;
         }
-        if !queue.idle_reparked(slot, generation) {
+        if !queue.alias_reparked(slot, generation) {
             super::halt();
         }
     }

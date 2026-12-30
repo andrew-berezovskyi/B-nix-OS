@@ -328,6 +328,10 @@ impl Queue {
     const IDLE_OFFER: u64 = 28;
     const IDLE_MISSED: u64 = 29;
     const IDLE_PREP_FAILED: u64 = 30;
+    // Like IDLE_REPARKED and IDLE_JOINED, except this receiver is leaving
+    // the control loop permanently. Neither state is a successor authority.
+    const FINAL_REPARKED: u64 = 31;
+    const FINAL_JOINED: u64 = 32;
 
     /// A single acquire avoids passing over a short-lived predecessor during
     /// its transition to the next job. Only this one successor carries proof.
@@ -416,15 +420,35 @@ impl Queue {
             || self.change(owner, generation, Self::IDLE_SENT, Self::IDLE_JOINED)
     }
 
+    /// The second alias is the final job before the current AP masks and
+    /// halts forever. Seal admission in the receiver's own CAS, even if the
+    /// sender has yet to finish. Publishing a reusable JOIN then closing it
+    /// would briefly allow an offer to a CPU that is already leaving.
+    pub(super) fn alias_reparked(&self, owner: usize, generation: u64) -> bool {
+        match generation {
+            7 => self.idle_reparked(owner, generation),
+            8 => {
+                self.change(owner, generation, Self::IDLE_SENDING, Self::FINAL_REPARKED)
+                    || self.change(owner, generation, Self::IDLE_SENT, Self::FINAL_JOINED)
+            }
+            _ => false,
+        }
+    }
+
     /// Only the BSP after its one physical send and local register readback
     /// can contribute the sender's half. No CAS reissues a hardware command.
     pub(super) fn idle_sent(&self, owner: usize, generation: u64) -> bool {
         self.change(owner, generation, Self::IDLE_SENDING, Self::IDLE_SENT)
             || self.change(owner, generation, Self::IDLE_REPARKED, Self::IDLE_JOINED)
+            || (generation == 8
+                && self.change(owner, generation, Self::FINAL_REPARKED, Self::FINAL_JOINED))
     }
 
+    /// Boot accounting needs both halves even for an irrevocably parked
+    /// peer. Only the open JOIN can satisfy offer_after_join's CAS.
     pub(super) fn idle_joined(&self, owner: usize, generation: u64) -> bool {
         self.matches(owner, generation, Self::IDLE_JOINED)
+            || (generation == 8 && self.matches(owner, generation, Self::FINAL_JOINED))
     }
 
     /// Reject a failed local preparation before it can publish READY.
@@ -1178,6 +1202,85 @@ mod tests {
         assert!(q.idle_joined(1, max));
     }
 
+    fn sending_last_alias() -> Queue {
+        let q = Queue::new();
+        preparing_idle(&q);
+        assert!(q.arm_idle(1, 6));
+        assert!(q.begin_idle_send(1, 6));
+        assert!(q.idle_reparked(1, 6));
+        assert!(q.idle_sent(1, 6));
+        for generation in [7, 8] {
+            assert!(q.offer_alias(1, generation));
+            assert!(q.claim_idle(1, generation));
+            assert!(q.arm_idle(1, generation));
+            assert!(q.begin_idle_send(1, generation));
+            if generation == 7 {
+                assert!(q.idle_sent(1, generation));
+                assert!(q.alias_reparked(1, generation));
+            }
+        }
+        q
+    }
+
+    fn sealed_eighth(q: &Queue) {
+        assert!(q.idle_joined(1, 8));
+        assert!(!q.idle_joined(2, 8));
+        assert!(!q.idle_joined(1, 9));
+        assert!(!q.idle_sent(1, 8));
+        assert!(!q.alias_reparked(1, 8));
+        assert!(!q.expire_idle(1, 8));
+        assert!(!q.expire_joined_offer(1, 9));
+        assert!(!q.offer_after_join(1, 9));
+        assert!(!q.claim_idle(1, 9));
+        assert!(!q.arm_idle(1, 9));
+        assert!(!q.begin_idle_send(1, 9));
+        assert!(q.idle_joined(1, 8));
+    }
+
+    #[test]
+    fn final_park_closes_the_channel_in_either_join_order_and_needs_both_halves() {
+        for receiver_first in [true, false] {
+            let q = sending_last_alias();
+            assert!(!q.alias_reparked(2, 8));
+            assert!(!q.alias_reparked(1, 7));
+            assert!(!q.alias_reparked(1, 9));
+            if receiver_first {
+                assert!(q.alias_reparked(1, 8));
+            } else {
+                assert!(q.idle_sent(1, 8));
+            }
+            assert!(!q.idle_joined(1, 8));
+            assert!(!q.offer_after_join(1, 9));
+            if receiver_first {
+                assert!(q.idle_sent(1, 8));
+            } else {
+                assert!(q.alias_reparked(1, 8));
+            }
+            sealed_eighth(&q);
+        }
+    }
+
+    #[test]
+    fn competing_successor_cannot_capture_a_transient_open_join_before_halt() {
+        let q = sending_last_alias();
+        let gate = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            let bsp = scope.spawn(|| {
+                gate.wait();
+                q.idle_sent(1, 8)
+            });
+            let peer = scope.spawn(|| {
+                gate.wait();
+                q.alias_reparked(1, 8)
+            });
+            gate.wait();
+            assert!(!q.offer_after_join(1, 9));
+            assert!(bsp.join().unwrap());
+            assert!(peer.join().unwrap());
+        });
+        sealed_eighth(&q);
+    }
+
     #[test]
     fn finished_payload_cannot_replace_the_second_physical_send_confirmation() {
         const ROOT: u64 = 0x4000;
@@ -1210,7 +1313,7 @@ mod tests {
             assert_eq!(batch.acknowledged(1, 19, ROOT), Some(2));
             assert!(!batch.joined_for(&q, 1, 19, ROOT));
             if receiver_first {
-                assert!(q.idle_reparked(1, 8));
+                assert!(q.alias_reparked(1, 8));
                 assert!(!batch.joined_for(&q, 1, 19, ROOT));
             }
             if confirmed {
@@ -1219,7 +1322,7 @@ mod tests {
                 // Mirror the sender error path. Failure to expire an already
                 // reparked peer cannot supply the missing sender proof.
                 assert_eq!(q.expire_idle(1, 8), !receiver_first);
-                assert!(!q.idle_reparked(1, 8));
+                assert!(!q.alias_reparked(1, 8));
                 assert!(!q.begin_idle_send(1, 8));
                 assert!(!q.offer_alias(1, 8));
             }
