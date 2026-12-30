@@ -143,6 +143,13 @@ pub(crate) fn guarded_read<B: AsRef<[u64]> + AsMut<[u64]>, E>(
 #[path = "shape/patch.rs"]
 pub(crate) mod patch;
 
+#[cfg(any(
+    feature = "storage-read-guard",
+    all(test, feature = "storage-write-service")
+))]
+#[path = "shape/patch/heap.rs"]
+mod heap;
+
 // All enrolled native roots have a single 512-byte index page. Every non-root
 // identity fits one 16-byte entry and can claim up to 29 payload extents.
 pub(crate) const SINGLE_PAGE: Demand = {
