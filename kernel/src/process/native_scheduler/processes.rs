@@ -231,6 +231,16 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 .expect("initial ready owner"),
             BSP_QUEUE
         );
+        #[cfg(not(feature = "vm-test"))]
+        {
+            let routes = owners
+                .boot_snapshot(INIT)
+                .expect("invalid initial scheduler routes");
+            crate::arch::serial::line(format_args!(
+                "BNIX_SCHED_BOOT_ROUTES bsp_slot={} parked={} parked_mask=0x{:x} eligible={}",
+                routes.bsp_slot, routes.parked, routes.parked_mask, routes.eligible
+            ));
+        }
         Self {
             live,
             archive_files,

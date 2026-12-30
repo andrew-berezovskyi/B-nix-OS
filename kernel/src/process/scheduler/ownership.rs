@@ -189,6 +189,16 @@ pub(crate) enum Disposition {
     Retired,
 }
 
+/// Boot observations convey no queue or task authority.
+#[cfg(any(not(feature = "vm-test"), test))]
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct BootSnapshot {
+    pub(crate) bsp_slot: Cpu,
+    pub(crate) parked: usize,
+    pub(crate) parked_mask: u64,
+    pub(crate) eligible: usize,
+}
+
 pub(crate) struct Owners<const N: usize, const C: usize, const Q: usize> {
     entries: [Option<Thread>; N],
     ready: [ReadyQueue<Q>; C],
@@ -228,6 +238,65 @@ impl<const N: usize, const C: usize, const Q: usize> Owners<N, C, Q> {
             };
         }
         Ok(table)
+    }
+
+    /// Observe the installed admission policy and sole initial task together.
+    /// Hardware slots are dense at boot, except that an unconfirmed cohort
+    /// leaves only the BSP at its original physical slot.
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(crate) fn boot_snapshot(&self, init: ThreadId, physical: &[u8; C]) -> Option<BootSnapshot> {
+        let mut live = self.entries.iter().flatten();
+        let initial = live.next()?;
+        if live.next().is_some()
+            || initial.id != init
+            || initial.affinity != 1
+            || initial.state != (State::Ready { cpu: 0, order: 1 })
+            || self.generation != 1
+            || self.reservations != [0; C]
+        {
+            return None;
+        }
+
+        let bsp_slot = usize::from(physical[0]);
+        let mut parked_mask = 0_u64;
+        let mut parked = 0;
+        let mut eligible = 0;
+        for (queue, (&admission, &slot)) in self.admission.iter().zip(physical).enumerate() {
+            let fifo = &self.ready[queue];
+            if fifo.head != 0
+                || fifo.len != usize::from(queue == 0)
+                || fifo
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .any(|(index, &entry)| entry != (queue == 0 && index == 0).then_some(init))
+            {
+                return None;
+            }
+            match admission {
+                Admission::Eligible if queue == 0 && bsp_slot < C => eligible += 1,
+                Admission::Absent if queue != 0 && slot == u8::MAX => {}
+                Admission::ParkedKernel if queue == parked + 1 => {
+                    // Secondary queue ordinals skip the physical bootstrap slot.
+                    let expected = queue - usize::from(queue <= bsp_slot);
+                    if usize::from(slot) != expected {
+                        return None;
+                    }
+                    parked_mask |= 1_u64 << expected;
+                    parked += 1;
+                }
+                _ => return None,
+            }
+        }
+        if parked != 0 && bsp_slot > parked {
+            return None;
+        }
+        Some(BootSnapshot {
+            bsp_slot,
+            parked,
+            parked_mask,
+            eligible,
+        })
     }
 
     pub(crate) fn register(&mut self, id: ThreadId, affinity: u64, cpu: Cpu) -> Result<(), Error> {
