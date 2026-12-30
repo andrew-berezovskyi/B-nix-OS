@@ -3,7 +3,9 @@
 import errno
 import unittest
 
-from native_precommit_failure import FAILED, PUBLISHED_RELEASE, READBACK_ERROR, RELEASE, Probe, check_published_reads
+from native_precommit_failure import (
+    FAILED, PRECOMMIT_ERROR, PUBLISHED_RELEASE, READBACK_ERROR, RELEASE, Probe, check_published_reads,
+)
 import native_volume_release_failure as base
 
 
@@ -50,7 +52,7 @@ def sample():
     return events, timing, "\n".join(lines) + "\n"
 
 
-def serial(reopen):
+def serial(reopen, postcommit=False):
     records = [
         base.BOOT_REGISTRY, base.ROUTE,
         b"BNIX_PCI_HOTPLUG_WINDOW kind=memory base=0000000081000000 end=0000000081100000",
@@ -60,9 +62,13 @@ def serial(reopen):
         b"memory_start=0000000081000000 memory_end=0000000081100000 "
         b"prefetch_start=000000c000000000 prefetch_end=000000c000100000 active=1",
         b"BNIX_STORAGE_GUARD_HEAP phase=allocate live_before=52864 live_after=53888 allocations_before=7 allocations_after=11",
-        base.INIT_STARTED, base.ORIGINAL if reopen else b"storage-rw-stage-failure-ok",
-        b"init: native child reaped status=23", base.INIT_RETIRED,
+        base.INIT_STARTED,
     ]
+    if reopen:
+        records.append(base.ORIGINAL)
+    else:
+        records.extend([READBACK_ERROR if postcommit else PRECOMMIT_ERROR, b"storage-rw-stage-failure-ok"])
+    records.extend([b"init: native child reaped status=23", base.INIT_RETIRED])
     if reopen:
         records.extend([
             RELEASE + b"0 owners=0 descriptors=0",
@@ -87,7 +93,12 @@ def serial(reopen):
         ])
     else:
         records.extend([FAILED, b"BNIX_PANIC panicked at kernel/src/main.rs:187:45:", base.PANIC_MESSAGE])
-    return b"\n".join(records) + b"\n"
+    raw = b"\n".join(records) + b"\n"
+    if reopen and postcommit:
+        raw = raw.replace(RELEASE, PUBLISHED_RELEASE).replace(base.ORIGINAL, base.PUBLISHED)
+        raw = raw.replace(b"initial_generation=12 generation=12 slot=1 previous_generation=7 root_lba=8 ",
+                          b"initial_generation=13 generation=13 slot=0 previous_generation=12 root_lba=18 ")
+    return raw
 
 
 class PostcommitEvidence(unittest.TestCase):
@@ -106,9 +117,8 @@ class PostcommitEvidence(unittest.TestCase):
 
     def test_only_correct_error_before_retirement(self):
         probe = Probe(False, postcommit=True)
-        before = serial(False)
-        marker = b"storage-rw-stage-failure-ok"
-        raw = before.replace(marker, READBACK_ERROR + b"\n" + marker)
+        raw = serial(False, postcommit=True)
+        before = raw.replace(READBACK_ERROR + b"\n", b"")
         probe.check_serial(raw)
         for bad in (before, raw.replace(READBACK_ERROR, READBACK_ERROR + b"\n" + READBACK_ERROR),
                     raw.replace(b"Request(Io)", b"Timeout"), raw.replace(b"READBACK_FAILURE", b"FLUSH_FAILURE"),
@@ -122,9 +132,7 @@ class PostcommitEvidence(unittest.TestCase):
     def test_reopen_requires_new_payload_and_generation(self):
         probe = Probe(True, postcommit=True)
         old = serial(True)
-        raw = old.replace(RELEASE, PUBLISHED_RELEASE).replace(base.ORIGINAL, base.PUBLISHED)
-        raw = raw.replace(b"initial_generation=12 generation=12 slot=1 previous_generation=7 root_lba=8 ",
-                          b"initial_generation=13 generation=13 slot=0 previous_generation=12 root_lba=18 ")
+        raw = serial(True, postcommit=True)
         probe.check_serial(raw)
         for bad in (old, raw.replace(base.PUBLISHED, base.ORIGINAL), raw.replace(PUBLISHED_RELEASE, RELEASE),
                     raw.replace(b"slot=0", b"slot=1"), raw.replace(b"previous_generation=12", b"previous_generation=7")):
@@ -137,7 +145,43 @@ class PostcommitEvidence(unittest.TestCase):
             Probe(False, postcommit=True).check_transcript(events, timing, qemu, 11)
 
 
+    def test_reopen_rejects_readback_receipts_even_after_boot(self):
+        for postcommit in (False, True):
+            raw = serial(True, postcommit)
+            probe = Probe(True, postcommit)
+            probe.check_serial(raw)
+            for marker in (PRECOMMIT_ERROR, READBACK_ERROR):
+                for bad in (raw.replace(base.INIT_STARTED, base.INIT_STARTED + b"\n" + marker),
+                            raw + marker + b"\n", raw + marker):
+                    with self.subTest(postcommit=postcommit, marker=marker), self.assertRaisesRegex(
+                            ValueError, "checkpoint READ"):
+                        probe.check_serial(bad)
+
+
 class PrecommitEvidence(unittest.TestCase):
+    def test_precommit_requires_one_exact_device_cause_before_retirement(self):
+        probe = Probe(False)
+        raw = serial(False)
+        expected = (b"BNIX_STORAGE_NATIVE_READBACK_FAILURE phase=precommit completed_writes=5 "
+                    b"completed_flushes=1 completed_commits=0 error=Request(Io)")
+        self.assertIn(expected + b"\n", raw)
+        probe.check_serial(raw)
+        for replacement in (b"", READBACK_ERROR, expected + b"\n" + expected, expected + b"\n" + READBACK_ERROR,
+                            expected.replace(b"Request(Io)", b"Request(Timeout)"),
+                            expected.replace(b"Request(Io)", b'Control("native-precommit-read")'),
+                            expected.replace(b"phase=precommit", b"phase=checkpoint"),
+                            expected.replace(b"completed_writes=5", b"completed_writes=6"),
+                            expected.replace(b"completed_flushes=1", b"completed_flushes=0"),
+                            expected.replace(b"completed_commits=0", b"completed_commits=1"),
+                            expected.replace(b"READBACK_FAILURE", b"FLUSH_FAILURE"), expected + b" extra=1"):
+            with self.subTest(replacement=replacement), self.assertRaises(ValueError):
+                probe.check_serial(raw.replace(expected, replacement))
+        stripped = raw.replace(expected + b"\n", b"")
+        with self.assertRaises(ValueError):
+            probe.check_serial(stripped.replace(base.DEVICE_RELEASE, expected + b"\n" + base.DEVICE_RELEASE))
+        with self.assertRaises(ValueError):
+            Probe(False, postcommit=True).check_serial(raw)
+
     def test_barrier_and_post_stop_drains(self):
         events, timing, qemu = sample()
         probe = Probe(False)

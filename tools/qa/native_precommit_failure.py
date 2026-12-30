@@ -18,6 +18,8 @@ RELEASE = b"BNIX_STORAGE_VOLUME_RELEASE generation=12 root_lba=8 root_crc=fd7e06
 # <8sHHIQQQ16sI> BNIXROOT v1, 64, 512, 1984, 13, 18, guid(3), CRC32C(LBA 82).
 PUBLISHED_SHA = "fc2d3cbe20253d8ad003267f37167fbb54c7646a612c2caf3ef67e90c4558c6e"
 PUBLISHED_RELEASE = b"BNIX_STORAGE_VOLUME_RELEASE generation=13 root_lba=18 root_crc=19cb9e15 recovery_required="
+PRECOMMIT_ERROR = (b"BNIX_STORAGE_NATIVE_READBACK_FAILURE phase=precommit completed_writes=5 "
+                   b"completed_flushes=1 completed_commits=0 error=Request(Io)")
 READBACK_ERROR = (b"BNIX_STORAGE_NATIVE_READBACK_FAILURE phase=checkpoint completed_writes=6 "
                   b"completed_flushes=1 completed_commits=0 error=Request(Io)")
 FAILED = base.FAILED.replace(b"WRITE_SERVICE", b"NATIVE_SERVICE")
@@ -65,12 +67,14 @@ class Probe:
         release = self.release + (b"0" if self.reopen else b"1") + b" owners=0 descriptors=0"
         base.ordered(records, [claim, heap[0], base.INIT_STARTED, base.INIT_RETIRED, release,
                                heap[1], base.DEVICE_RELEASE])
-        receipts = [r for r in records if r.startswith(b"BNIX_STORAGE_NATIVE_READBACK_FAILURE ")]
-        expected_errors = [READBACK_ERROR] if self.postcommit and not self.reopen else []
-        require(receipts == expected_errors and b"BNIX_STORAGE_NATIVE_FLUSH_FAILURE " not in raw,
+        prefix = b"BNIX_STORAGE_NATIVE_READBACK_FAILURE"
+        receipts = [line for line in records if line.startswith(prefix)]
+        expected = READBACK_ERROR if self.postcommit else PRECOMMIT_ERROR
+        require(receipts == ([] if self.reopen else [expected]) and raw.count(prefix) == len(receipts)
+                and b"BNIX_STORAGE_NATIVE_FLUSH_FAILURE " not in raw,
                 "checkpoint READ error was missing, duplicated or misattributed")
         if not self.reopen:
-            base.check_terminal_failure(raw, records, claim, [*receipts, b"storage-rw-stage-failure-ok"],
+            base.check_terminal_failure(raw, records, claim, [expected, b"storage-rw-stage-failure-ok"],
                                         release=RELEASE, failed=FAILED)
             require(b"BNIX_STORAGE_NATIVE_SERVICE outcome=ready" not in raw, "failed volume became ready")
             return
