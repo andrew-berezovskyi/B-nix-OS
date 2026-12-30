@@ -150,7 +150,9 @@ pub(crate) fn secondary_context_vacant(slot: usize, bsp: usize) -> bool {
 #[cfg(not(feature = "vm-test"))]
 pub(crate) fn idle_native_owner() -> Option<arch::mp::NativeCpuSlot> {
     let slot = current_native_slot(arch::syscall::EntryPhase::Idle)?;
-    NATIVE_ACTIVE.vacant(slot.index()).then_some(slot)
+    // Reject before map admission or dequeue. Return and shutdown also
+    // resample this owner before they can discharge local resources.
+    (paging::local_root_flush_enabled() && NATIVE_ACTIVE.vacant(slot.index())).then_some(slot)
 }
 
 struct ContextPublication<'context> {

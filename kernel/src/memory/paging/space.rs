@@ -163,13 +163,14 @@ impl<'kernel> AddressSpace<'kernel> {
     pub(crate) fn require_dispatch_idle(&self, owner: mp::NativeCpuSlot) -> Result<(), Error> {
         if !paging::interrupts_disabled()
             || paging::root() != self.kernel.root
+            || !paging::local_root_flush_enabled()
             || !self.activity.inactive(self.identity())
             || crate::arch::syscall::bsp_entry(crate::arch::syscall::EntryPhase::Idle)
                 .map(|(slot, _)| slot)
                 != Some(owner)
         {
             return Err(Error::Control(
-                "dispatch requires its idle CPU and inactive process root",
+                "dispatch requires an idle CPU, local CR3 flush policy and inactive process root",
             ));
         }
         Ok(())
@@ -185,6 +186,10 @@ impl<'kernel> AddressSpace<'kernel> {
         assert!(
             paging::interrupts_disabled(),
             "root activation returned with IRQs enabled"
+        );
+        assert!(
+            paging::local_root_flush_enabled(),
+            "root activation lost local CR3 flush policy"
         );
         assert_eq!(
             paging::root(),
