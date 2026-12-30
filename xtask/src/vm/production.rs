@@ -2056,7 +2056,23 @@ pub(crate) fn storage_native_restarts() -> Result {
 enum Restart {
     Commit,
     Reopen,
+    StagedSecond,
     StagedSeventh,
+}
+
+const STAGED_SECOND: &str = "fad78689eef2d1fcba150991a8f0d67ec957a05ff70312de305ece24cf288eac";
+
+/// Recreate the failed writer's exact media from the fixture and a complete
+/// publication as a separate positive control. No retry of the failed writer.
+pub(crate) fn storage_second_recovery() -> Result {
+    let [staged, published] = super::virtio_namespace::native_service::second_barrier()?;
+    barrier_recovery(
+        Path::new("target/bnix/storage-second-recovery"),
+        [
+            (1, Restart::StagedSecond, &staged, STAGED_SECOND),
+            (2, Restart::Reopen, &published, RESTART_DIGESTS[1]),
+        ],
+    )
 }
 
 // Independent of the encoder: archive 18142182213 generation 19 with only
@@ -2066,22 +2082,29 @@ const STAGED_SEVENTH: &str = "1d6df29f7865fa85f2e98d5f445f599e0cb88ed4a2147b793e
 /// Replay both complete record outcomes on new media. This does not
 /// simulate a timeout or turn a lost acknowledgement into a success.
 pub(crate) fn storage_seventh_recovery() -> Result {
-    let output = Path::new("target/bnix/storage-seventh-recovery");
+    let [staged, published] = super::virtio_namespace::native_service::seventh_barrier()?;
+    barrier_recovery(
+        Path::new("target/bnix/storage-seventh-recovery"),
+        [
+            (6, Restart::StagedSeventh, &staged, STAGED_SEVENTH),
+            (7, Restart::Reopen, &published, RESTART_DIGESTS[6]),
+        ],
+    )
+}
+
+fn barrier_recovery(output: &Path, cases: [(usize, Restart, &[u8], &str); 2]) -> Result {
     let iso = private_shell_image(
         Profile::StorageNativeReopenService,
         &output.join("reopen"),
         "storage-probe",
         true,
     )?;
-    let [staged, published] = super::virtio_namespace::native_service::seventh_barrier()?;
     for cpu in ["qemu64", "max"] {
-        for (step, mode, bytes, digest) in [
-            (6, Restart::StagedSeventh, &staged, STAGED_SEVENTH),
-            (7, Restart::Reopen, &published, RESTART_DIGESTS[6]),
-        ] {
-            let disk = super::virtio_write::Disk::create_with_images(output, bytes, bytes.clone())?;
+        for (step, mode, bytes, digest) in cases {
+            let disk =
+                super::virtio_write::Disk::create_with_images(output, bytes, bytes.to_vec())?;
             if !crate::matches_hash(disk.path(), digest)? {
-                return Err("seventh barrier input differs from the independent oracle".into());
+                return Err("barrier input differs from the independent oracle".into());
             }
             native_restart_stage(&iso, output, &disk, bytes, cpu, step, mode)?;
         }
@@ -2102,8 +2125,11 @@ fn native_restart_stage(
     let (phase, digest) = match mode {
         Restart::Commit => ("commit", RESTART_DIGESTS[step - 1]),
         Restart::Reopen => ("reopen", RESTART_DIGESTS[step - 1]),
+        Restart::StagedSecond if step == 1 => ("staged-second", STAGED_SECOND),
         Restart::StagedSeventh if step == 6 => ("staged-seventh", STAGED_SEVENTH),
-        Restart::StagedSeventh => return Err("unexpected staged recovery step".into()),
+        Restart::StagedSecond | Restart::StagedSeventh => {
+            return Err("unexpected staged recovery step".into());
+        }
     };
     let id = format!("native-restart-{step}-{phase}-{cpu}");
     let spec = &RESTART_STEPS[step - 1];
@@ -2171,6 +2197,7 @@ fn native_restart_stage(
         |log| {
             super::native_topology_verdict(log, 1)?;
             ap_timer_verdict(log, 1, true)?;
+            boot_route_verdict(log, 1, true)?;
             storage_result_verdict(log, prefix, &marker, true)?;
             native_owner_verdict(log, owner_prefix, Some(&owner), &marker, disk.path())?;
             if log.lines().filter(|&line| line == success).count() != 1
@@ -2196,13 +2223,71 @@ fn native_restart_stage(
             )
         },
     );
-    verify_guest_media(boot, disk.verify_image(expected))?;
-    if !crate::matches_hash(disk.path(), digest)? {
-        return Err(
-            format!("native generation {generation} independent image hash differs").into(),
-        );
+    let verified = verify_guest_media(boot, disk.verify_image(expected)).and_then(|()| {
+        if !crate::matches_hash(disk.path(), digest)? {
+            return Err(
+                format!("native generation {generation} independent image hash differs").into(),
+            );
+        }
+        Ok(())
+    });
+    if let Err(failure) = verified {
+        // A later step normally mutates this disk in place. Only the failed
+        // writer has a final image that CI can bind to this exact serial log.
+        if !readonly
+            && let Err(error) =
+                retain_failed_writer(disk.path(), &output.join(format!("{id}.failed.raw")))
+        {
+            return Err(format!("{failure}; failure image capture: {error}").into());
+        }
+        return Err(failure);
     }
     println!("PASS {id} exact native generation {generation} media sha256={digest}");
+    Ok(())
+}
+
+fn retain_failed_writer(source: &Path, destination: &Path) -> Result {
+    let metadata = fs::symlink_metadata(source)?;
+    if !metadata.is_file() || metadata.len() != 2 * 1024 * 1024 {
+        return Err("unexpected native restart image".into());
+    }
+    let mut input = File::open(source)?.take(metadata.len());
+    let mut output = File::create_new(destination)?;
+    if std::io::copy(&mut input, &mut output)? != metadata.len() {
+        return Err("truncated native restart evidence".into());
+    }
+    output.sync_all()?;
+    Ok(())
+}
+
+#[test]
+fn failed_writer_snapshot_is_exact_and_cannot_replace_earlier_evidence() -> Result {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let output =
+        std::env::temp_dir().join(format!("bnix-failed-writer-{}-{nonce}", std::process::id()));
+    fs::create_dir(&output)?;
+    let path = output.join("commit-max.failed.raw");
+    let [staged, published] = super::virtio_namespace::native_service::second_barrier()?;
+    let disk = super::virtio_write::Disk::create_with_images(&output, &staged, published.clone())?;
+    assert!(retain_failed_writer(&output, &path).is_err());
+    assert!(!path.try_exists()?);
+    retain_failed_writer(disk.path(), &path)?;
+    assert_eq!(fs::read(&path)?, staged);
+    let other =
+        super::virtio_write::Disk::create_with_images(&output, &published, published.clone())?;
+    assert!(retain_failed_writer(other.path(), &path).is_err());
+    assert!(crate::matches_hash(&path, STAGED_SECOND)?);
+    disk.verify_image(&staged)?;
+    other.verify_committed()?;
+    // Only this unit test's private synthetic files are temporary.
+    for file in [disk.path(), other.path()] {
+        fs::remove_file(file)?;
+        fs::remove_dir(file.parent().unwrap())?;
+    }
+    fs::remove_file(path)?;
+    fs::remove_dir(output)?;
     Ok(())
 }
 

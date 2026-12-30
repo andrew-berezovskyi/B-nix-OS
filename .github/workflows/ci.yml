@@ -355,6 +355,7 @@ jobs:
           cargo xtask test --suite storage-unlink-service | tee target/bnix/storage-native-unlink.result.txt
           cargo xtask test --suite storage-create-service | tee target/bnix/storage-native-create.result.txt
           cargo xtask test --suite storage-rmdir-service | tee target/bnix/storage-native-rmdir.result.txt
+          cargo xtask test --suite storage-second-recovery | tee target/bnix/storage-second-recovery.result.txt
           cargo xtask test --suite storage-seventh-recovery | tee target/bnix/storage-seventh-recovery.result.txt
           cargo xtask test --suite storage-native-service | tee target/bnix/storage-native-multi.result.txt
           cargo xtask test --suite storage-native-full-service | tee target/bnix/storage-native-full.result.txt
@@ -427,6 +428,7 @@ jobs:
             local -a args=("$@" --serial "$prefix.serial.log")
             if [[ -f "$prefix.result.txt" ]]; then args+=(--result "$prefix.result.txt"); fi
             if [[ -f "$prefix.qemu.trace.log" ]]; then args+=(--trace "$prefix.qemu.trace.log"); fi
+            if [[ -f "$prefix.failed.raw" ]]; then args+=(--raw "$prefix.failed.raw"); fi
             python3 -B tools/qa/stream_trace.py "${args[@]}" > "$prefix.analysis.part"
             mv -- "$prefix.analysis.part" "$prefix.analysis.json"
           }
@@ -516,6 +518,11 @@ jobs:
             target/bnix/storage-native-rmdir/commit/bnix.iso
             target/bnix/storage-native-rmdir/reopen/bnix.iso
             target/bnix/storage-native-rmdir.result.txt
+            target/bnix/storage-second-recovery.result.txt
+            target/bnix/storage-second-recovery/*.log
+            target/bnix/storage-second-recovery/*.result.txt
+            target/bnix/storage-second-recovery/reopen/bnix.iso
+            target/bnix/storage-second-recovery/disk-*/write-probe.raw
             target/bnix/storage-seventh-recovery.result.txt
             target/bnix/storage-seventh-recovery/*.log
             target/bnix/storage-seventh-recovery/*.result.txt
@@ -531,6 +538,7 @@ jobs:
             target/bnix/storage-native-restarts/*.log
             target/bnix/storage-native-restarts/*.qemu.trace.events
             target/bnix/storage-native-restarts/*.analysis.json
+            target/bnix/storage-native-restarts/*.failed.raw
             target/bnix/storage-native-restarts/*.result.txt
             target/bnix/storage-native-restarts/commit/bnix.iso
             target/bnix/storage-native-restarts/reopen/bnix.iso
