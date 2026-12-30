@@ -559,6 +559,7 @@ impl Tables {
         Ok(())
     }
 
+    #[cfg(feature = "vm-test")]
     /// Retire an owned window mapping. The caller must have ended all access
     /// through it. The direct mapping is restored before the frame is freed.
     pub fn unmap(&mut self, page: u64, frames: &mut FrameAllocator<'_>) -> Result<(), Error> {
@@ -572,6 +573,16 @@ impl Tables {
         indices: [usize; 4],
         frames: &mut impl FrameAccess,
     ) -> Result<(), Error> {
+        self.unmap_fenced(page, indices, frames, |_, _| Ok(()))
+    }
+
+    fn unmap_fenced<T>(
+        &mut self,
+        page: u64,
+        indices: [usize; 4],
+        frames: &mut impl FrameAccess,
+        before_reuse: impl FnOnce(&Self, u64) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let path = self.path(indices)?;
         let entry = self.read(path[3], indices[3]);
         if entry & PRESENT == 0 {
@@ -590,11 +601,15 @@ impl Tables {
         }
         // Invalidate the executable alias before restoring a writable one.
         arch::paging::invalidate(page);
+        // The boot probe fences the detached direct and managed aliases.
+        // On refusal leave the data and every pruned table allocated. There
+        // is no restoration or retry after an unconfirmed remote operation.
+        let receipt = before_reuse(self, direct)?;
         for table in &path[prune_from..] {
             frames.free(*table).expect("empty window table is owned");
         }
         self.restore_direct_frame(frame, direct, direct_table, direct_slot, frames);
-        Ok(())
+        Ok(receipt)
     }
 
     fn restore_direct_frame(
@@ -726,13 +741,45 @@ impl Tables {
         Ok(())
     }
 
-    pub fn probe(&mut self, frames: &mut FrameAllocator<'_>) -> Result<(), Error> {
+    pub fn probe(
+        &mut self,
+        frames: &mut FrameAllocator<'_>,
+        #[cfg(not(feature = "vm-test"))] topology: &boot::mp::Boot,
+    ) -> Result<(), Error> {
         let available = frames.available();
         self.map(WINDOW, RW, frames)?;
         self.protect(WINDOW, RO)?;
+        #[cfg(feature = "vm-test")]
         self.unmap(WINDOW, frames)?;
+        #[cfg(not(feature = "vm-test"))]
+        let acknowledgments = {
+            // This supervisor-only boot window is never executable. From
+            // registration to acknowledgment peers use only their permanent
+            // stacks, boot descriptors and control data, never either alias.
+            let path = Self::window_indices(WINDOW)?;
+            self.unmap_fenced(WINDOW, path, frames, |tables, direct| {
+                for page in [WINDOW, direct] {
+                    if tables.lookup(page) != Err(Error::NotMapped) {
+                        return Err(Error::InvalidHierarchy);
+                    }
+                }
+                // The window was locally invalidated at detach; repeat the
+                // earlier direct revocation with both leaves now absent.
+                arch::paging::invalidate(direct);
+                arch::mp::flush_boot_probe(topology, tables.root, WINDOW, direct)
+                    .map_err(Error::Rendezvous)
+            })?
+        };
         if frames.available() != available || self.lookup(0) != Err(Error::NotMapped) {
             return Err(Error::InvalidHierarchy);
+        }
+        #[cfg(not(feature = "vm-test"))]
+        {
+            let cpus = topology.cpus().len();
+            let aps = cpus - 1;
+            arch::serial::line(format_args!(
+                "BNIX_BOOT_TLB_BARRIER_OK cpus={cpus} aps={aps} pages=1 aliases=2 generation=1 acknowledgments={acknowledgments} irq=masked"
+            ));
         }
         Ok(())
     }

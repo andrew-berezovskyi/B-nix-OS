@@ -14,6 +14,8 @@ use super::paging;
 #[cfg(not(feature = "vm-test"))]
 use super::local_apic_timer::{self, Pulse};
 
+#[cfg(not(feature = "vm-test"))]
+mod boot_tlb;
 mod control;
 mod entry_layout;
 mod registry;
@@ -894,6 +896,65 @@ pub(crate) fn scheduler_routes() -> Option<KernelRoutes<MAX_CPUS>> {
     })
 }
 
+#[cfg(not(feature = "vm-test"))]
+static PROBE_FLUSH: boot_tlb::Barrier<MAX_CPUS> = boot_tlb::Barrier::new();
+
+/// Before timers or IF-enabled parking, every boot AP can poll exactly once.
+/// This command does not require a directed IPI or grant later wake authority.
+#[cfg(not(feature = "vm-test"))]
+fn serve_probe_flush(slot: usize, lapic: u32, root: u64) -> bool {
+    let valid = || {
+        parked_control_root(slot, lapic) == Some(root)
+            && paging::local_root_flush_enabled()
+            && CONTROL[slot].retired(slot, RETIRE_BOOT)
+    };
+    valid()
+        && bounded_wait(|| PROBE_FLUSH.posted())
+        && PROBE_FLUSH.serve(slot, lapic, root, |window, direct| {
+            if !valid() {
+                return false;
+            }
+            // Both are dead leaves of the same probe frame. INVLPG uses
+            // their addresses only. Neither alias is ever accessed by an AP.
+            paging::invalidate(window);
+            paging::invalidate(direct);
+            valid()
+        })
+}
+
+/// The BSP has detached the window and its old direct alias, retaining
+/// every frame. A timeout may leave a claimed target; it forbids all reuse.
+#[cfg(not(feature = "vm-test"))]
+pub(crate) fn flush_boot_probe(
+    boot: &Boot,
+    root: u64,
+    window: u64,
+    direct: u64,
+) -> Result<usize, &'static str> {
+    let ids = boot.cpus();
+    let bsp = boot.bsp();
+    let Some(&lapic) = ids.get(bsp) else {
+        return Err("boot TLB topology excludes BSP");
+    };
+    let valid = || {
+        paging::interrupts_disabled()
+            && paging::root() == root
+            && paging::local_root_flush_enabled()
+            && native_bsp_slot() == Some(NativeCpuSlot(bsp))
+            && local_xapic_id(true) == Some(lapic)
+            && IDENTITIES.active_count() == ids.len()
+    };
+    if !valid() || !PROBE_FLUSH.publish(ids, bsp, root, window, direct) {
+        return Err("boot TLB target publication refused");
+    }
+    let confirmed = bounded_wait(|| PROBE_FLUSH.wait_done(ids.len() - 1)) && valid();
+    if confirmed && let Some(count) = PROBE_FLUSH.seal(ids, bsp) {
+        return Ok(count);
+    }
+    PROBE_FLUSH.fail();
+    Err("boot TLB invalidation unconfirmed; probe frames retained")
+}
+
 /// Resolve all dormant AP bootstrap waits after live firmware topology has
 /// either qualified the xAPIC mapping or explicitly failed closed.
 #[cfg(not(feature = "vm-test"))]
@@ -1262,7 +1323,9 @@ extern "C" fn bnix_mp_main(cpu: *const Cpu) -> ! {
         }
         phase.store(READY, Ordering::Release);
         #[cfg(not(feature = "vm-test"))]
-        run_timer_control(topology_slot, lapic_id, root, rsp0, stack_top);
+        if serve_probe_flush(topology_slot, lapic_id, root) {
+            run_timer_control(topology_slot, lapic_id, root, rsp0, stack_top);
+        }
         #[cfg(feature = "vm-test")]
         if super::ap_native_test::ENABLED {
             super::ap_native_test::run_ap(
