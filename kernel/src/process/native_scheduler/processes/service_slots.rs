@@ -96,6 +96,7 @@ impl<K: Copy + Eq, T, const N: usize> ServiceSlots<K, T, N> {
         matches!(self.0.get(index), Some(Some((owner, _))) if *owner == id)
     }
 
+    #[cfg(any(feature = "vm-test", test))]
     pub(super) fn get(&mut self, index: usize, id: K) -> Option<&mut T> {
         let (owner, value) = self.0.get_mut(index)?.as_mut()?;
         (*owner == id).then_some(value)
