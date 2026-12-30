@@ -1,0 +1,17 @@
+# M4 combined initial inventory and publication owner
+
+Source `eebcc49e37d44df66427cd3ccd37a4b24c3847cc` on `codex/m4-dec30-platform-combined-input` follows `9d09d1b`. The mounted regular-file test now uses the same initial generation 8/7 proof as the read-only combined preflight. The exclusive device lease and the outer wire and GPT checks remain independent prerequisites. This host exercise grants no physical write access.
+
+## Ownership sequence
+
+1. Recover both actual slots. The shared `scan_pair` returns the two independently validated inventory summaries and leaves the root sectors and both used claim prefixes in the caller's scratch. Retain that exact ordered pair for admission. Each prefix contains 1,021 extents.
+2. Call `patch::validate` on the recovered snapshot, both root pages and summaries, and the two full 1,023-entry banks. Reject a current root substituted as the peer with `native-root-format`. A previous bank shortened to 1,022 records fails with `combined-bank-capacity` despite fitting both old trees. Restore the allocation and verify identity. Admission and preflight precede the original whole-image digest recheck.
+3. Copy the two verified prefixes into the heap guard and check all five exact destinations with the protected maps still pristine. The independent inline control receives the same verified pair. The heap constructor lives in a shared implementation included by the ordinary read guard, the allocation-enabled shape host test and the test-only mounted fixture. The allocation-free validator and the existing writable kernel admission retain their feature boundaries.
+4. Lend and restore the same four ordered banks for both short-workspace refusals and the successful read-only projection. Recheck both restored prefixes against the original root sectors and summaries before any fresh scan. Preserve the 1,023-claim mount limit and the separate 1,026-claim split refusal. The mounted owner receives the very same enrollment. The projected and physically staged 9/8 scans cannot replace the original 8/7 owner.
+5. Keep the original wire, five-sector readback, first barrier, physical pair and independent recovery checks, slot, second barrier and reopened-image controls. Both owners still require six successful writes, two acknowledged barriers and one committed generation on a clean completion. The regular-file result establishes host behavior only. Kernel writable enrollment, guest timing, stack, DMA and transport acceptance remain separate gates.
+
+## Evidence
+
+Isolated WSL worktree logs under `target/bnix/platform-combined-input/`, offline and locked, one Cargo job. The focused mounted range test passed with the exact peer and bank refusals before the full run. The standalone shape gate used the repository host-check arguments against default RootFS (33/33) and the alloc build with the writable test feature (34/34). Both passed strict rustc and clippy-driver. Workspace format and xtask test-target Clippy with warnings denied passed. Freestanding release Clippy with warnings denied passed individually for `storage-service`, `storage-read-guard` and `storage-write-service`. The exact source lock gate exited 0 in `source-lock.log`.
+
+The focused command was `cargo test --locked --offline -j1 -p xtask combined_scale -- --test-threads=1`. All 18 tests passed in 135.68 seconds, exit 0. See `final-suite.log` for the individual verdicts. No QEMU, runner changes, CI changes, dependency changes or physical disk access.
