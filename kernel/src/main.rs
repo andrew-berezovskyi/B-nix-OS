@@ -74,7 +74,11 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
             .unwrap_or_else(|error| panic!("display mapping: {error:?}"));
     }
     tables
-        .probe(&mut frames)
+        .probe(
+            &mut frames,
+            #[cfg(not(feature = "vm-test"))]
+            &multiprocessor,
+        )
         .unwrap_or_else(|error| panic!("page table probe: {error:?}"));
     memory::heap::init(&mut tables, &mut frames)
         .unwrap_or_else(|error| panic!("heap initialization: {error:?}"));
