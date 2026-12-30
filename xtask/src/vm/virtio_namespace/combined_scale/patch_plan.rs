@@ -68,36 +68,23 @@ impl Banks {
     // Scan the prospective pair from the actual device after the first
     // barrier, while slot zero still contains generation seven. Generation
     // eight must be rescanned with its *new* peer, not its old root claim.
-    fn check(&mut self, media: &mut Media, pair: Snapshot) -> (usize, usize) {
-        let limits = contract::resources(9);
-        let mut scan = |point: Checkpoint, other, claims: &mut [Extent]| {
-            let mut root = [0; WIDTH];
-            let summary = inventory::scan(
-                media,
-                point,
-                Some(other),
-                inventory::Scratch {
-                    nodes: &mut self.nodes,
-                    jobs: &mut self.jobs,
-                    claims,
-                    root: &mut root,
-                    leaf: &mut [0; WIDTH],
-                    inode: &mut [0; WIDTH],
-                },
-                limits.scan,
-            )
-            .unwrap();
-            (root, summary)
-        };
-        let (root, summary) = scan(pair.current, pair.previous, &mut self.current);
-        let (peer_root, peer) = scan(pair.previous, pair.current, &mut self.previous);
-        let active =
-            contract::TreeView::from_scan(pair.current, &root, &summary, &self.current).unwrap();
-        let retained =
-            contract::TreeView::from_scan(pair.previous, &peer_root, &peer, &self.previous)
-                .unwrap();
-        contract::check_views(media.geometry(), pair.slot, &active, &retained, &limits).unwrap();
-        (summary.extent_count, peer.extent_count)
+    fn check(
+        &mut self,
+        media: &mut impl BlockDevice,
+        pair: Snapshot,
+    ) -> core::result::Result<(usize, usize), &'static str> {
+        let mut pages = [[0; WIDTH]; 4];
+        preflight::scan_pair(
+            media,
+            pair,
+            &mut file_write::PlannerScratch {
+                nodes: &mut self.nodes,
+                jobs: &mut self.jobs,
+                current_claims: &mut self.current,
+                previous_claims: &mut self.previous,
+            },
+            &mut pages.each_mut(),
+        )
     }
 }
 
@@ -163,16 +150,21 @@ impl BlockDevice for Readback<'_> {
 enum BarrierBackend {
     Normal,
     Readback(Observation),
+    PairScan(Observation),
     WithholdReply(FlushKind),
     Refuse(FlushKind),
 }
 
 impl BarrierBackend {
-    fn unconfirmed(self) -> Option<FlushKind> {
+    fn rejected_phase(self) -> Option<Phase> {
         match self {
             Self::Normal => None,
-            Self::Readback(_) => Some(FlushKind::Root),
-            Self::WithholdReply(kind) | Self::Refuse(kind) => Some(kind),
+            Self::Readback(_) => Some(Phase::RootFlush),
+            Self::PairScan(_) => Some(Phase::CheckpointWrite),
+            Self::WithholdReply(kind) | Self::Refuse(kind) => Some(match kind {
+                FlushKind::Root => Phase::RootFlush,
+                FlushKind::Checkpoint => Phase::CheckpointFlush,
+            }),
         }
     }
 
@@ -273,34 +265,59 @@ fn authorize_stage(
     preflight::check_stage(counts.writes, lba, proposed, &mut [0; WIDTH])
 }
 
+impl Fixture<'_> {
+    // Slot zero still selects the old companion on the medium. Read the
+    // actual candidate and retained metadata from the file with no overlay.
+    // Complete both scans before exposing either claim prefix to the guard.
+    fn validate_slot(
+        &mut self,
+        lba: u64,
+        bytes: &[u8; WIDTH],
+    ) -> core::result::Result<(), &'static str> {
+        let baseline = self.guard.snapshot();
+        verify_owner(&mut self.media, baseline)?;
+        wire::before_patch_commit(&mut self.media, self.guard.counts(), lba, bytes)?;
+        let point = self
+            .guard
+            .checkpoint_candidate(lba, bytes)
+            .map_err(|_| "combined-host-checkpoint-candidate")?;
+        let pair = Snapshot {
+            slot: baseline.slot ^ 1,
+            current: point,
+            previous: baseline.current,
+        };
+        let mut reader = Readback {
+            source: &mut self.media,
+            observation: match self.backend {
+                BarrierBackend::PairScan(change) => Some(change),
+                _ => None,
+            },
+        };
+        let (selected, retained) = self.banks.check(&mut reader, pair)?;
+        if (selected, retained) != (1023, 1021) {
+            return Err("combined-host-pair-counts");
+        }
+        self.guard
+            .begin_checkpoint(lba, bytes, &self.banks.current[..selected])
+            .map_err(|_| "combined-host-checkpoint-inventory")
+    }
+}
+
 impl WritableBlockDevice for Fixture<'_> {
     fn write_block(&mut self, lba: u64, bytes: &[u8]) -> io::Result<usize> {
-        let bytes: &[u8; WIDTH] = bytes.try_into().unwrap();
-        let banks = &mut self.banks;
-        assert_eq!(banks.identity(), self.identity);
+        let bytes: &[u8; WIDTH] = bytes.try_into().map_err(|_| {
+            self.guard.poison();
+            io::Error::other("combined-host-sector-size")
+        })?;
+        assert_eq!(self.banks.identity(), self.identity);
         assert_eq!(self.loans, 2);
         let counts = self.guard.counts();
         let stages = [1105, 1106, 1107, 1108, 1109];
         if lba == 0 {
-            // Recheck the unchanged exclusive snapshot and re-read every
-            // staged sector after the *confirmed* first barrier as well.
-            verify_owner(&mut self.media, self.guard.snapshot())
-                .and_then(|()| wire::before_patch_commit(&mut self.media, counts, lba, bytes))
-                .map_err(|reason| {
-                    self.guard.poison();
-                    io::Error::other(reason)
-                })?;
-            let point = self.guard.checkpoint_candidate(lba, bytes).unwrap();
-            let candidate = Snapshot {
-                slot: 0,
-                current: point,
-                previous: self.guard.snapshot().current,
-            };
-            let counts = banks.check(&mut self.media, candidate);
-            assert_eq!(counts, (1023, 1021));
-            self.guard
-                .begin_checkpoint(lba, bytes, &banks.current[..counts.0])
-                .unwrap();
+            self.validate_slot(lba, bytes).map_err(|reason| {
+                self.guard.poison();
+                io::Error::other(reason)
+            })?;
         } else {
             assert_eq!(counts.flushes, 0);
             authorize_stage(counts, lba, bytes).unwrap();
@@ -468,7 +485,7 @@ impl Lookup {
 
 fn patch(device: &mut Fixture<'_>) -> Checkpoint {
     let backend = device.backend;
-    let withheld = backend.unconfirmed();
+    let withheld = backend.rejected_phase();
     let mut lookup = Lookup {
         index: vec![None; contract::resources(9).lookup],
         root: [0; WIDTH],
@@ -547,13 +564,7 @@ fn patch(device: &mut Fixture<'_>) -> Checkpoint {
         else {
             panic!("unexpected report publication verdict: {outcome:?}");
         };
-        assert_eq!(
-            phase,
-            match missing {
-                FlushKind::Root => Phase::RootFlush,
-                FlushKind::Checkpoint => Phase::CheckpointFlush,
-            }
-        );
+        assert_eq!(phase, missing);
         let expected = match backend {
             BarrierBackend::Refuse(_) => "combined-host-barrier-refused",
             BarrierBackend::WithholdReply(_) => "combined-host-unacknowledged-flush",
@@ -561,6 +572,7 @@ fn patch(device: &mut Fixture<'_>) -> Checkpoint {
             BarrierBackend::Readback(Observation::Different(102767 | 2000, _)) => {
                 "combined-report-source"
             }
+            BarrierBackend::PairScan(_) => "combined-preview-inventory",
             BarrierBackend::Readback(_) => "combined-wire",
             BarrierBackend::Normal => unreachable!(),
         };
@@ -794,6 +806,21 @@ fn combined_scale_mounted_patch_requires_readback_before_any_sync() {
     }
 }
 
+#[test]
+fn combined_scale_mounted_slot_requires_real_candidate_and_retained_rescans() {
+    // The wire gate and exclusive recovery have already read unmodified
+    // sectors. Only the publication inventory observes these alternate reads.
+    // 1107 is exclusive to generation nine and 90 belongs to generation eight.
+    for change in [
+        Observation::Short(1109),
+        Observation::Unavailable(1107),
+        Observation::Different(90, 0),
+        Observation::Short(3),
+    ] {
+        exercise_patch(BarrierBackend::PairScan(change));
+    }
+}
+
 // Enroll a second, independent read-only control using the two real scan
 // prefixes. None of the rejected command states may reach a sector read.
 fn refuse_unbound_prefix(media: &mut Media, pair: Snapshot, current: &[Extent], peer: &[Extent]) {
@@ -882,7 +909,7 @@ fn exercise_patch(backend: BarrierBackend) {
     let limits = prospective_limits();
     let mut banks = Banks::new(limits);
     let identity = banks.identity();
-    let counts = banks.check(&mut media, old);
+    let counts = banks.check(&mut media, old).unwrap();
     assert_eq!(counts, (1021, 1021));
     wire::inspect(&mut media, 8).unwrap();
     if backend == BarrierBackend::Normal {
@@ -948,7 +975,7 @@ fn exercise_patch(backend: BarrierBackend) {
     let projected_root = pages[0];
     let next = check_projected_pair(&mut preview_device, old, &projected_slot, &projected_root);
     assert_eq!(banks.identity(), identity);
-    assert_eq!(banks.check(&mut preview_device, old), counts);
+    assert_eq!(banks.check(&mut preview_device, old), Ok(counts));
     drop(preview_device);
     assert_eq!(full_compare(&path, &image), INITIAL_SHA256);
     // From here on only the mounted writer changes the fixture.
@@ -971,8 +998,8 @@ fn exercise_patch(backend: BarrierBackend) {
     let checkpoint = patch(&mut disk);
     assert_eq!(disk.loans, 2);
     assert_eq!(disk.banks.identity(), identity);
-    let missing = backend.unconfirmed();
-    let root_only = missing == Some(FlushKind::Root);
+    let missing = backend.rejected_phase();
+    let root_only = matches!(missing, Some(Phase::RootFlush | Phase::CheckpointWrite));
     if missing.is_some() {
         use bnix_rootfs::publication_guard::Error as GuardError;
         assert_eq!(checkpoint, old.current);
@@ -982,7 +1009,7 @@ fn exercise_patch(backend: BarrierBackend) {
             disk.guard.counts(),
             Counts {
                 writes: if root_only { 5 } else { 6 },
-                flushes: u64::from(!root_only),
+                flushes: u64::from(missing != Some(Phase::RootFlush)),
                 commits: 0,
             }
         );
@@ -1009,6 +1036,9 @@ fn exercise_patch(backend: BarrierBackend) {
         fs::remove_file(path).unwrap();
         fs::remove_dir(directory).unwrap();
         return;
+    }
+    if matches!(backend, BarrierBackend::PairScan(_)) {
+        assert_eq!((disk.transport_writes, disk.transport_barriers), (5, 1));
     }
     // The failed owner is terminal. Only a fresh read-only descriptor can
     // determine which of the two complete pairs is actually on this file.
