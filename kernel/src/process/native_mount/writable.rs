@@ -8,6 +8,7 @@ use bnix_rootfs::{
     inode_index, inventory,
     mounted::{ReadScratch, ReleaseError, ReleaseEvidence},
     namespace_edit,
+    publication_guard::Snapshot,
     space::Extent,
     volume_read::{self, PathScratch},
     writable_mount::{
@@ -615,17 +616,17 @@ pub(crate) fn boot<'kernel, D: PlannerWorkspace>(
     executable: &[u8],
     archive: &Archive<'kernel>,
     device: &mut D,
-    volume_id: [u8; 16],
+    identity: ([u8; 16], Snapshot),
     mode: WriteMode,
 ) -> Result<(), elf::LoadError> {
     if let Some(policy) = mode.fixed_range() {
-        let mut backend = prepare_backend(device, volume_id, mode, || {
+        let mut backend = prepare_backend(device, identity, mode, || {
             filled_buffer(policy.lookup(), None)
         })?;
         boot_backend(tables, frames, executable, archive, &mut backend[0], true)
     } else {
         // Preserve the inline legacy index and its existing allocation policy.
-        let mut backend = prepare_backend(device, volume_id, mode, || Ok([None; 64]))?;
+        let mut backend = prepare_backend(device, identity, mode, || Ok([None; 64]))?;
         boot_backend(tables, frames, executable, archive, &mut backend[0], true)
     }
 }
@@ -636,7 +637,7 @@ pub(crate) fn boot<'kernel, D: PlannerWorkspace>(
 #[inline(never)]
 fn prepare_backend<'device, D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>>(
     device: &'device mut D,
-    volume_id: [u8; 16],
+    identity: ([u8; 16], Snapshot),
     mode: WriteMode,
     allocate_index: impl FnOnce() -> Result<I, Error>,
 ) -> Result<Vec<Backend<'device, D, I>>, elf::LoadError> {
@@ -655,15 +656,24 @@ fn prepare_backend<'device, D: PlannerWorkspace, I: AsMut<[Option<inode_index::E
         .map_err(|_| Error::Control("writable RootFS owner allocation failed"))?;
     // Allocate every fallible owner buffer before a mount exists. Once
     // mounted, the normal backend owns its explicit release boundary.
+    let (volume_id, pair) = identity;
     let volume = if loaned {
-        WritableMount::mount_with_workspace(
+        WritableMount::mount_workspace_snapshot(
             device,
             volume_id,
+            pair,
             buffers.mount_sectors(&mut [0; SECTOR]),
             mode.inventory_budget(),
         )
     } else {
-        WritableMount::mount(device, volume_id, &mut [0; SECTOR], buffers.inventory(), 8)
+        WritableMount::mount_snapshot(
+            device,
+            volume_id,
+            pair,
+            &mut [0; SECTOR],
+            buffers.inventory(),
+            8,
+        )
     }
     .map_err(|_| Error::Control("writable RootFS mount validation failed"))?;
     backend.push(Backend {

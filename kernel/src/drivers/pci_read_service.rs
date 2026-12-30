@@ -93,15 +93,17 @@ fn limits() -> Limits {
 #[inline(never)]
 fn prepare_mount<'device, 'root, D: BlockDevice>(
     device: &'device mut D,
+    pair: Snapshot,
     root: &'root mut [u8],
 ) -> Result<Vec<MountedVolume<'device, 'root, D, 8, 8>>, &'static str> {
     let mut owner = Vec::new();
     owner
         .try_reserve_exact(1)
         .map_err(|_| "volume-owner-allocation")?;
-    let mounted = MountedVolume::mount(
+    let mounted = MountedVolume::mount_snapshot(
         device,
         guid(3),
+        pair,
         root,
         inventory::Scratch {
             nodes: &mut [inventory::Node::default(); 2],
@@ -283,7 +285,12 @@ pub(super) fn mount_and_read<T>(
         "report"
     };
     let mut root = [0; BYTES];
-    let mut mount_owner = prepare_mount(&mut partition, &mut root)?;
+    let pair = Snapshot {
+        slot: state.slot,
+        current: state.checkpoint,
+        previous,
+    };
+    let mut mount_owner = prepare_mount(&mut partition, pair, &mut root)?;
     let mounted = &mut mount_owner[0];
     let mut registered = [false; 2];
     if let Err(reason) = validate_shallow_mount(

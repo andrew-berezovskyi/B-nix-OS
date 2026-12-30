@@ -25,6 +25,7 @@ use crate::{
         ReleaseEvidence,
     },
     namespace_edit::{self, Change, Creation, GuardedRequest, GuardedTarget, Removal},
+    publication_guard::Snapshot,
     space::Extent,
     volume_read::{self, Limits, PathScratch, Reader},
 };
@@ -233,6 +234,28 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
         Ok(Self::from_verified(device, geometry, checkpoint))
     }
 
+    /// Bind admission to the same physical checkpoint pair already scanned
+    /// under the caller's exclusive, fixed-geometry device ownership.
+    pub fn mount_snapshot(
+        device: &'device mut D,
+        volume: [u8; 16],
+        expected: Snapshot,
+        root: &mut [u8],
+        scratch: inventory::Scratch<'_>,
+        budget: u32,
+    ) -> Result<Self, Error<D::Error>> {
+        let geometry = device.geometry();
+        let checkpoint = MountedVolume::<_, 1, 1>::mount_snapshot(
+            device, volume, expected, root, scratch, budget,
+        )
+        .map_err(Error::Mount)?
+        .checkpoint();
+        if device.geometry() != geometry {
+            return Err(Error::Mount(MountError::SnapshotChanged));
+        }
+        Ok(Self::from_verified(device, geometry, checkpoint))
+    }
+
     /// Perform the same read-only admission using the exclusive device's
     /// preallocated inventory arrays. No writable owner exists until the
     /// workspace is restored and the verified device geometry still matches.
@@ -245,15 +268,44 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
     where
         D: file_write::PlannerWorkspace,
     {
+        Self::open_workspace(device, volume, None, sectors, budget)
+    }
+
+    /// Require the pre-scanned checkpoint pair inside the existing planner
+    /// loan. Return every bank before granting or rejecting the owner.
+    pub fn mount_workspace_snapshot(
+        device: &'device mut D,
+        volume: [u8; 16],
+        expected: Snapshot,
+        sectors: MountSectors<'_>,
+        budget: u32,
+    ) -> Result<Self, Error<D::Error>>
+    where
+        D: file_write::PlannerWorkspace,
+    {
+        Self::open_workspace(device, volume, Some(expected), sectors, budget)
+    }
+
+    fn open_workspace(
+        device: &'device mut D,
+        volume: [u8; 16],
+        expected: Option<Snapshot>,
+        sectors: MountSectors<'_>,
+        budget: u32,
+    ) -> Result<Self, Error<D::Error>>
+    where
+        D: file_write::PlannerWorkspace,
+    {
         let geometry = device.geometry();
         let checkpoint = device
             .with_planner(|mut reader, planner| {
                 if reader.geometry() != geometry {
                     return Err(MountError::SnapshotChanged);
                 }
-                let verified = MountedVolume::<_, 1, 1>::mount(
+                let verified = MountedVolume::<_, 1, 1>::open_pair(
                     &mut reader,
                     volume,
+                    expected,
                     sectors.root,
                     inventory::Scratch {
                         nodes: planner.nodes,

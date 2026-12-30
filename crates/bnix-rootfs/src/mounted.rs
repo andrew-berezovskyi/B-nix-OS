@@ -140,7 +140,7 @@ impl<'device, 'root, D: BlockDevice, const PROCESSES: usize, const FILES: usize>
     }
 
     /// Require the exact physical slot and both checkpoint identities admitted
-    /// by the caller's earlier scans under this same exclusive device loan.
+    /// by the caller's earlier scans on this same exclusive, fixed-geometry device.
     /// This supplements the mount's own inventory scan and second recovery.
     pub fn mount_snapshot(
         device: &'device mut D,
@@ -160,7 +160,7 @@ impl<'device, 'root, D: BlockDevice, const PROCESSES: usize, const FILES: usize>
         )
     }
 
-    fn open_pair(
+    pub(crate) fn open_pair(
         device: &'device mut D,
         expected_volume: [u8; 16],
         expected: Option<Snapshot>,

@@ -11,7 +11,7 @@ use bnix_rootfs::{
     file::Credentials,
     file_write::{PlannerRead, PlannerScratch, PlannerWorkspace},
     inventory,
-    publication_guard::{Counts, FlushKind, HeapError, HeapGuard},
+    publication_guard::{Counts, FlushKind, HeapError, HeapGuard, Snapshot as AdmittedPair},
     recover,
     space::Extent,
     volume_read::{self, Limits, PathRequest, PathScratch, Reader},
@@ -168,7 +168,7 @@ pub(crate) struct StorageWritable<'configuration, 'dma> {
     disk: WritableDisk<'configuration, 'dma>,
     geometry: Geometry,
     profile: WriteProfile,
-    initial: Snapshot,
+    initial: Option<(Snapshot, AdmittedPair)>,
     next: usize,
     poisoned: bool,
     planner_loan_active: bool,
@@ -188,6 +188,29 @@ impl StorageWritable<'_, '_> {
             WriteProfile::NestedLargeFixedRange => Scope::NestedLargeFixedRange.guid(3),
             _ => guid(3),
         }
+    }
+
+    /// Return the exact two records already checked by the physical owner.
+    /// Never derive a new admission from a later read by the filesystem.
+    pub(crate) fn mount_identity(&self) -> Result<([u8; 16], AdmittedPair), &'static str> {
+        if self.poisoned || self.next != 0 || self.planner_loan_active {
+            return Err("writable-mount-state");
+        }
+        let volume = self.volume_id();
+        let pair = match (self.native_profile(), self.native.as_deref(), self.initial) {
+            (true, Some([owner]), None)
+                if owner.scope.guid(3) == volume
+                    && owner.guard.finish() == Ok(Counts::default()) =>
+            {
+                owner.guard.snapshot()
+            }
+            (false, None, Some((_, pair))) => pair,
+            _ => return Err("writable-mount-owner"),
+        };
+        if pair.current.volume != volume || pair.previous.volume != volume {
+            return Err("writable-mount-volume");
+        }
+        Ok((volume, pair))
     }
 
     pub(crate) fn native_profile(&self) -> bool {
@@ -260,7 +283,7 @@ impl StorageWritable<'_, '_> {
 
     fn begin(&mut self, event: Mutation) -> Result<(), DeviceError> {
         if self.poisoned
-            || self.initial != Snapshot::Initial
+            || !matches!(self.initial, Some((Snapshot::Initial, _)))
             || self.profile.order().get(self.next) != Some(&event)
         {
             self.poisoned = true;
@@ -546,7 +569,7 @@ pub(super) fn mount_and_write<T>(
         disk,
         geometry,
         profile,
-        initial: Snapshot::Published,
+        initial: None,
         next: 0,
         poisoned: false,
         planner_loan_active: false,
@@ -577,8 +600,9 @@ pub(super) fn mount_and_write<T>(
         volume.release_native_authority();
         return outcome;
     }
-    volume.initial = validate(&mut volume, profile)?;
-    if profile != WriteProfile::Range && volume.initial != Snapshot::Initial {
+    let initial = validate(&mut volume, profile)?;
+    volume.initial = Some(initial);
+    if profile != WriteProfile::Range && initial.0 != Snapshot::Initial {
         return Err("checkpoint-identity");
     }
     let result = operation(&mut volume, tables, frames)?;
@@ -608,9 +632,17 @@ pub(super) fn mount_and_write<T>(
     let expected = if published {
         Snapshot::Published
     } else {
-        volume.initial
+        initial.0
     };
-    if validate(&mut volume, profile)? != expected {
+    let (observed, pair) = validate(&mut volume, profile)?;
+    // A scoped operation makes at most one publication. Its predecessor
+    // must still be the exact root admitted at entry, including its checksum.
+    let retained = if published {
+        pair.slot != initial.1.slot && pair.previous == initial.1.current
+    } else {
+        pair == initial.1
+    };
+    if observed != expected || !retained {
         return Err("post-checkpoint-identity");
     }
     Ok((
@@ -631,10 +663,15 @@ pub(super) fn mount_and_write<T>(
 fn validate(
     device: &mut impl BlockDevice,
     profile: WriteProfile,
-) -> Result<Snapshot, &'static str> {
+) -> Result<(Snapshot, AdmittedPair), &'static str> {
     let recovered = recover(device, &mut [0; BYTES]).map_err(|_| "checkpoint-recovery")?;
     let previous = recovered.other.map_err(|_| "checkpoint-peer")?;
     let current = recovered.checkpoint;
+    let pair = AdmittedPair {
+        slot: recovered.slot,
+        current,
+        previous,
+    };
     let snapshot = [Snapshot::Initial, Snapshot::Published]
         .into_iter()
         .find(|snapshot| snapshot.matches(profile, recovered.slot, current, previous))
@@ -741,7 +778,7 @@ fn validate(
         {
             return Err("unlink-source-visibility");
         }
-        return Ok(snapshot);
+        return Ok((snapshot, pair));
     }
     let mut payload = [0x23; 601];
     let name = if profile == WriteProfile::Rename && snapshot == Snapshot::Published {
@@ -828,7 +865,7 @@ fn validate(
             Snapshot::Published => verify_removed_directory(&mut reader)?,
         }
     }
-    Ok(snapshot)
+    Ok((snapshot, pair))
 }
 
 fn verify_creation_visibility<D: BlockDevice>(
