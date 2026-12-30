@@ -1132,8 +1132,7 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let mut sleep_idle_ticks = 0;
         let mut trace_yield_successor = false;
         let outcome = 'schedule: loop {
-            let (queue, generation);
-            let (run, mut selected, ready_owner, ticket, receiver, active, can_read) = {
+            let (lease, pending, ready_owner, active) = {
                 let Self {
                     owners,
                     waiting,
@@ -1215,54 +1214,26 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 // Never scan peer tasks for dispatch. ExecutionLease::prepare
                 // independently verifies the selected live ID before pinning.
                 let row = files.select(id).expect("ready process owns an archive row");
-                let selected = execution::ReturnSlot {
+                let selected = execution::DispatchSlot {
                     record: &mut live[row.index()],
                     row,
                     registry: root_ledger,
+                    inbox: completions,
                 };
-                let physical = run.slot().index();
-                queue = run.queue();
-                generation = run.generation();
-                // Reserve capacity before entry. No inbox guard crosses a
-                // root change, queue operation or call into the guest.
-                let (ticket, receiver) = completions
-                    .reserve_pair(physical, queue, generation)
-                    .expect("unique completion capacity for active dispatch");
-                (
+                let (lease, pending) = execution::ExecutionLease::prepare(
                     run,
                     selected,
-                    owners,
-                    ticket,
-                    receiver,
-                    active,
                     console.may_read(id),
-                )
+                    external.is_some(),
+                );
+                (lease, pending, owners, active)
             };
-            // The dispatch-side reborrow of this one task ends on withdrawal.
-            // No descriptor or table authority enters the guest lease.
-            let lease = execution::ExecutionLease::prepare(
-                run,
-                &mut selected,
-                can_read,
-                external.is_some(),
-            );
-            let completion = lease.execute(ready_owner, active);
-            assert_eq!(completion.accepted.generation(), generation);
-            assert_eq!(completion.accepted.queue(), queue);
-            if let Err(_retained) = ticket.publish(completion) {
-                panic!("native completion lost its exclusive reservation");
-            }
-            // The only admitted executor today is also the reducer. Require
-            // a fresh hardware observation before consuming its receipt.
-            let reducer = Self::dispatch_cpu().expect("masked native completion receiver");
-            assert_eq!(Some(reducer), crate::arch::mp::native_bsp_slot());
-            let Ok(completion) = receiver.try_receive() else {
+            // The BSP is still the only admitted executor. Its synchronous
+            // publication must satisfy this particular reducer witness.
+            lease.execute(ready_owner, active);
+            let Ok(returned) = pending.try_reduce(ready_owner) else {
                 panic!("missing exact native completion for bootstrap reduction");
             };
-            // Consume the origin receipt against only the canonical slot.
-            // Requeue needs no frame or service authority, and must never
-            // inspect the continuation once it is visible on the ready FIFO.
-            let returned = execution::accept_completion(selected, ready_owner, completion);
             if let Ok(Slice::Preempted | Slice::Blocked(Blocking::Yield)) = &returned.result {
                 let run = returned.run;
                 let id = run.thread();

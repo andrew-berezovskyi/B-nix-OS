@@ -500,3 +500,154 @@ fn slot_reuse_rejects_stale_withdrawal_and_preserves_a_running_peers_files() {
     );
     assert_eq!(owners.revoke_inactive(BSP), Err(OwnerError::ActiveGrant));
 }
+
+#[test]
+fn reducer_pairs_disjoint_live_loans_with_their_own_returns_in_either_order() {
+    use crate::service_slots::ServiceSlots;
+
+    for peer_first in [true, false] {
+        let owners = Scheduler::new().unwrap();
+        let mut registry = Registry::new();
+        let inbox = Inbox::<Completion, 2>::new();
+        let mut files = ServiceSlots::<ThreadId, (), 2>::new();
+        let mut live = [None, None];
+        for (index, cpu, pid) in [(1, BSP, 7), (0, PEER, 15)] {
+            let id = ThreadId::new(pid).unwrap();
+            let physical = 0x1000 * pid;
+            let root = Root::new((physical, pid), physical, 9);
+            let pending = registry.begin_admission(index, root).unwrap();
+            live[index] = Some(Live {
+                id,
+                root,
+                slices: 0,
+            });
+            assert!(files.attach(index, id, ()));
+            registry.commit_admission(pending).unwrap();
+            owners.register_balanced(id, 1 << cpu).unwrap();
+        }
+
+        // As in the native entry path, split the immutable identity and
+        // mapping observations before touching either mutable continuation.
+        let [remote, local] = &mut live;
+        let [
+            (first, (bootstrap, local_root)),
+            (second, (peer, peer_root)),
+        ] = [(BSP, local), (PEER, remote)].map(|(cpu, record)| {
+            let run = owners.dispatch_local(cpu).unwrap().unwrap();
+            let id = run.thread();
+            let row = files.select(id).unwrap();
+            let (ticket, receiver) = inbox
+                .reserve_pair(run.slot(), run.queue(), run.generation())
+                .unwrap();
+            let task = registry
+                .assign(
+                    record,
+                    row.index(),
+                    run.slot(),
+                    run.generation(),
+                    reservation,
+                )
+                .unwrap();
+            let expected = receiver.bind(row, &task.record.id);
+            let mapping = &task.record.root;
+            (
+                (run, task.pin, &mut task.record.slices, ticket),
+                (expected, mapping),
+            )
+        });
+        let mut reduce = [(bootstrap, local_root, 1), (peer, peer_root, 0)];
+        if peer_first {
+            reduce.swap(0, 1);
+        }
+        for (cpu, index, (grant, pin, state, ticket), mapped) in
+            [(PEER, 0, second, peer_root), (BSP, 1, first, local_root)]
+        {
+            *state += 1;
+            let accepted = owners.accept_return(cpu, cpu, grant).unwrap();
+            let receipt = registry
+                .withdraw(pin, cpu, index, accepted.generation(), || Some(*mapped))
+                .unwrap();
+            ticket.publish(Completion { accepted, receipt }).unwrap();
+        }
+        for (receiver, root, index) in reduce {
+            let Ok((Completion { accepted, receipt }, proof)) = receiver.try_receive() else {
+                panic!("missing local evidence")
+            };
+            let (run, origin) = owners
+                .accept_reduction(accepted.queue(), BSP, Some(BSP), accepted)
+                .unwrap();
+            assert!(!proof.confirms(origin ^ 1, &run, index));
+            assert!(!proof.confirms(origin, &run, index ^ 1));
+            assert!(proof.confirms(origin, &run, receipt.slot()));
+            assert_eq!(
+                registry.consume_return(receipt, origin, run.generation(), *root),
+                Ok(index)
+            );
+            owners
+                .finish(run.queue(), &run, Disposition::Retired)
+                .unwrap();
+        }
+        assert!(inbox.is_empty());
+        registry.verify_shutdown(&live, inactive).unwrap();
+        for (row, entry) in live.iter_mut().enumerate() {
+            let detached = registry.detach(entry, row, reservation).unwrap();
+            assert_eq!(detached.record.slices, 1);
+            assert!(files.retire(row, detached.record.id));
+            registry.commit_retirement(detached.retirement).unwrap();
+        }
+        assert!(owners.is_drained() && registry.is_empty() && files.is_empty());
+    }
+}
+
+#[test]
+fn return_witness_refuses_swapped_keys_stale_routes_and_foreign_service_rows() {
+    use crate::service_slots::ServiceSlots;
+
+    let owners = Scheduler::new().unwrap();
+    let id = ThreadId::new(5).unwrap();
+    let other = ThreadId::new(99).unwrap();
+    owners.register_balanced(id, 1 << BSP).unwrap();
+    let grant = owners.dispatch_local(BSP).unwrap().unwrap();
+    let generation = grant.generation();
+    let mut files = ServiceSlots::<_, (), 2>::new();
+    assert!(files.attach(1, id, ()));
+    assert!(files.attach(0, other, ()));
+    let accepted = owners.accept_return(BSP, BSP, grant).unwrap();
+    let (run, origin) = owners
+        .accept_reduction(BSP, BSP, Some(BSP), accepted)
+        .unwrap();
+    for (physical, queue, stamp, key) in [
+        (PEER, BSP, generation, id),
+        (BSP, PEER, generation, id),
+        (BSP, BSP, generation + 1, id),
+        (BSP, BSP, generation, other),
+    ] {
+        let inbox = Inbox::<u64, 2>::new();
+        let (ticket, receiver) = inbox.reserve_pair(physical, queue, stamp).unwrap();
+        let expected = receiver.bind(files.select(key).unwrap(), &key);
+        let Err(expected) = expected.try_receive() else {
+            panic!("empty receiver accepted a return")
+        };
+        ticket.publish(37).unwrap();
+        let Ok((37, proof)) = expected.try_receive() else {
+            panic!("reserved payload lost")
+        };
+        assert!(!proof.confirms(origin, &run, usize::from(key == id)));
+        assert_eq!(owners.revoke_inactive(BSP), Err(OwnerError::ActiveGrant));
+    }
+    owners.finish(BSP, &run, Disposition::Retired).unwrap();
+    assert!(owners.is_drained());
+}
+
+#[test]
+#[should_panic(expected = "dispatch row and registered ID disagree")]
+fn bound_receiver_rejects_mispaired_registered_id_before_publication() {
+    use crate::service_slots::ServiceSlots;
+    let mut files = ServiceSlots::<_, (), 2>::new();
+    let id = ThreadId::new(17).unwrap();
+    let other = ThreadId::new(18).unwrap();
+    assert!(files.attach(1, id, ()));
+    let inbox = Inbox::<u8, 2>::new();
+    let (_ticket, receiver) = inbox.reserve_pair(BSP, BSP, 1).unwrap();
+    let _reducer = receiver.bind(files.select(id).unwrap(), &other);
+}

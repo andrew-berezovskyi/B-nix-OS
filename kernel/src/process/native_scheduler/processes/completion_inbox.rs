@@ -2,7 +2,9 @@
 //! authority, and the exact running grant remain with the caller. A row
 //! stores only the undelivered value and its physical slot's replay floor.
 
+use super::service_slots::SelectedOwner;
 use crate::arch::irq_lock::{Guard, IrqLock};
+use crate::process::scheduler::{ThreadId, ownership::Run};
 
 enum Phase<T> {
     Vacant,
@@ -40,6 +42,83 @@ pub(super) struct Receiver<'owner, T, const C: usize> {
     queue: usize,
     generation: u64,
     local: core::marker::PhantomData<*mut ()>,
+}
+
+/// Keep the exact canonical ID and its service row on the reducer, even if
+/// another physical row reports first. Neither key is a copied PID lookup.
+#[must_use]
+pub(super) struct BoundReceiver<'a, T, const C: usize> {
+    receiver: Receiver<'a, T, C>,
+    owner: SelectedOwner<'a, ThreadId>,
+    live: &'a ThreadId,
+}
+
+/// Once the row is taken its publication key must still match the returned
+/// grant and root receipt. A consumed receiver cannot take a second value.
+#[must_use]
+pub(super) struct ReturnWitness<'a> {
+    owner: SelectedOwner<'a, ThreadId>,
+    live: &'a ThreadId,
+    physical: usize,
+    queue: usize,
+    generation: u64,
+}
+
+impl ReturnWitness<'_> {
+    pub(super) fn confirms(&self, physical: usize, run: &Run, slot: usize) -> bool {
+        self.physical == physical
+            && self.queue == run.queue()
+            && self.generation == run.generation()
+            && *self.live == run.thread()
+            && self.owner.confirms(slot, run.thread())
+    }
+}
+
+impl<'a, T: Send + 'static, const C: usize> BoundReceiver<'a, T, C> {
+    pub(super) fn try_receive(self) -> Result<(T, ReturnWitness<'a>), Self> {
+        let Self {
+            receiver,
+            owner,
+            live,
+        } = self;
+        let (physical, queue, generation) =
+            (receiver.physical, receiver.queue, receiver.generation);
+        match receiver.try_receive() {
+            Ok(value) => Ok((
+                value,
+                ReturnWitness {
+                    owner,
+                    live,
+                    physical,
+                    queue,
+                    generation,
+                },
+            )),
+            Err(receiver) => Err(Self {
+                receiver,
+                owner,
+                live,
+            }),
+        }
+    }
+}
+
+impl<'a, T, const C: usize> Receiver<'a, T, C> {
+    pub(super) fn bind(
+        self,
+        owner: SelectedOwner<'a, ThreadId>,
+        live: &'a ThreadId,
+    ) -> BoundReceiver<'a, T, C> {
+        assert!(
+            owner.confirms(owner.index(), *live),
+            "dispatch row and registered ID disagree"
+        );
+        BoundReceiver {
+            receiver: self,
+            owner,
+            live,
+        }
+    }
 }
 
 impl<T: Send + 'static, const C: usize> Receiver<'_, T, C> {
