@@ -1140,6 +1140,13 @@ impl NativeAuthority {
                     self.guard.snapshot().current,
                 )
                 .map_err(ReadError::Bus)?;
+            // The portable preflight ran before the root write. A successful
+            // FLUSH and valid candidate inventory alone do not prove the old
+            // physical pair survived staging. The outer owner poisons both
+            // paths on error, before a checkpoint write can be submitted.
+            storage_native::SnapshotReads::new(&mut NativePartition(disk, self.scope))
+                .verify_pair(self.guard.snapshot())
+                .map_err(ReadError::Bus)?;
             self.guard
                 .begin_checkpoint(lba, sector, &self.inventory.claims[..summary.extent_count])
                 .map_err(|_| ReadError::Bus("native-checkpoint-admission"))?;

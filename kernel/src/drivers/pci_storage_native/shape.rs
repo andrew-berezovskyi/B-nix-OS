@@ -70,6 +70,30 @@ impl<D: bnix_gpt::block::BlockDevice> bnix_gpt::block::BlockDevice for SnapshotR
     }
 }
 
+/// Re-read both physical checkpoint records and the roots they name after
+/// the first barrier and candidate scan, immediately before reserving a slot.
+/// A good surviving copy is enough for recovery, never for publication.
+#[cfg(any(test, feature = "storage-write-service"))]
+impl<D: bnix_gpt::block::BlockDevice> SnapshotReads<'_, D> {
+    pub(crate) fn verify_pair(
+        mut self,
+        expected: bnix_rootfs::publication_guard::Snapshot,
+    ) -> Result<(), &'static str> {
+        let recovered = bnix_rootfs::recover(&mut self, &mut [0; contract::WIDTH]);
+        if self.retired {
+            return Err("native-precommit-read");
+        }
+        let found = recovered.map_err(|_| "native-precommit-recovery")?;
+        if found.slot != expected.slot
+            || found.checkpoint != expected.current
+            || found.other.ok() != Some(expected.previous)
+        {
+            return Err("native-precommit-snapshot");
+        }
+        Ok(())
+    }
+}
+
 /// Recovery may try the other checkpoint after a read error. Retire the
 /// physical owner and its independent publication maps on transport failure
 /// before that fallback can submit another command. An exactly transferred
