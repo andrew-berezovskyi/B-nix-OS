@@ -202,7 +202,45 @@ const GUARD: &str = "BNIX_STORAGE_COMBINED_GUARD_RO generation=8 peer=7 capacity
 
 const PREFLIGHT: &str = "BNIX_STORAGE_COMBINED_PREFLIGHT_RO generation=8 peer=7 report=2 offset=16777214 length=5 data_start=1105 data_end=1107 inode=1107 index=1108 root=1109 lookup=1015 budget=86 scratch_bytes=20480 scratch_allocations=2 restored=1 read_only=1 data_checked=2";
 
+const MOUNT: &str =
+    "BNIX_STORAGE_COMBINED_MOUNT_RO generation=8 claims=1023 next_claims=1026 next_refused=1";
+
+/// Cross-check the retained owner against the independent guard counters.
+/// The four maps and two preview buffers must coexist with the mount.
+fn mount_verdict(log: &str, guard: &str, live: u64, allocations: u64) -> Result {
+    let mut mounts = log
+        .lines()
+        .filter(|line| line.contains("BNIX_STORAGE_COMBINED_MOUNT"));
+    let row = mounts.next().ok_or("missing combined mount receipt")?;
+    let before = live.checked_sub(8192).ok_or("missing mount owner")?;
+    let count = allocations
+        .checked_sub(1)
+        .ok_or("missing mount allocation")?;
+    let mounted = live
+        .checked_add(65_536 + 20_480)
+        .filter(|&bytes| bytes <= 262_144)
+        .ok_or("combined mount exceeds kernel heap")?;
+    let peak = allocations
+        .checked_add(6)
+        .ok_or("mount allocation overflow")?;
+    let expected = format!(
+        "{MOUNT} live_before={before} live_mounted={mounted} live_after={live} allocations_before={count} allocations_mounted={peak} allocations_after={allocations}"
+    );
+    if mounts.next().is_some()
+        || row != expected
+        || before == 0
+        || count == 0
+        || !matches!((log.find(guard), log.find(row), log.find(INIT_STARTED)), (Some(g),Some(m),Some(i)) if g < m && m < i)
+    {
+        return Err("invalid combined mount residency or retirement".into());
+    }
+    Ok(())
+}
+
 fn guard_verdict(log: &str, required: bool) -> Result {
+    if !required && log.contains("BNIX_STORAGE_COMBINED_MOUNT") {
+        return Err("unexpected combined mount receipt".into());
+    }
     let mut placements = log
         .lines()
         .filter(|line| line.contains("BNIX_STORAGE_COMBINED_PREFLIGHT"));
@@ -255,7 +293,7 @@ fn guard_verdict(log: &str, required: bool) -> Result {
     {
         return Err("invalid combined guard allocation or retirement order".into());
     }
-    Ok(())
+    mount_verdict(log, line, before, count)
 }
 
 #[test]
@@ -263,12 +301,27 @@ fn guard_requires_a_unique_balanced_allocation_before_init() {
     let row = format!(
         "{GUARD} live_before=84000 live_held=149536 live_after=84000 allocations_before=7 allocations_held=11 allocations_after=7"
     );
-    let good = format!("{DEVICE_CLAIM_PREFIX}\n{PREFLIGHT}\n{row}\n{INIT_STARTED}");
+    let mount = format!(
+        "{MOUNT} live_before=75808 live_mounted=170016 live_after=84000 allocations_before=6 allocations_mounted=13 allocations_after=7"
+    );
+    let good = format!("{DEVICE_CLAIM_PREFIX}\n{PREFLIGHT}\n{row}\n{mount}\n{INIT_STARTED}");
     guard_verdict(&good, true).unwrap();
     guard_verdict("", false).unwrap();
     assert!(guard_verdict(&good, false).is_err());
     assert!(guard_verdict(PREFLIGHT, false).is_err());
+    assert!(guard_verdict(&mount, false).is_err());
     for bad in [
+        good.replace(&mount, ""),
+        format!("{good}\n{mount}"),
+        format!("{DEVICE_CLAIM_PREFIX}\n{PREFLIGHT}\n{mount}\n{row}\n{INIT_STARTED}"),
+        format!("{DEVICE_CLAIM_PREFIX}\n{PREFLIGHT}\n{row}\n{INIT_STARTED}\n{mount}"),
+        good.replace("next_claims=1026", "next_claims=1023"),
+        good.replace("next_refused=1", "next_refused=0"),
+        good.replace("before=75808", "before=75809"),
+        good.replace("mounted=170016", "mounted=149536"),
+        good.replace("allocations_mounted=13", "allocations_mounted=12"),
+        good.replace(&mount, &mount.replace("after=84000", "after=83999")),
+        good.replace(&mount, &mount.replace("after=7", "after=8")),
         String::new(),
         format!("{good}\n{row}"),
         format!("{DEVICE_CLAIM_PREFIX}\n{PREFLIGHT}\n{INIT_STARTED}\n{row}"),
