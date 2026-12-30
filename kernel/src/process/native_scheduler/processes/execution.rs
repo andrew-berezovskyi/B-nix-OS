@@ -5,6 +5,7 @@
 use super::{
     Completion, Error, FrameAccess, Live, MappingLoan, Pid, Processes, ReturnedSlice, RootIdentity,
     RootRegistry, Slice,
+    completion_inbox::{BoundReceiver, Inbox, Ticket},
     direct_map::SlicePermit,
     native_files,
     root_ledger::ExecutionPin,
@@ -12,6 +13,7 @@ use super::{
     service_slots::{SelectedOwner, ServiceSlots},
 };
 use crate::arch::{mp::NativeCpuSlot, paging};
+use crate::memory::paging::space::AddressSpace;
 use crate::process::idle_native_owner;
 
 /// The caller supplies exactly one canonical slot. Keep its root charged
@@ -40,14 +42,22 @@ pub(super) fn retire_task<'kernel, const N: usize>(
     assert_eq!(retained.release(frames), detached.reservation.frames);
 }
 
-/// The reducer retains one canonical physical record and a borrow of the
-/// matching archive ID. Only the shorter mapping loan enters the executor;
-/// neither this slot nor a borrowed context can travel through the inbox.
-#[must_use]
-pub(super) struct ReturnSlot<'scope, 'kernel, const N: usize> {
+/// One canonical selection, consumed before guest entry.
+pub(super) struct DispatchSlot<'scope, 'kernel, const N: usize> {
     pub(super) record: &'scope mut Option<Live<'kernel>>,
     pub(super) row: SelectedOwner<'scope, Pid>,
     pub(super) registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
+    pub(super) inbox: &'scope Inbox<Completion, { super::OWNER_QUEUES }>,
+}
+
+/// The BSP retains only immutable evidence from the same slot. The executor
+/// alone borrows the saved registers; neither half borrows a peer or a table.
+#[must_use]
+pub(super) struct PendingReturn<'scope, 'kernel, const N: usize> {
+    receiver: BoundReceiver<'scope, Completion, { super::OWNER_QUEUES }>,
+    space: &'scope AddressSpace<'kernel>,
+    binding: &'scope super::super::MappingBinding,
+    registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
 }
 
 // This local record is reducer bookkeeping, not an executor payload.
@@ -61,47 +71,47 @@ const _: fn() = || {
     impl<T> Local<()> for T {}
     impl<T: Send> Local<Transfer> for T {}
     impl<T: Sync> Local<Share> for T {}
-    let _ = <ReturnSlot<'static, 'static, 8> as Local<_>>::check;
+    let _ = <PendingReturn<'static, 'static, 8> as Local<_>>::check;
 };
 
 /// Only the masked BSP may turn a published return into scheduler work.
 /// Verify the queue grant before reading the selected record. Even a failed
 /// slice must consume its exact inactive root receipt before error handling.
-pub(super) fn accept_completion<const N: usize>(
-    selected: ReturnSlot<'_, '_, N>,
-    owners: &RunnableOwner<N, { super::OWNER_QUEUES }, N>,
-    completion: Completion,
-) -> ReturnedSlice {
-    let Completion {
-        accepted,
-        receipt,
-        result,
-    } = completion;
-    let reducer = Processes::<N>::dispatch_cpu().expect("masked completion reducer");
-    let (run, origin) = owners
-        .accept_reduction(
-            accepted.queue(),
-            reducer,
-            crate::arch::mp::native_bsp_slot(),
+impl<'scope, 'kernel, const N: usize> PendingReturn<'scope, 'kernel, N> {
+    pub(super) fn try_reduce(
+        self,
+        owners: &RunnableOwner<N, { super::OWNER_QUEUES }, N>,
+    ) -> Result<ReturnedSlice, Self> {
+        let reducer = Processes::<N>::dispatch_cpu().expect("masked completion reducer");
+        let bsp = crate::arch::mp::native_bsp_slot();
+        assert_eq!(Some(reducer), bsp);
+        let (completion, witness) = match self.receiver.try_receive() {
+            Ok(ready) => ready,
+            Err(receiver) => return Err(Self { receiver, ..self }),
+        };
+        let Completion {
             accepted,
-        )
-        .expect("verified bootstrap reducer and exact returning generation");
-    let id = run.thread();
-    let entry = selected.record.as_ref().expect("registered return slot");
-    assert_eq!(entry.id, id);
-    assert!(selected.row.confirms(receipt.slot(), id));
-    let current = Processes::<N>::root_reservation(&entry.task);
-    let index = selected
-        .registry
-        .consume_return(receipt, origin, run.generation(), current)
-        .expect("exact inactive continuation handoff");
-    ReturnedSlice { run, index, result }
+            receipt,
+            result,
+        } = completion;
+        let (run, origin) = owners
+            .accept_reduction(accepted.queue(), reducer, bsp, accepted)
+            .expect("verified bootstrap reducer and exact returning generation");
+        assert!(witness.confirms(origin.index(), &run, receipt.slot()));
+        let current = Processes::<N>::mapping_reservation(self.space, self.binding);
+        let index = self
+            .registry
+            .consume_return(receipt, origin, run.generation(), current)
+            .expect("exact inactive continuation handoff");
+        Ok(ReturnedSlice { run, index, result })
+    }
 }
 
 /// A private, consuming lease tied to the original verified BSP. No lock
 /// guard spans execution. Dropping a lease cannot release an unverified pin.
 #[must_use]
 pub(super) struct ExecutionLease<'scope, 'kernel, const N: usize> {
+    ticket: Ticket<'scope, Completion, { super::OWNER_QUEUES }>,
     loan: MappingLoan<'scope, 'kernel>,
     registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
     pin: ExecutionPin<RootIdentity, NativeCpuSlot>,
@@ -118,15 +128,19 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
     /// file or process table authority, may be borrowed during execution.
     pub(super) fn prepare(
         run: BoundRun<NativeCpuSlot>,
-        selected: &'scope mut ReturnSlot<'_, 'kernel, N>,
+        selected: DispatchSlot<'scope, 'kernel, N>,
         can_read: bool,
         external_files: bool,
-    ) -> Self {
+    ) -> (Self, PendingReturn<'scope, 'kernel, N>) {
         let cpu = idle_native_owner().expect("entry requires its verified idle owner");
         assert_eq!(cpu, run.slot());
         assert!(paging::interrupts_disabled());
         let index = selected.row.index();
         assert!(selected.row.confirms(index, run.thread()));
+        let (ticket, receiver) = selected
+            .inbox
+            .reserve_pair(cpu.index(), run.queue(), run.generation())
+            .expect("unique completion capacity for active dispatch");
         let registry = selected.registry;
         let assigned = registry
             .assign(selected.record, index, cpu, run.generation(), |entry| {
@@ -139,17 +153,28 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
                 Processes::<N>::root_reservation(&entry.task)
             })
             .expect("exact native root execution pin");
-        ExecutionLease {
-            loan: assigned.record.task.loan_mappings(),
+        let loan = assigned.record.task.loan_mappings();
+        let pending = PendingReturn {
+            receiver: receiver.bind(selected.row, &assigned.record.id),
+            space: loan.space,
+            binding: loan.binding,
             registry,
-            pin: assigned.pin,
-            run,
-            index,
-            kernel_root: paging::root(),
-            can_read,
-            external_files,
-            _local: core::marker::PhantomData,
-        }
+        };
+        (
+            ExecutionLease {
+                ticket,
+                loan,
+                registry,
+                pin: assigned.pin,
+                run,
+                index,
+                kernel_root: paging::root(),
+                can_read,
+                external_files,
+                _local: core::marker::PhantomData,
+            },
+            pending,
+        )
     }
 
     /// The local continuation has no scheduler queue handle. A returned
@@ -178,7 +203,7 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         mut self,
         owners: &RunnableOwner<N, { super::OWNER_QUEUES }, N>,
         active: SlicePermit<'_>,
-    ) -> Completion {
+    ) {
         let result = self.run_local();
         assert!(paging::interrupts_disabled());
         // Keep the task, local owner and pin here. The reducer cannot finish
@@ -186,6 +211,8 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         let current_cpu = idle_native_owner().expect("return requires its verified idle owner");
         // Use the queue that issued this generation. The independently
         // observed hardware slot must still match its registered route.
+        let generation = self.run.generation();
+        let queue = self.run.queue();
         let accepted = owners
             .accept_return(self.run.queue(), current_cpu, self.run)
             .expect("exact running generation and physical owner on return");
@@ -213,10 +240,14 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         // The kernel root, CPU and interrupt state were restored and
         // verified before withdrawal. No guest loan survives publication.
         drop(active);
-        Completion {
+        assert_eq!(accepted.generation(), generation);
+        assert_eq!(accepted.queue(), queue);
+        if let Err(_retained) = self.ticket.publish(Completion {
             accepted,
             receipt,
             result,
+        }) {
+            panic!("native completion lost its exclusive reservation");
         }
     }
 }
