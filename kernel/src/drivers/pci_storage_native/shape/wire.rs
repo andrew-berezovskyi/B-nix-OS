@@ -195,6 +195,67 @@ pub(super) fn checkpoint_for_slot(
     })
 }
 
+#[cfg(test)]
+use bnix_rootfs::publication_guard::{Error as GuardError, FlushKind, GuardCore, Snapshot};
+
+// Neither a current slot number nor an equal generation pair is sufficient.
+// Bind the complete exclusive-owner snapshot before comparing the exact live
+// wire image. The same binding applies between the first sync and slot zero.
+#[cfg(test)]
+pub(crate) fn check_patch_owner(observed: Snapshot) -> Result<(), &'static str> {
+    let mut page = [0; WIDTH];
+    let enrolled = Snapshot {
+        slot: 1,
+        current: checkpoint_for_slot(8, 1, &mut page)?,
+        previous: checkpoint_for_slot(8, 0, &mut page)?,
+    };
+    if observed != enrolled {
+        return Err(BAD);
+    }
+    Ok(())
+}
+
+// This read-only view cannot reserve a barrier or acknowledge transport.
+// An exact count alone could describe a different set. Non-mutating stage
+// checks must find all five addresses already acknowledged, in a clean phase
+// with no command outstanding. Order and proposals remain per-write checks.
+#[cfg(test)]
+pub(crate) fn before_patch_root<B: AsRef<[u64]> + AsMut<[u64]>>(
+    device: &mut impl BlockDevice,
+    guard: &GuardCore<B>,
+) -> Result<(), &'static str> {
+    if authorize_patch_flush(guard.counts())? != FlushKind::Root
+        || device.geometry() != geometry()
+        || !(1105..=1109).all(|block| guard.check_stage(block) == Err(GuardError::Duplicate))
+    {
+        return Err(BAD);
+    }
+    check_patch_owner(guard.snapshot())?;
+    read_patch_prefix(device, None)
+}
+
+// Before either boundary the old two slots are still on the reader. Validate
+// both complete old roots, the original input pages and the five real staged
+// sectors. No projected bytes override reads from the disposable image.
+#[cfg(test)]
+fn read_patch_prefix(
+    device: &mut impl BlockDevice,
+    proposed: Option<&[u8; WIDTH]>,
+) -> Result<(), &'static str> {
+    inspect(device, 8)?;
+    let mut page = [0; WIDTH];
+    let candidate = checkpoint_for_slot(9, 0, &mut page)?;
+    verify(device, candidate.root_lba, &page)?;
+    if let Some(record) = proposed {
+        candidate.encode(geometry(), &mut page).map_err(|_| BAD)?;
+        if record != &page {
+            return Err(BAD);
+        }
+    }
+    report_patch::verify_staged(device, &mut page)?;
+    patch_pages(device, &mut page)
+}
+
 // The host gate receives only counts from the actual guard, never a submitted
 // barrier or an inferred acknowledgement. Its phase and poison checks still
 // apply separately. No publication operation can be issued through this view.
@@ -215,16 +276,7 @@ pub(crate) fn before_patch_commit(
     {
         return Err(BAD);
     }
-    inspect(device, 8)?;
-    let mut sector = [0; WIDTH];
-    let candidate = checkpoint_for_slot(9, slot, &mut sector)?;
-    verify(device, candidate.root_lba, &sector)?;
-    candidate.encode(geometry(), &mut sector).map_err(|_| BAD)?;
-    if proposed != &sector {
-        return Err(BAD);
-    }
-    report_patch::verify_staged(device, &mut sector)?;
-    patch_pages(device, &mut sector)
+    read_patch_prefix(device, Some(proposed))
 }
 
 pub(crate) fn inspect(device: &mut impl BlockDevice, generation: u64) -> Result<(), &'static str> {
