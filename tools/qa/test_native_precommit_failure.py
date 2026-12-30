@@ -3,7 +3,7 @@
 import errno
 import unittest
 
-from native_precommit_failure import FAILED, RELEASE, Probe
+from native_precommit_failure import FAILED, PUBLISHED_RELEASE, READBACK_ERROR, RELEASE, Probe
 import native_volume_release_failure as base
 
 
@@ -88,6 +88,40 @@ def serial(reopen):
     else:
         records.extend([FAILED, b"BNIX_PANIC panicked at kernel/src/main.rs:187:45:", base.PANIC_MESSAGE])
     return b"\n".join(records) + b"\n"
+
+
+class PostcommitEvidence(unittest.TestCase):
+    def test_only_correct_error_before_retirement(self):
+        probe = Probe(False, postcommit=True)
+        before = serial(False)
+        marker = b"storage-rw-stage-failure-ok"
+        raw = before.replace(marker, READBACK_ERROR + b"\n" + marker)
+        probe.check_serial(raw)
+        for bad in (before, raw.replace(READBACK_ERROR, READBACK_ERROR + b"\n" + READBACK_ERROR),
+                    raw.replace(b"Request(Io)", b"Timeout"), raw.replace(b"READBACK_FAILURE", b"FLUSH_FAILURE"),
+                    raw.replace(b"completed_flushes=1", b"completed_flushes=2"),
+                    raw.replace(RELEASE, PUBLISHED_RELEASE), before + READBACK_ERROR + b"\n"):
+            with self.assertRaises(ValueError):
+                probe.check_serial(bad)
+        with self.assertRaises(ValueError):
+            Probe(False).check_serial(raw)
+
+    def test_reopen_requires_new_payload_and_generation(self):
+        probe = Probe(True, postcommit=True)
+        old = serial(True)
+        raw = old.replace(RELEASE, PUBLISHED_RELEASE).replace(base.ORIGINAL, base.PUBLISHED)
+        raw = raw.replace(b"initial_generation=12 generation=12 slot=1 previous_generation=7 root_lba=8 ",
+                          b"initial_generation=13 generation=13 slot=0 previous_generation=12 root_lba=18 ")
+        probe.check_serial(raw)
+        for bad in (old, raw.replace(base.PUBLISHED, base.ORIGINAL), raw.replace(PUBLISHED_RELEASE, RELEASE),
+                    raw.replace(b"slot=0", b"slot=1"), raw.replace(b"previous_generation=12", b"previous_generation=7")):
+            with self.assertRaises(ValueError):
+                probe.check_serial(bad)
+
+    def test_precommit_cannot_pass_as_final_readback(self):
+        events, timing, qemu = sample()
+        with self.assertRaises(ValueError):
+            Probe(False, postcommit=True).check_transcript(events, timing, qemu, 11)
 
 
 class PrecommitEvidence(unittest.TestCase):

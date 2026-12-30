@@ -418,6 +418,10 @@ jobs:
             --iso target/bnix/storage-native-multi/commit/bnix.iso \
             --initial-dir target/bnix/storage-native-multi \
             --run-dir "$scratch/run" | tee target/bnix/native-precommit.result.txt
+          python3 -B tools/qa/native_precommit_failure.py --postcommit \
+            --iso target/bnix/storage-native-multi/commit/bnix.iso \
+            --initial-dir target/bnix/storage-native-multi \
+            --run-dir "$scratch/after" | tee target/bnix/native-postcommit.result.txt
       - name: Correlate direct and per-boot writer failures with QEMU publication
         if: failure()
         run: |
@@ -480,6 +484,7 @@ jobs:
             target/bnix/native-precommit-reads.jsonl
             target/bnix/native-precommit-evidence.tar
             target/bnix/native-precommit.result.txt
+            target/bnix/native-postcommit.result.txt
             target/bnix/storage-native-nested-fixed-range/*.log
             target/bnix/storage-native-nested-fixed-range/*.result.txt
             target/bnix/storage-native-nested-fixed-range/commit/bnix.iso

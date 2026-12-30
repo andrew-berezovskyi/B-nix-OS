@@ -10,6 +10,20 @@ For the [repeat wake regression](checkpoints/2026-12-29.md#repeat-wake-handoff),
 
 With `BNIX_STORAGE_QEMU_TRACE=1`, only the eight single-step native restart writers per CPU request QEMU log timestamps. Analysis reads the same open trace twice and checks its raw SHA-256. An unambiguous status-only window may report host wall-clock microseconds between queue notification, pool submission, logged callback, device completion and used-ring trace. If the exact UART deadline is present, a positive callback-minus-UART sample means the callback was logged later. The pool interval includes scheduling, backend and dispatch time. It cannot measure fsync alone. Host time can jump and cannot be subtracted from the guest TSC. Mixed prefixes, backward selected samples, a busy pool or missing timestamps prevent attribution. Keep the original test verdict regardless of analysis.
 
+## Checkpoint READ faults around publication
+
+After `BNIX_STORAGE_QEMU_TRACE=1 cargo xtask test --suite storage-native-service`, keep the initial regular image and the native-multi commit ISO. Use a fresh private Linux directory with a short socket path for each pair.
+
+```sh
+scratch=$(mktemp -d)
+d=target/bnix/storage-native-multi
+python3 -B tools/qa/native_checkpoint_reads.py "$d"
+python3 -B tools/qa/native_precommit_failure.py --iso "$d/commit/bnix.iso" --initial-dir "$d" --run-dir "$scratch/before"
+python3 -B tools/qa/native_precommit_failure.py --postcommit --iso "$d/commit/bnix.iso" --initial-dir "$d" --run-dir "$scratch/after"
+```
+
+The first mode fails the slot-zero read following RootFlush. The second requires the full publication prefix, including the new slot and a second successful fsync and FLUSH reply, before rejecting its first slot-zero read. Both must fail the guest write, refuse stale descriptor access and retire resources before the expected recovery-required panic. Check the QEMU and NBD sequences, refusal of post-stop drains, the complete disk hash and the next guest. Expect generation 12 and the original report before publication, generation 13 and the patched report after publication. A readback failure cannot roll back a durable checkpoint. Keep both directories in the evidence archive.
+
 ## Seventh publication and missing acknowledgments
 
 Run `cargo xtask test --suite storage-seventh-recovery` on Linux. Four fresh 2 MiB regular images are attached read-only under qemu64 and max. Before publication only absolute sectors 88 through 90 differ from generation 18. After publication sector 64 changes as well. Require the pinned whole-image hashes before and after each boot, the exact generation pair and root, descriptor teardown, the 600-byte report and the ordinary shell verdict. The published image is byte-identical to the failed native-multi-max archive 18142182213. This checks recovery from both complete records. It neither injects a lost completion nor tests a torn record.
