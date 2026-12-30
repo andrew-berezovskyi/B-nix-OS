@@ -1085,6 +1085,59 @@ mod tests {
     }
 
     #[test]
+    fn finished_payload_cannot_replace_the_second_physical_send_confirmation() {
+        const ROOT: u64 = 0x4000;
+        let pages = [0xffff_8000_0000_9000, 0xffff_8000_0102_3000];
+        for (receiver_first, confirmed) in [(false, false), (true, false), (true, true)] {
+            let q = Queue::new();
+            let batch = AliasBatch::new();
+            preparing_idle(&q);
+            assert!(q.arm_idle(1, 6));
+            assert!(q.begin_idle_send(1, 6));
+            assert!(q.idle_sent(1, 6));
+            assert!(q.idle_reparked(1, 6));
+            assert!(q.idle_joined(1, 6));
+            assert!(batch.publish(1, 19, ROOT, pages));
+            let joined = || q.idle_joined(1, 8) && batch.finished_for(1, ROOT);
+            for (generation, address) in [(7, pages[0]), (8, pages[1])] {
+                assert!(q.offer_alias(1, generation));
+                assert!(q.claim_idle(1, generation));
+                assert!(q.arm_idle(1, generation));
+                assert!(q.begin_idle_send(1, generation));
+                assert!(batch.apply(1, 19, ROOT, generation, |page| page == address));
+                if generation == 7 {
+                    assert!(q.idle_sent(1, 7));
+                    assert!(q.idle_reparked(1, 7));
+                    assert!(q.idle_joined(1, 7));
+                    assert!(!batch.finished_for(1, ROOT));
+                }
+            }
+            // The peer completed both payloads while the second ICR sender
+            // still lacked its readback. Even a complete AP half is not JOIN.
+            assert!(batch.finished_for(1, ROOT));
+            assert_eq!(batch.acknowledged(1, 19, ROOT), Some(2));
+            assert!(!joined());
+            if receiver_first {
+                assert!(q.idle_reparked(1, 8));
+                assert!(!joined());
+            }
+            if confirmed {
+                assert!(q.idle_sent(1, 8));
+            } else {
+                // Mirror the sender error path. Failure to expire an already
+                // reparked peer cannot supply the missing sender proof.
+                assert_eq!(q.expire_idle(1, 8), !receiver_first);
+                assert!(!q.idle_reparked(1, 8));
+                assert!(!q.begin_idle_send(1, 8));
+                assert!(!q.offer_alias(1, 8));
+            }
+            assert_eq!(q.idle_joined(1, 8), confirmed);
+            assert_eq!(joined(), confirmed);
+            assert!(batch.finished_for(1, ROOT));
+        }
+    }
+
+    #[test]
     fn a_heap_alias_request_has_an_immutable_peer_root_and_ordered_local_payload() {
         let batch = AliasBatch::new();
         let pages = [0xffff_8000_0000_9000, 0xffff_8000_0102_3000];
