@@ -118,11 +118,14 @@ fn apic_refusal_verdict(log: &str) -> Result {
 fn ap_timer_requires_a_delivery_and_eoi_for_each_ap() {
     let success = concat!(
         "BNIX_CPU_REGISTRY_OK cpus=4 bsp_slot=0 registered=4 ap_rsp0=3 native_owners=1\n",
+        "BNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144\n",
+        "BNIX_LAPIC_AUTHORITY cpus=4 base=0xfee00000 mapped=1 uc=1 nx=1 supervisor=1 alias=0 madt=1 cpu_agreement=4 routes=unchanged\n",
         "BNIX_AP_TIMER_OWNER_OK cpus=4 aps=3 generation=3 deliveries=3 eois=3 frames=guarded lvt=masked if=masked routes=unchanged\n",
         "BNIX_AP_TIMER_REARM_OK cpus=4 aps=3 generation=4 deliveries=3 eois=3 frames=guarded lvt=masked if=masked routes=unchanged\n",
         "BNIX_AP_PARKED_HANDOFF_OK cpus=4 aps=3 generation=4 acknowledged=3 irq=masked user_owners=1\n",
         "BNIX_AP_DIRECTED_WAKE_OK cpus=4 aps=3 generation=5 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded lvt=masked if=masked routes=unchanged user_owners=1\n",
-        "BNIX_AP_REPEAT_WAKE_OK cpus=4 aps=3 generation=6 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded idle=sti-hlt-cli watchdog=masked if=masked joined=1 routes=unchanged user_owners=1"
+        "BNIX_AP_REPEAT_WAKE_OK cpus=4 aps=3 generation=6 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded idle=sti-hlt-cli watchdog=masked if=masked joined=1 routes=unchanged user_owners=1\n",
+        "BNIX_AP_ALIAS_WITHDRAW_OK cpus=4 aps=3 target_slot=1 target_lapic=1 generations=7,8 commands=2 irq_frames=2 eois=2 invlpg=2 acknowledged=2 root=kernel aliases=heap-direct idle=sti-hlt-cli lvt=masked irq=masked user_owners=1"
     );
     let refused = "BNIX_AP_TIMER_OWNER_SKIP cpus=4 aps=3 reason=authority-unavailable";
     assert!(ap_timer_verdict(success, 4, true).is_ok());

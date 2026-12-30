@@ -9,7 +9,8 @@ pub(super) fn verdict(log: &str, cpus: u8, authority: bool) -> Result {
     if log
         .lines()
         .skip_while(|line| {
-            !line.starts_with("BNIX_INITRAMFS_READY ")
+            !line.starts_with("BNIX_USER_PROTECTIONS ")
+                && !line.starts_with("BNIX_INITRAMFS_READY ")
                 && *line != "init: native userspace started"
                 && *line != super::READY
         })
@@ -18,6 +19,7 @@ pub(super) fn verdict(log: &str, cpus: u8, authority: bool) -> Result {
                 || line.starts_with("BNIX_AP_PARKED_HANDOFF")
                 || line.starts_with("BNIX_AP_DIRECTED_WAKE")
                 || line.starts_with("BNIX_AP_REPEAT_WAKE")
+                || line.starts_with("BNIX_AP_ALIAS_WITHDRAW")
         })
     {
         return Err("AP handoff occurred after the boot boundary".into());
@@ -60,7 +62,9 @@ pub(super) fn verdict(log: &str, cpus: u8, authority: bool) -> Result {
         .into());
     }
     let mut wakes = log.lines().filter(|line| {
-        line.contains("BNIX_AP_DIRECTED_WAKE") || line.contains("BNIX_AP_REPEAT_WAKE")
+        line.contains("BNIX_AP_DIRECTED_WAKE")
+            || line.contains("BNIX_AP_REPEAT_WAKE")
+            || line.contains("BNIX_AP_ALIAS_WITHDRAW")
     });
     if let Some(handoff) = handoff {
         let registry = format!(
@@ -72,27 +76,39 @@ pub(super) fn verdict(log: &str, cpus: u8, authority: bool) -> Result {
         let repeat = format!(
             "BNIX_AP_REPEAT_WAKE_OK cpus={cpus} aps={aps} generation=6 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded idle=sti-hlt-cli watchdog=masked if=masked joined=1 routes=unchanged user_owners=1"
         );
-        let mut owners = log
-            .lines()
-            .filter(|line| line.contains("BNIX_CPU_REGISTRY"));
+        let withdrawal = format!(
+            "BNIX_AP_ALIAS_WITHDRAW_OK cpus={cpus} aps={aps} target_slot=1 target_lapic=1 generations=7,8 commands=2 irq_frames=2 eois=2 invlpg=2 acknowledged=2 root=kernel aliases=heap-direct idle=sti-hlt-cli lvt=masked irq=masked user_owners=1"
+        );
+        // A withdrawn direct alias must belong to the initialized heap.
+        // Reject an otherwise complete wake sequence before LAPIC admission.
+        let lapic = format!(
+            "BNIX_LAPIC_AUTHORITY cpus={cpus} base=0xfee00000 mapped=1 uc=1 nx=1 supervisor=1 alias=0 madt=1 cpu_agreement={cpus} routes=unchanged"
+        );
+        let mut owners = log.lines().filter(|line| {
+            line.contains("BNIX_CPU_REGISTRY")
+                || line.contains("BNIX_HEAP_READY")
+                || line.contains("BNIX_LAPIC_AUTHORITY")
+                || line.contains("BNIX_AP_TIMER_OWNER")
+        });
         let mut lines = log.lines();
         if owners.next() != Some(registry.as_str())
+            || owners.next() != Some("BNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144")
+            || owners.next() != Some(lapic.as_str())
+            || owners.next() != Some(timer.as_str())
             || owners.next().is_some()
-            || !lines
-                .by_ref()
-                .take_while(|line| *line != timer)
-                .any(|line| line == registry)
             || !lines.by_ref().any(|line| line == handoff)
             || lines.next() != Some(expected.as_str())
             || lines.next() != Some(repeat.as_str())
+            || lines.next() != Some(withdrawal.as_str())
             || wakes.next() != Some(expected.as_str())
             || wakes.next() != Some(repeat.as_str())
+            || wakes.next() != Some(withdrawal.as_str())
         {
-            return Err("missing ordered directed AP wake after the parked handoff".into());
+            return Err("missing ordered directed AP wake or alias withdrawal".into());
         }
     }
     if wakes.next().is_some() {
-        return Err("unexpected or duplicate directed AP wake".into());
+        return Err("unexpected or duplicate AP wake or alias withdrawal".into());
     }
     Ok(())
 }
@@ -106,13 +122,19 @@ mod tests {
     const HANDOFF: &str = "BNIX_AP_PARKED_HANDOFF_OK cpus=4 aps=3 generation=4 acknowledged=3 irq=masked user_owners=1";
     const WAKE: &str = "BNIX_AP_DIRECTED_WAKE_OK cpus=4 aps=3 generation=5 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded lvt=masked if=masked routes=unchanged user_owners=1";
     const REPEAT: &str = "BNIX_AP_REPEAT_WAKE_OK cpus=4 aps=3 generation=6 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded idle=sti-hlt-cli watchdog=masked if=masked joined=1 routes=unchanged user_owners=1";
-    const REGISTRY: &str =
-        "BNIX_CPU_REGISTRY_OK cpus=4 bsp_slot=0 registered=4 ap_rsp0=3 native_owners=1";
+    const WITHDRAW: &str = "BNIX_AP_ALIAS_WITHDRAW_OK cpus=4 aps=3 target_slot=1 target_lapic=1 generations=7,8 commands=2 irq_frames=2 eois=2 invlpg=2 acknowledged=2 root=kernel aliases=heap-direct idle=sti-hlt-cli lvt=masked irq=masked user_owners=1";
+    const REGISTRY: &str = concat!(
+        "BNIX_CPU_REGISTRY_OK cpus=4 bsp_slot=0 registered=4 ap_rsp0=3 native_owners=1\n",
+        "BNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144\n",
+        "BNIX_LAPIC_AUTHORITY cpus=4 base=0xfee00000 mapped=1 uc=1 nx=1 supervisor=1 alias=0 madt=1 cpu_agreement=4 routes=unchanged"
+    );
 
     #[test]
     fn even_a_complete_wake_chain_must_precede_init() {
-        let chain = format!("{REGISTRY}\n{TIMER}\n{REARM}\n{HANDOFF}\n{WAKE}\n{REPEAT}");
+        let chain =
+            format!("{REGISTRY}\n{TIMER}\n{REARM}\n{HANDOFF}\n{WAKE}\n{REPEAT}\n{WITHDRAW}");
         for boundary in [
+            "BNIX_USER_PROTECTIONS smep=1 smap=1",
             "BNIX_INITRAMFS_READY path=/sbin/init mapping=ro-nx",
             "init: native userspace started",
             super::super::READY,
@@ -125,13 +147,20 @@ mod tests {
     #[test]
     fn watchdog_sample_never_replaces_or_coexists_with_a_joined_repeat() {
         let prefix = format!("{REGISTRY}\n{TIMER}\n{REARM}\n{HANDOFF}\n{WAKE}");
-        assert!(verdict(&format!("{prefix}\n{REPEAT}"), 4, true).is_ok());
+        assert!(verdict(&format!("{prefix}\n{REPEAT}\n{WITHDRAW}"), 4, true).is_ok());
         for observed in [0, 1] {
             let failure = format!(
                 "BNIX_AP_REPEAT_WAKE_FAILURE generation=6 target_slot=1 watchdog_eoi_observed={observed}"
             );
             assert!(verdict(&format!("{prefix}\n{failure}"), 4, true).is_err());
-            assert!(verdict(&format!("{prefix}\n{REPEAT}\n{failure}"), 4, true).is_err());
+            assert!(
+                verdict(
+                    &format!("{prefix}\n{REPEAT}\n{WITHDRAW}\n{failure}"),
+                    4,
+                    true
+                )
+                .is_err()
+            );
         }
     }
 
@@ -148,7 +177,7 @@ mod tests {
                 "BNIX_AP_TIMER_REARM_OK cpus={cpus} aps={aps} generation=4 deliveries={aps} eois={aps} frames=guarded lvt=masked if=masked routes=unchanged"
             );
             let registry = format!(
-                "BNIX_CPU_REGISTRY_OK cpus={cpus} bsp_slot=0 registered={cpus} ap_rsp0={aps} native_owners=1"
+                "BNIX_CPU_REGISTRY_OK cpus={cpus} bsp_slot=0 registered={cpus} ap_rsp0={aps} native_owners=1\r\nBNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144\r\nBNIX_LAPIC_AUTHORITY cpus={cpus} base=0xfee00000 mapped=1 uc=1 nx=1 supervisor=1 alias=0 madt=1 cpu_agreement={cpus} routes=unchanged"
             );
             let wake = format!(
                 "BNIX_AP_DIRECTED_WAKE_OK cpus={cpus} aps={aps} generation=5 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded lvt=masked if=masked routes=unchanged user_owners=1"
@@ -156,8 +185,11 @@ mod tests {
             let repeat = format!(
                 "BNIX_AP_REPEAT_WAKE_OK cpus={cpus} aps={aps} generation=6 target_slot=1 target_lapic=1 deliveries=1 eois=1 frames=guarded idle=sti-hlt-cli watchdog=masked if=masked joined=1 routes=unchanged user_owners=1"
             );
+            let withdrawal = format!(
+                "BNIX_AP_ALIAS_WITHDRAW_OK cpus={cpus} aps={aps} target_slot=1 target_lapic=1 generations=7,8 commands=2 irq_frames=2 eois=2 invlpg=2 acknowledged=2 root=kernel aliases=heap-direct idle=sti-hlt-cli lvt=masked irq=masked user_owners=1"
+            );
             let serial = format!(
-                "{registry}\r\n{timer}\r\nother diagnostic\r\n{rearm}\r\n{handoff}\r\n{wake}\r\n{repeat}\r\n"
+                "{registry}\r\n{timer}\r\nother diagnostic\r\n{rearm}\r\n{handoff}\r\n{wake}\r\n{repeat}\r\n{withdrawal}\r\n"
             );
             verdict(&serial, cpus, true).unwrap();
             assert!(verdict(&serial, cpus, false).is_err());
@@ -185,7 +217,12 @@ mod tests {
             format!("{TIMER}\n{REARM}\n{HANDOFF} trailing"),
         ] {
             assert!(
-                verdict(&format!("{REGISTRY}\n{log}\n{WAKE}\n{REPEAT}"), 4, true).is_err(),
+                verdict(
+                    &format!("{REGISTRY}\n{log}\n{WAKE}\n{REPEAT}\n{WITHDRAW}"),
+                    4,
+                    true
+                )
+                .is_err(),
                 "{log}"
             );
         }
@@ -198,7 +235,7 @@ mod tests {
             ("user_owners=1", "user_owners=2"),
         ] {
             let log = format!(
-                "{REGISTRY}\n{TIMER}\n{REARM}\n{}\n{WAKE}\n{REPEAT}",
+                "{REGISTRY}\n{TIMER}\n{REARM}\n{}\n{WAKE}\n{REPEAT}\n{WITHDRAW}",
                 HANDOFF.replace(field, wrong)
             );
             assert!(verdict(&log, 4, true).is_err(), "{log}");
@@ -215,14 +252,14 @@ mod tests {
             ("lvt=masked", "lvt=armed"),
         ] {
             let log = format!(
-                "{REGISTRY}\n{TIMER}\n{}\n{HANDOFF}\n{WAKE}\n{REPEAT}",
+                "{REGISTRY}\n{TIMER}\n{}\n{HANDOFF}\n{WAKE}\n{REPEAT}\n{WITHDRAW}",
                 REARM.replace(field, wrong)
             );
             assert!(verdict(&log, 4, true).is_err(), "{log}");
         }
         for field in REARM.split_whitespace().skip(1) {
             let log = format!(
-                "{REGISTRY}\n{TIMER}\n{}\n{HANDOFF}\n{WAKE}\n{REPEAT}",
+                "{REGISTRY}\n{TIMER}\n{}\n{HANDOFF}\n{WAKE}\n{REPEAT}\n{WITHDRAW}",
                 REARM.replace(field, "invalid")
             );
             assert!(verdict(&log, 4, true).is_err(), "{log}");
@@ -232,20 +269,21 @@ mod tests {
     #[test]
     fn wake_is_unique_directed_and_requires_the_parked_owner() {
         let prefix = format!("{REGISTRY}\n{TIMER}\n{REARM}\n{HANDOFF}");
-        let valid = format!("{prefix}\n{WAKE}\n{REPEAT}");
+        let valid = format!("{prefix}\n{WAKE}\n{REPEAT}\n{WITHDRAW}");
         verdict(&valid, 4, true).unwrap();
         for wrong in [
             format!("{prefix}\n{WAKE}"),
-            format!("{prefix}\n{REPEAT}"),
+            format!("{prefix}\n{REPEAT}\n{WITHDRAW}"),
             format!("{prefix}\n{REPEAT}\n{WAKE}"),
-            format!("{prefix}\n{WAKE}\ninterposed\n{REPEAT}"),
+            format!("{prefix}\n{WAKE}\ninterposed\n{REPEAT}\n{WITHDRAW}"),
             format!("{valid}\n{REPEAT}"),
+            format!("{valid}\n{REPEAT}\n{WITHDRAW}"),
             format!("{valid}\nBNIX_AP_REPEAT_WAKE_FAILED"),
             prefix,
             format!("{WAKE}\n{valid}"),
             format!("{valid}\nBNIX_AP_DIRECTED_WAKE_FAILED"),
-            format!("{TIMER}\n{REGISTRY}\n{REARM}\n{HANDOFF}\n{WAKE}\n{REPEAT}"),
-            format!("{REGISTRY}\n{TIMER}\n{REARM}\n{WAKE}\n{HANDOFF}\n{REPEAT}"),
+            format!("{TIMER}\n{REGISTRY}\n{REARM}\n{HANDOFF}\n{WAKE}\n{REPEAT}\n{WITHDRAW}"),
+            format!("{REGISTRY}\n{TIMER}\n{REARM}\n{WAKE}\n{HANDOFF}\n{REPEAT}\n{WITHDRAW}"),
             valid.replace("bsp_slot=0", "bsp_slot=1"),
             valid.replace("target_slot=1", "target_slot=0"),
             valid.replace("target_lapic=1", "target_lapic=2"),
@@ -263,6 +301,33 @@ mod tests {
     }
 
     #[test]
+    fn both_alias_invalidations_must_join_on_the_same_peer_before_user_protection() {
+        let chain = format!("{REGISTRY}\n{TIMER}\n{REARM}\n{HANDOFF}\n{WAKE}\n{REPEAT}");
+        let good = format!("{chain}\n{WITHDRAW}");
+        verdict(&good, 4, true).unwrap();
+        let (registry, prerequisites) = REGISTRY.split_once('\n').unwrap();
+        let (heap, authority) = prerequisites.split_once('\n').unwrap();
+        for bad in [
+            chain.clone(),
+            good.replace(heap, ""),
+            good.replace(authority, ""),
+            format!("{}\n{prerequisites}", good.replace(REGISTRY, registry)),
+            format!("{chain}\ninterposed\n{WITHDRAW}"),
+            format!("{chain}\nBNIX_USER_PROTECTIONS smep=1 smap=1\n{WITHDRAW}"),
+            format!("{WITHDRAW}\n{chain}"),
+            format!("{good}\n{WITHDRAW}"),
+            format!("{good}\nBNIX_AP_ALIAS_WITHDRAW_FAILURE"),
+            format!("BNIX_USER_PROTECTIONS smep=1 smap=1\n{good}"),
+        ] {
+            assert!(verdict(&bad, 4, true).is_err(), "{bad}");
+        }
+        for field in WITHDRAW.split_whitespace() {
+            let bad = WITHDRAW.replace(field, "invalid");
+            assert!(verdict(&format!("{chain}\n{bad}"), 4, true).is_err());
+        }
+    }
+
+    #[test]
     fn absent_ap_or_authority_must_skip_without_a_handoff() {
         let single = "BNIX_AP_TIMER_OWNER_SKIP cpus=1 aps=0 reason=no-ap";
         let refused = "BNIX_AP_TIMER_OWNER_SKIP cpus=4 aps=3 reason=authority-unavailable";
@@ -273,6 +338,7 @@ mod tests {
                 HANDOFF,
                 WAKE,
                 REPEAT,
+                WITHDRAW,
                 "BNIX_AP_PARKED_HANDOFF_SKIP",
                 log,
             ] {
