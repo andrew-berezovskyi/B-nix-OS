@@ -150,7 +150,8 @@ def dirty_spans(ranges):
 class Export:
     def __init__(self, data, durable, trace, readonly, cut_before, cut_after, timing=None,
                  fail_first_flush=False, timeout_serial=None, fail_second_write=False,
-                 fail_final_flush_after_durable=False, late_final_serial=None):
+                 fail_final_flush_after_durable=False, late_final_serial=None,
+                 fail_precommit_read=False, observe_only=False):
         self.staged = data
         # At most MAX_REQUESTS intervals per connection. Only the staged
         # bytes are authoritative when writes overlap or arrive out of order.
@@ -171,6 +172,10 @@ class Export:
         self.failed_final_flush = False
         self.late_final_serial = late_final_serial
         self.late_final_sent = False
+        self.fail_precommit_read = fail_precommit_read
+        self.observe_only = observe_only
+        self.root_synced = False
+        self.read_failed = False
 
     def record(self, event, **fields):
         print(json.dumps({"event": event, **fields}), file=self.trace, flush=True)
@@ -214,7 +219,25 @@ class Export:
             if flags or not valid:
                 self.reply(channel, handle, errno.EINVAL)
                 continue
+            if (self.read_failed or self.observe_only) and command == FLUSH:
+                # The consumer must match these refused backend drains to the
+                # host stop clock and exclude any further virtqueue activity.
+                self.record_timing("drain_refused")
+                self.record("drain_refused", errno=errno.EIO)
+                self.reply(channel, handle, errno.EIO)
+                continue
+            if self.read_failed:
+                raise ValueError("physical I/O submitted after terminal precommit EIO")
+            if self.observe_only and command != READ:
+                raise ValueError("unexpected mutation during native recovery")
             if command == READ:
+                if self.fail_precommit_read and self.root_synced and offset == 64 * 512:
+                    if length != 512:
+                        raise ValueError("unexpected checkpoint read size")
+                    self.record("precommit_eio", offset=offset, length=length)
+                    self.reply(channel, handle, errno.EIO)
+                    self.read_failed = True
+                    continue
                 self.record("read", offset=offset, length=length)
                 self.reply(channel, handle, data=self.staged[offset:offset + length])
                 continue
@@ -223,6 +246,8 @@ class Export:
                 self.reply(channel, handle, errno.EPERM)
                 continue
 
+            if self.fail_precommit_read and self.root_synced:
+                raise ValueError("mutation attempted before required precommit read")
             self.mutations += 1
             ordinal = self.mutations
             operation = "write" if command == WRITE else "flush"
@@ -319,6 +344,8 @@ class Export:
             if timing_key:
                 self.record_timing("reply_end", **timing_key)
             self.record("reply", ordinal=ordinal, operation=operation)
+            if self.fail_precommit_read and command == FLUSH:
+                self.root_synced = True
             if self.late_final_serial is not None and ordinal == 8:
                 self.late_final_sent = True
         raise ValueError("NBD request budget exhausted")
@@ -361,7 +388,8 @@ def run(args):
         os.fsync(durable.fileno())
         export = Export(staged, durable, trace, args.readonly, args.cut_before, args.cut_after,
                         timing, args.fail_first_flush, timeout_serial, args.fail_second_write,
-                        args.fail_final_flush_after_durable, late_final_serial)
+                        args.fail_final_flush_after_durable, late_final_serial,
+                        args.fail_precommit_read, args.observe_only)
         listener.bind(os.fspath(socket_path))
         listener.listen(1)
         try:
@@ -388,6 +416,8 @@ def run(args):
                 raise ValueError("session ended before requested staged WRITE error")
             if args.fail_final_flush_after_durable and not export.failed_final_flush:
                 raise ValueError("session ended before requested final durable FLUSH error")
+            if args.fail_precommit_read and not export.read_failed:
+                raise ValueError("missing post-barrier checkpoint read")
             if args.delay_final_success and not export.late_final_sent:
                 raise ValueError("session ended before the late final success reply")
         finally:
@@ -412,6 +442,10 @@ def main():
     cut = parser.add_mutually_exclusive_group()
     cut.add_argument("--cut-before", type=positive)
     cut.add_argument("--cut-after", type=positive)
+    cut.add_argument("--fail-precommit-read", action="store_true",
+                     help="after the first FLUSH, return EIO on native slot zero and reject further I/O")
+    cut.add_argument("--observe-only", action="store_true",
+                     help="retain the native writable device identity but refuse all mutations")
     cut.add_argument("--fail-first-flush", action="store_true",
                      help="reply EIO before applying the first FLUSH and refuse later mutations")
     cut.add_argument("--fail-first-flush-after-timeout", type=Path, metavar="FRESH_SERIAL_LOG",
@@ -425,7 +459,8 @@ def main():
     args = parser.parse_args()
     if args.readonly and (args.cut_before or args.cut_after or args.fail_first_flush
                           or args.fail_first_flush_after_timeout or args.fail_second_write
-                          or args.fail_final_flush_after_durable or args.delay_final_success):
+                          or args.fail_final_flush_after_durable or args.delay_final_success
+                          or args.fail_precommit_read or args.observe_only):
         parser.error("fault modes require a writable export")
     if (args.fail_first_flush_after_timeout or args.delay_final_success) and not args.timing:
         parser.error("timeout mode requires monotonic timing evidence")

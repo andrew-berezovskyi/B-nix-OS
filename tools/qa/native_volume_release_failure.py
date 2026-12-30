@@ -64,8 +64,10 @@ def file_digest(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def select_initial(directory):
+def select_initial(directory, expected_sha=None):
     """Select one verified pristine image from the standard generated output."""
+    if expected_sha is None:
+        expected_sha = ORIGINAL_SHA
     metadata = directory.lstat()
     require(stat.S_ISDIR(metadata.st_mode), "initial fixture output must be a real directory")
     candidates = []
@@ -89,13 +91,13 @@ def select_initial(directory):
     for raw in sorted(candidates):
         data = load_initial(raw)
         require(len(data) == 4096 * SECTOR, "candidate geometry changed while selecting")
-        if digest(data) == ORIGINAL_SHA:
+        if digest(data) == expected_sha:
             if pristine is not None:
                 require(data == pristine, "matching candidate bytes disagree")
             else:
                 selected, pristine = raw, data
             matches += 1
-    require(matches > 0, "no exact original tag0x38 raw image in fixture output")
+    require(matches > 0, "no exact original raw image in fixture output")
     return selected, pristine, len(candidates), matches
 
 
@@ -186,7 +188,7 @@ def check_failure(raw, expect_timeout=False, expect_write_error=False, expect_fi
     check_terminal_failure(raw, records, claim, [flush[0], marker, b"storage-rw-flush-failure-ok"])
 
 
-def check_terminal_failure(raw, records, claim, failure_markers):
+def check_terminal_failure(raw, records, claim, failure_markers, *, release=RELEASE, failed=FAILED):
     panics = [line for line in records if line.startswith(b"BNIX_PANIC ")]
     require(len(panics) == 1
             and re.fullmatch(rb"BNIX_PANIC panicked at kernel/src/main\.rs:\d+:\d+:", panics[0]) is not None
@@ -199,7 +201,7 @@ def check_terminal_failure(raw, records, claim, failure_markers):
         claim, INIT_STARTED, *failure_markers,
         b"init: native child reaped status=23", INIT_RETIRED,
         b"BNIX_STORAGE_NATIVE_EXIT_FAILURE recovery_required=1 owners=1 retired=1 live_owners=0 live_descriptors=0 retired_open=1",
-        RELEASE + b"1 owners=0 descriptors=0", PRIMARY, DEVICE_RELEASE, FAILED, panics[0], PANIC_MESSAGE,
+        release + b"1 owners=0 descriptors=0", PRIMARY, DEVICE_RELEASE, failed, panics[0], PANIC_MESSAGE,
     ])
     require(not any(line.startswith((b"BNIX_STORAGE_NATIVE_FILES ", b"BNIX_STORAGE_NATIVE_WRITE_FILES ",
                                     b"BNIX_STORAGE_VOLUME_RELEASE_FAILURE ",
@@ -526,7 +528,7 @@ def stop(process):
             process.wait(timeout=5)
 
 
-def launch(args, folder, source, iso, cpu, readonly):
+def launch(args, folder, source, iso, cpu, readonly=False, *, precommit=None):
     folder.mkdir(mode=0o700)
     export = folder / "nbd"
     serial = folder / "guest.serial.log"
@@ -535,7 +537,10 @@ def launch(args, folder, source, iso, cpu, readonly):
     shutil.copyfile(args.ovmf / "OVMF_VARS_4M.fd", variables)
     commands = [sys.executable, str(TOOLS / "durability_nbd.py"), "--initial", str(source),
                 "--run-dir", str(export), "--timing"]
-    if readonly:
+    if precommit is not None:
+        require(not readonly, "the native precommit probe requires its own device contract")
+        commands.append(precommit.mode)
+    elif readonly:
         commands.append("--readonly")
     elif args.expect_late_final_success:
         commands.extend(["--delay-final-success", str(serial)])
@@ -586,11 +591,14 @@ def launch(args, folder, source, iso, cpu, readonly):
                 stdout=qmp_log, stderr=qmp_log, timeout=22,
             )
             require(helper.returncode == 0, f"ordinary QMP attach exit={helper.returncode}")
-            expected_payload = PUBLISHED if args.expect_final_flush_error else ORIGINAL
-            inputs = ([(INITIAL_READY, b"cat /mnt/rootfs/report\r"),
-                       (expected_payload.rsplit(b"\n", 1)[-1] + b"bnix> ", b"exit 23\r")]
-                      if readonly else [(INITIAL_READY, b"rw-stage-failure\r" if args.expect_write_error
-                                         else b"rw-flush-failure\r")])
+            if precommit is not None:
+                inputs = precommit.inputs()
+            else:
+                expected_payload = PUBLISHED if args.expect_final_flush_error else ORIGINAL
+                inputs = ([(INITIAL_READY, b"cat /mnt/rootfs/report\r"),
+                           (expected_payload.rsplit(b"\n", 1)[-1] + b"bnix> ", b"exit 23\r")]
+                          if readonly else [(INITIAL_READY, b"rw-stage-failure\r" if args.expect_write_error
+                                             else b"rw-flush-failure\r")])
             next_line = 0
             while time.monotonic() - started < TIMEOUT:
                 require(guest.poll() is None, f"unexpected autonomous ordinary guest exit={guest.returncode}")
@@ -619,7 +627,9 @@ def launch(args, folder, source, iso, cpu, readonly):
                 ready = b"BNIX_BOOT_OK" in records
                 if terminal or ready:
                     require(sent == len(inputs), "guest terminated before expected input")
-                    if readonly:
+                    if precommit is not None:
+                        precommit.check_serial(raw)
+                    elif readonly:
                         check_reopen(raw, published=args.expect_final_flush_error or args.expect_late_final_success)
                     else:
                         check_failure(raw, args.expect_timeout, args.expect_write_error, args.expect_final_flush_error,
@@ -652,6 +662,10 @@ def launch(args, folder, source, iso, cpu, readonly):
     trace = [json.loads(line) for line in (export / "trace.jsonl").read_text().splitlines()]
     timing = [json.loads(line) for line in (export / "timing.jsonl").read_text().splitlines()]
     qemu_trace = (folder / "qemu.trace").read_text()
+    if precommit is not None:
+        durable = export / "durable.raw"
+        precommit.check_media(trace, timing, qemu_trace, load_initial(durable), host_stop_ns)
+        return durable
     if (args.expect_final_flush_error or args.expect_late_final_success) and not readonly:
         check_final_flush_requests(trace, timing, qemu_trace, host_stop_ns, observed_timeout)
     elif args.expect_write_error and not readonly:
