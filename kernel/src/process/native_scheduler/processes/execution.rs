@@ -192,6 +192,10 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         // Even a failed native entry must restore the kernel context before
         // the scheduler can withdraw the pin and retire the active grant.
         assert_eq!(idle_native_owner(), Some(self.run.slot()));
+        self.loan
+            .space
+            .reserve_dispatch(self.run.slot(), self.run.generation())
+            .expect("assigned slice reserves the exact local activation");
         let result =
             self.loan
                 .run_with_console(self.run.slot(), self.can_read, self.external_files);
@@ -200,8 +204,8 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         assert!(paging::interrupts_disabled());
         self.loan
             .space
-            .require_dispatch_idle(self.run.slot())
-            .expect("dispatch returned to the inactive root");
+            .verify_dispatch_return(self.run.slot(), self.run.generation(), result.is_err())
+            .expect("dispatch returned with its exact local root receipt");
         result
     }
 
@@ -228,7 +232,8 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         let receipt = self
             .active
             .withdraw(current_cpu.index(), || {
-                self.registry.withdraw(
+                let failed = result.is_err();
+                let receipt = self.registry.withdraw(
                     self.pin,
                     current_cpu,
                     self.index,
@@ -237,13 +242,25 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
                         if idle_native_owner() != Some(current_cpu) {
                             return None;
                         }
-                        self.loan.space.require_dispatch_idle(current_cpu).ok()?;
+                        self.loan
+                            .space
+                            .verify_dispatch_return(current_cpu, accepted.generation(), failed)
+                            .ok()?;
                         Some(Processes::<N>::mapping_reservation(
                             self.loan.space,
                             self.loan.binding,
                         ))
                     },
-                )
+                )?;
+                // A rejected transaction must not consume the local receipt.
+                // The ledger now blocks pin and retirement until reduction.
+                // A lost local scope leaves that charge and the map bit live.
+                assert!(self.loan.space.withdraw_dispatch(
+                    current_cpu,
+                    accepted.generation(),
+                    failed,
+                ));
+                Ok::<_, super::root_ledger::Error>(receipt)
             })
             .expect("exact native root execution withdrawal");
         // The kernel root, CPU and interrupt state were restored and

@@ -1,7 +1,7 @@
 //! Ordinary local root pin. The caller verifies CPU, CR3 and IRQ ownership
 //! before entry and may withdraw a lease only after restoring its root.
 
-use core::marker::PhantomData;
+use core::{marker::PhantomData, num::NonZeroU64};
 
 #[cfg(not(test))]
 use crate::arch::irq_lock;
@@ -16,6 +16,18 @@ enum State<Cpu> {
         generation: u64,
     },
     Editing {
+        generation: u64,
+    },
+    // The local activation epoch is independent of a scheduler generation:
+    // checked copies can select a root even between two ordinary slices.
+    Reserved {
+        cpu: Cpu,
+        run: NonZeroU64,
+        generation: u64,
+    },
+    Restored {
+        cpu: Cpu,
+        run: NonZeroU64,
         generation: u64,
     },
     Pinned {
@@ -113,6 +125,71 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq> RootActivity<Identity, Cpu> {
         self.binding(identity, cpu).is_some()
     }
 
+    /// The caller already owns the live ledger pin for this Run. Keep the
+    /// root closed even when validation fails before the first CR3 switch.
+    pub(crate) fn reserve_dispatch(&self, identity: Identity, cpu: Cpu, run: u64) -> bool {
+        let Some(run) = NonZeroU64::new(run) else {
+            return false;
+        };
+        if self.identity != identity {
+            return false;
+        }
+        let mut state = self.lock();
+        let State::Inactive { generation } = *state else {
+            return false;
+        };
+        *state = State::Reserved {
+            cpu,
+            run,
+            generation,
+        };
+        true
+    }
+
+    // A failed pre-entry validation may cancel an untouched reservation.
+    // Once selected, even an error requires the verified outer CR3 restore.
+    fn returned_epoch(state: State<Cpu>, owner: Cpu, issued: u64, failed: bool) -> Option<u64> {
+        match state {
+            State::Restored {
+                cpu,
+                run,
+                generation,
+            } if owner == cpu && issued == run.get() => Some(generation),
+            State::Reserved {
+                cpu,
+                run,
+                generation,
+            } if failed && owner == cpu && issued == run.get() => Some(generation),
+            _ => None,
+        }
+    }
+
+    /// Observe the exact outcome before returning the scheduler grant.
+    /// This check cannot reopen the root for another selection.
+    pub(crate) fn returned(&self, identity: Identity, cpu: Cpu, run: u64, failed: bool) -> bool {
+        self.identity == identity && Self::returned_epoch(*self.lock(), cpu, run, failed).is_some()
+    }
+
+    /// Consume the source CPU's exact local return only after the registry
+    /// has accepted the pin. Publication and direct-map release are still due.
+    pub(crate) fn withdraw_dispatch(
+        &self,
+        identity: Identity,
+        cpu: Cpu,
+        run: u64,
+        failed: bool,
+    ) -> bool {
+        if identity != self.identity {
+            return false;
+        }
+        let mut state = self.lock();
+        let Some(generation) = Self::returned_epoch(*state, cpu, run, failed) else {
+            return false;
+        };
+        *state = State::Inactive { generation };
+        true
+    }
+
     /// Dispatch always takes a fresh outer scope. A matching nested checked
     /// copy can reuse the current CPU, but cannot issue a second user slice.
     pub(crate) fn enter_dispatch(
@@ -125,7 +202,7 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq> RootActivity<Identity, Cpu> {
         if observed != assigned || !switched {
             return None;
         }
-        self.enter(identity, assigned, true)
+        self.activate(identity, assigned, true, true)
     }
 
     pub(crate) fn enter(
@@ -134,19 +211,42 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq> RootActivity<Identity, Cpu> {
         cpu: Cpu,
         switched: bool,
     ) -> Option<RootLease<'_, Identity, Cpu>> {
+        self.activate(identity, cpu, switched, false)
+    }
+
+    fn activate(
+        &self,
+        identity: Identity,
+        cpu: Cpu,
+        switched: bool,
+        dispatch: bool,
+    ) -> Option<RootLease<'_, Identity, Cpu>> {
         if identity != self.identity {
             return None;
         }
         // Only a new root selection can create an outer pin. A nested checked
         // copy must stay on the exact root and CPU and retain its generation.
         let mut state = self.lock();
-        let (generation, depth) = match *state {
-            State::Inactive { generation } if switched => (generation.checked_add(1)?, 1),
-            State::Pinned {
-                cpu: owner,
-                generation,
-                depth,
-            } if !switched && owner == cpu => (generation, depth.checked_add(1)?),
+        let (generation, depth, run) = match (*state, dispatch, switched) {
+            (
+                State::Reserved {
+                    cpu: owner,
+                    run,
+                    generation,
+                },
+                true,
+                true,
+            ) if owner == cpu => (generation.checked_add(1)?, 1, Some(run)),
+            (State::Inactive { generation }, false, true) => (generation.checked_add(1)?, 1, None),
+            (
+                State::Pinned {
+                    cpu: owner,
+                    generation,
+                    depth,
+                },
+                false,
+                false,
+            ) if owner == cpu => (generation, depth.checked_add(1)?, None),
             _ => return None,
         };
         *state = State::Pinned {
@@ -155,6 +255,7 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq> RootActivity<Identity, Cpu> {
             depth,
         };
         Some(RootLease {
+            run,
             _local: PhantomData,
             activity: self,
             identity,
@@ -206,6 +307,9 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq> Drop for MappingEdit<'_, Identity, Cpu
 /// finishing this lease. An automatic Drop could release activity too soon.
 #[must_use]
 pub(crate) struct RootLease<'a, Identity, Cpu> {
+    // The outer dispatch alone carries its scheduler generation. Nested
+    // copies preserve that scope and cannot publish a restored slice.
+    run: Option<NonZeroU64>,
     // Only the original CPU may restore hardware and discharge this scope.
     _local: PhantomData<*mut ()>,
     activity: &'a RootActivity<Identity, Cpu>,
@@ -231,11 +335,19 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq> RootLease<'_, Identity, Cpu> {
             depth: self.depth,
         };
         let mut state = self.activity.lock();
-        if *state != expected {
+        if *state != expected || (self.run.is_some() && depth != 0) {
             drop(state);
             panic!("root activation scope changed");
         }
-        *state = if depth == 0 {
+        *state = if let Some(run) = self.run {
+            // Only the outer lease owns this run. The caller has restored
+            // the kernel CR3 and verified its local flush policy.
+            State::Restored {
+                cpu,
+                run,
+                generation: self.generation,
+            }
+        } else if depth == 0 {
             State::Inactive {
                 generation: self.generation,
             }
@@ -300,6 +412,7 @@ mod tests {
             });
         });
         drop(edit);
+        assert!(activity.reserve_dispatch(ROOT, FOREIGN, 5));
         let slice = activity
             .enter_dispatch(ROOT, FOREIGN, FOREIGN, true)
             .unwrap();
@@ -310,6 +423,7 @@ mod tests {
         copy.finish(ROOT, FOREIGN);
         assert!(activity.begin_edit(ROOT).is_none());
         slice.finish(ROOT, FOREIGN);
+        assert!(activity.withdraw_dispatch(ROOT, FOREIGN, 5, false));
         assert!(activity.retire(ROOT));
         assert!(activity.begin_edit(ROOT).is_none());
     }
@@ -317,9 +431,11 @@ mod tests {
     #[test]
     fn failed_edits_reopen_only_the_original_inactive_generation() {
         let activity = RootActivity::new(ROOT);
+        assert!(activity.reserve_dispatch(ROOT, CPU, 6));
         let first = activity.enter_dispatch(ROOT, CPU, CPU, true).unwrap();
         let epoch = activity.binding(ROOT, CPU).unwrap();
         first.finish(ROOT, CPU);
+        assert!(activity.withdraw_dispatch(ROOT, CPU, 6, false));
         let attempt = |ok: bool| -> Result<(), ()> {
             let _edit = activity.begin_edit(ROOT).ok_or(())?;
             assert!(!activity.retire(ROOT));
@@ -329,9 +445,11 @@ mod tests {
         assert_eq!(attempt(false), Err(()));
         assert!(activity.inactive(ROOT));
         assert_eq!(attempt(true), Ok(()));
+        assert!(activity.reserve_dispatch(ROOT, CPU, 7));
         let next = activity.enter_dispatch(ROOT, CPU, CPU, true).unwrap();
         assert_eq!(next.generation, epoch.generation + 1);
         next.finish(ROOT, CPU);
+        assert!(activity.withdraw_dispatch(ROOT, CPU, 7, false));
         assert!(activity.retire(ROOT));
     }
 
@@ -345,13 +463,18 @@ mod tests {
             let retired = std::thread::scope(|scope| {
                 let peer = scope.spawn(|| {
                     start.wait();
-                    let slice = activity.enter_dispatch(ROOT, FOREIGN, FOREIGN, true);
+                    let slice = activity.reserve_dispatch(ROOT, FOREIGN, 8).then(|| {
+                        activity
+                            .enter_dispatch(ROOT, FOREIGN, FOREIGN, true)
+                            .unwrap()
+                    });
                     // Hold any successful lease until retirement has decided.
                     decided.wait();
                     assert!(irq_lock::test_interrupts_enabled());
                     if let Some(lease) = slice {
                         assert!(activity.pinned(ROOT, FOREIGN));
                         lease.finish(ROOT, FOREIGN);
+                        assert!(activity.withdraw_dispatch(ROOT, FOREIGN, 8, false));
                         true
                     } else {
                         false
@@ -375,6 +498,7 @@ mod tests {
         let masked = IrqLock::new(());
         let prior = masked.try_lock().unwrap();
         let activity = RootActivity::new(ROOT);
+        assert!(activity.reserve_dispatch(ROOT, CPU, 9));
         let outer = activity.enter_dispatch(ROOT, CPU, CPU, true).unwrap();
         assert!(!irq_lock::test_interrupts_enabled());
         assert!(activity.state.try_lock().is_some());
@@ -394,6 +518,7 @@ mod tests {
         let inner = activity.enter(ROOT, CPU, false).unwrap();
         inner.finish(ROOT, CPU);
         outer.finish(ROOT, CPU);
+        assert!(activity.withdraw_dispatch(ROOT, CPU, 9, false));
         assert!(activity.retire(ROOT));
         assert!(!irq_lock::test_interrupts_enabled());
         drop(prior);
@@ -460,6 +585,7 @@ mod tests {
             depth: 0,
         };
         let invalid = RootLease {
+            run: None,
             _local: PhantomData,
             activity: &activity,
             identity: ROOT,
@@ -479,6 +605,7 @@ mod tests {
         let current = activity.enter(ROOT, CPU, true).unwrap();
         for (identity, cpu, generation) in [(REUSED, CPU, 2), (ROOT, FOREIGN, 2), (ROOT, CPU, 1)] {
             let invalid = RootLease {
+                run: None,
                 _local: PhantomData,
                 activity: &activity,
                 identity: ROOT,
@@ -515,6 +642,10 @@ mod tests {
         nested.finish(ROOT, CPU);
         last.finish(ROOT, CPU);
         assert!(activity.enter(ROOT, CPU, true).is_none());
+        assert!(activity.reserve_dispatch(ROOT, CPU, 88));
+        assert!(activity.enter_dispatch(ROOT, CPU, CPU, true).is_none());
+        assert!(!activity.withdraw_dispatch(ROOT, CPU, 88, false));
+        assert!(activity.withdraw_dispatch(ROOT, CPU, 88, true));
         assert!(matches!(
             *activity.lock(),
             State::Inactive {
@@ -543,14 +674,17 @@ mod tests {
             (REUSED, CPU, CPU, true),
             (ROOT, CPU, CPU, false),
         ] {
+            assert!(activity.reserve_dispatch(ROOT, CPU, 9));
             assert!(
                 activity
                     .enter_dispatch(root, assigned, local, switched)
                     .is_none()
             );
+            assert!(activity.withdraw_dispatch(ROOT, CPU, 9, true));
             assert!(activity.inactive(ROOT));
             assert!(activity.binding(ROOT, CPU).is_none());
         }
+        assert!(activity.reserve_dispatch(ROOT, CPU, 10));
         let run = activity.enter_dispatch(ROOT, CPU, CPU, true).unwrap();
         assert_eq!(run.generation, 1);
         let active = activity.binding(ROOT, CPU).unwrap();
@@ -566,12 +700,14 @@ mod tests {
         );
         assert_eq!(activity.binding(ROOT, CPU), Some(active));
         run.finish(ROOT, CPU);
+        assert!(activity.withdraw_dispatch(ROOT, CPU, 10, false));
         assert!(activity.binding(ROOT, CPU).is_none());
     }
 
     #[test]
     fn checked_copy_preserves_the_slice_but_later_dispatch_replaces_it() {
         let activity = RootActivity::new(ROOT);
+        assert!(activity.reserve_dispatch(ROOT, CPU, 11));
         let outer = activity.enter_dispatch(ROOT, CPU, CPU, true).unwrap();
         let first = activity.binding(ROOT, CPU).unwrap();
         let inner = activity.enter(ROOT, CPU, false).unwrap();
@@ -582,24 +718,101 @@ mod tests {
         inner.finish(ROOT, CPU);
         assert_eq!(activity.binding(ROOT, CPU), Some(first));
         outer.finish(ROOT, CPU);
+        assert!(activity.withdraw_dispatch(ROOT, CPU, 11, false));
         assert_eq!(activity.binding(ROOT, CPU), None);
+        assert!(activity.reserve_dispatch(ROOT, CPU, 12));
         let next = activity.enter_dispatch(ROOT, CPU, CPU, true).unwrap();
         assert_ne!(activity.binding(ROOT, CPU), Some(first));
         next.finish(ROOT, CPU);
+        assert!(activity.withdraw_dispatch(ROOT, CPU, 12, false));
         assert!(activity.retire(ROOT));
         assert!(activity.enter_dispatch(ROOT, CPU, CPU, true).is_none());
         assert!(activity.binding(ROOT, CPU).is_none());
     }
 
     #[test]
+    fn only_exact_restoration_reopens_the_root_for_a_different_owner() {
+        let activity = RootActivity::new(ROOT);
+        assert!(activity.enter_dispatch(ROOT, CPU, CPU, true).is_none());
+        assert!(!activity.reserve_dispatch(ROOT, CPU, 0));
+        assert!(!activity.reserve_dispatch(REUSED, CPU, 41));
+        assert!(activity.reserve_dispatch(ROOT, CPU, 41));
+        assert!(
+            activity
+                .enter_dispatch(ROOT, FOREIGN, FOREIGN, true)
+                .is_none()
+        );
+        assert!(activity.enter(ROOT, CPU, true).is_none());
+        assert!(!activity.returned(ROOT, CPU, 41, false));
+        assert!(!activity.withdraw_dispatch(ROOT, CPU, 41, false));
+        assert!(!activity.withdraw_dispatch(ROOT, FOREIGN, 41, true));
+        assert!(!activity.withdraw_dispatch(ROOT, CPU, 40, true));
+        assert!(!activity.retire(ROOT));
+        let outer = activity.enter_dispatch(ROOT, CPU, CPU, true).unwrap();
+        let copy = activity.enter(ROOT, CPU, false).unwrap();
+        copy.finish(ROOT, CPU);
+        assert!(!activity.returned(ROOT, CPU, 41, true));
+        assert!(!activity.withdraw_dispatch(ROOT, CPU, 41, true));
+        assert!(!activity.reserve_dispatch(ROOT, FOREIGN, 42));
+        outer.finish(ROOT, CPU);
+        assert!(activity.returned(ROOT, CPU, 41, false));
+        assert!(!activity.inactive(ROOT));
+        assert!(activity.begin_edit(ROOT).is_none());
+        assert!(!activity.retire(ROOT));
+        assert!(activity.enter(ROOT, CPU, true).is_none());
+        assert!(!activity.reserve_dispatch(ROOT, FOREIGN, 42));
+        for (id, cpu, run) in [(REUSED, CPU, 41), (ROOT, FOREIGN, 41), (ROOT, CPU, 42)] {
+            assert!(!activity.withdraw_dispatch(id, cpu, run, false));
+            assert!(!activity.withdraw_dispatch(id, cpu, run, true));
+            assert!(activity.returned(ROOT, CPU, 41, false));
+        }
+        assert!(activity.withdraw_dispatch(ROOT, CPU, 41, false));
+        assert!(!activity.withdraw_dispatch(ROOT, CPU, 41, true));
+        assert!(activity.reserve_dispatch(ROOT, FOREIGN, 42));
+        let peer = activity
+            .enter_dispatch(ROOT, FOREIGN, FOREIGN, true)
+            .unwrap();
+        assert_eq!(peer.generation, 2);
+        peer.finish(ROOT, FOREIGN);
+        assert!(!activity.withdraw_dispatch(ROOT, CPU, 41, false));
+        assert!(activity.withdraw_dispatch(ROOT, FOREIGN, 42, true));
+        assert!(activity.retire(ROOT));
+    }
+
+    #[test]
+    fn early_failure_does_not_invent_a_cr3_switch_or_cancel_a_later_slice() {
+        let activity = RootActivity::new(ROOT);
+        assert!(activity.reserve_dispatch(ROOT, CPU, 7));
+        assert!(activity.returned(ROOT, CPU, 7, true));
+        assert!(!activity.inactive(ROOT));
+        assert!(!activity.withdraw_dispatch(REUSED, CPU, 7, true));
+        assert!(activity.withdraw_dispatch(ROOT, CPU, 7, true));
+        // An unrelated checked access selects this root outside a dispatch.
+        let copy = activity.enter(ROOT, CPU, true).unwrap();
+        assert_eq!(copy.generation, 1);
+        copy.finish(ROOT, CPU);
+        assert!(!activity.withdraw_dispatch(ROOT, CPU, 7, true));
+        assert!(activity.reserve_dispatch(ROOT, CPU, 33));
+        assert!(!activity.withdraw_dispatch(ROOT, CPU, 7, true));
+        let outer = activity.enter_dispatch(ROOT, CPU, CPU, true).unwrap();
+        assert_eq!(outer.generation, 2);
+        outer.finish(ROOT, CPU);
+        assert!(!activity.withdraw_dispatch(ROOT, CPU, 2, true));
+        assert!(activity.withdraw_dispatch(ROOT, CPU, 33, true));
+        assert!(activity.retire(ROOT));
+    }
+
+    #[test]
     fn a_local_registration_is_not_a_logical_queue_index() {
         let activity = RootActivity::new(ROOT);
         let owner = 5;
+        assert!(activity.reserve_dispatch(ROOT, owner, 13));
         assert!(activity.enter_dispatch(ROOT, 0, owner, true).is_none());
         let active = activity.enter_dispatch(ROOT, owner, owner, true).unwrap();
         assert!(activity.binding(ROOT, 0).is_none());
         assert!(activity.binding(ROOT, owner).is_some());
         active.finish(ROOT, owner);
+        assert!(activity.withdraw_dispatch(ROOT, owner, 13, false));
         assert!(activity.inactive(ROOT));
     }
 }
