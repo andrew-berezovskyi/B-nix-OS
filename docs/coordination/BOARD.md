@@ -2,6 +2,8 @@
 
 ## December 30
 
+[Current handoff](../checkpoints/2026-12-30.md#second-publication-recovery-and-next-checkout). Check host capacity first. The 289e028 stack is published for review. Retain [the failed restart](../checkpoints/2026-12-30.md#restart-incident-at-the-second-commit) and keep subsequent work separate from the accepted integration prefix. QA should compare the failing writer's trace and frozen image with new CI evidence before time-sensitive local runs.
+
 [Candidate and gates](../checkpoints/2026-12-30.md). Kernel owns the transition from the [two directed invalidations](../checkpoints/2026-12-30.md#published-integration-and-active-review) to a full holder barrier before AP dispatch. Require exact join before reuse. Platform owns physical readback after each successful barrier and the combined-volume write gate. Keep 0x43 read-only until independent transport and recovery checks pass. QA owns independent traces and negative controls. Lead serializes VM runs and publishes exact validated commits. Preserve the archived December 29 handoff outside the stack.
 
 ## Previous work
