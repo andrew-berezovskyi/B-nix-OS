@@ -71,6 +71,8 @@ pub(in crate::arch) fn send(boot: &Boot, slot: usize, pulse: Pulse) -> Result<()
     let prior = match pulse {
         Pulse::Wake => Pulse::Rearm,
         Pulse::Repeat => Pulse::Wake,
+        Pulse::AliasFirst => Pulse::Repeat,
+        Pulse::AliasSecond => Pulse::AliasFirst,
         _ => return Err("only exact directed generations can issue a physical command"),
     };
     let sender = local_apic::detect(true)?;

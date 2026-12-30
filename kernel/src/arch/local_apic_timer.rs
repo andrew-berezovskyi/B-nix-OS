@@ -18,8 +18,10 @@ pub(super) const VECTOR: u8 = Pulse::Boot.vector();
 pub(super) const WAKE_VECTOR: u8 = Pulse::Wake.vector();
 pub(super) const WATCHDOG_VECTOR: u8 = 0xf4;
 pub(super) const REPEAT_VECTOR: u8 = Pulse::Repeat.vector();
+pub(super) const ALIAS_FIRST_VECTOR: u8 = Pulse::AliasFirst.vector();
+pub(super) const ALIAS_SECOND_VECTOR: u8 = Pulse::AliasSecond.vector();
 // Reuse the already delivered local one-shot count and divisor. This is a
-// deadline source for the single guarded HLT, not a calibrated time unit.
+// deadline source for each guarded HLT, not a calibrated time unit.
 const ONE_SHOT: u32 = 250_000;
 pub(super) const SPURIOUS: u8 = 0xff;
 const MASKED: u32 = 1 << 16;
@@ -39,17 +41,23 @@ const LVTS: [usize; 7] = [TIMER, 0x330, 0x340, 0x350, 0x360, 0x370, 0x2f0];
 const POLLS: usize = 20_000_000;
 
 impl Pulse {
-    fn generation(self) -> u64 {
+    pub(in crate::arch) fn generation(self) -> u64 {
         match self {
             Self::Boot => mp::TIMER_CONTROL,
             Self::Rearm => mp::PARKED_HANDOFF,
             Self::Wake => mp::DIRECTED_WAKE,
             Self::Repeat => mp::IDLE_WAKE,
+            Self::AliasFirst => mp::FIRST_ALIAS,
+            Self::AliasSecond => mp::SECOND_ALIAS,
         }
     }
 
+    fn guarded_idle(self) -> bool {
+        matches!(self, Self::Repeat | Self::AliasFirst | Self::AliasSecond)
+    }
+
     fn resume(self) -> u64 {
-        if self == Self::Repeat {
+        if self.guarded_idle() {
             addr_of!(bnix_ap_boot_idle_resume).addr() as u64
         } else {
             addr_of!(bnix_ap_boot_timer_resume).addr() as u64
@@ -62,6 +70,8 @@ global_asm!(
     timer = const VECTOR,
     directed = const WAKE_VECTOR,
     repeat = const REPEAT_VECTOR,
+    alias_first = const ALIAS_FIRST_VECTOR,
+    alias_second = const ALIAS_SECOND_VECTOR,
     watchdog = const WATCHDOG_VECTOR,
 );
 
@@ -71,6 +81,8 @@ unsafe extern "C" {
     static bnix_ap_boot_idle_resume: u8;
     pub(super) fn bnix_ap_boot_wake_gate();
     pub(super) fn bnix_ap_boot_repeat_gate();
+    pub(super) fn bnix_ap_boot_alias_first_gate();
+    pub(super) fn bnix_ap_boot_alias_second_gate();
     pub(super) fn bnix_ap_boot_watchdog_gate();
     pub(super) fn bnix_ap_boot_timer_gate();
     pub(super) fn bnix_ap_boot_timer_spurious();
@@ -181,12 +193,12 @@ impl Controller {
 
     /// Masked callers only. A local one-shot in a distinct IDT gate must
     /// already be counting before READY can authorize a physical send.
-    fn sleep_once(&self, slot: usize, id: u32) -> bool {
+    fn sleep_once(&self, slot: usize, id: u32, pulse: Pulse) -> bool {
         if !self.one_shot(WATCHDOG_VECTOR)
             || !self.no_pending()
             || !self.no_in_service()
             || self.read(CURRENT) == 0
-            || !mp::arm_idle_receiver(slot, id)
+            || !mp::arm_idle_receiver(slot, id, pulse)
         {
             return false;
         }
@@ -195,7 +207,7 @@ impl Controller {
         // is masked. There is no command or IRR poll between READY and HLT.
         // STI's shadow spans HLT. Either gate resumes at the sole CLI.
         unsafe { bnix_ap_boot_idle_window() };
-        paging::interrupts_disabled() && counts(slot, Pulse::Repeat) == (1, 1)
+        paging::interrupts_disabled() && counts(slot, pulse) == (1, 1)
     }
 
     fn mask_timer(&self) -> bool {
@@ -335,9 +347,9 @@ pub(super) fn run(
     let owner = &SLOTS[slot];
     if pulse != Pulse::Boot
         && (owner.receipt.counts(Pulse::Boot) != (1, 1)
-            || (matches!(pulse, Pulse::Wake | Pulse::Repeat)
+            || ((pulse == Pulse::Wake || pulse.guarded_idle())
                 && owner.receipt.counts(Pulse::Rearm) != (1, 1))
-            || (pulse == Pulse::Repeat && owner.receipt.counts(Pulse::Wake) != (1, 1))
+            || (pulse.guarded_idle() && owner.receipt.counts(Pulse::Wake) != (1, 1))
             || owner.lapic.load(Ordering::Relaxed) != id
             || owner.root.load(Ordering::Relaxed) != root
             || owner.stack_top.load(Ordering::Relaxed) != stack_top
@@ -388,8 +400,8 @@ pub(super) fn run(
         }
         return false;
     }
-    let arrived = if pulse == Pulse::Repeat {
-        device.sleep_once(slot, id)
+    let arrived = if pulse.guarded_idle() {
+        device.sleep_once(slot, id, pulse)
     } else {
         let armed = if pulse == Pulse::Wake {
             // IF stays clear until the BSP confirms its one physical send and
@@ -494,7 +506,7 @@ extern "C" fn bnix_ap_boot_timer_irq(frame: *const HardwareFrame, gate: u8) {
     } else {
         false
     };
-    if pulse == Pulse::Repeat && gate == WATCHDOG_VECTOR {
+    if pulse.guarded_idle() && gate == WATCHDOG_VECTOR {
         // The fallback uses a separate supervisor gate. It can only close
         // this receipt. An in-flight IPI cannot be acknowledged in its place.
         if !frame_valid
@@ -511,14 +523,16 @@ extern "C" fn bnix_ap_boot_timer_irq(frame: *const HardwareFrame, gate: u8) {
     let authorized = match pulse {
         Pulse::Boot | Pulse::Rearm => true,
         Pulse::Wake => mp::directed_send_observed(slot),
-        Pulse::Repeat => mp::idle_send_authorized(slot),
+        Pulse::Repeat | Pulse::AliasFirst | Pulse::AliasSecond => {
+            mp::idle_send_authorized(slot, pulse)
+        }
     };
     let masked = device.mask_timer();
     let delivered = frame_valid
         && pulse.accepts(gate, authorized)
         && masked
         && owner.receipt.record_delivery(pulse);
-    // The two immutable CPL0 gates share the same bounded resume stub.
+    // The immutable CPL0 gates share the same bounded resume stub.
     // Require the exact armed vector alone in ISR before writing its EOI.
     let acknowledged = device.acknowledge(pulse.vector());
     if !delivered || !acknowledged || !owner.receipt.record_eoi(pulse) {

@@ -61,6 +61,8 @@ bnix_ap_boot_idle_resume:
 bnix_private_gate bnix_ap_boot_timer_gate, {timer}
 bnix_private_gate bnix_ap_boot_wake_gate, {directed}
 bnix_private_gate bnix_ap_boot_repeat_gate, {repeat}
+bnix_private_gate bnix_ap_boot_alias_first_gate, {alias_first}
+bnix_private_gate bnix_ap_boot_alias_second_gate, {alias_second}
 bnix_private_gate bnix_ap_boot_watchdog_gate, {watchdog}
 .purgem bnix_private_gate
 

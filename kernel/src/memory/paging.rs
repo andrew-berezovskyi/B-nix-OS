@@ -640,6 +640,37 @@ impl Tables {
         Ok((direct, table, indices[3]))
     }
 
+    /// The arena never releases its backing frames to general allocation.
+    /// The shared heap mapping is already complete before firmware discovery.
+    /// Read only the mapping metadata; do not dereference a revoked HHDM alias.
+    #[cfg(not(feature = "vm-test"))]
+    pub(crate) fn retired_heap_aliases(&self) -> Result<[u64; 2], Error> {
+        if arch::paging::root() != self.root
+            || !arch::paging::interrupts_disabled()
+            || !arch::paging::local_root_flush_enabled()
+            || HEAP_END - HEAP_START < 2 * FRAME_BYTES
+        {
+            return Err(Error::InvalidHierarchy);
+        }
+        let alias = |heap: u64| {
+            let (_, entry) = self.lookup(heap)?;
+            // Reject a huge, PAT-selected or global leaf. Hardware A/D
+            // bits may already have changed while the heap was initialized.
+            const GLOBAL: u64 = 1 << 8;
+            if entry & (PRESENT | WRITABLE | USER | NX | HUGE | GLOBAL) != (PRESENT | WRITABLE | NX)
+            {
+                return Err(Error::InvalidHierarchy);
+            }
+            let (direct, _, _) = self.missing_direct_slot(entry & ADDRESS)?;
+            Ok(direct)
+        };
+        let pages = [alias(HEAP_START)?, alias(HEAP_START + FRAME_BYTES)?];
+        if pages[0] == pages[1] {
+            return Err(Error::InvalidHierarchy);
+        }
+        Ok(pages)
+    }
+
     pub(super) fn map_heap(&mut self, frames: &mut FrameAllocator<'_>) -> Result<(), Error> {
         if self.lookup(HEAP_START - FRAME_BYTES) != Err(Error::NotMapped)
             || self.lookup(HEAP_END) != Err(Error::NotMapped)
