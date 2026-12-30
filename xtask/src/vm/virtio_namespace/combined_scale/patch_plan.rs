@@ -7,6 +7,8 @@
 extern crate alloc;
 
 use super::{layout::Demand, wire::report_patch};
+#[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/readback/capture.rs"]
+mod capture;
 #[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/patch/heap.rs"]
 mod heap;
 #[path = "../../../../../kernel/src/process/native_mount/writable/owner.rs"]
@@ -17,6 +19,9 @@ mod patch;
 mod planner;
 #[path = "../../../../../kernel/src/drivers/pci_read_combined/preflight.rs"]
 mod preflight;
+#[path = "../../../../../kernel/src/drivers/pci_read_combined/preflight/slot.rs"]
+mod slot;
+use slot::{recovered, verify_owner};
 use snapshot_reads::{PairError, SnapshotReads};
 #[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/planner/workspace.rs"]
 mod workspace;
@@ -103,27 +108,6 @@ impl Banks {
     }
 }
 
-// Run real recovery separately from the canonical wire oracle. Even if a
-// single good slot permits reopening, publication requires the complete pair.
-fn recovered(media: &mut impl BlockDevice) -> core::result::Result<Snapshot, &'static str> {
-    let state = recover(media, &mut [0; WIDTH]).map_err(|_| "combined-host-recovery")?;
-    Ok(Snapshot {
-        slot: state.slot,
-        current: state.checkpoint,
-        previous: state.other.map_err(|_| "combined-host-peer")?,
-    })
-}
-
-fn verify_owner(
-    media: &mut impl BlockDevice,
-    expected: Snapshot,
-) -> core::result::Result<(), &'static str> {
-    if recovered(media)? != expected {
-        return Err("combined-host-owner");
-    }
-    wire::check_patch_owner(expected)
-}
-
 // Return a different observation of one real file read only. The transport
 // still writes the planner's exact five proposals to a fresh regular file.
 // No alternate reader participates in recovery or ordinary I/O.
@@ -165,7 +149,10 @@ impl BlockDevice for Readback<'_> {
             Some(Observation::Different(block, offset)) if lba == block => out[offset] ^= 1,
             Some(Observation::Short(block)) if lba == block => return Ok(transferred - 1),
             Some(Observation::Unavailable(block)) if lba == block => {
-                return Err(io::Error::other("combined-host-no-readback"));
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "combined-host-no-readback",
+                ));
             }
             _ => {}
         }
@@ -177,6 +164,7 @@ impl BlockDevice for Readback<'_> {
 enum BarrierBackend {
     Normal,
     Readback(Observation),
+    SlotPrefix(Observation),
     PairScan(Observation),
     LastPair(Observation),
     PostSync(FlushKind, Observation),
@@ -189,7 +177,9 @@ impl BarrierBackend {
         match self {
             Self::Normal => None,
             Self::Readback(_) => Some(Phase::RootFlush),
-            Self::PairScan(_) | Self::LastPair(_) => Some(Phase::CheckpointWrite),
+            Self::SlotPrefix(_) | Self::PairScan(_) | Self::LastPair(_) => {
+                Some(Phase::CheckpointWrite)
+            }
             Self::PostSync(kind, _) | Self::WithholdReply(kind) | Self::Refuse(kind) => {
                 Some(match kind {
                     FlushKind::Root => Phase::RootFlush,
@@ -210,6 +200,45 @@ impl BarrierBackend {
             return Err(io::Error::other("combined-host-unacknowledged-flush"));
         }
         Ok(())
+    }
+}
+
+// Scope a test observation to its original physical pass on the *same*
+// descriptor. The index (1108) ends the staged byte check, and the next
+// physical slot-zero read after both inventories starts the last pair.
+struct SlotReader<'a> {
+    reader: Readback<'a>,
+    backend: BarrierBackend,
+    scanned_wire: bool,
+    final_pair: bool,
+    stopped: bool,
+}
+
+impl BlockDevice for SlotReader<'_> {
+    type Error = io::Error;
+
+    fn geometry(&self) -> Geometry {
+        self.reader.geometry()
+    }
+
+    fn read_blocks(&mut self, range: Range<u64>, out: &mut [u8]) -> io::Result<usize> {
+        assert!(
+            !self.stopped,
+            "physical read after an unsuccessful transfer"
+        );
+        self.final_pair |= self.scanned_wire && range.start == 0;
+        self.reader.observation = match self.backend {
+            BarrierBackend::SlotPrefix(change) if !self.scanned_wire => Some(change),
+            BarrierBackend::PairScan(change) if self.scanned_wire && !self.final_pair => {
+                Some(change)
+            }
+            BarrierBackend::LastPair(change) if self.final_pair => Some(change),
+            _ => None,
+        };
+        self.scanned_wire |= range.start == 1108;
+        let result = self.reader.read_blocks(range, out);
+        self.stopped = !matches!(&result, Ok(count) if *count == out.len());
+        result
     }
 }
 
@@ -335,50 +364,37 @@ impl<B: AsRef<[u64]> + AsMut<[u64]>> Fixture<'_, B> {
         })
     }
 
-    // Slot zero still selects the old companion on the medium. Read the
-    // actual candidate and retained metadata from the file with no overlay.
-    // Complete both scans before exposing either claim prefix to the guard.
-    fn validate_slot(
-        &mut self,
-        lba: u64,
-        bytes: &[u8; WIDTH],
-    ) -> core::result::Result<(), &'static str> {
-        let baseline = self.guard.snapshot();
-        verify_owner(&mut self.media, baseline)?;
-        wire::before_patch_commit(&mut self.media, self.guard.counts(), lba, bytes)?;
-        let point = self
-            .guard
-            .checkpoint_candidate(lba, bytes)
-            .map_err(|_| "combined-host-checkpoint-candidate")?;
-        let pair = Snapshot {
-            slot: baseline.slot ^ 1,
-            current: point,
-            previous: baseline.current,
-        };
-        let mut reader = Readback {
-            source: &mut self.media,
-            observation: match self.backend {
-                BarrierBackend::PairScan(change) => Some(change),
-                _ => None,
+    fn validate_slot(&mut self, lba: u64, bytes: &[u8; WIDTH]) -> io::Result<()> {
+        let mut reader = SlotReader {
+            reader: Readback {
+                source: &mut self.media,
+                observation: None,
             },
+            backend: self.backend,
+            scanned_wire: false,
+            final_pair: false,
+            stopped: false,
         };
-        let (selected, retained) = self.banks.check(&mut reader, pair)?;
-        if (selected, retained) != (1023, 1021) {
-            return Err("combined-host-pair-counts");
-        }
-        // Candidate and retained scans consume the mounted banks, but only
-        // the original physical slots still have publication authority.
-        SnapshotReads::new(&mut Readback {
-            source: &mut self.media,
-            observation: match self.backend {
-                BarrierBackend::LastPair(change) => Some(change),
-                _ => None,
+        let claims = slot::candidate_claims(
+            &mut reader,
+            &mut self.guard,
+            lba,
+            bytes,
+            file_write::PlannerScratch {
+                nodes: &mut self.banks.nodes,
+                jobs: &mut self.banks.jobs,
+                current_claims: &mut self.banks.current,
+                previous_claims: &mut self.banks.previous,
             },
-        })
-        .verify_pair(baseline)?;
+            &mut [[0; WIDTH]; 4].each_mut(),
+        )
+        .map_err(|error| match error {
+            PairError::Device(cause) => cause,
+            PairError::Rejected(reason) => io::Error::other(reason),
+        })?;
         self.guard
-            .begin_checkpoint(lba, bytes, &self.banks.current[..selected])
-            .map_err(|_| "combined-host-checkpoint-inventory")
+            .begin_checkpoint(lba, bytes, claims)
+            .map_err(|_| io::Error::other("combined-host-checkpoint-inventory"))
     }
 }
 
@@ -393,10 +409,8 @@ impl<B: AsRef<[u64]> + AsMut<[u64]>> WritableBlockDevice for Fixture<'_, B> {
         let counts = self.guard.counts();
         let stages = [1105, 1106, 1107, 1108, 1109];
         if lba == 0 {
-            self.validate_slot(lba, bytes).map_err(|reason| {
-                self.guard.poison();
-                io::Error::other(reason)
-            })?;
+            self.validate_slot(lba, bytes)
+                .inspect_err(|_| self.guard.poison())?;
         } else {
             assert_eq!(counts.flushes, 0);
             authorize_stage(counts, lba, bytes).unwrap();
@@ -716,6 +730,13 @@ fn patch<B: AsRef<[u64]> + AsMut<[u64]>>(device: &mut Fixture<'_, B>) -> Checkpo
             BarrierBackend::PostSync(_, Observation::Different(_, _)) => {
                 "native-precommit-snapshot"
             }
+            BarrierBackend::SlotPrefix(Observation::Unavailable(_))
+            | BarrierBackend::PairScan(Observation::Unavailable(_))
+            | BarrierBackend::LastPair(Observation::Unavailable(_)) => {
+                assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+                "combined-host-no-readback"
+            }
+            BarrierBackend::SlotPrefix(_) => unreachable!(),
             BarrierBackend::PairScan(_) => "combined-preview-inventory",
             BarrierBackend::LastPair(Observation::Different(_, _)) => "native-precommit-snapshot",
             BarrierBackend::LastPair(_) => "native-precommit-read",
@@ -985,6 +1006,13 @@ fn combined_scale_mounted_patch_requires_readback_before_any_sync() {
 }
 
 #[test]
+fn combined_scale_mounted_slot_keeps_first_cause_during_owner_and_staged_reads() {
+    for block in [0, 3, 1105] {
+        exercise_patch(BarrierBackend::SlotPrefix(Observation::Unavailable(block)));
+    }
+}
+
+#[test]
 fn combined_scale_mounted_slot_requires_real_candidate_and_retained_rescans() {
     // The wire gate and exclusive recovery have already read unmodified
     // sectors. Only the publication inventory observes these alternate reads.
@@ -1046,7 +1074,7 @@ fn refuse_unbound_prefix(media: &mut Media, pair: Snapshot, current: &[Extent], 
         assert!(wire::after_patch_flush(media, candidate, prefix, kind).is_err());
     }
     assert_eq!(media.file.stream_position().unwrap(), unchanged);
-    assert_eq!(verify_owner(media, pair), Ok(()));
+    verify_owner(media, pair).unwrap();
     // A failed peer still permits recovery of the selected point. It must
     // not qualify as the original pair, even on the unchanged regular file.
     for lba in [0, 2] {
@@ -1078,7 +1106,10 @@ fn refuse_unbound_prefix(media: &mut Media, pair: Snapshot, current: &[Extent], 
             ..pair
         },
     ] {
-        assert_eq!(verify_owner(media, alternate), Err("combined-host-owner"));
+        assert!(matches!(
+            verify_owner(media, alternate),
+            Err(PairError::Rejected("combined-host-owner"))
+        ));
         assert!(wire::check_patch_owner(alternate).is_err());
     }
 }
@@ -1343,7 +1374,7 @@ fn exercise_with<B: AsRef<[u64]> + AsMut<[u64]>>(
     }
     if matches!(
         backend,
-        BarrierBackend::PairScan(_) | BarrierBackend::LastPair(_)
+        BarrierBackend::SlotPrefix(_) | BarrierBackend::PairScan(_) | BarrierBackend::LastPair(_)
     ) {
         assert_eq!((disk.transport_writes, disk.transport_barriers), (5, 1));
     }
