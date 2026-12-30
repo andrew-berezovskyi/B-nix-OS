@@ -224,7 +224,7 @@ class UnlinkTests(unittest.TestCase):
         original = fixture()
         published = oracle.expected_unlink(original)
         backend = nbd.DurabilityTest()
-        with tempfile.TemporaryDirectory() as tmp, patch.object(nbd, "ORIGINAL", original):
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             initial = root / "initial.raw"
             initial.write_bytes(original)
@@ -233,7 +233,7 @@ class UnlinkTests(unittest.TestCase):
                     case = f"{boundary}-{ordinal}"
                     with self.subTest(case=case):
                         with backend.fixture(root, case, initial, f"--cut-{boundary}", str(ordinal)) as (disk, sock):
-                            with nbd.connect(sock) as client:
+                            with nbd.connect(sock, len(original)) as client:
                                 for n, lba in enumerate(REQUESTS[:ordinal], 1):
                                     command = (3,) if lba is None else (
                                         1, lba * SECTOR, SECTOR, oracle.sector(published, lba))
@@ -249,7 +249,7 @@ class UnlinkTests(unittest.TestCase):
                         wanted = oracle.expected_bytes(original, published, changes)
                         self.assertEqual(oracle.image(durable), wanted)
                         with backend.fixture(root, case + "-ro", durable, "--readonly") as (peer, sock):
-                            with nbd.connect(sock) as reader:
+                            with nbd.connect(sock, len(original)) as reader:
                                 for lba in (64, 65, 78, 79, 80):
                                     self.assertEqual(nbd.exchange(reader, 0, lba * SECTOR, SECTOR),
                                                      oracle.sector(wanted, lba))
