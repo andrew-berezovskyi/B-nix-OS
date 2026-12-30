@@ -669,3 +669,150 @@ fn bound_receiver_rejects_mispaired_registered_id_before_publication() {
     let (_ticket, receiver) = inbox.reserve_pair(BSP, BSP, 1).unwrap();
     let _reducer = receiver.bind(files.select(id).unwrap().witness(), &other);
 }
+
+#[test]
+fn dispatch_return_keeps_the_local_root_until_the_registry_accepts_the_pin() {
+    use crate::{direct_map::DirectMap, root_activity::RootActivity};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Outcome {
+        Success,
+        SliceError,
+        EntryRefused,
+        MissingRestore,
+        StaleReservation,
+    }
+
+    for outcome in [
+        Outcome::Success,
+        Outcome::SliceError,
+        Outcome::EntryRefused,
+        Outcome::MissingRestore,
+        Outcome::StaleReservation,
+    ] {
+        let owners = Scheduler::new().unwrap();
+        let registry = Registry::new();
+        let map = DirectMap::<2>::new();
+        let inbox = Inbox::<Completion, 2>::new();
+        let id = ThreadId::new(17).unwrap();
+        let identity = (0x1000, id.get());
+        let root = Root::new(identity, 0x1000, 7);
+        let activity = RootActivity::new(identity);
+        let mut live = Some(Live {
+            id,
+            root,
+            slices: 0,
+        });
+        let admission = registry.begin_admission(0, root).unwrap();
+        registry.commit_admission(admission).unwrap();
+        owners.register_balanced(id, 1 << PEER).unwrap();
+
+        let permit = map.try_slice(PEER).unwrap();
+        let grant = owners.dispatch_local(PEER).unwrap().unwrap();
+        let cpu = grant.slot();
+        let generation = grant.generation();
+        let active = permit.bind(cpu).unwrap();
+        let (ticket, receiver) = inbox.reserve_pair(cpu, grant.queue(), generation).unwrap();
+        let task = registry
+            .assign(&mut live, 0, cpu, generation, reservation)
+            .unwrap();
+        assert_eq!(grant.thread(), task.record.id);
+        assert!(activity.reserve_dispatch(identity, cpu, generation));
+        let failed = matches!(
+            outcome,
+            Outcome::SliceError | Outcome::EntryRefused | Outcome::MissingRestore
+        );
+        if outcome == Outcome::EntryRefused {
+            assert!(!activity.returned(identity, cpu, generation, false));
+        } else {
+            let lease = activity.enter_dispatch(identity, cpu, cpu, true).unwrap();
+            assert!(!activity.returned(identity, cpu, generation, true));
+            if outcome != Outcome::MissingRestore {
+                lease.finish(identity, cpu);
+            }
+        }
+
+        // The local observation is necessary but cannot discharge a pin on
+        // its own. A changed frame count must still be refused by the ledger.
+        let return_observed = outcome != Outcome::MissingRestore;
+        assert_eq!(
+            activity.returned(identity, cpu, generation, failed),
+            return_observed
+        );
+        // Exercise the withdrawal boundary directly even when the executor
+        // should already have stopped for a missing outer restoration.
+        let accepted = owners.accept_return(grant.queue(), cpu, grant).unwrap();
+        let receipt = active.withdraw(cpu, || {
+            let receipt = registry.withdraw(task.pin, cpu, 0, accepted.generation(), || {
+                if !activity.returned(identity, cpu, accepted.generation(), failed) {
+                    return None;
+                }
+                let observed = reservation(task.record);
+                Some(if outcome == Outcome::StaleReservation {
+                    Root::new(identity, 0x1000, observed.frames + 1)
+                } else {
+                    observed
+                })
+            })?;
+            assert!(activity.withdraw_dispatch(identity, cpu, accepted.generation(), failed));
+            Ok(receipt)
+        });
+
+        if matches!(outcome, Outcome::MissingRestore | Outcome::StaleReservation) {
+            let refusal = if outcome == Outcome::MissingRestore {
+                RootError::ActiveRoot
+            } else {
+                RootError::Mismatch
+            };
+            assert_eq!(receipt, Err(refusal));
+            assert!(!activity.inactive(identity));
+            // The service stays closed to reclamation even if the local
+            // receipt was valid. Production stops rather than retrying.
+            assert_eq!(
+                activity.returned(identity, cpu, generation, failed),
+                return_observed
+            );
+            assert!(activity.begin_edit(identity).is_none());
+            assert!(!activity.retire(identity));
+            assert!(map.try_close().unwrap().try_upgrade().is_err());
+            assert!(matches!(
+                registry.detach(&mut live, 0, reservation),
+                Err(RootError::Pinned)
+            ));
+            assert!(receiver.try_receive().is_err());
+            assert_eq!(owners.revoke_inactive(BSP), Err(OwnerError::ActiveGrant));
+            continue;
+        }
+
+        let receipt = receipt.unwrap();
+        assert!(activity.inactive(identity));
+        assert!(!activity.withdraw_dispatch(identity, cpu, generation, failed));
+        assert!(map.try_close().unwrap().try_upgrade().is_ok());
+        ticket.publish(Completion { accepted, receipt }).unwrap();
+        assert!(matches!(
+            registry.detach(&mut live, 0, reservation),
+            Err(RootError::PendingReturn)
+        ));
+        let Ok(Completion { accepted, receipt }) = receiver.try_receive() else {
+            panic!("missing dispatch return: {outcome:?}");
+        };
+        let (run, origin) = owners
+            .accept_reduction(accepted.queue(), BSP, Some(BSP), accepted)
+            .unwrap();
+        assert_eq!(
+            (origin, run.thread(), run.generation()),
+            (cpu, id, generation)
+        );
+        assert_eq!(
+            registry.consume_return(receipt, origin, run.generation(), root),
+            Ok(0)
+        );
+        owners
+            .finish(run.queue(), &run, Disposition::Retired)
+            .unwrap();
+        let detached = registry.detach(&mut live, 0, reservation).unwrap();
+        assert!(activity.retire(identity));
+        registry.commit_retirement(detached.retirement).unwrap();
+        assert!(inbox.is_empty() && registry.is_empty() && owners.is_drained());
+    }
+}
