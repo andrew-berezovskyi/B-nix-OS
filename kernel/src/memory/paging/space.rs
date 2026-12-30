@@ -143,6 +143,14 @@ impl<'kernel> AddressSpace<'kernel> {
                 "changing process mappings requires the verified BSP, kernel root and disabled interrupts",
             ));
         }
+        // This covers construction, each edit and both reclamation stages
+        // before the first page-table or frame ownership change.
+        #[cfg(not(feature = "vm-test"))]
+        if !paging::local_root_flush_enabled() {
+            return Err(Error::Control(
+                "mapping edits require local CR3 flush policy",
+            ));
+        }
         Ok(())
     }
 
@@ -483,6 +491,11 @@ impl<'kernel> AddressSpace<'kernel> {
         let (slot, lease) = {
             // This remains the only ordinary hardware entry authority.
             // Neither a registered secondary nor a supplied slot grants it.
+            // A standalone checked copy has no scheduler preflight. Check
+            // before taking any lease or making its first CR3 selection.
+            if !paging::local_root_flush_enabled() {
+                return Err(Error::Control("activation requires local CR3 flush policy"));
+            }
             let observed = mp::native_bsp_slot()
                 .ok_or(Error::Control("root activation requires the verified BSP"))?;
             let (slot, lease) = match assigned {
