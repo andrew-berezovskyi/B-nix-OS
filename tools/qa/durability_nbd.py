@@ -34,6 +34,13 @@ MAX_REQUESTS = 250_000
 MAX_TIMEOUT_SERIAL = 256 * 1024
 FLUSH_HOLD_NS = 5_000_000_000  # Host-only watchdog; the guest deadline is unchanged.
 
+# Ordinary tag 0x3a range publication. Count only mutations. READs also
+# occur during admission and the prospective scan before the slot write.
+POSTCOMMIT_SEQUENCE = (
+    *((WRITE, lba * 512, 512) for lba in range(78, 83)),
+    (FLUSH, 0, 0), (WRITE, 64 * 512, 512), (FLUSH, 0, 0),
+)
+
 
 def read_exact(channel, length):
     buffer = bytearray()
@@ -151,7 +158,7 @@ class Export:
     def __init__(self, data, durable, trace, readonly, cut_before, cut_after, timing=None,
                  fail_first_flush=False, timeout_serial=None, fail_second_write=False,
                  fail_final_flush_after_durable=False, late_final_serial=None,
-                 fail_precommit_read=False, observe_only=False):
+                 fail_precommit_read=False, observe_only=False, fail_postcommit_read=False):
         self.staged = data
         # At most MAX_REQUESTS intervals per connection. Only the staged
         # bytes are authoritative when writes overlap or arrive out of order.
@@ -173,6 +180,7 @@ class Export:
         self.late_final_serial = late_final_serial
         self.late_final_sent = False
         self.fail_precommit_read = fail_precommit_read
+        self.fail_postcommit_read = fail_postcommit_read
         self.observe_only = observe_only
         self.root_synced = False
         self.read_failed = False
@@ -227,14 +235,22 @@ class Export:
                 self.reply(channel, handle, errno.EIO)
                 continue
             if self.read_failed:
-                raise ValueError("physical I/O submitted after terminal precommit EIO")
+                phase = "postcommit" if self.fail_postcommit_read else "precommit"
+                raise ValueError(f"physical I/O submitted after terminal {phase} EIO")
             if self.observe_only and command != READ:
                 raise ValueError("unexpected mutation during native recovery")
             if command == READ:
-                if self.fail_precommit_read and self.root_synced and offset == 64 * 512:
+                # The server consumes requests serially. Mutation eight can
+                # reach this point only after the fsync and successful reply.
+                postcommit = self.fail_postcommit_read and self.mutations == len(POSTCOMMIT_SEQUENCE)
+                precommit = self.fail_precommit_read and self.root_synced
+                if postcommit and offset < 64 * 512 < offset + length:
+                    raise ValueError("unexpected overlapping postcommit read")
+                if (precommit or postcommit) and offset == 64 * 512:
                     if length != 512:
                         raise ValueError("unexpected checkpoint read size")
-                    self.record("precommit_eio", offset=offset, length=length)
+                    self.record("postcommit_eio" if postcommit else "precommit_eio",
+                                offset=offset, length=length)
                     self.reply(channel, handle, errno.EIO)
                     self.read_failed = True
                     continue
@@ -248,6 +264,10 @@ class Export:
 
             if self.fail_precommit_read and self.root_synced:
                 raise ValueError("mutation attempted before required precommit read")
+            if self.fail_postcommit_read:
+                if (self.mutations >= len(POSTCOMMIT_SEQUENCE)
+                        or (command, offset, length) != POSTCOMMIT_SEQUENCE[self.mutations]):
+                    raise ValueError("unexpected mutation before required postcommit read")
             self.mutations += 1
             ordinal = self.mutations
             operation = "write" if command == WRITE else "flush"
@@ -389,7 +409,7 @@ def run(args):
         export = Export(staged, durable, trace, args.readonly, args.cut_before, args.cut_after,
                         timing, args.fail_first_flush, timeout_serial, args.fail_second_write,
                         args.fail_final_flush_after_durable, late_final_serial,
-                        args.fail_precommit_read, args.observe_only)
+                        args.fail_precommit_read, args.observe_only, args.fail_postcommit_read)
         listener.bind(os.fspath(socket_path))
         listener.listen(1)
         try:
@@ -416,7 +436,7 @@ def run(args):
                 raise ValueError("session ended before requested staged WRITE error")
             if args.fail_final_flush_after_durable and not export.failed_final_flush:
                 raise ValueError("session ended before requested final durable FLUSH error")
-            if args.fail_precommit_read and not export.read_failed:
+            if (args.fail_precommit_read or args.fail_postcommit_read) and not export.read_failed:
                 raise ValueError("missing post-barrier checkpoint read")
             if args.delay_final_success and not export.late_final_sent:
                 raise ValueError("session ended before the late final success reply")
@@ -444,6 +464,8 @@ def main():
     cut.add_argument("--cut-after", type=positive)
     cut.add_argument("--fail-precommit-read", action="store_true",
                      help="after the first FLUSH, return EIO on native slot zero and reject further I/O")
+    cut.add_argument("--fail-postcommit-read", action="store_true",
+                     help="after both native FLUSH replies, return EIO on the first slot-zero READ")
     cut.add_argument("--observe-only", action="store_true",
                      help="retain the native writable device identity but refuse all mutations")
     cut.add_argument("--fail-first-flush", action="store_true",
@@ -460,7 +482,7 @@ def main():
     if args.readonly and (args.cut_before or args.cut_after or args.fail_first_flush
                           or args.fail_first_flush_after_timeout or args.fail_second_write
                           or args.fail_final_flush_after_durable or args.delay_final_success
-                          or args.fail_precommit_read or args.observe_only):
+                          or args.fail_precommit_read or args.fail_postcommit_read or args.observe_only):
         parser.error("fault modes require a writable export")
     if (args.fail_first_flush_after_timeout or args.delay_final_success) and not args.timing:
         parser.error("timeout mode requires monotonic timing evidence")
