@@ -145,6 +145,14 @@ fn boot_routes_distinguish_parked_cpus_from_absent_and_eligible_lanes() {
             assert!(boot_route_verdict(&fallback, n, true).is_err());
             assert!(boot_route_verdict(&log, n, false).is_err());
         }
+        if n == 4 {
+            // A valid smaller cohort still loses two peers on this machine.
+            let truncated = log.replace("parked=3 parked_mask=0xe", "parked=1 parked_mask=0x2");
+            boot_route_verdict(&truncated, 2, true).unwrap();
+            assert!(boot_route_verdict(&truncated, 4, true).is_err());
+            // Same population, but the BSP replaced physical slot 2.
+            assert!(boot_route_verdict(&log.replace("0xe", "0xb"), 4, true).is_err());
+        }
         for invalid in [
             log.replace("bsp_slot=0", "bsp_slot=1"),
             log.replace("eligible=1", "eligible=2"),
