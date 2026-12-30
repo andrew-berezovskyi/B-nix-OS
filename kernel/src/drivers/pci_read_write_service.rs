@@ -1120,29 +1120,19 @@ impl NativeAuthority {
             .map_err(ReadError::Bus)?;
         }
         if lba < 2 {
-            let candidate = self
-                .guard
-                .checkpoint_candidate(lba, sector)
-                .map_err(|_| ReadError::Bus("native-checkpoint-candidate"))?;
-            let summary = self
-                .inventory
-                .scan(
-                    &mut NativePartition(disk, self.scope),
-                    self.scope,
-                    candidate,
-                    self.guard.snapshot().current,
-                )
-                .map_err(ReadError::Bus)?;
-            // The portable preflight ran before the root write. A successful
-            // FLUSH and valid candidate inventory alone do not prove the old
-            // physical pair survived staging. The outer owner poisons both
-            // paths on error, before a checkpoint write can be submitted.
-            storage_native::SnapshotReads::new(&mut NativePartition(disk, self.scope))
-                .verify_pair(self.guard.snapshot())
-                .map_err(ReadError::Bus)?;
-            self.guard
-                .begin_checkpoint(lba, sector, &self.inventory.claims[..summary.extent_count])
-                .map_err(|_| ReadError::Bus("native-checkpoint-admission"))?;
+            let scope = self.scope;
+            let inventory = &mut self.inventory;
+            storage_native::reserve_checkpoint(
+                &mut NativePartition(disk, scope),
+                &mut self.guard,
+                lba,
+                sector,
+                move |reader, candidate, retained| {
+                    let summary = inventory.scan(reader, scope, candidate, retained)?;
+                    Ok(&inventory.claims[..summary.extent_count])
+                },
+            )
+            .map_err(|failure| self.readback_failure("precommit", failure))?;
         } else {
             self.guard
                 .begin_stage(lba)
@@ -1205,19 +1195,25 @@ impl NativeAuthority {
                 self.scope.geometry(),
                 |reader, state| storage_native::verify_pair_profile(reader, self.scope, state),
             )
-            .map_err(|failure| {
-                let error = match failure {
-                    storage_native::PairError::Device(cause) => cause,
-                    storage_native::PairError::Rejected(reason) => ReadError::Bus(reason),
-                };
-                let completed = self.guard.counts();
-                crate::arch::serial::line(format_args!(
-                    "BNIX_STORAGE_NATIVE_READBACK_FAILURE phase=checkpoint completed_writes={} completed_flushes={} completed_commits={} error={:?}",
-                    completed.writes, completed.flushes, completed.commits, error,
-                ));
-                error
-            }),
+            .map_err(|failure| self.readback_failure("checkpoint", failure)),
         }
+    }
+
+    fn readback_failure(
+        &self,
+        phase: &'static str,
+        failure: storage_native::PairError<DeviceError>,
+    ) -> DeviceError {
+        let error = match failure {
+            storage_native::PairError::Device(cause) => cause,
+            storage_native::PairError::Rejected(reason) => ReadError::Bus(reason),
+        };
+        let completed = self.guard.counts();
+        crate::arch::serial::line(format_args!(
+            "BNIX_STORAGE_NATIVE_READBACK_FAILURE phase={phase} completed_writes={} completed_flushes={} completed_commits={} error={:?}",
+            completed.writes, completed.flushes, completed.commits, error,
+        ));
+        error
     }
 
     fn finish(&mut self, disk: &mut WritableDisk<'_, '_>) -> Result<NativeEvidence, &'static str> {

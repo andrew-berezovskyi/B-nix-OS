@@ -18,7 +18,8 @@ pub(super) use shape::filled;
 pub(super) use shape::patch;
 #[cfg(feature = "storage-write-service")]
 pub(super) use shape::{
-    PairError, acknowledge_pair, guarded_read, planner::Enrollment, retains_scoped_pair,
+    PairError, acknowledge_pair, guarded_read, planner::Enrollment, reserve_checkpoint,
+    retains_scoped_pair,
 };
 
 pub(super) const FIRST: u64 = 64;

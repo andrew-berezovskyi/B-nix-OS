@@ -60,6 +60,9 @@ pub(crate) enum PairError<E> {
 /// the first barrier and candidate scan, immediately before reserving a slot.
 /// A good surviving copy is enough for recovery, never for publication.
 impl<D: bnix_gpt::block::BlockDevice> SnapshotReads<'_, D> {
+    // The read guard and its host fixture use stable string diagnostics.
+    // The native writer calls check_pair directly for typed transport errors.
+    #[cfg_attr(not(test), cfg(feature = "storage-read-guard"))]
     pub(crate) fn verify_pair(
         self,
         expected: bnix_rootfs::publication_guard::Snapshot,
