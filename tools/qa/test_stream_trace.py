@@ -242,6 +242,95 @@ class NativeRestart(unittest.TestCase):
     TIMING = CLOCK.replace("144", "3")
     PREFIX = request(88) + request(89) + request(90) + request()
 
+    # Run 52787653973, step 2 max. Include the reads so the first barrier
+    # starts at the actual guest cursor. The pool reuses its request address.
+    def second_trace(self, text):
+        timing = CLOCK.replace("144", "137")
+        obs = evidence.guest(timing + self.ERROR.replace("writes=3", "writes=4"),
+                             "FAIL native-restart-2-commit-max", "commit", "native-restart", 2)
+        self.assertEqual(obs["classification"], "guest-barrier-deadline")
+        return evidence.trace_requests(io.BytesIO(text.encode()), "commit", obs, "native-restart", 2)
+
+    SECOND_PREFIX = request(64, "read") * 133 + "".join(request(i) for i in range(66, 70))
+    SECOND_UART = uart(CLOCK.replace("144", "137"))
+    RING = request().split(COMPLETE)[1]
+
+    def test_second_restart_clock_keeps_raw_digest_and_event_line_numbers(self):
+        text = self.SECOND_PREFIX + NOTIFY + SUBMIT + self.SECOND_UART + COMPLETE + self.RING
+        stamped = "".join(f"{442 + i % 2}@1798649187.{i:06d}:{line}"
+                          for i, line in enumerate(text.splitlines(keepends=True)))
+        plain, timed = self.second_trace(text), self.second_trace(stamped)
+        self.assertFalse(plain["timestamped"])
+        self.assertTrue(timed["timestamped"])
+        self.assertEqual(timed["sha256"], hashlib.sha256(stamped.encode()).hexdigest())
+        self.assertNotEqual(plain["sha256"], timed["sha256"])
+        for name in ("native_candidate", "untyped_status_only", "uart_deadline", "events", "shape"):
+            self.assertEqual(plain[name], timed[name])
+        candidate = timed["native_candidate"]
+        self.assertEqual(candidate["used_before"], 137)
+        self.assertEqual(candidate, timed["untyped_status_only"][0])
+        start = candidate["notification"]
+        end = timed["uart_deadline"]["first_byte_line"] + self.SECOND_UART.count("\n")
+        self.assertEqual(candidate["pool_window"], {"state": "single-pair", "pool": "P", "req": "A",
+                                                     "submit_line": start + 1, "complete_line": end})
+        self.assertEqual(timed["uart_deadline"]["later_events"], {
+            "thread_pool_complete": end, "virtio_blk_req_complete": end + 1,
+            "virtqueue_fill": end + 2, "virtqueue_flush": end + 3})
+
+    def test_partial_or_malformed_clock_never_establishes_order(self):
+        clock = "442@1798649187.775989:"
+        text = self.SECOND_PREFIX + NOTIFY + SUBMIT + self.SECOND_UART + COMPLETE + self.RING
+        stamped = "".join(clock + line for line in text.splitlines(keepends=True))
+        for event, prefix in ((NOTIFY, ""), ("serial_write", ""), (COMPLETE, ""),
+                              (SUBMIT, "442@1798649187.77598:"), (SUBMIT, "442@1798649187.7759899:"),
+                              (NOTIFY, "x@1798649187.775989:"), ("serial_write", "442@1:"),
+                              (COMPLETE, "442@1798649187.775989 "), (NOTIFY, clock + clock)):
+            with self.subTest(event=event, prefix=prefix):
+                trace = self.second_trace(stamped.replace(clock + event, prefix + event, 1))
+                self.assertEqual(trace["shape"], "inconsistent")
+                self.assertIsNone(trace["native_candidate"])
+                self.assertEqual(trace["uart_deadline"]["ordering"], "indeterminate")
+
+    def test_second_restart_does_not_select_a_convenient_pool_completion(self):
+        task = SUBMIT.replace("req A", "req Z")
+        done = COMPLETE.replace("req A", "req Z")
+        pair = SUBMIT + COMPLETE
+        for before, middle, tail, state in (
+                ("", "", self.RING, "unobserved"),
+                ("", SUBMIT, self.RING + COMPLETE, "missing-completion"),
+                ("", pair + pair, self.RING, "ambiguous"),
+                (NOTIFY + pair, pair, self.RING, "ambiguous"),
+                ("", SUBMIT + task + COMPLETE + done, self.RING, "ambiguous"),
+                (task, done + pair, self.RING, "ambiguous"),
+                ("", pair, self.RING.replace("virtqueue_fill", task + done + "virtqueue_fill"), "ambiguous")):
+            with self.subTest(before=before, middle=middle, tail=tail):
+                text = self.SECOND_PREFIX + before + NOTIFY + self.SECOND_UART + middle + tail
+                trace = self.second_trace(text)
+                target = trace["native_candidate"]
+                self.assertEqual(target["pool_window"], {"state": state})
+                self.assertSetEqual(set(target["events"]),
+                                    {"virtio_blk_req_complete", "virtqueue_fill", "virtqueue_flush"})
+                self.assertEqual(trace["uart_deadline"]["later_events"], target["events"])
+
+    def test_second_restart_needs_the_same_device_and_published_ring(self):
+        head = self.SECOND_PREFIX + NOTIFY + SUBMIT + self.SECOND_UART
+        for tail in (COMPLETE.replace("pool P", "pool X") + self.RING,
+                     COMPLETE.replace("ret 0", "ret -5") + self.RING,
+                     COMPLETE + self.RING.replace("vdev V", "vdev X"),
+                     COMPLETE + self.RING.replace("elem R", "elem Z"),
+                     COMPLETE + self.RING.replace("vq Q", "vq X")):
+            self.assertIsNone(self.second_trace(head + tail)["native_candidate"])
+        # The pair alone cannot stand in for request status, fill or publication.
+        open_trace = self.second_trace(head + COMPLETE)
+        self.assertIsNone(open_trace["native_candidate"])
+        self.assertEqual(open_trace["unfinished"]["pool_window"]["state"], "open-request")
+        self.assertEqual(open_trace["ring_published_writes"], 4)
+        partial = self.second_trace(head + COMPLETE + self.RING.split("virtqueue_flush")[0])
+        self.assertIsNone(partial["native_candidate"])
+        self.assertEqual(partial["unfinished"]["pool_window"]["state"], "open-request")
+        stale = self.second_trace(request(64, "read") + head + COMPLETE)
+        self.assertEqual(stale["uart_deadline"]["ordering"], "indeterminate")
+
     def test_two_local_barriers_in_every_fresh_boot(self):
         start = 0
         for step, end in enumerate(NativeMulti.CUTS[1::2], 1):

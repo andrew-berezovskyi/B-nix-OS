@@ -302,6 +302,55 @@ class DeadlineUART:
         return evidence
 
 
+# QEMU's log backend prefixes every event, including UART, when timestamps
+# are enabled. Preserve physical line numbers and hash the original bytes.
+TRACE_EVENT = re.compile(r"([1-9][0-9]*@[0-9]+[.][0-9]{6}:)?([a-z][a-z0-9_]*)(?: |$)")
+
+
+class PoolWindow:
+    """Count pool activity from one notification through its used publication.
+
+    Pool pointers are reusable, not VirtIO request IDs. Even an isolated
+    pair establishes only log order, never a typed opcode or persistence.
+    """
+
+    def __init__(self, outstanding):
+        self.ambiguous = bool(outstanding)
+        self.key = None
+        self.submit = self.complete = None
+
+    def record(self, event, key, line, status, ret):
+        if status is not None or (event == "thread_pool_complete" and ret != "0"):
+            self.ambiguous = True
+        elif event == "thread_pool_submit" and self.key is None:
+            self.key = key
+            self.submit = line
+        elif event == "thread_pool_complete" and self.key == key and self.complete is None:
+            self.complete = line
+        else:
+            # Includes a second sequential pair at the very same address.
+            self.ambiguous = True
+
+    def describe(self, request):
+        if self.ambiguous:
+            return {"state": "ambiguous"}
+        if self.key is None:
+            return {"state": "unobserved"}
+        if self.complete is None:
+            return {"state": "missing-completion"}
+        if request["status"]:
+            return {"state": "device-error"}
+        if "virtqueue_flush" not in request["events"]:
+            # Keep the old UART ordering for an open request without claiming
+            # the backend pair reached a VirtIO callback or the used ring.
+            state = "open-request"
+        else:
+            state = "single-pair"
+        request["events"].update(thread_pool_submit=self.submit, thread_pool_complete=self.complete)
+        return {"state": state, "pool": self.key[0], "req": self.key[1],
+                "submit_line": self.submit, "complete_line": self.complete}
+
+
 def trace_requests(lines, phase, observation=None, fixture="streaming", step=None):
     """Follow one serial VirtIO request at a time from notification to publication."""
     # Unlink stages leaf, inode index and root at relative LBAs 14..16
@@ -321,6 +370,9 @@ def trace_requests(lines, phase, observation=None, fixture="streaming", step=Non
     first_mismatch = None
     candidates = []
     pool = set()
+    window = None
+    timestamped = None
+    transport = None
     tail = []
     digest = hashlib.sha256()
     partial = False
@@ -329,30 +381,51 @@ def trace_requests(lines, phase, observation=None, fixture="streaming", step=Non
         if not data.endswith(b"\n"):
             partial = True
             break
-        line = data.decode("ascii", errors="replace").strip()
-        event = line.partition(" ")[0]
+        line = data.decode("ascii", errors="replace").rstrip()
+        header = TRACE_EVENT.match(line)
+        if not header:
+            faults["event_format"] += 1
+            continue
+        stamped = header[1] is not None
+        if timestamped is None:
+            timestamped = stamped
+        elif stamped != timestamped:
+            faults["mixed_clock_format"] += 1
+        if stamped:
+            line = line[len(header[1]):]
+        event = header[2]
         if event == "serial_write":
             uart.write(line, number)
             continue
         events[event] += 1
         tail = tail[-6:] + [line]
         if event == "virtio_queue_notify":
+            # Empty kicks occur. A preceding untyped kick with observed pool
+            # work could be the actual start, so do not reset that ambiguity.
+            overlap = active and (window.key is not None or window.ambiguous)
             if active and (active["op"] != "unknown" or active["status"] is not None):
                 faults["unfinished_before_next_notification"] += 1
             elif active:
                 empty_notifications += 1
-            match = re.search(r" n 0 vq (\S+)$", line)
+            match = re.fullmatch(r"virtio_queue_notify vdev (\S+) n 0 vq (\S+)", line)
             if not match:
                 faults["unexpected_queue"] += 1
                 active = None
                 continue
-            active = {"line": number, "queue": match[1], "op": "unknown",
+            if transport is None:
+                transport = match.groups()
+            elif transport != match.groups():
+                faults["transport_identity"] += 1
+            window = PoolWindow(pool or overlap)
+            active = {"line": number, "queue": match[2], "op": "unknown",
                       "status": None, "fill": None, "events": {}}
         elif event in ("virtio_blk_handle_write", "virtio_blk_handle_read"):
             match = re.search(r" req (\S+) sector (\d+) nsectors (\d+)$", line)
             if not active or not match or active["op"] != "unknown" or active["status"] is not None:
                 faults["unexpected_handle"] += 1
                 continue
+            if not line.startswith(f"{event} vdev {transport[0]} req "):
+                faults["device_identity"] += 1
             request, lba, count = match.groups()
             lba, count = int(lba), int(count)
             active.update(op=event.removeprefix("virtio_blk_handle_"), req=request,
@@ -374,6 +447,8 @@ def trace_requests(lines, phase, observation=None, fixture="streaming", step=Non
             if not active or not match or active["status"] is not None:
                 faults["unexpected_completion"] += 1
                 continue
+            if not line.startswith(f"{event} vdev {transport[0]} req "):
+                faults["device_identity"] += 1
             request, status = match.groups()
             if request != active.get("req", request):
                 faults["request_identity"] += 1
@@ -406,6 +481,7 @@ def trace_requests(lines, phase, observation=None, fixture="streaming", step=Non
                 if len(candidates) <= len(barriers):
                     candidates.append({"after_writes": writes, "line": number,
                                        "used_before": (events["virtqueue_flush"] - 1) & 0xffff,
+                                       "pool_window": window.describe(active),
                                        "events": active["events"],
                                        "status": active["status"], "notification": active["line"]})
                 else:
@@ -418,12 +494,8 @@ def trace_requests(lines, phase, observation=None, fixture="streaming", step=Non
                 faults["pool_format"] += 1
                 continue
             key = match[1], match[2]
-            if active and active["op"] == "unknown" and active["status"] is None:
-                if event == "thread_pool_submit" and not pool:
-                    active["pool_key"] = key
-                    active["events"][event] = number
-                elif event == "thread_pool_complete" and active.get("pool_key") == key:
-                    active["events"][event] = number
+            if active and active["op"] == "unknown":
+                window.record(event, key, number, active["status"], match[3])
             if event == "thread_pool_submit":
                 if key in pool or match[3] is not None:
                     faults["pool_submit"] += 1
@@ -454,6 +526,11 @@ def trace_requests(lines, phase, observation=None, fixture="streaming", step=Non
                 faults["wrong_failure_boundary"] += 1
             if "used_start" in target and native_target["used_before"] != target["used_start"]:
                 faults["guest_cursor_mismatch"] += 1
+        elif active and active["op"] == "unknown" and writes == count:
+            if len(candidates) != ordinal - 1:
+                faults["missing_prior_barrier"] += 1
+            if "used_start" in target and (events["virtqueue_flush"] & 0xffff) != target["used_start"]:
+                faults["guest_cursor_mismatch"] += 1
     if faults or first_mismatch:
         state = "inconsistent"
     elif partial or active:
@@ -478,11 +555,12 @@ def trace_requests(lines, phase, observation=None, fixture="streaming", step=Non
         state = "partial-publication"
     observations = candidates.copy()
     if active and active["op"] == "unknown":
+        active["pool_window"] = window.describe(active)
         observations.append({"after_writes": writes, "notification": active["line"],
                              "events": active["events"]})
     invalid = bool(faults or first_mismatch or partial)
     result = {"uart_deadline": uart.correlate(observations, observation, invalid, root_writes),
-              "shape": state, "pending_pool": len(pool), "tail": tail,
+              "shape": state, "timestamped": timestamped, "pending_pool": len(pool), "tail": tail,
               "sha256": digest.hexdigest(), "events": dict(events),
               "empty_notifications": empty_notifications,
               "writes": writes, "ring_published_writes": published_writes,
