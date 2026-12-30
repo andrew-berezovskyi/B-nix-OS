@@ -164,4 +164,5 @@ python3 -m unittest discover -s tools/qa -p test_durability_nbd.py
 python3 -m unittest discover -s tools/qa -p test_stream_trace.py
 python3 -m unittest discover -s tools/qa -p test_virtio_file_crash.py
 python3 -m unittest discover -s tools/qa -p test_replacement_cut_evidence.py
+python3 -m unittest discover -s tools/qa -p test_combined_guard.py
 python3 -m unittest discover -s tools/qa -p test_native_full_volume.py

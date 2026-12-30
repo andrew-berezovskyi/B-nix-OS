@@ -200,6 +200,16 @@ fn run(profile: Profile) -> Result {
             if !crate::matches_hash(disk.path(), digest)? {
                 return Err("final combined image differs".into());
             }
+            if guarded && generation == Some(8) {
+                // Bind the independent decoder to this guest's actual medium
+                // and transcript, never a directory scan or newest artifact.
+                super::super::run(
+                    std::process::Command::new("python3")
+                        .args(["-B", "tools/qa/combined_guard.py", "--require-mount"])
+                        .arg(disk.path())
+                        .arg(output.join(format!("{id}.serial.log"))),
+                )?;
+            }
             println!("PASS {id} whole readonly image unchanged sha256={digest}");
         }
     }
