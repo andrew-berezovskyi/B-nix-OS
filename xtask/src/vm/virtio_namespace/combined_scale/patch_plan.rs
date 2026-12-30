@@ -736,6 +736,12 @@ fn patch<B: AsRef<[u64]> + AsMut<[u64]>>(device: &mut Fixture<'_, B>) -> Checkpo
                 assert_eq!(error.kind(), io::ErrorKind::NotConnected);
                 "combined-host-no-readback"
             }
+            BarrierBackend::SlotPrefix(
+                Observation::Short(1105) | Observation::Different(1105, _),
+            ) => {
+                assert_eq!(error.kind(), io::ErrorKind::Other);
+                "combined-wire"
+            }
             BarrierBackend::SlotPrefix(_) => unreachable!(),
             BarrierBackend::PairScan(_) => "combined-preview-inventory",
             BarrierBackend::LastPair(Observation::Different(_, _)) => "native-precommit-snapshot",
@@ -1009,6 +1015,14 @@ fn combined_scale_mounted_patch_requires_readback_before_any_sync() {
 fn combined_scale_mounted_slot_keeps_first_cause_during_owner_and_staged_reads() {
     for block in [0, 3, 1105] {
         exercise_patch(BarrierBackend::SlotPrefix(Observation::Unavailable(block)));
+    }
+    // After the root sync, a short transfer and a complete but altered
+    // staged sector must both prevent the first checkpoint submission.
+    for change in [
+        Observation::Short(1105),
+        Observation::Different(1105, WIDTH - 1),
+    ] {
+        exercise_patch(BarrierBackend::SlotPrefix(change));
     }
 }
 
