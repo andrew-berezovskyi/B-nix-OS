@@ -3,7 +3,7 @@
 import errno
 import unittest
 
-from native_precommit_failure import FAILED, PUBLISHED_RELEASE, READBACK_ERROR, RELEASE, Probe
+from native_precommit_failure import FAILED, PUBLISHED_RELEASE, READBACK_ERROR, RELEASE, Probe, check_published_reads
 import native_volume_release_failure as base
 
 
@@ -91,6 +91,19 @@ def serial(reopen):
 
 
 class PostcommitEvidence(unittest.TestCase):
+    def test_reopened_pair_precedes_previous_then_current_inventory(self):
+        pair = [64, 82, 65, 72]
+        old = [72, 74, 73, 75]
+        new = [82, 81, 73, 80]
+        data = [78, 78, 79]
+        suffix = pair + old + new
+        check_published_reads(data + suffix)
+        for invalid in (data + pair + new + old, data + pair + old + old,
+                        data + old + new, [78, 79] + suffix, [78, 79, 78] + suffix,
+                        data + [79] + suffix):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                check_published_reads(invalid)
+
     def test_only_correct_error_before_retirement(self):
         probe = Probe(False, postcommit=True)
         before = serial(False)

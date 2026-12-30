@@ -23,6 +23,15 @@ READBACK_ERROR = (b"BNIX_STORAGE_NATIVE_READBACK_FAILURE phase=checkpoint comple
 FAILED = base.FAILED.replace(b"WRITE_SERVICE", b"NATIVE_SERVICE")
 
 
+def check_published_reads(sectors):
+    # The 600-byte report is read in 256, 256 and 88-byte chunks. Both
+    # first reads hit LBA 78. Finish reopens the pair and scans old then new.
+    if [lba for lba in sectors if lba in (78, 79)] != [78, 78, 79]:
+        raise ValueError("unexpected published payload read sequence")
+    require(sectors[-12:] == [64, 82, 65, 72, 72, 74, 73, 75, 82, 81, 73, 80],
+            "missing final pair, previous inventory or published inventory")
+
+
 class Probe:
     def __init__(self, reopen, postcommit=False):
         self.reopen = reopen
@@ -132,8 +141,7 @@ class Probe:
         prefix = [*range(34), 4095, *range(4063, 4095), 64, 82 if self.published else 66, 65, 72]
         require(sectors[:len(prefix)] == prefix, "missing GPT, slot or root reads")
         if self.published:
-            require(sectors[-8:] == [82, 81, 73, 80, 72, 74, 73, 75]
-                    and 78 in sectors and 79 in sectors, "missing published inventory or patch payload")
+            check_published_reads(sectors)
         elif self.reopen:
             require(not set(range(78, 83)).intersection(sectors)
                     and sectors[-20:] == [*range(66, 78), 66, 68, 67, 69, 72, 74, 73, 75],
