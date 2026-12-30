@@ -643,7 +643,14 @@ fn verify_removed_mounted<D: BlockDevice>(
     Ok(())
 }
 
-#[inline(never)]
+fn reserve_native_owner<T>() -> Result<Vec<T>, &'static str> {
+    let mut owner = Vec::new();
+    owner
+        .try_reserve_exact(1)
+        .map_err(|_| "native-volume-allocation")?;
+    Ok(owner)
+}
+
 fn prepare_native_mount<'device, 'root, D: BlockDevice>(
     device: &'device mut D,
     root: &'root mut [u8],
@@ -651,10 +658,30 @@ fn prepare_native_mount<'device, 'root, D: BlockDevice>(
     identity: [u8; 16],
     budget: u32,
 ) -> Result<Vec<MountedVolume<'device, 'root, D, 8, 8>>, &'static str> {
-    let mut owner = Vec::new();
-    owner
-        .try_reserve_exact(1)
-        .map_err(|_| "native-volume-allocation")?;
+    mount_reserved(
+        reserve_native_owner()?,
+        device,
+        root,
+        inventory,
+        identity,
+        budget,
+    )
+}
+
+// Keep the large by-value mount temporary out of the caller's stack frame.
+// The guard profile reserves its one owner before the protection maps.
+#[inline(never)]
+fn mount_reserved<'device, 'root, D: BlockDevice>(
+    mut owner: Vec<MountedVolume<'device, 'root, D, 8, 8>>,
+    device: &'device mut D,
+    root: &'root mut [u8],
+    inventory: &mut Inventory,
+    identity: [u8; 16],
+    budget: u32,
+) -> Result<Vec<MountedVolume<'device, 'root, D, 8, 8>>, &'static str> {
+    if !owner.is_empty() || owner.capacity() == 0 {
+        return Err("native-volume-allocation");
+    }
     let mounted = MountedVolume::mount(device, identity, root, inventory.scratch(), budget)
         .map_err(|_| "native-volume-inventory")?;
     owner.push(mounted);
