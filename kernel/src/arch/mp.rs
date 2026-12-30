@@ -1021,15 +1021,16 @@ fn wait_timer_outcome(slot: usize) -> Result<u32, &'static str> {
 #[cfg(not(feature = "vm-test"))]
 pub(crate) fn scheduler_routes() -> Option<KernelRoutes<MAX_CPUS>> {
     let bsp = native_bsp_slot()?.index();
+    let root = paging::root();
+    let population = PROBE_FLUSH.sealed_population(bsp, local_xapic_id(true)?, root)?;
     let available = TIMER_RESOLUTION.load(Ordering::Acquire) == RESOLVE_AVAILABLE;
-    IDENTITIES.kernel_routes(bsp, IDENTITIES.active_count(), |slot| {
+    IDENTITIES.kernel_routes(bsp, population, |slot| {
         available
             && TIMER_OUTCOME[slot].load(Ordering::Acquire) == TIMER_DELIVERED
             && local_apic_timer::counts(slot, Pulse::Rearm) == (1, 1)
             && if directed_destination(bsp, slot) {
                 // Each alias offer consumed its predecessor's exact join.
                 // The terminal receipt must include both local operations.
-                let root = paging::root();
                 PROBE_FLUSH.sealed_peer(slot, root).is_some_and(|lapic| {
                     ALIASES.joined_for(&CONTROL[slot], slot, lapic, root)
                 })

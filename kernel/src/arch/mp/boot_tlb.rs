@@ -141,6 +141,20 @@ impl<const N: usize> Barrier<N> {
         }
     }
 
+    /// Recover the firmware population independently of the descriptor
+    /// registry. JOINED publishes exactly one retired row per secondary.
+    /// This is a boot receipt, never authority to send to a live receiver.
+    pub(super) fn sealed_population(&self, bsp: usize, lapic: u32, root: u64) -> Option<usize> {
+        if self.phase.load(Ordering::Acquire) != JOINED
+            || self.bsp.load(Ordering::Relaxed) != bsp
+            || self.owner.get(bsp)?.load(Ordering::Relaxed) != lapic
+            || self.root.load(Ordering::Relaxed) != root
+        {
+            return None;
+        }
+        Some(1 + self.acknowledgments())
+    }
+
     /// The BSP sealed the entire firmware cohort against every exact
     /// retirement. No descriptor, caller-supplied command or dense AP ordinal
     /// can replace that immutable hardware identity.
@@ -196,6 +210,7 @@ mod tests {
         assert!(!batch.serve(0, 42, ROOT, |_, _| panic!("BSP is not a target")));
         assert!(batch.wait_done(0));
         assert_eq!(batch.seal(&[42], 0), Some(0));
+        assert_eq!(batch.sealed_population(0, 42, ROOT), Some(1));
         assert_eq!(batch.sealed_peer(0, ROOT), None);
         assert_eq!(batch.sealed_peer(1, ROOT), None);
         assert_eq!(batch.seal(&[42], 0), None);
@@ -308,7 +323,38 @@ mod tests {
         assert!(batch.queues[3].retired(3, GENERATION));
         assert!(!batch.serve(1, IDS[1], ROOT, |_, _| panic!("late grant")));
         assert_eq!(batch.seal(&IDS, BSP), None);
+        assert_eq!(batch.sealed_population(BSP, IDS[BSP], ROOT), None);
         assert!(!batch.publish(&IDS, BSP, ROOT, WINDOW, ALIAS));
+    }
+
+    #[test]
+    fn scheduler_population_requires_the_sealed_bootstrap_identity_and_root() {
+        for (bsp, &bootstrap_id) in IDS.iter().enumerate() {
+            let batch = Barrier::<8>::new();
+            let population = || batch.sealed_population(bsp, bootstrap_id, ROOT);
+            assert_eq!(population(), None);
+            assert!(batch.publish(&IDS, bsp, ROOT, WINDOW, ALIAS));
+            for (slot, &lapic) in IDS.iter().enumerate() {
+                if slot != bsp {
+                    assert!(batch.serve(slot, lapic, ROOT, |_, _| true));
+                }
+            }
+            // Retired rows alone do not attest the BSP's final inspection.
+            assert_eq!(population(), None);
+            assert_eq!(batch.seal(&IDS, bsp), Some(IDS.len() - 1));
+            let other = (bsp + 1) % IDS.len();
+            assert_eq!(batch.sealed_population(other, IDS[other], ROOT), None);
+            assert_eq!(batch.sealed_population(bsp, IDS[other], ROOT), None);
+            assert_eq!(
+                batch.sealed_population(bsp, bootstrap_id, ROOT + 4096),
+                None
+            );
+            assert_eq!(
+                batch.sealed_population(usize::MAX, bootstrap_id, ROOT),
+                None
+            );
+            assert_eq!(population(), Some(IDS.len()));
+        }
     }
 
     #[test]
