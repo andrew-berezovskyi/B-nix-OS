@@ -101,13 +101,25 @@ impl Banks {
     }
 }
 
-fn recovered(media: &mut Media) -> Snapshot {
-    let state = recover(media, &mut [0; WIDTH]).unwrap();
-    Snapshot {
+// Run real recovery separately from the canonical wire oracle. Even if a
+// single good slot permits reopening, publication requires the complete pair.
+fn recovered(media: &mut impl BlockDevice) -> core::result::Result<Snapshot, &'static str> {
+    let state = recover(media, &mut [0; WIDTH]).map_err(|_| "combined-host-recovery")?;
+    Ok(Snapshot {
         slot: state.slot,
         current: state.checkpoint,
-        previous: state.other.unwrap(),
+        previous: state.other.map_err(|_| "combined-host-peer")?,
+    })
+}
+
+fn verify_owner(
+    media: &mut impl BlockDevice,
+    expected: Snapshot,
+) -> core::result::Result<(), &'static str> {
+    if recovered(media)? != expected {
+        return Err("combined-host-owner");
     }
+    wire::check_patch_owner(expected)
 }
 
 // Return a different observation of one real file read only. The transport
@@ -272,7 +284,7 @@ impl WritableBlockDevice for Fixture<'_> {
         if lba == 0 {
             // Recheck the unchanged exclusive snapshot and re-read every
             // staged sector after the *confirmed* first barrier as well.
-            wire::check_patch_owner(self.guard.snapshot())
+            verify_owner(&mut self.media, self.guard.snapshot())
                 .and_then(|()| wire::before_patch_commit(&mut self.media, counts, lba, bytes))
                 .map_err(|reason| {
                     self.guard.poison();
@@ -333,11 +345,11 @@ impl WritableBlockDevice for Fixture<'_> {
             .inspect_err(|_| self.guard.poison())?;
         match barrier {
             FlushKind::Root => {
-                assert_eq!(recovered(&mut self.media), self.guard.snapshot());
+                assert_eq!(recovered(&mut self.media), Ok(self.guard.snapshot()));
                 self.guard.ack_root_flush().unwrap();
             }
             FlushKind::Checkpoint => {
-                let observed = recovered(&mut self.media);
+                let observed = recovered(&mut self.media).unwrap();
                 self.guard.ack_final_flush(observed).unwrap();
             }
         }
@@ -804,6 +816,16 @@ fn refuse_unbound_prefix(media: &mut Media, pair: Snapshot, current: &[Extent], 
     assert!(wire::before_patch_root(media, &other).is_err());
     assert_eq!(media.file.stream_position().unwrap(), unchanged);
 
+    assert_eq!(verify_owner(media, pair), Ok(()));
+    // A failed peer still permits recovery of the selected point. It must
+    // not qualify as the original pair, even on the unchanged regular file.
+    for lba in [0, 2] {
+        let mut incomplete = Readback {
+            source: media,
+            observation: Some(Observation::Short(lba)),
+        };
+        assert!(verify_owner(&mut incomplete, pair).is_err());
+    }
     for alternate in [
         Snapshot { slot: 0, ..pair },
         Snapshot {
@@ -826,6 +848,7 @@ fn refuse_unbound_prefix(media: &mut Media, pair: Snapshot, current: &[Extent], 
             ..pair
         },
     ] {
+        assert_eq!(verify_owner(media, alternate), Err("combined-host-owner"));
         assert!(wire::check_patch_owner(alternate).is_err());
     }
 }
@@ -855,7 +878,7 @@ fn exercise_patch(backend: BarrierBackend) {
         first: FIRST,
         geometry: geometry(),
     };
-    let old = recovered(&mut media);
+    let old = recovered(&mut media).unwrap();
     let limits = prospective_limits();
     let mut banks = Banks::new(limits);
     let identity = banks.identity();
@@ -973,7 +996,7 @@ fn exercise_patch(backend: BarrierBackend) {
                 commits: 1
             }
         );
-        assert_eq!(recovered(&mut disk.media), disk.guard.snapshot());
+        assert_eq!(recovered(&mut disk.media), Ok(disk.guard.snapshot()));
         assert_eq!(checkpoint, next);
     }
     if matches!(backend, BarrierBackend::Readback(_)) {
@@ -997,7 +1020,7 @@ fn exercise_patch(backend: BarrierBackend) {
         fs::remove_dir(directory).unwrap();
         return;
     }
-    let observed = recovered(&mut open_media(&path, false));
+    let observed = recovered(&mut open_media(&path, false)).unwrap();
     let published = Snapshot {
         slot: old.slot ^ 1,
         current: next,
