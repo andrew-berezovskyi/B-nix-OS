@@ -51,6 +51,32 @@ mod snapshot_reads;
 ))]
 pub(crate) use snapshot_reads::SnapshotReads;
 
+/// Native profile validation needs both physical copies. General recovery
+/// can still return one usable copy with its peer's precise rejection.
+pub(crate) fn required_pair(
+    device: &mut impl bnix_gpt::block::BlockDevice,
+    expected: bnix_gpt::Geometry,
+) -> Result<bnix_rootfs::publication_guard::Snapshot, &'static str> {
+    if device.geometry() != expected {
+        return Err("native-geometry");
+    }
+    let state =
+        bnix_rootfs::recover(device, &mut [0; contract::WIDTH]).map_err(|_| "native-recovery")?;
+    Ok(bnix_rootfs::publication_guard::Snapshot {
+        slot: state.slot,
+        current: state.checkpoint,
+        previous: state.other.map_err(|_| "native-peer")?,
+    })
+}
+
+#[cfg(any(test, feature = "storage-write-service"))]
+#[path = "shape/readback.rs"]
+mod readback;
+#[cfg(any(test, feature = "storage-write-service"))]
+pub(crate) use readback::acknowledge_pair;
+#[cfg(any(test, feature = "storage-write-service"))]
+pub(crate) use snapshot_reads::PairError;
+
 /// Recovery may try the other checkpoint after a read error. Retire the
 /// physical owner and its independent publication maps on transport failure
 /// before that fallback can submit another command. An exactly transferred

@@ -2,9 +2,7 @@
 
 use alloc::vec::Vec;
 use bnix_gpt::{Geometry, block::BlockDevice};
-use bnix_rootfs::{
-    Checkpoint, inventory, publication_guard::Snapshot, recover, space::Extent, volume,
-};
+use bnix_rootfs::{Checkpoint, inventory, publication_guard::Snapshot, space::Extent, volume};
 use core::num::NonZeroU64;
 
 use super::{BYTES, storage_fixture, storage_nested};
@@ -19,7 +17,9 @@ pub(super) use shape::filled;
 #[cfg(feature = "storage-read-guard")]
 pub(super) use shape::patch;
 #[cfg(feature = "storage-write-service")]
-pub(super) use shape::{guarded_read, planner::Enrollment, retains_scoped_pair};
+pub(super) use shape::{
+    PairError, acknowledge_pair, guarded_read, planner::Enrollment, retains_scoped_pair,
+};
 
 pub(super) const FIRST: u64 = 64;
 pub(super) const LAST: u64 = 2047;
@@ -303,32 +303,34 @@ pub(super) fn snapshot(
     device: &mut impl BlockDevice,
     scope: Scope,
 ) -> Result<Snapshot, &'static str> {
-    if device.geometry() != scope.geometry() {
-        return Err("native-geometry");
-    }
-    let state = recover(device, &mut [0; BYTES]).map_err(|_| "native-recovery")?;
-    let previous = state.other.map_err(|_| "native-peer")?;
-    let current = state.checkpoint;
-    let snapshot = Snapshot {
-        slot: state.slot,
-        current,
-        previous,
-    };
+    let snapshot = shape::required_pair(device, scope.geometry())?;
+    verify_pair_profile(device, scope, snapshot)?;
+    Ok(snapshot)
+}
+
+pub(super) fn verify_pair_profile(
+    device: &mut impl BlockDevice,
+    scope: Scope,
+    snapshot: Snapshot,
+) -> Result<(), &'static str> {
+    let Snapshot {
+        current, previous, ..
+    } = snapshot;
     if current.volume != scope.guid(3) || previous.volume != scope.guid(3) {
         return Err("native-checkpoint-identity");
     }
     if scope == Scope::NestedDirectory {
         storage_nested::verify_directory_snapshot(device, snapshot)?;
-        return Ok(snapshot);
+        return Ok(());
     }
     if scope.fixed_nested() {
         storage_nested::verify(device, scope, snapshot)?;
-        return Ok(snapshot);
+        return Ok(());
     }
     let generation = current.generation.get();
     let initial_root = if scope == Scope::NestedGeneral { 3 } else { 8 };
     if generation < 12
-        || state.slot != (1 ^ ((generation - 12) & 1) as u8)
+        || snapshot.slot != (1 ^ ((generation - 12) & 1) as u8)
         || current.root_lba == previous.root_lba
         || if generation == 12 {
             current.root_lba != initial_root
@@ -347,9 +349,5 @@ pub(super) fn snapshot(
             storage_fixture::verify_predecessors(device).map_err(|_| "native-initial-trees")?;
         }
     }
-    Ok(Snapshot {
-        slot: state.slot,
-        current,
-        previous,
-    })
+    Ok(())
 }

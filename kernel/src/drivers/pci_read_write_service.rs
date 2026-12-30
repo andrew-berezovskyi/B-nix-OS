@@ -1199,14 +1199,24 @@ impl NativeAuthority {
                 .guard
                 .ack_root_flush()
                 .map_err(|_| ReadError::Bus("native-root-flush-ack")),
-            FlushKind::Checkpoint => {
-                let observed = NativePartition(disk, self.scope)
-                    .snapshot()
-                    .map_err(ReadError::Bus)?;
-                self.guard
-                    .ack_final_flush(observed)
-                    .map_err(|_| ReadError::Bus("native-final-flush-ack"))
-            }
+            FlushKind::Checkpoint => storage_native::acknowledge_pair(
+                &mut NativePartition(disk, self.scope),
+                &mut self.guard,
+                self.scope.geometry(),
+                |reader, state| storage_native::verify_pair_profile(reader, self.scope, state),
+            )
+            .map_err(|failure| {
+                let error = match failure {
+                    storage_native::PairError::Device(cause) => cause,
+                    storage_native::PairError::Rejected(reason) => ReadError::Bus(reason),
+                };
+                let completed = self.guard.counts();
+                crate::arch::serial::line(format_args!(
+                    "BNIX_STORAGE_NATIVE_READBACK_FAILURE phase=checkpoint completed_writes={} completed_flushes={} completed_commits={} error={:?}",
+                    completed.writes, completed.flushes, completed.commits, error,
+                ));
+                error
+            }),
         }
     }
 
