@@ -1309,11 +1309,74 @@ enum EntryRoute {
     VmTest,
 }
 
+/// The ordinary boot probe revokes the scratch mapping and its old direct
+/// alias before frame reuse. This only attests the fixed boot epoch.
+fn boot_translation_verdict(serial: &str, cpus: u8) -> Result {
+    let aps = cpus.checked_sub(1).ok_or("empty boot TLB target set")?;
+    let expected = format!(
+        "BNIX_BOOT_TLB_BARRIER_OK cpus={cpus} aps={aps} pages=1 aliases=2 generation=1 acknowledgments={aps} irq=masked"
+    );
+    let mut observed = serial.lines().filter(|line| {
+        line.starts_with("BNIX_STACKS_READY")
+            || line.starts_with("BNIX_BOOT_TLB")
+            || line.starts_with("BNIX_HEAP_READY")
+    });
+    if observed.next() != Some("BNIX_STACKS_READY guards=5 limine=unmapped")
+        || observed.next() != Some(expected.as_str())
+        || observed.next() != Some("BNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144")
+        || observed.next().is_some()
+    {
+        return Err(
+            format!("missing unique boot TLB receipt before heap admission: {expected}").into(),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn boot_translation_requires_exact_delivery_before_frame_reuse() {
+    let stacks = "BNIX_STACKS_READY guards=5 limine=unmapped";
+    let heap = "BNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144";
+    let barrier = "BNIX_BOOT_TLB_BARRIER_OK cpus=4 aps=3 pages=1 aliases=2 generation=1 acknowledgments=3 irq=masked";
+    let ok = format!("{stacks}\r\n{barrier}\r\n{heap}\r\n");
+    assert!(boot_translation_verdict(&ok, 4).is_ok());
+    assert!(boot_translation_verdict(&ok, 0).is_err());
+    assert!(boot_translation_verdict(&ok, 8).is_err());
+    for (from, to) in [
+        ("cpus=4", "cpus=3"),
+        ("aps=3", "aps=2"),
+        ("pages=1", "pages=0"),
+        ("aliases=2", "aliases=1"),
+        ("generation=1", "generation=2"),
+        ("acknowledgments=3", "acknowledgments=2"),
+        ("irq=masked", "irq=enabled"),
+    ] {
+        assert!(boot_translation_verdict(&ok.replace(from, to), 4).is_err());
+    }
+    for rejected in [
+        format!("{stacks}\n{heap}"),
+        format!("{stacks}\n{heap}\n{barrier}"),
+        format!("{barrier}\n{ok}"),
+        format!("{ok}BNIX_BOOT_TLB_FAILED"),
+        format!("{ok}{heap}"),
+    ] {
+        assert!(boot_translation_verdict(&rejected, 4).is_err());
+    }
+    let one = ok
+        .replace("cpus=4 aps=3", "cpus=1 aps=0")
+        .replace("acknowledgments=3", "acknowledgments=0");
+    assert!(boot_translation_verdict(&one, 1).is_ok());
+    assert!(boot_translation_verdict(&ok, 1).is_err());
+}
+
 pub(super) fn ap_entry_registry_verdict(serial: &str, cpus: u8) -> Result {
     entry_for(serial, cpus, EntryRoute::Ordinary)
 }
 
 fn entry_for(serial: &str, cpus: u8, route: EntryRoute) -> Result {
+    if matches!(route, EntryRoute::Ordinary) {
+        boot_translation_verdict(serial, cpus)?;
+    }
     let aps = cpus.checked_sub(1).ok_or("invalid CPU count")?;
     let jobs = u16::from(aps) * 2;
     let generations = if aps == 0 { 0 } else { 2 };
@@ -1376,7 +1439,10 @@ fn native_topology_verdict_requires_unique_agreement_and_ap_retirement() {
     assert!(topology_for(&isolated, 4, EntryRoute::VmTest).is_ok());
     assert!(native_topology_verdict(&isolated, 4).is_err());
     let valid = format!(
-        "{madt}\n{registry} fxsave=3 tls=clear policy=matched protection_readbacks=3 dormant_msrs=3\n{authority}"
+        "{registry} fxsave=3 tls=clear policy=matched protection_readbacks=3 dormant_msrs=3\n\
+         BNIX_STACKS_READY guards=5 limine=unmapped\n\
+         BNIX_BOOT_TLB_BARRIER_OK cpus=4 aps=3 pages=1 aliases=2 generation=1 acknowledgments=3 irq=masked\n\
+         BNIX_HEAP_READY base=0xfffffe8000000000 bytes=262144\n{madt}\n{authority}"
     );
     assert!(topology_for(&valid, 4, EntryRoute::VmTest).is_err());
     for (field, wrong) in [
