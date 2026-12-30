@@ -2,7 +2,7 @@
 
 ## December 30 validation
 
-Read [the active M4 record](checkpoints/2026-12-30.md) before the older instructions below. Compare `codex/m4-dec30-ap-volume-review` and its `codex/m4-dec30-mounted-guard` base with `codex/m4-dec20-integration` and check exact CI before promotion. Preserve the create failure on 066603d. Use a fresh Linux run directory for UNIX sockets. Keep the separate December 29 handoff and failure evidence.
+Read [the active M4 record](checkpoints/2026-12-30.md) before the older instructions below. Integration advanced to f0e3839. Resolve `codex/m4-dec20-integration` and the ordered successors `codex/m4-dec30-ap-volume-review`, `codex/m4-dec30-before-slot-binding` and `codex/m4-dec30-precommit-eio` against origin. Check ancestry, local results and every exact CI run before promotion. Use the [native recovery commands](checkpoints/2026-12-30.md#recovery-after-post-barrier-read-failure). Preserve the create failure on 066603d. Use a fresh Linux run directory for UNIX sockets. Keep the separate December 29 handoff and failure evidence.
 
 ## Historical instructions
 
