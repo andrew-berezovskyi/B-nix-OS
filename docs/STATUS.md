@@ -1,6 +1,6 @@
 # B-nix OS 2.0 status
 
-M4 IN PROGRESS. The [December 30 validation stack](checkpoints/2026-12-30.md) advanced integration from eb5b075 to f0e3839 after exact 8/8 candidate CI. The read-only 32 MiB combined guard held a mounted owner, both claim banks, four protection maps and preview scratch together on f0e3839. [Pair admission, AP retirement and read-error recovery](checkpoints/2026-12-30.md#verified-integration-and-follow-on-candidates) have separate candidate gates. Ordinary processes still execute on the BSP. The larger writable volume, full SMP and recovery gates remain open. Earlier integration references below are historical.
+M4 IN PROGRESS. The [December 30 validation stack](checkpoints/2026-12-30.md) advanced integration from eb5b075 through 63eed66 after exact 8/8 candidate CI. The read-only 32 MiB combined guard held a mounted owner, both claim banks, four protection maps and preview scratch together on f0e3839. [Pair admission, AP retirement and read-error recovery](checkpoints/2026-12-30.md#verified-integration-and-follow-on-candidates) passed their 1cf6507 and 63eed66 gates. See the [later exact candidate checks](checkpoints/2026-12-30.md#published-integration-and-active-review) for the distinct boot and directed TLB steps. Ordinary processes still execute on the BSP. The larger writable volume, full SMP and recovery gates remain open. Earlier integration references below are historical.
 
 ## Previous status
 

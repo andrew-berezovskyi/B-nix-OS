@@ -2,6 +2,10 @@
 
 ## December 30 gate
 
+The [integration record and targeted AP proof](checkpoints/2026-12-30.md#published-integration-and-active-review) distinguish the single boot fence, repeatable directed invalidations and the pending runtime gate. A parked peer cannot be scheduled merely because it acknowledged invalidations. Before releasing any runtime data or page-table frame, close new admissions, resolve outstanding borrowers, fence the complete set of possible holders and require both sender and receiver completion. Keep affected frames unavailable on ambiguous delivery. Never wait for a peer under the allocator lock.
+
+Preserve the native fixed-range authority. Require physical evidence for the actual partition at both flush boundaries, a successful owner retirement and a fresh reopen before expanding writes to the large combined profile. Do not infer these permissions from a valid read-only projection.
+
 Use the [current gate list and evidence](checkpoints/2026-12-30.md#critical-path-and-remaining-gates). The [post-barrier read failure](checkpoints/2026-12-30.md#recovery-after-post-barrier-read-failure) leaves new stage bytes unreachable and both old headers intact. A late successful final barrier may leave a durable new generation while the old owner must still retire with recovery required. Distinguish this from the [failed replacement cut](checkpoints/2026-12-30.md#replacement-incident), where checkpoint publication never began.
 
 Review the [streaming barrier incident](checkpoints/2026-12-29.md#streaming-barrier-incident) before additional timing tests. Preserve the distinction between a late ring publication, a guest acknowledgment and durable media. Do not admit writable larger layouts until every operation fits the reopened inventory, including fragmented runs and formerly mirrored roots.
