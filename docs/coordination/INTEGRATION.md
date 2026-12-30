@@ -2,7 +2,7 @@
 
 ## December 30
 
-[Validation stack](../checkpoints/2026-12-30.md) combines the Writer API with its tests, bound scheduler returns, projected remount checks and retained-cut diagnostics. Check exact integrated evidence before advancing the integration ref. No main approval or milestone acceptance.
+[Validation stack](../checkpoints/2026-12-30.md) combines the Writer API with its tests, bound scheduler returns, projected remount checks and retained-cut diagnostics. Hold 066603d after the create timeout. Check [the successor gates](../checkpoints/2026-12-30.md#ap-and-volume-review) on each exact combined SHA before advancing the integration ref. No main approval or milestone acceptance.
 
 ## December 29
 
