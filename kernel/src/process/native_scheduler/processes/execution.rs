@@ -6,7 +6,7 @@ use super::{
     Completion, Error, FrameAccess, Live, MappingLoan, Pid, Processes, ReturnedSlice, RootIdentity,
     RootRegistry, Slice,
     completion_inbox::{BoundReceiver, Inbox, Ticket},
-    direct_map::SlicePermit,
+    direct_map::{ActiveSlice, SlicePermit},
     native_files,
     root_ledger::ExecutionPin,
     runnable_owner::{BoundRun, RunnableOwner},
@@ -47,6 +47,7 @@ pub(super) struct DispatchSlot<'scope, 'kernel, const N: usize> {
     pub(super) record: &'scope mut Option<Live<'kernel>>,
     pub(super) row: SelectedOwner<'scope, Pid>,
     pub(super) registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
+    pub(super) permit: SlicePermit<'scope>,
     pub(super) inbox: &'scope Inbox<Completion, { super::OWNER_QUEUES }>,
 }
 
@@ -111,6 +112,7 @@ impl<'scope, 'kernel, const N: usize> PendingReturn<'scope, 'kernel, N> {
 /// guard spans execution. Dropping a lease cannot release an unverified pin.
 #[must_use]
 pub(super) struct ExecutionLease<'scope, 'kernel, const N: usize> {
+    active: ActiveSlice<'scope>,
     ticket: Ticket<'scope, Completion, { super::OWNER_QUEUES }>,
     loan: MappingLoan<'scope, 'kernel>,
     registry: &'scope RootRegistry<RootIdentity, NativeCpuSlot, N>,
@@ -135,6 +137,12 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         let cpu = idle_native_owner().expect("entry requires its verified idle owner");
         assert_eq!(cpu, run.slot());
         assert!(paging::interrupts_disabled());
+        // Bind the pre-dequeue loan to the independently observed physical
+        // owner before the first guest resource can be exposed.
+        let active = selected
+            .permit
+            .bind(cpu.index())
+            .expect("exact physical direct map grant");
         let index = selected.row.index();
         assert!(selected.row.confirms(index, run.thread()));
         let (ticket, receiver) = selected
@@ -162,6 +170,7 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
         };
         (
             ExecutionLease {
+                active,
                 ticket,
                 loan,
                 registry,
@@ -199,11 +208,7 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
     /// Consume all local task access on the executor. The first queue access
     /// occurs after the continuation has returned; no grant guard spans entry.
     /// Success and failure both produce only an owned, inactive-root result.
-    pub(super) fn execute(
-        mut self,
-        owners: &RunnableOwner<N, { super::OWNER_QUEUES }, N>,
-        active: SlicePermit<'_>,
-    ) {
+    pub(super) fn execute(mut self, owners: &RunnableOwner<N, { super::OWNER_QUEUES }, N>) {
         let result = self.run_local();
         assert!(paging::interrupts_disabled());
         // Keep the task, local owner and pin here. The reducer cannot finish
@@ -218,30 +223,31 @@ impl<'scope, 'kernel, const N: usize> ExecutionLease<'scope, 'kernel, N> {
             .expect("exact running generation and physical owner on return");
         // Only the value grant escaped the queue leaf. A mismatch above
         // must leave the execution pin charged, even on a failed slice.
+        assert_eq!(accepted.generation(), generation);
+        assert_eq!(accepted.queue(), queue);
         let receipt = self
-            .registry
-            .withdraw(
-                self.pin,
-                current_cpu,
-                self.index,
-                accepted.generation(),
-                || {
-                    if idle_native_owner() != Some(current_cpu) {
-                        return None;
-                    }
-                    self.loan.space.require_dispatch_idle(current_cpu).ok()?;
-                    Some(Processes::<N>::mapping_reservation(
-                        self.loan.space,
-                        self.loan.binding,
-                    ))
-                },
-            )
+            .active
+            .withdraw(current_cpu.index(), || {
+                self.registry.withdraw(
+                    self.pin,
+                    current_cpu,
+                    self.index,
+                    accepted.generation(),
+                    || {
+                        if idle_native_owner() != Some(current_cpu) {
+                            return None;
+                        }
+                        self.loan.space.require_dispatch_idle(current_cpu).ok()?;
+                        Some(Processes::<N>::mapping_reservation(
+                            self.loan.space,
+                            self.loan.binding,
+                        ))
+                    },
+                )
+            })
             .expect("exact native root execution withdrawal");
         // The kernel root, CPU and interrupt state were restored and
         // verified before withdrawal. No guest loan survives publication.
-        drop(active);
-        assert_eq!(accepted.generation(), generation);
-        assert_eq!(accepted.queue(), queue);
         if let Err(_retained) = self.ticket.publish(Completion {
             accepted,
             receipt,
