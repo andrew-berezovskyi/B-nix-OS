@@ -1,7 +1,8 @@
 //! Run the portable mounted planner against the actual independently encoded
 //! GPT fixture. The loan uses the driver's actual enrollment implementation.
-//! Inline guard bitmaps and host file sync do not exercise native admission,
-//! the kernel allocator or a transport acknowledgement.
+//! The mounted writer uses the fallible heap guard. An inline control shares
+//! the same publication path. Neither host file sync nor host allocations
+//! exercise native admission, the kernel allocator or transport durability.
 
 extern crate alloc;
 
@@ -20,7 +21,7 @@ use bnix_rootfs::{
     file::Access,
     file_write::{self, PlannerWorkspace},
     mounted::ReadScratch,
-    publication_guard::{Counts, FlushKind, Guard, Snapshot},
+    publication_guard::{Counts, FlushKind, Guard, GuardCore, HeapError, HeapGuard, Snapshot},
     writable_mount::{
         Error as MountError, LookupScratch, MountSectors, WritableMount, WriteOptions,
     },
@@ -182,20 +183,20 @@ impl BarrierBackend {
     }
 }
 
-struct Fixture<'a> {
+struct Fixture<'a, B> {
     media: Media,
     expected: &'a mut [u8],
     banks: Banks,
     enrollment: planner::Enrollment,
     identity: [(usize, usize, usize); 4],
     loans: usize,
-    guard: Guard<2048>,
+    guard: GuardCore<B>,
     backend: BarrierBackend,
     transport_writes: usize,
     transport_barriers: usize,
 }
 
-impl BlockDevice for Fixture<'_> {
+impl<B: AsRef<[u64]> + AsMut<[u64]>> BlockDevice for Fixture<'_, B> {
     type Error = io::Error;
 
     fn geometry(&self) -> Geometry {
@@ -207,7 +208,7 @@ impl BlockDevice for Fixture<'_> {
     }
 }
 
-impl PlannerWorkspace for Fixture<'_> {
+impl<B: AsRef<[u64]> + AsMut<[u64]>> PlannerWorkspace for Fixture<'_, B> {
     fn with_planner<R>(
         &mut self,
         run: impl FnOnce(file_write::PlannerRead<'_, Self>, file_write::PlannerScratch<'_>) -> R,
@@ -265,7 +266,7 @@ fn authorize_stage(
     preflight::check_stage(counts.writes, lba, proposed, &mut [0; WIDTH])
 }
 
-impl Fixture<'_> {
+impl<B: AsRef<[u64]> + AsMut<[u64]>> Fixture<'_, B> {
     // Slot zero still selects the old companion on the medium. Read the
     // actual candidate and retained metadata from the file with no overlay.
     // Complete both scans before exposing either claim prefix to the guard.
@@ -303,7 +304,7 @@ impl Fixture<'_> {
     }
 }
 
-impl WritableBlockDevice for Fixture<'_> {
+impl<B: AsRef<[u64]> + AsMut<[u64]>> WritableBlockDevice for Fixture<'_, B> {
     fn write_block(&mut self, lba: u64, bytes: &[u8]) -> io::Result<usize> {
         let bytes: &[u8; WIDTH] = bytes.try_into().map_err(|_| {
             self.guard.poison();
@@ -483,7 +484,7 @@ impl Lookup {
     }
 }
 
-fn patch(device: &mut Fixture<'_>) -> Checkpoint {
+fn patch<B: AsRef<[u64]> + AsMut<[u64]>>(device: &mut Fixture<'_, B>) -> Checkpoint {
     let backend = device.backend;
     let withheld = backend.rejected_phase();
     let mut lookup = Lookup {
@@ -769,6 +770,13 @@ fn check_projected_pair(
 }
 
 #[test]
+fn combined_scale_mounted_inline_control_publishes_the_same_wire_oracle() {
+    exercise_with(BarrierBackend::Normal, |state, current, previous| {
+        Guard::<2048>::new(geometry(), state, current, previous).unwrap()
+    });
+}
+
+#[test]
 fn combined_scale_mounted_range_uses_exact_banks_and_publishes_the_wire_oracle() {
     exercise_patch(BarrierBackend::Normal);
 }
@@ -824,7 +832,7 @@ fn combined_scale_mounted_slot_requires_real_candidate_and_retained_rescans() {
 // Enroll a second, independent read-only control using the two real scan
 // prefixes. None of the rejected command states may reach a sector read.
 fn refuse_unbound_prefix(media: &mut Media, pair: Snapshot, current: &[Extent], peer: &[Extent]) {
-    let make = || Guard::<2048>::new(geometry(), pair, current, peer).unwrap();
+    let make = || heap_owner(pair, current, peer);
     let mut other = make();
     let mut exact = make();
     for block in 1105..=1109 {
@@ -880,7 +888,52 @@ fn refuse_unbound_prefix(media: &mut Media, pair: Snapshot, current: &[Extent], 
     }
 }
 
+// A one-block-short cap fails before allocation. Invalid current/peer
+// inventories fail after the four vectors exist. A fresh owner must admit
+// only the actual scan prefixes despite spare records in the same arrays.
+fn refuse_spare_claims(pair: Snapshot, banks: &Banks, counts: (usize, usize)) {
+    use bnix_rootfs::publication_guard::Error as GuardError;
+    let current = &banks.current[..counts.0];
+    let previous = &banks.previous[..counts.1];
+    assert_eq!((banks.current.len(), banks.previous.len()), (1023, 1023));
+    assert!(matches!(
+        HeapGuard::new_heap(geometry(), pair, current, previous, PARTITION_BLOCKS - 1),
+        Err(HeapError::Guard(GuardError::Geometry))
+    ));
+    for (active, peer) in [
+        (&banks.current[..], previous),
+        (current, &banks.previous[..]),
+    ] {
+        assert!(matches!(
+            HeapGuard::new_heap(geometry(), pair, active, peer, PARTITION_BLOCKS),
+            Err(HeapError::Guard(GuardError::Inventory))
+        ));
+    }
+    // The retired fixture does not retain ownership of either claim vector.
+    let mut retired = heap_owner(pair, current, previous);
+    retired.poison();
+    assert_eq!(retired.finish(), Err(GuardError::Poisoned));
+    drop(retired);
+    let rebound = heap_owner(pair, current, previous);
+    assert_eq!(rebound.snapshot(), pair);
+    assert_eq!(rebound.finish(), Ok(Counts::default()));
+    for root in [pair.current.root_lba, pair.previous.root_lba] {
+        assert_eq!(rebound.check_stage(root), Err(GuardError::Protected));
+    }
+}
+
+fn heap_owner(state: Snapshot, current: &[Extent], previous: &[Extent]) -> HeapGuard {
+    HeapGuard::new_heap(geometry(), state, current, previous, PARTITION_BLOCKS).unwrap()
+}
+
 fn exercise_patch(backend: BarrierBackend) {
+    exercise_with(backend, heap_owner);
+}
+
+fn exercise_with<B: AsRef<[u64]> + AsMut<[u64]>>(
+    backend: BarrierBackend,
+    enroll: impl FnOnce(Snapshot, &[Extent], &[Extent]) -> GuardCore<B>,
+) {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -913,6 +966,7 @@ fn exercise_patch(backend: BarrierBackend) {
     assert_eq!(counts, (1021, 1021));
     wire::inspect(&mut media, 8).unwrap();
     if backend == BarrierBackend::Normal {
+        refuse_spare_claims(old, &banks, counts);
         refuse_unbound_prefix(
             &mut media,
             old,
@@ -920,13 +974,11 @@ fn exercise_patch(backend: BarrierBackend) {
             &banks.previous[..counts.1],
         );
     }
-    let guard = Guard::new(
-        geometry(),
-        old,
-        &banks.current[..counts.0],
-        &banks.previous[..counts.1],
-    )
-    .unwrap();
+    let current = &banks.current[..counts.0];
+    let previous = &banks.previous[..counts.1];
+    let guard = enroll(old, current, previous);
+    assert_eq!(guard.snapshot(), old);
+    assert_eq!(guard.finish(), Ok(Counts::default()));
     // Exercise the same reader-only planner as the pre-mount guard on a
     // separate, read-only descriptor. No source or publication can run here.
     let mut preview_device = Media {
