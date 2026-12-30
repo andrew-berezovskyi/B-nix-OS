@@ -101,18 +101,68 @@ impl Banks {
     }
 }
 
-fn recovered(media: &mut Media) -> Snapshot {
-    let state = recover(media, &mut [0; WIDTH]).unwrap();
-    Snapshot {
+// Run real recovery separately from the canonical wire oracle. Even if a
+// single good slot permits reopening, publication requires the complete pair.
+fn recovered(media: &mut impl BlockDevice) -> core::result::Result<Snapshot, &'static str> {
+    let state = recover(media, &mut [0; WIDTH]).map_err(|_| "combined-host-recovery")?;
+    Ok(Snapshot {
         slot: state.slot,
         current: state.checkpoint,
-        previous: state.other.unwrap(),
+        previous: state.other.map_err(|_| "combined-host-peer")?,
+    })
+}
+
+fn verify_owner(
+    media: &mut impl BlockDevice,
+    expected: Snapshot,
+) -> core::result::Result<(), &'static str> {
+    if recovered(media)? != expected {
+        return Err("combined-host-owner");
+    }
+    wire::check_patch_owner(expected)
+}
+
+// Return a different observation of one real file read only. The transport
+// still writes the planner's exact five proposals to a fresh regular file.
+// No alternate reader participates in recovery or ordinary I/O.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Observation {
+    Different(u64, usize),
+    Short(u64),
+    Unavailable(u64),
+}
+
+struct Readback<'a> {
+    source: &'a mut Media,
+    observation: Option<Observation>,
+}
+
+impl BlockDevice for Readback<'_> {
+    type Error = io::Error;
+
+    fn geometry(&self) -> Geometry {
+        self.source.geometry()
+    }
+
+    fn read_blocks(&mut self, range: Range<u64>, out: &mut [u8]) -> io::Result<usize> {
+        let lba = range.start;
+        let transferred = self.source.read_blocks(range, out)?;
+        match self.observation {
+            Some(Observation::Different(block, offset)) if lba == block => out[offset] ^= 1,
+            Some(Observation::Short(block)) if lba == block => return Ok(transferred - 1),
+            Some(Observation::Unavailable(block)) if lba == block => {
+                return Err(io::Error::other("combined-host-no-readback"));
+            }
+            _ => {}
+        }
+        Ok(transferred)
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BarrierBackend {
     Normal,
+    Readback(Observation),
     WithholdReply(FlushKind),
     Refuse(FlushKind),
 }
@@ -121,6 +171,7 @@ impl BarrierBackend {
     fn unconfirmed(self) -> Option<FlushKind> {
         match self {
             Self::Normal => None,
+            Self::Readback(_) => Some(FlushKind::Root),
             Self::WithholdReply(kind) | Self::Refuse(kind) => Some(kind),
         }
     }
@@ -148,6 +199,8 @@ struct Fixture<'a> {
     loans: usize,
     guard: Guard<2048>,
     backend: BarrierBackend,
+    transport_writes: usize,
+    transport_barriers: usize,
 }
 
 impl BlockDevice for Fixture<'_> {
@@ -229,11 +282,14 @@ impl WritableBlockDevice for Fixture<'_> {
         let counts = self.guard.counts();
         let stages = [1105, 1106, 1107, 1108, 1109];
         if lba == 0 {
-            assert_eq!(recovered(&mut self.media), self.guard.snapshot());
-            wire::before_patch_commit(&mut self.media, counts, lba, bytes).map_err(|reason| {
-                self.guard.poison();
-                io::Error::other(reason)
-            })?;
+            // Recheck the unchanged exclusive snapshot and re-read every
+            // staged sector after the *confirmed* first barrier as well.
+            verify_owner(&mut self.media, self.guard.snapshot())
+                .and_then(|()| wire::before_patch_commit(&mut self.media, counts, lba, bytes))
+                .map_err(|reason| {
+                    self.guard.poison();
+                    io::Error::other(reason)
+                })?;
             let point = self.guard.checkpoint_candidate(lba, bytes).unwrap();
             let candidate = Snapshot {
                 slot: 0,
@@ -255,6 +311,7 @@ impl WritableBlockDevice for Fixture<'_> {
         self.media
             .file
             .seek(SeekFrom::Start((FIRST + lba) * WIDTH as u64))?;
+        self.transport_writes += 1;
         self.media.file.write_all(bytes)?;
         self.guard.ack_write(lba).unwrap();
         Ok(bytes.len())
@@ -266,19 +323,33 @@ impl WritableBlockDevice for Fixture<'_> {
             self.guard.poison();
             io::Error::other(reason)
         })?;
+        if expected == FlushKind::Root {
+            let mut reader = Readback {
+                source: &mut self.media,
+                observation: match self.backend {
+                    BarrierBackend::Readback(change) => Some(change),
+                    _ => None,
+                },
+            };
+            wire::before_patch_root(&mut reader, &self.guard).map_err(|reason| {
+                self.guard.poison();
+                io::Error::other(reason)
+            })?;
+        }
         let barrier = self.guard.begin_flush().unwrap();
         assert_eq!(barrier, expected);
         assert_eq!(self.guard.snapshot().current.generation.get(), 8);
+        self.transport_barriers += 1;
         self.backend
             .sync(&self.media.file, barrier)
             .inspect_err(|_| self.guard.poison())?;
         match barrier {
             FlushKind::Root => {
-                assert_eq!(recovered(&mut self.media), self.guard.snapshot());
+                assert_eq!(recovered(&mut self.media), Ok(self.guard.snapshot()));
                 self.guard.ack_root_flush().unwrap();
             }
             FlushKind::Checkpoint => {
-                let observed = recovered(&mut self.media);
+                let observed = recovered(&mut self.media).unwrap();
                 self.guard.ack_final_flush(observed).unwrap();
             }
         }
@@ -486,6 +557,11 @@ fn patch(device: &mut Fixture<'_>) -> Checkpoint {
         let expected = match backend {
             BarrierBackend::Refuse(_) => "combined-host-barrier-refused",
             BarrierBackend::WithholdReply(_) => "combined-host-unacknowledged-flush",
+            BarrierBackend::Readback(Observation::Unavailable(_)) => "combined-read",
+            BarrierBackend::Readback(Observation::Different(102767 | 2000, _)) => {
+                "combined-report-source"
+            }
+            BarrierBackend::Readback(_) => "combined-wire",
             BarrierBackend::Normal => unreachable!(),
         };
         assert_eq!(error.to_string(), expected);
@@ -699,6 +775,84 @@ fn combined_scale_mounted_patch_poison_on_barrier_backend_error() {
     }
 }
 
+#[test]
+fn combined_scale_mounted_patch_requires_readback_before_any_sync() {
+    for change in [
+        Observation::Different(1105, WIDTH - 1),
+        Observation::Different(1106, 0),
+        Observation::Different(1107, 32),
+        Observation::Different(1108, 31),
+        Observation::Different(1109, WIDTH - 1),
+        Observation::Different(102767, WIDTH - 1),
+        Observation::Different(2000, 0),
+        Observation::Different(0, 60),
+        Observation::Different(1, 60),
+        Observation::Short(1109),
+        Observation::Unavailable(1108),
+    ] {
+        exercise_patch(BarrierBackend::Readback(change));
+    }
+}
+
+// Enroll a second, independent read-only control using the two real scan
+// prefixes. None of the rejected command states may reach a sector read.
+fn refuse_unbound_prefix(media: &mut Media, pair: Snapshot, current: &[Extent], peer: &[Extent]) {
+    let make = || Guard::<2048>::new(geometry(), pair, current, peer).unwrap();
+    let mut other = make();
+    let mut exact = make();
+    for block in 1105..=1109 {
+        let alternate = if block == 1109 { 1110 } else { block };
+        other.begin_stage(alternate).unwrap();
+        other.ack_write(alternate).unwrap();
+        exact.begin_stage(block).unwrap();
+        exact.ack_write(block).unwrap();
+    }
+    assert_eq!(other.counts(), exact.counts());
+    let unchanged = media.file.stream_position().unwrap();
+    assert!(wire::before_patch_root(media, &other).is_err());
+    exact.begin_flush().unwrap();
+    assert!(wire::before_patch_root(media, &exact).is_err());
+    other.poison();
+    assert!(wire::before_patch_root(media, &other).is_err());
+    assert_eq!(media.file.stream_position().unwrap(), unchanged);
+
+    assert_eq!(verify_owner(media, pair), Ok(()));
+    // A failed peer still permits recovery of the selected point. It must
+    // not qualify as the original pair, even on the unchanged regular file.
+    for lba in [0, 2] {
+        let mut incomplete = Readback {
+            source: media,
+            observation: Some(Observation::Short(lba)),
+        };
+        assert!(verify_owner(&mut incomplete, pair).is_err());
+    }
+    for alternate in [
+        Snapshot { slot: 0, ..pair },
+        Snapshot {
+            current: pair.previous,
+            previous: pair.current,
+            ..pair
+        },
+        Snapshot {
+            current: Checkpoint {
+                root_checksum: pair.current.root_checksum ^ 1,
+                ..pair.current
+            },
+            ..pair
+        },
+        Snapshot {
+            previous: Checkpoint {
+                root_checksum: pair.previous.root_checksum ^ 1,
+                ..pair.previous
+            },
+            ..pair
+        },
+    ] {
+        assert_eq!(verify_owner(media, alternate), Err("combined-host-owner"));
+        assert!(wire::check_patch_owner(alternate).is_err());
+    }
+}
+
 fn exercise_patch(backend: BarrierBackend) {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -724,13 +878,21 @@ fn exercise_patch(backend: BarrierBackend) {
         first: FIRST,
         geometry: geometry(),
     };
-    let old = recovered(&mut media);
+    let old = recovered(&mut media).unwrap();
     let limits = prospective_limits();
     let mut banks = Banks::new(limits);
     let identity = banks.identity();
     let counts = banks.check(&mut media, old);
     assert_eq!(counts, (1021, 1021));
     wire::inspect(&mut media, 8).unwrap();
+    if backend == BarrierBackend::Normal {
+        refuse_unbound_prefix(
+            &mut media,
+            old,
+            &banks.current[..counts.0],
+            &banks.previous[..counts.1],
+        );
+    }
     let guard = Guard::new(
         geometry(),
         old,
@@ -803,6 +965,8 @@ fn exercise_patch(backend: BarrierBackend) {
         loans: 0,
         guard,
         backend,
+        transport_writes: 0,
+        transport_barriers: 0,
     };
     let checkpoint = patch(&mut disk);
     assert_eq!(disk.loans, 2);
@@ -832,8 +996,19 @@ fn exercise_patch(backend: BarrierBackend) {
                 commits: 1
             }
         );
-        assert_eq!(recovered(&mut disk.media), disk.guard.snapshot());
+        assert_eq!(recovered(&mut disk.media), Ok(disk.guard.snapshot()));
         assert_eq!(checkpoint, next);
+    }
+    if matches!(backend, BarrierBackend::Readback(_)) {
+        assert_eq!((disk.transport_writes, disk.transport_barriers), (5, 0));
+        // No durability inference or second transaction from this owner.
+        // Compare only the current host bytes against the exact staged prefix.
+        drop(disk);
+        sector(&mut image, 0).copy_from_slice(&inactive);
+        full_compare(&path, &image);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(directory).unwrap();
+        return;
     }
     // The failed owner is terminal. Only a fresh read-only descriptor can
     // determine which of the two complete pairs is actually on this file.
@@ -845,7 +1020,7 @@ fn exercise_patch(backend: BarrierBackend) {
         fs::remove_dir(directory).unwrap();
         return;
     }
-    let observed = recovered(&mut open_media(&path, false));
+    let observed = recovered(&mut open_media(&path, false)).unwrap();
     let published = Snapshot {
         slot: old.slot ^ 1,
         current: next,
