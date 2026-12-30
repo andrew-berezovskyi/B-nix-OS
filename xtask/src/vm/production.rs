@@ -87,12 +87,80 @@ pub(crate) fn apic_refusal() -> Result {
                 apic_refusal_verdict(log)?;
                 no_device_registry_claim(log)?;
                 ap_timer_verdict(log, cpus, false)?;
+                boot_route_verdict(log, cpus, false)?;
                 frozen_tables_verdict(log, INIT_STARTED)?;
                 ready_verdict(log, false)
             },
         )?;
     }
     Ok(())
+}
+
+// Q35 starts BSP 0 and assigns dense physical slots. These are parked
+// kernel routes observed after init admission, never extra user owners.
+fn boot_route_verdict(log: &str, cpus: u8, authority: bool) -> Result {
+    if !(1..=8).contains(&cpus) {
+        return Err("invalid ordinary boot CPU count".into());
+    }
+    let mask = if authority { (1u16 << cpus) - 2 } else { 0 };
+    let expected = format!(
+        "BNIX_SCHED_BOOT_ROUTES bsp_slot=0 parked={} parked_mask={mask:#x} eligible=1",
+        mask.count_ones()
+    );
+    let mut reports = log.lines().filter(|line| {
+        line.starts_with("BNIX_INITRAMFS_READY")
+            || line.starts_with("BNIX_PIT ")
+            || line.contains("BNIX_SCHED_BOOT_ROUTES")
+            || *line == INIT_STARTED
+    });
+    if reports.next() != Some(ARCHIVE_READY)
+        || reports
+            .next()
+            .and_then(|line| line.strip_prefix("BNIX_PIT ticks="))
+            .and_then(|ticks| ticks.parse::<u64>().ok())
+            .is_none_or(|ticks| ticks < 2)
+        || reports.next() != Some(expected.as_str())
+        || reports.next() != Some(INIT_STARTED)
+        || reports.next().is_some()
+    {
+        return Err(format!("expected unique scheduler report before init: {expected}").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn boot_routes_distinguish_parked_cpus_from_absent_and_eligible_lanes() {
+    for (n, parked, mask) in [(1, 0, "0x0"), (2, 1, "0x2"), (4, 3, "0xe"), (8, 7, "0xfe")] {
+        let report = format!(
+            "BNIX_SCHED_BOOT_ROUTES bsp_slot=0 parked={parked} parked_mask={mask} eligible=1"
+        );
+        let pit = "BNIX_PIT ticks=2";
+        let log = format!("{ARCHIVE_READY}\r\n{pit}\r\n{report}\r\n{INIT_STARTED}");
+        boot_route_verdict(&log, n, true).unwrap();
+        let fallback = format!(
+            "{ARCHIVE_READY}\n{pit}\nBNIX_SCHED_BOOT_ROUTES bsp_slot=0 parked=0 parked_mask=0x0 eligible=1\n{INIT_STARTED}"
+        );
+        boot_route_verdict(&fallback, n, false).unwrap();
+        if n > 1 {
+            assert!(boot_route_verdict(&fallback, n, true).is_err());
+            assert!(boot_route_verdict(&log, n, false).is_err());
+        }
+        for invalid in [
+            log.replace("bsp_slot=0", "bsp_slot=1"),
+            log.replace("eligible=1", "eligible=2"),
+            log.replace(&format!("parked={parked}"), "parked=8"),
+            log.replace(&format!("parked_mask={mask}"), "parked_mask=0x1"),
+            log.replace(&report, ""),
+            format!("{log}\n{report}"),
+            format!("{log}\nBNIX_SCHED_BOOT_ROUTES_FAILED"),
+            log.replace(pit, "BNIX_PIT ticks=1"),
+            format!("{report}\n{ARCHIVE_READY}\n{pit}\n{INIT_STARTED}"),
+            format!("{ARCHIVE_READY}\n{report}\n{pit}\n{INIT_STARTED}"),
+            format!("{ARCHIVE_READY}\n{pit}\n{INIT_STARTED}\n{report}"),
+        ] {
+            assert!(boot_route_verdict(&invalid, n, true).is_err(), "{invalid}");
+        }
+    }
 }
 
 fn apic_refusal_verdict(log: &str) -> Result {
@@ -222,6 +290,7 @@ pub(crate) fn storage_service() -> Result {
                     super::native_topology_verdict(log, cpus)?;
                     ordinary_protection_verdict(log, cpu)?;
                     ap_timer_verdict(log, cpus, true)?;
+                    boot_route_verdict(log, cpus, true)?;
                     storage_service_verdict(log, case)?;
                     storage_native_verdict(log, case, disk.path())?;
                     if case == StorageCase::ReadOnly {
@@ -2851,6 +2920,7 @@ fn shell_case(
         super::native_topology_verdict(log, cpus)?;
         ordinary_protection_verdict(log, cpu)?;
         ap_timer_verdict(log, cpus, true)?;
+        boot_route_verdict(log, cpus, true)?;
         frozen_tables_verdict(log, INIT_STARTED)?;
         no_device_registry_claim(log)?;
         ready_verdict(log, cpu == "max")
