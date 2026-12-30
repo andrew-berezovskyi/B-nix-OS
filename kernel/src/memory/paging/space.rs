@@ -157,6 +157,19 @@ impl<'kernel> AddressSpace<'kernel> {
         Ok(())
     }
 
+    // The BSP owns &mut AddressSpace. Live native records also require the
+    // scheduler's direct-map exclusion. Keep this per-root claim disjoint from
+    // the mutable tables and frame count throughout the operation.
+    #[cfg(not(feature = "vm-test"))]
+    fn reserve_edit(
+        activity: &RootActivity<RootIdentity, mp::NativeCpuSlot>,
+        identity: RootIdentity,
+    ) -> Result<impl Drop + '_, Error> {
+        activity.begin_edit(identity).ok_or(Error::Control(
+            "changing process mappings requires an inactive root",
+        ))
+    }
+
     /// Native execution has its own preflight and restoration boundary.
     /// Mapping, allocation and retirement remain subject to require_kernel.
     #[cfg(not(feature = "vm-test"))]
@@ -211,7 +224,9 @@ impl<'kernel> AddressSpace<'kernel> {
         permissions: Permissions,
         frames: &mut impl FrameAccess,
     ) -> Result<(), Error> {
-        self.require_inactive()?;
+        Self::require_kernel(self.kernel)?;
+        #[cfg(not(feature = "vm-test"))]
+        let _edit = Self::reserve_edit(&self.activity, self.identity())?;
         let indices = Self::user_indices(page)?;
         let before = self.owned_frames;
         let mut frames = AccountedFrames::new(frames, &mut self.owned_frames);
@@ -234,7 +249,9 @@ impl<'kernel> AddressSpace<'kernel> {
     }
 
     pub(crate) fn protect(&mut self, page: u64, permissions: Permissions) -> Result<(), Error> {
-        self.require_inactive()?;
+        Self::require_kernel(self.kernel)?;
+        #[cfg(not(feature = "vm-test"))]
+        let _edit = Self::reserve_edit(&self.activity, self.identity())?;
         let indices = Self::user_indices(page)?;
         let (table, entry) = self.user_leaf(indices, false)?;
         self.tables
@@ -244,7 +261,9 @@ impl<'kernel> AddressSpace<'kernel> {
     }
 
     pub(crate) fn unmap(&mut self, page: u64, frames: &mut impl FrameAccess) -> Result<(), Error> {
-        self.require_inactive()?;
+        Self::require_kernel(self.kernel)?;
+        #[cfg(not(feature = "vm-test"))]
+        let _edit = Self::reserve_edit(&self.activity, self.identity())?;
         let indices = Self::user_indices(page)?;
         let before = self.owned_frames;
         let mut frames = AccountedFrames::new(frames, &mut self.owned_frames);

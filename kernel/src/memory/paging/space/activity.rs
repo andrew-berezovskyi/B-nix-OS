@@ -15,6 +15,9 @@ enum State<Cpu> {
     Inactive {
         generation: u64,
     },
+    Editing {
+        generation: u64,
+    },
     Pinned {
         cpu: Cpu,
         generation: u64,
@@ -64,6 +67,25 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq> RootActivity<Identity, Cpu> {
 
     pub(crate) fn inactive(&self, identity: Identity) -> bool {
         identity == self.identity && matches!(*self.lock(), State::Inactive { .. })
+    }
+
+    /// Reserve inactivity for the whole mapping change. Dropping the guard
+    /// reopens admission only after the edit or its error path has returned.
+    /// This does not authorize changing a published or remote address space.
+    pub(crate) fn begin_edit(&self, identity: Identity) -> Option<MappingEdit<'_, Identity, Cpu>> {
+        if identity != self.identity {
+            return None;
+        }
+        let mut state = self.lock();
+        let State::Inactive { generation } = *state else {
+            return None;
+        };
+        *state = State::Editing { generation };
+        Some(MappingEdit {
+            _local: PhantomData,
+            activity: self,
+            generation,
+        })
     }
 
     pub(crate) fn binding(
@@ -154,6 +176,32 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq> RootActivity<Identity, Cpu> {
     }
 }
 
+/// Unlike a hardware lease, this lexical edit always ends under the same
+/// masked BSP kernel root. It must cover frame accounting and rollback too.
+#[must_use]
+pub(crate) struct MappingEdit<'a, Identity: Copy + Eq, Cpu: Copy + Eq> {
+    _local: PhantomData<*mut ()>,
+    activity: &'a RootActivity<Identity, Cpu>,
+    generation: u64,
+}
+
+impl<Identity: Copy + Eq, Cpu: Copy + Eq> Drop for MappingEdit<'_, Identity, Cpu> {
+    fn drop(&mut self) {
+        let mut state = self.activity.lock();
+        if *state
+            != (State::Editing {
+                generation: self.generation,
+            })
+        {
+            drop(state);
+            panic!("inactive root edit scope changed");
+        }
+        *state = State::Inactive {
+            generation: self.generation,
+        };
+    }
+}
+
 /// The kernel must complete the existing local CR3 restoration before
 /// finishing this lease. An automatic Drop could release activity too soon.
 #[must_use]
@@ -225,7 +273,67 @@ mod tests {
         impl<T: Send> Local<Transfer> for T {}
         impl<T: Sync> Local<Share> for T {}
         let _ = <RootLease<'static, (u64, u64), usize> as Local<_>>::check;
+        let _ = <MappingEdit<'static, (u64, u64), usize> as Local<_>>::check;
     };
+
+    #[test]
+    fn a_mapping_edit_blocks_entry_and_reclamation_without_holding_the_irq_leaf() {
+        let activity = RootActivity::new(ROOT);
+        assert!(activity.begin_edit(REUSED).is_none());
+        let edit = activity.begin_edit(ROOT).unwrap();
+        assert!(activity.state.try_lock().is_some());
+        assert!(irq_lock::test_interrupts_enabled());
+        assert!(!activity.inactive(ROOT));
+        assert!(activity.begin_edit(ROOT).is_none());
+        assert!(activity.enter(ROOT, CPU, true).is_none());
+        assert!(activity.enter(ROOT, CPU, false).is_none());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(
+                    activity
+                        .enter_dispatch(ROOT, FOREIGN, FOREIGN, true)
+                        .is_none()
+                );
+                assert!(activity.begin_edit(ROOT).is_none());
+                assert!(!activity.retire(ROOT));
+                assert!(irq_lock::test_interrupts_enabled());
+            });
+        });
+        drop(edit);
+        let slice = activity
+            .enter_dispatch(ROOT, FOREIGN, FOREIGN, true)
+            .unwrap();
+        assert_eq!(slice.generation, 1);
+        assert!(activity.begin_edit(ROOT).is_none());
+        let copy = activity.enter(ROOT, FOREIGN, false).unwrap();
+        assert!(activity.begin_edit(ROOT).is_none());
+        copy.finish(ROOT, FOREIGN);
+        assert!(activity.begin_edit(ROOT).is_none());
+        slice.finish(ROOT, FOREIGN);
+        assert!(activity.retire(ROOT));
+        assert!(activity.begin_edit(ROOT).is_none());
+    }
+
+    #[test]
+    fn failed_edits_reopen_only_the_original_inactive_generation() {
+        let activity = RootActivity::new(ROOT);
+        let first = activity.enter_dispatch(ROOT, CPU, CPU, true).unwrap();
+        let epoch = activity.binding(ROOT, CPU).unwrap();
+        first.finish(ROOT, CPU);
+        let attempt = |ok: bool| -> Result<(), ()> {
+            let _edit = activity.begin_edit(ROOT).ok_or(())?;
+            assert!(!activity.retire(ROOT));
+            ok.then_some(()).ok_or(())?;
+            Ok(())
+        };
+        assert_eq!(attempt(false), Err(()));
+        assert!(activity.inactive(ROOT));
+        assert_eq!(attempt(true), Ok(()));
+        let next = activity.enter_dispatch(ROOT, CPU, CPU, true).unwrap();
+        assert_eq!(next.generation, epoch.generation + 1);
+        next.finish(ROOT, CPU);
+        assert!(activity.retire(ROOT));
+    }
 
     #[test]
     fn dispatch_and_retirement_cannot_both_claim_the_inactive_root() {
