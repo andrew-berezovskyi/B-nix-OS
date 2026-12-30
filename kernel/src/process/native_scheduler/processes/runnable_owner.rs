@@ -159,6 +159,18 @@ impl<const N: usize, const C: usize, const Q: usize> RunnableOwner<N, C, Q> {
         })
     }
 
+    pub(super) fn boot_snapshot(
+        &self,
+        init: ThreadId,
+    ) -> Option<crate::process::scheduler::ownership::BootSnapshot> {
+        self.access(|state| {
+            if state.closed {
+                return None;
+            }
+            state.table.boot_snapshot(init, &self.physical)
+        })
+    }
+
     fn check_route(&self, cpu: Cpu, slot: DispatchSlot) -> Result<(), Error> {
         #[cfg(not(test))]
         let slot = slot.index();
@@ -452,6 +464,86 @@ mod tests {
 
     fn id(raw: u64) -> ThreadId {
         ThreadId::new(raw).unwrap()
+    }
+
+    #[test]
+    fn boot_observes_registered_init_and_physical_parked_slots_without_dispatch() {
+        for (bsp, routes, mask) in [
+            (0, [None, Some(1), Some(2), Some(3)], 0xe_u64),
+            (2, [None, Some(0), Some(1), Some(3)], 0xb),
+            (2, [None, Some(0), Some(1), None], 0x3),
+            (2, [None; 4], 0),
+            (0, [None; 4], 0),
+        ] {
+            let owner = RunnableOwner::<2, 4, 2>::from_routes(bsp, routes).unwrap();
+            assert!(owner.boot_snapshot(id(1)).is_none());
+            owner.register_balanced(id(1), 1).unwrap();
+            assert!(owner.boot_snapshot(id(2)).is_none());
+            let routes = owner.boot_snapshot(id(1)).unwrap();
+            assert!(test_interrupts_enabled());
+            assert_eq!(routes.bsp_slot, bsp);
+            assert_eq!(routes.parked_mask, mask);
+            assert_eq!(routes.parked, mask.count_ones() as usize);
+            assert_eq!(routes.eligible, 1);
+            let run = owner.dispatch_bound(0, bsp).unwrap().unwrap();
+            assert_eq!(run.thread(), id(1));
+            assert!(owner.boot_snapshot(id(1)).is_none());
+        }
+        let single = RunnableOwner::<1, 1, 1>::from_routes(0, [None]).unwrap();
+        single.register_balanced(id(1), 1).unwrap();
+        let routes = single.boot_snapshot(id(1)).unwrap();
+        assert_eq!(
+            (
+                routes.bsp_slot,
+                routes.parked,
+                routes.parked_mask,
+                routes.eligible
+            ),
+            (0, 0, 0, 1)
+        );
+    }
+
+    #[test]
+    fn boot_rejects_holes_and_disagreement_between_installed_policy_and_slots() {
+        for (bsp, routes) in [
+            (0, [None, Some(1), None, Some(3)]),
+            (3, [None, Some(0), None, None]),
+            (0, [None, Some(2), Some(1), None]),
+        ] {
+            let owner = RunnableOwner::<1, 4, 1>::from_routes(bsp, routes).unwrap();
+            owner.register_balanced(id(1), 1).unwrap();
+            assert!(owner.boot_snapshot(id(1)).is_none());
+        }
+        let mut owner =
+            RunnableOwner::<1, 4, 1>::from_routes(0, [None, Some(1), None, None]).unwrap();
+        owner.register_balanced(id(1), 1).unwrap();
+        for physical in [
+            [0, u8::MAX, u8::MAX, u8::MAX],
+            [0, 1, 2, u8::MAX],
+            [0, 0, u8::MAX, u8::MAX],
+            [4, 1, u8::MAX, u8::MAX],
+        ] {
+            owner.physical = physical;
+            assert!(owner.boot_snapshot(id(1)).is_none());
+        }
+        owner.physical = [0, 1, u8::MAX, u8::MAX];
+        assert!(owner.boot_snapshot(id(1)).is_some());
+        owner.close_admission();
+        assert!(owner.boot_snapshot(id(1)).is_none());
+    }
+
+    #[test]
+    fn boot_rejects_an_extra_eligible_owner_or_unexpected_initial_record() {
+        let multiple = RunnableOwner::<2, 2, 2>::new().unwrap();
+        multiple.register_balanced(id(1), 1).unwrap();
+        assert!(multiple.boot_snapshot(id(1)).is_none());
+        let owner = RunnableOwner::<2, 2, 2>::from_routes(0, [None, Some(1)]).unwrap();
+        owner.register_balanced(id(1), 3).unwrap();
+        assert!(owner.boot_snapshot(id(1)).is_none());
+        let owner = RunnableOwner::<2, 2, 2>::from_routes(0, [None, Some(1)]).unwrap();
+        owner.register_balanced(id(1), 1).unwrap();
+        owner.register_balanced(id(2), 1).unwrap();
+        assert!(owner.boot_snapshot(id(1)).is_none());
     }
 
     #[test]
