@@ -1,7 +1,14 @@
 //! Ordinary local root pin. The caller verifies CPU, CR3 and IRQ ownership
 //! before entry and may withdraw a lease only after restoring its root.
 
-use core::cell::Cell;
+use core::marker::PhantomData;
+
+#[cfg(not(test))]
+use crate::arch::irq_lock;
+#[cfg(test)]
+#[path = "../../../arch/irq_lock.rs"]
+mod irq_lock;
+use irq_lock::{Guard, IrqLock};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State<Cpu> {
@@ -33,19 +40,30 @@ impl<Identity: Copy, Cpu> ActiveBinding<Identity, Cpu> {
 
 pub(crate) struct RootActivity<Identity, Cpu> {
     identity: Identity,
-    state: Cell<State<Cpu>>,
+    state: IrqLock<State<Cpu>>,
 }
 
 impl<Identity: Copy + Eq, Cpu: Copy + Eq> RootActivity<Identity, Cpu> {
     pub(crate) const fn new(identity: Identity) -> Self {
         Self {
             identity,
-            state: Cell::new(State::Inactive { generation: 0 }),
+            state: IrqLock::new(State::Inactive { generation: 0 }),
+        }
+    }
+
+    // Leaf transitions only. The lease retains a charge, never a lock across
+    // a CR3 switch, checked copy, user slice, IRQ handler or frame reclamation.
+    fn lock(&self) -> Guard<'_, State<Cpu>> {
+        loop {
+            if let Some(guard) = self.state.try_lock() {
+                return guard;
+            }
+            core::hint::spin_loop();
         }
     }
 
     pub(crate) fn inactive(&self, identity: Identity) -> bool {
-        identity == self.identity && matches!(self.state.get(), State::Inactive { .. })
+        identity == self.identity && matches!(*self.lock(), State::Inactive { .. })
     }
 
     pub(crate) fn binding(
@@ -57,7 +75,7 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq> RootActivity<Identity, Cpu> {
             cpu: owner,
             generation,
             depth,
-        } = self.state.get()
+        } = *self.lock()
         else {
             return None;
         };
@@ -99,7 +117,8 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq> RootActivity<Identity, Cpu> {
         }
         // Only a new root selection can create an outer pin. A nested checked
         // copy must stay on the exact root and CPU and retain its generation.
-        let (generation, depth) = match self.state.get() {
+        let mut state = self.lock();
+        let (generation, depth) = match *state {
             State::Inactive { generation } if switched => (generation.checked_add(1)?, 1),
             State::Pinned {
                 cpu: owner,
@@ -108,12 +127,13 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq> RootActivity<Identity, Cpu> {
             } if !switched && owner == cpu => (generation, depth.checked_add(1)?),
             _ => return None,
         };
-        self.state.set(State::Pinned {
+        *state = State::Pinned {
             cpu,
             generation,
             depth,
-        });
+        };
         Some(RootLease {
+            _local: PhantomData,
             activity: self,
             identity,
             cpu,
@@ -125,10 +145,11 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq> RootActivity<Identity, Cpu> {
     /// Close this lifetime before returning the inactive root's frames. A
     /// retired owner cannot accept another pin even if its frame is reused.
     pub(crate) fn retire(&self, identity: Identity) -> bool {
-        if !self.inactive(identity) {
+        let mut state = self.lock();
+        if identity != self.identity || !matches!(*state, State::Inactive { .. }) {
             return false;
         }
-        self.state.set(State::Retired);
+        *state = State::Retired;
         true
     }
 }
@@ -137,6 +158,8 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq> RootActivity<Identity, Cpu> {
 /// finishing this lease. An automatic Drop could release activity too soon.
 #[must_use]
 pub(crate) struct RootLease<'a, Identity, Cpu> {
+    // Only the original CPU may restore hardware and discharge this scope.
+    _local: PhantomData<*mut ()>,
     activity: &'a RootActivity<Identity, Cpu>,
     identity: Identity,
     cpu: Cpu,
@@ -150,20 +173,21 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq> RootLease<'_, Identity, Cpu> {
             identity == self.identity && identity == self.activity.identity && cpu == self.cpu,
             "root activation lost its exact identity or CPU"
         );
-        assert!(
-            self.activity.state.get()
-                == State::Pinned {
-                    cpu,
-                    generation: self.generation,
-                    depth: self.depth,
-                },
-            "root activation scope changed"
-        );
         let depth = self
             .depth
             .checked_sub(1)
             .expect("root activation depth underflow");
-        self.activity.state.set(if depth == 0 {
+        let expected = State::Pinned {
+            cpu,
+            generation: self.generation,
+            depth: self.depth,
+        };
+        let mut state = self.activity.lock();
+        if *state != expected {
+            drop(state);
+            panic!("root activation scope changed");
+        }
+        *state = if depth == 0 {
             State::Inactive {
                 generation: self.generation,
             }
@@ -173,7 +197,7 @@ impl<Identity: Copy + Eq, Cpu: Copy + Eq> RootLease<'_, Identity, Cpu> {
                 generation: self.generation,
                 depth,
             }
-        });
+        };
     }
 }
 
@@ -189,6 +213,84 @@ mod tests {
     const REUSED: (u64, u64) = (0x4000, 2);
     const CPU: usize = 0;
     const FOREIGN: usize = 1;
+
+    // Making the bookkeeping shareable must not make CR3 restoration portable.
+    const _: fn() = || {
+        trait Local<W> {
+            fn check() {}
+        }
+        struct Transfer;
+        struct Share;
+        impl<T> Local<()> for T {}
+        impl<T: Send> Local<Transfer> for T {}
+        impl<T: Sync> Local<Share> for T {}
+        let _ = <RootLease<'static, (u64, u64), usize> as Local<_>>::check;
+    };
+
+    #[test]
+    fn dispatch_and_retirement_cannot_both_claim_the_inactive_root() {
+        use std::sync::Barrier;
+        for _ in 0..32 {
+            let activity = RootActivity::new(ROOT);
+            let start = Barrier::new(2);
+            let decided = Barrier::new(2);
+            let retired = std::thread::scope(|scope| {
+                let peer = scope.spawn(|| {
+                    start.wait();
+                    let slice = activity.enter_dispatch(ROOT, FOREIGN, FOREIGN, true);
+                    // Hold any successful lease until retirement has decided.
+                    decided.wait();
+                    assert!(irq_lock::test_interrupts_enabled());
+                    if let Some(lease) = slice {
+                        assert!(activity.pinned(ROOT, FOREIGN));
+                        lease.finish(ROOT, FOREIGN);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                start.wait();
+                let retired = activity.retire(ROOT);
+                decided.wait();
+                assert_ne!(peer.join().unwrap(), retired);
+                retired
+            });
+            assert!(irq_lock::test_interrupts_enabled());
+            assert_eq!(activity.retire(ROOT), !retired);
+            assert!(activity.enter(ROOT, CPU, true).is_none());
+        }
+    }
+
+    #[test]
+    fn owner_keeps_irq_policy_without_holding_the_leaf_during_access() {
+        // The independent host fixture simulates entering with IF clear.
+        let masked = IrqLock::new(());
+        let prior = masked.try_lock().unwrap();
+        let activity = RootActivity::new(ROOT);
+        let outer = activity.enter_dispatch(ROOT, CPU, CPU, true).unwrap();
+        assert!(!irq_lock::test_interrupts_enabled());
+        assert!(activity.state.try_lock().is_some());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(activity.pinned(ROOT, CPU));
+                assert!(
+                    activity
+                        .enter_dispatch(ROOT, FOREIGN, FOREIGN, true)
+                        .is_none()
+                );
+                assert!(activity.enter(ROOT, FOREIGN, false).is_none());
+                assert!(!activity.retire(ROOT));
+                assert!(irq_lock::test_interrupts_enabled());
+            });
+        });
+        let inner = activity.enter(ROOT, CPU, false).unwrap();
+        inner.finish(ROOT, CPU);
+        outer.finish(ROOT, CPU);
+        assert!(activity.retire(ROOT));
+        assert!(!irq_lock::test_interrupts_enabled());
+        drop(prior);
+        assert!(irq_lock::test_interrupts_enabled());
+    }
 
     #[test]
     fn outer_activation_allows_only_matching_nested_scopes() {
@@ -220,14 +322,14 @@ mod tests {
     #[test]
     fn depth_overflow_and_wrong_release_leave_activity_unchanged() {
         let activity = RootActivity::new(ROOT);
-        activity.state.set(State::Pinned {
+        *activity.lock() = State::Pinned {
             cpu: CPU,
             generation: 1,
             depth: usize::MAX,
-        });
+        };
         assert!(activity.enter(ROOT, CPU, false).is_none());
         assert!(matches!(
-            activity.state.get(),
+            *activity.lock(),
             State::Pinned {
                 depth: usize::MAX,
                 ..
@@ -239,23 +341,18 @@ mod tests {
         let nested = activity.enter(ROOT, CPU, false).unwrap();
         let wrong_order = catch_unwind(AssertUnwindSafe(|| outer.finish(ROOT, CPU)));
         assert!(wrong_order.is_err());
-        assert!(matches!(
-            activity.state.get(),
-            State::Pinned { depth: 2, .. }
-        ));
+        assert!(matches!(*activity.lock(), State::Pinned { depth: 2, .. }));
         nested.finish(ROOT, CPU);
-        assert!(matches!(
-            activity.state.get(),
-            State::Pinned { depth: 1, .. }
-        ));
+        assert!(matches!(*activity.lock(), State::Pinned { depth: 1, .. }));
 
         let activity = RootActivity::new(ROOT);
-        activity.state.set(State::Pinned {
+        *activity.lock() = State::Pinned {
             cpu: CPU,
             generation: 1,
             depth: 0,
-        });
+        };
         let invalid = RootLease {
+            _local: PhantomData,
             activity: &activity,
             identity: ROOT,
             cpu: CPU,
@@ -264,10 +361,7 @@ mod tests {
         };
         let underflow = catch_unwind(AssertUnwindSafe(|| invalid.finish(ROOT, CPU)));
         assert!(underflow.is_err());
-        assert!(matches!(
-            activity.state.get(),
-            State::Pinned { depth: 0, .. }
-        ));
+        assert!(matches!(*activity.lock(), State::Pinned { depth: 0, .. }));
     }
 
     #[test]
@@ -277,6 +371,7 @@ mod tests {
         let current = activity.enter(ROOT, CPU, true).unwrap();
         for (identity, cpu, generation) in [(REUSED, CPU, 2), (ROOT, FOREIGN, 2), (ROOT, CPU, 1)] {
             let invalid = RootLease {
+                _local: PhantomData,
                 activity: &activity,
                 identity: ROOT,
                 cpu: CPU,
@@ -286,7 +381,7 @@ mod tests {
             let result = catch_unwind(AssertUnwindSafe(|| invalid.finish(identity, cpu)));
             assert!(result.is_err());
             assert!(matches!(
-                activity.state.get(),
+                *activity.lock(),
                 State::Pinned {
                     cpu: CPU,
                     generation: 2,
@@ -301,9 +396,9 @@ mod tests {
     #[test]
     fn exhausted_generation_and_retirement_are_terminal_without_revival() {
         let activity = RootActivity::new(ROOT);
-        activity.state.set(State::Inactive {
+        *activity.lock() = State::Inactive {
             generation: u64::MAX - 1,
-        });
+        };
         let last = activity.enter(ROOT, CPU, true).unwrap();
         assert_eq!(last.generation, u64::MAX);
         assert!(!activity.retire(ROOT));
@@ -313,7 +408,7 @@ mod tests {
         last.finish(ROOT, CPU);
         assert!(activity.enter(ROOT, CPU, true).is_none());
         assert!(matches!(
-            activity.state.get(),
+            *activity.lock(),
             State::Inactive {
                 generation: u64::MAX
             }
