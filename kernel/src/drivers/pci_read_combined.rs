@@ -12,6 +12,8 @@ use super::{
 mod wire;
 
 #[cfg(feature = "storage-read-guard")]
+use storage_native::SnapshotReads;
+#[cfg(feature = "storage-read-guard")]
 use wire::report_patch;
 
 #[cfg(feature = "storage-read-guard")]

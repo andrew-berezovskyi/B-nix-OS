@@ -197,6 +197,9 @@ pub(super) fn check(
     // Restore both *actual* ownership prefixes for the existing mount gate.
     // A failed scan aborts admission; the caller still returns both banks.
     scan_pair(device, retained, &mut planner, &mut pages)?;
+    // Inventory follows the previously captured roots. It cannot detect that
+    // either slot changed during those scans. Bind the actual pair again.
+    super::SnapshotReads::new(device).verify_pair(retained)?;
     Ok(Preview {
         stages,
         inode: inode_id,
