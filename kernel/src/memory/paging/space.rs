@@ -143,6 +143,14 @@ impl<'kernel> AddressSpace<'kernel> {
                 "changing process mappings requires the verified BSP, kernel root and disabled interrupts",
             ));
         }
+        // This covers construction, each edit and both reclamation stages
+        // before the first page-table or frame ownership change.
+        #[cfg(not(feature = "vm-test"))]
+        if !paging::local_root_flush_enabled() {
+            return Err(Error::Control(
+                "mapping edits require local CR3 flush policy",
+            ));
+        }
         Ok(())
     }
 
@@ -174,19 +182,66 @@ impl<'kernel> AddressSpace<'kernel> {
     /// Mapping, allocation and retirement remain subject to require_kernel.
     #[cfg(not(feature = "vm-test"))]
     pub(crate) fn require_dispatch_idle(&self, owner: mp::NativeCpuSlot) -> Result<(), Error> {
+        self.require_dispatch_cpu(owner)?;
+        if !self.activity.inactive(self.identity()) {
+            return Err(Error::Control("dispatch requires an inactive process root"));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    fn require_dispatch_cpu(&self, owner: mp::NativeCpuSlot) -> Result<(), Error> {
         if !paging::interrupts_disabled()
             || paging::root() != self.kernel.root
             || !paging::local_root_flush_enabled()
-            || !self.activity.inactive(self.identity())
             || crate::arch::syscall::bsp_entry(crate::arch::syscall::EntryPhase::Idle)
                 .map(|(slot, _)| slot)
                 != Some(owner)
         {
             return Err(Error::Control(
-                "dispatch requires an idle CPU, local CR3 flush policy and inactive process root",
+                "dispatch requires an idle CPU and local CR3 flush policy",
             ));
         }
         Ok(())
+    }
+
+    /// The exact ledger pin has already been issued. Refusal retains it.
+    #[cfg(not(feature = "vm-test"))]
+    pub(crate) fn reserve_dispatch(&self, owner: mp::NativeCpuSlot, run: u64) -> Result<(), Error> {
+        self.require_dispatch_cpu(owner)?;
+        if !self.activity.reserve_dispatch(self.identity(), owner, run) {
+            return Err(Error::Control("root dispatch reservation refused"));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "vm-test"))]
+    pub(crate) fn verify_dispatch_return(
+        &self,
+        owner: mp::NativeCpuSlot,
+        run: u64,
+        failed: bool,
+    ) -> Result<(), Error> {
+        self.require_dispatch_cpu(owner)?;
+        if !self.activity.returned(self.identity(), owner, run, failed) {
+            return Err(Error::Control("missing local root return"));
+        }
+        Ok(())
+    }
+
+    /// Only the original CPU can consume the restored scope. The ledger has
+    /// accepted the withdrawal but the physical map charge is still live.
+    #[cfg(not(feature = "vm-test"))]
+    pub(crate) fn withdraw_dispatch(
+        &self,
+        owner: mp::NativeCpuSlot,
+        run: u64,
+        failed: bool,
+    ) -> bool {
+        self.require_dispatch_cpu(owner).is_ok()
+            && self
+                .activity
+                .withdraw_dispatch(self.identity(), owner, run, failed)
     }
 
     #[cfg(not(feature = "vm-test"))]
@@ -403,7 +458,9 @@ impl<'kernel> AddressSpace<'kernel> {
         owner: mp::NativeCpuSlot,
         operation: impl FnOnce(ActiveRoot) -> T,
     ) -> Result<T, Error> {
-        self.require_dispatch_idle(owner)?;
+        // The exact reservation replaces the inactive snapshot here.
+        // Only enter_dispatch can consume it, and only on a fresh switch.
+        self.require_dispatch_cpu(owner)?;
         // SAFETY: The caller owns the physical dispatch for this slice. The
         // inactive kernel-root preflight above excludes nested task entry.
         unsafe {
@@ -434,6 +491,11 @@ impl<'kernel> AddressSpace<'kernel> {
         let (slot, lease) = {
             // This remains the only ordinary hardware entry authority.
             // Neither a registered secondary nor a supplied slot grants it.
+            // A standalone checked copy has no scheduler preflight. Check
+            // before taking any lease or making its first CR3 selection.
+            if !paging::local_root_flush_enabled() {
+                return Err(Error::Control("activation requires local CR3 flush policy"));
+            }
             let observed = mp::native_bsp_slot()
                 .ok_or(Error::Control("root activation requires the verified BSP"))?;
             let (slot, lease) = match assigned {
