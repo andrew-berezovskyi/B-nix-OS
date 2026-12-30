@@ -7,6 +7,10 @@
 extern crate alloc;
 
 use super::{layout::Demand, wire::report_patch};
+#[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/patch/heap.rs"]
+mod heap;
+#[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/patch.rs"]
+mod patch;
 #[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/planner/owner.rs"]
 mod planner;
 #[path = "../../../../../kernel/src/drivers/pci_read_combined/preflight.rs"]
@@ -74,7 +78,16 @@ impl Banks {
         media: &mut impl BlockDevice,
         pair: Snapshot,
     ) -> core::result::Result<(usize, usize), &'static str> {
-        let mut pages = [[0; WIDTH]; 4];
+        self.scan(media, pair, &mut [[0; WIDTH]; 4])
+            .map(|[active, retained]| (active.extent_count, retained.extent_count))
+    }
+
+    fn scan(
+        &mut self,
+        media: &mut impl BlockDevice,
+        pair: Snapshot,
+        pages: &mut [[u8; WIDTH]; 4],
+    ) -> core::result::Result<[inventory::Summary; 2], &'static str> {
         preflight::scan_pair(
             media,
             pair,
@@ -771,8 +784,14 @@ fn check_projected_pair(
 
 #[test]
 fn combined_scale_mounted_inline_control_publishes_the_same_wire_oracle() {
-    exercise_with(BarrierBackend::Normal, |state, current, previous| {
-        Guard::<2048>::new(geometry(), state, current, previous).unwrap()
+    exercise_with(BarrierBackend::Normal, |verified| {
+        Guard::<2048>::new(
+            geometry(),
+            verified.state,
+            verified.current,
+            verified.previous,
+        )
+        .unwrap()
     });
 }
 
@@ -927,12 +946,12 @@ fn heap_owner(state: Snapshot, current: &[Extent], previous: &[Extent]) -> HeapG
 }
 
 fn exercise_patch(backend: BarrierBackend) {
-    exercise_with(backend, heap_owner);
+    exercise_with(backend, |verified| verified.heap_guard().unwrap());
 }
 
 fn exercise_with<B: AsRef<[u64]> + AsMut<[u64]>>(
     backend: BarrierBackend,
-    enroll: impl FnOnce(Snapshot, &[Extent], &[Extent]) -> GuardCore<B>,
+    enroll: impl FnOnce(&patch::Verified<'_>) -> GuardCore<B>,
 ) {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -962,7 +981,11 @@ fn exercise_with<B: AsRef<[u64]> + AsMut<[u64]>>(
     let limits = prospective_limits();
     let mut banks = Banks::new(limits);
     let identity = banks.identity();
-    let counts = banks.check(&mut media, old).unwrap();
+    let mut sectors = [[0; WIDTH]; 4];
+    let [active, retained] = banks.scan(&mut media, old, &mut sectors).unwrap();
+    let counts = (active.extent_count, retained.extent_count);
+    let scans = [(&sectors[0][..], &active), (&sectors[1][..], &retained)];
+    let capacity = contract::resources(9).lookup;
     assert_eq!(counts, (1021, 1021));
     wire::inspect(&mut media, 8).unwrap();
     if backend == BarrierBackend::Normal {
@@ -973,10 +996,36 @@ fn exercise_with<B: AsRef<[u64]> + AsMut<[u64]>>(
             &banks.current[..counts.0],
             &banks.previous[..counts.1],
         );
+        // Equal inventory counts cannot authorize a different peer or an
+        // owner whose banks fit only the original trees.
+        assert_eq!(
+            patch::validate(
+                media.geometry(),
+                old,
+                [scans[0], (&sectors[0], &retained)],
+                banks.binding(),
+                capacity,
+            )
+            .err(),
+            Some("native-root-format")
+        );
+        let last = banks.previous.pop().unwrap();
+        assert_eq!(
+            patch::validate(media.geometry(), old, scans, banks.binding(), capacity).err(),
+            Some("combined-bank-capacity")
+        );
+        banks.previous.push(last);
+        assert_eq!(banks.identity(), identity);
     }
-    let current = &banks.current[..counts.0];
-    let previous = &banks.previous[..counts.1];
-    let guard = enroll(old, current, previous);
+    // Bind the original pair once. Later prospective scans must not replace
+    // this enrollment or repurpose either prefix before its map is copied.
+    let verified =
+        patch::validate(media.geometry(), old, scans, banks.binding(), capacity).unwrap();
+    let guard = enroll(&verified);
+    verified
+        .check_stages(&guard, &patch::REPORT_STAGES)
+        .unwrap();
+    let enrollment = verified.enrollment;
     assert_eq!(guard.snapshot(), old);
     assert_eq!(guard.finish(), Ok(Counts::default()));
     // Exercise the same reader-only planner as the pre-mount guard on a
@@ -986,18 +1035,15 @@ fn exercise_with<B: AsRef<[u64]> + AsMut<[u64]>>(
         first: FIRST,
         geometry: geometry(),
     };
-    let mut lookup = vec![None; contract::resources(9).lookup];
+    let mut lookup = vec![None; capacity];
     let mut pages = vec![[0; WIDTH]; preflight::SECTORS];
     let mut preview = |lookup: &mut [Option<inode_index::Entry>], pages: &mut [[u8; WIDTH]]| {
-        preflight::check(
+        let mut arrays = enrollment.take(banks.binding()).unwrap();
+        assert_eq!(arrays.identity(), identity);
+        let result = preflight::check(
             &mut preview_device,
             old,
-            file_write::PlannerScratch {
-                nodes: &mut banks.nodes,
-                jobs: &mut banks.jobs,
-                current_claims: &mut banks.current,
-                previous_claims: &mut banks.previous,
-            },
+            arrays.scratch(),
             PathScratch {
                 index: lookup,
                 extents: &mut [EMPTY; 8],
@@ -1005,7 +1051,10 @@ fn exercise_with<B: AsRef<[u64]> + AsMut<[u64]>>(
                 inode: &mut [0; WIDTH],
             },
             pages,
-        )
+        );
+        assert_eq!(arrays.identity(), identity);
+        assert!(enrollment.restore(banks.binding(), arrays));
+        result
     };
     let short = lookup.len() - 1;
     assert_eq!(
@@ -1017,6 +1066,23 @@ fn exercise_with<B: AsRef<[u64]> + AsMut<[u64]>>(
         Some("combined-preview-capacity")
     );
     let view = preview(&mut lookup, &mut pages).unwrap();
+    assert_eq!(
+        patch::mount_budget(banks.binding(), lookup.len()),
+        Ok((1023, 1026))
+    );
+    assert_eq!(view.stages, patch::REPORT_STAGES);
+    let current =
+        contract::TreeView::from_scan(old.current, &sectors[0], &active, &banks.current).unwrap();
+    let peer = contract::TreeView::from_scan(old.previous, &sectors[1], &retained, &banks.previous)
+        .unwrap();
+    contract::check_views(
+        media.geometry(),
+        old.slot,
+        &current,
+        &peer,
+        &contract::resources(9),
+    )
+    .unwrap();
     assert_eq!(view.data_checked, 2);
     assert_eq!(view.stages, [1105, 1106, 1107, 1108, 1109]);
     assert_eq!(
@@ -1038,7 +1104,7 @@ fn exercise_with<B: AsRef<[u64]> + AsMut<[u64]>>(
     let mut disk = Fixture {
         media,
         expected: &mut image,
-        enrollment: planner::Enrollment::bind(limits, banks.binding()).unwrap(),
+        enrollment,
         banks,
         identity,
         loans: 0,

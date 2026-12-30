@@ -318,8 +318,8 @@ impl<D: BlockDevice> BlockDevice for ProjectedTree<'_, D> {
 }
 
 // Use the same complete pair predicate for a proposal overlay or a reader of
-// physically staged sectors. Only return the two validated prefix lengths;
-// any failure leaves both scratch prefixes unspecified.
+// physically staged sectors. Return both summaries with their root pages and
+// claim prefixes still in the supplied scratch. On error neither is usable.
 // A claim bank includes its companion's root. Generation eight paired with
 // root 1109 therefore needs a fresh scan, even though its own bytes are old.
 #[inline(never)]
@@ -328,7 +328,7 @@ pub(super) fn scan_pair(
     pair: Snapshot,
     banks: &mut PlannerScratch<'_>,
     pages: &mut [&mut [u8; WIDTH]; 4],
-) -> Result<(usize, usize), &'static str> {
+) -> Result<[inventory::Summary; 2], &'static str> {
     let limits = contract::resources(9);
     let [root, peer_root, leaf, inode] = pages;
     let mut scan = |point, other, claims: &mut [Extent], page: &mut [u8]| {
@@ -360,7 +360,7 @@ pub(super) fn scan_pair(
     let peer =
         contract::TreeView::from_scan(pair.previous, *peer_root, &retained, banks.previous_claims)?;
     contract::check_views(device.geometry(), pair.slot, &selected, &peer, &limits)?;
-    Ok((active.extent_count, retained.extent_count))
+    Ok([active, retained])
 }
 
 #[cfg(test)]
