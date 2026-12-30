@@ -660,6 +660,27 @@ pub(super) fn parked_control_root(slot: usize, lapic: u32) -> Option<u64> {
         .then_some(root)
 }
 
+/// Check the parked AP's actual native resources even in its supervisor
+/// interrupt handler. All observations are local registers, immutable AP
+/// descriptors or acquire loads. This path cannot lock, wait or publish a task.
+#[cfg(not(feature = "vm-test"))]
+pub(super) fn idle_timer_entry(slot: usize, lapic: u32, root: u64) -> bool {
+    if !paging::interrupts_disabled() || paging::root() != root {
+        return false;
+    }
+    let Some((rsp0, bytes)) = registered_ap_rsp0(slot, lapic) else {
+        return false;
+    };
+    let Some(policy) = boot_policy(slot, lapic) else {
+        return false;
+    };
+    // The scratch check independently verifies the registered supervisor
+    // CR3 and IDTR, local syscall controls and absence of a native context.
+    super::syscall::parked_ap_entry_valid(slot, lapic, rsp0, bytes)
+        && super::user::idle_extended_state(policy.fsgsbase)
+        && paging::user_policy_confirmed(policy.protections)
+}
+
 /// Validate the registered same-CPL AP main stack and the immutable local
 /// timer IDT. The separate TSS RSP0 remains validated by the entry owner.
 #[cfg(not(feature = "vm-test"))]
@@ -883,8 +904,10 @@ pub(crate) fn scheduler_routes() -> Option<KernelRoutes<MAX_CPUS>> {
                     && CONTROL[slot].idle_joined(slot, IDLE_WAKE)
                     && local_apic_timer::counts(slot, Pulse::Wake) == (1, 1)
                     && local_apic_timer::counts(slot, Pulse::Repeat) == (1, 1)
+                    && local_apic_timer::retired(slot, Pulse::Repeat)
             } else {
                 CONTROL[slot].acknowledged(slot, PARKED_HANDOFF)
+                    && local_apic_timer::retired(slot, Pulse::Rearm)
                     && local_apic_timer::counts(slot, Pulse::Wake) == (0, 0)
                     && local_apic_timer::counts(slot, Pulse::Repeat) == (0, 0)
             }
