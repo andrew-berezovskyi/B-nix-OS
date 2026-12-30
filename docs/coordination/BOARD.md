@@ -1,5 +1,11 @@
 # Task board
 
+## December 30
+
+[Candidate and gates](../checkpoints/2026-12-30.md). Kernel owns BSP return witnesses, service isolation and AP withdrawal. Platform owns inventory projection and staged readback. QA owns independent traces and negative controls. Lead serializes VM runs and publishes exact validated commits. Preserve the archived December 29 handoff outside the stack.
+
+## Previous work
+
 [Return ownership and remount capacity](../checkpoints/2026-12-29.md#return-ownership-and-remount-capacity). Lead owns root edits and integration. Kernel owns the ELF edit boundary against execution loans. Platform owns nested shrink and rename. QA owns file-write admission and independent incident analysis. Serialize guest timing runs.
 
 [Slot retirement and split root](../checkpoints/2026-12-29.md#slot-retirement-and-split-root). Lead owns service identity lookup and serial guest verification. Kernel owns the close-to-inspection gap. Platform checks retained directory generations. QA binds each export to its own manifest and reviews slot reuse. Leave ordinary AP entry and combined write admission disabled.

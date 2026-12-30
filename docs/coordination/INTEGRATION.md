@@ -1,5 +1,9 @@
 # Integration record
 
+## December 30
+
+[Validation stack](../checkpoints/2026-12-30.md) combines the Writer API with its tests, bound scheduler returns, projected remount checks and retained-cut diagnostics. Check exact integrated evidence before advancing the integration ref. No main approval or milestone acceptance.
+
 ## December 29
 
 Advanced to 15be212. See [closed dispatch and terminal evidence](../checkpoints/2026-12-29.md#closed-dispatch-and-terminal-evidence) for the later return candidate and open storage incident.

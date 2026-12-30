@@ -1,5 +1,11 @@
 # Kernel session handoff
 
+## December 30 validation
+
+Read [the active M4 record](checkpoints/2026-12-30.md) before the older instructions below. Compare `codex/m4-dec30-verified-stack` with `codex/m4-dec20-integration` and check exact CI before promotion. Use a fresh Linux run directory for UNIX sockets. Keep the separate December 29 handoff and failure evidence.
+
+## Historical instructions
+
 ## Current baseline
 
 Read [closed dispatch and terminal evidence](checkpoints/2026-12-29.md#closed-dispatch-and-terminal-evidence) first. Compare origin with 15be212. Check the closed-returns candidate and outstanding storage failure before merging any work.

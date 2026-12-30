@@ -1,5 +1,9 @@
 # M4 resumption and native integration
 
+## December 30 gate
+
+Use the [current gate list and evidence](checkpoints/2026-12-30.md#critical-path-and-remaining-gates). A late successful final barrier may leave a durable new generation while the old owner must still retire with recovery required. Distinguish this from the [failed replacement cut](checkpoints/2026-12-30.md#replacement-incident), where checkpoint publication never began.
+
 Review the [streaming barrier incident](checkpoints/2026-12-29.md#streaming-barrier-incident) before additional timing tests. Preserve the distinction between a late ring publication, a guest acknowledgment and durable media. Do not admit writable larger layouts until every operation fits the reopened inventory, including fragmented runs and formerly mirrored roots.
 
 See [slot retirement and split root](checkpoints/2026-12-29.md#slot-retirement-and-split-root). The next concurrency boundary is a grant issued before inbox reservation. Closing the queue and observing an empty inbox cannot alone authorize a whole-table inspection. Require inactive grants before scanning, then validate every root and service row before revocation. A separate task loan must never coexist with an exclusive reference to its enclosing table.

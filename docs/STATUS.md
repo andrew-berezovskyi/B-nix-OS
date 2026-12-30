@@ -1,5 +1,9 @@
 # B-nix OS 2.0 status
 
+M4 IN PROGRESS. The [December 30 validation stack](checkpoints/2026-12-30.md) starts from verified integration eb5b075. Ordinary processes still execute on the BSP. The larger writable volume, full SMP and recovery gates remain open. Earlier integration references below are historical.
+
+## Previous status
+
 M4 IN PROGRESS. Integration reached 15be212. [Later candidates and the streaming failure](checkpoints/2026-12-29.md#closed-dispatch-and-terminal-evidence) have separate evidence. Ordinary user execution remains BSP-only. Main stays at fda17bd pending owner review.
 
 ## Prior updates
