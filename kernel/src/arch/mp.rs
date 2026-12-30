@@ -734,7 +734,7 @@ pub(super) fn timer_control_owned(slot: usize, lapic: u32, generation: u64) -> b
                 directed_destination(NATIVE_BSP.load(Ordering::Acquire), slot)
                     && CONTROL[slot].owns_idle(slot, generation)
                     && PROBE_FLUSH.sealed_peer(slot, paging::root()) == Some(lapic)
-                    && ALIASES.acknowledged(slot, lapic, paging::root()) == Some(2)
+                    && ALIASES.applied_count(slot, lapic, paging::root()) == Some(2)
             }
             _ => false,
         }
@@ -957,7 +957,7 @@ fn deliver_aliases(
             || paging::root() != root
             || !paging::local_root_flush_enabled()
             || !local_apic_timer::retired(slot, pulse)
-            || ALIASES.acknowledged(slot, lapic, root) != Some(evidence.applied + 1)
+            || ALIASES.applied_count(slot, lapic, root) != Some(evidence.applied + 1)
         {
             queue.expire_idle(slot, generation);
             return Err("heap alias invalidation unconfirmed; no restart");
