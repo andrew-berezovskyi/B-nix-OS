@@ -2,6 +2,7 @@
 
 import errno
 import json
+import select
 import shutil
 import socket
 import struct
@@ -232,6 +233,37 @@ class DurabilityTest(unittest.TestCase):
                     self.assertEqual(exchange(channel, 0, 0, len(ORIGINAL)), published)
                     self.assertIsNone(exchange(channel, 2))
             self.assertEqual((reopened / "durable.raw").read_bytes(), published)
+            self.assertEqual(original.read_bytes(), ORIGINAL)
+
+    def test_late_success_requires_final_sync_and_complete_timeout_before_reply(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            original = root / "fresh.raw"
+            original.write_bytes(ORIGINAL)
+            serial = root / "serial.log"
+            serial.touch()
+            with self.fixture(root, "late", original, "--timing", "--delay-final-success", str(serial)) as (folder, path):
+                with connect(path) as channel:
+                    for _ in range(5):
+                        self.assertEqual(exchange(channel, 1, 2 * SECTOR, SECTOR, ROOT), 0)
+                    self.assertEqual(exchange(channel, 3), 0)
+                    self.assertEqual(exchange(channel, 1, 0, SECTOR, CHECKPOINT), 0)
+                    channel.sendall(struct.pack(">IHHQQI", 0x25609513, 0, 3, 77, 0, 0))
+                    with serial.open("ab", buffering=0) as log:
+                        log.write(TIMEOUT_MARKER)
+                        deadline = time.monotonic() + 2
+                        while "flush_hold_start" not in (folder / "timing.jsonl").read_text():
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(0.01)
+                        published = CHECKPOINT + bytes(SECTOR) + ROOT + bytes(SECTOR)
+                        self.assertEqual((folder / "durable.raw").read_bytes(), published)
+                        self.assertFalse(select.select([channel], [], [], 0)[0])
+                        log.write(b"\n")
+                    self.assertEqual(struct.unpack(">IIQ", receive(channel, 16)), (0x67446698, 0, 77))
+                    self.assertEqual(exchange(channel, 1, SECTOR, SECTOR, ROOT), errno.EIO)
+                    self.assertEqual(exchange(channel, 3), errno.EIO)
+                    self.assertIsNone(exchange(channel, 2))
+            self.assertEqual((folder / "durable.raw").read_bytes(), published)
             self.assertEqual(original.read_bytes(), ORIGINAL)
 
     def test_second_write_error_preserves_staged_and_durable_boundaries(self):
@@ -477,6 +509,14 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
         delayed = raw.replace(flush, b"\n".join([clock, TIMEOUT_MARKER, sample])).replace(
             b"error=Request(Io)", b"error=Timeout")
         check_failure(delayed, expect_timeout=True)
+        late = final.replace(flush, b"\n".join([clock, TIMEOUT_MARKER, sample])).replace(
+            b"error=Request(Io)", b"error=Timeout")
+        check_failure(late, expect_late_final_success=True)
+        for invalid in (delayed, final, late.replace(b"retired=1", b"retired=0"),
+                        late.replace(b"live_descriptors=0", b"live_descriptors=1"),
+                        late + b"BNIX_BOOT_OK\n"):
+            with self.assertRaises(ValueError):
+                check_failure(invalid, expect_late_final_success=True)
         check_failure(delayed.replace(b" used=Some(65535)", b" used=Some(0)"), expect_timeout=True)
         for invalid, mode in [(raw, True), (delayed, False),
                               (delayed.replace(sample, b""), True),
@@ -547,6 +587,33 @@ class OrdinaryReleaseVerdictTest(unittest.TestCase):
                          "virtio_blk_req_complete vdev 0 req 0 status 1", flush, reply, flush, reply,
                          "nbd_send_request Sending request: { .type = 2 (disconnect) }"])
         check_final_flush_requests(trace, timing, qemu, 850)
+        late_trace = [{key: value for key, value in dict(e, event="reply").items()
+                       if key not in ("errno", "first_final_flush")}
+                      if e["event"] == "error_reply" and e["ordinal"] == 8 else e for e in trace]
+        late_timing = [{**e, "event": e["event"].removeprefix("error_")}
+                       if e["ordinal"] == 8 and e["event"].startswith("error_reply") else e
+                       for e in timing]
+        for event in late_timing:
+            if event["ordinal"] == 8 and event["event"].startswith("reply"):
+                event.pop("errno")
+        late_timing += [
+            dict(event="flush_hold_start", ordinal=8, operation="flush", handle="1", mono_ns=816),
+            dict(event="flush_timeout_observed", ordinal=8, operation="flush", handle="1",
+                 mono_ns=819, marker=TIMEOUT_MARKER.decode("ascii")),
+        ]
+        success = qemu.replace(" .error = 5 (EIO)", " .error = 0 (Success)", 1).replace("status 1", "status 0")
+        check_final_flush_requests(late_trace, late_timing, success, 850, TIMEOUT_MARKER)
+        for change in ({"ordinal": 6}, {"handle": "2"}, {"marker": "partial"},
+                       {"mono_ns": 814}, {"mono_ns": 821}):
+            with self.assertRaises(ValueError):
+                check_final_flush_requests(late_trace, late_timing[:-1] + [{**late_timing[-1], **change}],
+                                           success, 850, TIMEOUT_MARKER)
+        for bad in (qemu, success.replace(" .error = 0 (Success)", " .error = 5 (EIO)", 1),
+                    success.replace("virtio_blk_req_complete", "virtio_queue_notify x\nvirtio_blk_req_complete")):
+            with self.assertRaises(ValueError):
+                check_final_flush_requests(late_trace, late_timing, bad, 850, TIMEOUT_MARKER)
+        with self.assertRaises(ValueError):
+            check_final_flush_requests(late_trace, late_timing, success, 850)
         for bad in (qemu.replace(writes[5], writes[0]),
                     qemu.replace(flush + "\n" + writes[5], writes[5] + "\n" + flush),
                     qemu.replace(".len = 512", ".len = 256", 1)):

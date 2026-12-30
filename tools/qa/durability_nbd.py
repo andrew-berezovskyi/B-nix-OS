@@ -148,7 +148,7 @@ def dirty_spans(ranges):
 class Export:
     def __init__(self, data, durable, trace, readonly, cut_before, cut_after, timing=None,
                  fail_first_flush=False, timeout_serial=None, fail_second_write=False,
-                 fail_final_flush_after_durable=False):
+                 fail_final_flush_after_durable=False, late_final_serial=None):
         self.staged = data
         # At most MAX_REQUESTS intervals per connection. Only the staged
         # bytes are authoritative when writes overlap or arrive out of order.
@@ -167,12 +167,14 @@ class Export:
         self.failed_write = False
         self.fail_final_flush_after_durable = fail_final_flush_after_durable
         self.failed_final_flush = False
+        self.late_final_serial = late_final_serial
+        self.late_final_sent = False
 
     def record(self, event, **fields):
         print(json.dumps({"event": event, **fields}), file=self.trace, flush=True)
 
     def reject_final_ack(self, channel, handle, ordinal, operation, timing_key):
-        first_failure = not self.failed_final_flush
+        first_failure = not self.failed_final_flush and not self.late_final_sent
         self.failed_final_flush = True
         if timing_key:
             self.record_timing("error_reply_start", errno=errno.EIO, **timing_key)
@@ -228,8 +230,8 @@ class Export:
                 self.record_timing("request", **timing_key)
             else:
                 timing_key = {}
-            if self.fail_final_flush_after_durable:
-                if self.failed_final_flush:
+            if self.fail_final_flush_after_durable or self.late_final_serial is not None:
+                if self.failed_final_flush or self.late_final_sent:
                     self.reject_final_ack(channel, handle, ordinal, operation, timing_key)
                     continue
                 expected = FLUSH if ordinal in (6, 8) else WRITE
@@ -297,6 +299,13 @@ class Export:
                 # successful acknowledgment, and never publish later requests.
                 self.reject_final_ack(channel, handle, ordinal, operation, timing_key)
                 continue
+            if self.late_final_serial is not None and ordinal == 8:
+                # Both epochs are durable. Withhold only the successful reply,
+                # never the guest clock, the reset path or the disk sync.
+                self.record_timing("flush_hold_start", **timing_key)
+                self.timing.flush()
+                marker = await_timeout(self.late_final_serial)
+                self.record_timing("flush_timeout_observed", marker=marker.decode("ascii"), **timing_key)
             if ordinal == self.cut_after:
                 self.record("cut", ordinal=ordinal, operation=operation, boundary="after")
                 if timing_key:
@@ -308,6 +317,8 @@ class Export:
             if timing_key:
                 self.record_timing("reply_end", **timing_key)
             self.record("reply", ordinal=ordinal, operation=operation)
+            if self.late_final_serial is not None and ordinal == 8:
+                self.late_final_sent = True
         raise ValueError("NBD request budget exhausted")
 
 
@@ -340,13 +351,15 @@ def run(args):
          if args.timing else nullcontext()) as timing,
         (open_timeout_serial(args.fail_first_flush_after_timeout)
          if args.fail_first_flush_after_timeout is not None else nullcontext()) as timeout_serial,
+        (open_timeout_serial(args.delay_final_success)
+         if args.delay_final_success is not None else nullcontext()) as late_final_serial,
     ):
         durable.write(staged)
         durable.flush()
         os.fsync(durable.fileno())
         export = Export(staged, durable, trace, args.readonly, args.cut_before, args.cut_after,
                         timing, args.fail_first_flush, timeout_serial, args.fail_second_write,
-                        args.fail_final_flush_after_durable)
+                        args.fail_final_flush_after_durable, late_final_serial)
         listener.bind(os.fspath(socket_path))
         listener.listen(1)
         try:
@@ -373,6 +386,8 @@ def run(args):
                 raise ValueError("session ended before requested staged WRITE error")
             if args.fail_final_flush_after_durable and not export.failed_final_flush:
                 raise ValueError("session ended before requested final durable FLUSH error")
+            if args.delay_final_success and not export.late_final_sent:
+                raise ValueError("session ended before the late final success reply")
         finally:
             socket_path.unlink()
 
@@ -403,12 +418,14 @@ def main():
                      help="reply EIO before applying the second staged WRITE and refuse later mutations")
     cut.add_argument("--fail-final-flush-after-durable", action="store_true",
                      help="sync the final ordered FLUSH then return EIO and refuse later mutations")
+    cut.add_argument("--delay-final-success", type=Path, metavar="FRESH_SERIAL_LOG",
+                     help="sync the final FLUSH, acknowledge only after guest timeout, reject later mutations")
     args = parser.parse_args()
     if args.readonly and (args.cut_before or args.cut_after or args.fail_first_flush
                           or args.fail_first_flush_after_timeout or args.fail_second_write
-                          or args.fail_final_flush_after_durable):
+                          or args.fail_final_flush_after_durable or args.delay_final_success):
         parser.error("fault modes require a writable export")
-    if args.fail_first_flush_after_timeout and not args.timing:
+    if (args.fail_first_flush_after_timeout or args.delay_final_success) and not args.timing:
         parser.error("timeout mode requires monotonic timing evidence")
     try:
         run(args)
