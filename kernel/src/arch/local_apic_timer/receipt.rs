@@ -181,6 +181,39 @@ mod tests {
     }
 
     #[test]
+    fn closing_after_eoi_revokes_every_parked_predecessor() {
+        let phases = [Boot, Rearm, Wake, Repeat];
+        for (index, current) in phases.into_iter().enumerate() {
+            let r = Receipt::new();
+            for prior in &phases[..index] {
+                assert!(r.arm(*prior));
+                assert!(r.record_delivery(*prior));
+                assert!(r.record_eoi(*prior));
+                assert!(r.retire(*prior));
+                assert!(r.retired(*prior));
+            }
+            assert!(r.arm(current));
+            for pulse in phases {
+                assert!(!r.retired(pulse));
+            }
+            assert!(r.record_delivery(current));
+            assert!(r.record_eoi(current));
+            // A complete IRQ and EOI do not prove a masked supervisor return.
+            assert!(!r.record_watchdog());
+            r.close();
+            assert_eq!(r.armed(), None);
+            for (i, pulse) in phases.into_iter().enumerate() {
+                let seen = usize::from(i <= index);
+                assert_eq!(r.counts(pulse), (seen, seen));
+                assert!(!r.retired(pulse));
+                assert!(!r.retire(pulse));
+                assert!(!r.arm(pulse));
+            }
+            assert!(!r.watchdog_acknowledged());
+        }
+    }
+
+    #[test]
     fn watchdog_cannot_claim_a_closed_or_delivered_arm() {
         for outcome in 0..3 {
             let r = Receipt::new();
@@ -198,8 +231,16 @@ mod tests {
                 0 => r.close(),
                 1 => {
                     assert!(r.record_watchdog());
-                    assert!(!r.retire(Repeat));
-                    assert!(!r.retired(Repeat));
+                    // Check before close(): the fallback itself must be terminal.
+                    assert!(r.watchdog_acknowledged());
+                    assert_eq!(r.armed(), None);
+                    for pulse in [Boot, Rearm, Wake, Repeat] {
+                        assert!(!r.retired(pulse));
+                        assert!(!r.record_delivery(pulse));
+                        assert!(!r.record_eoi(pulse));
+                        assert!(!r.retire(pulse));
+                        assert!(!r.arm(pulse));
+                    }
                 }
                 _ => {
                     assert!(r.record_delivery(Repeat));
