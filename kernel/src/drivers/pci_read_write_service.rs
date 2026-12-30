@@ -635,14 +635,7 @@ pub(super) fn mount_and_write<T>(
         initial.0
     };
     let (observed, pair) = validate(&mut volume, profile)?;
-    // A scoped operation makes at most one publication. Its predecessor
-    // must still be the exact root admitted at entry, including its checksum.
-    let retained = if published {
-        pair.slot != initial.1.slot && pair.previous == initial.1.current
-    } else {
-        pair == initial.1
-    };
-    if observed != expected || !retained {
+    if observed != expected || !storage_native::retains_scoped_pair(&initial.1, &pair, published) {
         return Err("post-checkpoint-identity");
     }
     Ok((

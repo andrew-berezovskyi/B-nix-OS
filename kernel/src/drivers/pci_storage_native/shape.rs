@@ -21,6 +21,22 @@ pub(crate) mod planner;
 #[path = "shape/planner/workspace.rs"]
 mod workspace;
 
+/// Both pairs already passed the profile checks. A scoped operation either
+/// leaves the entire pair alone or publishes once into the other slot while
+/// retaining the exact admitted predecessor, including its root checksum.
+#[cfg(any(test, feature = "storage-write-service"))]
+pub(crate) fn retains_scoped_pair(
+    admitted: &bnix_rootfs::publication_guard::Snapshot,
+    observed: &bnix_rootfs::publication_guard::Snapshot,
+    published: bool,
+) -> bool {
+    if published {
+        observed.slot != admitted.slot && observed.previous == admitted.current
+    } else {
+        observed == admitted
+    }
+}
+
 /// A single native snapshot precedes guard installation or verifies a
 /// publication. RootFS still evaluates both copies, but a failed transfer
 /// ends physical submissions for this snapshot, including the peer probe.
@@ -145,6 +161,74 @@ pub(crate) fn filled<T: Clone>(length: usize, value: T) -> Result<Vec<T>, &'stat
         .map_err(|_| "native-inventory-allocation")?;
     buffer.resize(length, value);
     Ok(buffer)
+}
+
+#[cfg(test)]
+mod scoped_pair_tests {
+    use super::retains_scoped_pair;
+    use bnix_rootfs::{Checkpoint, publication_guard::Snapshot};
+    use core::num::NonZeroU64;
+
+    fn record(generation: u64, root_lba: u64) -> Checkpoint {
+        Checkpoint {
+            volume: [3; 16],
+            generation: NonZeroU64::new(generation).unwrap(),
+            root_lba,
+            root_checksum: 0x1234_5678,
+        }
+    }
+
+    #[test]
+    fn scoped_publication_keeps_the_exact_predecessor_on_both_slot_transitions() {
+        for (slot, old, new) in [
+            (1, record(12, 8), record(13, 18)),
+            (0, record(13, 17), record(14, 4)),
+        ] {
+            let admitted = Snapshot {
+                slot,
+                current: old,
+                previous: if slot == 1 {
+                    record(7, 2)
+                } else {
+                    record(12, 8)
+                },
+            };
+            let mut observed = Snapshot {
+                slot: slot ^ 1,
+                current: new,
+                previous: old,
+            };
+            assert!(retains_scoped_pair(&admitted, &observed, true));
+            assert!(!retains_scoped_pair(&admitted, &observed, false));
+            observed.slot = slot;
+            assert!(!retains_scoped_pair(&admitted, &observed, true));
+            observed.slot ^= 1;
+            // Unchanged generation, root LBA and volume, different checksum.
+            observed.previous.root_checksum ^= 1;
+            assert!(!retains_scoped_pair(&admitted, &observed, true));
+        }
+    }
+
+    #[test]
+    fn reopened_range_with_no_mutation_requires_the_entire_admitted_pair() {
+        let admitted = Snapshot {
+            slot: 0,
+            current: record(13, 18),
+            previous: record(12, 8),
+        };
+        // Range replay can begin Published without issuing a single command.
+        assert!(retains_scoped_pair(&admitted, &admitted, false));
+        assert!(!retains_scoped_pair(&admitted, &admitted, true));
+        let mut observed = admitted;
+        observed.previous.root_checksum ^= 1;
+        assert!(!retains_scoped_pair(&admitted, &observed, false));
+        observed = admitted;
+        observed.current.root_checksum ^= 1;
+        assert!(!retains_scoped_pair(&admitted, &observed, false));
+        observed = admitted;
+        observed.slot ^= 1;
+        assert!(!retains_scoped_pair(&admitted, &observed, false));
+    }
 }
 
 #[cfg(test)]
