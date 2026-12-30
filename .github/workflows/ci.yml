@@ -399,6 +399,24 @@ jobs:
             --read-iso target/bnix/storage-reopen-service/bnix.iso \
             --initial-dir target/bnix/storage-native-write \
             --run-dir "$scratch/run" --expect-late-final-success | tee target/bnix/native-volume-late-success.result.txt
+      - name: Verify checkpoint read order and reopen after post-barrier READ failure
+        run: |
+          set -o pipefail
+          scratch=$(mktemp -d)
+          evidence="$PWD/target/bnix/native-precommit-evidence.tar"
+          trap '
+            status=$?
+            archive_status=0
+            (cd "$scratch" && tar -cf "$evidence" .) || archive_status=$?
+            if [ "$status" -eq 0 ]; then status=$archive_status; fi
+            exit "$status"
+          ' EXIT
+          python3 -B tools/qa/native_checkpoint_reads.py target/bnix/storage-native-multi \
+            | tee target/bnix/native-precommit-reads.jsonl
+          python3 -B tools/qa/native_precommit_failure.py \
+            --iso target/bnix/storage-native-multi/commit/bnix.iso \
+            --initial-dir target/bnix/storage-native-multi \
+            --run-dir "$scratch/run" | tee target/bnix/native-precommit.result.txt
       - name: Correlate direct and per-boot writer failures with QEMU publication
         if: failure()
         run: |
@@ -457,6 +475,9 @@ jobs:
             target/bnix/native-volume-final-ack-evidence.tar
             target/bnix/native-volume-late-success.result.txt
             target/bnix/native-volume-late-success-evidence.tar
+            target/bnix/native-precommit-reads.jsonl
+            target/bnix/native-precommit-evidence.tar
+            target/bnix/native-precommit.result.txt
             target/bnix/storage-native-nested-fixed-range/*.log
             target/bnix/storage-native-nested-fixed-range/*.result.txt
             target/bnix/storage-native-nested-fixed-range/commit/bnix.iso
