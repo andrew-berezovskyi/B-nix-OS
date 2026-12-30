@@ -20,3 +20,7 @@ bnix-text-buffer = { path = "../crates/bnix-text-buffer" }
 bnix-text-layout = { path = "../crates/bnix-text-layout" }
 bnix-ui-focus = { path = "../crates/bnix-ui-focus" }
 bnix-ui-theme = { path = "../crates/bnix-ui-theme" }
+
+[dev-dependencies]
+# Only the mounted fixture tests need the owned publication maps.
+bnix-rootfs = { path = "../crates/bnix-rootfs", features = ["alloc"] }
