@@ -8,6 +8,8 @@ Count guest executions separately from whole-image and digest verdicts. For gene
 
 For the [repeat wake regression](checkpoints/2026-12-29.md#repeat-wake-handoff), run `bash tools/qa/host-checks.sh` then `cargo xtask test --suite production` on the exact export. Preserve serial, QEMU log and ISO digest per failure. Distinguish a missed offer, failed preparation, READY expiry and unconfirmed delivery after a send claim. A timeout waiting for a phase is inconclusive about the receiver's timer. Follow with `cargo xtask test --suite apic-refusal` and the scheduler suites. Never substitute isolated AP context tests for normal boots.
 
+## Host timing for native restart writers
+
 With `BNIX_STORAGE_QEMU_TRACE=1`, only the eight single-step native restart writers per CPU request QEMU log timestamps. Analysis reads the same open trace twice and checks its raw SHA-256. An unambiguous status-only window may report host wall-clock microseconds between queue notification, pool submission, logged callback, device completion and used-ring trace. If the exact UART deadline is present, a positive callback-minus-UART sample means the callback was logged later. The pool interval includes scheduling, backend and dispatch time. It cannot measure fsync alone. Host time can jump and cannot be subtracted from the guest TSC. Mixed prefixes, backward selected samples, a busy pool or missing timestamps prevent attribution. Keep the original test verdict regardless of analysis.
 
 ## Checkpoint READ faults around publication
@@ -23,6 +25,27 @@ python3 -B tools/qa/native_precommit_failure.py --postcommit --iso "$d/commit/bn
 ```
 
 The first mode fails the slot-zero read following RootFlush. The second requires the full publication prefix, including the new slot and a second successful fsync and FLUSH reply, before rejecting its first slot-zero read. Both must fail the guest write, refuse stale descriptor access and retire resources before the expected recovery-required panic. Check the QEMU and NBD sequences, refusal of post-stop drains, the complete disk hash and the next guest. Expect generation 12 and the original report before publication, generation 13 and the patched report after publication. A readback failure cannot roll back a durable checkpoint. Keep both directories in the evidence archive.
+
+## Second publication and restart evidence
+
+On Linux in a fresh export run these suites serially with the pinned toolchain.
+
+```sh
+export BNIX_STORAGE_QEMU_TRACE=1
+cargo xtask test --suite storage-second-recovery
+cargo xtask test --suite storage-seventh-recovery
+cargo xtask test --suite storage-native-restarts
+```
+
+The second-step check creates four fresh disposable regular files. For each of qemu64 and max, mount the staged and published images read-only. The first has only sectors 66–69 staged and opens generation 13 with the empty work file and 600-byte report. The second also publishes at sector 65, opening generation 14 with HELLO and the retained report. Verify the root, previous generation, full disk digest before and after each boot, descriptor retirement, device teardown and final boot verdict. Count four boots, not eight PASS lines. Compare [the preserved incident](checkpoints/2026-12-30.md#restart-incident-at-the-second-commit). This is a recovery test on known bytes, not fault injection.
+
+For a failed native restart writer keep its matching `.failed.raw` next to the serial, result and trace. The runner refuses an existing failure image at that prefix. Use a fresh directory rather than deleting evidence. A copy error must leave the original test failure visible. Run the following only for the matching step, phase and CPU with all files available.
+
+```sh
+p=target/bnix/storage-native-restarts/native-restart-2-commit-max
+python3 -B tools/qa/stream_trace.py --fixture native-restart --step 2 --phase commit \
+  --serial "$p.serial.log" --result "$p.result.txt" --trace "$p.qemu.trace.log" --raw "$p.failed.raw"
+```
 
 ## Seventh publication and missing acknowledgments
 
