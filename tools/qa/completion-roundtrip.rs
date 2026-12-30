@@ -509,7 +509,7 @@ fn reducer_pairs_disjoint_live_loans_with_their_own_returns_in_either_order() {
         let owners = Scheduler::new().unwrap();
         let mut registry = Registry::new();
         let inbox = Inbox::<Completion, 2>::new();
-        let mut files = ServiceSlots::<ThreadId, (), 2>::new();
+        let mut files = ServiceSlots::<ThreadId, u64, 2>::new();
         let mut live = [None, None];
         for (index, cpu, pid) in [(1, BSP, 7), (0, PEER, 15)] {
             let id = ThreadId::new(pid).unwrap();
@@ -521,7 +521,7 @@ fn reducer_pairs_disjoint_live_loans_with_their_own_returns_in_either_order() {
                 root,
                 slices: 0,
             });
-            assert!(files.attach(index, id, ()));
+            assert!(files.attach(index, id, pid));
             registry.commit_admission(pending).unwrap();
             owners.register_balanced(id, 1 << cpu).unwrap();
         }
@@ -529,13 +529,21 @@ fn reducer_pairs_disjoint_live_loans_with_their_own_returns_in_either_order() {
         // As in the native entry path, split the immutable identity and
         // mapping observations before touching either mutable continuation.
         let [remote, local] = &mut live;
+        let (remote_row, local_row) = {
+            let mut rows = files.dispatch_rows();
+            let remote_row = rows.next().unwrap();
+            let local_row = rows.next().unwrap();
+            assert!(rows.next().is_none());
+            (remote_row, local_row)
+        };
         let [
-            (first, (bootstrap, local_root)),
-            (second, (peer, peer_root)),
-        ] = [(BSP, local), (PEER, remote)].map(|(cpu, record)| {
+            (first, (bootstrap, local_root, local_files)),
+            (second, (peer, peer_root, peer_files)),
+        ] = [(BSP, local, local_row), (PEER, remote, remote_row)].map(|(cpu, record, files)| {
+            let row = files.witness();
             let run = owners.dispatch_local(cpu).unwrap().unwrap();
             let id = run.thread();
-            let row = files.select(id).unwrap();
+            assert!(row.confirms(row.index(), id));
             let (ticket, receiver) = inbox
                 .reserve_pair(run.slot(), run.queue(), run.generation())
                 .unwrap();
@@ -552,10 +560,13 @@ fn reducer_pairs_disjoint_live_loans_with_their_own_returns_in_either_order() {
             let mapping = &task.record.root;
             (
                 (run, task.pin, &mut task.record.slices, ticket),
-                (expected, mapping),
+                (expected, mapping, files),
             )
         });
-        let mut reduce = [(bootstrap, local_root, 1), (peer, peer_root, 0)];
+        let mut reduce = [
+            (bootstrap, local_root, 1, local_files),
+            (peer, peer_root, 0, peer_files),
+        ];
         if peer_first {
             reduce.swap(0, 1);
         }
@@ -569,7 +580,7 @@ fn reducer_pairs_disjoint_live_loans_with_their_own_returns_in_either_order() {
                 .unwrap();
             ticket.publish(Completion { accepted, receipt }).unwrap();
         }
-        for (receiver, root, index) in reduce {
+        for (receiver, root, index, files) in reduce {
             let Ok((Completion { accepted, receipt }, proof)) = receiver.try_receive() else {
                 panic!("missing local evidence")
             };
@@ -583,6 +594,9 @@ fn reducer_pairs_disjoint_live_loans_with_their_own_returns_in_either_order() {
                 registry.consume_return(receipt, origin, run.generation(), *root),
                 Ok(index)
             );
+            let files = files.for_return(index, run.thread()).unwrap();
+            assert_eq!(*files, run.thread().get());
+            *files += 100;
             owners
                 .finish(run.queue(), &run, Disposition::Retired)
                 .unwrap();
@@ -592,6 +606,10 @@ fn reducer_pairs_disjoint_live_loans_with_their_own_returns_in_either_order() {
         for (row, entry) in live.iter_mut().enumerate() {
             let detached = registry.detach(entry, row, reservation).unwrap();
             assert_eq!(detached.record.slices, 1);
+            assert_eq!(
+                files.get(row, detached.record.id).copied(),
+                Some(detached.record.id.get() + 100)
+            );
             assert!(files.retire(row, detached.record.id));
             registry.commit_retirement(detached.retirement).unwrap();
         }
@@ -624,7 +642,7 @@ fn return_witness_refuses_swapped_keys_stale_routes_and_foreign_service_rows() {
     ] {
         let inbox = Inbox::<u64, 2>::new();
         let (ticket, receiver) = inbox.reserve_pair(physical, queue, stamp).unwrap();
-        let expected = receiver.bind(files.select(key).unwrap(), &key);
+        let expected = receiver.bind(files.select(key).unwrap().witness(), &key);
         let Err(expected) = expected.try_receive() else {
             panic!("empty receiver accepted a return")
         };
@@ -649,5 +667,5 @@ fn bound_receiver_rejects_mispaired_registered_id_before_publication() {
     assert!(files.attach(1, id, ()));
     let inbox = Inbox::<u8, 2>::new();
     let (_ticket, receiver) = inbox.reserve_pair(BSP, BSP, 1).unwrap();
-    let _reducer = receiver.bind(files.select(id).unwrap(), &other);
+    let _reducer = receiver.bind(files.select(id).unwrap().witness(), &other);
 }

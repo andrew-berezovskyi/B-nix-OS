@@ -24,6 +24,30 @@ impl<K: Eq> SelectedOwner<'_, K> {
     }
 }
 
+/// A descriptor loan never enters the execution lease. The BSP must present
+/// the returned physical service index and authenticated PID together before
+/// it can mutate the captured table. A rejected pairing leaves it in place.
+#[cfg(any(not(feature = "vm-test"), test))]
+pub(super) struct SelectedFiles<'row, K, T> {
+    owner: SelectedOwner<'row, K>,
+    files: &'row mut T,
+}
+
+#[cfg(any(not(feature = "vm-test"), test))]
+impl<'row, K: Eq, T> SelectedFiles<'row, K, T> {
+    pub(super) fn witness(&self) -> SelectedOwner<'row, K> {
+        SelectedOwner {
+            index: self.owner.index,
+            id: self.owner.id,
+            _local: core::marker::PhantomData,
+        }
+    }
+
+    pub(super) fn for_return(self, index: usize, id: K) -> Option<&'row mut T> {
+        self.owner.confirms(index, id).then_some(self.files)
+    }
+}
+
 impl<K: Copy + Eq, T, const N: usize> ServiceSlots<K, T, N> {
     pub(super) const fn new() -> Self {
         Self([const { None }; N])
@@ -46,14 +70,26 @@ impl<K: Copy + Eq, T, const N: usize> ServiceSlots<K, T, N> {
     }
 
     #[cfg(any(not(feature = "vm-test"), test))]
-    pub(super) fn select(&self, id: K) -> Option<SelectedOwner<'_, K>> {
-        let index = self.index_of(id)?;
-        let (owner, _) = self.0[index].as_ref()?;
-        Some(SelectedOwner {
-            index,
-            id: owner,
-            _local: core::marker::PhantomData,
+    /// Split the canonical rows in place. Each occupied row yields one
+    /// reducer-only identity and its disjoint descriptor loan. Keeping a loan
+    /// outstanding excludes attach/retire without extracting any payload.
+    pub(super) fn dispatch_rows(&mut self) -> impl Iterator<Item = SelectedFiles<'_, K, T>> {
+        self.0.iter_mut().enumerate().filter_map(|(index, row)| {
+            let (id, files) = row.as_mut()?;
+            Some(SelectedFiles {
+                owner: SelectedOwner {
+                    index,
+                    id,
+                    _local: core::marker::PhantomData,
+                },
+                files,
+            })
         })
+    }
+
+    #[cfg(any(not(feature = "vm-test"), test))]
+    pub(super) fn select(&mut self, id: K) -> Option<SelectedFiles<'_, K, T>> {
+        self.dispatch_rows().find(|row| *row.owner.id == id)
     }
 
     pub(super) fn owns(&self, index: usize, id: K) -> bool {

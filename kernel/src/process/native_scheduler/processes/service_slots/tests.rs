@@ -11,19 +11,22 @@ fn selected_owner_confirms_only_the_registered_row_and_excludes_reuse_until_cons
     assert!(slots.attach(2, 91, Descriptor));
     assert!(slots.attach(0, 34, Descriptor));
     {
-        let selected = slots.select(91).unwrap();
+        let mut rows = slots.dispatch_rows();
+        let peer = rows.next().unwrap().witness();
+        let selected = rows.next().unwrap().witness();
+        assert!(rows.next().is_none());
         assert_eq!(selected.index(), 2);
         assert!(selected.confirms(2, 91));
         assert!(!selected.confirms(0, 91));
         assert!(!selected.confirms(2, 34));
         assert!(!selected.confirms(0, 34));
         assert!(!selected.confirms(usize::MAX, 91));
-        assert!(slots.select(34).unwrap().confirms(0, 34));
+        assert!(peer.confirms(0, 34));
     }
     assert!(slots.retire(2, 91));
     assert!(slots.select(91).is_none());
     assert!(slots.attach(2, 47, Descriptor));
-    let replacement = slots.select(47).unwrap();
+    let replacement = slots.select(47).unwrap().witness();
     assert!(!replacement.confirms(2, 91));
     assert!(replacement.confirms(2, 47));
 }
@@ -126,4 +129,39 @@ fn rejected_retired_and_still_live_descriptors_are_dropped_exactly_once() {
         assert_eq!(remaining.get(), 0);
     }
     assert_eq!((retired.get(), rejected.get(), remaining.get()), (1, 1, 1));
+}
+
+#[test]
+fn disjoint_archive_rows_keep_cursors_and_owners_independent_on_success_and_refusal() {
+    let mut rows = ServiceSlots::<u64, u64, 4>::new();
+    assert!(rows.attach(3, 41, 70));
+    assert!(rows.attach(1, 13, 9));
+    {
+        let mut lanes = rows.dispatch_rows();
+        let first = lanes.next().unwrap();
+        let second = lanes.next().unwrap();
+        assert!(lanes.next().is_none());
+        let local = first.witness();
+        let peer = second.witness();
+        assert!(peer.confirms(3, 41));
+        let other = second.for_return(3, 41).unwrap();
+        *other += 2;
+        assert!(local.confirms(1, 13));
+        assert!(!peer.confirms(1, 13));
+        let cursor = first.for_return(1, 13).unwrap();
+        assert_eq!(*cursor, 9);
+        *cursor += 4;
+        assert_eq!(*other, 72);
+    }
+    assert!(rows.select(91).is_none());
+    assert!(rows.select(41).unwrap().for_return(1, 41).is_none());
+    assert!(rows.select(41).unwrap().for_return(3, 13).is_none());
+    assert_eq!(rows.get(1, 13).copied(), Some(13));
+    assert_eq!(rows.get(3, 41).copied(), Some(72));
+    assert!(rows.retire(3, 41));
+    assert!(rows.attach(3, 47, 0));
+    assert!(rows.select(41).is_none());
+    let replacement = rows.select(47).unwrap();
+    assert!(replacement.witness().confirms(3, 47));
+    assert_eq!(*replacement.for_return(3, 47).unwrap(), 0);
 }
