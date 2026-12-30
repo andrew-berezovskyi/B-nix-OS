@@ -1,4 +1,4 @@
-//! Two supervisor one-shots followed by one directed pair on its exact owner.
+//! Two supervisor one-shots and four directed pulses on the same parked owner.
 //! Each transition sets a distinct bit. A later arm cannot erase an earlier
 //! receipt even when the BSP samples a slot during its successor window.
 
@@ -10,6 +10,8 @@ pub(crate) enum Pulse {
     Rearm,
     Wake,
     Repeat,
+    AliasFirst,
+    AliasSecond,
 }
 
 // Four ordered bits per pulse: arm, IRQ, EOI, masked supervisor retirement.
@@ -21,7 +23,11 @@ const WAKE_ARM: u32 = 1 << 8;
 const WAKE_ARMED: u32 = WAKE_ARM | (WAKE_ARM - 1);
 const IDLE_ARM: u32 = 1 << 12;
 const IDLE_ARMED: u32 = IDLE_ARM | (IDLE_ARM - 1);
-const WATCHDOG_ACK: u32 = 1 << 16;
+const FIRST_ALIAS: u32 = 1 << 16;
+const SECOND_ALIAS: u32 = 1 << 20;
+const FIRST_ALIAS_ARMED: u32 = FIRST_ALIAS | (FIRST_ALIAS - 1);
+const SECOND_ALIAS_ARMED: u32 = SECOND_ALIAS | (SECOND_ALIAS - 1);
+const WATCHDOG_ACK: u32 = 1 << 24;
 const CLOSED: u32 = 1 << 31;
 
 impl Pulse {
@@ -32,6 +38,8 @@ impl Pulse {
             Self::Boot | Self::Rearm => 0xf2,
             Self::Wake => 0xf3,
             Self::Repeat => 0xf5,
+            Self::AliasFirst => 0xf6,
+            Self::AliasSecond => 0xf7,
         }
     }
 
@@ -45,6 +53,8 @@ impl Pulse {
             Self::Rearm => NEXT_ARM,
             Self::Wake => WAKE_ARM,
             Self::Repeat => IDLE_ARM,
+            Self::AliasFirst => FIRST_ALIAS,
+            Self::AliasSecond => SECOND_ALIAS,
         }
     }
 }
@@ -78,6 +88,8 @@ impl Receipt {
             NEXT_ARMED => Some(Pulse::Rearm),
             WAKE_ARMED => Some(Pulse::Wake),
             IDLE_ARMED => Some(Pulse::Repeat),
+            FIRST_ALIAS_ARMED => Some(Pulse::AliasFirst),
+            SECOND_ALIAS_ARMED => Some(Pulse::AliasSecond),
             _ => None,
         }
     }
@@ -117,12 +129,10 @@ impl Receipt {
     /// Compete with the repeat delivery without setting either wake bit.
     pub(crate) fn record_watchdog(&self) -> bool {
         self.0
-            .compare_exchange(
-                IDLE_ARMED,
-                IDLE_ARMED | WATCHDOG_ACK | CLOSED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |armed| {
+                matches!(armed, IDLE_ARMED | FIRST_ALIAS_ARMED | SECOND_ALIAS_ARMED)
+                    .then_some(armed | WATCHDOG_ACK | CLOSED)
+            })
             .is_ok()
     }
 
@@ -141,6 +151,65 @@ mod tests {
         Pulse::{Boot, Rearm, Repeat, Wake},
         Receipt,
     };
+
+    #[test]
+    fn later_invalidations_need_new_frames_eois_and_exact_parked_restoration() {
+        use super::Pulse::{AliasFirst, AliasSecond};
+        let r = Receipt::new();
+        for previous in [Boot, Rearm, Wake, Repeat] {
+            assert!(!r.arm(AliasFirst));
+            assert!(r.arm(previous));
+            assert!(r.record_delivery(previous));
+            assert!(r.record_eoi(previous));
+            assert!(!r.arm(AliasFirst));
+            assert!(r.retire(previous));
+        }
+        assert!(!r.arm(AliasSecond));
+        for pulse in [AliasFirst, AliasSecond] {
+            assert!(r.arm(pulse));
+            assert!(!r.retired(Repeat));
+            assert_eq!(r.armed(), Some(pulse));
+            assert!(!pulse.accepts(Repeat.vector(), true));
+            assert!(!pulse.accepts(pulse.vector(), false));
+            assert!(pulse.accepts(pulse.vector(), true));
+            assert!(!r.record_delivery(Repeat));
+            assert!(r.record_delivery(pulse));
+            assert!(!r.record_watchdog());
+            assert!(!r.record_eoi(Repeat));
+            assert!(r.record_eoi(pulse));
+            assert!(!r.retired(pulse));
+            assert!(r.retire(pulse));
+            assert!(r.retired(pulse));
+            assert!(!r.arm(pulse));
+            assert_eq!(r.counts(pulse), (1, 1));
+        }
+        assert_ne!(AliasFirst.vector(), AliasSecond.vector());
+        assert!(!AliasSecond.accepts(AliasFirst.vector(), true));
+        assert_eq!(r.counts(Repeat), (1, 1));
+    }
+
+    #[test]
+    fn neither_alias_watchdog_can_authorize_success_or_the_next_arm() {
+        use super::Pulse::{AliasFirst, AliasSecond};
+        for last in [AliasFirst, AliasSecond] {
+            let r = Receipt::new();
+            for pulse in [Boot, Rearm, Wake, Repeat, AliasFirst, AliasSecond] {
+                assert!(r.arm(pulse));
+                if pulse == last {
+                    assert!(r.record_watchdog());
+                    assert!(r.watchdog_acknowledged());
+                    assert!(!r.record_delivery(pulse));
+                    assert_eq!(r.counts(pulse), (0, 0));
+                    assert!(!r.retire(pulse));
+                    assert!(!r.arm(AliasSecond));
+                    break;
+                }
+                assert!(r.record_delivery(pulse));
+                assert!(r.record_eoi(pulse));
+                assert!(r.retire(pulse));
+            }
+        }
+    }
 
     #[test]
     fn exact_parked_retirement_is_distinct_from_the_irq_and_eoi() {

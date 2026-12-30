@@ -89,7 +89,7 @@ extern "C" fn bnix_kernel_main(limine_rsp: u64) -> ! {
     // Verify BSP access policy before releasing any ordinary AP timer work.
     let (smep, smap) = arch::paging::enable_user_protections();
     #[cfg(not(feature = "vm-test"))]
-    arch::mp::complete_timer_boot(&multiprocessor)
+    arch::mp::complete_timer_boot(&multiprocessor, &tables)
         .unwrap_or_else(|error| panic!("AP timer control: {error}"));
     arch::serial::line(format_args!(
         "BNIX_USER_PROTECTIONS smep={} smap={}",

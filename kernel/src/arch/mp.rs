@@ -61,6 +61,12 @@ pub(super) const DIRECTED_WAKE: u64 = PARKED_HANDOFF + 1;
 #[cfg(not(feature = "vm-test"))]
 pub(super) const IDLE_WAKE: u64 = DIRECTED_WAKE + 1;
 #[cfg(not(feature = "vm-test"))]
+pub(super) const FIRST_ALIAS: u64 = IDLE_WAKE + 1;
+#[cfg(not(feature = "vm-test"))]
+pub(super) const SECOND_ALIAS: u64 = FIRST_ALIAS + 1;
+#[cfg(not(feature = "vm-test"))]
+static ALIASES: control::AliasBatch = control::AliasBatch::new();
+#[cfg(not(feature = "vm-test"))]
 const TIMER_WAIT: usize = 250_000_000;
 #[cfg(not(feature = "vm-test"))]
 const RESOLVE_AVAILABLE: u32 = 1;
@@ -383,6 +389,10 @@ pub(crate) unsafe fn rendezvous(boot: &Boot, root: u64) -> Result<(), &'static s
                 Gate::interrupt(local_apic_timer::bnix_ap_boot_wake_gate, 0, 0);
             (*timer)[local_apic_timer::REPEAT_VECTOR as usize] =
                 Gate::interrupt(local_apic_timer::bnix_ap_boot_repeat_gate, 0, 0);
+            (*timer)[local_apic_timer::ALIAS_FIRST_VECTOR as usize] =
+                Gate::interrupt(local_apic_timer::bnix_ap_boot_alias_first_gate, 0, 0);
+            (*timer)[local_apic_timer::ALIAS_SECOND_VECTOR as usize] =
+                Gate::interrupt(local_apic_timer::bnix_ap_boot_alias_second_gate, 0, 0);
             (*timer)[local_apic_timer::WATCHDOG_VECTOR as usize] =
                 Gate::interrupt(local_apic_timer::bnix_ap_boot_watchdog_gate, 0, 0);
             (*timer)[super::local_apic_timer::SPURIOUS as usize] =
@@ -714,7 +724,7 @@ pub(super) fn timer_control_owned(slot: usize, lapic: u32, generation: u64) -> b
                 directed_destination(NATIVE_BSP.load(Ordering::Acquire), slot)
                     && CONTROL[slot].wake_owner(slot, generation)
             }
-            IDLE_WAKE => {
+            IDLE_WAKE | FIRST_ALIAS | SECOND_ALIAS => {
                 directed_destination(NATIVE_BSP.load(Ordering::Acquire), slot)
                     && CONTROL[slot].owns_idle(slot, generation)
             }
@@ -749,7 +759,9 @@ pub(super) fn claim_directed_send(slot: usize, pulse: Pulse) -> bool {
         && directed_destination(owner.index(), slot)
         && match pulse {
             Pulse::Wake => CONTROL[slot].begin_send(slot, DIRECTED_WAKE),
-            Pulse::Repeat => CONTROL[slot].begin_idle_send(slot, IDLE_WAKE),
+            Pulse::Repeat | Pulse::AliasFirst | Pulse::AliasSecond => {
+                CONTROL[slot].begin_idle_send(slot, pulse.generation())
+            }
             _ => false,
         }
 }
@@ -763,15 +775,18 @@ pub(super) fn directed_send_observed(slot: usize) -> bool {
 /// the BSP's command state: either the physical IPI or the local deadline
 /// will resume the supervisor at its registered CLI.
 #[cfg(not(feature = "vm-test"))]
-pub(super) fn arm_idle_receiver(slot: usize, lapic: u32) -> bool {
+pub(super) fn arm_idle_receiver(slot: usize, lapic: u32, pulse: Pulse) -> bool {
+    let generation = pulse.generation();
     paging::interrupts_disabled()
-        && timer_control_owned(slot, lapic, IDLE_WAKE)
-        && CONTROL[slot].arm_idle(slot, IDLE_WAKE)
+        && matches!(generation, IDLE_WAKE | FIRST_ALIAS | SECOND_ALIAS)
+        && timer_control_owned(slot, lapic, generation)
+        && (pulse == Pulse::Repeat || ALIASES.pending(slot, lapic, paging::root(), generation))
+        && CONTROL[slot].arm_idle(slot, generation)
 }
 
 #[cfg(not(feature = "vm-test"))]
-pub(super) fn idle_send_authorized(slot: usize) -> bool {
-    CONTROL[slot].idle_command_live(slot, IDLE_WAKE)
+pub(super) fn idle_send_authorized(slot: usize, pulse: Pulse) -> bool {
+    CONTROL[slot].idle_command_live(slot, pulse.generation())
 }
 
 /// Only the verified target reaches this point, after masking every local
@@ -795,7 +810,11 @@ pub(super) fn wait_for_directed_send(slot: usize, lapic: u32) -> bool {
 }
 
 #[cfg(not(feature = "vm-test"))]
-fn wake_after_handoff(boot: &Boot, slot: usize) -> Result<(), &'static str> {
+fn wake_after_handoff(
+    boot: &Boot,
+    slot: usize,
+    tables: &crate::memory::paging::Tables,
+) -> Result<(), &'static str> {
     let queue = &CONTROL[slot];
     if !control::Queue::offer_after_handoff(
         &CONTROL[..boot.cpus().len()],
@@ -825,6 +844,12 @@ fn wake_after_handoff(boot: &Boot, slot: usize) -> Result<(), &'static str> {
     // UART output must not consume the receiver's local deadline. Even a
     // failed successor leaves the exact earlier generation independently true.
     let successor = repeat_after_wake(boot, slot);
+    // Advance only from a fully joined generation six. Both subsequent
+    // masked receive windows are bounded, so postpone all serial output.
+    let aliases = successor
+        .as_ref()
+        .ok()
+        .map(|_| deliver_aliases(boot, slot, tables));
     // Sample before UART latency, but preserve the proven generation 5 prefix.
     // A negative sample cannot exclude a later IRQ on the receiver.
     let watchdog = successor
@@ -845,7 +870,93 @@ fn wake_after_handoff(boot: &Boot, slot: usize) -> Result<(), &'static str> {
     super::serial::line(format_args!(
         "BNIX_AP_REPEAT_WAKE_OK cpus={cpus} aps={aps} generation=6 target_slot={slot} target_lapic={id} deliveries={deliveries} eois={eois} frames=guarded idle=sti-hlt-cli watchdog=masked if=masked joined=1 routes=unchanged user_owners=1"
     ));
+    let proof = aliases.ok_or("missing successor authorization")??;
+    super::serial::line(format_args!(
+        "BNIX_AP_ALIAS_WITHDRAW_OK cpus={cpus} aps={aps} target_slot={slot} target_lapic={id} generations=7,8 commands=2 irq_frames={} eois={} invlpg={} acknowledged={} root=kernel aliases=heap-direct idle=sti-hlt-cli lvt=masked irq=masked user_owners=1",
+        proof.frames, proof.eois, proof.applied, proof.applied
+    ));
     Ok(())
+}
+
+#[cfg(not(feature = "vm-test"))]
+struct AliasProof {
+    frames: usize,
+    eois: usize,
+    applied: usize,
+}
+
+#[cfg(not(feature = "vm-test"))]
+fn deliver_aliases(
+    boot: &Boot,
+    slot: usize,
+    tables: &crate::memory::paging::Tables,
+) -> Result<AliasProof, &'static str> {
+    let lapic = boot.cpus()[slot];
+    let queue = &CONTROL[slot];
+    let root = paging::root();
+    let pages = tables
+        .retired_heap_aliases()
+        .map_err(|_| "heap direct aliases are not revoked")?;
+    if !queue.idle_joined(slot, IDLE_WAKE)
+        || !local_apic_timer::retired(slot, Pulse::Repeat)
+        || !ALIASES.publish(slot, lapic, root, pages)
+    {
+        return Err("heap alias publication lacks its exact idle predecessor");
+    }
+    let mut evidence = AliasProof {
+        frames: 0,
+        eois: 0,
+        applied: 0,
+    };
+    for (pulse, prior) in [
+        (Pulse::AliasFirst, Pulse::Repeat),
+        (Pulse::AliasSecond, Pulse::AliasFirst),
+    ] {
+        let generation = pulse.generation();
+        if !paging::interrupts_disabled()
+            || !paging::local_root_flush_enabled()
+            || paging::root() != root
+            || !local_apic_timer::retired(slot, prior)
+            || !ALIASES.pending(slot, lapic, root, generation)
+            || !queue.offer_alias(slot, generation)
+        {
+            return Err("heap alias offer lacks its exact local predecessor");
+        }
+        if !bounded_wait(|| {
+            queue.idle_ready(slot, generation) || queue.idle_failed(slot, generation)
+        }) || !queue.idle_ready(slot, generation)
+        {
+            queue.expire_alias_offer(slot, generation);
+            queue.expire_idle(slot, generation);
+            return Err("heap alias receiver not ready");
+        }
+        if let Err(error) = local_apic_timer::send(boot, slot, pulse) {
+            queue.expire_idle(slot, generation);
+            return Err(error);
+        }
+        if !queue.idle_sent(slot, generation)
+            || !bounded_wait(|| {
+                queue.idle_joined(slot, generation) || queue.idle_failed(slot, generation)
+            })
+            || !queue.idle_joined(slot, generation)
+            || !paging::interrupts_disabled()
+            || paging::root() != root
+            || !paging::local_root_flush_enabled()
+            || !local_apic_timer::retired(slot, pulse)
+            || ALIASES.acknowledged(slot, lapic, root) != Some(evidence.applied + 1)
+        {
+            queue.expire_idle(slot, generation);
+            return Err("heap alias invalidation unconfirmed; no restart");
+        }
+        let (frames, eois) = local_apic_timer::counts(slot, pulse);
+        if (frames, eois) != (1, 1) {
+            return Err("heap alias IRQ receipt missing");
+        }
+        evidence.frames += frames;
+        evidence.eois += eois;
+        evidence.applied += 1;
+    }
+    Ok(evidence)
 }
 
 #[cfg(not(feature = "vm-test"))]
@@ -902,16 +1013,22 @@ pub(crate) fn scheduler_routes() -> Option<KernelRoutes<MAX_CPUS>> {
             && TIMER_OUTCOME[slot].load(Ordering::Acquire) == TIMER_DELIVERED
             && local_apic_timer::counts(slot, Pulse::Rearm) == (1, 1)
             && if directed_destination(bsp, slot) {
-                CONTROL[slot].observed_wake_done(slot, DIRECTED_WAKE)
-                    && CONTROL[slot].idle_joined(slot, IDLE_WAKE)
+                // Each alias offer consumed its predecessor's exact join.
+                // The terminal receipt must include both local operations.
+                CONTROL[slot].idle_joined(slot, SECOND_ALIAS)
+                    && ALIASES.finished_for(slot, paging::root())
                     && local_apic_timer::counts(slot, Pulse::Wake) == (1, 1)
                     && local_apic_timer::counts(slot, Pulse::Repeat) == (1, 1)
-                    && local_apic_timer::retired(slot, Pulse::Repeat)
+                    && local_apic_timer::counts(slot, Pulse::AliasFirst) == (1, 1)
+                    && local_apic_timer::counts(slot, Pulse::AliasSecond) == (1, 1)
+                    && local_apic_timer::retired(slot, Pulse::AliasSecond)
             } else {
                 CONTROL[slot].acknowledged(slot, PARKED_HANDOFF)
                     && local_apic_timer::retired(slot, Pulse::Rearm)
                     && local_apic_timer::counts(slot, Pulse::Wake) == (0, 0)
                     && local_apic_timer::counts(slot, Pulse::Repeat) == (0, 0)
+                    && local_apic_timer::counts(slot, Pulse::AliasFirst) == (0, 0)
+                    && local_apic_timer::counts(slot, Pulse::AliasSecond) == (0, 0)
             }
             // Observe the task row only after acquiring the peer's terminal
             // queue receipt. This snapshot never grants a future execution.
@@ -981,7 +1098,10 @@ pub(crate) fn flush_boot_probe(
 /// Resolve all dormant AP bootstrap waits after live firmware topology has
 /// either qualified the xAPIC mapping or explicitly failed closed.
 #[cfg(not(feature = "vm-test"))]
-pub(crate) fn complete_timer_boot(boot: &Boot) -> Result<(), &'static str> {
+pub(crate) fn complete_timer_boot(
+    boot: &Boot,
+    tables: &crate::memory::paging::Tables,
+) -> Result<(), &'static str> {
     if native_bsp_slot().map(NativeCpuSlot::index) != Some(boot.bsp())
         || !paging::interrupts_disabled()
         || TIMER_RESOLUTION.load(Ordering::Acquire) != 0
@@ -1107,7 +1227,7 @@ pub(crate) fn complete_timer_boot(boot: &Boot) -> Result<(), &'static str> {
         super::serial::line(format_args!(
             "BNIX_AP_PARKED_HANDOFF_OK cpus={cpus} aps={aps} generation=4 acknowledged={rearmed} irq=masked user_owners=1"
         ));
-        wake_after_handoff(boot, target)?;
+        wake_after_handoff(boot, target, tables)?;
     } else if TIMER_OUTCOME[target].load(Ordering::Acquire) == TIMER_DELIVERED
         && !CONTROL[target].skip_wake(target, DIRECTED_WAKE)
         && !CONTROL[target].expired(target, DIRECTED_WAKE)
@@ -1225,6 +1345,41 @@ fn run_timer_control(slot: usize, lapic: u32, root: u64, rsp0: u64, top: u64) {
     }
     if !queue.idle_reparked(slot, IDLE_WAKE) {
         super::halt();
+    }
+    // Only this peer can accept the two immutable, supervisor-owned
+    // translations. The sender joins both halves before offering a successor.
+    for pulse in [Pulse::AliasFirst, Pulse::AliasSecond] {
+        let generation = pulse.generation();
+        if !bounded_wait(|| queue.claim_idle(slot, generation)) {
+            queue.expire_alias_offer(slot, generation);
+            return;
+        }
+        let exact = || {
+            parked() && paging::local_root_flush_enabled() && idle_timer_entry(slot, lapic, root)
+        };
+        let arrived = exact()
+            && ALIASES.pending(slot, lapic, root, generation)
+            && local_apic_timer::run(slot, lapic, root, top, bytes, pulse);
+        if !parked() {
+            super::halt();
+        }
+        // No payload runs inside an IRQ. An ICR readback, timer expiry,
+        // EOI without masked restoration or stale gate can never apply it.
+        if !arrived
+            || !local_apic_timer::retired(slot, pulse)
+            || !queue.idle_command_live(slot, generation)
+            || !exact()
+            || !ALIASES.apply(slot, lapic, root, generation, |direct| {
+                paging::invalidate(direct);
+                exact() && queue.idle_command_live(slot, generation)
+            })
+        {
+            queue.expire_idle(slot, generation);
+            return;
+        }
+        if !queue.idle_reparked(slot, generation) {
+            super::halt();
+        }
     }
 }
 

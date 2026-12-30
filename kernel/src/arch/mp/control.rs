@@ -350,6 +350,21 @@ impl Queue {
         self.successor(owner, generation, Self::WAKE_DONE, Self::IDLE_OFFER)
     }
 
+    /// A request can replace only an exact joined predecessor. Neither
+    /// local restoration nor command readback alone allows another offer.
+    pub(super) fn offer_alias(&self, owner: usize, generation: u64) -> bool {
+        matches!(generation, 7 | 8)
+            && self.successor(owner, generation, Self::IDLE_JOINED, Self::IDLE_OFFER)
+    }
+
+    /// A receiver that misses the bounded offer races against publication.
+    /// Earlier history is never taken as permission to send a later vector.
+    pub(super) fn expire_alias_offer(&self, owner: usize, generation: u64) -> bool {
+        matches!(generation, 7 | 8)
+            && (self.successor(owner, generation, Self::IDLE_JOINED, Self::IDLE_MISSED)
+                || self.change(owner, generation, Self::IDLE_OFFER, Self::IDLE_MISSED))
+    }
+
     pub(super) fn claim_idle(&self, owner: usize, generation: u64) -> bool {
         self.matches(owner, generation, Self::IDLE_OFFER)
             && self.change(owner, generation, Self::IDLE_OFFER, Self::IDLE_PREP)
@@ -434,6 +449,124 @@ impl Queue {
             Self::IDLE_UNCONFIRMED => Some("post-wake delivery unconfirmed after send claim"),
             _ => None,
         }
+    }
+}
+
+/// A single immutable BSP publication. The heap owns both backing frames
+/// for its full lifetime. A missing, abandoned or late operation never makes
+/// this mailbox reusable, and an IRQ alone cannot publish an acknowledgment.
+#[cfg(any(not(feature = "vm-test"), test))]
+pub(super) struct AliasBatch {
+    phase: core::sync::atomic::AtomicU8,
+    slot: core::sync::atomic::AtomicUsize,
+    lapic: core::sync::atomic::AtomicU32,
+    root: AtomicU64,
+    pages: [AtomicU64; 2],
+}
+
+#[cfg(any(not(feature = "vm-test"), test))]
+impl AliasBatch {
+    pub(super) const fn new() -> Self {
+        use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize};
+        Self {
+            phase: AtomicU8::new(0),
+            slot: AtomicUsize::new(usize::MAX),
+            lapic: AtomicU32::new(u32::MAX),
+            root: AtomicU64::new(0),
+            pages: [const { AtomicU64::new(0) }; 2],
+        }
+    }
+
+    pub(super) fn publish(&self, slot: usize, lapic: u32, root: u64, pages: [u64; 2]) -> bool {
+        if slot >= 255
+            || lapic >= 255
+            || root == 0
+            || root & 4095 != 0
+            || pages[0] == pages[1]
+            || pages
+                .iter()
+                .any(|&page| page < 0xffff_8000_0000_0000 || page & 4095 != 0)
+            || self
+                .phase
+                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            return false;
+        }
+        self.slot.store(slot, Ordering::Relaxed);
+        self.lapic.store(lapic, Ordering::Relaxed);
+        self.root.store(root, Ordering::Relaxed);
+        for (word, page) in self.pages.iter().zip(pages) {
+            word.store(page, Ordering::Relaxed);
+        }
+        self.phase.store(2, Ordering::Release);
+        true
+    }
+
+    fn phases(generation: u64) -> Option<(u8, usize)> {
+        match generation {
+            7 => Some((2, 0)),
+            8 => Some((4, 1)),
+            _ => None,
+        }
+    }
+
+    fn matches(&self, slot: usize, lapic: u32, root: u64) -> bool {
+        self.slot.load(Ordering::Relaxed) == slot
+            && self.lapic.load(Ordering::Relaxed) == lapic
+            && self.root.load(Ordering::Relaxed) == root
+    }
+
+    pub(super) fn pending(&self, slot: usize, lapic: u32, root: u64, generation: u64) -> bool {
+        Self::phases(generation).is_some_and(|(before, _)| {
+            self.phase.load(Ordering::Acquire) == before && self.matches(slot, lapic, root)
+        })
+    }
+
+    /// The supervisor calls this only after the guarded wake has returned
+    /// with IF clear, its exact masked retirement and registered owner intact.
+    pub(super) fn apply(
+        &self,
+        slot: usize,
+        lapic: u32,
+        root: u64,
+        generation: u64,
+        invalidate: impl FnOnce(u64) -> bool,
+    ) -> bool {
+        let Some((before, index)) = Self::phases(generation) else {
+            return false;
+        };
+        if !self.pending(slot, lapic, root, generation)
+            || self
+                .phase
+                .compare_exchange(before, before + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return false;
+        }
+        let page = self.pages[index].load(Ordering::Relaxed);
+        if !invalidate(page) {
+            // A failed operation stays in-flight. No retry or successor.
+            return false;
+        }
+        self.phase.store(before + 2, Ordering::Release);
+        true
+    }
+
+    pub(super) fn finished_for(&self, slot: usize, root: u64) -> bool {
+        self.phase.load(Ordering::Acquire) == 6
+            && self.slot.load(Ordering::Relaxed) == slot
+            && self.root.load(Ordering::Relaxed) == root
+    }
+
+    pub(super) fn acknowledged(&self, slot: usize, lapic: u32, root: u64) -> Option<usize> {
+        let count = match self.phase.load(Ordering::Acquire) {
+            2 => 0,
+            4 => 1,
+            6 => 2,
+            _ => return None,
+        };
+        self.matches(slot, lapic, root).then_some(count)
     }
 }
 
@@ -894,6 +1027,108 @@ mod tests {
         assert!(!q.begin_idle_send(1, 6));
         assert!(!q.idle_reparked(1, 6));
         assert!(!q.idle_sent(1, 6));
+    }
+
+    #[test]
+    fn alias_delivery_requires_each_prior_join_and_can_never_reuse_a_failed_command() {
+        for peer_first in [true, false] {
+            let q = Queue::new();
+            preparing_idle(&q);
+            assert!(q.arm_idle(1, 6));
+            assert!(q.begin_idle_send(1, 6));
+            for current in 6..=8 {
+                let next = current + 1;
+                let first = if peer_first {
+                    Queue::idle_reparked
+                } else {
+                    Queue::idle_sent
+                };
+                let last = if peer_first {
+                    Queue::idle_sent
+                } else {
+                    Queue::idle_reparked
+                };
+                assert!(!q.offer_alias(1, next));
+                assert!(first(&q, 1, current));
+                assert!(!q.offer_alias(1, next));
+                assert!(last(&q, 1, current));
+                assert!(q.idle_joined(1, current));
+                assert!(!q.offer_alias(2, next));
+                if next == 9 {
+                    assert!(!q.offer_alias(1, next));
+                    break;
+                }
+                assert!(q.offer_alias(1, next));
+                assert!(!q.offer_alias(1, next));
+                assert!(q.claim_idle(1, next));
+                assert!(!q.begin_idle_send(1, next));
+                assert!(q.arm_idle(1, next));
+                assert!(!q.begin_idle_send(1, current));
+                assert!(q.begin_idle_send(1, next));
+            }
+        }
+        for claimed in [false, true] {
+            let q = Queue::new();
+            preparing_idle(&q);
+            assert!(q.arm_idle(1, 6));
+            assert!(q.begin_idle_send(1, 6));
+            assert!(q.idle_sent(1, 6));
+            assert!(q.idle_reparked(1, 6));
+            if claimed {
+                assert!(q.offer_alias(1, 7));
+            }
+            assert!(q.expire_alias_offer(1, 7));
+            assert!(!q.offer_alias(1, 7));
+            assert!(!q.claim_idle(1, 7));
+            assert!(!q.offer_alias(1, 8));
+        }
+    }
+
+    #[test]
+    fn a_heap_alias_request_has_an_immutable_peer_root_and_ordered_local_payload() {
+        let batch = AliasBatch::new();
+        let pages = [0xffff_8000_0000_9000, 0xffff_8000_0102_3000];
+        let denied = |_| panic!("no foreign operation");
+        assert_eq!(batch.acknowledged(1, 19, 0x4000), None);
+        assert!(!batch.publish(1, 19, 0x4000, [pages[0]; 2]));
+        assert!(!batch.publish(1, 19, 0x4000, [1, pages[1]]));
+        assert!(!batch.publish(1, 19, 0, pages));
+        assert!(!batch.publish(1, 255, 0x4000, pages));
+        assert!(batch.publish(1, 19, 0x4000, pages));
+        assert!(!batch.publish(1, 19, 0x4000, pages));
+        for (slot, id, root, generation) in [
+            (1, 19, 0x4000, 6),
+            (1, 19, 0x4000, 8),
+            (1, 19, 0x6000, 7),
+            (1, 18, 0x4000, 7),
+            (2, 19, 0x4000, 7),
+            (1, 19, 0x4000, u64::MAX),
+        ] {
+            assert!(!batch.apply(slot, id, root, generation, denied));
+        }
+        assert_eq!(batch.acknowledged(1, 19, 0x4000), Some(0));
+        for (i, page) in pages.into_iter().enumerate() {
+            let generation = 7 + i as u64;
+            assert!(batch.pending(1, 19, 0x4000, generation));
+            assert!(batch.apply(1, 19, 0x4000, generation, |address| {
+                assert_eq!(address, page);
+                assert_eq!(batch.acknowledged(1, 19, 0x4000), None);
+                assert!(!batch.apply(1, 19, 0x4000, generation, denied));
+                true
+            }));
+            assert!(!batch.apply(1, 19, 0x4000, generation, denied));
+            assert_eq!(batch.acknowledged(1, 19, 0x4000), Some(i + 1));
+            assert_eq!(batch.acknowledged(1, 18, 0x4000), None);
+        }
+        assert!(batch.finished_for(1, 0x4000));
+        assert!(!batch.finished_for(2, 0x4000));
+        assert!(!batch.finished_for(1, 0x5000));
+        let failed = AliasBatch::new();
+        assert!(failed.publish(1, 19, 0x4000, pages));
+        assert!(!failed.apply(1, 19, 0x4000, 7, |_| false));
+        assert!(!failed.apply(1, 19, 0x4000, 7, denied));
+        assert!(!failed.apply(1, 19, 0x4000, 8, denied));
+        assert_eq!(failed.acknowledged(1, 19, 0x4000), None);
     }
 
     #[test]
