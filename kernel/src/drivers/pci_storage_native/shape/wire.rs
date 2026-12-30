@@ -215,6 +215,34 @@ pub(crate) fn check_patch_owner(observed: Snapshot) -> Result<(), &'static str> 
     Ok(())
 }
 
+/// Observe the physical pair only after the caller has received the actual
+/// successful flush completion and before it acknowledges that phase. The
+/// counts are necessary but insufficient: the exclusive owner still owns
+/// the pending reservation, transport, poison and acknowledgement edges.
+#[cfg(test)]
+pub(crate) fn after_patch_flush<D: BlockDevice>(
+    device: &mut D,
+    baseline: Snapshot,
+    counts: bnix_rootfs::publication_guard::Counts,
+    kind: FlushKind,
+) -> Result<Snapshot, super::snapshot_reads::PairError<D::Error>> {
+    use super::snapshot_reads::{PairError::Rejected, SnapshotReads};
+
+    if device.geometry() != geometry() || authorize_patch_flush(counts).map_err(Rejected)? != kind {
+        return Err(Rejected(BAD));
+    }
+    check_patch_owner(baseline).map_err(Rejected)?;
+    let expected = match kind {
+        FlushKind::Root => baseline,
+        FlushKind::Checkpoint => Snapshot {
+            slot: 0,
+            current: checkpoint_for_slot(9, 0, &mut [0; WIDTH]).map_err(Rejected)?,
+            previous: baseline.current,
+        },
+    };
+    SnapshotReads::new(device).check_pair(expected)
+}
+
 // This read-only view cannot reserve a barrier or acknowledge transport.
 // An exact count alone could describe a different set. Non-mutating stage
 // checks must find all five addresses already acknowledged, in a clean phase

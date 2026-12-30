@@ -17,9 +17,7 @@ mod patch;
 mod planner;
 #[path = "../../../../../kernel/src/drivers/pci_read_combined/preflight.rs"]
 mod preflight;
-#[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/snapshot_reads.rs"]
-mod snapshot_reads;
-use snapshot_reads::SnapshotReads;
+use snapshot_reads::{PairError, SnapshotReads};
 #[path = "../../../../../kernel/src/drivers/pci_storage_native/shape/planner/workspace.rs"]
 mod workspace;
 
@@ -136,6 +134,18 @@ enum Observation {
     Unavailable(u64),
 }
 
+impl Observation {
+    // Barrier probes sit below the partition translator, unlike the ordinary
+    // relative observations used by the planner and inventory controls.
+    fn absolute(self) -> Self {
+        match self {
+            Self::Different(block, offset) => Self::Different(FIRST + block, offset),
+            Self::Short(block) => Self::Short(FIRST + block),
+            Self::Unavailable(block) => Self::Unavailable(FIRST + block),
+        }
+    }
+}
+
 struct Readback<'a> {
     source: &'a mut Media,
     observation: Option<Observation>,
@@ -169,6 +179,7 @@ enum BarrierBackend {
     Readback(Observation),
     PairScan(Observation),
     LastPair(Observation),
+    PostSync(FlushKind, Observation),
     WithholdReply(FlushKind),
     Refuse(FlushKind),
 }
@@ -179,10 +190,12 @@ impl BarrierBackend {
             Self::Normal => None,
             Self::Readback(_) => Some(Phase::RootFlush),
             Self::PairScan(_) | Self::LastPair(_) => Some(Phase::CheckpointWrite),
-            Self::WithholdReply(kind) | Self::Refuse(kind) => Some(match kind {
-                FlushKind::Root => Phase::RootFlush,
-                FlushKind::Checkpoint => Phase::CheckpointFlush,
-            }),
+            Self::PostSync(kind, _) | Self::WithholdReply(kind) | Self::Refuse(kind) => {
+                Some(match kind {
+                    FlushKind::Root => Phase::RootFlush,
+                    FlushKind::Checkpoint => Phase::CheckpointFlush,
+                })
+            }
         }
     }
 
@@ -202,6 +215,7 @@ impl BarrierBackend {
 
 struct Fixture<'a, B> {
     media: Media,
+    partition: bnix_gpt::Partition,
     expected: &'a mut [u8],
     banks: Banks,
     enrollment: planner::Enrollment,
@@ -284,6 +298,43 @@ fn authorize_stage(
 }
 
 impl<B: AsRef<[u64]> + AsMut<[u64]>> Fixture<'_, B> {
+    // A fresh GPT partition view exposes reads only. It borrows neither the
+    // guard nor publication scratch and is dropped before acknowledgement.
+    fn physical_pair(&self, kind: FlushKind) -> io::Result<Snapshot> {
+        use bnix_gpt::block::{
+            TransferError,
+            partition::{Error, PartitionDevice},
+        };
+        let mut whole = Media {
+            file: self.media.file.try_clone()?,
+            first: 0,
+            geometry: Geometry::new(WIDTH as u32, DISK_BLOCKS as u64).unwrap(),
+        };
+        let mut reader = Readback {
+            source: &mut whole,
+            observation: match self.backend {
+                BarrierBackend::PostSync(phase, change) if phase == kind => Some(change.absolute()),
+                _ => None,
+            },
+        };
+        let mut partition = PartitionDevice::new(&mut reader, self.partition)
+            .map_err(|_| io::Error::other("combined-host-partition"))?;
+        wire::after_patch_flush(
+            &mut partition,
+            self.guard.snapshot(),
+            self.guard.counts(),
+            kind,
+        )
+        .map_err(|error| match error {
+            PairError::Device(Error::Transfer(TransferError::Read(cause))) => cause,
+            PairError::Device(Error::Transfer(TransferError::ReadLength { .. })) => {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "combined-host-short-pair")
+            }
+            PairError::Device(_) => io::Error::other("combined-host-partition"),
+            PairError::Rejected(reason) => io::Error::other(reason),
+        })
+    }
+
     // Slot zero still selects the old companion on the medium. Read the
     // actual candidate and retained metadata from the file with no overlay.
     // Complete both scans before exposing either claim prefix to the guard.
@@ -388,16 +439,14 @@ impl<B: AsRef<[u64]> + AsMut<[u64]>> WritableBlockDevice for Fixture<'_, B> {
         self.backend
             .sync(&self.media.file, barrier)
             .inspect_err(|_| self.guard.poison())?;
+        let observed = self
+            .physical_pair(barrier)
+            .inspect_err(|_| self.guard.poison())?;
         match barrier {
-            FlushKind::Root => {
-                assert_eq!(recovered(&mut self.media), Ok(self.guard.snapshot()));
-                self.guard.ack_root_flush().unwrap();
-            }
-            FlushKind::Checkpoint => {
-                let observed = recovered(&mut self.media).unwrap();
-                self.guard.ack_final_flush(observed).unwrap();
-            }
+            FlushKind::Root => self.guard.ack_root_flush(),
+            FlushKind::Checkpoint => self.guard.ack_final_flush(observed),
         }
+        .map_err(|_| io::Error::other("combined-host-barrier-state"))?;
         Ok(())
     }
 }
@@ -659,6 +708,14 @@ fn patch<B: AsRef<[u64]> + AsMut<[u64]>>(device: &mut Fixture<'_, B>) -> Checkpo
             BarrierBackend::Readback(Observation::Different(102767 | 2000, _)) => {
                 "combined-report-source"
             }
+            BarrierBackend::PostSync(_, Observation::Unavailable(_)) => "combined-host-no-readback",
+            BarrierBackend::PostSync(_, Observation::Short(_)) => {
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+                "combined-host-short-pair"
+            }
+            BarrierBackend::PostSync(_, Observation::Different(_, _)) => {
+                "native-precommit-snapshot"
+            }
             BarrierBackend::PairScan(_) => "combined-preview-inventory",
             BarrierBackend::LastPair(Observation::Different(_, _)) => "native-precommit-snapshot",
             BarrierBackend::LastPair(_) => "native-precommit-read",
@@ -888,6 +945,20 @@ fn combined_scale_mounted_patch_requires_recovery_after_either_unacknowledged_ba
 }
 
 #[test]
+fn combined_scale_physical_pair_gates_both_real_barrier_replies() {
+    // The slot and staged sectors are physically unchanged by these read
+    // observations. Only a fresh descriptor may decide the outcome afterwards.
+    for (kind, fault) in [
+        (FlushKind::Root, Observation::Unavailable(2)),
+        (FlushKind::Root, Observation::Different(1, 56)),
+        (FlushKind::Checkpoint, Observation::Short(1109)),
+        (FlushKind::Checkpoint, Observation::Unavailable(3)),
+    ] {
+        exercise_patch(BarrierBackend::PostSync(kind, fault));
+    }
+}
+
+#[test]
 fn combined_scale_mounted_patch_poison_on_barrier_backend_error() {
     for kind in [FlushKind::Root, FlushKind::Checkpoint] {
         exercise_patch(BarrierBackend::Refuse(kind));
@@ -964,6 +1035,17 @@ fn refuse_unbound_prefix(media: &mut Media, pair: Snapshot, current: &[Extent], 
     assert!(wire::before_patch_root(media, &other).is_err());
     assert_eq!(media.file.stream_position().unwrap(), unchanged);
 
+    // A missing acknowledgement, wrong phase or stale owner must not
+    // provoke a recovery probe, even if the file contains the original pair.
+    let counts = exact.counts();
+    for (candidate, prefix, kind) in [
+        (pair, Counts::default(), FlushKind::Root),
+        (pair, counts, FlushKind::Checkpoint),
+        (Snapshot { slot: 0, ..pair }, counts, FlushKind::Root),
+    ] {
+        assert!(wire::after_patch_flush(media, candidate, prefix, kind).is_err());
+    }
+    assert_eq!(media.file.stream_position().unwrap(), unchanged);
     assert_eq!(verify_owner(media, pair), Ok(()));
     // A failed peer still permits recovery of the selected point. It must
     // not qualify as the original pair, even on the unchanged regular file.
@@ -1195,8 +1277,10 @@ fn exercise_with<B: AsRef<[u64]> + AsMut<[u64]>>(
     expected_patch(&mut image);
     assert_eq!(sector(&mut image, 0), projected_slot);
     assert_eq!(sector(&mut image, 1109), projected_root);
+    let partition = verify_gpt(&path);
     let mut disk = Fixture {
         media,
+        partition,
         expected: &mut image,
         enrollment,
         banks,
@@ -1237,6 +1321,14 @@ fn exercise_with<B: AsRef<[u64]> + AsMut<[u64]>>(
         );
         assert_eq!(recovered(&mut disk.media), Ok(disk.guard.snapshot()));
         assert_eq!(checkpoint, next);
+    }
+    if let BarrierBackend::PostSync(kind, _) = backend {
+        let expected = if kind == FlushKind::Root {
+            (5, 1)
+        } else {
+            (6, 2)
+        };
+        assert_eq!((disk.transport_writes, disk.transport_barriers), expected);
     }
     if matches!(backend, BarrierBackend::Readback(_)) {
         assert_eq!((disk.transport_writes, disk.transport_barriers), (5, 0));
