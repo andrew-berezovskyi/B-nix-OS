@@ -2132,6 +2132,12 @@ fn native_restart_stage(
         }
     };
     let id = format!("native-restart-{step}-{phase}-{cpu}");
+    let failed_image = output.join(format!("{id}.failed.raw"));
+    if !readonly && failed_image.try_exists()? {
+        return Err(
+            format!("{id}: retained failure evidence requires a fresh output directory").into(),
+        );
+    }
     let spec = &RESTART_STEPS[step - 1];
     let generation = 12 + step;
     let previous = generation - 1;
@@ -2234,10 +2240,7 @@ fn native_restart_stage(
     if let Err(failure) = verified {
         // A later step normally mutates this disk in place. Only the failed
         // writer has a final image that CI can bind to this exact serial log.
-        if !readonly
-            && let Err(error) =
-                retain_failed_writer(disk.path(), &output.join(format!("{id}.failed.raw")))
-        {
+        if !readonly && let Err(error) = retain_failed_writer(disk.path(), &failed_image) {
             return Err(format!("{failure}; failure image capture: {error}").into());
         }
         return Err(failure);
