@@ -32,6 +32,8 @@ For writable owners run `cargo test --locked -p bnix-rootfs pre_scanned_writable
 
 For native guarded writes the driver also re-reads both physical slots and roots **after** the root barrier and candidate scan, immediately before checkpoint reservation. Run the existing inventory shape host gates with and without the heap feature, then storage-native-service, storage-native-full-service, storage-native-restarts and nested service variants. The two precommit tests distinguish a changed valid record, lost peer, reordered pair and actual failed transfer. The latter must stop further physical reads. The guard and volume must be poisoned on rejection, with no checkpoint submission. This adds four physical reads per successful guarded commit and leaves write counts, barriers, order and deadlines unchanged.
 
+The [post-barrier EIO gate](checkpoints/2026-12-30.md#recovery-after-post-barrier-read-failure) requires an uninterrupted shared export across each guest and its QEMU shutdown. Do not pass a host block device. The second guest uses a new private export initialized only from the proven durable bytes. Keep the successful root fsync distinct from two rejected backend drains after host stop. Compare each NBD operation with the QEMU trace. The initial LBA 0 format probe and the terminal drains have no guest completion.
+
 ## Combined read-only volume
 
 Run `cargo xtask test --suite storage-combined-service` on Linux with pinned dependencies. The runner creates new regular files and checks their complete SHA-256 before and after each guest. Never pass a host device. The private shell uses the ordinary scheduler and descriptor path with an explicit Q35 read-only profile. For both qemu64 and max require:
