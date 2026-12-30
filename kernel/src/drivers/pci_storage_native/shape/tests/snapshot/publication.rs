@@ -24,9 +24,12 @@ fn owner_geometry() -> super::Geometry {
     super::Geometry::new(WIDTH as u32, BLOCKS).unwrap()
 }
 
-// Stage a new root, preserving the two existing data extents. Begin the
-// checkpoint barrier with the original maps still authoritative.
-fn pending() -> (Partition, Owner, Snapshot) {
+#[path = "publication/precommit.rs"]
+mod precommit;
+
+// Stage a new root and flush it, retaining the original ownership maps.
+// The proposal is still separate from the two original on-device slots.
+fn staged() -> (Partition, Owner, Snapshot, [u8; WIDTH]) {
     let mut disk = Partition::new(BLOCKS);
     let old = observed(&mut disk);
     let retained = [extent(2, 5), extent(8, 9)];
@@ -40,7 +43,14 @@ fn pending() -> (Partition, Owner, Snapshot) {
     owner.ack_write(5).unwrap();
     assert_eq!(owner.begin_flush(), Ok(FlushKind::Root));
     owner.ack_root_flush().unwrap();
-    next.encode(disk.geometry, &mut disk.sectors[0]).unwrap();
+    let mut proposal = [0; WIDTH];
+    next.encode(disk.geometry, &mut proposal).unwrap();
+    (disk, owner, old, proposal)
+}
+
+fn pending() -> (Partition, Owner, Snapshot) {
+    let (mut disk, mut owner, old, proposal) = staged();
+    disk.sectors[0] = proposal;
     owner
         .begin_checkpoint(0, &disk.sectors[0], &[extent(3, 6), extent(8, 9)])
         .unwrap();

@@ -73,7 +73,7 @@ pub(crate) fn required_pair(
 #[path = "shape/readback.rs"]
 mod readback;
 #[cfg(any(test, feature = "storage-write-service"))]
-pub(crate) use readback::acknowledge_pair;
+pub(crate) use readback::{acknowledge_pair, reserve_checkpoint};
 #[cfg(any(test, feature = "storage-write-service"))]
 pub(crate) use snapshot_reads::PairError;
 
