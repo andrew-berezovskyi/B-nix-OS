@@ -1132,7 +1132,8 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
         let mut sleep_idle_ticks = 0;
         let mut trace_yield_successor = false;
         let outcome = 'schedule: loop {
-            let (lease, pending, ready_owner, active) = {
+            let selected_record;
+            let (lease, pending, ready_owner, active, descriptors, roots, selected_index) = {
                 let Self {
                     owners,
                     waiting,
@@ -1213,9 +1214,12 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                 }
                 // Never scan peer tasks for dispatch. ExecutionLease::prepare
                 // independently verifies the selected live ID before pinning.
-                let row = files.select(id).expect("ready process owns an archive row");
+                let descriptors = files.select(id).expect("ready process owns an archive row");
+                let row = descriptors.witness();
+                let index = row.index();
+                selected_record = &mut live[index];
                 let selected = execution::DispatchSlot {
-                    record: &mut live[row.index()],
+                    record: &mut *selected_record,
                     row,
                     registry: root_ledger,
                     inbox: completions,
@@ -1226,7 +1230,15 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     console.may_read(id),
                     external.is_some(),
                 );
-                (lease, pending, owners, active)
+                (
+                    lease,
+                    pending,
+                    owners,
+                    active,
+                    descriptors,
+                    &*root_ledger,
+                    index,
+                )
             };
             // The BSP is still the only admitted executor. Its synchronous
             // publication must satisfy this particular reducer witness.
@@ -1246,6 +1258,33 @@ impl<'kernel, const N: usize> Processes<'kernel, N> {
                     trace_yield_successor = true;
                     crate::arch::serial::line(format_args!("BNIX_BOOT_YIELD pid={}", id.get()));
                 }
+                continue;
+            }
+            // This archive-only reply needs one task and one disjoint BSP
+            // descriptor row. Descriptors stay with the reducer. The exact
+            // receiver and root receipt have both been consumed above.
+            if external.is_none()
+                && let Ok(Slice::Blocked(Blocking::File(request))) = returned.result
+            {
+                let run = returned.run;
+                assert_eq!(selected_index, returned.index);
+                let record = selected_record.as_mut().expect("live archive caller");
+                assert_eq!(record.id, run.thread());
+                let task = &mut record.task;
+                roots
+                    .verify(selected_index, Self::root_reservation(task))
+                    .expect("registered native root lifetime");
+                let files = descriptors
+                    .for_return(returned.index, run.thread())
+                    .expect("exact archive receipt owner");
+                let result = native_files::serve(files, &mut task.space, archive, request);
+                roots
+                    .verify(selected_index, Self::root_reservation(task))
+                    .expect("registered native root lifetime");
+                task.set_syscall_result(result);
+                ready_owner
+                    .finish(run.queue(), &run, Disposition::Ready)
+                    .expect("exact native dispatch grant");
                 continue;
             }
             // The accepted Run stays charged across any timer wait. Never
