@@ -2,7 +2,9 @@
 
 The kernel and presentation tracks have independent restart points.
 
-Begin with the [December 21 M4 checkpoint and resumption](checkpoints/2026-12-21.md), [December 20 M4 evidence](checkpoints/2026-12-20.md), [current M4 reference inventory](checkpoints/2026-12-20-refs.md) and the [December 17 stabilization checkpoint](checkpoints/2026-12-17.md) and its branch inventory. They record the owner priorities, verified revisions, retained branches, actual failed verdicts and integration sequence.
+For M4, start with the [December 30 capacity pause](checkpoints/2026-12-30.md#capacity-pause) on `codex/m4-dec30-handoff` and the [kernel handoff](RESUME_KERNEL.md). Verify available space before any build. Do not promote the review stack or change main.
+
+Historical references include the [December 21 M4 checkpoint and resumption](checkpoints/2026-12-21.md), [December 20 M4 evidence](checkpoints/2026-12-20.md), [December 20 M4 reference inventory](checkpoints/2026-12-20-refs.md) and the [December 17 stabilization checkpoint](checkpoints/2026-12-17.md) and its branch inventory. They record the owner priorities, verified revisions, retained branches, actual failed verdicts and integration sequence.
 
 | Track | Current state | Resume documentation |
 | --- | --- | --- |

@@ -1,5 +1,9 @@
 # M4 resumption and native integration
 
+## Capacity pause and promotion hold
+
+[Closing evidence](checkpoints/2026-12-30.md#capacity-pause) fixes the integrated baseline at 8c0a8a2 and the reviewed code at 9f5936f. All eight jobs passed on each revision. This does not clear the direct-file RootFlush incident on ce7a3f0. Keep the verified error-cause and owner-release paths separate from the unresolved latency diagnosis. The read-only combined guard and parked AP receipts do not authorize ordinary multi-page writes or secondary user dispatch. Follow the [specialist handoffs](coordination/agents/2026-12-30-m4-stop.md) after restoring capacity.
+
 ## December 30 gate
 
 The [integration record and targeted AP proof](checkpoints/2026-12-30.md#published-integration-and-active-review) distinguish the single boot fence, repeatable directed invalidations and the pending runtime gate. A parked peer cannot be scheduled merely because it acknowledged invalidations. Before releasing any runtime data or page-table frame, close new admissions, resolve outstanding borrowers, fence the complete set of possible holders and require both sender and receiver completion. Keep affected frames unavailable on ambiguous delivery. Never wait for a peer under the allocator lock.

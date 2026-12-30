@@ -1,5 +1,9 @@
 # Task board
 
+## Capacity hold
+
+All three specialists finished. No active assignments. [Read the owner pause record](../checkpoints/2026-12-30.md#capacity-pause) before reopening this board. After space is available and work is authorized, use the [Kernel, Platform and QA handoffs](agents/2026-12-30-m4-stop.md) for live receiver ownership, combined writes and FLUSH evidence respectively. Keep timing-sensitive VM work serialized.
+
 ## December 30
 
 [Current handoff](../checkpoints/2026-12-30.md#exact-review-evidence-at-9f5936f). Check host capacity first. Review [the native pair cause branch](../checkpoints/2026-12-30.md#native-precommit-cause-and-integration-gate) and [the critical path](../checkpoints/2026-12-30.md#release-conditions-after-the-readback-review). The earlier `codex/m4-dec30-sealed-readback` stack is distinct from the integration prefix. Retain [the failed restart](../checkpoints/2026-12-30.md#restart-incident-at-the-second-commit) and keep subsequent work separate from the accepted integration prefix. QA should compare the failing writer's trace and frozen image with new CI evidence before time-sensitive local runs.
