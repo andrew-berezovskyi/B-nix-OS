@@ -9,11 +9,10 @@ use bnix_rootfs::{
     mounted::{ReadScratch, ReleaseError, ReleaseEvidence},
     namespace_edit,
     publication_guard::Snapshot,
-    space::Extent,
-    volume_read::{self, PathScratch},
+    volume_read,
     writable_mount::{
-        Error as MountError, LookupScratch, MountSectors, NestedCreation, NestedRemoval,
-        NestedRenameWithin, WritableMount, WriteOptions,
+        Error as MountError, NestedCreation, NestedRemoval, NestedRenameWithin, WritableMount,
+        WriteOptions,
     },
 };
 use bnix_vfs::Seek;
@@ -26,17 +25,12 @@ use super::{
     MountBackend, OpenAccess, RemoveKind, SECTOR, Tables, boot_backend, elf, limits,
 };
 
-const EMPTY: Extent = Extent { start: 0, end: 0 };
 const PAYLOAD_LIMIT: usize = 128 * SECTOR;
 const CROSS_DEVICE: i64 = -18;
 const UNSUPPORTED: i64 = -95;
 const FIXED_RANGE_REPORT: &str = "docs/notes/report";
 const FIXED_RANGE_OFFSET: u64 = 75;
 const FIXED_RANGE_PATCH: &[u8] = b"RANGE";
-// Both fixed-range fixtures admit one shallow BNIXIDX0 page. Its 32-byte
-// header and 4-byte checksum leave room for 29 complete 16-byte records
-// at this transport's sector width, matching the native inventory bound.
-const SHALLOW_NODES: usize = (SECTOR - 32 - 4) / 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteMode {
@@ -61,85 +55,40 @@ impl WriteMode {
         }
     }
 
+    fn path(self) -> volume_read::Limits {
+        self.fixed_range()
+            .map_or_else(limits, FixedRangePolicy::path)
+    }
+
     fn inventory_budget(self) -> u32 {
         self.fixed_range()
             .map_or(8, FixedRangePolicy::inventory_budget)
     }
 }
 
-struct FilesystemBuffers {
-    nodes: Vec<inventory::Node>,
-    jobs: Vec<inventory::DirectoryJob>,
-    current_claims: Vec<Extent>,
-    previous_claims: Vec<Extent>,
-    root: [u8; SECTOR],
-    leaf: [u8; SECTOR],
-    index: [u8; SECTOR],
-    new_leaf: [u8; SECTOR],
-    new_index: [u8; SECTOR],
-    transfer: [u8; SECTOR],
-    inode: [u8; SECTOR],
-    stage: [u8; 2 * SECTOR],
-}
+mod owner;
 
-fn filled_buffer<T: Clone>(count: usize, value: T) -> Result<Vec<T>, Error> {
-    let mut buffer = Vec::new();
-    buffer
-        .try_reserve_exact(count)
-        .map_err(|_| Error::Control("writable RootFS scratch allocation failed"))?;
-    buffer.resize(count, value);
-    Ok(buffer)
+use owner::{FilesystemBuffers, LookupBuffers};
+
+type Backend<'a, D, I> = owner::Backend<'a, D, I, WriteMode>;
+
+impl owner::LoanPolicy for WriteMode {
+    fn loan(
+        self,
+        _device: &impl PlannerWorkspace,
+        _identity: ([u8; 16], Snapshot),
+    ) -> Result<owner::Loan, &'static str> {
+        let policy = self
+            .fixed_range()
+            .ok_or("writable RootFS workspace profile mismatch")?;
+        Ok(owner::Loan {
+            lookup: policy.lookup(),
+            budget: policy.inventory_budget(),
+        })
+    }
 }
 
 impl FilesystemBuffers {
-    fn new(native: bool, loaned: bool) -> Result<Self, Error> {
-        // A 512-byte shallow index fits 29 nodes, with at most 28 data
-        // extents per file inode. Reserve all owned ranges per snapshot.
-        // The two already admitted fixed-range profiles use their native
-        // authority's preallocated arrays instead of duplicating them here.
-        let (nodes, jobs, claims) = if loaned {
-            (0, 0, 0)
-        } else if native {
-            (SHALLOW_NODES, SHALLOW_NODES, 845)
-        } else {
-            (2, 1, 12)
-        };
-        Ok(Self {
-            nodes: filled_buffer(nodes, inventory::Node::default())?,
-            jobs: filled_buffer(jobs, inventory::DirectoryJob::default())?,
-            current_claims: filled_buffer(claims, EMPTY)?,
-            previous_claims: filled_buffer(claims, EMPTY)?,
-            root: [0; SECTOR],
-            leaf: [0; SECTOR],
-            index: [0; SECTOR],
-            new_leaf: [0; SECTOR],
-            new_index: [0; SECTOR],
-            transfer: [0; SECTOR],
-            inode: [0; SECTOR],
-            stage: [0; 2 * SECTOR],
-        })
-    }
-    fn mount_sectors<'a>(&'a mut self, root: &'a mut [u8]) -> MountSectors<'a> {
-        MountSectors {
-            root,
-            inventory_root: &mut self.root,
-            inventory_leaf: &mut self.leaf,
-            inventory_inode: &mut self.inode,
-        }
-    }
-
-    fn stream_sectors(&mut self) -> file_write::StreamSectors<'_> {
-        file_write::StreamSectors {
-            root: &mut self.root,
-            leaf: &mut self.leaf,
-            index: &mut self.index,
-            inode: &mut self.inode,
-            new_index: &mut self.new_index,
-            transfer: &mut self.transfer,
-            stage: &mut self.stage,
-        }
-    }
-
     fn namespace(&mut self) -> namespace_edit::Scratch<'_> {
         namespace_edit::Scratch {
             nodes: &mut self.nodes,
@@ -197,48 +146,6 @@ impl FilesystemBuffers {
     }
 }
 
-struct LookupBuffers<I> {
-    root: [u8; SECTOR],
-    sector: [u8; SECTOR],
-    inode: [u8; SECTOR],
-    extents: [Extent; 8],
-    index: I,
-}
-
-impl<I: AsMut<[Option<inode_index::Entry>]>> LookupBuffers<I> {
-    fn new(index: I) -> Self {
-        Self {
-            root: [0; SECTOR],
-            sector: [0; SECTOR],
-            inode: [0; SECTOR],
-            extents: [EMPTY; 8],
-            index,
-        }
-    }
-    fn scratch(&mut self, mode: WriteMode) -> LookupScratch<'_> {
-        LookupScratch {
-            root: &mut self.root,
-            path: PathScratch {
-                extents: &mut self.extents,
-                index: self.index.as_mut(),
-                sector: &mut self.sector,
-                inode: &mut self.inode,
-            },
-            limits: mode
-                .fixed_range()
-                .map_or_else(limits, FixedRangePolicy::path),
-        }
-    }
-}
-
-struct Backend<'device, D: PlannerWorkspace, I> {
-    volume: WritableMount<'device, D, CAPACITY, CAPACITY>,
-    lookup: LookupBuffers<I>,
-    buffers: FilesystemBuffers,
-    payload: Vec<u8>,
-    mode: WriteMode,
-}
-
 impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
     for Backend<'_, D, I>
 {
@@ -278,10 +185,10 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                 | WriteMode::NestedFixedRange(_)
         ) {
             self.volume
-                .open_path(id, path, access, self.lookup.scratch(self.mode))
+                .open_path(id, path, access, self.lookup.scratch(self.mode.path()))
         } else {
             self.volume
-                .open(id, path, access, self.lookup.scratch(self.mode))
+                .open(id, path, access, self.lookup.scratch(self.mode.path()))
         };
         result.map_err(mount_error)
     }
@@ -291,7 +198,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                 id,
                 descriptor,
                 output,
-                self.lookup.scratch(self.mode),
+                self.lookup.scratch(self.mode.path()),
                 ReadScratch {
                     inode: &mut [0; SECTOR],
                     sector: &mut [0; SECTOR],
@@ -302,7 +209,12 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
     }
     fn seek(&mut self, id: NonZeroU64, descriptor: usize, position: Seek) -> Result<u64, i64> {
         self.volume
-            .seek(id, descriptor, position, self.lookup.scratch(self.mode))
+            .seek(
+                id,
+                descriptor,
+                position,
+                self.lookup.scratch(self.mode.path()),
+            )
             .map_err(mount_error)
     }
     fn close(&mut self, id: NonZeroU64, descriptor: usize) -> Result<(), i64> {
@@ -319,7 +231,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                 id,
                 descriptor,
                 input,
-                self.lookup.scratch(self.mode),
+                self.lookup.scratch(self.mode.path()),
                 self.buffers.streaming(),
                 options,
             ),
@@ -337,7 +249,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                             id,
                             descriptor,
                             Seek::Current(0),
-                            self.lookup.scratch(self.mode),
+                            self.lookup.scratch(self.mode.path()),
                         )
                         .map_err(mount_error)?
                         != FIXED_RANGE_OFFSET
@@ -348,7 +260,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                     id,
                     descriptor,
                     input,
-                    self.lookup.scratch(self.mode),
+                    self.lookup.scratch(self.mode.path()),
                     self.buffers.stream_sectors(),
                     options,
                 )
@@ -385,7 +297,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                         name,
                     },
                     &[],
-                    self.lookup.scratch(self.mode),
+                    self.lookup.scratch(self.mode.path()),
                     self.buffers.namespace(),
                     8,
                 )
@@ -431,7 +343,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                         name: "folder",
                     },
                     &[],
-                    self.lookup.scratch(self.mode),
+                    self.lookup.scratch(self.mode.path()),
                     self.buffers.namespace(),
                     8,
                 )
@@ -449,7 +361,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                     id,
                     NestedRemoval { parent, name },
                     &[],
-                    self.lookup.scratch(self.mode),
+                    self.lookup.scratch(self.mode.path()),
                     self.buffers.namespace(),
                     8,
                 )
@@ -502,7 +414,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                             mode,
                         },
                         &[],
-                        self.lookup.scratch(self.mode),
+                        self.lookup.scratch(self.mode.path()),
                         self.buffers.namespace(),
                         8,
                     )
@@ -525,7 +437,7 @@ impl<D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>> MountBackend
                         id,
                         NestedCreation { parent, name, mode },
                         &[],
-                        self.lookup.scratch(self.mode),
+                        self.lookup.scratch(self.mode.path()),
                         self.buffers.namespace(),
                         8,
                     )
@@ -619,66 +531,54 @@ pub(crate) fn boot<'kernel, D: PlannerWorkspace>(
     identity: ([u8; 16], Snapshot),
     mode: WriteMode,
 ) -> Result<(), elf::LoadError> {
-    if let Some(policy) = mode.fixed_range() {
-        let mut backend = prepare_backend(device, identity, mode, || {
-            filled_buffer(policy.lookup(), None)
-        })?;
+    if mode.fixed_range().is_some() {
+        let mut backend = owner::prepare_loaned(device, identity, mode).map_err(Error::Control)?;
         boot_backend(tables, frames, executable, archive, &mut backend[0], true)
     } else {
         // Preserve the inline legacy index and its existing allocation policy.
-        let mut backend = prepare_backend(device, identity, mode, || Ok([None; 64]))?;
+        let mut backend = prepare_inline(device, identity, mode)?;
         boot_backend(tables, frames, executable, archive, &mut backend[0], true)
     }
 }
+
+type InlineOwner<'device, D> = Backend<'device, D, [Option<inode_index::Entry>; 64]>;
 
 // Construct the large fixed descriptor table outside the native scheduling
 // call stack, using a fallible heap allocation. The BSP's guarded stack is
 // limited to 64 KiB and child ELF loading has its own substantial frame.
 #[inline(never)]
-fn prepare_backend<'device, D: PlannerWorkspace, I: AsMut<[Option<inode_index::Entry>]>>(
-    device: &'device mut D,
+fn prepare_inline<D: PlannerWorkspace>(
+    device: &mut D,
     identity: ([u8; 16], Snapshot),
     mode: WriteMode,
-    allocate_index: impl FnOnce() -> Result<I, Error>,
-) -> Result<Vec<Backend<'device, D, I>>, elf::LoadError> {
+) -> Result<Vec<InlineOwner<'_, D>>, elf::LoadError> {
+    if mode.fixed_range().is_some() {
+        return Err(Error::Control("writable RootFS workspace profile mismatch").into());
+    }
     let native = mode != WriteMode::Scoped;
-    let loaned = mode.fixed_range().is_some();
-    let mut buffers = FilesystemBuffers::new(native, loaned)?;
+    let mut buffers = FilesystemBuffers::new(native, false).map_err(Error::Control)?;
     let payload = if native {
         Vec::new()
     } else {
-        filled_buffer(PAYLOAD_LIMIT, 0)?
+        owner::filled_buffer(PAYLOAD_LIMIT, 0).map_err(Error::Control)?
     };
-    let index = allocate_index()?;
     let mut backend = Vec::new();
     backend
         .try_reserve_exact(1)
         .map_err(|_| Error::Control("writable RootFS owner allocation failed"))?;
-    // Allocate every fallible owner buffer before a mount exists. Once
-    // mounted, the normal backend owns its explicit release boundary.
     let (volume_id, pair) = identity;
-    let volume = if loaned {
-        WritableMount::mount_workspace_snapshot(
-            device,
-            volume_id,
-            pair,
-            buffers.mount_sectors(&mut [0; SECTOR]),
-            mode.inventory_budget(),
-        )
-    } else {
-        WritableMount::mount_snapshot(
-            device,
-            volume_id,
-            pair,
-            &mut [0; SECTOR],
-            buffers.inventory(),
-            8,
-        )
-    }
+    let volume = WritableMount::mount_snapshot(
+        device,
+        volume_id,
+        pair,
+        &mut [0; SECTOR],
+        buffers.inventory(),
+        8,
+    )
     .map_err(|_| Error::Control("writable RootFS mount validation failed"))?;
     backend.push(Backend {
         volume,
-        lookup: LookupBuffers::new(index),
+        lookup: LookupBuffers::new([None; 64]),
         buffers,
         payload,
         mode,
