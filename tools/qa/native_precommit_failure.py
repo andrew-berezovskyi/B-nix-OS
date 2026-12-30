@@ -38,7 +38,12 @@ class Probe:
                                  rb" live_before=(\d+) live_after=(\d+) allocations_before=(\d+) allocations_after=(\d+)", line)
             require(match and int(match[2]) - int(match[1]) == direction * 1024
                     and int(match[4]) - int(match[3]) == direction * 4, "guard memory delta mismatch")
-        base.ordered(records, [claim, heap[0], base.INIT_STARTED, base.INIT_RETIRED, heap[1], base.DEVICE_RELEASE])
+        for prefix in (b"BNIX_STORAGE_VOLUME_RELEASE", b"BNIX_STORAGE_NATIVE_SERVICE ",
+                       b"BNIX_STORAGE_NATIVE_WRITE_FILES " if self.reopen else b"BNIX_STORAGE_NATIVE_EXIT_FAILURE "):
+            require(sum(line.startswith(prefix) for line in records) == 1, "missing or duplicate owner verdict")
+        release = RELEASE + (b"0" if self.reopen else b"1") + b" owners=0 descriptors=0"
+        base.ordered(records, [claim, heap[0], base.INIT_STARTED, base.INIT_RETIRED, release,
+                               heap[1], base.DEVICE_RELEASE])
         if not self.reopen:
             base.check_terminal_failure(raw, records, claim, [b"storage-rw-stage-failure-ok"],
                                         release=RELEASE, failed=FAILED)
@@ -91,26 +96,57 @@ class Probe:
             and all(e["ordinal"] == 6 and e["operation"] == "flush" for e in barrier)
             and all(a["mono_ns"] <= b["mono_ns"] < host_stop_ns for a, b in zip(barrier, barrier[1:])),
             "missing successful root fsync before stop")
-        events = qemu_trace.splitlines()
-        completions = [i for i, line in enumerate(events) if line.startswith("virtio_blk_req_complete ")]
-        require(completions and all(events[i].endswith(" status 0") for i in completions[:-1]),
-                "missing completions or early I/O error")
-        end = completions[-1]
-        require(events[end].endswith(" status 0" if self.reopen else " status 1")
-                and sum(" .error = 5 (EIO)" in line for line in events[:end]) == int(not self.reopen),
-                "unexpected device verdict")
-        require(not any(line.startswith("virtio_queue_notify ") for line in events[end + 1:]),
-                "request after terminal completion")
-        if not self.reopen:
-            requests = [line for line in events[:end] if line.startswith("nbd_send_request ")]
-            require(requests and " .from = 32768, .len = 512," in requests[-1]
-                    and " .type = 0 (read)" in requests[-1], "wrong final device request")
-        suffix = events[end + 1:]
-        sends = [line for line in suffix if line.startswith("nbd_send_request ")]
-        replies = [line for line in suffix if line.startswith("nbd_receive_simple_reply ")]
-        require(len(sends) == 3 and all(" .type = 3 (flush)" in line for line in sends[:2])
-                and " .type = 2 (disconnect)" in sends[2] and len(replies) == 2
-                and all(" .error = 5 (EIO)" in line for line in replies), "unverified QEMU drain")
+        # QEMU first probes sector zero with no virtqueue. Match every subsequent
+        # guest operation in order, including reads before either commit barrier.
+        requests = [e for e in trace if e["event"] in ("request", "read", "precommit_eio")]
+        sectors = [e["offset"] // 512 if e["event"] == "read" else None for e in requests]
+        require(all(e["offset"] % 512 == 0 and e["length"] == 512
+                    for e in requests if e["event"] == "read"), "unrecognized sector size")
+        prefix = [*range(34), 4095, *range(4063, 4095), 64, 66, 65, 72]
+        require(sectors[:len(prefix)] == prefix, "missing GPT, slot or root reads")
+        if self.reopen:
+            require(not set(range(78, 83)).intersection(sectors)
+                    and sectors[-20:] == [*range(66, 78), 66, 68, 67, 69, 72, 74, 73, 75],
+                    "failed staging data visible or missing old generation inventory")
+        self.match_device(requests, qemu_trace)
+
+    @staticmethod
+    def match_device(requests, qemu_trace):
+        lines = iter(qemu_trace.splitlines())
+
+        def take(prefix):
+            line = next(lines, "")
+            require(line.startswith(prefix + " "), f"expected QEMU event {prefix}")
+            return line
+
+        def command(offset, size, kind):
+            wire = take("nbd_send_request")
+            cookie = int(kind != "2 (disconnect)")
+            require(wire.endswith(f" .from = {offset}, .len = {size}, .cookie = {cookie}, "
+                                  f".flags = 0x0, .type = {kind} }}"), "different NBD operation")
+
+        def response(error):
+            result = "5 (EIO)" if error else "0 (success)"
+            require(take("nbd_receive_simple_reply").endswith(f" .error = {result}, cookie = 1 }}"),
+                    "missing device response")
+
+        kinds = {"read": "0 (read)", "write": "1 (write)", "flush": "3 (flush)"}
+        for i, request in enumerate(requests):
+            if i:
+                take("virtio_queue_notify")
+                if i == 1:
+                    take("virtio_queue_notify")
+            error = request["event"] == "precommit_eio"
+            command(request["offset"], request["length"], kinds[request.get("operation", "read")])
+            response(error)
+            if i:
+                require(take("virtio_blk_req_complete").endswith(f" status {int(error)}"),
+                        "missing or incorrect guest completion")
+        for _ in range(2):
+            command(0, 0, "3 (flush)")
+            response(True)
+        command(0, 0, "2 (disconnect)")
+        require(next(lines, None) is None, "unexpected activity after disconnect")
 
 
 def main():
