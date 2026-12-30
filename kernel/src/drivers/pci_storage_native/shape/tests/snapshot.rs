@@ -125,6 +125,22 @@ fn precommit_stops_on_the_first_failed_physical_transfer() {
 }
 
 #[test]
+fn pair_check_preserves_first_device_cause_even_if_one_slot_reopens() {
+    use super::super::snapshot_reads::PairError;
+    let order = [0, 2, 1, 3];
+    for (position, &block) in order.iter().enumerate() {
+        let mut disk = Partition::new(131_072);
+        let expected = observed(&mut disk);
+        disk.fault = Some((block, Err("first-read-error")));
+        assert_eq!(
+            SnapshotReads::new(&mut disk).check_pair(expected),
+            Err(PairError::Device("first-read-error")),
+        );
+        assert_eq!(disk.submitted, order[..=position]);
+    }
+}
+
+#[test]
 fn native_snapshot_stops_physical_fallback_after_checkpoint_or_root_io_failure() {
     for blocks in [1984, 69_632] {
         for lba in [0, 2] {

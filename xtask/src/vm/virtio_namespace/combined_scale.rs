@@ -8,6 +8,9 @@ mod layout;
 #[cfg(test)]
 mod patch_plan;
 #[cfg(test)]
+#[path = "../../../../kernel/src/drivers/pci_storage_native/shape/snapshot_reads.rs"]
+mod snapshot_reads;
+#[cfg(test)]
 #[path = "../../../../kernel/src/drivers/pci_storage_native/shape/wire.rs"]
 mod wire;
 
@@ -384,7 +387,7 @@ fn open_media(path: &Path, whole: bool) -> Media {
     }
 }
 #[cfg(test)]
-fn verify_gpt(path: &Path) {
+fn verify_gpt(path: &Path) -> bnix_gpt::Partition {
     let mut disk = open_media(path, true);
     let mut primary = [0; 128 * 128];
     let mut backup = [0; 128 * 128];
@@ -405,6 +408,7 @@ fn verify_gpt(path: &Path) {
         (1, guid(TAG, 1), guid(TAG, 2), FIRST..=LAST, 0)
     );
     assert!(entries.next().is_none());
+    entry
 }
 #[cfg(test)]
 struct ExpectedTree {

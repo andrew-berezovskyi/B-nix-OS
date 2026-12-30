@@ -48,25 +48,63 @@ impl<D: bnix_gpt::block::BlockDevice> bnix_gpt::block::BlockDevice for SnapshotR
     }
 }
 
+/// Preserve the first transport error for callers that can propagate it.
+/// The existing precommit interface retains its stable diagnostic strings.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum PairError<E> {
+    Device(E),
+    Rejected(&'static str),
+}
+
 /// Re-read both physical checkpoint records and the roots they name after
 /// the first barrier and candidate scan, immediately before reserving a slot.
 /// A good surviving copy is enough for recovery, never for publication.
 impl<D: bnix_gpt::block::BlockDevice> SnapshotReads<'_, D> {
     pub(crate) fn verify_pair(
-        mut self,
+        self,
         expected: bnix_rootfs::publication_guard::Snapshot,
     ) -> Result<(), &'static str> {
+        self.check_pair(expected)
+            .map(|_| ())
+            .map_err(|error| match error {
+                PairError::Device(_) => "native-precommit-read",
+                PairError::Rejected(reason) => reason,
+            })
+    }
+
+    pub(crate) fn check_pair(
+        mut self,
+        expected: bnix_rootfs::publication_guard::Snapshot,
+    ) -> Result<bnix_rootfs::publication_guard::Snapshot, PairError<D::Error>> {
+        use PairError::Rejected;
+        use bnix_rootfs::{CopyError::Device, RecoveryError::BothInvalid};
         let recovered = bnix_rootfs::recover(&mut self, &mut [0; contract::WIDTH]);
         if self.retired {
-            return Err("native-precommit-read");
+            // Recovery can hide a failed second transfer behind a usable
+            // first slot. A retired reader cannot submit another physical
+            // request, so at most one device error can contain a cause.
+            return Err(match recovered {
+                Ok(bnix_rootfs::Recovered {
+                    other: Err(Device(Some(error))),
+                    ..
+                }) => PairError::Device(error),
+                Err(BothInvalid(Device(Some(error)), _) | BothInvalid(_, Device(Some(error)))) => {
+                    PairError::Device(error)
+                }
+                _ => Rejected("native-precommit-read"),
+            });
         }
-        let found = recovered.map_err(|_| "native-precommit-recovery")?;
-        if found.slot != expected.slot
-            || found.checkpoint != expected.current
-            || found.other.ok() != Some(expected.previous)
-        {
-            return Err("native-precommit-snapshot");
+        let found = recovered.map_err(|_| Rejected("native-precommit-recovery"))?;
+        let observed = bnix_rootfs::publication_guard::Snapshot {
+            slot: found.slot,
+            current: found.checkpoint,
+            previous: found
+                .other
+                .map_err(|_| Rejected("native-precommit-snapshot"))?,
+        };
+        if observed != expected {
+            return Err(Rejected("native-precommit-snapshot"));
         }
-        Ok(())
+        Ok(observed)
     }
 }
