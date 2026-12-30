@@ -1014,6 +1014,7 @@ fn prepare<'a, D: BlockDevice>(
     }
     let legacy_leaf = single_block(root.directory_extents());
     let legacy_index = single_block(root.index_extents());
+    let old_index_runs = root.index_extents().len();
     if target.authorized.is_none() {
         let leaf = legacy_leaf.ok_or(Error::Layout)?;
         read_sector(device, geometry, leaf, leaf_sector)?;
@@ -1104,20 +1105,19 @@ fn prepare<'a, D: BlockDevice>(
             },
             inventory_budget,
         )
-        .map(|summary| summary.extent_count)
         .map_err(Error::Inventory)
     };
-    let current_count = scan(checkpoint, previous, planner.current_claims)?;
-    let previous_count = scan(previous, checkpoint, planner.previous_claims)?;
+    let current = scan(checkpoint, previous, planner.current_claims)?;
+    let retained = scan(previous, checkpoint, planner.previous_claims)?;
     let snapshot = Snapshot {
         current_slot: state.slot,
         current: OccupiedGeneration {
             checkpoint,
-            reachable: &planner.current_claims[..current_count],
+            reachable: &planner.current_claims[..current.extent_count],
         },
         previous: OccupiedGeneration {
             checkpoint: previous,
-            reachable: &planner.previous_claims[..previous_count],
+            reachable: &planner.previous_claims[..retained.extent_count],
         },
         pinned,
     };
@@ -1204,11 +1204,35 @@ fn prepare<'a, D: BlockDevice>(
     if old_inode.metadata() != metadata || old_inode.checksum() != old_checksum {
         return Err(Error::Stale);
     }
-    if matches!(mode, WriteMode::FixedRange) {
+    let data_runs = if matches!(mode, WriteMode::FixedRange) {
         // Refuse an unrepresentable extent split before either the source
         // is called or a data sector is submitted.
         plan.encode_inode(Some(&old_inode), &mut stage[width..])
             .map_err(Error::Inode)?;
+        Inode::parse(geometry, placement.inode_lba, &stage[width..])
+            .map_err(Error::Inode)?
+            .extents()
+            .len()
+    } else {
+        // Buffered and streaming whole-file rewrites both encode the
+        // allocator's single data reservation as the entire extent list.
+        placement.data.as_slice().len()
+    };
+
+    // Replacing one index page can split an existing run. The file and
+    // index retain their block counts in a fixed-range write, not their
+    // extent counts. Finish admission before reading payload or calling Source.
+    let next = Root::parse(geometry, placement.root_lba, root_sector).map_err(Error::Root)?;
+    let required = current
+        .projected_claims(
+            checkpoint,
+            previous,
+            old_index_runs + old_inode.extents().len(),
+            next.index_extents().len() + data_runs,
+        )
+        .ok_or(Error::Stale)?;
+    if required > planner.current_claims.len() {
+        return Err(Error::Inventory(inventory::Error::Budget));
     }
 
     Ok(Preparation::Ready(Prepared {

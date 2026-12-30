@@ -70,6 +70,24 @@ pub struct Summary {
     pub extent_count: usize,
 }
 
+impl Summary {
+    /// Project the selected inventory after replacing encoded extent records.
+    /// The next root is always distinct from its peer. A mirrored pair only
+    /// charged one root during the scan, so reopening needs one more claim.
+    pub(crate) fn projected_claims(
+        &self,
+        current: Checkpoint,
+        previous: Checkpoint,
+        retired: usize,
+        encoded: usize,
+    ) -> Option<usize> {
+        self.extent_count
+            .checked_sub(retired)?
+            .checked_add(encoded)?
+            .checked_add(usize::from(current.root_lba == previous.root_lba))
+    }
+}
+
 /// Check every reachable metadata record in one clean, stable block snapshot.
 /// The optional peer checkpoint comes from recovery and reserves its root
 /// location. Scan that checkpoint separately for its full ownership inventory.

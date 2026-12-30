@@ -150,6 +150,25 @@ fn fixed_range_preflight_uses_a_read_only_reopen_and_the_real_split_placement() 
         offset: OFFSET,
         length: PATCH.len() as u64,
     };
+    // Both retained trees fit in 1021 slots. Splitting the payload
+    // and relocating the first index page together require 1023.
+    let path = patch_lookup(&mut lookup);
+    let mut short = scratch.streaming();
+    short.current_claims = &mut short.current_claims[..PATCH_CLAIMS - 1];
+    assert!(matches!(
+        file_write::preflight_range_path(
+            &mut disk,
+            request,
+            path.path,
+            path.limits,
+            &PINS,
+            short,
+            PATCH_BUDGET,
+        ),
+        Err(PreflightError::Plan(Error::Inventory(
+            inventory::Error::Budget
+        )))
+    ));
     let mut check = |request, budget| {
         let path = patch_lookup(&mut lookup);
         file_write::preflight_range_path(

@@ -10,17 +10,66 @@ const VOLUME: [u8; 16] = [0xa8; 16];
 const NEW: [u8; BYTES] = [0x7a; BYTES];
 const NEW_LBA: u64 = 4;
 
+fn planned_pair(disk: &mut Disk) -> crate::publication_guard::Snapshot {
+    let recovered = recover(disk, &mut [0; BYTES]).unwrap();
+    crate::publication_guard::Snapshot {
+        slot: recovered.slot,
+        current: recovered.checkpoint,
+        previous: recovered.other.unwrap(),
+    }
+}
+
+#[test]
+fn staged_publication_refuses_changed_geometry_before_recovery() {
+    let mut disk = Disk::new(8);
+    let pair = planned_pair(&mut disk);
+    let expected = Geometry::new(BYTES as u32, SECTORS as u64 + 1).unwrap();
+    let mut scratch = [0xa5; BYTES];
+    assert_eq!(
+        publish_from(&mut disk, expected, pair, NEW_LBA, &NEW, &mut scratch),
+        Err(Error::GeometryChanged)
+    );
+    assert_eq!(scratch, [0xa5; BYTES]);
+    assert!(disk.mutation.is_empty());
+    assert_eq!(disk.volatile, disk.stable);
+}
+
+#[test]
+fn staged_publication_preserves_uncertain_peer_read_errors() {
+    let mut disk = Disk::new(8);
+    let geometry = disk.geometry();
+    let pair = planned_pair(&mut disk);
+    for (lba, short, error) in [
+        (
+            u64::from(pair.slot ^ 1),
+            false,
+            CopyError::Device("read interrupted"),
+        ),
+        (
+            pair.previous.root_lba,
+            true,
+            CopyError::TransferLength {
+                expected: BYTES,
+                actual: BYTES - 1,
+            },
+        ),
+    ] {
+        disk.read_fault = Some((lba, short));
+        assert_eq!(
+            publish_from(&mut disk, geometry, pair, NEW_LBA, &NEW, &mut [0; BYTES]),
+            Err(Error::AlternateUncertain(error))
+        );
+        assert!(disk.mutation.is_empty());
+        assert_eq!(disk.volatile, disk.stable);
+    }
+}
+
 #[test]
 fn staged_publication_requires_the_exact_planned_pair() {
     let mut disk = Disk::new(8);
     let geometry = disk.geometry();
     let mut scratch = [0; BYTES];
-    let recovered = recover(&mut disk, &mut scratch).unwrap();
-    let pair = crate::publication_guard::Snapshot {
-        slot: recovered.slot,
-        current: recovered.checkpoint,
-        previous: recovered.other.unwrap(),
-    };
+    let pair = planned_pair(&mut disk);
     for change in 0..5 {
         disk.volatile = disk.stable;
         match change {

@@ -88,16 +88,15 @@ pub(super) fn rename<D: WritableBlockDevice>(
             },
             inventory_budget,
         )
-        .map(|summary| summary.extent_count)
         .map_err(Error::Inventory)
     };
-    let current_count = scan(snapshot.current, snapshot.previous, scratch.current_claims)?;
-    let previous_count = scan(snapshot.previous, snapshot.current, scratch.previous_claims)?;
+    let current = scan(snapshot.current, snapshot.previous, scratch.current_claims)?;
+    let previous = scan(snapshot.previous, snapshot.current, scratch.previous_claims)?;
     let allocated = space::find_free(
         geometry,
         NonZeroU64::new(2 + u64::from(cross_leaf)).unwrap(),
-        &scratch.current_claims[..current_count],
-        &scratch.previous_claims[..previous_count],
+        &scratch.current_claims[..current.extent_count],
+        &scratch.previous_claims[..previous.extent_count],
         pinned,
     )
     .map_err(|error| match error {
@@ -122,6 +121,21 @@ pub(super) fn rename<D: WritableBlockDevice>(
     old_root
         .encode_replaced_directory_pages(geometry, root_lba, source, destination, scratch.root)
         .map_err(Error::Root)?;
+
+    // The index, inode and payload are retained. Count the actual relocated
+    // directory runs before either COW leaf can reach the device.
+    let next = Root::parse(geometry, root_lba, scratch.root).map_err(Error::Root)?;
+    let required = current
+        .projected_claims(
+            snapshot.current,
+            snapshot.previous,
+            old_root.directory_extents().len(),
+            next.directory_extents().len(),
+        )
+        .ok_or(Error::Stale)?;
+    if required > scratch.current_claims.len() {
+        return Err(Error::Inventory(inventory::Error::Budget));
+    }
 
     let observed = recover(device, scratch.transfer).map_err(Error::Recovery)?;
     if device.geometry() != geometry {

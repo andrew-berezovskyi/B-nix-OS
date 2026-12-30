@@ -1,6 +1,8 @@
 use super::*;
 use crate::volume_read::ParentGrant;
 
+pub(crate) mod sibling;
+
 #[derive(Clone, Copy)]
 pub(crate) enum NestedChange<'a> {
     Create {
@@ -29,7 +31,8 @@ pub(crate) struct NestedEdit<'a> {
 /// For rename, relocating the child's descriptor requires replacing only
 /// its index page, even if the source file's index record is on another
 /// page. Ancestor directory leaves remain unchanged because references use
-/// stable inode IDs. Other nested edits still require a single index page.
+/// stable inode IDs. Insertion and removal require the selected global
+/// index page to contain the parent record as well as the edited position.
 /// Root directory leaves are unchanged regardless of their extent count.
 /// Each replacement block is outside both complete trees.
 pub(crate) fn edit_child<D: WritableBlockDevice>(
@@ -85,19 +88,20 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
     let root_directory = root.directory;
     let root_leaf = single_block(root.directory_extents());
     let legacy_index = single_block(root.index_extents());
+    let old_index_claims = root.index_extents().len();
     let rename_inode = match request.change {
         NestedChange::Rename { inode, .. } => Some(inode),
         _ => None,
     };
     let parent = request.parent.metadata();
-    let (index_lba, source_record) = if let Some(index_lba) = legacy_index {
+    let (known_page, source_record) = if let Some(index_lba) = legacy_index {
         read(device, index_lba, index_sector)?;
         let index = Index::parse(geometry, index_lba, index_sector).map_err(Error::Index)?;
         if index.lookup(parent.directory.inode) != Some(request.parent.lba()) {
             return Err(Error::Stale);
         }
         (
-            index_lba,
+            Some(index_lba),
             rename_inode.and_then(|inode| {
                 index.lookup(inode).map(|metadata_lba| IndexRecordLocation {
                     page: index_lba,
@@ -105,10 +109,7 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
                 })
             }),
         )
-    } else {
-        // Only rename preserves the global record count and can relocate
-        // just the parent's page without inserting or removing a record.
-        let source = rename_inode.ok_or(Error::Layout)?;
+    } else if let Some(source) = rename_inode {
         let (parent_page, source_record) = locate_rename_index(
             device,
             &root,
@@ -117,7 +118,10 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
             index_sector,
             inventory_budget,
         )?;
-        (parent_page, Some(source_record))
+        (Some(parent_page), Some(source_record))
+    } else {
+        // The target key for removal comes from the authorized leaf below.
+        (None, None)
     };
     verify_parent(device, geometry, request.parent, transfer)?;
 
@@ -229,7 +233,35 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
         }
     };
 
-    let mut scan = |root, peer, claims| {
+    let index_lba = if let Some(page) = known_page {
+        page
+    } else {
+        // The root and every child share one logically ordered inode index.
+        // Use its canonical insertion/removal page, even for imported keys
+        // above a generated identity or empty trailing pages. Changing a
+        // second page or splitting a full one needs a different COW plan.
+        let mut remaining = inventory_budget;
+        let selected =
+            root_file::select_index(device, &root, inode, creating, index_sector, &mut remaining)?;
+        read(device, selected.page, index_sector)?;
+        let index = Index::parse(geometry, selected.page, index_sector).map_err(Error::Index)?;
+        let location = index.lookup(parent.directory.inode).ok_or(Error::Layout)?;
+        if location != request.parent.lba() {
+            return Err(Error::Stale);
+        }
+        if creating && selected.full {
+            return Err(Error::Index(inode_index::Error::Full));
+        }
+        selected.page
+    };
+
+    // Only the selected tree gains a traversal page when this edit adds
+    // the first leaf. The retained tree still gets its original budget.
+    let first_leaf = creating && request.parent.leaf().is_none();
+    let selected_budget = inventory_budget
+        .checked_sub(u32::from(first_leaf))
+        .ok_or(Error::Inventory(inventory::Error::Budget))?;
+    let mut scan = |root, peer, claims, budget| {
         inventory::scan_requiring_unused(
             device,
             root,
@@ -242,18 +274,29 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
                 leaf: leaf_sector,
                 inode: index_sector,
             },
-            inventory_budget,
+            budget,
             creating.then_some(inode),
         )
-        .map(|summary| summary.extent_count)
         .map_err(|error| match error {
             inventory::Error::InodeInUse(identity) => Error::InodeInUse(identity),
             _ => Error::Inventory(error),
         })
     };
-    let current_count = scan(checkpoint, previous, scratch.current_claims)?;
-    let previous_count = scan(previous, checkpoint, scratch.previous_claims)?;
-    if matches!(request.change, NestedChange::Rmdir) {
+    let current = scan(
+        checkpoint,
+        previous,
+        scratch.current_claims,
+        selected_budget,
+    )?;
+    let previous_count = scan(
+        previous,
+        checkpoint,
+        scratch.previous_claims,
+        inventory_budget,
+    )?
+    .extent_count;
+    let current_count = current.extent_count;
+    let removed_child_claims = if matches!(request.change, NestedChange::Rmdir) {
         require_empty_child(
             device,
             geometry,
@@ -262,8 +305,10 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
             index_lba,
             [index_sector, transfer, leaf_sector],
             inventory_budget,
-        )?;
-    }
+        )?
+    } else {
+        0
+    };
     let allocated = space::find_free(
         geometry,
         NonZeroU64::new(3 + u64::from(keep_leaf) + u64::from(creating)).unwrap(),
@@ -286,9 +331,10 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
     if index.lookup(parent.directory.inode) != Some(request.parent.lba()) {
         return Err(Error::Stale);
     }
+    let existing = index.lookup(inode);
     if let Some(source) = source_record {
         let observed_location = if source.page == index_lba {
-            index.lookup(inode)
+            existing
         } else {
             read(device, source.page, transfer)?;
             Index::parse(geometry, source.page, transfer)
@@ -298,7 +344,7 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
         if observed_location != Some(source.metadata_lba) {
             return Err(Error::Stale);
         }
-    } else if index.lookup(inode).is_none() != creating {
+    } else if existing.is_none() != creating {
         return Err(Error::Stale);
     }
     let relocated = index.entries().map(|record| {
@@ -402,6 +448,45 @@ pub(crate) fn edit_child<D: WritableBlockDevice>(
             .map_err(Error::Root)?;
     }
 
+    // Reopening counts claims per encoded extent, not per block. A page
+    // relocated inside an index run can leave two separate fragments.
+    let next = Root::parse(geometry, root_lba, root_sector).map_err(Error::Root)?;
+    let removing = matches!(request.change, NestedChange::Unlink | NestedChange::Rmdir);
+    let released = usize::from(removing) + usize::from(!keep_leaf) + removed_child_claims;
+    let unchanged = current_count
+        .checked_sub(old_index_claims)
+        .and_then(|claims| claims.checked_sub(released))
+        .ok_or(Error::Layout)?;
+    let required = unchanged
+        + next.index_extents().len()
+        + usize::from(checkpoint.root_lba == previous.root_lba)
+        + usize::from(creating)
+        + usize::from(first_leaf);
+    // The root directory is counted but uses neither a node nor a job.
+    if creating
+        && (current.files + current.directories > scratch.nodes.len()
+            || directory_operation && current.directories > scratch.jobs.len())
+    {
+        return Err(Error::Inventory(inventory::Error::Budget));
+    }
+    if required > scratch.current_claims.len() {
+        // Only an unlinked file might free additional claims. Both old
+        // inventories remain protected. The restored root was consumed by
+        // its encoder, so transfer is free until the final pair check.
+        if !matches!(request.change, NestedChange::Unlink) {
+            return Err(Error::Inventory(inventory::Error::Budget));
+        }
+        let location = existing.ok_or(Error::Stale)?;
+        read(device, location, transfer)?;
+        let removed = inode::Inode::parse(geometry, location, transfer).map_err(Error::Inode)?;
+        if removed.metadata().inode != inode {
+            return Err(Error::Stale);
+        }
+        if required - scratch.current_claims.len() > removed.extents().len() {
+            return Err(Error::Inventory(inventory::Error::Budget));
+        }
+    }
+
     // Before staging anything, require the same recoverable checkpoint pair.
     // The caller retains exclusive ownership through the two-barrier commit.
     let observed = recover(device, transfer).map_err(Error::Recovery)?;
@@ -444,7 +529,9 @@ struct IndexRecordLocation {
     metadata_lba: u64,
 }
 
-/// Locate the parent page and the source-file record in logical index order.
+/// Locate a parent page and another record in logical index order. A
+/// single-parent rename needs the file record; a sibling move needs the
+/// second parent record.
 /// Mutation still requires full independently validated inventories.
 fn locate_rename_index<D: BlockDevice>(
     device: &mut D,

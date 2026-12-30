@@ -146,6 +146,15 @@ pub struct NestedRenameWithin<'a> {
     pub name: &'a str,
 }
 
+/// Both parent paths are canonical, relative to this volume. The source
+/// scope must agree with the descriptor and the new name is a single component.
+pub struct NestedMove<'a> {
+    pub descriptor: usize,
+    pub source_parent: &'a str,
+    pub destination_parent: &'a str,
+    pub name: &'a str,
+}
+
 struct NestedMountEdit<'a> {
     parent: &'a str,
     name: &'a str,
@@ -1011,6 +1020,132 @@ impl<'device, D: WritableBlockDevice, const PROCESSES: usize, const FILES: usize
             scratch,
             inventory_budget,
         )
+    }
+
+    /// Relocate one regular file between distinct nested sibling directories.
+    /// Each lookup uses the given per-path limits. Both parents must grant
+    /// search and modification. Each parent must be empty or have one leaf.
+    /// If their index records occupy distinct pages, both pages are replaced
+    /// in the same generation. The descriptor selects the source without
+    /// granting directory access. Existing names are never replaced.
+    /// The caller retains exclusive volume access and supplies sorted pins.
+    pub fn move_file_between(
+        &mut self,
+        id: NonZeroU64,
+        request: NestedMove<'_>,
+        pinned: &[Extent],
+        lookup: LookupScratch<'_>,
+        scratch: namespace_edit::Scratch<'_>,
+        inventory_budget: u32,
+    ) -> Result<namespace_edit::Outcome, Error<D::Error>> {
+        use namespace_edit::nested::sibling;
+
+        self.check_healthy()?;
+        let (_, credentials, source) = self.handle(id, request.descriptor)?;
+        let (parent, old_name) = source.name().rsplit_once('/').ok_or(Error::InvalidPath)?;
+        let target = request.destination_parent;
+        if parent != request.source_parent
+            || parent == target
+            || parent.rsplit_once('/').map(|(base, _)| base)
+                != target.rsplit_once('/').map(|(base, _)| base)
+            || volume_read::validate_path(target)
+                .is_none_or(|depth| depth >= volume_read::MAX_PATH_DEPTH)
+            || directory::validate_name(request.name).is_err()
+            || target.len() + 1 + request.name.len() > MAX_NAME
+        {
+            return Err(Error::InvalidPath);
+        }
+        // Build the exact in-memory destination once. Rebinding after the
+        // second durable barrier cannot allocate, parse, or fail.
+        let mut replacement = [0; MAX_NAME];
+        let split = target.len();
+        let length = split + 1 + request.name.len();
+        replacement[..split].copy_from_slice(target.as_bytes());
+        replacement[split] = b'/';
+        replacement[split + 1..length].copy_from_slice(request.name.as_bytes());
+        let full_name = &replacement[..length];
+
+        let (source_grant, destination_grant) = {
+            let mut reader = self.reader(lookup.root)?;
+            let mut grant = |path| {
+                reader.open_parent_for_edit(
+                    path,
+                    credentials,
+                    PathScratch {
+                        extents: lookup.path.extents,
+                        index: lookup.path.index,
+                        sector: lookup.path.sector,
+                        inode: lookup.path.inode,
+                    },
+                    Limits {
+                        directory_blocks: lookup.limits.directory_blocks,
+                        index_blocks: lookup.limits.index_blocks,
+                        data_transfer: lookup.limits.data_transfer,
+                    },
+                )
+            };
+            grant(parent).and_then(|left| grant(target).map(|right| (left, right)))
+        }
+        .map_err(|error| self.lookup_failure(error))?;
+        let processes = &self.processes;
+        let guard = || {
+            for handle in processes
+                .iter()
+                .flatten()
+                .flat_map(|process| process.handles.iter().flatten())
+            {
+                if (handle.inode == source.inode) != (handle.name() == source.name())
+                    || handle.name().as_bytes() == full_name
+                {
+                    return Err(namespace_edit::Error::Stale);
+                }
+            }
+            Ok(())
+        };
+        // Both grants are owned. The now idle lookup buffers can hold
+        // the destination leaf and a second replacement index page.
+        let result = sibling::relocate(
+            self.device,
+            sibling::Request {
+                checkpoint: self.checkpoint,
+                credentials,
+                source: &source_grant,
+                destination: &destination_grant,
+                inode: source.inode,
+                old_name,
+                new_name: request.name,
+            },
+            pinned,
+            scratch,
+            [lookup.path.sector, lookup.path.inode],
+            inventory_budget,
+            guard,
+        );
+        match result {
+            Ok(namespace_edit::Outcome::Committed(commit))
+                if commit.checkpoint.volume == self.checkpoint.volume
+                    && self.checkpoint.generation.get().checked_add(1)
+                        == Some(commit.checkpoint.generation.get()) =>
+            {
+                for handle in self
+                    .processes
+                    .iter_mut()
+                    .flatten()
+                    .flat_map(|process| process.handles.iter_mut().flatten())
+                    .filter(|handle| handle.inode == source.inode)
+                {
+                    handle.name = replacement;
+                    handle.name_len = length as u8;
+                }
+                self.checkpoint = commit.checkpoint;
+                Ok(namespace_edit::Outcome::Committed(commit))
+            }
+            Ok(_) => {
+                self.lifecycle = Lifecycle::RecoveryRequired;
+                Err(Error::RecoveryRequired)
+            }
+            Err(error) => self.namespace_failure(error),
+        }
     }
 
     fn edit_child_in(
